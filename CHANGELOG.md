@@ -21,6 +21,9 @@ All notable changes are recorded here. The format follows
   trapped the module.
 - `$replace` with a function whose match starts past the string replaces as jsonata-js does
   (`"helloX"`); a `start` of `1e30` wrapped around and gave `"helloXhello"`.
+- The language service types an array constructor as the evaluator builds it: an item that is
+  not itself a constructor adds the items of an array it gives. `[lines][0]`, with `lines` an
+  array of strings, was typed as an array; it is a string.
 
 ## [0.37.0]
 

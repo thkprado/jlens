@@ -872,7 +872,13 @@ impl<'s> Walker<'s, '_> {
             NodeKind::Array { items } => {
                 let mut ty = Ty::scalar();
                 for item in items {
-                    ty = ty.union(self.walk(item, ctx, scope));
+                    let item_ty = self.walk(item, ctx, scope);
+                    // An item that is not an array constructor is appended: an array it gives
+                    // adds its items, as the evaluator's constructor does.
+                    ty = ty.union(match item.kind {
+                        NodeKind::Array { .. } => item_ty,
+                        _ => item_ty.items(),
+                    });
                 }
                 // An array is always there, empty where its items are undefined. An array of
                 // arrays has items the shapes do not tell.
