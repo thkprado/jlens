@@ -23,15 +23,13 @@ For ad-hoc JSON queries, `jq` remains the usual tool. jlens is for JSONata that 
 somewhere else, such as a rules engine or a jsonata-js service. It checks those expressions,
 tests them and explains their results before they ship.
 
-## 0.38: what the Java adoption shows
+## 0.38: the outside review's fixes
 
-The applications in Java adopting jlens evaluate it with 0.37's features first. What they report
-then decides how a result is kept for later rules and which gaps the API's inventory lists. #1 and
-#2 came from 0.36 through 0.37, and #3 from 0.37's outside review. #4 to #13 come from the outside
-review of the code at `285e0b7`, its claims checked before they were listed: one was false (a
-value `parse_cut` skips is read without recursion by `serde_json`), and a few are left out below.
-The fixes come first, as they need no report. The rest of the plan, its
-habitual items among them, is drafted when it starts.
+#4 to #12 come from the outside review of the code at `285e0b7`, its claims checked before they
+were listed: one was false (a value `parse_cut` skips is read without recursion by `serde_json`),
+and a few are left out below. They need no report from the Java adoption, so they come first; #1
+to #3 and #13, which wait for it, are now 0.39's. The rest of the plan, its habitual items among
+them, is drafted when it starts.
 
 | # | Item | Done when | Status |
 |---|---|---|---|
@@ -44,10 +42,6 @@ habitual items among them, is drafted when it starts.
 | 10 | `jlens-regress` with no `unsafe` path, and its UTF-16 literal search | `uppercase`'s `cfg!` turned the right way (the fork's own change, reported upstream); positions by index (`index-positions`) measured with `ab` and turned on, or ADR 0009's claim that no `unsafe` path runs corrected; a literal searched in UTF-16 in linear time, or within the interrupt; `cargo test -p jlens-regress --features utf16`; released as `jlens-regress`'s own version | planned |
 | 11 | The JSON Schema reader, second pass | Each a test that fails first: the items of a closed tuple read as either position (`either`, not `merge`: a false `W0206` and `W0209`); a `$ref` with `%` in it read back as itself; `required` and `properties` beside a `$ref` kept; `allOf` merges `minItems`, `hidden`, the bounds and the examples, and items inherited; `x-jlens-hidden` on a definition honoured; nothing indexed inside `x-` keywords | planned |
 | 12 | The language server and the VS Code extension, second pass | A completion inside backquotes shown by VS Code (`filter_text`); `"schema": "../x.json"` in `jlens.json` followed; completion and signature help in templates (`«`, `»`, `\{`, regular expression literals); field paths written by `field_insert`; the grammar reads `.<<...>>` and `.` before a regular expression; `autoCloseBefore`, `wordPattern` and the quotes inside `«{...}»` | planned |
-| 1 | An evaluation's result kept as a `Document` | In the core, the C API and Java: a result used as the input or a variable of later evaluations with no conversion, such as an index of a record's items by key built once for many rules; measured against the index built by each rule | planned; waits for the adoption's reports |
-| 2 | ADR 0015 proposed: what 1.0 will promise | Item #1 of the deferred plan below, with no change to the API: the inventory of public items and contracts, each stable, hidden or `#[non_exhaustive]`, and the gaps adopters logged (host function context, offset conversion, a diagnostic's details as data, a quick fix as data, such as `W0215`'s rewrite, the fields of an AST node that a visual builder reads, typed in `types.d.ts` or said to be hidden); the errors of `jlens-schema`, a `String` today (`JsonSchema::load`, `Uses::from_json`, 0.37 #13's `rename`), or a type of their own; whether a page that only evaluates gets a WebAssembly module without the language service, from 0.37 #14's measure; the ADR left proposed for the maintainer | planned; waits for the adoption's reports |
-| 3 | Unknown evaluation options in Wasm | `{ timeot: 100 }` fails as in Rust, Python and Java, or the difference documented; decided with #2, as failing may break a caller | planned; with #2 |
-| 13 | `evaluate(null)` in Wasm | `null` as the input is JSON's null, as in jsonata-js, `evaluateJson("null")` and `new Document(null)`, not "no input" as wasm-bindgen reads an `Option` (the JS suite itself passes `null` for no input), or the difference documented; decided with #2, as the change may break a caller | planned; with #2 |
 
 Candidates of the outside reviews, not planned. From that of `285e0b7`: a frame kept by `cyclic`
 without a closure (unmeasured), `audit::describe` and `snippet` (cosmetic), `unionReads` given
@@ -58,28 +52,20 @@ declared result), the language server (code actions, its cache dropped on any `.
 CLI (`--var`, `-` for stdin, `--ndjson` flushed per line), and the Python package (a `seed` of 2^64
 reported as negative, counts read as `usize`, `Self` from `typing_extensions` in the stub).
 
-## In exploration: a regular expression engine of jlens's own
+## 0.39: what the Java adoption shows
 
-`jlens-regress` is a backtracker. A catastrophic pattern runs within the evaluation's limits
-([ADR 0009](../adr/0009-bounded-regex.md)), but it still runs to them. Its positions are code
-points, which jlens converts to UTF-16. On the engine's benchmark, V8 is 2 to 11 times faster.
+The applications in Java adopting jlens evaluate it with 0.37's features and 0.38's fixes. What
+they report then decides how a result is kept for later rules and which gaps the API's inventory
+lists. The items were 0.38's: #1 and #2 came from 0.36 through 0.37, #3 from 0.37's outside review
+and #4 from that of `285e0b7`. The rest of the plan, its habitual items among them, is drafted
+when it starts.
 
-An engine of jlens's own could find a match in linear time wherever the pattern allows it: an
-automaton finds the match, and the backtracker is left only to extract its groups, or to run
-the patterns that need it (backreferences, lookarounds). It would also have the interrupt and
-UTF-16 positions built in, with no `unsafe`.
-
-This is research, not a release. The work lives apart from `jlens-core`, and the corpus, the
-differential test and the benchmark of 0.22 measure it. It ends in a decision: an ADR that adopts
-the engine in place of `jlens-regress`, or drops it. Adopted, the swap becomes a release of its
-own.
-
-| # | Stage | Done when | Status |
+| # | Item | Done when | Status |
 |---|---|---|---|
-| 1 | The linear-time path on the patterns it can take, with the interrupt and UTF-16 positions | Its share of the corpus's patterns and their answers, against V8's | |
-| 2 | Every pattern: the backtracker for the rest | The corpus (19,108 cases) and `cargo xtask regex-differential` with 20,000 cases clean, or each difference recorded with its reason | |
-| 3 | Speed and limits, against `jlens-regress` and V8 | The engine's benchmark and `interrupt_cost`; catastrophic patterns timed | |
-| 4 | The decision | An ADR: the engine replaces `jlens-regress`, or is dropped, with the measurements | |
+| 1 | An evaluation's result kept as a `Document` | In the core, the C API and Java: a result used as the input or a variable of later evaluations with no conversion, such as an index of a record's items by key built once for many rules; measured against the index built by each rule | planned; waits for the adoption's reports |
+| 2 | ADR 0015 proposed: what 1.0 will promise | Item #1 of the deferred plan below, with no change to the API: the inventory of public items and contracts, each stable, hidden or `#[non_exhaustive]`, and the gaps adopters logged (host function context, offset conversion, a diagnostic's details as data, a quick fix as data, such as `W0215`'s rewrite, the fields of an AST node that a visual builder reads, typed in `types.d.ts` or said to be hidden); the errors of `jlens-schema`, a `String` today (`JsonSchema::load`, `Uses::from_json`, 0.37 #13's `rename`), or a type of their own; whether a page that only evaluates gets a WebAssembly module without the language service, from 0.37 #14's measure; the ADR left proposed for the maintainer | planned; waits for the adoption's reports |
+| 3 | Unknown evaluation options in Wasm | `{ timeot: 100 }` fails as in Rust, Python and Java, or the difference documented; decided with #2, as failing may break a caller | planned; with #2 |
+| 4 | `evaluate(null)` in Wasm | `null` as the input is JSON's null, as in jsonata-js, `evaluateJson("null")` and `new Document(null)`, not "no input" as wasm-bindgen reads an `Option` (the JS suite itself passes `null` for no input), or the difference documented; decided with #2, as the change may break a caller | planned; with #2 |
 
 ## Deferred: an API to keep, toward 1.0
 
@@ -92,11 +78,11 @@ application does, and what they lack comes back here as general features.
 
 **Deferred** until applications built on jlens have used it: what to keep stable is decided
 from what they needed, missed or worked around, not guessed beforehand. They have now, and #1
-starts as 0.38 #2; the rest waits for the ADR.
+starts as 0.39 #2; the rest waits for the ADR.
 
 | # | Deliverable | Definition of done | Status |
 |---|---|---|---|
-| 1 | ADR 0015, what 1.0 promises: what is stable, hidden or `#[non_exhaustive]`, below | The ADR accepted, with the list of changes that #2 to #4 make | proposed in 0.38 #2 |
+| 1 | ADR 0015, what 1.0 promises: what is stable, hidden or `#[non_exhaustive]`, below | The ADR accepted, with the list of changes that #2 to #4 make | proposed in 0.39 #2 |
 | 2 | `jlens-core` changes as ADR 0015 says, in one breaking batch | `cargo semver-checks` reports only the intended breaks; the changelog has a migration section; the crate guide's snippets updated | |
 | 3 | `jlens-schema` and `jlens-lsp` changes as ADR 0015 says | As #2 | |
 | 4 | The contracts outside Rust, as ADR 0015 says: the Wasm API, the Python package, the Java package, the JSON of audits and `jlens.json`; a test pins each, so that a change shows in review | Tests that fail on an unintended change of each contract | |
@@ -139,6 +125,14 @@ the exception rethrown in WebAssembly is that of the level that failed; tests in
   a document follows the schema, which JSON Schema validators do. The diagnostics hold for
   documents that follow their schema; an application that cannot trust its documents validates
   them first, or checks the type of each result.
+- **A regular expression engine of jlens's own.** One that finds a match in linear time wherever
+  the pattern allows it, with the interrupt and UTF-16 positions built in, could close the gap to
+  V8, which is 2 to 11 times faster on the engine's benchmark. It is not planned:
+  `jlens-regress` keeps a catastrophic pattern within the evaluation's limits
+  ([ADR 0009](../adr/0009-bounded-regex.md)), and no user has reported regular expressions as
+  slow. It comes back if an application finds them its bottleneck, or if porting `regress`'s
+  commits to the fork ([ADR 0020](../adr/0020-own-regress-fork.md)) stops being worth it; the
+  corpus, the differential test and the benchmark of 0.22 would measure it.
 - **Compiling an expression to its host's code.** jsonata-jvm-compiler and jsonata2js translate
   an expression to Java or JavaScript and let the host's JIT compile it, which makes them faster
   where an expression does much work per item. Rust has no compiler at run time: compiling when
