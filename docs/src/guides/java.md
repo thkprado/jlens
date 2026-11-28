@@ -421,7 +421,8 @@ It takes Java objects, with `Bindings`, `Options` and `AuditOptions`: a level (`
 - `explanation()`, whose `text()` is the text of `jlens eval --explain`, and whose `lines()` are
   structured lines (`depth`, `passed`, `text`, `message`, `node`) for a user interface.
 
-A tree nests as deep as the evaluation did: walk it with a stack or a queue, not by recursion.
+A tree nests at most 250 levels, as in every package: the nodes that would make it deeper are
+dropped, their recorded descendants going to their parent, and `truncated()` is set.
 
 ## Limits
 

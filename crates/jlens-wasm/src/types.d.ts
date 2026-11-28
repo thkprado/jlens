@@ -145,7 +145,7 @@ export interface AuditTree {
   /** Absent with level `"off"`. */
   root?: AuditNode;
   nodeCount: number;
-  /** Whether nodes were dropped because of `maxNodes`. */
+  /** Whether nodes were dropped because of `maxNodes`, or to keep the tree within 250 levels. */
   truncated: boolean;
 }
 

@@ -392,12 +392,14 @@ impl<'a> Array<'a> {
 
     /// The item at `index`, which is below [`Array::len`]. An array of the input not read whole
     /// reads that item alone when its input can, and keeps it when it is an array or an object.
+    /// A level that failed to read, or that held fewer items than its input said, gives
+    /// undefined past its end, the evaluation failing with its error (0.38 #14).
     #[inline]
     pub fn item(&self, index: usize) -> Value<'a> {
         match &self.lazy {
             None => self.items[index].clone(),
             Some(lazy) => match lazy.items.get() {
-                Some(items) => items[index].clone(),
+                Some(items) => items.get(index).cloned().unwrap_or_default(),
                 None => lazy.read_item(index, ITEMS_ALONE),
             },
         }
@@ -685,7 +687,7 @@ impl Drop for Array<'_> {
         let items = std::mem::take(&mut self.items);
         nested_drop(|deep| {
             if deep {
-                release(items.into_iter().chain(lazy));
+                release(items.into_iter().chain(lazy).map(Held::Value));
             } else {
                 drop((items, lazy));
             }
@@ -702,7 +704,7 @@ impl Drop for Object<'_> {
         let map = std::mem::take(map);
         nested_drop(|deep| {
             if deep {
-                release(map.into_values());
+                release(map.into_values().map(Held::Value));
             } else {
                 drop(map);
             }
@@ -722,11 +724,13 @@ fn forget_scalars(items: Vec<Value<'_>>) {
     // A scalar holds nothing to drop, so forgetting it frees what dropping it would.
     items.into_iter().for_each(std::mem::forget);
 }
-/// Whether a value is an array or object that nothing else holds, which dropping it drops.
-fn owned(v: &Value<'_>) -> bool {
+/// Whether a value is an array, object or function that nothing else holds, which dropping it
+/// drops.
+pub(crate) fn owned(v: &Value<'_>) -> bool {
     match v {
         Value::Array(a) => Rc::strong_count(a) == 1,
         Value::Object(o) => Rc::strong_count(o) == 1,
+        Value::Function(f) => Rc::strong_count(f) == 1,
         _ => false,
     }
 }
@@ -740,7 +744,7 @@ thread_local! {
 
 /// Runs `drop`, a level deeper in the drops of arrays and objects; it is told whether that is
 /// past [`DROP_DEPTH`].
-fn nested_drop(drop: impl FnOnce(bool)) {
+pub(crate) fn nested_drop(drop: impl FnOnce(bool)) {
     DROPS.with(|drops| {
         let depth = drops.get();
         drops.set(depth + 1);
@@ -769,27 +773,54 @@ pub(crate) fn for_each_leaf<'v, 'a, E>(
     }
 }
 
-/// Drops values, emptying the arrays and objects that only they hold one at a time, from a
-/// list of their own, rather than each inside the drop of its parent.
-fn release<'a>(values: impl IntoIterator<Item = Value<'a>>) {
-    let mut pending: Vec<Value<'a>> = values.into_iter().filter(owned).collect();
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Array(a) => {
+/// What [`release`] empties: a value, or a frame of bindings, as the closures of a function
+/// built by tail recursion hold one another through their frames.
+pub(crate) enum Held<'a> {
+    Value(Value<'a>),
+    Frame(Env<'a>),
+}
+
+impl Held<'_> {
+    fn owned(&self) -> bool {
+        match self {
+            Held::Value(v) => owned(v),
+            Held::Frame(f) => Rc::strong_count(f) == 1,
+        }
+    }
+}
+
+/// Drops values and frames, emptying the arrays, objects, functions and frames that only they
+/// hold one at a time, from a list of their own, rather than each inside the drop of its parent.
+pub(crate) fn release<'a>(held: impl IntoIterator<Item = Held<'a>>) {
+    let mut pending: Vec<Held<'a>> = held.into_iter().filter(Held::owned).collect();
+    while let Some(next) = pending.pop() {
+        match next {
+            Held::Value(Value::Array(a)) => {
                 if let Some(mut a) = Rc::into_inner(a) {
-                    pending.extend(std::mem::take(&mut a.items).into_iter().filter(owned));
+                    let items = std::mem::take(&mut a.items);
+                    pending.extend(items.into_iter().filter(owned).map(Held::Value));
                     if let Some(lazy) = a.lazy.as_deref_mut() {
-                        pending.extend(lazy.take().into_iter().filter(owned));
+                        pending.extend(lazy.take().into_iter().filter(owned).map(Held::Value));
                     }
                 }
             }
-            Value::Object(o) => {
+            Held::Value(Value::Object(o)) => {
                 if let Some(mut o) = Rc::into_inner(o) {
                     let fields = std::mem::take(o.map.get_mut()).into_values();
-                    pending.extend(fields.filter(owned));
+                    pending.extend(fields.filter(owned).map(Held::Value));
                 }
             }
-            _ => {}
+            Held::Value(Value::Function(f)) => {
+                if let Some(mut f) = Rc::into_inner(f) {
+                    f.take_held(&mut pending);
+                }
+            }
+            Held::Frame(frame) => {
+                if let Some(mut frame) = Rc::into_inner(frame) {
+                    frame.take_held(&mut pending);
+                }
+            }
+            Held::Value(_) => {}
         }
     }
 }
@@ -859,6 +890,53 @@ impl<'a> Function<'a> {
 
     pub fn is_thunk(&self) -> bool {
         matches!(self, Function::Lambda(l) if l.def.thunk)
+    }
+
+    /// Moves what the function holds alone to `pending`, for [`release`]. A frame cannot be
+    /// moved out, so the list takes another reference to one only the function holds, and the
+    /// function's own is then dropped with no drop of the frame.
+    fn take_held(&mut self, pending: &mut Vec<Held<'a>>) {
+        let env = match self {
+            Function::Lambda(l) => {
+                let input = std::mem::take(&mut l.input);
+                if owned(&input) {
+                    pending.push(Held::Value(input));
+                }
+                &l.env
+            }
+            Function::Transform { env, .. } => env,
+            Function::Partial { args, .. } => {
+                let args = std::mem::take(args).into_iter().flatten();
+                pending.extend(args.filter(owned).map(Held::Value));
+                return;
+            }
+            _ => return,
+        };
+        if Rc::strong_count(env) == 1 {
+            pending.push(Held::Frame(env.clone()));
+        }
+    }
+}
+
+// A function built by tail recursion can hold a long chain of others, through the arguments of
+// a partial application or the frame of a closure (0.38 #14). A function counts in the depth of
+// the drops the values it holds, and its frame counts its own (`Frame`'s drop).
+impl Drop for Function<'_> {
+    fn drop(&mut self) {
+        let held: Vec<Value<'_>> = match self {
+            Function::Lambda(l) if owned(&l.input) => vec![std::mem::take(&mut l.input)],
+            Function::Partial { args, .. } if args.iter().flatten().any(owned) => {
+                std::mem::take(args).into_iter().flatten().collect()
+            }
+            _ => return,
+        };
+        nested_drop(|deep| {
+            if deep {
+                release(held.into_iter().map(Held::Value));
+            } else {
+                drop(held);
+            }
+        });
     }
 }
 

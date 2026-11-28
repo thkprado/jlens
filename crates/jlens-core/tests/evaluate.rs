@@ -2359,6 +2359,23 @@ fn a_missing_replacement_removes_what_the_pattern_finds() {
     }
 }
 
+/// A matcher function whose match starts past the string, as jsonata-js reads it: the rest of
+/// the string is empty, where adding the match's length to `usize::MAX` wrapped to its start,
+/// and gave `"helloXhello"` (0.38 #14).
+#[test]
+fn a_match_past_the_string_leaves_nothing_after_it() {
+    for (start, expected) in [("1e30", "helloX"), ("5", "helloX"), ("2", "heXlo")] {
+        let source = format!(
+            "$replace('hello', function($s) {{ {{'match': 'a', 'start': {start}, 'end': {start},              'groups': [], 'next': function() {{ $undef }}}} }}, 'X')"
+        );
+        assert_eq!(
+            eval(&source, json!(null)),
+            Some(json!(expected)),
+            "{source}"
+        );
+    }
+}
+
 /// Past the items compared one by one, each kind of value keeps what `=` tells apart: functions
 /// by identity, numbers by value, whatever the order of an object's fields.
 #[test]

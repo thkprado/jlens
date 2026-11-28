@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+use jlens_core::audit::AuditOptions;
 use jlens_core::input::{Sink, Source, Sources};
 use jlens_core::output::{Builder, Member};
 use jlens_core::reads::{Read, Reads};
@@ -2759,4 +2760,112 @@ fn a_long_disjunction_compiles() {
         .unwrap()
         .evaluate(None, &Bindings::new());
     assert_eq!(result.unwrap(), Some(json!("k4")));
+}
+
+/// Closures and partial applications chained by a tail-recursive function, 100,000 deep, and the
+/// audit of a recursion as deep as the evaluation allows, are dropped and serialized with no
+/// stack overflow (0.38 #14): the drop of a function and of a frame count in the depth of the
+/// drops, as those of arrays and objects do, and an audit tree nests at most `MAX_TREE_DEPTH`
+/// levels.
+#[test]
+fn deep_chains_of_functions_and_audits_drop_cleanly() {
+    let run = || {
+        let closures = "$f := function($n, $g) { $n = 0 ? $g : $f($n - 1, function() { $g() }) }";
+        let partials = "$p := function($n, $acc) { $n = 0 ? $acc : $p($n - 1, $pad(?, $acc)) }";
+        let cases = [
+            // The chain is the result, dropped by the caller.
+            ("$f(100000, function() { 1 })", None),
+            ("$p(100000, 'a')", None),
+            // The chain is dropped by the evaluation.
+            ("$count([$f(100000, function() { 1 })])", Some(json!(1))),
+            ("$count([$p(100000, 'a')])", Some(json!(1))),
+            ("$f(1000, function() { 1 })()", Some(json!(1))),
+            (
+                "($c := $f(100000, function() { 1 }); [$c, $c, {'c': $c}] ~> $count)",
+                Some(json!(3)),
+            ),
+        ];
+        for (source, expected) in cases {
+            let source = format!("({closures}; {partials}; {source})");
+            let expr = Expression::compile(&source).unwrap();
+            let result = expr.evaluate(None, &Bindings::new()).unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(result, Some(expected), "{source}");
+            }
+        }
+        // A recursion that is not a tail call records a node for each level, and more in a full
+        // audit, which reaches `max_nodes` sooner.
+        for (audit, calls) in [
+            (AuditOptions::decisions(), 10_000),
+            (AuditOptions::full(), 1_000),
+        ] {
+            let source = format!("($f := function($n) {{ $n ? $f($n - 1) + 1 : 0 }}; $f({calls}))");
+            let expr = Expression::compile(&source).unwrap();
+            let (result, tree) =
+                expr.evaluate_audited(None, &Bindings::new(), &Options::new(), &audit);
+            assert_eq!(result.unwrap(), Some(json!(calls)));
+            assert!(tree.truncated);
+            let mut deepest = 0;
+            let mut nodes = vec![(tree.root.as_ref().unwrap(), 1)];
+            while let Some((node, depth)) = nodes.pop() {
+                deepest = deepest.max(depth);
+                nodes.extend(node.children.iter().map(|c| (c, depth + 1)));
+            }
+            assert_eq!(
+                deepest,
+                jlens_core::audit::MAX_TREE_DEPTH,
+                "{:?}",
+                audit.level
+            );
+            let text = serde_json::to_string(&tree).unwrap();
+            let value = serde_json::to_value(&tree).unwrap();
+            assert_eq!(value.to_string(), text);
+            drop((
+                tree.clone(),
+                format!("{tree:?}"),
+                jlens_core::audit::explain(&tree),
+            ));
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// An array of a hundred items whose level fails to read.
+struct Broken;
+
+/// The input of [`Broken`]: its array.
+struct BrokenRoot(Rc<Broken>);
+
+impl<'j> Sources<'j> for Broken {
+    fn read(&self, _: u32, _: &mut Sink<'_, 'j>) -> Result<(), String> {
+        Err("the level is gone".into())
+    }
+
+    fn length(&self, _: u32) -> Option<usize> {
+        Some(100)
+    }
+}
+
+impl<'j> Source<'j> for BrokenRoot {
+    fn read(&self, sink: &mut Sink<'_, 'j>) -> Result<(), String> {
+        sink.array_of(&self.0, 0);
+        Ok(())
+    }
+}
+
+/// Items picked from a level that fails to read give its error, not a panic: past sixteen, too
+/// many for its length to read alone, they read the level, which left no items (0.38 #14).
+#[test]
+fn items_picked_from_a_failed_level_give_its_error() {
+    let input = BrokenRoot(Rc::new(Broken));
+    for source in ["$[[0..19]]", "$[0]", "$count($[[0..50]])"] {
+        let expr = Expression::compile(source).unwrap();
+        let result = expr.evaluate_source(&input, &Bindings::new(), &Options::new());
+        assert_eq!(result.unwrap_err().code(), "U1004", "{source}");
+    }
 }

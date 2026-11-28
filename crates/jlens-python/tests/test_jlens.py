@@ -233,6 +233,18 @@ def test_deep_values_fail_cleanly():
     with pytest.raises(ValueError):
         Expression("$").evaluate(None, {"deep": deep})
     assert Expression("$").evaluate(deep_list(900)) == deep_list(900)
+    # Closures chained by a tail-recursive function are dropped without recursion, and the
+    # audit of a deep recursion nests at most 250 levels (0.38 #14).
+    closures = "$f := function($n, $g) { $n = 0 ? $g : $f($n - 1, function() { $g() }) }"
+    assert Expression(f"({closures}; $count([$f(100000, function() {{ 1 }})]))").evaluate() == 1
+    recursion = Expression("($f := function($n) { $n ? $f($n - 1) + 1 : 0 }; $f(10000))")
+    audited = recursion.evaluate_with_audit()
+    assert (audited["result"], audited["audit"]["truncated"]) == (10000, True)
+    levels, level = 0, [audited["audit"]["root"]]
+    while level:
+        levels += 1
+        level = [child for node in level for child in node.get("children", [])]
+    assert levels == 250
 
 
 def test_input_is_not_modified():

@@ -193,6 +193,12 @@ pub enum AuditLevel {
     Full,
 }
 
+/// The levels an [`AuditTree`] nests at most, its root included: a node that would make it
+/// deeper, as in the audit of a deep recursion, is dropped as one past
+/// [`CaptureLimits::max_nodes`] is, its recorded descendants going to its parent, and
+/// `truncated` is set. Each level of the tree is two of its JSON form.
+pub const MAX_TREE_DEPTH: usize = 250;
+
 /// Bounds on what an audit captures, so that large inputs produce bounded audits.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -260,7 +266,8 @@ pub struct AuditTree {
     pub root: Option<AuditNode>,
     /// Number of recorded nodes.
     pub node_count: usize,
-    /// Whether nodes were dropped because of [`CaptureLimits::max_nodes`].
+    /// Whether nodes were dropped because of [`CaptureLimits::max_nodes`] or
+    /// [`MAX_TREE_DEPTH`].
     pub truncated: bool,
 }
 

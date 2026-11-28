@@ -629,7 +629,8 @@ pub(super) fn replace<'a>(
             },
         }
         let matched_len = field(&matches, "match").as_str().map_or(0, utf16_len);
-        position = start + matched_len;
+        // A matcher may give a `start` past the string, read as `usize::MAX` (0.38 #14).
+        position = start.saturating_add(matched_len);
         count += 1.0;
         matches = evaluate_matcher(ev, &field(&matches, "next"), Value::Undefined, call, true)?;
     }

@@ -227,6 +227,11 @@ export const cases = [
     equal(value("ok", failing), 1, "a failing field not read");
     throws(() => value("bad", failing), (e) => ok(e === boom, "the field's exception"));
     throws(() => value("$keys($)", failing), (e) => ok(e === boom, "the whole object"));
+    // Twenty items picked, too many to read alone, read the level, which fails (0.38 #14: the
+    // module trapped).
+    const items = Array.from({ length: 100 }, (_, i) => i);
+    Object.defineProperty(items, 50, { get() { throw boom; } });
+    throws(() => value("$[[0..19]]", items), (e) => ok(e === boom, "items picked"));
     const cyclic = { a: { b: 1 } };
     cyclic.a.up = cyclic;
     equal(value("a.b", cyclic), 1, "a cycle not read");
@@ -435,6 +440,19 @@ export const cases = [
     throws(() => new j.Expression(`(${build}; $build(100000, 1))`).evaluate(), (e) => equal(e.code, "U1001"));
     equal(new j.Expression(`(${build}; $count([$build(100000, 1)]))`).evaluate(), 1, "dropped");
     equal(new j.Expression(`(${build}; $build(1000, 1) = $build(1000, 1))`).evaluate(), true, "1,000 levels");
+    // Closures and partial applications chained by a tail-recursive function are dropped
+    // without recursion, and an audit tree nests at most 250 levels (0.38 #14): 10,000 closures
+    // overflowed the stack.
+    const closures = "$f := function($n, $g) { $n = 0 ? $g : $f($n - 1, function() { $g() }) }";
+    equal(new j.Expression(`(${closures}; $count([$f(100000, function() { 1 })]))`).evaluate(), 1, "closures");
+    const partials = "$p := function($n, $acc) { $n = 0 ? $acc : $p($n - 1, $pad(?, $acc)) }";
+    equal(new j.Expression(`(${partials}; $count([$p(100000, 'a')]))`).evaluate(), 1, "partials");
+    const recursion = new j.Expression("($f := function($n) { $n ? $f($n - 1) + 1 : 0 }; $f(150))");
+    const audited = recursion.evaluateWithAudit(undefined, null, { level: "full" });
+    equal([audited.result, audited.audit.truncated], [150, true], "a deep audit");
+    let levels = 0;
+    for (let level = [audited.audit.root]; level.length; level = level.flatMap((n) => n.children ?? [])) levels++;
+    equal(levels, 250, "the audit's levels");
     // JSON text is read up to 1,000 levels deep, past serde_json's 128, and fails beyond them,
     // on WebAssembly's fixed stack too (0.36 #23); a level of more than 16 values comes as text.
     const text = (n) => "[".repeat(n) + "1" + "]".repeat(n);

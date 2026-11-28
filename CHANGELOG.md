@@ -6,6 +6,22 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A chain of closures or partial applications built by a tail-recursive function
+  (`$f($n - 1, function() { $g() })`, `$pad(?, $acc)`) no longer overflows the stack when it is
+  dropped: 400,000 of them aborted the CLI, and 10,000 the WebAssembly module. Functions and the
+  frames of their closures are dropped without recursion past a hundred levels, as arrays and
+  objects are.
+- The audit of a deep recursion no longer overflows the stack when it is dropped or serialized,
+  in Rust and in the packages: a tree nests at most 250 levels (`audit::MAX_TREE_DEPTH`), the
+  nodes that would make it deeper dropped as those past `max_nodes` are, and `truncated` set.
+- Items picked from an array of the input whose level fails to read (twenty or more, past
+  those read alone) give the read's error, not a panic: in WebAssembly, a getter that threw
+  trapped the module.
+- `$replace` with a function whose match starts past the string replaces as jsonata-js does
+  (`"helloX"`); a `start` of `1e30` wrapped around and gave `"helloXhello"`.
+
 ## [0.37.0]
 
 What adopters need before they evaluate. jlens reads template strings (`«Hello {name}!»`), the

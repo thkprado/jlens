@@ -4,7 +4,7 @@ use web_time::Instant;
 
 use super::{
     AuditError, AuditHeader, AuditLevel, AuditNode, AuditOptions, AuditTree, Branch, EvalInfo,
-    FilterAudit, Outcome, OutcomeKind, Tracer, ValueRef, describe, fnv1a, snippet,
+    FilterAudit, MAX_TREE_DEPTH, Outcome, OutcomeKind, Tracer, ValueRef, describe, fnv1a, snippet,
 };
 use crate::ast::{BinaryOp, Node, NodeKind};
 
@@ -34,6 +34,8 @@ struct Frame {
     node: AuditNode,
     suppressed: bool,
     decision: bool,
+    /// The levels of the node's recorded descendants, at most [`MAX_TREE_DEPTH`] - 1.
+    below: usize,
 }
 
 impl AuditCollector {
@@ -88,10 +90,13 @@ impl AuditCollector {
         self.stack.last_mut().map(|f| &mut f.node)
     }
 
-    /// Adds a finished node to its parent, or makes it the root.
-    fn attach(&mut self, node: AuditNode) {
+    /// Adds a finished node, with `below` levels under it, to its parent, or makes it the root.
+    fn attach(&mut self, node: AuditNode, below: usize) {
         match self.stack.last_mut() {
-            Some(parent) => parent.node.children.push(node),
+            Some(parent) => {
+                parent.node.children.push(node);
+                parent.below = parent.below.max(below + 1);
+            }
             None => self.root = Some(node),
         }
     }
@@ -161,6 +166,7 @@ impl Tracer for AuditCollector {
             },
             suppressed,
             decision: is_decision(node) || annotation.is_some(),
+            below: 0,
         });
     }
 
@@ -201,19 +207,25 @@ impl Tracer for AuditCollector {
                     || !frame.node.filters.is_empty()
             }
         };
-        // Keep one slot for the root, which is always recorded. A node dropped for the limit is
-        // collapsed like one not recorded, so its recorded descendants stay in the tree.
-        let dropped = record && !is_root && self.node_count + 1 >= limits.max_nodes;
+        // Keep one slot for the root, which is always recorded. A node dropped for a limit is
+        // collapsed like one not recorded, so its recorded descendants stay in the tree. One that
+        // would put the root more than `MAX_TREE_DEPTH` levels above its lowest descendant is
+        // dropped too: code walks the tree by recursion, serializing it, dropping it and
+        // converting it in each package (0.38 #14).
+        let dropped = record
+            && !is_root
+            && (self.node_count + 1 >= limits.max_nodes || frame.below + 2 > MAX_TREE_DEPTH);
         if dropped {
             self.truncated = true;
         }
         if record && !dropped {
             self.node_count += 1;
-            self.attach(frame.node);
+            self.attach(frame.node, frame.below);
         } else if let Some(parent) = self.stack.last_mut() {
             // Collapse: the parent adopts this node's recorded descendants and filters.
             parent.node.children.append(&mut frame.node.children);
             parent.node.filters.append(&mut frame.node.filters);
+            parent.below = parent.below.max(frame.below);
         }
     }
 

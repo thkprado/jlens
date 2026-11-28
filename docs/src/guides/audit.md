@@ -115,6 +115,11 @@ Audits of large documents stay bounded. `CaptureLimits` sets:
 | `max_nodes` | 10,000 | Recorded nodes, the root included; past it, a node is dropped, its recorded descendants and filters going to its parent, and `truncated` is set. A cut tree holds `node_count` nodes, all reached from the root |
 | `max_source` | 200 | Characters of source text kept per node |
 
+Whatever the limits, a tree nests at most `MAX_TREE_DEPTH` (250) levels, the root included, so
+that code walking it by recursion, its serialization and the packages' conversions among it,
+stays within the stack. In the audit of a deep recursion, a node that would make it deeper is
+dropped as one past `max_nodes` is, and `truncated` is set: the deepest levels are kept.
+
 ## Event logs and custom tracers
 
 Auditing is built on a lower-level interface, the `Tracer` trait. The evaluator calls a

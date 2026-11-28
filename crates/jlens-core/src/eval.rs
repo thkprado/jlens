@@ -24,8 +24,8 @@ use crate::output::Output;
 use crate::regex::{self, Pattern, Patterns, Regex};
 use crate::signature::Signature;
 use crate::value::{
-    self, CONS, Function, KEEP_SINGLETON, Lambda, Map, OUTER_WRAPPER, Object, SEQUENCE, Shared,
-    TUPLE_STREAM, Text, Value,
+    self, CONS, Function, Held, KEEP_SINGLETON, Lambda, Map, OUTER_WRAPPER, Object, SEQUENCE,
+    Shared, TUPLE_STREAM, Text, Value,
 };
 
 /// The variables a frame holds in a list; one more moves them to a table.
@@ -210,6 +210,72 @@ pub(crate) struct Frame<'a> {
 
 /// A shared reference to a [`Frame`].
 pub(crate) type Env<'a> = Rc<Frame<'a>>;
+
+impl<'a> Frame<'a> {
+    /// Whether the frame holds alone a value or a frame, which dropping it drops.
+    fn holds_owned(&mut self) -> bool {
+        let vars = match self.vars.get_mut() {
+            Vars::Empty => false,
+            Vars::Call(function, values) => {
+                Rc::strong_count(function) == 1 || values.iter().any(value::owned)
+            }
+            Vars::One(_, value) => value::owned(value),
+            Vars::Few(vars) => vars.iter().any(|(_, v)| value::owned(v)),
+            Vars::Many(vars) => vars.values().any(value::owned),
+        };
+        vars || value::owned(&self.input)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|p| Rc::strong_count(p) == 1)
+    }
+
+    /// Moves the frame's bindings, input and parent to `pending`, those only it holds, for
+    /// [`value::release`].
+    pub(crate) fn take_held(&mut self, pending: &mut Vec<Held<'a>>) {
+        let mut push = |v: Value<'a>| {
+            if value::owned(&v) {
+                pending.push(Held::Value(v));
+            }
+        };
+        match std::mem::replace(self.vars.get_mut(), Vars::Empty) {
+            Vars::Empty => {}
+            Vars::Call(function, values) => {
+                push(Value::Function(function));
+                values.into_iter().for_each(&mut push);
+            }
+            Vars::One(_, value) => push(value),
+            Vars::Few(vars) => vars.into_iter().for_each(|(_, v)| push(v)),
+            Vars::Many(vars) => vars.into_values().for_each(&mut push),
+        }
+        push(std::mem::take(&mut self.input));
+        if let Some(parent) = self.parent.take()
+            && Rc::strong_count(&parent) == 1
+        {
+            pending.push(Held::Frame(parent));
+        }
+    }
+}
+
+// The frames of closures built by tail recursion hold one another, through the closures they
+// bind and their parents (0.38 #14): a frame counts in the depth of the drops of arrays and
+// objects (`value::nested_drop`), and past it, what it holds is released from a list.
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        if !self.holds_owned() {
+            return;
+        }
+        let mut held = Vec::new();
+        self.take_held(&mut held);
+        value::nested_drop(|deep| {
+            if deep {
+                value::release(held);
+            } else {
+                drop(held);
+            }
+        });
+    }
+}
 
 impl<'a> Frame<'a> {
     fn new(parent: Option<&Env<'a>>) -> Env<'a> {
