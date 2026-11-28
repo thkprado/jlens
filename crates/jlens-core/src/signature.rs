@@ -171,19 +171,26 @@ impl Param {
     /// The argument-type symbols this parameter accepts, `m` standing for a missing argument:
     /// the set of [`Param::pattern`].
     pub fn symbols(&self) -> &str {
-        split_pattern(&self.pattern).0
+        self.piece().0
     }
 
     /// How many arguments this parameter takes.
     pub fn repeat(&self) -> Repeat {
-        let quantifier = split_pattern(&self.pattern).1;
-        if quantifier.contains('+') {
+        self.piece().1
+    }
+
+    /// The symbols and the repetition, from one pass over the pattern: a signature is checked
+    /// at every call of a function that has one.
+    fn piece(&self) -> (&str, Repeat) {
+        let (set, quantifier) = split_pattern(&self.pattern);
+        let repeat = if quantifier.contains('+') {
             Repeat::OneOrMore
         } else if quantifier.contains('?') {
             Repeat::Optional
         } else {
             Repeat::One
-        }
+        };
+        (set, repeat)
     }
 }
 
@@ -367,11 +374,7 @@ impl Signature {
         context: &Value<'a>,
     ) -> Result<Vec<Value<'a>>> {
         let symbols: Vec<char> = args.iter().map(Value::signature_symbol).collect();
-        let pieces: Vec<(&str, Repeat)> = self
-            .params
-            .iter()
-            .map(|p| (p.symbols(), p.repeat()))
-            .collect();
+        let pieces: Vec<(&str, Repeat)> = self.params.iter().map(Param::piece).collect();
         let matched = match_arguments(
             &pieces,
             symbols.len(),
