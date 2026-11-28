@@ -132,59 +132,217 @@ impl Signature {
     }
 }
 
-/// One parameter pattern as a set of accepted symbols and a repetition range.
-struct Piece<'a> {
-    set: &'a str,
-    min: usize,
-    max: usize,
+/// How many arguments a [`Param`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    /// Exactly one.
+    One,
+    /// None or one (`?`, or `-`, where the context value stands for a missing argument).
+    Optional,
+    /// One or more (`+`).
+    OneOrMore,
 }
 
-fn piece(pattern: &str) -> Piece<'_> {
-    let (set, quantifier) = match pattern.strip_prefix('[') {
+impl Repeat {
+    fn min(self) -> usize {
+        usize::from(self != Repeat::Optional)
+    }
+
+    fn max(self) -> usize {
+        match self {
+            Repeat::OneOrMore => usize::MAX,
+            _ => 1,
+        }
+    }
+}
+
+/// The set of symbols of a parameter pattern (`[sm]?` gives `sm`) and its quantifier (`?`).
+fn split_pattern(pattern: &str) -> (&str, &str) {
+    match pattern.strip_prefix('[') {
         Some(rest) => {
             let close = rest.find(']').unwrap_or(rest.len());
             (&rest[..close], &rest[(close + 1).min(rest.len())..])
         }
         None => pattern.split_at(pattern.len().min(1)),
-    };
-    let (min, max) = if quantifier.contains('+') {
-        (1, usize::MAX)
-    } else if quantifier.contains('?') {
-        (0, 1)
-    } else {
-        (1, 1)
-    };
-    Piece { set, min, max }
+    }
 }
 
-/// Greedy backtracking match of `pieces` against `symbols` from `pos`, recording the range
-/// each piece consumed. Equivalent to the regular expression jsonata-js builds.
-fn match_pieces(
-    pieces: &[Piece],
-    symbols: &[char],
-    pos: usize,
-    spans: &mut [(usize, usize)],
-    anchored: bool,
-) -> bool {
-    let Some((p, rest)) = pieces.split_first() else {
-        return !anchored || pos == symbols.len();
-    };
-    let mut n = 0;
-    while n < p.max && pos + n < symbols.len() && p.set.contains(symbols[pos + n]) {
-        n += 1;
+impl Param {
+    /// The argument-type symbols this parameter accepts, `m` standing for a missing argument:
+    /// the set of [`Param::pattern`].
+    pub fn symbols(&self) -> &str {
+        split_pattern(&self.pattern).0
     }
-    loop {
-        if n < p.min {
-            return false;
+
+    /// How many arguments this parameter takes.
+    pub fn repeat(&self) -> Repeat {
+        let quantifier = split_pattern(&self.pattern).1;
+        if quantifier.contains('+') {
+            Repeat::OneOrMore
+        } else if quantifier.contains('?') {
+            Repeat::Optional
+        } else {
+            Repeat::One
         }
-        spans[0] = (pos, pos + n);
-        if match_pieces(rest, symbols, pos + n, &mut spans[1..], anchored) {
-            return true;
+    }
+}
+
+/// Matches `args` arguments against `params` as jsonata-js matches the regular expression it
+/// builds from a signature: each parameter takes as many arguments as it can while the
+/// following ones still match. `repeat` says how many arguments a parameter takes, and
+/// `accepts(param, index)` whether it accepts the argument at `index`.
+///
+/// Returns the range of arguments each parameter takes or, when the arguments do not match,
+/// the index jsonata-js reports: where the longest run of parameters that match from the first
+/// argument ends.
+///
+/// The match takes time in `params × args`, where a backtracking one can take exponential time
+/// (twenty `n+` against forty arguments), and it does not recurse.
+pub fn match_arguments<P>(
+    params: &[P],
+    args: usize,
+    repeat: impl Fn(&P) -> Repeat,
+    accepts: impl Fn(&P, usize) -> bool,
+) -> std::result::Result<Vec<(usize, usize)>, usize> {
+    // Most calls match with each parameter taking every argument it accepts, the first path a
+    // backtracking match tries.
+    let mut spans = Vec::with_capacity(params.len());
+    let mut pos = 0;
+    for p in params {
+        let r = repeat(p);
+        let start = pos;
+        while pos - start < r.max() && pos < args && accepts(p, pos) {
+            pos += 1;
         }
-        if n == 0 {
-            return false;
+        if pos - start < r.min() {
+            break;
         }
-        n -= 1;
+        spans.push((start, pos));
+    }
+    if spans.len() == params.len() && pos == args {
+        return Ok(spans);
+    }
+    let mut table = Table::new(params.len(), args);
+    if table.fill(params, &repeat, &accepts, true) {
+        return table.spans(params, &repeat, &accepts).ok_or(0);
+    }
+    // The longest run of parameters that match from the first argument, found forward: the
+    // positions where the parameters so far can end.
+    let mut reach = vec![false; args + 1];
+    reach[0] = true;
+    let mut matched = 0;
+    for p in params {
+        let r = repeat(p);
+        let mut next: Vec<bool> = reach
+            .iter()
+            .map(|&r0| r0 && r == Repeat::Optional)
+            .collect();
+        // Whether a run of accepted arguments that started at a reached position ends at `q`.
+        let mut run = false;
+        for q in 1..=args {
+            let ok = accepts(p, q - 1);
+            let one = ok && reach[q - 1];
+            run = ok && (run || reach[q - 1]);
+            if one || (r == Repeat::OneOrMore && run) {
+                next[q] = true;
+            }
+        }
+        if !next.contains(&true) {
+            break;
+        }
+        reach = next;
+        matched += 1;
+    }
+    if matched == 0 {
+        return Err(0);
+    }
+    let prefix = &params[..matched];
+    let mut table = Table::new(prefix.len(), args);
+    table.fill(prefix, &repeat, &accepts, false);
+    let spans = table.spans(prefix, &repeat, &accepts).unwrap_or_default();
+    Err(spans.last().map_or(0, |span| span.1))
+}
+
+/// Whether the parameters from `i` on match the arguments from `pos` on, a bit for each pair.
+struct Table {
+    width: usize,
+    args: usize,
+    bits: Vec<u64>,
+}
+
+impl Table {
+    fn new(params: usize, args: usize) -> Self {
+        let width = args + 1;
+        Table {
+            width,
+            args,
+            bits: vec![0; ((params + 1) * width).div_ceil(64)],
+        }
+    }
+
+    fn get(&self, i: usize, pos: usize) -> bool {
+        let bit = i * self.width + pos;
+        self.bits[bit / 64] & (1 << (bit % 64)) != 0
+    }
+
+    fn set(&mut self, i: usize, pos: usize) {
+        let bit = i * self.width + pos;
+        self.bits[bit / 64] |= 1 << (bit % 64);
+    }
+
+    /// Fills the table from the last parameter back; `anchored`, the match must take every
+    /// argument. Returns whether all the parameters match from the first argument.
+    fn fill<P>(
+        &mut self,
+        params: &[P],
+        repeat: &impl Fn(&P) -> Repeat,
+        accepts: &impl Fn(&P, usize) -> bool,
+        anchored: bool,
+    ) -> bool {
+        let args = self.args;
+        for pos in 0..=args {
+            if !anchored || pos == args {
+                self.set(params.len(), pos);
+            }
+        }
+        for (i, p) in params.iter().enumerate().rev() {
+            let r = repeat(p);
+            // Whether this parameter can take one or more arguments from `pos + 1` on.
+            let mut more = false;
+            for pos in (0..=args).rev() {
+                let take = pos < args
+                    && accepts(p, pos)
+                    && (self.get(i + 1, pos + 1) || (r == Repeat::OneOrMore && more));
+                more = take;
+                if take || (r == Repeat::Optional && self.get(i + 1, pos)) {
+                    self.set(i, pos);
+                }
+            }
+        }
+        self.get(0, 0)
+    }
+
+    /// The ranges of the greedy match the filled table allows: each parameter takes as many
+    /// arguments as it can while the following ones still match.
+    fn spans<P>(
+        &self,
+        params: &[P],
+        repeat: &impl Fn(&P) -> Repeat,
+        accepts: &impl Fn(&P, usize) -> bool,
+    ) -> Option<Vec<(usize, usize)>> {
+        let mut spans = Vec::with_capacity(params.len());
+        let mut pos = 0;
+        for (i, p) in params.iter().enumerate() {
+            let r = repeat(p);
+            let mut run = 0;
+            while run < r.max() && pos + run < self.args && accepts(p, pos + run) {
+                run += 1;
+            }
+            let n = (r.min()..=run).rev().find(|&n| self.get(i + 1, pos + n))?;
+            spans.push((pos, pos + n));
+            pos += n;
+        }
+        Some(spans)
     }
 }
 
@@ -209,24 +367,27 @@ impl Signature {
         context: &Value<'a>,
     ) -> Result<Vec<Value<'a>>> {
         let symbols: Vec<char> = args.iter().map(Value::signature_symbol).collect();
-        let pieces: Vec<Piece> = self.params.iter().map(|p| piece(&p.pattern)).collect();
-        let mut spans = vec![(0, 0); pieces.len()];
-        if !match_pieces(&pieces, &symbols, 0, &mut spans, true) {
-            // Find the first parameter that does not match.
-            let mut good_to = 0;
-            for index in 0..pieces.len() {
-                let mut partial = vec![(0, 0); index + 1];
-                if !match_pieces(&pieces[..=index], &symbols, 0, &mut partial, false) {
-                    break;
+        let pieces: Vec<(&str, Repeat)> = self
+            .params
+            .iter()
+            .map(|p| (p.symbols(), p.repeat()))
+            .collect();
+        let matched = match_arguments(
+            &pieces,
+            symbols.len(),
+            |p| p.1,
+            |p, index| p.0.contains(symbols[index]),
+        );
+        let spans = match matched {
+            Ok(spans) => spans,
+            Err(good_to) => {
+                let mut err = Error::new("T0410").with("index", good_to + 1);
+                if let Some(v) = args.get(good_to).and_then(Value::to_json_detail) {
+                    err = err.with("value", v);
                 }
-                good_to = partial[index].1;
+                return Err(err);
             }
-            let mut err = Error::new("T0410").with("index", good_to + 1);
-            if let Some(v) = args.get(good_to).and_then(Value::to_json_detail) {
-                err = err.with("value", v);
-            }
-            return Err(err);
-        }
+        };
 
         let mut validated = Vec::with_capacity(args.len());
         let mut arg_index = 0;
@@ -234,7 +395,10 @@ impl Signature {
             let matched = &symbols[start..end];
             if matched.is_empty() {
                 if let (true, Some(pattern)) = (param.context, &param.context_pattern) {
-                    if piece(pattern).set.contains(context.signature_symbol()) {
+                    if split_pattern(pattern)
+                        .0
+                        .contains(context.signature_symbol())
+                    {
                         validated.push(context.clone());
                     } else {
                         let mut err = Error::new("T0411").with("index", arg_index + 1);
@@ -355,6 +519,108 @@ mod tests {
                 ("f", "f", false, Some("n:n")),
             ]
         );
+    }
+
+    /// The backtracking match jlens used up to 0.37, a regular expression's: the reference.
+    fn backtrack(
+        pieces: &[(&str, Repeat)],
+        symbols: &[char],
+        pos: usize,
+        spans: &mut [(usize, usize)],
+        anchored: bool,
+    ) -> bool {
+        let Some(((set, r), rest)) = pieces.split_first() else {
+            return !anchored || pos == symbols.len();
+        };
+        let mut n = 0;
+        while n < r.max() && pos + n < symbols.len() && set.contains(symbols[pos + n]) {
+            n += 1;
+        }
+        loop {
+            if n < r.min() {
+                return false;
+            }
+            spans[0] = (pos, pos + n);
+            if backtrack(rest, symbols, pos + n, &mut spans[1..], anchored) {
+                return true;
+            }
+            if n == 0 {
+                return false;
+            }
+            n -= 1;
+        }
+    }
+
+    fn reference(
+        pieces: &[(&str, Repeat)],
+        symbols: &[char],
+    ) -> Result<Vec<(usize, usize)>, usize> {
+        let mut spans = vec![(0, 0); pieces.len()];
+        if backtrack(pieces, symbols, 0, &mut spans, true) {
+            return Ok(spans);
+        }
+        let mut good_to = 0;
+        for index in 0..pieces.len() {
+            let mut partial = vec![(0, 0); index + 1];
+            if !backtrack(&pieces[..=index], symbols, 0, &mut partial, false) {
+                break;
+            }
+            good_to = partial[index].1;
+        }
+        Err(good_to)
+    }
+
+    /// Every signature of up to four parameters over two symbols against every list of up to
+    /// four arguments over three: the same ranges and the same failing index as backtracking.
+    #[test]
+    fn matches_as_backtracking_does() {
+        let kinds: Vec<(&str, Repeat)> = ["a", "b", "ab"]
+            .into_iter()
+            .flat_map(|set| {
+                [Repeat::One, Repeat::Optional, Repeat::OneOrMore].map(move |r| (set, r))
+            })
+            .collect();
+        let mut signatures: Vec<Vec<(&str, Repeat)>> = vec![vec![]];
+        let mut all = signatures.clone();
+        for _ in 0..4 {
+            signatures = signatures
+                .iter()
+                .flat_map(|s| {
+                    kinds.iter().map(move |k| {
+                        let mut s = s.clone();
+                        s.push(*k);
+                        s
+                    })
+                })
+                .collect();
+            all.extend(signatures.iter().cloned());
+        }
+        let mut lists: Vec<Vec<char>> = vec![vec![]];
+        let mut args = lists.clone();
+        for _ in 0..4 {
+            lists = lists
+                .iter()
+                .flat_map(|l| {
+                    ['a', 'b', 'c'].map(|c| {
+                        let mut l = l.clone();
+                        l.push(c);
+                        l
+                    })
+                })
+                .collect();
+            args.extend(lists.iter().cloned());
+        }
+        for pieces in &all {
+            for symbols in &args {
+                let got = match_arguments(
+                    pieces,
+                    symbols.len(),
+                    |p| p.1,
+                    |p, i| p.0.contains(symbols[i]),
+                );
+                assert_eq!(got, reference(pieces, symbols), "{pieces:?} {symbols:?}");
+            }
+        }
     }
 
     #[test]

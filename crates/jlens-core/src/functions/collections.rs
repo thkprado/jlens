@@ -79,12 +79,16 @@ pub(super) fn single<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
     found.ok_or_else(|| Error::new("D3139"))
 }
 
-pub(super) fn zip<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
+pub(super) fn zip<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
     let length = a
         .iter()
         .map(|v| v.as_array().map_or(0, |arr| arr.len()))
         .min()
         .unwrap_or(0);
+    // Each tuple holds an item of each argument.
+    if length > 0 {
+        ev.check_array(a.len())?;
+    }
     let tuples = (0..length)
         .map(|i| {
             Value::array(

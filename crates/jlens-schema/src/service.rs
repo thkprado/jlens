@@ -5,7 +5,7 @@
 //! (browsers) convert at the boundary; the Wasm package does that.
 
 use jlens_core::ast::{BinaryOp, Node, NodeKind, Span};
-use jlens_core::signature::Signature;
+use jlens_core::signature::{Repeat, Signature, match_arguments};
 use jlens_core::{Ast, Diagnostic, Severity, parse_recover_as_body};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -2190,8 +2190,7 @@ fn arity(signature: &str) -> Option<(usize, Option<usize>)> {
 /// type its array items must have.
 struct Piece<'p> {
     set: &'p str,
-    min: usize,
-    max: usize,
+    repeat: Repeat,
     items: Option<char>,
 }
 
@@ -2219,69 +2218,27 @@ fn mismatch(signature: &Signature, args: &[(Span, Option<Symbols>)]) -> Option<u
         .params
         .iter()
         .map(|p| {
-            let (set, quantifier) = match p.pattern.strip_prefix('[') {
-                Some(rest) => rest.split_once(']').unwrap_or((rest, "")),
-                None => p.pattern.split_at(p.pattern.len().min(1)),
-            };
-            let (min, max) = match quantifier {
-                q if q.contains('+') => (1, usize::MAX),
-                q if q.contains('?') => (0, 1),
-                _ => (1, 1),
-            };
             let items = match (p.array, p.subtype.as_deref().and_then(|s| s.chars().next())) {
                 (true, Some(c)) if "snblo".contains(c) => Some(c),
                 _ => None,
             };
             Piece {
-                set,
-                min,
-                max,
+                set: p.symbols(),
+                repeat: p.repeat(),
                 items,
             }
         })
         .collect();
     let args: Vec<Option<&Symbols>> = args.iter().map(|(_, s)| s.as_ref()).collect();
-    if match_pieces(&pieces, &args, 0, true).is_some() {
-        return None;
-    }
     // The end of the longest run of parameters that match from the start.
-    let mut good_to = 0;
-    for index in 0..pieces.len() {
-        match match_pieces(&pieces[..=index], &args, 0, false) {
-            Some(end) => good_to = end,
-            None => break,
-        }
-    }
+    let good_to = match_arguments(
+        &pieces,
+        args.len(),
+        |p| p.repeat,
+        |p, index| p.accepts(args[index]),
+    )
+    .err()?;
     args.get(good_to).copied().flatten().map(|_| good_to)
-}
-
-/// Greedy backtracking match of `pieces` against `args` from `pos`, as jsonata-js matches its
-/// signature regular expression; returns where the match ends.
-fn match_pieces(
-    pieces: &[Piece],
-    args: &[Option<&Symbols>],
-    pos: usize,
-    anchored: bool,
-) -> Option<usize> {
-    let Some((p, rest)) = pieces.split_first() else {
-        return (!anchored || pos == args.len()).then_some(pos);
-    };
-    let mut n = 0;
-    while n < p.max && pos + n < args.len() && p.accepts(args[pos + n]) {
-        n += 1;
-    }
-    loop {
-        if n < p.min {
-            return None;
-        }
-        if let Some(end) = match_pieces(rest, args, pos + n, anchored) {
-            return Some(end);
-        }
-        if n == 0 {
-            return None;
-        }
-        n -= 1;
-    }
 }
 
 /// `a string`, `an array of numbers or strings`, `a number or null`...

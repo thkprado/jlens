@@ -999,6 +999,25 @@ fn diagnostics_report_argument_types_the_signature_rejects() {
     // The warning points at the argument.
     let d = &svc.diagnostics("$uppercase(age)")[0];
     assert_eq!((d.span.start, d.span.end), (11, 14));
+
+    // The signature is matched as the core matches it, in polynomial time (0.38 #4): twenty
+    // `n+` against forty arguments backtracked for hours.
+    let signature = format!("<{}:n>", "n+".repeat(20));
+    let svc = LanguageService::new(None)
+        .with_function(FunctionDecl::new("many", "").signature(&signature));
+    let numbers = (1..=40)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let got: Vec<(String, String)> = svc
+        .diagnostics(&format!("$many({numbers}, 'x')"))
+        .into_iter()
+        .map(|d| (d.code, d.message))
+        .collect();
+    assert_eq!(
+        got,
+        [("W0205".into(), message(41, "many", "a string", &signature))]
+    );
 }
 
 #[test]

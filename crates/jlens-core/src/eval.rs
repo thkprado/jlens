@@ -2073,7 +2073,7 @@ impl<'a> Evaluator<'_, 'a> {
                 self.check_string(l.len() + r.len())
                     .map(|()| Value::String(Text::join(l, r)))
             }
-            BinaryOp::Range => range(&lhs, &rhs).and_then(|v| self.check_size(v)),
+            BinaryOp::Range => range(&lhs, &rhs, self.limits.max_array_length),
             // The items are compared where they are: a copy of the list, for each item of a
             // predicate such as `items[code in $codes]`, took most of the time of a long list.
             BinaryOp::In => Ok(Value::Bool(
@@ -2204,9 +2204,9 @@ impl<'a> Evaluator<'_, 'a> {
 
         let mut result = Map::default();
         for (key, (data, pair_index)) in groups {
-            let data = join_group(data);
+            let data = join_group(data, self.limits.max_array_length)?;
             let (context, frame) = if reduce {
-                let mut tuple = reduce_tuple_stream(&data);
+                let mut tuple = reduce_tuple_stream(&data, self.limits.max_array_length)?;
                 let context = tuple.shift_remove("@").unwrap_or_default();
                 let tuple = Value::object(tuple);
                 (context, self.frame_from_tuple(env, &tuple))
@@ -2288,16 +2288,22 @@ impl<'a> Evaluator<'_, 'a> {
         let is_tuple = arr.is_tuple_stream();
         // jsonata-js evaluates the keys of both items at every comparison. Each item's key for
         // each term is kept on first use instead: the keys are still evaluated in the order
-        // jsonata-js first evaluates them, so the first error is the same.
-        let mut keys: Vec<Option<Value<'a>>> = vec![None; items.len() * terms.len()];
+        // jsonata-js first evaluates them, so the first error is the same. A term's keys are
+        // allocated when a comparison first reaches it: a later term breaks ties only, and
+        // `items × terms` slots up front took gigabytes for many terms.
+        let mut keys: Vec<Vec<Option<Value<'a>>>> = vec![Vec::new(); terms.len()];
         let mut swap = |&a: &usize, &b: &usize| -> Result<bool> {
             let mut comp = 0;
             for (t, term) in terms.iter().enumerate() {
                 if comp != 0 {
                     break;
                 }
+                let term_keys = &mut keys[t];
+                if term_keys.is_empty() {
+                    term_keys.resize(items.len(), None);
+                }
                 let mut key = |ev: &mut Self, i: usize| -> Result<Value<'a>> {
-                    let slot = &mut keys[i * terms.len() + t];
+                    let slot = &mut term_keys[i];
                     if let Some(k) = slot {
                         return Ok(k.clone());
                     }
@@ -3329,15 +3335,20 @@ fn comparison<'a>(lhs: &Value<'a>, rhs: &Value<'a>, op: BinaryOp) -> Result<Valu
     Ok(Value::Bool(result))
 }
 
-fn is_integer<'a>(v: &Value<'a>) -> bool {
-    matches!(v, Value::Number(n) if n.is_finite() && n.fract() == 0.0)
+/// Whether `v` is an integer the range operator can count from: within ±(2^53 − 1), beyond
+/// which a number and the next one are no longer both exact. jsonata-js counts on there, until
+/// `++` stops changing the number and the array outgrows JavaScript's limit (a `RangeError`).
+fn is_range_integer<'a>(v: &Value<'a>) -> bool {
+    const SAFE: f64 = 9_007_199_254_740_991.0;
+    matches!(v, Value::Number(n) if n.fract() == 0.0 && n.abs() <= SAFE)
 }
 
-fn range<'a>(lhs: &Value<'a>, rhs: &Value<'a>) -> Result<Value<'a>> {
-    if !lhs.is_undefined() && !is_integer(lhs) {
+/// `lhs..rhs`, whose result holds at most `max` items.
+fn range<'a>(lhs: &Value<'a>, rhs: &Value<'a>, max: usize) -> Result<Value<'a>> {
+    if !lhs.is_undefined() && !is_range_integer(lhs) {
         return Err(Error::new("T2003").with_value("value", lhs));
     }
-    if !rhs.is_undefined() && !is_integer(rhs) {
+    if !rhs.is_undefined() && !is_range_integer(rhs) {
         return Err(Error::new("T2004").with_value("value", rhs));
     }
     let (Some(l), Some(r)) = (lhs.as_number(), rhs.as_number()) else {
@@ -3349,6 +3360,9 @@ fn range<'a>(lhs: &Value<'a>, rhs: &Value<'a>) -> Result<Value<'a>> {
     let size = r - l + 1.0;
     if size > 1e7 {
         return Err(Error::new("D2014").with("value", value::json_number(size)));
+    }
+    if size > max as f64 {
+        return Err(array_too_long(max));
     }
     let (l, r) = (l as i64, r as i64);
     Ok(Value::sequence(
@@ -3388,7 +3402,7 @@ fn wildcard<'a>(input: &Value<'a>, max: usize) -> Result<Value<'a>> {
                     flatten(value, &mut items, max)?;
                     plain = true;
                 }
-                other => items.push(other.clone()),
+                other => push_within(&mut items, other.clone(), max)?,
             }
         }
     }
@@ -3454,10 +3468,11 @@ fn recurse_descendants<'a>(
     }
 }
 
-/// Merges a sequence of tuples into one, appending the values of each field.
-fn reduce_tuple_stream<'a>(stream: &Value<'a>) -> Map<'a> {
+/// Merges a sequence of tuples into one, appending the values of each field into at most `max`
+/// items.
+fn reduce_tuple_stream<'a>(stream: &Value<'a>, max: usize) -> Result<Map<'a>> {
     let Value::Array(a) = stream else {
-        return tuple_map(stream);
+        return Ok(tuple_map(stream));
     };
     let mut fields: IndexMap<Rc<str>, Vec<Value<'a>>> = IndexMap::new();
     for tuple in a.items() {
@@ -3474,20 +3489,27 @@ fn reduce_tuple_stream<'a>(stream: &Value<'a>) -> Map<'a> {
     }
     fields
         .into_iter()
-        .map(|(k, v)| (k, join_group(v)))
+        .map(|(k, v)| Ok((k, join_group(v, max)?)))
         .collect()
 }
 
 /// Joins values as successive `functions::append` calls would, without copying the sequence
 /// at each step: undefined values are skipped, a single value is kept as it is, and arrays are
-/// flattened one level.
-fn join_group<'a>(values: Vec<Value<'a>>) -> Value<'a> {
+/// flattened one level, into at most `max` items.
+fn join_group<'a>(values: Vec<Value<'a>>, max: usize) -> Result<Value<'a>> {
     let mut values: Vec<Value<'a>> = values.into_iter().filter(|v| !v.is_undefined()).collect();
-    match values.len() {
+    Ok(match values.len() {
         0 => Value::Undefined,
         1 => values.pop().unwrap_or_default(),
         _ => {
-            let mut items = Vec::with_capacity(values.len());
+            let len = values
+                .iter()
+                .map(|v| v.as_array().map_or(1, |a| a.len()))
+                .sum();
+            if len > max {
+                return Err(array_too_long(max));
+            }
+            let mut items = Vec::with_capacity(len);
             for v in values {
                 match v {
                     Value::Array(arr) => items.extend(arr.items().iter().cloned()),
@@ -3496,7 +3518,7 @@ fn join_group<'a>(values: Vec<Value<'a>>) -> Value<'a> {
             }
             Value::array(items, 0)
         }
-    }
+    })
 }
 
 /// What a transform's update stores into `object`, seen through its arrays and objects.

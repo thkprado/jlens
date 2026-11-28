@@ -1497,7 +1497,16 @@ fn size_caps_stop_huge_values() {
     );
 
     let arrays = Options::new().max_array_length(3);
-    for ok in ["[1, 2, 3]", "[[1, 2], [3, 4]]", "[1..3]"] {
+    for ok in [
+        "[1, 2, 3]",
+        "[[1, 2], [3, 4]]",
+        "[1..3]",
+        "{'a': 1, 'b': 2, 'c': 3}.*",
+        "[[1], [2, 3]]{'k': $}",
+        "[[1], [2, 3]]@$x{'k': $x}",
+        "$zip([1], [2], [3])",
+        "$zip([], [], [], [])",
+    ] {
         assert_eq!(code(ok, &arrays), None, "{ok}");
     }
     for huge in [
@@ -1507,6 +1516,11 @@ fn size_caps_stop_huge_values() {
         "($x := [1, 2]; $x.$x)",
         "($x := [1, 2]; $x@$a.$x@$b)",
         "$append([1, 2], [3, 4])",
+        // Each of these gave four items before 0.38 #4.
+        "{'a': 1, 'b': 2, 'c': 3, 'd': 4}.*",
+        "[[1, 2], [3, 4]]{'k': $}",
+        "[[1, 2], [3, 4]]@$x{'k': $count($x)}",
+        "$zip([1], [2], [3], [4])",
     ] {
         assert_eq!(code(huge, &arrays).as_deref(), Some("U1001"), "{huge}");
     }
@@ -2309,6 +2323,102 @@ fn match_offsets_count_utf16_units_from_where_the_last_match_ended() {
         assert_eq!(eval(source, json!(null)), Some(expected), "{source}");
     }
     assert_eq!(eval("/b/('𝄞b𝄞b', 100)", json!(null)), None);
+}
+
+/// The range operator counts within ±(2^53 − 1), where each number and the next are exact
+/// (0.38 #4): `[1e20..1e20]` gave `[9223372036854776000]`, and jsonata-js fails with a
+/// `RangeError`. The size limit is checked before the range is built.
+#[test]
+fn ranges_stay_within_the_safe_integers() {
+    let code = |source: &str, options: &Options| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(None, &Bindings::new(), options)
+            .err()
+            .map(|e| e.code().to_owned())
+    };
+    let none = Options::new();
+    assert_eq!(code("[1e20..1e20]", &none).as_deref(), Some("T2003"));
+    assert_eq!(code("[-1e20..1]", &none).as_deref(), Some("T2003"));
+    assert_eq!(
+        code("[1..9007199254740992]", &none).as_deref(),
+        Some("T2004")
+    );
+    assert_eq!(
+        eval("[9007199254740989..9007199254740991]", json!(null)),
+        Some(json!([
+            9007199254740989_u64,
+            9007199254740990_u64,
+            9007199254740991_u64
+        ]))
+    );
+    assert_eq!(
+        eval("[-9007199254740991..-9007199254740990]", json!(null)),
+        Some(json!([-9007199254740991_i64, -9007199254740990_i64]))
+    );
+    // Past 1e7 items, `D2014` as in jsonata-js; within it, the size limit.
+    assert_eq!(code("[1..10000001]", &none).as_deref(), Some("D2014"));
+    let ten = Options::new().max_array_length(10);
+    assert_eq!(code("[1..10]", &ten), None);
+    assert_eq!(code("[1..11]", &ten).as_deref(), Some("U1001"));
+    assert_eq!(code("[1..10000001]", &ten).as_deref(), Some("D2014"));
+}
+
+/// An order-by keeps the keys of a term once a comparison reaches it (0.38 #4): a thousand
+/// terms over a hundred thousand items took 10^8 slots up front, gigabytes, where distinct
+/// keys reach the first term only.
+#[test]
+fn an_order_by_keeps_the_keys_of_the_terms_it_reaches() {
+    let terms = vec!["-$"; 1000].join(", ");
+    assert_eq!(
+        eval(&format!("[1..100000]^({terms})[[0, -1]]"), json!(null)),
+        Some(json!([100000, 1]))
+    );
+    // Ties reach the next terms, whose keys are kept too.
+    assert_eq!(
+        eval(
+            "[{'a': 1, 'b': 2}, {'a': 0, 'b': 1}, {'a': 1, 'b': 1}]^(a, >b, c).b",
+            json!(null)
+        ),
+        Some(json!([1, 2, 1]))
+    );
+}
+
+/// A signature is matched in time polynomial in its parameters and the arguments, without
+/// recursion per parameter (0.38 #4): twenty `n+` against forty arguments took 7·10^10 steps of
+/// backtracking, and a hundred thousand `n?` overflowed the stack.
+#[test]
+fn signatures_match_in_polynomial_time() {
+    let plus = "n+".repeat(20);
+    let numbers = (1..=40)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        eval(
+            &format!("function($a, $b)<{plus}>{{[$a, $b]}}({numbers})"),
+            json!(null)
+        ),
+        Some(json!([1, 2]))
+    );
+    let err = Expression::compile(&format!("function($a)<{plus}>{{$a}}({numbers}, 'x')"))
+        .unwrap()
+        .evaluate(None, &Bindings::new())
+        .unwrap_err();
+    assert_eq!(err.code(), "T0410");
+    assert_eq!(err.detail("index"), Some(&json!(41)));
+
+    let optional = "n?".repeat(100_000);
+    assert_eq!(
+        eval(&format!("function($a)<{optional}>{{$a}}(1)"), json!(null)),
+        Some(json!(1))
+    );
+    let err = Expression::compile(&format!("function($a)<{optional}>{{$a}}(1, 'x')"))
+        .unwrap()
+        .evaluate(None, &Bindings::new())
+        .unwrap_err();
+    assert_eq!(err.code(), "T0410");
+    assert_eq!(err.detail("index"), Some(&json!(2)));
 }
 
 #[test]

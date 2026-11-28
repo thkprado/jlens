@@ -6,7 +6,28 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `signature::match_arguments` matches arguments against a signature's parameters as the
+  evaluator does, with `Param::symbols` and `Param::repeat` (a `Repeat`) for what each takes;
+  `jlens-schema`'s call diagnostics use it.
+
+### Changed
+
+- A range with an end beyond ±(2^53 − 1) fails with `T2003` or `T2004`, as an end that is not an
+  integer does: `[1e20..1e20]` gave `[9223372036854776000]`, and jsonata-js fails without a
+  code.
+
 ### Fixed
+
+- A signature is matched in time polynomial in its parameters and the arguments, without
+  recursion: twenty `n+` against forty arguments that did not match backtracked for hours, and
+  a hundred thousand `n?` overflowed the stack. The language service's call diagnostics had
+  the same backtracking.
+- The items of a group-by's groups, those of `*` over an object and `$zip`'s tuples count
+  against `max_array_length`, which they could pass; a range checks it before it is built.
+- An order-by keeps the keys of a term once a comparison reaches it: a thousand terms over a
+  hundred thousand items took gigabytes up front.
 
 - A chain of closures or partial applications built by a tail-recursive function
   (`$f($n - 1, function() { $g() })`, `$pad(?, $acc)`) no longer overflows the stack when it is

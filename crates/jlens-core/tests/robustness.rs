@@ -130,6 +130,22 @@ fn valid() -> impl Strategy<Value = String> {
                 .prop_map(|(d, b)| format!("($f := function($y){{ {b} }}; $f({d}))")),
             (inner.clone(), inner.clone())
                 .prop_map(|(d, b)| format!("$apply(function($y){{ {b} }}, {d})")),
+            // Signatures, matched in polynomial time (0.38 #4).
+            (
+                prop::collection::vec(
+                    (
+                        prop::sample::select(&["n", "s", "a", "a<n>", "x", "j", "(sn)", "f"][..]),
+                        prop::sample::select(&["", "?", "+", "-"][..]),
+                    ),
+                    0..5
+                ),
+                inner.clone(),
+                prop::collection::vec(inner.clone(), 0..4),
+            )
+                .prop_map(|(params, b, args)| {
+                    let signature: String = params.iter().map(|(t, m)| format!("{t}{m}")).collect();
+                    format!("function($y)<{signature}>{{ {b} }}({})", args.join(", "))
+                }),
             (inner.clone(), inner.clone()).prop_map(|(s, k)| format!("{s}^({k})")),
             (inner.clone(), inner.clone(), inner.clone())
                 .prop_map(|(s, k, v)| format!("{s}{{{k}: {v}}}")),
