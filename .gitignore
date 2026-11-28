@@ -8,3 +8,5 @@ __pycache__/
 /crates/jlens-java/java/native
 /benches/compare/java/target
 /.vscode/
+# Git Bash on Windows writes `> NUL` to a file named NUL
+NUL
