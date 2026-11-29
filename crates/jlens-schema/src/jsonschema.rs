@@ -80,7 +80,10 @@ impl Schema {
     /// itself, cannot be: its target becomes a definition of the schema
     /// ([`Schema::definitions`]) that the shape refers to by name ([`Shape::references`]), and
     /// the language service follows it as deep as an expression goes. So does a target whose
-    /// copies would make the schema much larger than its document.
+    /// copies would make the schema much larger than its document. Where keywords beside the
+    /// `$ref` hold for its target too (`required`, `properties`, `type`), the target is copied
+    /// in its place all the same, as long as that size allows, and a place whose copy leads
+    /// back to it is a definition of its own.
     ///
     /// A `$ref` that leads to another document, or to a place the document does not have,
     /// leaves its place unknown: nothing is completed and nothing is warned under it.
@@ -386,34 +389,76 @@ pub struct OpenTuple {
 
 /// The `$ref` to the document itself.
 const ROOT: &str = "#";
+/// The keywords that, beside the `$ref` of a schema, hold for its target too: the target is
+/// copied in the place of the `$ref`, a definition too, as a shape that refers to a definition
+/// has its shape or its own ([`Shape::references`]), not both. Annotations, and OpenAPI's
+/// `nullable`, which adds a value, leave the reference as it is.
+const BESIDE: [&str; 13] = [
+    "type",
+    "enum",
+    "const",
+    "required",
+    "properties",
+    "patternProperties",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "items",
+    "prefixItems",
+];
+
+/// Whether the schema `map` has keywords beside its `$ref` that hold for its target too
+/// ([`BESIDE`]).
+fn beside_reference(map: &Map<String, JsonValue>) -> bool {
+    map.keys().any(|k| BESIDE.contains(&k.as_str()))
+}
 /// Where [`Schema::to_json_schema`] writes the definitions.
 const DEFINITIONS: &str = "#/$defs/";
 
-/// The `$ref` to the definition `name`, as a JSON Pointer. A name the schema does not define
-/// is that of a `$ref` the load did not follow: the URI it resolved to, written back as it is.
+/// The `$ref` to the definition `name`, as a JSON Pointer in a fragment, where `%` begins an
+/// escape. A name the schema does not define is that of a `$ref` the load did not follow: the
+/// URI it resolved to, written back as it is.
 fn reference_to(name: &str, definitions: &Definitions) -> String {
     if !definitions.contains_key(name) {
         return name.to_owned();
     }
-    format!(
-        "{DEFINITIONS}{}",
-        name.replace('~', "~0").replace('/', "~1")
-    )
+    let pointer = name.replace('~', "~0").replace('/', "~1");
+    format!("{DEFINITIONS}{}", pointer.replace('%', "%25"))
 }
 
+/// The keywords of an exported shape that say what it is rather than what it holds: beside
+/// the `anyOf` of a shape that has its definitions' shape or its own, not in its own branch.
+const ANNOTATIONS: [&str; 5] = [
+    "title",
+    "description",
+    "examples",
+    "x-jlens-domain",
+    "x-jlens-hidden",
+];
+
 fn export(shape: &Shape, definitions: &Definitions) -> JsonValue {
+    jlens_core::stack::grow(|| export_inner(shape, definitions))
+}
+
+fn export_inner(shape: &Shape, definitions: &Definitions) -> JsonValue {
     let mut out = Map::new();
+    let references = || {
+        (shape.references.iter())
+            .map(|name| json!({"$ref": reference_to(name, definitions)}))
+            .collect::<Vec<JsonValue>>()
+    };
+    // A shape with types of its own has them or those of its definitions: written last, as
+    // one branch or another.
     match shape.references.as_slice() {
+        _ if !shape.types.is_empty() => {}
         [] => {}
         [name] => {
             out.insert("$ref".into(), reference_to(name, definitions).into());
         }
-        names => {
-            let branches: Vec<JsonValue> = names
-                .iter()
-                .map(|name| json!({"$ref": reference_to(name, definitions)}))
-                .collect();
-            out.insert("anyOf".into(), branches.into());
+        _ => {
+            out.insert("anyOf".into(), references().into());
         }
     }
     let types: Vec<JsonValue> = shape.types.iter().map(|t| t.name().into()).collect();
@@ -533,6 +578,20 @@ fn export(shape: &Shape, definitions: &Definitions) -> JsonValue {
     for (keyword, value) in &shape.extensions {
         out.entry(keyword.clone()).or_insert_with(|| value.clone());
     }
+    if shape.references.is_empty() || shape.types.is_empty() {
+        return out.into();
+    }
+    let (mut top, mut own) = (Map::new(), Map::new());
+    for (keyword, value) in out {
+        let annotation = ANNOTATIONS.contains(&keyword.as_str())
+            || keyword.starts_with("x-") && !READ_EXTENSIONS.contains(&keyword.as_str());
+        if annotation { &mut top } else { &mut own }.insert(keyword, value);
+    }
+    let mut branches = references();
+    branches.push(own.into());
+    let mut out = Map::new();
+    out.insert("anyOf".into(), branches.into());
+    out.extend(top);
     out.into()
 }
 
@@ -687,7 +746,13 @@ const BUDGET_FACTOR: u64 = 16;
 ///
 /// `edges` has, for each target, the target of each `$ref` under it, once for each time it is
 /// written; `own` has the number of values under it; `root` is the document, read once.
-fn kept_as_definitions(edges: &[Vec<usize>], own: &[u64], root: usize, budget: u64) -> Vec<bool> {
+/// Answers with the number of values each target reads, and those of the whole load.
+fn kept_as_definitions(
+    edges: &[Vec<usize>],
+    own: &[u64],
+    root: usize,
+    budget: u64,
+) -> (Vec<bool>, Vec<u64>, u64) {
     let (cyclic, order) = on_a_cycle(edges);
     // What reading everything costs, with each target that reads more than `limit` kept.
     let pass = |limit: u64| {
@@ -708,15 +773,15 @@ fn kept_as_definitions(edges: &[Vec<usize>], own: &[u64], root: usize, budget: u
                 total = total.saturating_add(size);
             }
         }
-        (kept, total)
+        (kept, read, total)
     };
-    let (kept, total) = pass(u64::MAX);
-    if total <= budget {
-        return kept;
+    let all = pass(u64::MAX);
+    if all.2 <= budget {
+        return all;
     }
     // Each `$ref` copies at most `limit` values: no more than the budget between them all.
     let written: u64 = edges.iter().map(|e| e.len() as u64).sum();
-    pass(budget / written.max(1)).0
+    pass(budget / written.max(1))
 }
 
 /// What a `$ref` leads to.
@@ -776,8 +841,10 @@ impl<'d> Index<'d> {
                     }
                     for (key, value) in map {
                         match key.as_str() {
-                            // Values, not schemas.
+                            // Values, not schemas; and an extension's own, which nothing reads
+                            // as a schema.
                             "enum" | "const" | "examples" | "default" => {}
+                            _ if key.starts_with("x-") => {}
                             "properties" | "patternProperties" | "dependentSchemas"
                             | "dependencies" | "$defs" | "definitions" => {
                                 pending.push((value, base.clone(), false));
@@ -848,6 +915,18 @@ struct Importer<'d> {
     definitions: Definitions,
     /// The definitions still to read: their names and their targets.
     pending: Vec<(String, &'d JsonValue)>,
+    /// The number of values each target reads.
+    sizes: Vec<u64>,
+    /// The values left to read in copies of definitions beside the keywords of their `$ref`
+    /// ([`BESIDE`]), within the load's budget.
+    copies: u64,
+    /// The schemas whose `$ref` to a definition is being copied, by their addresses.
+    copying: Vec<usize>,
+    /// The name of the definition that each schema with a `$ref` and keywords beside it is,
+    /// by its address, once it leads back to itself.
+    beside: HashMap<usize, String>,
+    /// The index of each target among the targets, by its address.
+    target_at: HashMap<usize, usize>,
 }
 
 impl<'d> Importer<'d> {
@@ -878,10 +957,15 @@ impl<'d> Importer<'d> {
             references.insert(address(node), target);
         }
         let root = targets.get_index_of(&address(document));
+        let target_at: HashMap<usize, usize> = (targets.keys().enumerate())
+            .map(|(index, node)| (*node, index))
+            .collect();
         let targets: Vec<&'d JsonValue> = targets.into_values().collect();
 
         // The graph of the targets: from each to those of the `$ref`s the import reads under
-        // it. The document is its last node, unless it is a target itself.
+        // it, but for those with keywords beside them, whose targets are copied ([`BESIDE`]):
+        // a definition on a cycle through them only would not be one once written back. The
+        // document is its last node, unless it is a target itself.
         let mut edges = Vec::with_capacity(targets.len() + 1);
         let mut own = Vec::with_capacity(targets.len() + 1);
         let top = root.is_none().then_some(document);
@@ -896,6 +980,7 @@ impl<'d> Importer<'d> {
                 };
                 if let Some(Target::Found(target)) = references.get(&address(node))
                     && map.get("$ref").is_some_and(JsonValue::is_string)
+                    && !beside_reference(map)
                 {
                     under.push(*target);
                 }
@@ -905,8 +990,10 @@ impl<'d> Importer<'d> {
             own.push(values);
         }
         let budget = LEAST_BUDGET.max(index.values.saturating_mul(BUDGET_FACTOR));
-        let mut kept = kept_as_definitions(&edges, &own, root.unwrap_or(targets.len()), budget);
+        let (mut kept, mut sizes, total) =
+            kept_as_definitions(&edges, &own, root.unwrap_or(targets.len()), budget);
         kept.truncate(targets.len());
+        sizes.truncate(targets.len());
         Importer {
             documents,
             references,
@@ -920,6 +1007,11 @@ impl<'d> Importer<'d> {
             open_tuples: IndexSet::new(),
             definitions: Definitions::new(),
             pending: Vec::new(),
+            sizes,
+            copies: budget.saturating_sub(total),
+            copying: Vec::new(),
+            beside: HashMap::new(),
+            target_at,
         }
     }
 
@@ -929,8 +1021,18 @@ impl<'d> Importer<'d> {
         if let Some(name) = &self.names[target] {
             return name.clone();
         }
-        // `#/$defs/node` is named `node`, as the export writes it back; any other by its text.
-        let mut name = match reference.strip_prefix(DEFINITIONS) {
+        let name = self.add_definition(reference, self.targets[target]);
+        self.names[target] = Some(name.clone());
+        name
+    }
+
+    /// Adds a definition of schema `node`, which is read later, named after `reference`, the
+    /// `$ref` that leads to it, and answers with its name.
+    fn add_definition(&mut self, reference: &str, node: &'d JsonValue) -> String {
+        // `#/$defs/node` is named `node`, its escapes read, as the export writes it back; any
+        // other by its text.
+        let decoded = percent_decode(reference);
+        let mut name = match decoded.as_deref().and_then(|r| r.strip_prefix(DEFINITIONS)) {
             Some(name) if !name.contains('/') => name.replace("~1", "/").replace("~0", "~"),
             _ => reference.to_owned(),
         };
@@ -940,20 +1042,35 @@ impl<'d> Importer<'d> {
         }
         // Its place among the definitions is that of the first reference to it.
         self.definitions.insert(name.clone(), Shape::default());
-        self.pending.push((name.clone(), self.targets[target]));
-        self.names[target] = Some(name.clone());
+        self.pending.push((name.clone(), node));
         name
     }
 
     /// The shape in the place of the `$ref` of schema `node`, and the fields its target
-    /// requires without listing them, as [`Importer::import_part`] gives them.
+    /// requires without listing them, as [`Importer::import_part`] gives them. A definition is
+    /// copied where `node` has keywords `beside` the `$ref` ([`BESIDE`]), which hold for it
+    /// too, while the load's budget allows.
     fn follow(
         &mut self,
         node: &'d JsonValue,
         reference: &'d str,
         depth: usize,
+        beside: bool,
     ) -> Result<(Shape, Vec<String>), String> {
         let name = match self.references.get(&address(node)).copied() {
+            // A copy that leads back to `node` makes it a definition of its own (see
+            // `import_part`); past the budget, the target is a definition.
+            Some(Target::Found(target)) if beside => {
+                let size = self.sizes[target];
+                if size <= self.copies {
+                    self.copies -= size;
+                    self.copying.push(address(node));
+                    let copy = self.import_part(self.targets[target], depth + 1);
+                    self.copying.pop();
+                    return copy;
+                }
+                self.define(target, reference)
+            }
             Some(Target::Found(target)) if self.kept[target] => self.define(target, reference),
             Some(Target::Found(target)) => {
                 return self.import_part(self.targets[target], depth + 1);
@@ -1079,11 +1196,37 @@ impl<'d> Importer<'d> {
             self.unread.entry(address(node)).or_insert(keyword);
             return Ok((Shape::default(), Vec::new()));
         }
+        let reference = map.get("$ref").and_then(JsonValue::as_str);
+        let beside = reference.is_some() && beside_reference(map);
+        if let Some(reference) = reference
+            && beside
+            && self.copying.contains(&address(node))
+        {
+            // The copy of its definition leads back to it: it is a definition of its own, the
+            // one it is already when a `$ref` leads to it.
+            let target = self.target_at.get(&address(node)).copied();
+            let name = match self.beside.get(&address(node)) {
+                Some(name) => name.clone(),
+                None if let Some(target) = target.filter(|t| self.kept[*t]) => {
+                    self.define(target, reference)
+                }
+                None => {
+                    let name = self.add_definition(reference, node);
+                    self.beside.insert(address(node), name.clone());
+                    name
+                }
+            };
+            let shape = Shape {
+                references: vec![name],
+                ..Shape::default()
+            };
+            return Ok((shape, Vec::new()));
+        }
         // The fields required here or by a part that holds beside this schema.
         let mut required: Vec<String> = Vec::new();
-        let mut shape = match map.get("$ref").and_then(JsonValue::as_str) {
+        let mut shape = match reference {
             Some(reference) => {
-                let (shape, names) = self.follow(node, reference, depth)?;
+                let (shape, names) = self.follow(node, reference, depth, beside)?;
                 required.extend(names);
                 shape
             }
@@ -1284,8 +1427,11 @@ impl<'d> Importer<'d> {
             }
             shape.extensions = extensions;
         }
-        // OpenAPI 3.0: `null` besides the types the schema gives.
-        if map.get("nullable") == Some(&JsonValue::Bool(true)) && !shape.types.is_empty() {
+        // OpenAPI 3.0: `null` besides the types the schema gives, or those of the definitions
+        // it refers to.
+        if map.get("nullable") == Some(&JsonValue::Bool(true))
+            && !(shape.types.is_empty() && shape.references.is_empty())
+        {
             add_type(&mut shape, "null");
             if let Some(values) = &mut shape.enumeration
                 && !values.contains(&JsonValue::Null)
@@ -1337,7 +1483,12 @@ impl<'d> Importer<'d> {
         });
         let Some(tuple) = tuple else {
             if let Some(items @ JsonValue::Object(_)) = map.get("items") {
-                shape.items = Some(Box::new(self.import(items, depth + 1)?));
+                // What a `$ref` or a branch says of the items holds too.
+                let mut own = self.import(items, depth + 1)?;
+                if let Some(before) = shape.items.take() {
+                    merge_all(&mut own, *before);
+                }
+                shape.items = Some(Box::new(own));
                 add_type(shape, "array");
             } else if let Some(rest @ JsonValue::Object(_)) = rest {
                 // `unevaluatedItems` alone: the items of the branches, or else every item.
@@ -1389,9 +1540,10 @@ impl<'d> Importer<'d> {
 }
 
 /// Adds to `shape`, the shape of a schema in a place of its own, the fields it requires that
-/// no part of it lists (`names`), as fields whose shape is not known. An object that listed no
-/// field before stays one whose other fields may be there. A shape that is not an object
-/// takes none: what its schema gives no type says nothing of its value.
+/// no part of it lists (`names`), with the shape that its patterns or its other fields give
+/// them, if any. An object that listed no field before stays one whose other fields may be
+/// there. A shape that is not an object takes none: what its schema gives no type says
+/// nothing of its value.
 fn place_required(shape: &mut Shape, names: Vec<String>) {
     if names.is_empty() || !shape.is_object() {
         return;
@@ -1399,7 +1551,7 @@ fn place_required(shape: &mut Shape, names: Vec<String>) {
     let open = shape.fields.is_empty() && shape.other_fields.is_none();
     for name in names {
         let field = Field {
-            shape: Shape::default(),
+            shape: shape.other_field(&name).cloned().unwrap_or_default(),
             required: true,
             presence: 1.0,
         };
@@ -1502,8 +1654,31 @@ fn add_type(shape: &mut Shape, name: &str) {
 /// branch, a field required only where every branch requires it, the field and the items of
 /// each branch read the same way, and the values of the enumerations only where every branch
 /// has one. A branch that gives no type leaves the type unknown, but for one that lists its
-/// values (`const`, `enum`), whose types are theirs, and one that only refers to a definition.
+/// values (`const`, `enum`), whose types are theirs, and one that only refers to definitions,
+/// which adds them, as shapes the value may have besides those of the other branches
+/// ([`Shape::references`]).
 fn either(mut branches: Vec<Shape>) -> Shape {
+    if branches.len() == 1 {
+        return branches.pop().unwrap_or_default();
+    }
+    let refers =
+        |b: &Shape| b.types.is_empty() && b.enumeration.is_none() && !b.references.is_empty();
+    if !branches.iter().any(refers) {
+        return either_of(branches);
+    }
+    let (references, others): (Vec<Shape>, Vec<Shape>) = branches.into_iter().partition(refers);
+    let mut out = match others.is_empty() {
+        true => Shape::default(),
+        false => either_of(others),
+    };
+    for branch in references {
+        merge(&mut out, branch);
+    }
+    out
+}
+
+/// [`either`], for branches of which none only refers to definitions.
+fn either_of(mut branches: Vec<Shape>) -> Shape {
     if branches.len() == 1 {
         return branches.pop().unwrap_or_default();
     }
@@ -1607,18 +1782,11 @@ fn positions_of_either(arrays: &[&Shape]) -> Vec<Shape> {
 }
 
 /// The shape of every item of an array whose first items have the shapes of `positions`, and
-/// the others that of `rest` (`None`: there are none). An item is at one position or another:
-/// where the items are tuples themselves, a position of theirs is known only where every one
-/// of them gives it.
+/// the others that of `rest` (`None`: there are none). An item is at one position or another,
+/// as a value of `anyOf` has one branch or another ([`either`]): where the items are tuples
+/// themselves, a position of theirs is known only where every one of them gives it.
 fn tuple_items(positions: &[Shape], rest: Option<Shape>) -> Shape {
-    let all: Vec<&Shape> = positions.iter().chain(&rest).collect();
-    let inner = positions_of_either(&all);
-    let mut merged = Shape::default();
-    for item in positions.iter().cloned().chain(rest) {
-        merge(&mut merged, item);
-    }
-    merged.prefix_items = inner;
-    merged
+    either(positions.iter().cloned().chain(rest).collect())
 }
 
 /// Merges the positions `other` into `positions`, as [`merge_as`] does the fields: a position
@@ -1668,18 +1836,20 @@ fn merge_all(shape: &mut Shape, other: Shape) {
 }
 
 fn merge_as(shape: &mut Shape, other: Shape, holds: Holds) {
-    // An object of either shape may have a field either may have.
+    // An object of either shape may have a field either may have. Of both, one that says
+    // nothing of its fields leaves them to the other.
     let open = |s: &Shape| -> Option<Box<OtherFields>> {
         match &s.other_fields {
-            None if s.is_object() && s.fields.is_empty() => Some(Box::new(OtherFields {
-                patterns: Vec::new(),
-                rest: Some(Box::default()),
-            })),
+            None if holds == Holds::Either && s.is_object() && s.fields.is_empty() => {
+                Some(Box::new(OtherFields {
+                    patterns: Vec::new(),
+                    rest: Some(Box::default()),
+                }))
+            }
             others => others.clone(),
         }
     };
     let (mine, theirs) = (open(shape), open(&other));
-    let empty = shape.fields.is_empty() && other.fields.is_empty();
     shape.other_fields = match (mine, theirs) {
         (Some(mut a), Some(b)) => {
             union_others(&mut a, *b);
@@ -1687,12 +1857,11 @@ fn merge_as(shape: &mut Shape, other: Shape, holds: Holds) {
         }
         (a, b) => a.or(b),
     };
-    if shape.other_fields.is_none() && empty && (shape.is_object() || other.is_object()) {
-        // Both had no field at all: an object that has none, still.
-        shape.other_fields = Some(Box::default());
-    }
     let arrays = shape.types.contains(&JsonType::Array);
     let other_arrays = other.types.contains(&JsonType::Array);
+    let numbers =
+        |s: &Shape| (s.types.iter()).any(|t| matches!(t, JsonType::Number | JsonType::Integer));
+    let (numeric, other_numeric) = (numbers(shape), numbers(&other));
     for t in other.types {
         if !shape.types.contains(&t) {
             shape.types.push(t);
@@ -1727,14 +1896,54 @@ fn merge_as(shape: &mut Shape, other: Shape, holds: Holds) {
         _ => {}
     }
     merge_positions(&mut shape.prefix_items, other.prefix_items, holds);
-    // An array of either shape: the fewer items, and only if both say.
-    if !arrays {
+    if holds == Holds::Both {
+        // An array of both shapes: the more items either asks for, inferred only where no
+        // declared bound is as high.
+        match (shape.min_items, other.min_items) {
+            (_, None) => {}
+            (Some(a), Some(b)) if a > b => {}
+            (Some(a), Some(b)) if a == b => shape.min_items_inferred &= other.min_items_inferred,
+            (_, theirs) => {
+                shape.min_items = theirs;
+                shape.min_items_inferred = other.min_items_inferred;
+            }
+        }
+    } else if !arrays {
+        // An array of either shape: the fewer items, and only if both say.
         shape.min_items = other.min_items;
         shape.min_items_inferred = other.min_items_inferred;
     } else if other_arrays {
         shape.min_items = shape.min_items.zip(other.min_items).map(|(a, b)| a.min(b));
         shape.min_items_inferred &= shape.min_items.is_some();
         shape.min_items_inferred |= other.min_items_inferred && shape.min_items.is_some();
+    }
+    // A number of both shapes is within both bounds; of either, within the wider ones, and
+    // only if both say.
+    let bounds = |a: Option<f64>, b: Option<f64>, pick: fn(f64, f64) -> f64| match (a, b) {
+        (Some(a), Some(b)) => Some(pick(a, b)),
+        _ => None,
+    };
+    if holds == Holds::Both {
+        let (minimum, maximum) = (
+            shape.minimum.or(other.minimum),
+            shape.maximum.or(other.maximum),
+        );
+        shape.minimum = bounds(shape.minimum, other.minimum, f64::max).or(minimum);
+        shape.maximum = bounds(shape.maximum, other.maximum, f64::min).or(maximum);
+    } else if !numeric {
+        shape.minimum = other.minimum;
+        shape.maximum = other.maximum;
+    } else if other_numeric {
+        shape.minimum = bounds(shape.minimum, other.minimum, f64::min);
+        shape.maximum = bounds(shape.maximum, other.maximum, f64::max);
+    }
+    for example in other.examples {
+        if !shape.examples.contains(&example) {
+            shape.examples.push(example);
+        }
+    }
+    if holds == Holds::Both {
+        shape.hidden |= other.hidden;
     }
     // Of both, the fewest that either allows; of either, the most, and only if both say.
     shape.max_items = match holds {
@@ -1792,6 +2001,10 @@ fn union_others(shape: &mut OtherFields, other: OtherFields) {
 impl Shape {
     /// A copy without inference bookkeeping, as produced by a JSON Schema round trip.
     pub fn without_state(&self) -> Shape {
+        jlens_core::stack::grow(|| self.without_state_inner())
+    }
+
+    fn without_state_inner(&self) -> Shape {
         let mut copy = Shape {
             types: self.types.clone(),
             fields: Default::default(),

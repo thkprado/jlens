@@ -136,6 +136,25 @@ All notable changes are recorded here. The format follows
   `prohibit-unsafe`, the feature jlens builds it with. jlens now builds it with
   `index-positions` too, so that no `unsafe` code runs: positions were pointers, whose
   arithmetic is `unsafe` (ADR 0009).
+- JSON Schema: the items of a tuple are read as one position or another, as the branches of
+  `anyOf` are: a closed tuple of `{"enum": ["a"]}` and `{"enum": ["b"]}` warned that `b` was
+  not allowed (`W0206`), one with a position `{}` gave its items the other's type (`W0209`), and
+  a field one position required was required of every item. A definition is copied where
+  keywords beside its `$ref` say more than annotations (`required`, `properties`, `type`), and
+  read with them: `required` was dropped, and `"type": "object"` opened the object to any
+  field. `nullable` beside such a `$ref` adds `null` (a false `W0210`), and a definition or
+  `null` is written back as `anyOf`, where it was both at once, which no value is. `allOf`
+  merges `minItems`, `minimum`, `maximum`, `examples` and `x-jlens-hidden`, and `items` with
+  those a `$ref` or a branch gives, which it replaced; a branch `{"type": "object"}` keeps
+  another's `"additionalProperties": false` (no `W0201`, and written back as `true`). A field
+  that `required` names and nothing lists has the shape `patternProperties` or
+  `additionalProperties` give it. `x-jlens-hidden` on a definition hides the fields that refer
+  to it, in completion and in `Schema::fields`. A definition named with `%` (`#/$defs/a%20b`)
+  reads back as itself, and nothing inside an `x-` keyword is taken for an `$id` or an
+  `$anchor`. An override whose path goes through a field that a definition has, beside a shape
+  of its own, changes the definition's field rather than adding one that hid it. The export,
+  `Shape::without_state` and `Shape::type_summary` walk deep shapes without overflowing the
+  stack.
 
 ### Step counts
 

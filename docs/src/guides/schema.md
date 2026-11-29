@@ -131,7 +131,7 @@ tools ignore. jlens writes them and reads them back, so they can also be written
 | `x-jlens-enum-inferred` | The `enum` lists the values seen in the samples, not every value allowed: completion offers them, but a value outside them is not warned about |
 | `x-jlens-min-items-inferred` | The `minItems` comes from the samples: no array seen there was empty |
 | `x-jlens-domain` | An [open domain](#open-domains): an identifier naming a list of values only the application can fetch |
-| `x-jlens-hidden` | `true` hides the field from completion, like `hidden` in the overrides (below); it is still known, so it is not reported as unknown, and hover shows it |
+| `x-jlens-hidden` | `true` hides the field from completion, like `hidden` in the overrides (below); it is still known, so it is not reported as unknown, and hover shows it. On a definition that a `$ref` leads to, it hides each field that refers to it |
 | `x-jlens-samples` | At the root: the number of sample documents the schema was inferred from. For information only: nothing depends on it |
 
 A field's `label` is written as the standard `title`, and its `description` as `description`.
@@ -156,11 +156,18 @@ How some are read:
 
 - **`allOf`**: every branch holds, so its branches are merged with the rest of the schema: a
   field that one branch requires is always there, even where another branch lists it and does
-  not require it. So do a `$ref` and the keywords beside it.
+  not require it, the most `minItems` and the narrowest `minimum` and `maximum` of any branch
+  hold, and the `examples` of each are kept. A branch `{"type": "object"}` says nothing of the
+  fields, so another's `"additionalProperties": false` still closes the object. So do a `$ref`
+  and the keywords beside it: even a recursive target is copied in the place of the `$ref` when
+  keywords beside it say more of the value than annotations do, such as `required`,
+  `properties` or `type`, so that `{"$ref": "#/$defs/node", "required": ["id"]}` is a node
+  whose `id` is always there, at any depth.
 - **`required`** holds wherever it is written: beside `properties`, in a branch of `allOf` or
   beside a `$ref` whose other parts list the field, or with no `properties` at all. A field it
-  names that nothing lists is a field whose shape is not known, so `"required": ["id"]` makes
-  `id` a field that is always there; an object that lists no field otherwise still has any other.
+  names that nothing lists has the shape that `patternProperties` or `additionalProperties`
+  give it, or else a shape that is not known, so `"required": ["id"]` makes `id` a field that is
+  always there; an object that lists no field otherwise still has any other.
   In the branches of `anyOf` and `oneOf`, a field is required only where every branch requires it.
 - **`anyOf` and `oneOf`**: a value has the shape of one branch or another. It may have the
   types of any branch, and a field is required only where every branch requires it: with
@@ -175,9 +182,10 @@ How some are read:
   of draft-07's **`dependencies`** hold for some of the values only. The fields they declare,
   at any depth, are fields the object may have, none required; a field that `then` makes a
   string and `else` a number is either. What else they say only narrows, and is left out.
-- **A tuple**, `prefixItems` or draft-07's `items` as an array, has its items merged with
-  those of the rest (`items` after `prefixItems`, `additionalItems`, `unevaluatedItems`), as
-  a step over the array takes them all. With no schema for the rest, any item may follow, and
+- **A tuple**, `prefixItems` or draft-07's `items` as an array, has items of one position or
+  another, or of the rest (`items` after `prefixItems`, `additionalItems`,
+  `unevaluatedItems`), as a step over the array takes them all, read as the branches of
+  `anyOf` are. With no schema for the rest, any item may follow, and
   the items are not known, unless `maxItems` keeps the array to the tuple or the rest is
   `false`; the schema keeps that bound, and writes such a tuple back with `"items": false`. A literal index inside the tuple has the type of its position, whether items may
   follow or not: with `point` a tuple of two numbers, `point[1]` is a number and `point[1] >
@@ -189,7 +197,8 @@ How some are read:
   of them: `{"enum": ["open", "closed"]}` is a string, and `{"enum": [1, "a", null]}` a
   number, a string or `null`. A `type`, or one that a `$ref` or a branch of `allOf` gives,
   holds as written.
-- **`nullable: true`** adds `null` to the types a schema gives, and to its `enum`.
+- **`nullable: true`** adds `null` to the types a schema gives, or to those of the definition
+  its `$ref` leads to, and to its `enum`.
 
 A reported keyword leaves the place of its schema unknown, as a `$ref` that was not followed
 does: nothing is completed or warned about under it. The report beside the schema lists each

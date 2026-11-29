@@ -322,6 +322,16 @@ pub(crate) fn members<'s>(shape: &'s Shape, defs: &'s Definitions, out: &mut Vec
     unknown || !found
 }
 
+/// Whether completion leaves out a value of `shape` ([`Shape::hidden`]): the shape hides it,
+/// or every definition it refers to does.
+pub(crate) fn hidden(shape: &Shape, defs: &Definitions) -> bool {
+    if shape.hidden || shape.references.is_empty() {
+        return shape.hidden;
+    }
+    let members = members_of(shape, defs).0;
+    !members.is_empty() && members.iter().all(|member| member.hidden)
+}
+
 /// The shapes `shape` stands for, and whether something is unknown (see [`members`]).
 pub(crate) fn members_of<'s>(shape: &'s Shape, defs: &'s Definitions) -> (Vec<Sh<'s>>, bool) {
     let mut out = Vec::new();
@@ -541,9 +551,19 @@ impl Schema {
         let mut shape = &self.root;
         let mut pending = pending.into_iter();
         loop {
-            // The shape the next step is taken from: this one, or a definition.
-            if !shape.references.is_empty()
-                && let Some(member) = members_of(shape, &self.definitions).0.first()
+            let step = pending.next();
+            // The shape the next step is taken from: of the shapes this one stands for, the
+            // first that has it, or else the first.
+            let has = |member: &Sh<'_>| match &step {
+                Some(Step::Field(name)) => member.fields.contains_key(name),
+                Some(Step::Items) => member.items.is_some(),
+                None => false,
+            };
+            let members = match shape.references.is_empty() {
+                true => Vec::new(),
+                false => members_of(shape, &self.definitions).0,
+            };
+            if let Some(member) = members.iter().find(|m| has(m)).or(members.first())
                 && !std::ptr::eq(member.shape, shape)
             {
                 let (name, definition) = self
@@ -554,7 +574,7 @@ impl Schema {
                 location.steps.clear();
                 shape = definition;
             }
-            let Some(step) = pending.next() else {
+            let Some(step) = step else {
                 return Some(location);
             };
             let next = match &step {
@@ -1128,6 +1148,10 @@ impl Shape {
 
     /// A short type description: `string`, `array<object>`, `integer | null`, ...
     pub fn type_summary(&self) -> String {
+        jlens_core::stack::grow(|| self.type_summary_inner())
+    }
+
+    fn type_summary_inner(&self) -> String {
         if self.types.is_empty() {
             return "unknown".into();
         }

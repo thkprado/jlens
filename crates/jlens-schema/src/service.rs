@@ -12,7 +12,7 @@ use serde_json::Value as JsonValue;
 
 use std::collections::HashSet;
 
-use crate::shape::{Definitions, Field, JsonType, Schema, Sh, Shape, members_of, summary};
+use crate::shape::{Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary};
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins};
 
 /// The identifier substituted for the word under the cursor before parsing.
@@ -1760,7 +1760,9 @@ impl LanguageService {
         let mut fields: Vec<(&str, &Field, &Definitions)> = ctx
             .fields()
             .into_iter()
-            .filter(|(name, f, _)| !f.shape.hidden && name.to_lowercase().starts_with(&lower))
+            .filter(|(name, f, defs)| {
+                !hidden(&f.shape, defs) && name.to_lowercase().starts_with(&lower)
+            })
             .collect();
         // Required fields first, then by how often they occur; ties keep schema order.
         fields.sort_by(|a, b| {

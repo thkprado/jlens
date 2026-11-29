@@ -211,7 +211,7 @@ fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
     for shape in shapes {
         let (field, is_required, unknown) = match shape.shape.fields.get(name) {
             Some(field) => {
-                hidden.get_or_insert(field.shape.hidden);
+                hidden.get_or_insert(crate::shape::hidden(&field.shape, shape.defs));
                 (&field.shape, field.required, false)
             }
             None => match shape.shape.other_field(name) {
