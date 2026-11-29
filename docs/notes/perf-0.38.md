@@ -74,6 +74,31 @@ end of every evaluation; the 30 ns it saves go to every evaluation that calls a 
 `recursion`'s side A read 236-238 µs in some runs and 227-229 µs in others, with the same binary:
 compare it within a run, never across runs. Logs: M1 `~/workspaces/logs/v21*.log`.
 
+## #5: walks over shared values
+
+**What changed on the path.** The walks of `$boolean`, `$keys`, `$lookup`, `$spread`, `*`, `**`,
+`=`, `$string`, `$clone`, `$distinct`, `$merge` and `$sort` count their visits and poll the
+evaluation every 1,024 (`value::Visits`); the aggregates' fast paths read the clock once per
+1,024 items. A condition, a predicate, `and`/`or` and `=` reach this code at every evaluation,
+mostly with scalars.
+
+**Method.** On the M1, `cargo xtask ab fd94940 <commit>`, 10 rounds, `evaluate` and `document`
+modes, then an aligned run (`-align-all-functions=6 -align-all-nofallthru-blocks=5`) of the cases
+that moved. Logs: M1 `~/workspaces/logs/ab-038-5*.log`, `al5.out`.
+
+**A first version cost the conditions.** With `5c42465`, `recursion` +2.3% and +2.4%, `filter +
+aggregate` +1.9% and +2.7%, `tuples` +1.4% and +1.6%; `eval_inner`'s stack frame was unchanged
+(0x2d0 in both). `ecab5f3` builds no walk state for scalars: `boolean` and `=` take the evaluation
+as their poll and build the visits only for an array or an object, `=`'s set of pairs is made
+when first needed, and a field step on a value that is not an array skips the walk's `Result`.
+Plain, that left `recursion` at +2.5% and +1.7% and `filter + aggregate` at +2.2% and +1.8%, with
+`distinct items` +2.7% in evaluate mode only.
+
+**Aligned, it is placement.** `ab fd94940 ecab5f3`, aligned, both modes: `recursion` +1.3% and
++0.5%, `filter + aggregate` +1.3% and +0.4%, `tuples` and `distinct items` within ±0.5%, `names
+over items` -0.5% and -2.9% (the faster field read of the aggregate's fast path). `recursion`
+never reaches a walk; its one change is a fat pointer passed to `boolean` per condition.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
@@ -81,4 +106,5 @@ CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,4
 gave 678 KiB, #4's 08e3036 681.8 KiB (+3 KiB: the argument matcher of signatures, the limits on
 group-by, `*`, `$zip` and ranges), f17f03f and #21's 45e42e5 within 100 bytes of it. The growth is
 the plan's code, not a new dependency, and 0.38 #5-#12 add more limits of the same kind: the budget
-is now 720 KiB, the same headroom the raises of 0.34 and 0.36 left.
+is now 720 KiB, the same headroom the raises of 0.34 and 0.36 left. #5's walks brought it to
+684 KiB (built locally).
