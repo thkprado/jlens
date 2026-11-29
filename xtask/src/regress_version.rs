@@ -136,8 +136,9 @@ fn package(version: &str) -> Result<PathBuf> {
     if !status.success() {
         bail!("cargo package -p {CRATE} failed: {status}");
     }
-    let target =
-        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root().join("target"), PathBuf::from);
+    // Cargo runs in the root, where it reads a relative `CARGO_TARGET_DIR` from.
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root().join("target"), |dir| root().join(dir));
     Ok(target.join(format!("package/{CRATE}-{version}.crate")))
 }
 

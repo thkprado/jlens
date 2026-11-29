@@ -167,6 +167,8 @@ pub struct Output<'r, 'a> {
     pub(crate) value: &'r Value<'a>,
     pub(crate) limit: usize,
     pub(crate) shared: Option<&'r Shared>,
+    /// The evaluation's poll, which the fields the result leaves out count against.
+    pub(crate) poll: &'r dyn crate::value::Poll,
 }
 
 impl Output<'_, '_> {
@@ -186,7 +188,12 @@ impl Output<'_, '_> {
         let mut budget = limit;
         let written = self
             .value
-            .write_spending(builder, &mut budget, 0)
+            .write_spending(
+                builder,
+                &mut budget,
+                &mut crate::value::Visits::new(self.poll),
+                0,
+            )
             .map_err(|e| {
                 e.error(|| format!("The result would exceed the size limit of {limit} bytes"))
             })?;

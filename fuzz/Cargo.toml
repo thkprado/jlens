@@ -14,8 +14,9 @@ cargo-fuzz = true
 libfuzzer-sys = { version = "0.4", optional = true }
 jlens-core = { path = "../crates/jlens-core" }
 jlens-schema = { path = "../crates/jlens-schema" }
-# As jlens-core depends on it.
-regress = { package = "jlens-regress", path = "../crates/jlens-regress", default-features = false, features = ["std", "prohibit-unsafe"] }
+# As jlens-core depends on it, `index-positions` included: the targets run the regex engine
+# jlens builds (0.38 #23).
+regress = { package = "jlens-regress", path = "../crates/jlens-regress", default-features = false, features = ["std", "prohibit-unsafe", "index-positions"] }
 serde_json = "1"
 
 [features]

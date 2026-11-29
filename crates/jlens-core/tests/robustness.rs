@@ -2926,6 +2926,40 @@ fn deep_chains_of_functions_and_audits_drop_cleanly() {
         .unwrap();
 }
 
+/// Arrays, objects, partial applications and frames that hold the same value twice, nested
+/// 100,000 deep by tail recursion, drop with no stack overflow (0.38 #23): such a level frees
+/// what it holds by its second reference, and its drop counted no depth when no value was held
+/// by it alone.
+#[test]
+fn values_held_twice_drop_within_the_stack() {
+    let run = || {
+        // Each level is built from `$a` and `$b`, the level before it twice.
+        let cases = [
+            "{'x': $a, 'y': $b}",
+            "$map([1, 2], function() { $a })",
+            "$substring(?, $a, $b)",
+            // A call's frame holds the level before twice.
+            "function() { $a }",
+        ];
+        for next in cases {
+            let source = format!(
+                "($o := function($n, $a, $b) {{ $n = 0 ? $a : $t($n - 1, {next}) }}; \
+                 $t := function($n, $l) {{ $o($n, $l, $l) }}; \
+                 $exists($t(100000, {{'z': 1}})))"
+            );
+            let expr = Expression::compile(&source).unwrap();
+            let result = expr.evaluate(None, &Bindings::new());
+            assert_eq!(result.unwrap(), Some(json!(true)), "{next}");
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// An array of a hundred items whose level fails to read.
 struct Broken;
 
@@ -2951,12 +2985,82 @@ impl<'j> Source<'j> for BrokenRoot {
 
 /// Items picked from a level that fails to read give its error, not a panic: past sixteen, too
 /// many for its length to read alone, they read the level, which left no items (0.38 #14).
+/// `$zip` counted the items its input told and then indexed past those it read (0.38 #23).
 #[test]
 fn items_picked_from_a_failed_level_give_its_error() {
     let input = BrokenRoot(Rc::new(Broken));
-    for source in ["$[[0..19]]", "$[0]", "$count($[[0..50]])"] {
+    for source in [
+        "$[[0..19]]",
+        "$[0]",
+        "$count($[[0..50]])",
+        "$zip($, [1, 2])",
+    ] {
         let expr = Expression::compile(source).unwrap();
         let result = expr.evaluate_source(&input, &Bindings::new(), &Options::new());
         assert_eq!(result.unwrap_err().code(), "U1004", "{source}");
     }
+}
+
+/// A host function that calls a function back and catches its error can go on calling: the
+/// error gave back no depth, so a false `D1011` came at the 197th call under `max_depth(200)`
+/// (0.38 #23).
+#[test]
+fn a_caught_error_gives_its_depth_back() {
+    let bindings = Bindings::new().function(
+        "try",
+        HostFunction::new(1, |_, call| match call.function(0) {
+            Some(f) => Ok(Some(json!(f.call(&[]).is_ok()))),
+            None => Ok(None),
+        }),
+    );
+    let source = "$count([1..1000].$try(function() { 1 + $undefined() })[$ = false])";
+    let expr = Expression::compile(source).unwrap();
+    let options = Options::new().max_depth(200);
+    let result = expr.evaluate_with(None, &bindings, &options);
+    assert_eq!(result.unwrap(), Some(json!(1000)));
+}
+
+/// The fields a result leaves out, functions and undefined, count against the limits as its
+/// JSON is written: an object of a thousand functions held 2^16 times wrote 2^16 bytes in
+/// 390 ms under a timeout of 10 ms (0.38 #23). A step stands for `Visits::PER_STEP` of them,
+/// 64,000 here.
+#[test]
+fn fields_left_out_of_a_result_count_against_the_limits() {
+    let build = "$o := $merge([1..1000].{$string($): function() { 1 }}); \
+                 $d := function($x, $n) { $n = 0 ? $x : $d([$x, $x], $n - 1) }";
+    let options = Options::new().max_steps(50_000);
+    let count = Expression::compile(&format!("({build}; $count($d($o, 16)))")).unwrap();
+    let result = count.evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap(), Some(json!(65_536)));
+    let written = Expression::compile(&format!("({build}; $d($o, 16))")).unwrap();
+    let result = written
+        .evaluate_with(None, &Bindings::new(), &options)
+        .map(|_| ());
+    assert_eq!(result.unwrap_err().code(), "U1006");
+    // A host function's arguments, and the result of a function it calls back.
+    let bindings = functions();
+    for call in ["$echo($d($o, 16))", "$apply(function() { $d($o, 16) })"] {
+        let expr = Expression::compile(&format!("({build}; {call})")).unwrap();
+        let result = expr.evaluate_with(None, &bindings, &options);
+        assert_eq!(result.unwrap_err().code(), "U1006", "{call}");
+    }
+}
+
+/// `$zip` counts the tuples it builds against the limits: fifty arguments of 50,000 items ran
+/// 78 ms under a timeout of 5 ms (0.38 #23).
+#[test]
+fn zip_counts_its_tuples_against_the_limits() {
+    let args = vec!["$a"; 50].join(", ");
+    let source = format!("($a := [1..50000]; $count($zip({args})))");
+    let expr = Expression::compile(&source).unwrap();
+    // A step stands for `Visits::PER_STEP` items of the tuples, 2,441 here.
+    let options = Options::new().max_steps(2_000);
+    let result = expr.evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap_err().code(), "U1006");
+    let options = Options::new().timeout(Duration::from_millis(1));
+    let result = expr.evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap_err().code(), "D1012");
+    let options = Options::new().max_steps(10_000_000);
+    let result = expr.evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap(), Some(json!(50_000)));
 }

@@ -8,7 +8,7 @@ use serde_json::Value as JsonValue;
 
 use crate::error::Result;
 use crate::signature::Signature;
-use crate::value::{Inspect, OUTER_WRAPPER, TooLarge, Value};
+use crate::value::{Inspect, OUTER_WRAPPER, Poll, TooLarge, Value, Visits};
 
 type Implementation =
     dyn Fn(&[Option<JsonValue>], &HostCall<'_>) -> Result<Option<JsonValue>> + Send + Sync;
@@ -158,9 +158,10 @@ impl HostFunction {
             })
         };
         let mut budget = limit;
+        let mut visits = Visits::new(caller);
         let json = args
             .iter()
-            .map(|arg| arg.to_json_spending(&mut budget, 0))
+            .map(|arg| arg.to_json_spending(&mut budget, &mut visits, 0))
             .collect::<std::result::Result<Vec<Option<JsonValue>>, _>>()
             .map_err(too_large)?;
         // Converting the arguments reads them: a part of the input that could not be read is
@@ -180,7 +181,7 @@ impl HostFunction {
             caller,
         };
         let result = (self.imp)(&json, &call);
-        if let Some(e) = call.too_large.get() {
+        if let Some(e) = call.too_large.take() {
             return Err(too_large(e));
         }
         Ok(result?.as_ref().map_or(Value::Undefined, Value::from_json))
@@ -201,8 +202,9 @@ impl fmt::Debug for HostFunction {
 }
 
 /// The evaluator running a host call, as the call sees it (ADR 0011). A trait object, so that
-/// [`HostCall`] keeps a single lifetime.
-pub(crate) trait Caller {
+/// [`HostCall`] keeps a single lifetime. Its poll is the evaluation's, for the conversions of
+/// the call's values.
+pub(crate) trait Caller: Poll {
     /// Fails once a level of the input could not be read from its source.
     fn read_failure(&self) -> Result<()>;
     /// The arity of argument `index`, when it is a function.
@@ -230,10 +232,12 @@ impl HostCall<'_> {
     /// (`Options::max_result_size`), or nested more than 1,000 levels deep, is `None`, and the
     /// evaluation then fails with `U1001`, whatever the function returns.
     pub fn input(&self) -> Option<JsonValue> {
-        self.input.to_json_within(self.limit).unwrap_or_else(|e| {
-            self.too_large.set(Some(e));
-            None
-        })
+        self.input
+            .to_json_polled(self.limit, self.caller)
+            .unwrap_or_else(|e| {
+                self.too_large.set(Some(e));
+                None
+            })
     }
 
     /// A handle to call argument `index` when it is a function, such as the lambda in

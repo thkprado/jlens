@@ -204,7 +204,8 @@ impl Param {
 /// argument ends.
 ///
 /// The match takes time in `params × args`, where a backtracking one can take exponential time
-/// (twenty `n+` against forty arguments), and it does not recurse.
+/// (twenty `n+` against forty arguments), and it does not recurse. Arguments whose table of
+/// `params × args` bits a target cannot index do not match, at the first argument.
 pub fn match_arguments<P>(
     params: &[P],
     args: usize,
@@ -229,7 +230,9 @@ pub fn match_arguments<P>(
     if spans.len() == params.len() && pos == args {
         return Ok(spans);
     }
-    let mut table = Table::new(params.len(), args);
+    let Some(mut table) = Table::new(params.len(), args) else {
+        return Err(0);
+    };
     if table.fill(params, &repeat, &accepts, true) {
         return table.spans(params, &repeat, &accepts).ok_or(0);
     }
@@ -264,7 +267,9 @@ pub fn match_arguments<P>(
         return Err(0);
     }
     let prefix = &params[..matched];
-    let mut table = Table::new(prefix.len(), args);
+    let Some(mut table) = Table::new(prefix.len(), args) else {
+        return Err(0);
+    };
     table.fill(prefix, &repeat, &accepts, false);
     let spans = table.spans(prefix, &repeat, &accepts).unwrap_or_default();
     Err(spans.last().map_or(0, |span| span.1))
@@ -278,13 +283,16 @@ struct Table {
 }
 
 impl Table {
-    fn new(params: usize, args: usize) -> Self {
-        let width = args + 1;
-        Table {
+    /// The table, or `None` when its bits are more than a `usize` counts, as on a 32-bit
+    /// target, where the product wrapped to a table too small for its indexes (0.38 #23).
+    fn new(params: usize, args: usize) -> Option<Self> {
+        let width = args.checked_add(1)?;
+        let bits = params.checked_add(1)?.checked_mul(width)?;
+        Some(Table {
             width,
             args,
-            bits: vec![0; ((params + 1) * width).div_ceil(64)],
-        }
+            bits: vec![0; bits.div_ceil(64)],
+        })
     }
 
     fn get(&self, i: usize, pos: usize) -> bool {
@@ -495,6 +503,14 @@ fn closing(chars: &[char], start: usize, open: char, close: char) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table whose bits a `usize` cannot count is refused, not wrapped to a small one.
+    #[test]
+    fn a_table_past_usize_is_refused() {
+        assert!(Table::new(usize::MAX / 2, 2).is_none());
+        assert!(Table::new(2, usize::MAX).is_none());
+        assert!(Table::new(3, 4).is_some_and(|t| t.bits.len() == 1));
+    }
 
     #[test]
     fn parses_modifiers_and_subtypes() {

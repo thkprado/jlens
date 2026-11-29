@@ -212,18 +212,17 @@ pub(crate) struct Frame<'a> {
 pub(crate) type Env<'a> = Rc<Frame<'a>>;
 
 impl<'a> Frame<'a> {
-    /// Whether the frame holds alone a value or a frame, which dropping it drops.
-    fn holds_owned(&mut self) -> bool {
+    /// Whether dropping the frame may drop a value or a frame: when it holds an array, object or
+    /// function, held alone or twice by the frame, or a parent only it holds.
+    fn holds_any(&mut self) -> bool {
         let vars = match self.vars.get_mut() {
             Vars::Empty => false,
-            Vars::Call(function, values) => {
-                Rc::strong_count(function) == 1 || values.iter().any(value::owned)
-            }
-            Vars::One(_, value) => value::owned(value),
-            Vars::Few(vars) => vars.iter().any(|(_, v)| value::owned(v)),
-            Vars::Many(vars) => vars.values().any(value::owned),
+            Vars::Call(..) => true,
+            Vars::One(_, value) => value::holder(value),
+            Vars::Few(vars) => vars.iter().any(|(_, v)| value::holder(v)),
+            Vars::Many(vars) => vars.values().any(value::holder),
         };
-        vars || value::owned(&self.input)
+        vars || value::holder(&self.input)
             || self
                 .parent
                 .as_ref()
@@ -262,11 +261,16 @@ impl<'a> Frame<'a> {
 // objects (`value::nested_drop`), and past it, what it holds is released from a list.
 impl Drop for Frame<'_> {
     fn drop(&mut self) {
-        if !self.holds_owned() {
+        if !self.holds_any() {
             return;
         }
+        // `take_held` drops in turn what frees nothing, so that a value bound twice is held
+        // alone by its second binding.
         let mut held = Vec::new();
         self.take_held(&mut held);
+        if held.is_empty() {
+            return;
+        }
         value::nested_drop(|deep| {
             if deep {
                 value::release(held);
@@ -602,6 +606,13 @@ fn evaluator_busy() -> Error {
     )
 }
 
+impl value::Poll for HostCaller<'_, '_, '_> {
+    fn poll(&self, steps: u64) -> Result<()> {
+        let ev = self.ev.try_borrow().map_err(|_| evaluator_busy())?;
+        value::Poll::poll(&**ev, steps)
+    }
+}
+
 impl crate::host::Caller for HostCaller<'_, '_, '_> {
     fn read_failure(&self) -> Result<()> {
         self.ev
@@ -631,7 +642,7 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
         // A host function calls back as jsonata-js's closure would: with no input.
         let result = ev.callback(&func, args, self.env, false)?;
         let limit = ev.limits.max_result_size;
-        let json = result.to_json_within(limit).map_err(|e| {
+        let json = result.to_json_polled(limit, &**ev).map_err(|e| {
             e.error(|| {
                 format!(
                     "The result of a function called by a host function would exceed the size limit of {limit} bytes"
@@ -735,6 +746,7 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
             value: &v,
             limit: ev.limits.max_result_size,
             shared: ev.source.as_deref(),
+            poll: &ev,
         };
         let out = finish(output)?;
         Ok((v, out))
@@ -1137,8 +1149,18 @@ impl<'a> Evaluator<'_, 'a> {
         result
     }
 
+    /// Evaluates a node a level deeper, the level given back on an error too: a host function
+    /// that calls a function back can catch its error and go on (0.38 #23).
     fn eval_inner(&mut self, expr: &Node, input: &Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
         self.depth += 1;
+        let result = self.eval_node(expr, input, env);
+        self.depth -= 1;
+        result
+    }
+
+    /// The body of [`Self::eval_inner`], inlined into it alone.
+    #[inline(always)]
+    fn eval_node(&mut self, expr: &Node, input: &Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
         self.guardrails()?;
 
         let mut result = match &expr.kind {
@@ -1310,7 +1332,6 @@ impl<'a> Evaluator<'_, 'a> {
             }
         }
 
-        self.depth -= 1;
         Ok(result)
     }
 

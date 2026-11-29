@@ -1091,6 +1091,9 @@ impl<'n> Analysis<'n> {
             | NodeKind::Placeholder
             | NodeKind::Error { .. } => Vec::new(),
         };
+        // A predicate or a group runs for each item of the value, maybe none, though the node
+        // is a block, which runs what it holds (0.38 #23).
+        self.conditional += 1;
         for stage in &node.attrs.predicate {
             if let Stage::Filter { expr, .. } = stage {
                 self.filter(expr, &value, scope);
@@ -1102,6 +1105,7 @@ impl<'n> Analysis<'n> {
             self.group(&group.pairs, &value, scope);
             value = self.built();
         }
+        self.conditional -= 1;
         value
     }
 
@@ -1848,6 +1852,10 @@ mod tests {
             "(a ?? ($x := 1); a ?? $x := 1; $x)",
             "($f := function(){ a ? $x := 1 : $x }; $f())",
             "(a[$x := 1]; $x)",
+            // A predicate or a group on a block runs for each item of its value, maybe none,
+            // though a block runs what it holds (0.38 #23).
+            "(($z := [])[$x := 1]; $x)",
+            "(($z := []){'k': $x := 1}; $x)",
         ] {
             assert_eq!(reads(source)["bindings"], json!({"x": true}), "{source}");
         }

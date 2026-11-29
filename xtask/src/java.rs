@@ -365,8 +365,9 @@ fn build_native() -> Result<()> {
         bail!("cargo rustc -p jlens-capi failed");
     }
     let name = format!("{DLL_PREFIX}jlens_capi{DLL_SUFFIX}");
-    let target =
-        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root().join("target"), PathBuf::from);
+    // Cargo runs in the root, where it reads a relative `CARGO_TARGET_DIR` from.
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root().join("target"), |dir| root().join(dir));
     let built = target.join("release").join(&name);
     let native = project().join("native").join(platform());
     fs::create_dir_all(&native)?;

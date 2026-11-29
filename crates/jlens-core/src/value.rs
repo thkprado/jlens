@@ -665,50 +665,62 @@ impl Drop for Array<'_> {
             Some(lazy) => lazy.take(),
             None => Vec::new(),
         };
-        // One pass: whether an item holds an array or object that only it holds, and whether
-        // every item is a scalar, which needs no drop.
-        let (mut scalars, mut nested) = (true, false);
+        // One pass: whether an item is an array, object or function, which its drop may free,
+        // and whether every item is a scalar, which needs no drop.
+        let (mut scalars, mut holders) = (true, false);
         for item in self.items.iter().chain(&lazy) {
             match item {
                 Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) => {}
-                item if owned(item) => {
-                    nested = true;
+                Value::Array(_) | Value::Object(_) | Value::Function(_) => {
+                    holders = true;
                     break;
                 }
                 _ => scalars = false,
             }
         }
-        if !nested {
+        if !holders {
             if scalars {
                 forget_scalars(std::mem::take(&mut self.items));
             }
             return;
         }
-        let items = std::mem::take(&mut self.items);
-        nested_drop(|deep| {
-            if deep {
-                release(items.into_iter().chain(lazy).map(Held::Value));
-            } else {
-                drop((items, lazy));
-            }
-        });
+        drop_in_turn(std::mem::take(&mut self.items).into_iter().chain(lazy));
     }
 }
 
 impl Drop for Object<'_> {
     fn drop(&mut self) {
         let map = self.map.get_mut();
-        if !map.values().any(owned) {
+        if !map.values().any(holder) {
             return;
         }
-        let map = std::mem::take(map);
-        nested_drop(|deep| {
-            if deep {
-                release(map.into_values().map(Held::Value));
-            } else {
-                drop(map);
+        drop_in_turn(std::mem::take(map).into_values());
+    }
+}
+
+/// Drops `values` in turn. Those that free nothing drop here; from the first that frees an array,
+/// object or function, the rest drop a level deeper in the drops ([`nested_drop`]). Values that
+/// hold the same array or object twice free it by its second reference, which a check of each
+/// before the first drop would not see (0.38 #23).
+fn drop_in_turn<'a>(mut values: impl Iterator<Item = Value<'a>>) {
+    while let Some(value) = values.next() {
+        match value {
+            Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) => {
+                std::mem::forget(value);
             }
-        });
+            value if owned(&value) => {
+                let rest = std::iter::once(value).chain(values);
+                nested_drop(|deep| {
+                    if deep {
+                        release(rest.map(Held::Value));
+                    } else {
+                        rest.for_each(drop);
+                    }
+                });
+                return;
+            }
+            value => drop(value),
+        }
     }
 }
 
@@ -724,6 +736,13 @@ fn forget_scalars(items: Vec<Value<'_>>) {
     // A scalar holds nothing to drop, so forgetting it frees what dropping it would.
     items.into_iter().for_each(std::mem::forget);
 }
+
+/// Whether a value is an array, object or function, whose drop may free it: when nothing else
+/// holds it, or when what else does is being dropped too.
+pub(crate) fn holder(v: &Value<'_>) -> bool {
+    matches!(v, Value::Array(_) | Value::Object(_) | Value::Function(_))
+}
+
 /// Whether a value is an array, object or function that nothing else holds, which dropping it
 /// drops.
 pub(crate) fn owned(v: &Value<'_>) -> bool {
@@ -1039,20 +1058,15 @@ impl<'a> Function<'a> {
 // the drops the values it holds, and its frame counts its own (`Frame`'s drop).
 impl Drop for Function<'_> {
     fn drop(&mut self) {
-        let held: Vec<Value<'_>> = match self {
-            Function::Lambda(l) if owned(&l.input) => vec![std::mem::take(&mut l.input)],
-            Function::Partial { args, .. } if args.iter().flatten().any(owned) => {
-                std::mem::take(args).into_iter().flatten().collect()
+        match self {
+            Function::Lambda(l) if owned(&l.input) => {
+                drop_in_turn(std::iter::once(std::mem::take(&mut l.input)));
             }
-            _ => return,
-        };
-        nested_drop(|deep| {
-            if deep {
-                release(held.into_iter().map(Held::Value));
-            } else {
-                drop(held);
+            Function::Partial { args, .. } if args.iter().flatten().any(holder) => {
+                drop_in_turn(std::mem::take(args).into_iter().flatten());
             }
-        });
+            _ => {}
+        }
     }
 }
 
@@ -1502,7 +1516,18 @@ impl<'a> Value<'a> {
         limit: usize,
     ) -> std::result::Result<Option<JsonValue>, TooLarge> {
         let mut budget = limit;
-        self.to_json_spending(&mut budget, 0)
+        self.to_json_spending(&mut budget, &mut Visits::unwatched(), 0)
+    }
+
+    /// [`Value::to_json_within`] within an evaluation, which `poll` stands for: the fields it
+    /// leaves out count against its limits ([`Value::write_spending`]).
+    pub(crate) fn to_json_polled(
+        &self,
+        limit: usize,
+        poll: &dyn Poll,
+    ) -> std::result::Result<Option<JsonValue>, TooLarge> {
+        let mut budget = limit;
+        self.to_json_spending(&mut budget, &mut Visits::new(poll), 0)
     }
 
     /// [`Value::to_json`] for a value nested in `depth` arrays and objects, spending the length
@@ -1513,17 +1538,21 @@ impl<'a> Value<'a> {
     pub(crate) fn to_json_spending(
         &self,
         budget: &mut usize,
+        visits: &mut Visits<'_>,
         depth: usize,
     ) -> std::result::Result<Option<JsonValue>, TooLarge> {
-        self.write_spending(&mut JsonBuilder, budget, depth)
+        self.write_spending(&mut JsonBuilder, budget, visits, depth)
     }
 
     /// Writes a value with `builder` (ADR 0017), as [`Value::to_json_spending`] converts it,
-    /// spending the length of its compact JSON text from `budget`.
+    /// spending the length of its compact JSON text from `budget`. A field left out, undefined
+    /// or a function, spends nothing from it but counts as a visit: an object of a thousand
+    /// functions held 2^16 times by an array wrote 2^16 bytes in 390 ms (0.38 #23).
     pub(crate) fn write_spending<B: Builder>(
         &self,
         builder: &mut B,
         budget: &mut usize,
+        visits: &mut Visits<'_>,
         depth: usize,
     ) -> std::result::Result<Option<B::Value>, TooLarge> {
         if let Some(json) = self.unread() {
@@ -1565,13 +1594,12 @@ impl<'a> Value<'a> {
                             charge(budget, 4)?;
                             builder.null()
                         }
-                        v => {
-                            match nest(depth + 1, || v.write_spending(builder, budget, depth + 1))?
-                            {
-                                Some(item) => item,
-                                None => builder.null(),
-                            }
-                        }
+                        v => match nest(depth + 1, || {
+                            v.write_spending(builder, budget, visits, depth + 1)
+                        })? {
+                            Some(item) => item,
+                            None => builder.null(),
+                        },
                     };
                     builder.push(&mut out, item);
                 }
@@ -1583,10 +1611,15 @@ impl<'a> Value<'a> {
                 let mut out = builder.object(fields_within(o.len(), *budget));
                 for (k, v) in o.iter() {
                     if let Some(value) = match v {
-                        Value::Undefined | Value::Function(_) => None,
+                        Value::Undefined | Value::Function(_) => {
+                            visits.visit().map_err(TooLarge::Limit)?;
+                            None
+                        }
                         v => {
                             charge(budget, k.len() + 4)?;
-                            nest(depth + 1, || v.write_spending(builder, budget, depth + 1))?
+                            nest(depth + 1, || {
+                                v.write_spending(builder, budget, visits, depth + 1)
+                            })?
                         }
                     } {
                         builder.insert(&mut out, k, value);
@@ -2000,7 +2033,11 @@ impl Builder for JsonBuilder {
 /// lifetime (ADR 0010).
 pub(crate) trait Inspect: std::fmt::Debug {
     fn to_json(&self) -> Option<JsonValue>;
-    fn to_json_within(&self, limit: usize) -> std::result::Result<Option<JsonValue>, TooLarge>;
+    fn to_json_polled(
+        &self,
+        limit: usize,
+        poll: &dyn Poll,
+    ) -> std::result::Result<Option<JsonValue>, TooLarge>;
     fn capture(&self, limits: &crate::audit::CaptureLimits) -> Option<JsonValue>;
     fn as_bool(&self) -> Option<bool>;
     fn signature_symbol(&self) -> char;
@@ -2013,8 +2050,12 @@ impl Inspect for Value<'_> {
         Value::to_json_within(self, usize::MAX).unwrap_or(None)
     }
 
-    fn to_json_within(&self, limit: usize) -> std::result::Result<Option<JsonValue>, TooLarge> {
-        Value::to_json_within(self, limit)
+    fn to_json_polled(
+        &self,
+        limit: usize,
+        poll: &dyn Poll,
+    ) -> std::result::Result<Option<JsonValue>, TooLarge> {
+        Value::to_json_polled(self, limit, poll)
     }
 
     fn capture(&self, limits: &crate::audit::CaptureLimits) -> Option<JsonValue> {
@@ -2208,11 +2249,13 @@ pub(crate) fn write_scalar(hasher: &mut impl Hasher, value: &Value<'_>, string: 
     }
 }
 
-/// A value whose JSON text would exceed a size limit, or the nesting limit.
-#[derive(Debug, Clone, Copy)]
+/// A value whose JSON text would exceed a size limit, or the nesting limit, or whose
+/// conversion met a limit of the evaluation (the timeout, the steps, the cancellation token).
+#[derive(Debug)]
 pub(crate) enum TooLarge {
     Size,
     Nesting,
+    Limit(Error),
 }
 
 impl TooLarge {
@@ -2221,6 +2264,7 @@ impl TooLarge {
         match self {
             TooLarge::Size => Error::new("U1001").with("message", size()),
             TooLarge::Nesting => too_deep(),
+            TooLarge::Limit(e) => e,
         }
     }
 }
@@ -2684,7 +2728,11 @@ mod tests {
         }
         let object = Value::object(map);
         let mut room = Room(0);
-        assert!(object.write_spending(&mut room, &mut 100, 0).is_err());
+        assert!(
+            object
+                .write_spending(&mut room, &mut 100, &mut Visits::unwatched(), 0)
+                .is_err()
+        );
         // Each field is at least five bytes (`"":1,`).
         assert!(room.0 <= 20, "{} fields reserved", room.0);
     }

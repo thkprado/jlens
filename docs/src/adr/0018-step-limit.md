@@ -95,7 +95,10 @@ timeout, a limit an application does not set changes nothing.
    2^40 visits to walk, all within a single node's step. The walks of `$boolean`, `$keys`,
    `$lookup`, `$spread`, `$merge`, `$sort`'s comparisons, `$distinct`, `$string`, `$clone`, `=`,
    `*` and `**` count each item, field or pair they visit, and at every 1,024th they charge a
-   step, read the clock and the token, as the backtracker's checks do. A walk of fewer than
+   step, read the clock and the token, as the backtracker's checks do. `$zip` counts each item
+   of its tuples, and the JSON of a result, of a host function's arguments and context and of
+   what a function it calls back returns counts the fields it leaves out, functions and
+   undefined, which spend nothing of the size limit (0.38 #23). A walk of fewer than
    1,024 visits costs nothing beyond its node, and the count depends only on the values, so it
    is the same on every platform. The fast paths of the aggregates, which charge a step for
    each item, read the clock once for every 1,024 items too.

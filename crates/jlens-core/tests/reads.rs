@@ -215,6 +215,11 @@ fn cases_past_the_suite_give_their_result_on_the_fields_they_read() {
             "$reduce(items, function($a, $v) { {'k': $a.k + $v.k} }).k",
             r#"{"items": [{"k": 1}, {"k": 2}, {"k": 3}]}"#,
         ),
+        // The predicate over an empty array never runs: `$x` keeps `a` (0.38 #23).
+        (
+            "($x := a; ($y := 1; ($z := [])[$x := b]; $x.secret))",
+            r#"{"a": {"secret": 42}, "b": {"secret": 0}}"#,
+        ),
     ];
     for (source, input) in cases {
         let expr = Expression::compile(source).unwrap();

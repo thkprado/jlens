@@ -80,29 +80,26 @@ pub(super) fn single<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
 }
 
 pub(super) fn zip<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
-    let length = a
+    // The items are read before they are counted: a level of the input that fails to read
+    // holds none, whatever length its input told (0.38 #23).
+    let arrays: Vec<&[Value<'a>]> = a
         .iter()
-        .map(|v| v.as_array().map_or(0, |arr| arr.len()))
-        .min()
-        .unwrap_or(0);
-    // Each tuple holds an item of each argument.
-    if length > 0 {
-        ev.check_array(a.len())?;
-    }
-    let tuples = (0..length)
-        .map(|i| {
-            Value::array(
-                a.iter()
-                    .map(|v| {
-                        v.as_array()
-                            .map(|arr| arr.items()[i].clone())
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-                0,
-            )
-        })
+        .map(|v| v.as_array().map_or(&[][..], |arr| arr.items()))
         .collect();
+    let length = arrays.iter().map(|items| items.len()).min().unwrap_or(0);
+    // Each tuple holds an item of each argument, a visit each.
+    if length > 0 {
+        ev.check_array(arrays.len())?;
+    }
+    let mut visits = Visits::new(&*ev);
+    let mut tuples = Vec::with_capacity(length);
+    for i in 0..length {
+        visits.add(arrays.len())?;
+        tuples.push(Value::array(
+            arrays.iter().map(|items| items[i].clone()).collect(),
+            0,
+        ));
+    }
     Ok(Value::array(tuples, 0))
 }
 
