@@ -121,3 +121,18 @@
 #                          ^ string.template.jsonata meta.template.expression.jsonata meta.embedded.line.jsonata punctuation.section.parens.end.jsonata
 #                           ^ string.template.jsonata meta.template.expression.jsonata punctuation.definition.template-expression.end.jsonata
 #                            ^^ string.template.jsonata punctuation.definition.string.template.end.jsonata
+>items.<<Hello {name}>> & $in<<<b>>
+#^^^^^ variable.other.member.jsonata
+#     ^ punctuation.accessor.jsonata
+#      ^^ string.template.jsonata punctuation.definition.string.template.begin.jsonata
+#        ^^^^^^ string.template.jsonata
+#              ^ string.template.jsonata meta.template.expression.jsonata punctuation.definition.template-expression.begin.jsonata
+#               ^^^^ string.template.jsonata meta.template.expression.jsonata meta.embedded.line.jsonata variable.other.member.jsonata
+#                   ^ string.template.jsonata meta.template.expression.jsonata punctuation.definition.template-expression.end.jsonata
+#                    ^^ string.template.jsonata punctuation.definition.string.template.end.jsonata
+#                       ^ keyword.operator.concatenation.jsonata
+#                         ^^^ variable.other.jsonata
+#                            ^ keyword.operator.comparison.jsonata
+#                             ^^ string.template.jsonata punctuation.definition.string.template.begin.jsonata
+#                               ^ string.template.jsonata
+#                                ^^ string.template.jsonata punctuation.definition.string.template.end.jsonata

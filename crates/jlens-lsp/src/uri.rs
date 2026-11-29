@@ -4,18 +4,22 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 /// The `file:` URI of an absolute path, as [`path_of`] reads it back: `None` for a relative
 /// path, one that is not Unicode, or a Windows path that is neither on a drive nor on a share.
+/// Its `.` and `..` are resolved as in a URI, and a verbatim prefix (`\\?\C:\`, as
+/// `canonicalize` writes paths on Windows) is read as the drive or share it names.
 pub fn uri_of(path: &Path) -> Option<String> {
     let mut uri = String::from("file://");
     let mut rooted = false;
+    // Where each name of the path starts in `uri`, so that `..` removes the last one.
+    let mut names: Vec<usize> = Vec::new();
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::Disk(drive) => {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
                     uri.push('/');
                     uri.push(char::from(drive));
                     uri.push(':');
                 }
-                Prefix::UNC(server, share) => {
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
                     encode(server.to_str()?, &mut uri);
                     uri.push('/');
                     encode(share.to_str()?, &mut uri);
@@ -24,10 +28,16 @@ pub fn uri_of(path: &Path) -> Option<String> {
             },
             Component::RootDir => rooted = true,
             Component::Normal(name) => {
+                names.push(uri.len());
                 uri.push('/');
                 encode(name.to_str()?, &mut uri);
             }
-            Component::CurDir | Component::ParentDir => return None,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(start) = names.pop() {
+                    uri.truncate(start);
+                }
+            }
         }
     }
     if !rooted {
@@ -159,6 +169,38 @@ mod tests {
         }
         assert_eq!(uri_of(Path::new("rules/a.jsonata")), None);
         assert_eq!(uri_of(Path::new("")), None);
+    }
+
+    /// A path through `..` names the file a URI resolves to (`"schema": "../x.json"`).
+    #[test]
+    fn dots_are_resolved() {
+        let (path, uri) = if cfg!(windows) {
+            (r"C:\work\rules\.\..\x.json", "file:///C:/work/x.json")
+        } else {
+            ("/work/rules/./../x.json", "file:///work/x.json")
+        };
+        assert_eq!(uri_of(Path::new(path)).as_deref(), Some(uri));
+        let root = if cfg!(windows) { r"C:\..\.." } else { "/../.." };
+        let expected = if cfg!(windows) {
+            "file:///C:"
+        } else {
+            "file:///"
+        };
+        assert_eq!(uri_of(Path::new(root)).as_deref(), Some(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_are_their_drives_and_shares() {
+        assert_eq!(
+            uri_of(Path::new(r"\\?\C:\work\x.json")),
+            uri_of(Path::new(r"C:\work\x.json"))
+        );
+        assert_eq!(
+            uri_of(Path::new(r"\\?\UNC\server\share\x.json")),
+            uri_of(Path::new(r"\\server\share\x.json"))
+        );
+        assert_eq!(uri_of(Path::new(r"\\?\Volume{1}\x.json")), None);
     }
 
     #[cfg(windows)]

@@ -155,6 +155,25 @@ All notable changes are recorded here. The format follows
   of its own, changes the definition's field rather than adding one that hid it. The export,
   `Shape::without_state` and `Shape::type_summary` walk deep shapes without overflowing the
   stack.
+- `LanguageService` reads regular expression literals as the lexer does: nothing completes
+  inside one, and its commas and brackets are not those of a call. Signature help reads an
+  expression once (it read it again for each character before the cursor, minutes for a long
+  one), skips escaped braces in templates (`«a \{ {x}»` lost the call), and counts the argument
+  `~>` passes (`x ~> $replace('a', |` is at `$replacement`). A completion in a template stops
+  at a guillemet (`«{cust|»` replaced `»` too), and one inside closed backquotes replaces the
+  whole name (`` `foo|bar` `` became `` `foobar`bar` ``). A variable's schema is checked
+  without an input schema (`$order.nane` gave no `W0201`), and hover on a variable that hides
+  a built-in shows the variable. `#$i` and `@$v` are bound before the filters of their step,
+  and a filter after `@$v` reads the context of the step, as jsonata-js evaluates it
+  (`items[price > 10]#$i[$i < 5]` gave `W0204`). The paths of value requests write names as
+  JSONata reads them (`` `a.b`.code ``), and so do renames of names that hold a guillemet.
+- Language server: completion items carry the text they insert as their filter, so that VS
+  Code shows those inside backquotes and quotes; a path through `..` (`"schema":
+  "../x.json"`) or with a verbatim prefix (`\\?\C:\`) follows the schema's relative `$ref`s;
+  on Windows, a folder holds its files whatever the case of their paths.
+- VS Code: `/` and `<<` after `$in`, `obj.in`, a comment, a wildcard and `%` are division and
+  less-than, `.<<…>>` and `./re/` open a template and a regular expression, and `obj.in` is a
+  field; quotes and guillemets close inside a template's `{…}`, and a word ends at a guillemet.
 
 ### Step counts
 

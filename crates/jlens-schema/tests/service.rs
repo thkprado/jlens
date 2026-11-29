@@ -1986,3 +1986,206 @@ fn hover_and_unknown_fields_span_the_name_as_written() {
         assert_eq!(written(text, (d.span.start, d.span.end)), name);
     }
 }
+
+fn diagnostic_codes(svc: &LanguageService, text: &str) -> Vec<String> {
+    svc.diagnostics(text).into_iter().map(|d| d.code).collect()
+}
+
+#[test]
+fn completion_in_a_template_stops_at_its_guillemets() {
+    let svc = service();
+    // VS Code closes `«` but not the `{` before `»`: the name ends at the guillemet.
+    let (text, offset) = cursor("«{customer.na|»");
+    let completions = svc.complete(&text, offset);
+    assert_eq!(&text[completions.range.start..completions.range.end], "na");
+    assert!(completions.items.iter().any(|i| i.label == "name"));
+    let (text, offset) = cursor("«{customer.|na»");
+    let completions = svc.complete(&text, offset);
+    assert_eq!(&text[completions.range.start..completions.range.end], "na");
+}
+
+#[test]
+fn completion_inside_closed_backquotes_replaces_the_whole_name() {
+    let svc = LanguageService::new(Some(Schema::infer(&[json!({"foobar": 1})])));
+    let completions = svc.complete("`foobar`", 4);
+    assert_eq!((completions.range.start, completions.range.end), (0, 8));
+    assert!(
+        completions
+            .items
+            .iter()
+            .any(|i| i.insert_text == "`foobar`")
+    );
+    let completions = svc.complete("`foobar` + 1", 4);
+    assert_eq!((completions.range.start, completions.range.end), (0, 8));
+}
+
+#[test]
+fn regular_expression_literals_are_not_code() {
+    let svc = service();
+    assert!(labels(&svc, "$match(customer.name, /cust|/)", None).is_empty());
+    let active = |marked: &str| {
+        let (text, offset) = cursor(marked);
+        svc.signature_help(&text, offset)
+            .map(|h| (h.name, h.active_param))
+    };
+    assert_eq!(
+        active("$replace(customer.name, /a,b/, |"),
+        Some(("$replace".to_owned(), 2))
+    );
+    assert_eq!(
+        active("$split(customer.name, /(,)/, |"),
+        Some(("$split".to_owned(), 2))
+    );
+    // After an operand, `/` divides.
+    assert_eq!(
+        active("$substring(customer.name, 4 / 2, |"),
+        Some(("$substring".to_owned(), 2))
+    );
+}
+
+#[test]
+fn signature_help_reads_escapes_in_templates_and_the_chained_argument() {
+    let svc = service();
+    let active = |marked: &str| {
+        let (text, offset) = cursor(marked);
+        svc.signature_help(&text, offset)
+            .map(|h| (h.name, h.active_param))
+    };
+    assert_eq!(
+        active(r"$substring(«a \{ {customer.name}», |"),
+        Some(("$substring".to_owned(), 1))
+    );
+    assert_eq!(
+        active(r"$substring(«a \} \{», |"),
+        Some(("$substring".to_owned(), 1))
+    );
+    assert_eq!(
+        active(r"«\{ {$substring(customer.name, |)}»"),
+        Some(("$substring".to_owned(), 1))
+    );
+    // `~>` passes the first argument.
+    assert_eq!(
+        active("customer.name ~> $replace('a', |"),
+        Some(("$replace".to_owned(), 2))
+    );
+    assert_eq!(
+        active("customer.name ~> $substring(|"),
+        Some(("$substring".to_owned(), 1))
+    );
+    assert_eq!(
+        active("customer.name ~> $substring($length(|"),
+        Some(("$length".to_owned(), 0))
+    );
+}
+
+#[test]
+fn signature_help_scans_in_linear_time() {
+    let svc = service();
+    let mut text = String::from("$substring(");
+    for _ in 0..50_000 {
+        text.push_str("'a', ");
+    }
+    let started = std::time::Instant::now();
+    let help = svc.signature_help(&text, text.len()).unwrap();
+    assert_eq!(help.active_param, 50_000);
+    // Quadratic, the scan took minutes.
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_variable_schema_is_checked_without_an_input_schema() {
+    let order = Schema::infer(&[json!({"name": "x"})]);
+    let svc = LanguageService::new(None).with_variable_schema("order", order);
+    assert_eq!(diagnostic_codes(&svc, "$order.nane"), ["W0201"]);
+    assert!(diagnostic_codes(&svc, "$order.name").is_empty());
+    assert!(diagnostic_codes(&svc, "anything.at.all").is_empty());
+}
+
+#[test]
+fn hover_on_a_variable_that_shadows_a_built_in() {
+    let svc = service();
+    let text = "($count := customer; $count.name)";
+    let offset = text.rfind("$count").unwrap() + 2;
+    let hover = svc.hover(text, offset).unwrap();
+    assert!(
+        hover.contents.starts_with("`$count`: object"),
+        "{}",
+        hover.contents
+    );
+    let svc = service().with_variable("sum", None);
+    let hover = svc.hover("$sum", 2).unwrap();
+    assert_eq!(hover.contents, "`$sum`");
+    // A built-in is documented where nothing hides it.
+    let hover = service().hover("$count(items)", 2).unwrap();
+    assert!(hover.contents.contains("$count"), "{}", hover.contents);
+}
+
+#[test]
+fn positions_and_focus_are_bound_before_the_filters_of_their_step() {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "properties": {
+            "customer": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"price": {"type": "number"}},
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            },
+            "rows": {
+                "type": "array",
+                "items": [
+                    {"type": "object", "properties": {"di": {"type": "number"}}, "additionalProperties": false},
+                    {"type": "string"}
+                ]
+            }
+        },
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let svc = LanguageService::new(Some(schema));
+    for text in [
+        "customer.items#$i[$i < 5].price",
+        "customer.items[price > 10]#$i[$i < 5].price",
+        // A filter after `@$v` reads the context of its step, as jsonata-js evaluates it.
+        "customer.items@$v[name = 'Ann' and $v.price > 10].$v.price",
+        "(rows)[0][di = 1]",
+    ] {
+        assert!(
+            diagnostic_codes(&svc, text).is_empty(),
+            "{text}: {:?}",
+            svc.diagnostics(text)
+        );
+    }
+    assert_eq!(
+        diagnostic_codes(&svc, "customer.items@$v[price > 10]"),
+        ["W0201"]
+    );
+    assert_eq!(diagnostic_codes(&svc, "(rows)[0][dj = 1]"), ["W0201"]);
+}
+
+#[test]
+fn value_requests_write_field_paths_as_names() {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "properties": {
+            "a.b": {
+                "type": "object",
+                "properties": {"in": {"type": "string", "x-jlens-domain": "codes"}}
+            }
+        }
+    }))
+    .unwrap();
+    let svc = LanguageService::new(Some(schema));
+    let text = "`a.b`.`in` = '";
+    let request = svc.complete(text, text.len()).value_request.unwrap();
+    assert_eq!(request.path.as_deref(), Some("`a.b`.`in`"));
+}

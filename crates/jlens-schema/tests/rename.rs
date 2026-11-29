@@ -132,9 +132,10 @@ fn names_are_written_as_jsonata_needs_them() {
         "'é' & given & família"
     );
     // A name that starts with `«` would open a template (found by the `rename` fuzz target);
-    // one that holds it further on is read as a name.
+    // one that holds a guillemet further on is read as a name, but quoted too, as completion
+    // ends a name at a guillemet.
     assert_eq!(renamed("a", &[("a", "«a»")]), "`«a»`");
-    assert_eq!(renamed("`«a»`", &[("«a»", "a«b»")]), "a«b»");
+    assert_eq!(renamed("`«a»`", &[("«a»", "a«b»")]), "`a«b»`");
 }
 
 #[test]

@@ -115,3 +115,60 @@
 #                                                    ^ string.regexp.jsonata meta.group.regexp.jsonata punctuation.definition.group.regexp.jsonata
 #                                                     ^ string.regexp.jsonata punctuation.definition.string.end.jsonata
 #                                                      ^^ string.regexp.jsonata keyword.other.flag.regexp.jsonata
+>$in / 2 + 1 / 3
+#^^^ variable.other.jsonata
+#    ^ keyword.operator.arithmetic.jsonata
+#      ^ constant.numeric.decimal.jsonata
+#        ^ keyword.operator.arithmetic.jsonata
+#          ^ constant.numeric.decimal.jsonata
+#            ^ keyword.operator.arithmetic.jsonata
+#              ^ constant.numeric.decimal.jsonata
+>obj.in / 2 + 1 / 3
+#^^^ variable.other.member.jsonata
+#   ^ punctuation.accessor.jsonata
+#    ^^ variable.other.member.jsonata
+#       ^ keyword.operator.arithmetic.jsonata
+#         ^ constant.numeric.decimal.jsonata
+#           ^ keyword.operator.arithmetic.jsonata
+#             ^ constant.numeric.decimal.jsonata
+#               ^ keyword.operator.arithmetic.jsonata
+#                 ^ constant.numeric.decimal.jsonata
+>a /* note */ / 2 + b / 3
+#^ variable.other.member.jsonata
+#  ^^ comment.block.jsonata punctuation.definition.comment.begin.jsonata
+#    ^^^^^^ comment.block.jsonata
+#          ^^ comment.block.jsonata punctuation.definition.comment.end.jsonata
+#             ^ keyword.operator.arithmetic.jsonata
+#               ^ constant.numeric.decimal.jsonata
+#                 ^ keyword.operator.arithmetic.jsonata
+#                   ^ variable.other.member.jsonata
+#                     ^ keyword.operator.arithmetic.jsonata
+#                       ^ constant.numeric.decimal.jsonata
+>items.* / 2 + 1 / 3
+#^^^^^ variable.other.member.jsonata
+#     ^ punctuation.accessor.jsonata
+#      ^ keyword.operator.wildcard.jsonata
+#        ^ keyword.operator.arithmetic.jsonata
+#          ^ constant.numeric.decimal.jsonata
+#            ^ keyword.operator.arithmetic.jsonata
+#              ^ constant.numeric.decimal.jsonata
+#                ^ keyword.operator.arithmetic.jsonata
+#                  ^ constant.numeric.decimal.jsonata
+>% / 2 + 1 / 3
+#^ keyword.operator.arithmetic.jsonata
+#  ^ keyword.operator.arithmetic.jsonata
+#    ^ constant.numeric.decimal.jsonata
+#      ^ keyword.operator.arithmetic.jsonata
+#        ^ constant.numeric.decimal.jsonata
+#          ^ keyword.operator.arithmetic.jsonata
+#            ^ constant.numeric.decimal.jsonata
+>items./^a/ in /b/
+#^^^^^ variable.other.member.jsonata
+#     ^ punctuation.accessor.jsonata
+#      ^ string.regexp.jsonata punctuation.definition.string.begin.jsonata
+#       ^^ string.regexp.jsonata
+#         ^ string.regexp.jsonata punctuation.definition.string.end.jsonata
+#           ^^ keyword.operator.in.jsonata
+#              ^ string.regexp.jsonata punctuation.definition.string.begin.jsonata
+#               ^ string.regexp.jsonata
+#                ^ string.regexp.jsonata punctuation.definition.string.end.jsonata

@@ -289,7 +289,7 @@ impl Server<'_> {
                 return Source::Init(i);
             }
             for (f, (root, entries)) in self.folders.iter().enumerate() {
-                if path.starts_with(root)
+                if config::relative_to(path, root).is_some()
                     && let Some((i, _)) = config::find(entries, path)
                 {
                     return Source::Folder(f, i);
@@ -516,6 +516,9 @@ impl Server<'_> {
             .into_iter()
             .enumerate()
             .map(|(rank, item)| CompletionItem {
+                // VS Code filters the items on the text of the range they replace, which may
+                // start with a backquote or a quote that the label has not.
+                filter_text: (item.insert_text != item.label).then(|| item.insert_text.clone()),
                 label: item.label,
                 kind: Some(match item.kind {
                     CompletionKind::Field => CompletionItemKind::FIELD,

@@ -57,9 +57,25 @@ pub struct Entry {
     pub settings: Settings,
 }
 
+/// `path` relative to `root`, when it is inside it. On Windows, where names that differ in case
+/// name the same file, whatever the case of either.
+pub(crate) fn relative_to<'p>(path: &'p Path, root: &Path) -> Option<&'p Path> {
+    if !cfg!(windows) {
+        return path.strip_prefix(root).ok();
+    }
+    let folded = |c: std::path::Component<'_>| c.as_os_str().to_string_lossy().to_lowercase();
+    let mut rest = path.components();
+    for name in root.components() {
+        if folded(rest.next()?) != folded(name) {
+            return None;
+        }
+    }
+    Some(rest.as_path())
+}
+
 impl Entry {
     fn matches(&self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.root) else {
+        let Some(relative) = relative_to(path, &self.root) else {
             return false;
         };
         let relative: Vec<String> = relative

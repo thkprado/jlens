@@ -10,6 +10,7 @@ const TOKENS: &[&str] = &[
     "1", "'s'", "\"t\"", ".", "[", "]", "(", ")", "{", "}", ":", ",", ";", "=", "!=", "and", "in", "?",
     ":=", "~>", "&", "**", "^(", "@$v", "#$i", "function($v){", "$sum(", "$substring(",
     "$map(", "$rate(", "%", "%.", "login =", "name in", "or", "type =", "unitPrice in [", "$summ(", "$bad(", "/* c */", "/** @label \"x\" */", "\"", "'", "`", "é", "𝄞", " ", "\n",
+    "«", "»", "<<", ">>", "/", "/a,(b)/", "/i", "*", "\\", "\\{", "~> $replace(", "\u{a0}",
 ];
 
 /// The types a JSON value has, as the typing names them.

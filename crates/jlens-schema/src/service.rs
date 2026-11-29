@@ -479,33 +479,52 @@ enum Lexical {
     /// Inside a string literal: where it starts (its opening quote) and where it ends (past its
     /// closing quote, or `None` when it is not closed).
     String(usize, Option<usize>),
-    /// Inside a backquoted name that starts at this offset.
-    Backquote(usize),
+    /// Inside a backquoted name: where it starts (its opening backquote) and where it ends (past
+    /// its closing backquote, or `None` when it is not closed).
+    Backquote(usize, Option<usize>),
+    /// Inside a regular expression literal, its flags included.
+    Regex,
     /// In the literal text of a template string, outside its `{...}` expressions.
     TemplateText,
 }
 
 fn lexical_state(text: &str, offset: usize) -> Lexical {
+    scan(text, offset, |_, _| {})
+}
+
+/// Reads `text` up to `offset` as the lexer reads it, and gives the lexical situation at
+/// `offset`. `code` is given each operator character of the code before `offset`, with its
+/// position: outside strings, comments, backquoted names, regular expressions and the text of
+/// templates. The `{` that opens a template's expression is code, as the `}` that closes it is.
+///
+/// Whether `/` starts a regular expression and `<<` a template depends on whether an operand
+/// ends before them, which the lexer learns from the parser. The scan tells it from the token
+/// before: a name or a literal, a closing bracket or delimiter, a wildcard or a parent operator
+/// ends an operand; comments are skipped. The scan is linear in `offset`.
+fn scan(text: &str, offset: usize, mut code: impl FnMut(usize, u8)) -> Lexical {
     let bytes = text.as_bytes();
-    // The template strings open at `i`, innermost last: the closing delimiter, and the `{` not
-    // yet closed in the current embedded expression (zero in the text), as the lexer counts.
+    let offset = offset.min(bytes.len());
+    // The template strings open, innermost last: the closing delimiter, and the `{` not yet
+    // closed in the current embedded expression (zero in the text), as the lexer counts.
     let mut templates: Vec<(&[u8], usize)> = Vec::new();
-    // Where the `>>` of the last template closed: an operand ends there.
-    let mut closed = None;
+    // Whether the last token read ended an operand.
+    let mut operand = false;
     let mut i = 0;
-    while i < offset.min(bytes.len()) {
+    while i < offset {
         if let Some((close, depth)) = templates.last_mut()
             && *depth == 0
         {
             if bytes[i..].starts_with(close) {
                 i += close.len();
                 templates.pop();
-                closed = Some(i);
+                operand = true;
             } else {
                 match bytes[i] {
                     b'\\' => i += 2,
                     b'{' => {
                         *depth = 1;
+                        code(i, b'{');
+                        operand = false;
                         i += 1;
                     }
                     _ => i += 1,
@@ -513,27 +532,18 @@ fn lexical_state(text: &str, offset: usize) -> Lexical {
             }
             continue;
         }
-        if bytes[i..].starts_with("«".as_bytes()) {
+        let rest = &bytes[i..];
+        if rest.starts_with("«".as_bytes()) {
             templates.push(("»".as_bytes(), 0));
             i += "«".len();
             continue;
         }
-        if bytes[i..].starts_with(b"<<") && !operand_before(text, i, closed) {
+        if !operand && rest.starts_with(b"<<") {
             templates.push((b">>", 0));
             i += 2;
             continue;
         }
         match bytes[i] {
-            b'{' => {
-                if let Some((_, depth)) = templates.last_mut() {
-                    *depth += 1;
-                }
-            }
-            b'}' => {
-                if let Some((_, depth)) = templates.last_mut() {
-                    *depth -= 1;
-                }
-            }
             q @ (b'"' | b'\'') => {
                 let start = i;
                 i += 1;
@@ -546,44 +556,107 @@ fn lexical_state(text: &str, offset: usize) -> Lexical {
                 if i >= offset {
                     return Lexical::String(start, (i < bytes.len()).then_some(i + 1));
                 }
+                i += 1;
+                operand = true;
             }
             b'`' => {
                 let start = i;
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'`' {
-                    i += 1;
-                }
-                if i >= offset {
-                    return Lexical::Backquote(start);
+                match text[i + 1..].find('`').map(|j| i + 1 + j) {
+                    Some(close) if close < offset => {
+                        i = close + 1;
+                        operand = true;
+                    }
+                    close => return Lexical::Backquote(start, close.map(|c| c + 1)),
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => match text[i + 2..].find("*/") {
-                Some(end) if i + 2 + end + 2 <= offset => i += 2 + end + 1,
+            b'/' if rest.get(1) == Some(&b'*') => match text[i + 2..].find("*/") {
+                Some(end) if i + 2 + end + 2 <= offset => i += 2 + end + 2,
                 _ => return Lexical::Comment,
             },
-            _ => {}
+            b'/' if !operand => {
+                // As the lexer's `scan_regex` reads it: up to a `/` outside brackets and not
+                // escaped, then its flags.
+                let start = i + 1;
+                let mut j = start;
+                let mut depth = 0i32;
+                let mut close = None;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'/' && depth == 0 {
+                        let backslashes = bytes[start..j]
+                            .iter()
+                            .rev()
+                            .take_while(|&&b| b == b'\\')
+                            .count();
+                        if backslashes % 2 == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    let escaped = bytes[j - 1] == b'\\';
+                    match b {
+                        b'(' | b'[' | b'{' if !escaped => depth += 1,
+                        b')' | b']' | b'}' if !escaped => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let Some(close) = close else {
+                    return Lexical::Regex;
+                };
+                let mut end = close + 1;
+                while matches!(bytes.get(end), Some(b'i' | b'm' | b'u' | b'v')) {
+                    end += 1;
+                }
+                if close >= offset || (end > close + 1 && end >= offset) {
+                    return Lexical::Regex;
+                }
+                i = end;
+                operand = true;
+            }
+            b'*' if rest.starts_with(b"**") => {
+                // A descendant: an operand.
+                code(i, b'*');
+                code(i + 1, b'*');
+                i += 2;
+                operand = true;
+            }
+            c if OPERATOR_CHARS.as_bytes().contains(&c) => {
+                code(i, c);
+                if let Some((_, depth)) = templates.last_mut() {
+                    match c {
+                        b'{' => *depth += 1,
+                        b'}' => *depth -= 1,
+                        _ => {}
+                    }
+                }
+                operand = match c {
+                    b')' | b']' | b'}' => true,
+                    // A wildcard and a parent operator are operands; after an operand, they
+                    // multiply and give the remainder.
+                    b'*' | b'%' => !operand,
+                    _ => false,
+                };
+                i += 1;
+            }
+            _ => {
+                let c = text[i..].chars().next().expect("on a character boundary");
+                if c.is_whitespace() {
+                    i += c.len_utf8();
+                    continue;
+                }
+                // A word: a name, a variable, a number or a keyword.
+                let len = text[i..]
+                    .find(|c: char| !is_word_char(c))
+                    .unwrap_or(text.len() - i);
+                operand = !matches!(&text[i..i + len], "and" | "or" | "in");
+                i += len;
+            }
         }
-        i += 1;
     }
     match templates.last() {
         Some((_, 0)) => Lexical::TemplateText,
         _ => Lexical::Code,
-    }
-}
-
-/// Whether an operand ends just before `at`, where `<<` is then the less-than operator (as the
-/// lexer reads it after an operand): a name or literal, a closing bracket, or the `>>` that closed
-/// a template at `closed`. An approximation of what the parser knows.
-fn operand_before(text: &str, at: usize, closed: Option<usize>) -> bool {
-    let before = text[..at].trim_end();
-    if closed == Some(before.len()) {
-        return true;
-    }
-    let word = &before[before.trim_end_matches(is_word_char).len()..];
-    match before.chars().last() {
-        Some(c) if is_word_char(c) => !matches!(word, "and" | "or" | "in"),
-        Some(c) => ")]}\"'`".contains(c),
-        None => false,
     }
 }
 
@@ -603,10 +676,11 @@ fn name_span(node: &Node) -> Span {
 /// Inserts a field name, quoting it with backquotes when it is not a plain name.
 pub(crate) fn field_insert(name: &str) -> String {
     // A name is read up to an operator character, but a `«` where a token starts opens a
-    // template string.
+    // template string, and completion ends a name at a guillemet.
     let plain = !name.is_empty()
         && name.chars().all(is_word_char)
-        && !name.starts_with(|c: char| c.is_ascii_digit() || c == '$' || c == '«')
+        && !name.contains(['«', '»'])
+        && !name.starts_with(|c: char| c.is_ascii_digit() || c == '$')
         && !matches!(name, "and" | "or" | "in" | "true" | "false" | "null");
     if plain {
         name.to_owned()
@@ -834,8 +908,9 @@ fn shape_path(schema: &Schema, target: &Shape) -> Option<String> {
                 pending.push((items, format!("{path}[]")));
             }
             for (name, field) in member.shape.fields.iter().rev() {
+                let name = field_insert(name);
                 let path = if path.is_empty() {
-                    name.clone()
+                    name
                 } else {
                     format!("{path}.{name}")
                 };
@@ -1500,7 +1575,9 @@ impl LanguageService {
         };
         match lexical_state(text, offset) {
             // A template's text is not code: nothing to complete until a `{`.
-            Lexical::Comment | Lexical::TemplateText => return empty(Span::new(offset, offset)),
+            Lexical::Comment | Lexical::Regex | Lexical::TemplateText => {
+                return empty(Span::new(offset, offset));
+            }
             Lexical::String(start, closed) => {
                 // Complete a value of the comparison the literal is the right-hand side of; the
                 // whole literal is replaced. The rest of an unclosed literal stays as it is.
@@ -1526,13 +1603,10 @@ impl LanguageService {
                     value_request: self.value_request(&probe, prefix, range, quote),
                 };
             }
-            Lexical::Backquote(start) => {
-                // Complete a quoted field name; the closing quote is replaced too.
-                let end = if text[offset..].starts_with('`') {
-                    offset + 1
-                } else {
-                    offset
-                };
+            Lexical::Backquote(start, closed) => {
+                // Complete a quoted field name; the whole name is replaced, its closing quote
+                // too.
+                let end = closed.unwrap_or(offset);
                 let prefix = &text[start + 1..offset];
                 let modified = format!("{}{PLACEHOLDER}{}", &text[..start], &text[end..]);
                 let probe = self.probe(&modified, false);
@@ -1549,17 +1623,19 @@ impl LanguageService {
             Lexical::Code => {}
         }
 
-        // The word around the cursor.
+        // The word around the cursor. It ends at a guillemet, which VS Code inserts after a
+        // `{` it does not close (`«{cust|»`).
+        let in_word = |c: char| is_word_char(c) && c != '«' && c != '»';
         let start = text[..offset]
             .char_indices()
             .rev()
-            .take_while(|(_, c)| is_word_char(*c))
+            .take_while(|(_, c)| in_word(*c))
             .last()
             .map_or(offset, |(i, _)| i);
         let end = offset
             + text[offset..]
                 .chars()
-                .take_while(|c| is_word_char(*c))
+                .take_while(|c| in_word(*c))
                 .map(char::len_utf8)
                 .sum::<usize>();
         let prefix = &text[start..offset];
@@ -1612,7 +1688,14 @@ impl LanguageService {
         } else {
             PLACEHOLDER.to_owned()
         };
-        let modified = format!("{}{placeholder}{}", &text[..start], &text[end..]);
+        // A guillemet after the word would be read as part of the placeholder's name.
+        let rest = &text[end..];
+        let space = if rest.starts_with(['«', '»']) {
+            " "
+        } else {
+            ""
+        };
+        let modified = format!("{}{placeholder}{space}{rest}", &text[..start]);
         let probe = self.probe(&modified, variable_mode);
 
         let mut items = Vec::new();
@@ -1850,7 +1933,7 @@ impl LanguageService {
         let mut visit = |event: Event<'_, '_>| match event {
             Event::Field {
                 node, name, ctx, ..
-            } if self.schema.is_some() && ctx.is_known_objects() && !ctx.has_field(name) => {
+            } if ctx.is_known_objects() && !ctx.has_field(name) => {
                 let known: Vec<&str> = ctx.fields().iter().map(|(n, ..)| *n).collect();
                 let span = name_span(node);
                 out.push(Diagnostic::new(
@@ -2085,11 +2168,7 @@ impl LanguageService {
                         Some((other, defs)) if !other.types.is_empty() => {
                             let mut s = format!("`{name}`: {}", summary(other, defs));
                             if let Some(docs) = shape_docs(other, defs, None) {
-                                s.push_str(
-                                    "
-
-",
-                                );
+                                s.push_str("\n\n");
                                 s.push_str(&docs);
                             }
                             s
@@ -2103,8 +2182,18 @@ impl LanguageService {
                 };
                 consider(span, contents);
             }
-            Event::Variable { node, name, ty, .. } => {
-                let contents = match self.function(name) {
+            Event::Variable {
+                node,
+                name,
+                ty,
+                scope,
+            } => {
+                // A variable bound in the expression, or the host's, hides a built-in function
+                // of its name; a host function hides the host's variable.
+                let bound = scope.iter().any(|(n, _)| n == name)
+                    || (self.variables.iter().any(|(n, _)| n == name)
+                        && !self.functions.iter().any(|f| f.name == name));
+                let contents = match self.function(name).filter(|_| !bound) {
                     Some(f) => format!("`${}{}`\n\n{}", f.name, f.signature, f.summary),
                     None => match ty.shapes.as_slice() {
                         [shape] => format!("`${name}`: {}", summary(shape.shape, shape.defs)),
@@ -2125,53 +2214,46 @@ impl LanguageService {
 
     /// The function call around `offset` and the argument being edited.
     pub fn signature_help(&self, text: &str, offset: usize) -> Option<SignatureHelp> {
-        let offset = offset.min(text.len());
-        let bytes = text.as_bytes();
-        let mut depth = 0i32;
-        let mut commas = 0;
-        let mut i = offset;
-        while i > 0 {
-            i -= 1;
-            let state = lexical_state(text, i);
-            // The braces of a template's expression count as those of an object.
-            let template_brace = match bytes[i] {
-                b'{' => state == Lexical::TemplateText,
-                b'}' => {
-                    state == Lexical::Code && lexical_state(text, i + 1) == Lexical::TemplateText
-                }
-                _ => false,
-            };
-            if state != Lexical::Code && !template_brace {
-                continue;
-            }
-            match bytes[i] {
-                b')' | b']' | b'}' => depth += 1,
-                b'[' | b'{' if depth > 0 => depth -= 1,
-                b'[' | b'{' => return None,
-                b'(' if depth > 0 => depth -= 1,
-                b'(' => {
-                    let name_end = text[..i].trim_end().len();
-                    let name_start = text[..name_end]
-                        .char_indices()
-                        .rev()
-                        .take_while(|(_, c)| is_word_char(*c))
-                        .last()
-                        .map_or(name_end, |(j, _)| j);
-                    let name = text[name_start..name_end].strip_prefix('$')?;
-                    let f = self.function(name)?;
-                    return Some(SignatureHelp {
-                        name: format!("${name}"),
-                        signature: f.signature,
-                        params: f.params.iter().map(|p| format!("${p}")).collect(),
-                        active_param: commas,
-                        summary: f.summary,
-                    });
-                }
-                b',' if depth == 0 => commas += 1,
-                _ => {}
-            }
+        let mut offset = offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
         }
-        None
+        // The brackets open at `offset`, innermost last: each with where it is and the commas
+        // read inside it. The braces of a template's expression count as those of an object.
+        let mut open: Vec<(u8, usize, usize)> = Vec::new();
+        scan(text, offset, |i, c| match c {
+            b'(' | b'[' | b'{' => open.push((c, i, 0)),
+            b')' | b']' | b'}' => {
+                open.pop();
+            }
+            b',' => {
+                if let Some((_, _, commas)) = open.last_mut() {
+                    *commas += 1;
+                }
+            }
+            _ => {}
+        });
+        let &(b'(', i, commas) = open.last()? else {
+            return None;
+        };
+        let name_end = text[..i].trim_end().len();
+        let name_start = text[..name_end]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_word_char(*c))
+            .last()
+            .map_or(name_end, |(j, _)| j);
+        let name = text[name_start..name_end].strip_prefix('$')?;
+        let f = self.function(name)?;
+        // `~>` passes its left-hand side as the first argument.
+        let chained = text[..name_start].trim_end().ends_with("~>");
+        Some(SignatureHelp {
+            name: format!("${name}"),
+            signature: f.signature,
+            params: f.params.iter().map(|p| format!("${p}")).collect(),
+            active_param: commas + usize::from(chained),
+            summary: f.summary,
+        })
     }
 }
 

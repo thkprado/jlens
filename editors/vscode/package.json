@@ -62,7 +62,10 @@
       {
         "language": "jsonata",
         "scopeName": "source.jsonata",
-        "path": "./syntaxes/jsonata.tmLanguage.json"
+        "path": "./syntaxes/jsonata.tmLanguage.json",
+        "tokenTypes": {
+          "meta.template.expression.jsonata": "other"
+        }
       }
     ],
     "commands": [

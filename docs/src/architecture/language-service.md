@@ -112,8 +112,11 @@ The services are all visitors over the same walk.
 
 Completion has to work on text that does not parse yet, so it proceeds in four steps:
 
-1. **Lexical check.** If the cursor is inside a string or a comment, nothing is suggested. If it
-   is inside a backquoted name, a quoted field name is completed.
+1. **Lexical check.** The text before the cursor is read once, as the lexer reads it: a `/`
+   or `<<` after an operand is division or less-than, elsewhere it opens a regular expression
+   or a template. Inside a comment, a regular expression or a template's text, nothing is
+   suggested; inside a string, the values it may be compared with. Inside a backquoted name, a
+   quoted field name is completed, and the whole name is replaced.
 2. **The word at the cursor** becomes the replacement range. If the previous token ends an
    operand (a name, a literal, or a closing bracket) and is not `and`, `or` or `in`, and there is
    whitespace before the cursor, operators are suggested instead.
@@ -190,7 +193,9 @@ machinery as `$map(items, function($i){ $i.`.
   the request is all it returns.
 - **Hover** keeps the innermost field or variable event whose span contains the offset, and
   renders its type and documentation as Markdown.
-- **Signature help** scans backwards from the cursor for the unmatched `(` of a call, ignoring
-  strings and comments and balancing brackets. It counts the top-level commas to find the
-  active parameter, and looks the function up among the declared host functions, then in the
-  built-in catalog.
+- **Signature help** reads the text before the cursor once, as the lexical check does, and
+  keeps the brackets left open, with the commas read in each: the braces of a template's
+  expression are an object's, and nothing in a string, a comment or a regular expression
+  counts. The innermost one must be the `(` of a call; its commas give the active parameter, one
+  more after `~>`, which passes the first argument. The function is looked up among the
+  declared host functions, then in the built-in catalog.

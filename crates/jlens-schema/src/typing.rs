@@ -697,14 +697,34 @@ impl<'s> Walker<'s, '_> {
                     let mut one_array = None;
                     let holds_several = res.may_hold_several();
                     let stages = &step.attrs.stages;
+                    // The step's position and focus are bound before its filters, which read
+                    // them; a filter after a focus (`items@$v[...]`) is evaluated against the
+                    // context of the step, as jsonata-js evaluates it over the tuples.
+                    if let Some(index) = &step.attrs.index {
+                        (self.visit)(Event::Bind { name: index });
+                        scope.push((index.clone(), Ty::scalar()));
+                    }
+                    if let Some(focus) = &step.attrs.focus {
+                        (self.visit)(Event::Bind { name: focus });
+                        scope.push((focus.clone(), elements.clone()));
+                    }
                     for (ss, stage) in stages.iter().enumerate() {
+                        if let Stage::Index { var, .. } = stage {
+                            (self.visit)(Event::Bind { name: var });
+                            scope.push((var.clone(), Ty::scalar()));
+                        }
                         if let Stage::Filter {
                             expr,
                             span,
                             constant,
                         } = stage
                         {
-                            let test = self.walk(expr, &elements, scope);
+                            let over = if step.attrs.focus.is_some() {
+                                &cur
+                            } else {
+                                &elements
+                            };
+                            let test = self.walk(expr, over, scope);
                             undefined = undefined.or(Some(*span));
                             if !index && holds_several {
                                 sequence = sequence.or(Some(*span));
@@ -749,17 +769,10 @@ impl<'s> Walker<'s, '_> {
                             self.walk(v, &elements, scope);
                         }
                     }
-                    if let Some(index) = &step.attrs.index {
-                        (self.visit)(Event::Bind { name: index });
-                        scope.push((index.clone(), Ty::scalar()));
-                    }
-                    match &step.attrs.focus {
-                        Some(focus) => {
-                            (self.visit)(Event::Bind { name: focus });
-                            scope.push((focus.clone(), elements));
-                            bound = true;
-                        }
-                        None => cur = elements,
+                    if step.attrs.focus.is_some() {
+                        bound = true;
+                    } else {
+                        cur = elements;
                     }
                     result = res;
                 }
@@ -1008,7 +1021,7 @@ impl<'s> Walker<'s, '_> {
             NodeKind::Placeholder | NodeKind::Error { .. } => Ty::unknown(),
         };
         let mut ty = ty;
-        let elements = ty.elements();
+        let mut elements = ty.elements();
         let index = Self::index_filter_of(&node.attrs.predicate);
         // Whether the filters so far were literal indexes, each of which takes one item of
         // one value: the next one takes an item of that item. A step read outside a path may
@@ -1031,7 +1044,11 @@ impl<'s> Walker<'s, '_> {
                 let literal = Self::literal_index(Some(stage)).filter(|_| one);
                 one = literal.is_some();
                 ty = match literal.and_then(|index| ty.item_at(index)) {
-                    Some(item) => item,
+                    // The filters after a literal index read the item it took.
+                    Some(item) => {
+                        elements = item.elements();
+                        item
+                    }
                     None => {
                         let sequence = (!index && ty.may_hold_several()).then_some(*span);
                         let mut kept = held.read(&ty);

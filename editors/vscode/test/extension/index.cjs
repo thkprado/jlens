@@ -100,6 +100,26 @@ const tests = {
     assert.match(text, /\$sum/);
   },
 
+  async "brackets and quotes close inside a template's expression"() {
+    const typed = async (text, offset, keys) => {
+      const document = await vscode.workspace.openTextDocument({ language: "jsonata", content: text });
+      const editor = await vscode.window.showTextDocument(document);
+      const at = document.positionAt(offset);
+      editor.selection = new vscode.Selection(at, at);
+      await vscode.commands.executeCommand("type", { text: keys });
+      const result = document.getText();
+      await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
+      return result;
+    };
+    // A bracket closes before `»`, which closes a pair, and the expression is code, not string
+    // (its scope is of the token type `other`).
+    assert.equal(await typed("«»", 1, "{"), "«{}»");
+    assert.equal(await typed("«{}»", 2, "'"), "«{''}»");
+    assert.equal(await typed("«{}»", 2, "«"), "«{«»}»");
+    // In the template's text, a quote is text.
+    assert.equal(await typed("«a »", 3, "'"), "«a '»");
+  },
+
   async "jlens.json is checked by its JSON Schema"() {
     // The editors guide's example, then a pattern with a misspelled setting on line 10 and a
     // type that JSON does not have on line 11.

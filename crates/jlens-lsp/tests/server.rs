@@ -557,3 +557,73 @@ fn a_schema_follows_the_files_beside_it() {
     );
     client.shutdown();
 }
+
+#[test]
+fn completion_filters_on_the_text_it_replaces() {
+    let folder = Folder::new("filter");
+    folder.write("order.json", &order_schema());
+    folder.write("jlens.json", r#"{"*.jsonata": {"schema": "order.json"}}"#);
+    let (mut client, _) = Client::start(Some(&folder.0), json!({}), Value::Null);
+    let rule = folder.uri("rule.jsonata");
+    // VS Code filters the items on the text of the range they replace: the backquote is part
+    // of it, so the filter text has it too.
+    client.open(&rule, "`cust");
+    client.diagnostics(&rule);
+    let completion = client.at("textDocument/completion", &rule, 0, 5);
+    let item = &completion[0];
+    assert_eq!(item["label"], "customer");
+    assert_eq!(item["textEdit"]["range"], range((0, 0), (0, 5)));
+    assert_eq!(item["filterText"], "`customer`");
+    client.shutdown();
+}
+
+#[test]
+fn a_schema_in_a_parent_folder_follows_the_files_beside_it() {
+    let folder = Folder::new("parent");
+    folder.write(
+        "shared/order.json",
+        r#"{"type": "object", "properties": {"customer": {"$ref": "../shared/common.json#/$defs/person"}}}"#,
+    );
+    folder.write(
+        "shared/common.json",
+        r#"{"$defs": {"person": {"type": "object", "properties": {"name": {"type": "string"}}}}}"#,
+    );
+    folder.write(
+        "work/jlens.json",
+        r#"{"*.jsonata": {"schema": "../shared/order.json"}}"#,
+    );
+    let work = folder.0.join("work");
+    let (mut client, _) = Client::start(Some(&work), json!({}), Value::Null);
+    let rule = uri(&work.join("rule.jsonata"));
+    client.open(&rule, "customer.nme");
+    let codes: Vec<String> = client.diagnostics(&rule).into_iter().map(|d| d.0).collect();
+    assert_eq!(codes, ["W0201"]);
+    let shown: Vec<&Value> = client
+        .notifications
+        .iter()
+        .filter(|n| n.method == "window/showMessage")
+        .map(|n| &n.params["message"])
+        .collect();
+    assert!(shown.is_empty(), "{shown:?}");
+    client.shutdown();
+}
+
+/// Windows paths differ in case only where they name the same file.
+#[cfg(windows)]
+#[test]
+fn a_folder_matches_its_files_whatever_their_case() {
+    let folder = Folder::new("Case");
+    folder.write("order.json", &order_schema());
+    folder.write(
+        "jlens.json",
+        r#"{"Rules/*.jsonata": {"schema": "order.json"}}"#,
+    );
+    let (mut client, _) = Client::start(Some(&folder.0), json!({}), Value::Null);
+    let path = folder.0.join("rules").join("rule.jsonata");
+    let lower = PathBuf::from(path.to_string_lossy().to_lowercase());
+    let rule = uri(&lower);
+    client.open(&rule, "customer.nme");
+    let codes: Vec<String> = client.diagnostics(&rule).into_iter().map(|d| d.0).collect();
+    assert_eq!(codes, ["W0201"]);
+    client.shutdown();
+}

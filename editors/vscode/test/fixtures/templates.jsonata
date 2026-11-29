@@ -4,3 +4,4 @@
 «outer {«inner {x}»} and {<<y>>}»
 "a" < <<b>> and <<a>><<<b>>
 <<n={λ($x)<a<n>>{$x}([1,2])}>>
+items.<<Hello {name}>> & $in<<<b>>
