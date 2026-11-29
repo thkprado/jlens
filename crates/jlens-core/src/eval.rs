@@ -1157,7 +1157,10 @@ impl<'a> Evaluator<'_, 'a> {
             }
             NodeKind::Array { items } => self.array_constructor(expr, items, input, env)?,
             NodeKind::Object { pairs } => self.group(pairs, expr, input.clone(), env)?,
-            NodeKind::Name { name } => functions::lookup(input, name, &mut self.visits())?,
+            NodeKind::Name { name } => match input {
+                Value::Array(_) => functions::lookup(input, name, &mut self.visits())?,
+                other => functions::field(other, name),
+            },
             NodeKind::String { value } => Value::string(self.literal(expr, value)),
             NodeKind::Template { parts } => self.template(expr, parts, input, env)?,
             NodeKind::Number { value } => Value::Number(*value),
@@ -1176,9 +1179,8 @@ impl<'a> Evaluator<'_, 'a> {
                 otherwise,
             } => {
                 let c = self.eval(condition, input, env)?;
-                let holds = boolean(&c, &mut self.visits())
-                    .map_err(|e| e.at(expr.span, expr.position))?
-                    == Some(true);
+                let holds =
+                    boolean(&c, self).map_err(|e| e.at(expr.span, expr.position))? == Some(true);
                 if let Some(t) = self.tracer.as_deref_mut() {
                     let taken = match (holds, otherwise.is_some()) {
                         (true, _) => Branch::Then,
@@ -1199,8 +1201,7 @@ impl<'a> Evaluator<'_, 'a> {
                 let value = self.eval(lhs, input, env)?;
                 let keep = match op {
                     FallbackOp::Default => {
-                        boolean(&value, &mut self.visits())
-                            .map_err(|e| e.at(expr.span, expr.position))?
+                        boolean(&value, self).map_err(|e| e.at(expr.span, expr.position))?
                             == Some(true)
                     }
                     FallbackOp::Coalesce => !value.is_undefined(),
@@ -1794,7 +1795,7 @@ impl<'a> Evaluator<'_, 'a> {
                         results.push(item.clone());
                     }
                 }
-            } else if boolean(&res, &mut self.visits())? == Some(true) {
+            } else if boolean(&res, self)? == Some(true) {
                 results.push(item.clone());
             }
             if let Some(t) = self.tracer.as_deref_mut() {
@@ -1844,7 +1845,7 @@ impl<'a> Evaluator<'_, 'a> {
                 Some(a) => a.pick(&indexes, results),
                 None => results.extend(indexes.iter().map(|_| input.clone())),
             }
-        } else if boolean(&res, &mut self.visits())? == Some(true) {
+        } else if boolean(&res, self)? == Some(true) {
             match array {
                 Some(a) => results.extend(a.items().iter().cloned()),
                 None => results.push(input.clone()),
@@ -2043,9 +2044,7 @@ impl<'a> Evaluator<'_, 'a> {
         let lhs = self.eval(lhs_node, input, env)?;
 
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            let l = boolean(&lhs, &mut self.visits())
-                .map_err(locate)?
-                .unwrap_or(false);
+            let l = boolean(&lhs, self).map_err(locate)?.unwrap_or(false);
             let decided = match op {
                 BinaryOp::And if !l => Some(false),
                 BinaryOp::Or if l => Some(true),
@@ -2060,9 +2059,7 @@ impl<'a> Evaluator<'_, 'a> {
                 Some(value) => value,
                 None => {
                     let rhs = self.eval(rhs_node, input, env).map_err(locate)?;
-                    boolean(&rhs, &mut self.visits())
-                        .map_err(locate)?
-                        .unwrap_or(false)
+                    boolean(&rhs, self).map_err(locate)?.unwrap_or(false)
                 }
             };
             return Ok(Value::Bool(result));
@@ -2090,7 +2087,7 @@ impl<'a> Evaluator<'_, 'a> {
             BinaryOp::Eq | BinaryOp::Ne => Ok(if lhs.is_undefined() || rhs.is_undefined() {
                 Value::Bool(false)
             } else {
-                Value::Bool(lhs.deep_eq_within(&rhs, &mut self.visits())? == (op == BinaryOp::Eq))
+                Value::Bool(lhs.deep_eq_within(&rhs, self)? == (op == BinaryOp::Eq))
             }),
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => comparison(&lhs, &rhs, op),
             BinaryOp::Concat => {

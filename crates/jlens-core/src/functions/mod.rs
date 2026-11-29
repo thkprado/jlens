@@ -195,8 +195,8 @@ natives! {
     "random" "<:n>" [] 0 Numeric "A pseudo-random number between 0 (inclusive) and 1 (exclusive)" => |ev, _, _| Ok(Value::Number(ev.random()));
 
     // Boolean
-    "boolean" "<x-:b>" ["arg"] 1 Boolean "The effective boolean value of a value" => |ev, a, _| Ok(boolean(&arg(&a, 0), &mut ev.visits())?.map_or(Value::Undefined, Value::Bool));
-    "not" "<x-:b>" ["arg"] 1 Boolean "Logical negation of the effective boolean value" => |ev, a, _| Ok(boolean(&arg(&a, 0), &mut ev.visits())?.map_or(Value::Undefined, |b| Value::Bool(!b)));
+    "boolean" "<x-:b>" ["arg"] 1 Boolean "The effective boolean value of a value" => |ev, a, _| Ok(boolean(&arg(&a, 0), ev)?.map_or(Value::Undefined, Value::Bool));
+    "not" "<x-:b>" ["arg"] 1 Boolean "Logical negation of the effective boolean value" => |ev, a, _| Ok(boolean(&arg(&a, 0), ev)?.map_or(Value::Undefined, |b| Value::Bool(!b)));
     "exists" "<x:b>" ["arg"] 1 Boolean "Whether a value is defined" => |_, a, _| Ok(Value::Bool(!arg(&a, 0).is_undefined()));
 
     // Higher-order
@@ -290,8 +290,10 @@ pub(crate) fn native_value<'a>(name: &str) -> Option<Value<'a>> {
 // ---------------------------------------------------------------------------------------------
 // Helpers shared with the evaluator.
 
-/// The effective boolean value (`$boolean`); `None` for undefined.
-pub(crate) fn boolean<'a>(v: &Value<'a>, visits: &mut Visits<'_>) -> Result<Option<bool>> {
+/// The effective boolean value (`$boolean`); `None` for undefined. An array's items are walked
+/// with visits that poll `poll`, built only then: the other values, the common case, take no
+/// more than they did.
+pub(crate) fn boolean<'a>(v: &Value<'a>, poll: &dyn value::Poll) -> Result<Option<bool>> {
     // An array of one item has the value of its item.
     let mut v = v;
     while let Value::Array(a) = v
@@ -301,29 +303,25 @@ pub(crate) fn boolean<'a>(v: &Value<'a>, visits: &mut Visits<'_>) -> Result<Opti
     }
     Ok(Some(match v {
         Value::Undefined => return Ok(None),
-        // Whether any item is true, the items of nested arrays included, all of them checked.
-        Value::Array(a) => {
-            let mut any = false;
-            value::for_each_leaf(a.items(), visits, |item, _| {
-                any |= leaf_boolean(item)? == Some(true);
-                Ok(())
-            })?;
-            any
-        }
-        other => return leaf_boolean(other),
-    }))
-}
-
-/// [`boolean`] of a value that is not an array.
-fn leaf_boolean<'a>(v: &Value<'a>) -> Result<Option<bool>> {
-    Ok(Some(match v {
-        Value::Undefined => return Ok(None),
+        Value::Array(a) => any_true(a.items(), &mut Visits::new(poll))?,
         Value::String(s) => !s.is_empty(),
         Value::Number(n) => v.is_numeric()? && *n != 0.0,
         Value::Object(o) => !o.borrow().is_empty(),
         Value::Bool(b) => *b,
-        Value::Null | Value::Function(_) | Value::Array(_) => false,
+        Value::Null | Value::Function(_) => false,
     }))
+}
+
+/// Whether any item is true, the items of nested arrays included, all of them checked.
+#[inline(never)]
+fn any_true<'a>(items: &[Value<'a>], visits: &mut Visits<'_>) -> Result<bool> {
+    let mut any = false;
+    value::for_each_leaf(items, visits, |item, _| {
+        // A leaf is no array, so it walks nothing.
+        any |= boolean(item, &value::Unpolled)? == Some(true);
+        Ok(())
+    })?;
+    Ok(any)
 }
 
 /// Looks up a field in an object, or in each object of an array (flattening one level), each

@@ -760,6 +760,15 @@ pub(crate) trait Poll {
     fn poll(&self, steps: u64) -> Result<()>;
 }
 
+/// The poll of a walk outside an evaluation, or of one that walks nothing: never fails.
+pub(crate) struct Unpolled;
+
+impl Poll for Unpolled {
+    fn poll(&self, _: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// The visits of a walk over the items and fields of values, which polls the evaluation once
 /// every [`Visits::PER_STEP`], a poll standing for a step, as one of the backtracker's does. A
 /// value can hold one array many times over: forty levels of `[$a, $a]` take forty arrays of
@@ -828,7 +837,7 @@ impl<'p> Visits<'p> {
 struct Equal<'v, 'p> {
     visits: &'v mut Visits<'p>,
     count: usize,
-    found: HashSet<(*const (), *const ()), foldhash::fast::RandomState>,
+    found: Option<HashSet<(*const (), *const ()), foldhash::fast::RandomState>>,
 }
 
 impl Equal<'_, '_> {
@@ -838,7 +847,9 @@ impl Equal<'_, '_> {
     /// Whether `pair` was found equal and remembered.
     #[inline]
     fn known(&self, pair: (*const (), *const ())) -> bool {
-        !self.found.is_empty() && self.found.contains(&pair)
+        self.found
+            .as_ref()
+            .is_some_and(|found| found.contains(&pair))
     }
 
     /// Counts `pair` as found equal, remembering it past [`Equal::COUNTED`].
@@ -847,7 +858,7 @@ impl Equal<'_, '_> {
         if self.count < Equal::COUNTED {
             self.count += 1;
         } else {
-            self.found.insert(pair);
+            self.found.get_or_insert_with(HashSet::default).insert(pair);
         }
     }
 }
@@ -1189,21 +1200,29 @@ impl<'a> Value<'a> {
     /// [`Value::deep_eq_within`] outside an evaluation.
     #[cfg(test)]
     pub(crate) fn deep_eq(&self, other: &Value<'a>) -> Result<bool> {
-        self.deep_eq_within(other, &mut Visits::unwatched())
+        self.deep_eq_within(other, &Unpolled)
     }
 
     /// Deep equality (jsonata-js `isDeepEqual`), used by `=` and `!=`, each pair of values below
-    /// the two a visit. Values nested more than [`MAX_NESTING`] levels deep are not compared:
-    /// `U1001`.
-    pub(crate) fn deep_eq_within(
-        &self,
-        other: &Value<'a>,
-        visits: &mut Visits<'_>,
-    ) -> Result<bool> {
+    /// the two a visit that polls `poll`. Values nested more than [`MAX_NESTING`] levels deep are
+    /// not compared: `U1001`. Two scalars, the common case, are compared with nothing built.
+    #[inline]
+    pub(crate) fn deep_eq_within(&self, other: &Value<'a>, poll: &dyn Poll) -> Result<bool> {
+        match (self, other) {
+            (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_)) => {
+                self.deep_eq_walk(other, &mut Visits::new(poll))
+            }
+            _ => Ok(self.strict_eq(other)),
+        }
+    }
+
+    /// [`Value::deep_eq_within`] of two arrays or two objects, with the visits of a walk.
+    #[inline(never)]
+    pub(crate) fn deep_eq_walk(&self, other: &Value<'a>, visits: &mut Visits<'_>) -> Result<bool> {
         let mut equal = Equal {
             visits,
             count: 0,
-            found: HashSet::default(),
+            found: None,
         };
         self.deep_eq_at(other, 0, &mut equal)
     }

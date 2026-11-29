@@ -48,7 +48,7 @@ pub(super) fn filter<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
     let mut out = Vec::new();
     for (i, item) in arr.items_or_self().iter().enumerate() {
         let args = hof_args(&func, item.clone(), Value::Number(i as f64), arr.clone());
-        if boolean(&call(ev, &func, args, c)?, &mut ev.visits())? == Some(true) {
+        if boolean(&call(ev, &func, args, c)?, ev)? == Some(true) {
             out.push(item.clone());
         }
     }
@@ -67,7 +67,7 @@ pub(super) fn single<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
             true
         } else {
             let args = hof_args(&func, item.clone(), Value::Number(i as f64), arr.clone());
-            boolean(&call(ev, &func, args, c)?, &mut ev.visits())? == Some(true)
+            boolean(&call(ev, &func, args, c)?, ev)? == Some(true)
         };
         if positive {
             if found.is_some() {
@@ -151,7 +151,7 @@ pub(super) fn sift<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
             Value::string(key.clone()),
             obj.clone(),
         );
-        if boolean(&call(ev, &func, args, c)?, &mut ev.visits())? == Some(true) {
+        if boolean(&call(ev, &func, args, c)?, ev)? == Some(true) {
             out.insert(key, value);
         }
     }
@@ -454,7 +454,7 @@ fn is_kept<'a>(kept: &[Value<'a>], v: &Value<'a>, visits: &mut Visits<'_>) -> Re
         Value::Array(_) | Value::Object(_) => {
             for k in kept {
                 visits.visit()?;
-                if v.deep_eq_within(k, visits)? {
+                if v.deep_eq_walk(k, visits)? {
                     return Ok(true);
                 }
             }
@@ -540,7 +540,7 @@ fn keep_by_table<'i, 'a>(
         let mut seen = false;
         while let Some(kept) = earlier {
             visits.visit()?;
-            if v.deep_eq_within(&out[kept as usize], visits)? {
+            if v.deep_eq_walk(&out[kept as usize], visits)? {
                 seen = true;
                 break;
             }
