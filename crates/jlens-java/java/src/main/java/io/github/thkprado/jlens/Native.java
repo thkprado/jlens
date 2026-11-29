@@ -294,14 +294,15 @@ final class Native {
 
     /**
      * Evaluates against Java objects: {@code input} is the buffer of the input's level, and the C
-     * API reads the rest through {@link #READER}. The reply's bytes.
+     * API reads the rest through {@link #READER}, which it gives {@code context}, the reader's
+     * number. The reply's bytes.
      */
-    static byte[] evaluateSource(long expression, long input, long bindings, long options,
-            int format) {
+    static byte[] evaluateSource(long expression, long input, long context, long bindings,
+            long options, int format) {
         int slot = slot();
         Scratch scratch = acquire(slot);
         try {
-            return reply((long) EVALUATE_SOURCE.invokeExact(expression, input, READER, 0L,
+            return reply((long) EVALUATE_SOURCE.invokeExact(expression, input, READER, context,
                     bindings, options, format, scratch.handle()), scratch);
         } catch (Throwable e) {
             throw failed(e);
@@ -628,12 +629,13 @@ final class Native {
 
     /**
      * The exception of an error reply. {@code U2002}, a handle that names no live object, means
-     * that a Java object was closed while in use.
+     * that a Java object was closed while in use; one a host function threw is its own, thrown
+     * again as itself (0.38 #7).
      */
     private static RuntimeException error(byte[] bytes) {
         JlensException error = JlensException.fromEnvelope(
                 new String(bytes, 1, bytes.length - 1, StandardCharsets.UTF_8));
-        if (error.code().equals("U2002")) {
+        if (error.code().equals("U2002") && error.hostException() < 0) {
             return new IllegalStateException("jlens: the " + error.token().orElse("object")
                     + " was closed", error);
         }

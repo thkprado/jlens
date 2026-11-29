@@ -17,7 +17,9 @@
 //! - [`REPLY_UNDEFINED`]: the result is undefined;
 //! - [`REPLY_VALUES`] then one value: the result;
 //! - [`REPLY_ERROR`] then a JSON object: the function failed. With `failure`, a number that
-//!   [`call`] gave, the error is that call's, let through. Otherwise it is an error of `code`,
+//!   [`call`] gave, the error is that call's, let through, while the outermost host function
+//!   that call ran in runs: the errors are kept until it returns, so that a host that keeps one
+//!   for later gives the rest too (0.38 #7). Otherwise it is an error of `code`,
 //!   with `message` and `token` when they are given, and `exception`, a number the host gives
 //!   the exception it keeps, which the evaluation's error envelope carries back as
 //!   `hostException` so that the host can throw it again.

@@ -4,6 +4,8 @@ import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Iterator;
+import java.util.Map;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -23,7 +25,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * @param maxStringLength the longest string the evaluation may build ({@code U1001})
  * @param maxArrayLength the longest array the evaluation may build ({@code U1001})
  * @param maxResultSize the largest result, in bytes of JSON text ({@code U1001})
- * @param now the time {@code $now()} and {@code $millis()} return, the clock's by default
+ * @param now the time {@code $now()} and {@code $millis()} return, the clock's by default,
+ *     within 8.64e15 ms of 1970, as a JavaScript date
  * @param seed the seed of {@code $random()} and {@code $shuffle()}, random by default
  */
 public record Options(
@@ -36,10 +39,14 @@ public record Options(
         Instant now,
         Long seed) {
 
+    /** The range of a JavaScript date: 100,000,000 days on either side of 1970. */
+    private static final Instant EARLIEST = Instant.ofEpochMilli(-8_640_000_000_000_000L);
+    private static final Instant LATEST = Instant.ofEpochMilli(8_640_000_000_000_000L);
+
     /** The defaults: every component {@code null}. */
     public static final Options DEFAULTS = new Options(null, null, null, null, null, null, null, null);
 
-    /** Checks that no limit is negative. */
+    /** Checks that no limit is negative, and that {@code now} is a JavaScript date. */
     public Options {
         if (timeout != null && timeout.isNegative()) throw negative("timeout");
         if (maxDepth != null && maxDepth < 0) throw negative("maxDepth");
@@ -47,6 +54,12 @@ public record Options(
         if (maxStringLength != null && maxStringLength < 0) throw negative("maxStringLength");
         if (maxArrayLength != null && maxArrayLength < 0) throw negative("maxArrayLength");
         if (maxResultSize != null && maxResultSize < 0) throw negative("maxResultSize");
+        if (now != null && (now.isBefore(EARLIEST) || now.isAfter(LATEST))) {
+            // toEpochMilli failed at the first evaluation, or the core read a time no date has
+            // (0.38 #7).
+            throw new IllegalArgumentException("now must lie within 8.64e15 ms of 1970, as a"
+                    + " JavaScript date does: " + now);
+        }
     }
 
     private static IllegalArgumentException negative(String name) {
@@ -156,18 +169,31 @@ public record Options(
     }
 
     /**
-     * Removes one kept object not used since the last look, other than {@code made}, clearing
-     * the mark of those used meanwhile: each gets a second chance.
+     * Where the last look for options to let go stopped, its next one starting there: a look
+     * that started over from the first entries cleared their marks each time, and let options
+     * used between every few evaluations go while those it never reached stayed (0.38 #7).
+     * Guarded by {@link #HAND}; the map's iterators are weakly
+     * consistent, so that one outlives the changes made since it began.
+     */
+    private static Iterator<Map.Entry<Options, Kept>> hand;
+    private static final Object HAND = new Object();
+
+    /**
+     * Removes one kept object not used since the hand last passed it, other than {@code made},
+     * clearing the mark of those used meanwhile: each gets a second chance, a turn of the hand
+     * after the last.
      */
     private static void letOneGo(Kept made) {
-        for (int look = 0; look < 2; look++) {
-            for (var members = NATIVE.values().iterator(); members.hasNext(); ) {
-                Kept kept = members.next();
+        synchronized (HAND) {
+            for (int step = 0, steps = 2 * NATIVE.size() + 2; step < steps; step++) {
+                if (hand == null || !hand.hasNext()) hand = NATIVE.entrySet().iterator();
+                if (!hand.hasNext()) return;
+                Map.Entry<Options, Kept> entry = hand.next();
+                Kept kept = entry.getValue();
                 if (kept == made) continue;
                 if (kept.used) {
                     kept.used = false;
-                } else {
-                    members.remove();
+                } else if (NATIVE.remove(entry.getKey(), kept)) {
                     return;
                 }
             }
@@ -319,6 +345,8 @@ public record Options(
          * The options.
          *
          * @return the options built
+         * @throws IllegalArgumentException when a limit is negative, or {@code now} lies beyond the
+         *     range of a JavaScript date
          */
         public Options build() {
             return new Options(timeout, maxDepth, maxSteps, maxStringLength, maxArrayLength,

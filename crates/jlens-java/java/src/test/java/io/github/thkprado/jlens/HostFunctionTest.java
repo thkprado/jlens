@@ -258,6 +258,69 @@ class HostFunctionTest {
         }
     }
 
+    /** An exception whose code, its class's name, is the C API's for a closed object. */
+    static final class U2002 extends RuntimeException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    void aHostExceptionWithTheCodeOfAClosedObjectIsThrownAsItself() {
+        // U2002 became an IllegalStateException before the host's exception was looked for
+        // (0.38 #7).
+        U2002 named = new U2002();
+        JlensException coded = JlensException.fromEnvelope("{\"code\":\"U2002\",\"message\":\"gone\"}");
+        for (RuntimeException thrown : List.of(named, coded)) {
+            Bindings failing = Bindings.builder().function("f", 0, args -> { throw thrown; }).build();
+            assertSame(thrown, assertThrows(RuntimeException.class, () -> evaluate("$f()", failing)));
+            assertSame(thrown, assertThrows(RuntimeException.class,
+                    () -> evaluate("$apply($f)", Bindings.builder()
+                            .function("f", 0, args -> { throw thrown; })
+                            .function("apply", 1, args -> ((JsonataFunction) args.get(0)).call())
+                            .build())));
+        }
+    }
+
+    @Test
+    void anExceptionKeptForALaterCallIsThrownAgain() {
+        // The C API forgets the errors of a host function's calls once it returns: an error kept
+        // and thrown by a later call came back as a bare "Exception" (0.38 #7).
+        List<Throwable> kept = new ArrayList<>();
+        Bindings keeping = Bindings.builder()
+                .function("keep", 1, args -> {
+                    try {
+                        return ((JsonataFunction) args.get(0)).call();
+                    } catch (JlensException | RateException e) {
+                        kept.add(e);
+                        return null;
+                    }
+                })
+                .function("rethrow", 0, args -> { throw Host.sneaky(kept.getLast()); })
+                .function("rate", 0, args -> { throw new RateException("down"); })
+                .build();
+        JlensException error = assertThrows(JlensException.class,
+                () -> evaluate("($keep(function() { $error('no') }); $rethrow())", keeping));
+        assertSame(kept.getLast(), error);
+        assertEquals("D3137", error.code());
+        RateException down = assertThrows(RateException.class,
+                () -> evaluate("($keep($rate); $rethrow())", keeping));
+        assertSame(kept.getLast(), down);
+        // Thrown again by the call that kept it, the error is let through as it was.
+        Bindings through = Bindings.builder()
+                .function("apply", 1, args -> {
+                    try {
+                        return ((JsonataFunction) args.get(0)).call();
+                    } catch (JlensException e) {
+                        throw e;
+                    }
+                })
+                .build();
+        JlensException typed = assertThrows(JlensException.class,
+                () -> evaluate("$apply(function() { 1 + 'a' })", through));
+        assertEquals("T2002", typed.code());
+        assertEquals(OptionalInt.of(23), typed.position());
+    }
+
     @Test
     void asynchronousHostFunctionsFailWithU1002() {
         Bindings fetch = Bindings.builder()

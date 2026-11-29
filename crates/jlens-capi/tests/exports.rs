@@ -852,6 +852,38 @@ fn an_idle_thread_that_found_a_document_keeps_no_other_thread_from_sweeping_it()
     assert_eq!(jlens_expression_free(expression), 1);
 }
 
+#[test]
+fn a_thread_drops_the_freed_expressions_bindings_and_options_it_found_at_its_next_call() {
+    // As the documents' conversions are dropped (0.37 #4): an idle thread of a pool keeps none
+    // of what was freed past its next call of any export (0.38 #7).
+    let expression = compile("1");
+    let bindings = handle(with_buffer("[]", |functions| {
+        jlens_bindings_new(functions, 0, None, 0)
+    }));
+    let options = options(r#"{"maxDepth": 10}"#);
+    let (found, found_rx) = std::sync::mpsc::channel();
+    let (freed, freed_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let result = reply(jlens_evaluate(expression, 0, bindings, options, 0, 0));
+        assert_eq!(result, Reply::Json("1".into()));
+        found.send(jlens_capi::api::found()).unwrap();
+        freed_rx.recv().unwrap();
+        let kept = jlens_capi::api::found();
+        jlens_buffer_free(jlens_buffer_new(1));
+        (kept, jlens_capi::api::found())
+    });
+    assert_eq!(found_rx.recv().unwrap(), [1, 1, 1]);
+    assert_eq!(jlens_expression_free(expression), 1);
+    assert_eq!(jlens_bindings_free(bindings), 1);
+    assert_eq!(jlens_options_free(options), 1);
+    freed.send(()).unwrap();
+    assert_eq!(
+        worker.join().unwrap(),
+        ([1, 1, 1], [0, 0, 0]),
+        "kept until the call, dropped by it"
+    );
+}
+
 /// Evaluates with the result as values: the decoded value, `None` when undefined.
 fn values_of(expression: u64, input: Option<&str>, options: u64) -> Option<Value> {
     let input = input.map_or(0, buffer);

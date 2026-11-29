@@ -126,6 +126,7 @@ pub fn guarded<R>(fallback: impl FnOnce(Box<dyn Any + Send>) -> R, f: impl FnOnc
     // the middle of an update.
     catch_unwind(AssertUnwindSafe(|| {
         documents::sweep_if_freed();
+        api::sweep_if_freed();
         f()
     }))
     .unwrap_or_else(fallback)

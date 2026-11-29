@@ -2,6 +2,7 @@ package io.github.thkprado.jlens;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -238,6 +239,46 @@ class AuditTest {
                 assertEquals(expected, outcome.get(), "stack " + stack + ", depth " + depth);
             }
         }
+    }
+
+    /** A chain of {@code depth} nodes, the last one's output {@code last}. */
+    private static AuditNode chain(int depth, Object last) {
+        AuditNode node = null;
+        for (int i = 0; i < depth; i++) {
+            node = new AuditNode(i, "function", "$f", new Span(0, 1), "$f", null, null, null,
+                    null, i == 0 ? last : null, AuditNode.Outcome.VALUE, null, null, List.of(),
+                    node == null ? List.of() : List.of(node));
+        }
+        return node;
+    }
+
+    @Test
+    void deepNodesAreComparedAndHashedWithoutRecursion() throws Exception {
+        // The record's equals and hashCode recursed once per level (0.38 #7).
+        AtomicReference<String> outcome = new AtomicReference<>();
+        Thread thread = new Thread(null, () -> {
+            try {
+                AuditNode a = chain(100_000, 1L);
+                AuditNode b = chain(100_000, 1L);
+                AuditNode c = chain(100_000, 2L);
+                outcome.set(a.equals(b) + " " + (a.hashCode() == b.hashCode()) + " "
+                        + a.equals(c) + " " + a.equals(chain(99_999, 1L)));
+            } catch (Throwable e) {
+                outcome.set(e.toString());
+            }
+        }, "small stack", 128 << 10);
+        thread.start();
+        thread.join();
+        assertEquals("true true false false", outcome.get());
+        // Siblings in their order.
+        AuditNode one = chain(1, 1L);
+        AuditNode two = chain(1, 2L);
+        AuditNode parent = new AuditNode(9, "block", null, new Span(0, 1), "(", null, null, null,
+                null, null, AuditNode.Outcome.VALUE, null, null, List.of(), List.of(one, two));
+        assertNotEquals(parent, new AuditNode(9, "block", null, new Span(0, 1), "(", null, null,
+                null, null, null, AuditNode.Outcome.VALUE, null, null, List.of(), List.of(two, one)));
+        assertEquals(parent, new AuditNode(9, "block", null, new Span(0, 1), "(", null, null, null,
+                null, null, AuditNode.Outcome.VALUE, null, null, List.of(), List.of(one, chain(1, 2L))));
     }
 
     @Test

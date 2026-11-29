@@ -109,6 +109,68 @@ class SourceTest {
         assertEquals(1L, evaluate("a", Map.of("a", 1, "b", new Object())));
     }
 
+    /** A list whose size cannot be told. */
+    private static final class Sizeless extends java.util.AbstractList<Object>
+            implements java.util.RandomAccess {
+        @Override
+        public Object get(int index) {
+            return index;
+        }
+
+        @Override
+        public int size() {
+            throw new IllegalStateException("no size");
+        }
+    }
+
+    @Test
+    void aListWhoseSizeThrowsFailsWithU1004() {
+        // The length failed as a level, whose handle $count gave (0.38 #7).
+        assertEquals("U1004", code("$count(l)", Map.of("l", new Sizeless())));
+        assertEquals("U1004", code("l[0]", Map.of("l", new Sizeless())));
+        assertEquals("U1004", code("$count($)", new Sizeless()));
+    }
+
+    @Test
+    void aFunctionOfAnOuterEvaluationReadsItsOwnInput() {
+        // Called from an evaluation nested in a host function, a function of the outer one read
+        // through the nested one's reader, the one Reader.CURRENT held (0.38 #7).
+        List<String> outer = new ArrayList<>();
+        List<String> inner = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            outer.add("outer " + i);
+            inner.add("inner " + i);
+        }
+        try (Expression nested = Expression.compile("$h() & ' / ' & items[17]")) {
+            Bindings bindings = Bindings.builder()
+                    .function("f", 1, args -> {
+                        JsonataFunction g = (JsonataFunction) args.get(0);
+                        Bindings calling = Bindings.builder().function("h", 0, a -> g.call()).build();
+                        return nested.evaluate(Map.of("items", inner), calling);
+                    })
+                    .build();
+            assertEquals("outer 16 / inner 17", evaluate(
+                    "$f(function() { items[16] })", Map.of("items", outer), bindings));
+        }
+    }
+
+    private static Object evaluate(String expression, Object input, Bindings bindings) {
+        try (Expression compiled = Expression.compile(expression)) {
+            return compiled.evaluate(input, bindings);
+        }
+    }
+
+    @Test
+    void nullIsJsonNullWhicheverOverloadJavaPicks() {
+        // Java picks evaluate(Document) for evaluate(null): a NullPointerException (0.38 #7).
+        try (Expression type = Expression.compile("$type($)")) {
+            assertEquals("null", type.evaluate(null));
+            assertEquals("null", type.evaluate(null, Options.DEFAULTS));
+            assertEquals("null", type.evaluate(null, Bindings.NONE));
+            assertEquals("null", type.evaluate((Object) null));
+        }
+    }
+
     @Test
     void cyclesFailWithU1004() {
         Map<String, Object> cycle = new HashMap<>();

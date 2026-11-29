@@ -43,26 +43,26 @@ public record Reads(Read input, Map<String, Read> bindings, boolean everyBinding
      *
      * @param json {@code {"input": Read, "bindings": {name: Read}, "everyBinding": true}}
      * @return the reads
-     * @throws IllegalArgumentException when {@code json} is not in that form
+     * @throws IllegalArgumentException when {@code json} is not in that form: text that is not
+     *     JSON, or is followed by more, a member of another name, or of another type
      */
     public static Reads fromJson(String json) {
-        Map<String, String> members;
-        try {
-            members = Json.members(json);
-        } catch (IllegalStateException e) {
-            throw new IllegalArgumentException("not a JSON object: " + json, e);
-        }
-        Read input = members.containsKey("input") ? Read.fromJson(members.get("input")) : null;
+        Map<String, Object> members = Json.object(Json.given(json), "reads");
+        Json.only(members, "reads", "input", "bindings", "everyBinding");
+        Read input = members.containsKey("input") ? read(members.get("input")) : null;
         Map<String, Read> bindings = new TreeMap<>();
         if (members.containsKey("bindings")) {
-            if (!(Read.fromJson(members.get("bindings")) instanceof Read.Fields(var fields))) {
+            if (!(read(members.get("bindings")) instanceof Read.Fields(var fields))) {
                 throw new IllegalArgumentException("bindings must be an object");
             }
             bindings.putAll(fields);
         }
-        boolean every = members.containsKey("everyBinding")
-                && Boolean.TRUE.equals(Json.parse(members.get("everyBinding")));
-        return new Reads(input, bindings, every);
+        return new Reads(input, bindings, Json.flag(members, "everyBinding"));
+    }
+
+    /** The read of a parsed JSON value. */
+    private static Read read(Object value) {
+        return Read.fromJson(Json.write(value));
     }
 
     /**

@@ -38,25 +38,28 @@ final class Json {
     static Map<String, String> members(String text) {
         Json json = new Json(text);
         Map<String, String> members = new LinkedHashMap<>();
+        json.space();
         json.expect('{');
         json.space();
         if (json.peek() == '}') {
             json.at++;
-            return members;
+        } else {
+            do {
+                json.space();
+                String key = json.string();
+                json.space();
+                json.expect(':');
+                json.space();
+                int start = json.at;
+                json.value();
+                members.put(key, text.substring(start, json.at));
+                json.space();
+            } while (json.next() == ',');
+            json.at--;
+            json.expect('}');
         }
-        do {
-            json.space();
-            String key = json.string();
-            json.space();
-            json.expect(':');
-            json.space();
-            int start = json.at;
-            json.value();
-            members.put(key, text.substring(start, json.at));
-            json.space();
-        } while (json.next() == ',');
-        json.at--;
-        json.expect('}');
+        json.space();
+        if (json.at != text.length()) throw json.malformed();
         return members;
     }
 
@@ -241,6 +244,7 @@ final class Json {
         while (true) {
             char c = next();
             if (c == '"') return out.toString();
+            if (c < 0x20) throw malformed();
             if (c != '\\') {
                 out.append(c);
                 continue;
@@ -255,27 +259,50 @@ final class Json {
                 case 'r' -> out.append('\r');
                 case 't' -> out.append('\t');
                 case 'u' -> {
-                    if (at + 4 > text.length()) throw malformed();
-                    try {
-                        out.append((char) Integer.parseInt(text, at, at + 4, 16));
-                    } catch (NumberFormatException e) {
-                        throw malformed();
+                    // Four hexadecimal digits: parseInt would take a sign too.
+                    int unit = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int digit = Character.digit(next(), 16);
+                        if (digit < 0) throw malformed();
+                        unit = unit * 16 + digit;
                     }
-                    at += 4;
+                    out.append((char) unit);
                 }
                 default -> throw malformed();
             }
         }
     }
 
+    /**
+     * A number as JSON writes it: {@code BigDecimal} alone would take a sign {@code +}, zeros
+     * before the digits, and a point with no digit on one side.
+     */
     private BigDecimal number() {
         int start = at;
-        while (at < text.length() && "+-0123456789.eE".indexOf(text.charAt(at)) >= 0) at++;
+        if (at < text.length() && text.charAt(at) == '-') at++;
+        if (at < text.length() && text.charAt(at) == '0') at++;
+        else if (digits() == 0) throw malformed();
+        if (at < text.length() && text.charAt(at) == '.') {
+            at++;
+            if (digits() == 0) throw malformed();
+        }
+        if (at < text.length() && (text.charAt(at) == 'e' || text.charAt(at) == 'E')) {
+            at++;
+            if (at < text.length() && (text.charAt(at) == '+' || text.charAt(at) == '-')) at++;
+            if (digits() == 0) throw malformed();
+        }
         try {
             return new BigDecimal(text.substring(start, at));
         } catch (NumberFormatException e) {
             throw malformed();
         }
+    }
+
+    /** Skips the digits at {@code at}, and returns how many there were. */
+    private int digits() {
+        int start = at;
+        while (at < text.length() && text.charAt(at) >= '0' && text.charAt(at) <= '9') at++;
+        return at - start;
     }
 
     private Object word(String word, Object value) {

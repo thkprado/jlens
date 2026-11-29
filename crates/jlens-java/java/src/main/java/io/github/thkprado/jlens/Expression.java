@@ -107,7 +107,8 @@ public final class Expression implements AutoCloseable {
     /**
      * Evaluates the expression against a document.
      *
-     * @param input the document
+     * @param input the document; {@code null} is JSON's {@code null}, as {@link
+     *     #evaluate(Object)} reads it, since Java picks this method for {@code evaluate(null)}
      * @return the result as Java objects, {@code null} when it is undefined or {@code null}
      * @throws JlensException when the evaluation fails
      */
@@ -118,12 +119,16 @@ public final class Expression implements AutoCloseable {
     /**
      * Evaluates the expression against a document, with options.
      *
-     * @param input the document
+     * @param input the document; {@code null} is JSON's {@code null}, as {@link
+     *     #evaluate(Object, Options)} reads it, since Java picks this method for {@code
+     *     evaluate(null, options)}
      * @param options the options of the evaluation
      * @return the result as Java objects, {@code null} when it is undefined or {@code null}
      * @throws JlensException when the evaluation fails
      */
     public Object evaluate(Document input, Options options) {
+        // A NullPointerException before 0.38 #7.
+        if (input == null) return evaluate((Object) null, Bindings.NONE, options);
         return onDocument(input, Bindings.NONE, options, Native.VALUES,
                 reply -> Native.values(reply, null));
     }
@@ -277,7 +282,8 @@ public final class Expression implements AutoCloseable {
             long level = reader.input(input);
             return run(bindings,
                     () -> ScopedValue.where(Reader.CURRENT, reader).call(() -> options.evaluate(
-                            o -> Native.evaluateSource(expression, level, bound, o, Native.VALUES))),
+                            o -> Native.evaluateSource(expression, level, reader.id, bound, o,
+                                    Native.VALUES))),
                     reply -> Native.values(reply, reader.nodes()));
         } finally {
             Reference.reachabilityFence(this);

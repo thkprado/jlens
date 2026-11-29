@@ -170,6 +170,20 @@ impl<T> Table<T> {
         })
     }
 
+    /// Drops from this thread's `cache` the objects removed since it last looked: one atomic
+    /// load when none was. Every export calls it, so that a thread that stops using a table
+    /// keeps none of its removed objects past its next call ([`crate::guarded`], 0.38 #7).
+    pub fn sweep(&self, cache: &'static LocalKey<RefCell<Cache<T>>>) {
+        if cache.with_borrow(|cache| cache.removed) != self.removed.load(Ordering::Acquire) {
+            cache.with_borrow_mut(|cache| self.prune_in(cache));
+        }
+    }
+
+    /// The number of objects this thread's `cache` holds, for the tests.
+    pub fn cached_count(cache: &'static LocalKey<RefCell<Cache<T>>>) -> usize {
+        cache.with_borrow(|cache| cache.entries.len())
+    }
+
     fn prune_in(&self, cache: &mut Cache<T>) {
         let removed = self.removed.load(Ordering::Acquire);
         if cache.removed != removed {

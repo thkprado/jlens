@@ -43,6 +43,24 @@ thread_local! {
     static FOUND_OPTIONS: RefCell<Cache<Options>> = const { RefCell::new(Cache::new()) };
 }
 
+/// Drops this thread's expressions, bindings and options that were freed since it last looked,
+/// as [`documents::sweep_if_freed`] drops its conversions: three atomic loads when none was.
+pub(crate) fn sweep_if_freed() {
+    EXPRESSIONS.sweep(&FOUND_EXPRESSIONS);
+    BINDINGS.sweep(&FOUND_BINDINGS);
+    OPTIONS.sweep(&FOUND_OPTIONS);
+}
+
+/// The number of expressions, bindings and options this thread's evaluations keep, for the
+/// tests.
+pub fn found() -> [usize; 3] {
+    [
+        Table::cached_count(&FOUND_EXPRESSIONS),
+        Table::cached_count(&FOUND_BINDINGS),
+        Table::cached_count(&FOUND_OPTIONS),
+    ]
+}
+
 /// The expression of handle `expression`, for an evaluation.
 fn find_expression(expression: u64) -> Result<Found<Compiled>, Vec<u8>> {
     EXPRESSIONS

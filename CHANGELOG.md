@@ -19,6 +19,14 @@ All notable changes are recorded here. The format follows
 - A range with an end beyond ±(2^53 − 1) fails with `T2003` or `T2004`, as an end that is not an
   integer does: `[1e20..1e20]` gave `[9223372036854776000]`, and jsonata-js fails without a
   code.
+- Java: `evaluate(null)` and `evaluate(null, options)` evaluate against JSON's `null`, as
+  `evaluate((Object) null)` does; Java picks the `Document` overloads for them, which threw a
+  `NullPointerException`.
+- Java: `Options` refuses a `now` beyond the range of a JavaScript date (8.64e15 ms on either
+  side of 1970) when it is built, where the first evaluation threw an `ArithmeticException` or
+  gave a time no date has. `Reads.fromJson` reads strict JSON: it takes spaces around the
+  object, and refuses text after it, members other than `input`, `bindings` and
+  `everyBinding`, a non-boolean `everyBinding`, and escapes and numbers JSON does not write.
 
 ### Fixed
 
@@ -67,6 +75,18 @@ All notable changes are recorded here. The format follows
   where they stopped after the whole result was built, or at the step limit or the timeout: an
   array that holds one object many times gives far more items than it holds. Writing a result
   reserves no more fields for an object than the size limit leaves room for.
+- Java: a `List` of the input whose `size()` throws fails the evaluation with `U1004`, where
+  `$count` gave the number of a native buffer. A host function that throws an error it kept
+  from an earlier call, or an exception whose code is `U2002`, has the evaluation throw that
+  same object, where it threw a bare `Exception` error or an `IllegalStateException`.
+- Java: a function of an evaluation called from an evaluation nested in a host function reads
+  its own input, where it read the nested one's.
+- Java: `AuditNode`'s `equals` and `hashCode` walk the tree without recursion, where a deep tree
+  overflowed the stack, and options used every few evaluations stay native among many used
+  once, where they were let go and made again.
+- The C API drops the expressions, bindings and options a thread found once they are freed, at
+  that thread's next call, as it drops the documents: a thread that stopped evaluating kept
+  them.
 
 ### Step counts
 

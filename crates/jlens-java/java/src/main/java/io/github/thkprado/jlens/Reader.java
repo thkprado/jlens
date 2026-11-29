@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.RandomAccess;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Reads an evaluation's input, Java objects, one level at a time as the C API asks for it
@@ -27,8 +28,8 @@ import java.util.RandomAccess;
  * on the fields written.
  *
  * <p>A reader serves one evaluation, on the thread that runs it: the C API calls back on that
- * thread, which finds its reader in {@link #CURRENT}. {@link Native#READER} is the function the
- * C API calls, {@link #read}.
+ * thread, which finds its reader in {@link #CURRENT}, or among the readers it runs inside, by its
+ * number. {@link Native#READER} is the function the C API calls, {@link #read}.
  */
 final class Reader implements AutoCloseable {
     /** The reader of the evaluation running on this thread. */
@@ -79,9 +80,21 @@ final class Reader implements AutoCloseable {
     private long buffer;
     private MemorySegment bytes;
 
+    private static final AtomicLong NUMBERS = new AtomicLong();
+
+    /** The reader's number, which the C API gives back as the context of its calls. */
+    final long id = NUMBERS.incrementAndGet();
+
+    /**
+     * The reader of the evaluation this one's runs inside, on the same thread, if any: a
+     * function of that evaluation may be called from this one's, and reads that one's input.
+     */
+    private final Reader outer;
+
     /** A reader of an input of which the expression reads {@code input}. */
     Reader(Shape input) {
         this.input = input;
+        this.outer = CURRENT.isBound() ? CURRENT.get() : null;
     }
 
     /** The maps and lists met, by their numbers: what a result's {@code INPUT} values name. */
@@ -105,11 +118,17 @@ final class Reader implements AutoCloseable {
      * cross into Rust: a failure is written as a level the evaluation fails with ({@code U1004}).
      */
     static long read(long context, int op, int node, long index, long key, long keyLength) {
+        // The reader numbered `context`: the current one, or one it runs inside, when a
+        // function of an outer evaluation is called from a nested one (0.38 #7).
         Reader reader = CURRENT.isBound() ? CURRENT.get() : null;
+        while (reader != null && reader.id != context) reader = reader.outer;
         if (reader == null) return 0;
         try {
             return reader.answer(op, node, index, key, keyLength);
         } catch (Throwable e) {
+            // A length is a number, not a level: one that cannot be told has the list read
+            // whole, which fails with the error again.
+            if (op == LENGTH) return -1;
             try {
                 reader.fail(e);
                 return reader.publish();

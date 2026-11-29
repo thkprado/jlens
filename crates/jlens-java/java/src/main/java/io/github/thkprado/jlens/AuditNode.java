@@ -1,6 +1,8 @@
 package io.github.thkprado.jlens;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * One evaluation of one node of the expression, in an {@link AuditTree}. Captured values ({@link
@@ -70,6 +72,62 @@ public record AuditNode(
             case FALSE -> Boolean.FALSE;
             default -> null;
         };
+    }
+
+    /**
+     * {@return whether {@code other} is an equal node, its descendants equal too} The trees are
+     * walked with a stack of their own, as an audit nests as deep as the evaluation did: the
+     * record's own {@code equals} recursed once per level (0.38 #7).
+     *
+     * @param other the object to compare with
+     */
+    @Override
+    public boolean equals(Object other) {
+        if (!(other instanceof AuditNode that)) return false;
+        List<AuditNode> left = new ArrayList<>(List.of(this));
+        List<AuditNode> right = new ArrayList<>(List.of(that));
+        while (!left.isEmpty()) {
+            AuditNode a = left.removeLast();
+            AuditNode b = right.removeLast();
+            if (a == b) continue;
+            if (!a.sameNode(b)) return false;
+            left.addAll(a.children);
+            right.addAll(b.children);
+        }
+        return true;
+    }
+
+    /**
+     * {@return the hash of the node and its descendants} Walked as {@link #equals} walks them:
+     * the nodes in order, each with its number of children, which tells the tree's shape.
+     */
+    @Override
+    public int hashCode() {
+        int hash = 1;
+        List<AuditNode> left = new ArrayList<>(List.of(this));
+        while (!left.isEmpty()) {
+            AuditNode at = left.removeLast();
+            hash = 31 * hash + at.ownHash();
+            left.addAll(at.children);
+        }
+        return hash;
+    }
+
+    /** Whether the components of {@code b} other than the children are equal, and their count. */
+    private boolean sameNode(AuditNode b) {
+        return node == b.node && Objects.equals(kind, b.kind) && Objects.equals(op, b.op)
+                && Objects.equals(span, b.span) && Objects.equals(source, b.source)
+                && Objects.equals(label, b.label) && Objects.equals(message, b.message)
+                && Objects.equals(checkId, b.checkId) && Objects.equals(input, b.input)
+                && Objects.equals(output, b.output) && outcome == b.outcome
+                && Objects.equals(error, b.error) && Objects.equals(decision, b.decision)
+                && filters.equals(b.filters) && children.size() == b.children.size();
+    }
+
+    /** The hash of the components other than the children, and their count. */
+    private int ownHash() {
+        return Objects.hash(node, kind, op, span, source, label, message, checkId, input, output,
+                outcome, error, decision, filters, children.size());
     }
 
     /**

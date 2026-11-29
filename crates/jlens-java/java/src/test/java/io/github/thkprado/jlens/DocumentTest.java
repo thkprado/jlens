@@ -223,4 +223,27 @@ class DocumentTest {
         assertThrows(IllegalArgumentException.class, () -> Read.fromJson("{"));
         assertThrows(IllegalArgumentException.class, () -> Reads.fromJson("[]"));
     }
+
+    @Test
+    void readsAreReadAsStrictJson() {
+        // 0.38 #7: spaces around the object failed, and trailing text, unknown members, signs in
+        // escapes and numbers JSON does not write were taken.
+        Reads reads = new Reads(Read.WHOLE, Map.of("a", Read.WHOLE), true);
+        assertEquals(reads, Reads.fromJson(" {\"input\": true, \"bindings\": {\"a\": true},"
+                + " \"everyBinding\": true}\n"));
+        assertEquals(new Reads(null, Map.of(), false), Reads.fromJson("{}"));
+        assertEquals("{\"\u00e9\":true}", Read.fromJson("{\"\\u00E9\":true}").toJson());
+        for (String bad : List.of(
+                "{} x", "{}{}", "{\"inputs\": true}", "{\"everyBinding\": 1}",
+                "{\"input\": {\"\\u+041\": true}}", "{\"input\": {\"a\tb\": true}}",
+                "{\"input\": {\"a\": true}} ]", "{\"everyBinding\": true,}")) {
+            assertThrows(IllegalArgumentException.class, () -> Reads.fromJson(bad), bad);
+        }
+        for (String number : List.of("+1", "01", "1.", ".5", "1e", "-", "1e+")) {
+            assertThrows(IllegalStateException.class, () -> Json.parse(number), number);
+        }
+        for (String number : List.of("0", "-0", "1.5", "-12e-3", "1E+2", "10")) {
+            assertEquals(new java.math.BigDecimal(number), Json.parse(number), number);
+        }
+    }
 }

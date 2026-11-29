@@ -123,15 +123,19 @@ final class Host {
         }
     }
 
-    /** The reply of exception {@code e}: the failure it stands for, or a new number for it. */
+    /**
+     * The reply of exception {@code e}: a new number for it, and the failure it stands for when
+     * it is one. The C API keeps a failure while the outermost host function runs: one kept for
+     * a later call is not found, and the reply is read as the exception (0.38 #7).
+     */
     private byte[] keep(Throwable e) {
         Long failure = failures.get(e);
-        if (failure != null) return error("{\"failure\":" + failure + "}");
         exceptions.add(e);
         String code = e instanceof JlensException jlens ? jlens.code() : e.getClass().getSimpleName();
         if (code.isEmpty()) code = e.getClass().getName();
         String message = e.getMessage() == null ? "" : e.getMessage();
-        return error("{\"code\":" + Json.quote(code) + ",\"message\":" + Json.quote(message)
+        return error("{" + (failure == null ? "" : "\"failure\":" + failure + ",")
+                + "\"code\":" + Json.quote(code) + ",\"message\":" + Json.quote(message)
                 + ",\"exception\":" + (exceptions.size() - 1) + "}");
     }
 

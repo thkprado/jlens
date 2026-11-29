@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class OptionsTest {
@@ -73,6 +75,42 @@ class OptionsTest {
             evaluate("$millis()", Options.builder().now(Instant.ofEpochMilli(1_000 + ms)).build());
         }
         assertEquals(made + 200, Options.made(), "the constant options made once");
+    }
+
+    @Test
+    void optionsUsedEveryFewCallsStayNative() {
+        // A look for options to let go started over from the first entries, clearing their
+        // marks each time: options used every few calls were let go and made again (0.38 #7).
+        List<Options> constants = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            Options options = Options.builder().maxSteps(1_000_000 + i).build();
+            constants.add(options);
+            evaluate("1", options);
+            evaluate("1", options);
+        }
+        long made = Options.made();
+        for (long ms = 0; ms < 2_000; ms++) {
+            evaluate("$millis()", Options.builder().now(Instant.ofEpochMilli(5_000 + ms)).build());
+            if (ms % 8 == 0) {
+                for (Options options : constants) assertEquals("1", evaluate("1", options));
+            }
+        }
+        assertEquals(made + 2_000, Options.made(), "each constant made once");
+    }
+
+    @Test
+    void aNowBeyondTheRangeOfAJavaScriptDateIsRefused() {
+        // Instant.MAX failed at the first evaluation with an ArithmeticException (0.38 #7).
+        long max = 8_640_000_000_000_000L;
+        for (Instant now : new Instant[] {Instant.MAX, Instant.MIN, Instant.ofEpochMilli(max + 1),
+                Instant.ofEpochMilli(-max - 1), Instant.ofEpochMilli(max).plusNanos(1)}) {
+            assertThrows(IllegalArgumentException.class, () -> Options.builder().now(now).build(),
+                    now.toString());
+        }
+        assertEquals(Long.toString(max),
+                evaluate("$millis()", Options.builder().now(Instant.ofEpochMilli(max)).build()));
+        assertEquals(Long.toString(-max),
+                evaluate("$millis()", Options.builder().now(Instant.ofEpochMilli(-max)).build()));
     }
 
     @Test
