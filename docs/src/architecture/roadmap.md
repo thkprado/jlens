@@ -77,11 +77,13 @@ reported as negative, counts read as `usize`, `Self` from `typing_extensions` in
 The applications in Java adopting jlens evaluate it with 0.37's features and 0.38's fixes. What
 they report then decides how a result is kept for later rules and which gaps the API's inventory
 lists. The items were 0.38's: #1 and #2 came from 0.36 through 0.37, #3 from 0.37's outside review
-and #4 from that of `285e0b7`. The rest of the plan, its habitual items among them, is drafted
-when it starts.
+and #4 from that of `285e0b7`. #5, `check` and `test` in a project's CI, needs no report, so it
+comes first, while the reports are awaited. The rest of the plan, its habitual items among them,
+is drafted when it starts.
 
 | # | Item | Done when | Status |
 |---|---|---|---|
+| 5 | `jlens check` and `jlens test` in a project's CI, with no new channel | With no change to the CLI: the CLI guide's section on CI holds a GitHub Actions workflow that installs a pinned version and runs `check --deny-warnings` and `test` on a project's expressions; a problem matcher in the repository for `check`'s output (`error[S0202]: …`, then ` --> file:1:16`) turns each problem into an annotation on the pull request's line; a `.pre-commit-hooks.yaml` at the root runs `check`, from 0.39.0's tag on, with the `language` that installs jlens without building it if pre-commit has one; each tried in a scratch repository (the annotations on a pull request, the hook with `pre-commit try-repo`). A published Action (`action.yml`) is left out: it is a contract of its own, and its usual floating tag (`v1`) would start `release.yml`, which runs on any `v*` tag | planned; first |
 | 1 | An evaluation's result kept as a `Document` | In the core, the C API and Java: a result used as the input or a variable of later evaluations with no conversion, such as an index of a record's items by key built once for many rules; measured against the index built by each rule | planned; waits for the adoption's reports |
 | 2 | ADR 0015 proposed: what 1.0 will promise | Item #1 of the deferred plan below, with no change to the API: the inventory of public items and contracts, each stable, hidden or `#[non_exhaustive]`, and the gaps adopters logged (host function context, offset conversion, a diagnostic's details as data, a quick fix as data, such as `W0215`'s rewrite, the fields of an AST node that a visual builder reads, typed in `types.d.ts` or said to be hidden); the errors of `jlens-schema`, a `String` today (`JsonSchema::load`, `Uses::from_json`, 0.37 #13's `rename`), or a type of their own; whether a page that only evaluates gets a WebAssembly module without the language service, from 0.37 #14's measure; the ADR left proposed for the maintainer | planned; waits for the adoption's reports |
 | 3 | Unknown evaluation options in Wasm | `{ timeot: 100 }` fails as in Rust, Python and Java, or the difference documented; decided with #2, as failing may break a caller | planned; with #2 |
