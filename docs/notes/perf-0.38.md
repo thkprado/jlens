@@ -180,6 +180,26 @@ difference of addresses): +4.1% and +2.1% over the engine's cases in five more r
 positions stay within the text. It was dropped. M1 `~/workspaces/logs/038-10/` (`m038-10.sh`,
 `m038-10d.sh`).
 
+## #16: `$max` and `$min` as `Math.max` and `Math.min`
+
+No case of the workload used `$max` or `$min`, so #16 added `max and min`,
+`$max(items.unitPrice) - $min(items.(unitPrice * quantity))`: the aggregate path of `eval.rs` over
+200 numbers, then the function over a built array of 200. `cargo xtask ab` on the M1, 10 rounds,
+`c3d76b8` (before #16) against each version, with `path` and `names over items` as controls:
+
+| `max and min` | `evaluate` | `document` | `source` |
+|---|---:|---:|---:|
+| `6a48c1c`: NaN checks, then the larger by `a > b` | +2.9% (19.0 → 19.6 µs) | +4.0% | +3.2% |
+| `1a80664`: NaN checks, then `f64::max`, a branch for zero | -0.8% (19.1 → 18.9 µs) | -1.5% | +0.2% |
+
+`6a48c1c` against itself read -0.2%; the controls stayed within ±0.5%, but `source` `path`
++1.8% in the second run, where nothing on its path changed. The first version's cost is about
+1.5 ns per number: choosing by `a > b` is a branch on the data, which mispredicts over
+unsorted prices, where `f64::max` is one instruction on AArch64 (`fmaxnm`). The NaN checks and the
+zero test are branches never taken on such data. `f64::maximum`, which is `Math.max` exactly, is
+still unstable (Rust 1.100). Logs: M1 `~/workspaces/logs/m038-16.log`, `m038-16b.log`. x86_64 is
+in #19.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
