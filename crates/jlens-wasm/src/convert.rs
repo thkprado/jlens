@@ -107,6 +107,7 @@ pub fn ser_to_js<T: Serialize>(value: &T) -> JsValue {
 }
 
 /// A function registered on an expression with `registerFunction`.
+#[derive(Clone)]
 pub struct Registered {
     pub name: String,
     pub function: js_sys::Function,
@@ -115,7 +116,9 @@ pub struct Registered {
 
 /// Reads the `bindings` argument (`undefined`, `null` or an object), after the functions
 /// registered on the expression. A function in the bindings becomes a host function of `scope`,
-/// and replaces a registered function of the same name.
+/// and replaces a registered function of the same name. An exception thrown while the bindings
+/// are read (by a getter or a Proxy) is returned, so that the scope is dropped before it is
+/// rethrown.
 pub fn bindings(
     value: &JsValue,
     scope: &Scope,
@@ -123,27 +126,24 @@ pub fn bindings(
 ) -> Result<Bindings, JsValue> {
     let mut out = Bindings::new();
     for r in registered {
-        let function = scope
-            .function(&r.name, &r.function, r.signature.as_deref())
-            .map_err(|e| type_error(&e.to_string()))?;
+        let function = scope.function(&r.name, &r.function, r.signature.as_deref())?;
         out = out.function(r.name.clone(), function);
     }
     if value.is_undefined() || value.is_null() {
         return Ok(out);
     }
-    if !value.is_object() || js_sys::Array::is_array(value) || value.is_function() {
+    let entries = entries(value)?;
+    if !entries.is_object() {
         return Err(type_error("bindings must be an object"));
     }
-    for entry in js_sys::Object::entries(value.unchecked_ref()).iter() {
+    for entry in entries.unchecked_into::<js_sys::Array>().iter() {
         let entry: js_sys::Array = entry.unchecked_into();
         let Some(name) = entry.get(0).as_string() else {
             continue;
         };
         let value = entry.get(1);
         if let Some(function) = value.dyn_ref::<js_sys::Function>() {
-            let function = scope
-                .function(&name, function, None)
-                .map_err(|e| type_error(&e.to_string()))?;
+            let function = scope.function(&name, function, None)?;
             out = out.function(name, function);
         } else if let Some(json) = from_js(&value, &format!("binding {name}"))? {
             out = out.var(name, json);
@@ -154,7 +154,7 @@ pub fn bindings(
 
 #[wasm_bindgen(inline_js = r#"
 const read = new Float64Array(16);
-let now = "";
+let nowText = "";
 let set = 0;
 
 // Writes the tag and number of option `i` into `read`. The tag is 0 for undefined or null, 1 for
@@ -165,11 +165,18 @@ function put(i, v) {
   let n = 0;
   if (v === undefined || v === null) tag = 0;
   else if (typeof v === "number") (tag = 1), (n = v);
-  else if (typeof v === "string" && i === 6) (tag = 3), (now = v);
+  else if (typeof v === "string" && i === 6) (tag = 3), (nowText = v);
   else if (Object.prototype.toString.call(v) === "[object Date]") (tag = 2), (n = Date.prototype.getTime.call(v));
   read[2 * i] = tag;
   read[2 * i + 1] = n;
   if (tag !== 0) set = 1;
+}
+
+// The entries of the bindings `value`, an object; -1 when it is an array (or a Proxy of one),
+// or not an object. An exception (a Proxy, a getter) is let through, caught by Rust.
+export function jlensEntries(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return -1;
+  return Object.entries(value);
 }
 
 // Reads the evaluation options into `read`, in the order of `convert::options`. Each option is
@@ -178,15 +185,24 @@ function put(i, v) {
 // is not a plain object, 0 when no option is set, and 1 otherwise.
 export function jlensOptions(options) {
   if (typeof options !== "object" || Array.isArray(options)) return -1;
+  // All read before any is written: a getter may evaluate, and write the options of its call.
+  const timeout = options.timeout;
+  const maxDepth = options.maxDepth;
+  const maxSteps = options.maxSteps;
+  const maxStringLength = options.maxStringLength;
+  const maxArrayLength = options.maxArrayLength;
+  const maxResultSize = options.maxResultSize;
+  const now = options.now;
+  const seed = options.seed;
   set = 0;
-  put(0, options.timeout);
-  put(1, options.maxDepth);
-  put(2, options.maxSteps);
-  put(3, options.maxStringLength);
-  put(4, options.maxArrayLength);
-  put(5, options.maxResultSize);
-  put(6, options.now);
-  put(7, options.seed);
+  put(0, timeout);
+  put(1, maxDepth);
+  put(2, maxSteps);
+  put(3, maxStringLength);
+  put(4, maxArrayLength);
+  put(5, maxResultSize);
+  put(6, now);
+  put(7, seed);
   return set;
 }
 
@@ -195,12 +211,14 @@ export function jlensOptionsRead() {
 }
 
 export function jlensNow() {
-  return now;
+  return nowText;
 }
 "#)]
 extern "C" {
     #[wasm_bindgen(catch, js_name = jlensOptions)]
     fn read_options(options: &JsValue) -> Result<i32, JsValue>;
+    #[wasm_bindgen(catch, js_name = jlensEntries)]
+    fn entries(value: &JsValue) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = jlensOptionsRead)]
     fn options_read() -> js_sys::Float64Array;
     #[wasm_bindgen(js_name = jlensNow)]

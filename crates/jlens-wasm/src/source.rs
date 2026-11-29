@@ -52,6 +52,21 @@ function unwrap(v, key) {
   return v;
 }
 
+// `s` for the text of a level: its last code unit replaced with U+FFFD, as a string alone reads
+// in Rust, when it is a high surrogate, which would pair with a low surrogate starting the next
+// string (a lone surrogate takes one unit either way, so the lengths stay right).
+function end(s) {
+  const c = s.charCodeAt(s.length - 1);
+  return c >= 0xd800 && c <= 0xdbff ? s.slice(0, -1) + "�" : s;
+}
+
+// Whether a level of `length` values, the array or object `v`, is returned as its JSON text:
+// not when `v` has a `toJSON`, which JSON.stringify would call a second time (`v` is what the
+// first call returned).
+function whole(v, length, n) {
+  return length > n && typeof v.toJSON !== "function";
+}
+
 // Whether `v` is an object that is not an array.
 function isObject(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -84,7 +99,7 @@ export function jlensRead(node, kind, index, n) {
     switch (typeof v) {
       case "string":
         nums.push(5, v.length);
-        text += v;
+        text += end(v);
         return true;
       case "number":
         if (isFinite(v)) nums.push(4, v);
@@ -114,7 +129,7 @@ export function jlensRead(node, kind, index, n) {
     if (!put(up.v[n], String(n))) nums.push(1);
   } else if (Array.isArray(up.v)) {
     const items = up.v;
-    if (items.length > n) return JSON.stringify(items);
+    if (whole(items, items.length, n)) return JSON.stringify(items);
     nums[0] = items.length * 2;
     for (let i = 0; i < items.length; i++) {
       if (!put(items[i], String(i))) nums.push(1);
@@ -122,12 +137,12 @@ export function jlensRead(node, kind, index, n) {
   } else {
     const fields = up.v;
     const keys = Object.keys(fields);
-    if (keys.length > n) return JSON.stringify(fields);
+    if (whole(fields, keys.length, n)) return JSON.stringify(fields);
     nums[0] = keys.length * 2 + 1;
     for (const key of keys) {
       if (put(fields[key], key)) {
         nums.push(key.length);
-        text += key;
+        text += end(key);
       }
     }
   }
@@ -137,13 +152,15 @@ export function jlensRead(node, kind, index, n) {
 // Reads the items of the array of the node `nodes[index]`, of which the expression reads the
 // fields `keys` of each object, as jlensRead does a level of `n` values or fewer. A longer
 // array of objects (its first item one) is not returned as JSON text: each object is tag 8,
-// its node, and the value of each key in turn, 0 for one JSON.stringify leaves out.
+// its node, and the value of each key in turn, 0 for one JSON.stringify leaves out, 9 for one
+// that throws while it is read (a getter, a BigInt, a cycle), left to be read alone: a field
+// fails when the expression reads it, as in a level of `n` values.
 export function jlensItems(nodes, index, n, keys) {
   const up = nodes[index];
   const items = up.v;
   if (items.length <= n) return jlensRead(nodes, 1, index, n);
   const first = items[0];
-  if (!isObject(first)) return JSON.stringify(items);
+  if (!isObject(first)) return jlensRead(nodes, 1, index, n);
   const nums = [items.length * 2];
   let text = "";
   const nested = [];
@@ -153,7 +170,7 @@ export function jlensItems(nodes, index, n, keys) {
     switch (typeof v) {
       case "string":
         nums.push(5, v.length);
-        text += v;
+        text += end(v);
         return true;
       case "number":
         if (isFinite(v)) nums.push(4, v);
@@ -188,8 +205,13 @@ export function jlensItems(nodes, index, n, keys) {
     nums.push(8);
     nested.push(item);
     for (const key of keys) {
-      const has = Object.prototype.propertyIsEnumerable.call(v, key);
-      if (!(has && put(unwrap(v[key], key), item))) nums.push(0);
+      try {
+        const has = Object.prototype.propertyIsEnumerable.call(v, key);
+        if (!(has && put(unwrap(v[key], key), item))) nums.push(0);
+      } catch {
+        // `put` pushes nothing before it throws.
+        nums.push(9);
+      }
     }
   }
   return [new Float64Array(nums), text, nested];
@@ -363,6 +385,8 @@ struct Member {
 enum Held {
     /// A field the object lacks, or whose value JSON.stringify leaves out.
     Undefined,
+    /// A field that threw while it was read with its object, read again alone.
+    Unread,
     Null,
     Bool(bool),
     Number(f64),
@@ -452,6 +476,7 @@ impl Nested {
             return false;
         };
         match held {
+            Held::Unread => return false,
             Held::Undefined => {}
             Held::Null => sink.null(),
             Held::Bool(b) => sink.bool(b),
@@ -555,13 +580,18 @@ impl<'a> Sources<'a> for Nested {
     }
 }
 
-/// The result of a call to the helper, keeping the exception it throws.
+/// The result of a call to the helper, keeping the exception it throws. Its `message` is read
+/// with `Reflect.get`, which catches a getter's exception: an exception thrown through Rust
+/// would skip the evaluation's destructors.
 fn keep(shared: &Shared, result: Result<JsValue, JsValue>) -> Result<JsValue, String> {
     result.map_err(|e| {
-        let message = match e.dyn_ref::<js_sys::Error>() {
-            Some(error) => String::from(error.message()),
-            None => e.as_string().unwrap_or_else(|| "an exception".into()),
+        let message = match e.is_object() {
+            true => js_sys::Reflect::get(&e, &JsValue::from_str("message"))
+                .ok()
+                .and_then(|m| m.as_string()),
+            false => e.as_string(),
         };
+        let message = message.unwrap_or_else(|| "an exception".into());
         shared.exception.borrow_mut().get_or_insert(e);
         message
     })
@@ -705,6 +735,7 @@ fn hold<I: Iterator<Item = f64>>(shared: &Shared, plan: &Plan, place: Place<'_, 
                     _ => Held::Object(member),
                 }
             }
+            9 => Held::Unread,
             _ => Held::Undefined,
         };
         shared.held.borrow_mut().push(value);

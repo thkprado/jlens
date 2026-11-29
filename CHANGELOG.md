@@ -16,6 +16,9 @@ All notable changes are recorded here. The format follows
 - `Expression::hides_builtin` tells whether bindings hide a built-in the expression names,
   which `reads` and `reads_with` take as the built-in's: the input of that evaluation must not
   be cut by them.
+- WebAssembly: `Document.toJSON()` returns the document as a JavaScript value, so that a
+  `Document` given where a value is expected (the input of `evaluate`, a binding, `new
+  Document`) reads as its contents; it read as `{"__wbg_ptr": …}`.
 
 ### Changed
 
@@ -23,6 +26,19 @@ All notable changes are recorded here. The format follows
   function's error with a code of the catalog, such as `T2002` from an evaluation it ran, kept
   its code and took the template's message, filled with the host function's name
   (`The right side of the "sub" operator…`), in `Error::message` and the audits.
+- WebAssembly: lone surrogates next to each other in a level read as U+FFFD each, as a lone
+  surrogate alone does; a high one merged with the low one after it, shifting the level's
+  other strings and keys. More than 16 objects read with the fields an expression reads of them
+  read a field that throws (a getter, a `BigInt`) only when the expression reads it, as 16 do.
+  A level read whole calls no `toJSON` a second time on what the first returned.
+- WebAssembly: an option getter that evaluates an expression keeps the outer call's options
+  (`maxSteps` was lost); `registerFunction` refuses anything but a function with a
+  `TypeError`, and may be called during an evaluation, which keeps the functions it started
+  with (it panicked); `evaluateJson` parses its input whole when a binding hides a built-in the
+  expression names (`$count(a)` with a function `count` gave `undefined`).
+- WebAssembly: an exception thrown while the bindings are read (a Proxy, a function's `length`
+  getter) or while an exception's `message` is read is rethrown after the evaluation is undone;
+  it went through Rust, leaving the expression borrowed and its functions held.
 - Python: input nested more than 1,000 levels deep fails with `U1004` where the evaluation
   reads the level past them, as in the Java package; a deeper list read down to its bottom
   overflowed the stack when its levels were dropped.

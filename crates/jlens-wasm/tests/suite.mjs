@@ -598,6 +598,105 @@ export const cases = [
     equal(ev("$apply($add, 2, 3)"), 5, "still usable");
   }],
 
+  ["lone surrogates next to each other read as themselves (0.38 #8)", (j) => {
+    const all = new j.Expression("$");
+    // Each becomes U+FFFD, as in a string alone; they merged, shifting the level's other strings.
+    equal(all.evaluate(["\uD800", "\uDC00", "hello"]), ["�", "�", "hello"]);
+    equal(all.evaluate({ "\uDC00k": "\uD800", other: "hello" }), { "�k": "�", other: "hello" });
+    const long = Array.from({ length: 17 }, (_, i) => ({ a: i === 0 ? "\uD800" : "x", b: "\uDC00" }));
+    equal(new j.Expression("$.[a, b]").evaluate(long)[0] + "", "�,�", "held fields");
+  }],
+
+  ["a level read whole calls no toJSON a second time (0.38 #8)", (j) => {
+    const items = Array.from({ length: 17 }, (_, i) => i);
+    items.toJSON = () => undefined;
+    const fields = Object.fromEntries(items.map((i) => [`k${i}`, i]));
+    fields.toJSON = () => ({ other: true });
+    const all = new j.Expression("$");
+    // JSON.stringify calls the toJSON of the value only, not of what it returns.
+    const plain = Array.from(items);
+    equal(all.evaluate({ toJSON: () => items }), plain, "array");
+    equal(all.evaluate({ toJSON: () => fields }), JSON.parse(JSON.stringify({ ...fields, toJSON: undefined })));
+    equal(new j.Expression("$[0]").evaluate([{ toJSON: () => items }]), plain, "item");
+  }],
+
+  ["more than 16 items read lazily, as 16 are (0.38 #8)", (j) => {
+    const expr = new j.Expression("items[ok].bad");
+    for (const length of [16, 17]) {
+      const items = Array.from({ length }, () => ({ ok: false, bad: 1n }));
+      equal(expr.evaluate({ items }), undefined, `${length} items`);
+      items[length - 1].ok = true;
+      throws(() => expr.evaluate({ items }), (e) => ok(e instanceof TypeError, "a BigInt read"));
+    }
+    // A field that throws is read when the expression reads it, not before.
+    const getters = (hit) =>
+      Array.from({ length: 17 }, (_, i) => ({ ok: i === hit, get bad() { throw new Error("bad"); } }));
+    equal(expr.evaluate({ items: getters(-1) }), undefined, "getters not read");
+    throws(() => expr.evaluate({ items: getters(3) }), (e) => equal(e.message, "bad"));
+  }],
+
+  ["a Document where a value is expected reads as the document (0.38 #8)", (j) => {
+    const doc = j.Document.fromJson('{"a": 1, "b": [2, 3]}');
+    equal(new j.Expression("$").evaluate(doc), { a: 1, b: [2, 3] }, "input");
+    equal(new j.Expression("a").evaluate(doc), 1, "a field");
+    equal(new j.Expression("$d.b[1]").evaluate(null, { d: doc }), 3, "a binding");
+    equal(new j.Expression("b").evaluateWithAudit(doc).result, [2, 3], "an audit");
+    equal(new j.Expression("$").evaluateDocument(new j.Document(doc)), { a: 1, b: [2, 3] }, "a document");
+    equal(JSON.stringify(doc), '{"a":1,"b":[2,3]}', "JSON.stringify");
+    doc.free();
+  }],
+
+  ["registerFunction checks its function and is safe inside evaluate (0.38 #8)", (j) => {
+    const expr = new j.Expression("$f()");
+    throws(() => expr.registerFunction("f", 123), (e) => ok(e instanceof TypeError, "not a function"));
+    expr.registerFunction("f", () => {
+      expr.registerFunction("f", () => 2);
+      return 1;
+    });
+    equal(expr.evaluate(), 1, "the function of the call");
+    equal(expr.evaluate(), 2, "registered during it");
+  }],
+
+  ["exceptions while bindings and errors are read leave the expression usable (0.38 #8)", (j) => {
+    const expr = new j.Expression("$f() + a");
+    const stays = (what) => {
+      expr.registerFunction("f", () => 1);
+      equal(expr.evaluate({ a: 1 }), 2, `${what}: still usable`);
+    };
+    const thrown = new Error("entries");
+    const proxy = new Proxy({}, { ownKeys() { throw thrown; } });
+    throws(() => expr.evaluate(null, proxy), (e) => ok(e === thrown, "rethrown"));
+    stays("a Proxy's keys");
+    const f = () => 1;
+    Object.defineProperty(f, "length", { get() { throw new Error("length"); } });
+    throws(() => expr.evaluate(null, { f }), (e) => equal(e.message, "length"));
+    stays("a function's length");
+    class Opaque extends Error { get message() { throw new Error("message"); } }
+    const opaque = new Opaque();
+    throws(() => expr.evaluate({ get a() { throw opaque; } }), (e) => ok(e === opaque, "rethrown"));
+    stays("an error's message");
+  }],
+
+  ["an option getter that evaluates keeps the call's limits (0.38 #8)", (j) => {
+    const options = { maxSteps: 5, get seed() { new j.Expression("1").evaluate(null, null, {}); return 1; } };
+    throws(() => new j.Expression("$sum([1..1000])").evaluate(null, null, options), (e) => equal(e.code, "U1006"));
+  }],
+
+  ["evaluateJson reads what a binding hiding a built-in reads (0.38 #8)", (j) => {
+    const expr = new j.Expression("$count(a)");
+    const bindings = { count: (x) => x.b };
+    equal(expr.evaluate({ a: { b: 42 } }, bindings), 42, "evaluate");
+    equal(expr.evaluateJson('{"a": {"b": 42}}', bindings), "42", "evaluateJson");
+  }],
+
+  ["a host function's error keeps its message in the audit (0.38 #8)", (j) => {
+    const inner = new j.Expression("1 + 'a'");
+    const host = new j.Expression("$sub()").evaluateWithAudit(null, { sub: () => inner.evaluate() });
+    const message = 'The right side of the "+" operator must evaluate to a number';
+    equal([host.error.code, host.error.message], ["T2002", message]);
+    equal(host.audit.header.error.message, message, "audit");
+  }],
+
   ["invalid arguments are TypeErrors", (j) => {
     const expr = new j.Expression("$x");
     throws(() => expr.evaluate(null, [1]), (e) => ok(e instanceof TypeError, "bindings array"));

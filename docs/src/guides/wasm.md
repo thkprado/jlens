@@ -246,7 +246,9 @@ const results = rules.map((rule) => rule.evaluateDocument(doc, bindings));
 doc.free();
 ```
 
-Evaluations never modify a document. [Performance](../architecture/performance.md) has
+A `Document` given where a value is expected, as the input of `evaluate` or in the bindings,
+reads as its contents: its `toJSON()` returns them as a JavaScript value, which
+`JSON.stringify` calls too. Evaluations never modify a document. [Performance](../architecture/performance.md) has
 measurements.
 
 With explicit resource management, `using expr = new Expression(...)` frees the expression at
@@ -271,6 +273,9 @@ expr.registerFunction("shipping", (weight, region) => weight * rates[region], "<
 - **A signature** (`registerFunction`'s third argument) checks the arguments before each call,
   with the errors of the built-in functions (`T0410`, `T0412`). A parameter with `-` receives the
   context value when the argument is missing: `<n-:n>` makes `price.$double()` work.
+- **`registerFunction` takes effect from the next evaluation**: a function may register another
+  during one, which keeps the functions it started with. Anything but a function throws a
+  `TypeError`.
 - **`this` is `undefined`.** Use a signature with `-` to receive the context value.
 - **The function's `length`** tells higher-order functions how many arguments to pass: `$map`
   passes the index only to functions with two parameters or more.
@@ -374,6 +379,7 @@ unionReads([expr.reads({ rate }), new Expression("customer.name").reads()]);
   them all.
 - **A binding named after a built-in function** shadows it during the evaluation, but the
   analysis takes the name as the built-in's: such an application cannot cut its input by it.
+  `evaluateJson` checks this itself, and then parses the input whole.
 
 `Document.fromJson(text, read)` parses JSON text cut by a `Read`, the `input` of `reads()` or
 of `unionReads()`. It skips the fields the `Read` leaves out, which on a wide document is several

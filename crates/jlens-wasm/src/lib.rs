@@ -26,7 +26,7 @@ mod output;
 mod service;
 mod source;
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 pub use service::{LanguageService, functions, infer_schema};
@@ -62,7 +62,9 @@ pub fn version() -> String {
 pub struct Expression {
     inner: jlens_core::Expression,
     offsets: Rc<Offsets>,
-    registered: Vec<Registered>,
+    /// The functions of `registerFunction`, replaced whole when one is registered: an evaluation
+    /// keeps those it started with, and a function may register another during it.
+    registered: RefCell<Rc<Vec<Registered>>>,
     /// What the expression reads of its input, which cuts the input of `evaluateJson`; worked
     /// out on the first call.
     input_read: OnceCell<Read>,
@@ -81,7 +83,7 @@ impl Expression {
         Ok(Expression {
             inner,
             offsets: Rc::new(offsets),
-            registered: Vec::new(),
+            registered: RefCell::default(),
             input_read: OnceCell::new(),
             input_plan: OnceCell::new(),
         })
@@ -89,21 +91,28 @@ impl Expression {
 
     /// Makes `implementation` available to the expression as `$name`, in every evaluation. With
     /// a `signature` (such as `<n-n?:n>`), arguments are checked before each call, as for
-    /// built-in functions. Throws a `JlensError` when the signature is invalid.
+    /// built-in functions. Throws a `JlensError` when the signature is invalid, and a `TypeError`
+    /// when `implementation` is not a function.
     #[wasm_bindgen(js_name = registerFunction, skip_typescript)]
     pub fn register_function(
-        &mut self,
+        &self,
         name: &str,
         implementation: js_sys::Function,
         signature: Option<String>,
     ) -> Result<(), JsValue> {
+        if !implementation.is_function() {
+            return Err(type_error("implementation must be a function"));
+        }
         if let Some(signature) = &signature {
             jlens_core::signature::Signature::parse(signature)
                 .map_err(|e| js_error(&e, &Offsets::new(signature)))?;
         }
         let name = name.trim_start_matches('$').to_owned();
-        self.registered.retain(|r| r.name != name);
-        self.registered.push(Registered {
+        // Copied when an evaluation holds the list; no JavaScript runs while it is borrowed.
+        let mut registered = self.registered.borrow_mut();
+        let registered = Rc::make_mut(&mut registered);
+        registered.retain(|r| r.name != name);
+        registered.push(Registered {
             name,
             function: implementation,
             signature,
@@ -161,7 +170,9 @@ impl Expression {
 
     /// Like `evaluate`, with the input document and the result as JSON text. This avoids
     /// converting large documents to and from JavaScript objects. The fields of the input that
-    /// the expression does not read (`reads()`, without bindings) are skipped while parsing.
+    /// the expression does not read (`reads()`, without bindings) are skipped while parsing,
+    /// unless a binding hides a built-in function the expression names, which the analysis
+    /// takes for the built-in.
     #[wasm_bindgen(js_name = evaluateJson, skip_typescript)]
     pub fn evaluate_json(
         &self,
@@ -169,16 +180,20 @@ impl Expression {
         bindings: Option<JsValue>,
         options: Option<JsValue>,
     ) -> Result<Option<String>, JsValue> {
+        let scope = Scope::enter(&self.offsets);
+        let bindings = self.bindings(&scope, bindings)?;
+        let options = convert::options(options.as_ref())?;
+        let read = match self.inner.hides_builtin(&bindings) {
+            true => &Read::Whole,
+            false => self.input_read(),
+        };
         let document = match &input {
             Some(text) => Some(
-                jlens_core::Document::parse_cut(text, self.input_read())
+                jlens_core::Document::parse_cut(text, read)
                     .map_err(|e| type_error(&format!("input is not valid JSON: {e}")))?,
             ),
             None => None,
         };
-        let scope = Scope::enter(&self.offsets);
-        let bindings = self.bindings(&scope, bindings)?;
-        let options = convert::options(options.as_ref())?;
         let result = self.run(&scope, document.as_ref(), &bindings, &options)?;
         Ok(result.map(|v| jlens_core::format_json(&v, false)))
     }
@@ -307,11 +322,8 @@ impl Expression {
     /// Reads the `bindings` argument of the evaluation methods. The functions of the bindings,
     /// and those registered on the expression, belong to `scope`.
     fn bindings(&self, scope: &Scope, bindings: Option<JsValue>) -> Result<Bindings, JsValue> {
-        convert::bindings(
-            &bindings.unwrap_or(JsValue::UNDEFINED),
-            scope,
-            &self.registered,
-        )
+        let registered = self.registered.borrow().clone();
+        convert::bindings(&bindings.unwrap_or(JsValue::UNDEFINED), scope, &registered)
     }
 }
 
@@ -376,6 +388,13 @@ impl Document {
         }
         .map_err(|e| type_error(&format!("the document is not valid JSON: {e}")))?;
         Ok(Document { inner })
+    }
+
+    /// The document as a JavaScript value, which `JSON.stringify` calls: a `Document` given
+    /// where a value is expected (the input of `evaluate`, a binding) reads as its contents.
+    #[wasm_bindgen(js_name = toJSON, skip_typescript)]
+    pub fn to_json(&self) -> JsValue {
+        to_js(&self.inner.to_json())
     }
 }
 

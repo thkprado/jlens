@@ -782,7 +782,8 @@ export class Expression {
    * Makes `implementation` available as `$name` in every evaluation, as jsonata-js does. With a
    * `signature` (such as `<n-n?:n>`), arguments are checked before each call, as for built-in
    * functions. A function of the same name in the bindings takes precedence. Throws a
-   * `JlensError` when the signature is invalid.
+   * `JlensError` when the signature is invalid, and a `TypeError` when `implementation` is not
+   * a function. A function registered during an evaluation serves the next ones.
    */
   registerFunction(name: string, implementation: HostFunction, signature?: string): void;
   /**
@@ -811,6 +812,11 @@ export class Document {
    * syntax only, and the document serves the expressions it comes from as the whole one would.
    */
   static fromJson(text: string, read?: Read | null): Document;
+  /**
+   * The document as a JavaScript value. `JSON.stringify` calls it, so that a `Document` given
+   * where a value is expected (the input of `evaluate`, a binding) reads as its contents.
+   */
+  toJSON(): unknown;
   free(): void;
   [Symbol.dispose](): void;
 }

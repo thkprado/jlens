@@ -75,6 +75,7 @@ export async function check(): Promise<void> {
   cut.free();
   const r4: unknown = expr.evaluateDocument(new Document({ items: [] }), { limit: 1 });
   const r5: unknown = expr.evaluateDocument(doc);
+  const contents: unknown = doc.toJSON();
   doc.free();
   const add: HostFunction = (a: number, b: number) => a + b;
   const r6: unknown = expr.evaluate({}, { add, rate: 0.5 });
@@ -156,7 +157,7 @@ export async function check(): Promise<void> {
   console.log(resultTypes, cause, result.sequence, check, none);
   const help = plain.signatureHelp("$sum(", 5)?.activeParam;
   const catalog: FunctionInfo[] = functions();
-  console.log(v, source, r1, r2, r3, r4, r5, r6, r7, withFunctions, every, fields, text, failed, start, type, ast.id, d, kinds, value, request, literal, conditions, several, listed, domain, hover, help, catalog);
+  console.log(v, source, r1, r2, r3, r4, r5, contents, r6, r7, withFunctions, every, fields, text, failed, start, type, ast.id, d, kinds, value, request, literal, conditions, several, listed, domain, hover, help, catalog);
 }
 
 // The global set by jlens.global.js: the module's exports, with `init` for its default export.

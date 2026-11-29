@@ -86,15 +86,22 @@ impl Scope {
     }
 
     /// A host function that calls `function`, bound as `$name`. Without a signature, its arity
-    /// is the function's `length`. It is marked as not reading the context of its call, which a
-    /// JavaScript function cannot read (`this` is `undefined`), for `Expression.reads`.
+    /// is the function's `length`, read with `Reflect.get`: the exception of a getter is
+    /// returned, not thrown through Rust. It is marked as not reading the context of its call,
+    /// which a JavaScript function cannot read (`this` is `undefined`), for `Expression.reads`.
     pub fn function(
         &self,
         name: &str,
         function: &js_sys::Function,
         signature: Option<&str>,
-    ) -> Result<HostFunction, Error> {
-        let arity = function.length() as usize;
+    ) -> Result<HostFunction, JsValue> {
+        let arity = match signature {
+            Some(_) => 0,
+            None => js_sys::Reflect::get(function, &JsValue::from_str("length"))?
+                .as_f64()
+                .filter(|n| *n >= 0.0)
+                .map_or(0, |n| n.min(u32::MAX.into()) as usize),
+        };
         let index = FRAMES.with(|frames| {
             let functions = &mut frames.borrow_mut()[self.frame].functions;
             functions.push(function.clone());
@@ -105,7 +112,8 @@ impl Scope {
             call(frame, index, &name, args, host)
         };
         let function = match signature {
-            Some(signature) => HostFunction::with_signature(signature, imp)?,
+            Some(signature) => HostFunction::with_signature(signature, imp)
+                .map_err(|e| crate::convert::type_error(&e.to_string()))?,
             None => HostFunction::new(arity, imp),
         };
         Ok(function.without_input())
