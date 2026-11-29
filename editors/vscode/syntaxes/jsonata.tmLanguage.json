@@ -89,7 +89,7 @@
         },
         {
           "name": "string.template.jsonata",
-          "begin": "(?:(?<=[\\[({,;:?=<>!+\\-&|^~.])(?<!>>)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`]and)|(?<=^and)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`]or)|(?<=^or)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`]in)|(?<=^in)|^)\\s*(<<)",
+          "begin": "(?:(?<=[\\[({,;:?=<>!+\\-&|^~.])(?<!>>)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`»]and)|(?<=^and)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`»]or)|(?<=^or)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`»]in)|(?<=^in)|^)\\s*(<<)",
           "end": ">>",
           "beginCaptures": { "1": { "name": "punctuation.definition.string.template.begin.jsonata" } },
           "endCaptures": { "0": { "name": "punctuation.definition.string.template.end.jsonata" } },
@@ -141,7 +141,7 @@
     "regex": {
       "comment": "A slash starts a regular expression where an operand is expected: at the start of a line, or after an operator, an opening bracket, a comma, a semicolon, a dot or the keyword and, or, in (not a name such as $in or obj.in); elsewhere it is division. After *, % and / it is division too: there they are mostly a wildcard, a parent or the end of a comment, which end an operand. The expression must close on the same line. Like the lexer, an unescaped slash inside brackets does not close it.",
       "contentName": "string.regexp.jsonata",
-      "begin": "(?:(?<=[\\[({,;:?=<>!+\\-&|^~.])(?<!>>)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`]and)|(?<=^and)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`]or)|(?<=^or)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`]in)|(?<=^in)|^)\\s*(/)(?![*/])(?=(?:[^/\\\\\\[]|\\\\.|\\[(?:[^\\]\\\\]|\\\\.)*\\])+/)",
+      "begin": "(?:(?<=[\\[({,;:?=<>!+\\-&|^~.])(?<!>>)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`»]and)|(?<=^and)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`»]or)|(?<=^or)|(?<=[\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`»]in)|(?<=^in)|^)\\s*(/)(?![*/])(?=(?:[^/\\\\\\[]|\\\\.|\\[(?:[^\\]\\\\]|\\\\.)*\\])+/)",
       "end": "(/)([imuv]*)",
       "beginCaptures": {
         "1": { "name": "string.regexp.jsonata punctuation.definition.string.begin.jsonata" }
@@ -176,7 +176,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.jsonata",
-          "match": "\\$(?:abs|append|assert|average|base64decode|base64encode|boolean|ceil|clone|contains|count|decodeUrl|decodeUrlComponent|distinct|each|encodeUrl|encodeUrlComponent|error|eval|exists|filter|floor|formatBase|formatInteger|formatNumber|fromMillis|join|keys|length|lookup|lowercase|map|match|max|merge|millis|min|not|now|number|pad|parseInteger|power|random|reduce|replace|reverse|round|shuffle|sift|single|sort|split|spread|sqrt|string|substring|substringAfter|substringBefore|sum|toMillis|trim|type|uppercase|zip)(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])"
+          "match": "\\$(?:abs|append|assert|average|base64decode|base64encode|boolean|ceil|clone|contains|count|decodeUrl|decodeUrlComponent|distinct|each|encodeUrl|encodeUrlComponent|error|eval|exists|filter|floor|formatBase|formatInteger|formatNumber|fromMillis|join|keys|length|lookup|lowercase|map|match|max|merge|millis|min|not|now|number|pad|parseInteger|power|random|reduce|replace|reverse|round|shuffle|sift|single|sort|split|spread|sqrt|string|substring|substringAfter|substringBefore|sum|toMillis|trim|type|uppercase|zip)(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])"
         },
         {
           "name": "entity.name.function.jsonata",
@@ -184,11 +184,11 @@
         },
         {
           "name": "variable.language.root.jsonata",
-          "match": "\\$\\$(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])"
+          "match": "\\$\\$(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])"
         },
         {
           "name": "variable.language.context.jsonata",
-          "match": "\\$(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])"
+          "match": "\\$(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])"
         },
         {
           "name": "variable.other.jsonata",
@@ -204,19 +204,19 @@
         },
         {
           "name": "keyword.operator.logical.jsonata",
-          "match": "(?<![^\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])(?:and|or)(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])"
+          "match": "(?<![^\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])(?:and|or)(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])"
         },
         {
           "name": "keyword.operator.in.jsonata",
-          "match": "(?<![^\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])in(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])"
+          "match": "(?<![^\\s\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])in(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])"
         },
         {
           "name": "constant.language.boolean.jsonata",
-          "match": "(?<![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])(?:true|false)(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])"
+          "match": "(?<![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])(?:true|false)(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])"
         },
         {
           "name": "constant.language.null.jsonata",
-          "match": "(?<![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])null(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])"
+          "match": "(?<![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~])null(?![^\\s.\\[\\]{}(),@#;:?+\\-*/%|=<>^&!~\"'`«»])"
         }
       ]
     },

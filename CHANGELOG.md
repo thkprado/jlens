@@ -160,7 +160,17 @@ All notable changes are recorded here. The format follows
   `$anchor`. An override whose path goes through a field that a definition has, beside a shape
   of its own, changes the definition's field rather than adding one that hid it. The export,
   `Shape::without_state` and `Shape::type_summary` walk deep shapes without overflowing the
-  stack.
+  stack. A branch of `anyOf` that may be anything (`{}`, `true`) beside a `$ref` kept as a
+  definition leaves the value open, where it stood for the definition alone (a false `W0201`,
+  and dropped on export). `if` with `then` and `else`, `dependentSchemas`, `dependencies`,
+  `unevaluatedItems`, `minItems`, `maxItems`, `minimum`, `maximum`, `format` and
+  `x-jlens-domain` beside such a `$ref` hold for its definition too (the fields of `then` were
+  unknown), and `minItems`, `minimum` and `maximum` beside a `$ref` or a branch narrow its
+  bounds rather than replace them. A `$ref` with keywords beside it whose definition is being
+  copied already is a definition of its own, where its keywords stood for another value (a
+  lost `W0206`). A field that one branch of a union lacks is not required, in `uses` and
+  `Schema::fields`; an override through a `nullable` `$ref` changes the definition, not the
+  `null` beside it, and `x-jlens-hidden` on that definition hides the field.
 - `LanguageService` reads regular expression literals as the lexer does: nothing completes
   inside one, and its commas and brackets are not those of a call. Signature help reads an
   expression once (it read it again for each character before the cursor, minutes for a long
@@ -173,13 +183,23 @@ All notable changes are recorded here. The format follows
   and a filter after `@$v` reads the context of the step, as jsonata-js evaluates it
   (`items[price > 10]#$i[$i < 5]` gave `W0204`). The paths of value requests write names as
   JSONata reads them (`` `a.b`.code ``), and so do renames of names that hold a guillemet.
+  `and`, `or` and `in` are names where no operand ends before them, as the parser reads them:
+  `/` and `<<` after `obj.in` divide and shift (`obj.in / 2 + cust|` completed nothing), and
+  the operators are offered after one. A completion inside backquotes or a string beside a
+  word or a guillemet completes (`` customer.`na|`and true ``, `x in"app|"`). Signature help
+  closes only the bracket a `)`, `]` or `}` matches (`$substring(items[0]], |` lost the call)
+  and skips comments before the function's name and its parenthesis.
 - Language server: completion items carry the text they insert as their filter, so that VS
   Code shows those inside backquotes and quotes; a path through `..` (`"schema":
   "../x.json"`) or with a verbatim prefix (`\\?\C:\`) follows the schema's relative `$ref`s;
-  on Windows, a folder holds its files whatever the case of their paths.
+  on Windows, a folder holds its files whatever the case of their paths. The URI of a drive's
+  root ends with its slash (`file:///C:/`, it was `file:///C:`, which named no folder), and a
+  schema at the root of the file system resolves its `$ref`s from `file:///`, not `file:////`.
 - VS Code: `/` and `<<` after `$in`, `obj.in`, a comment, a wildcard and `%` are division and
   less-than, `.<<…>>` and `./re/` open a template and a regular expression, and `obj.in` is a
   field; quotes and guillemets close inside a template's `{…}`, and a word ends at a guillemet.
+  `and`, `or` and `in` after a closing quote, backquote or guillemet are operators
+  (`` `a`and b ``, `"a"or"b"`, `«a»and /b/`), and so before an opening one.
 - As in jsonata-js: `$max` and `$min` give NaN for an array holding NaN (they skipped it);
   `$replace` with a NaN limit replaces nothing; `$number` reads a hexadecimal, octal or binary
   literal past 2^64 (it gave NaN), rounded to the nearest double, and one with white space

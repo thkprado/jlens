@@ -9,3 +9,7 @@ Account.Order@$o#$i.Product
 Order^(>Price, <Name)
 $ ~> |Account.Order|{"Total": Price * Quantity}, ["Price"]|
 !x ~y
+`a`and b
+"a"or"b"
+'a'in'b'
+«a»and b

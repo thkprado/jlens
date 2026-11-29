@@ -13,3 +13,5 @@ a /* note */ / 2 + b / 3
 items.* / 2 + 1 / 3
 % / 2 + 1 / 3
 items./^a/ in /b/
+«a»and /b/
+"a"or <<c>>

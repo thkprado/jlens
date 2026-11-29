@@ -43,7 +43,8 @@ pub fn uri_of(path: &Path) -> Option<String> {
     if !rooted {
         return None;
     }
-    if uri == "file://" {
+    // A root, of the file system, a drive or a share, ends with its slash.
+    if names.is_empty() {
         uri.push('/');
     }
     Some(uri)
@@ -143,6 +144,8 @@ mod tests {
                 r"C:\work\rules\a.jsonata",
                 r"d:\a b\é 𝄞.jsonata",
                 r"\\server\share\x.jsonata",
+                r"C:\",
+                r"\\server\share\",
             ]
         } else {
             &["/work/rules/a.jsonata", "/a b/é 𝄞#?%.jsonata", "/"]
@@ -182,7 +185,7 @@ mod tests {
         assert_eq!(uri_of(Path::new(path)).as_deref(), Some(uri));
         let root = if cfg!(windows) { r"C:\..\.." } else { "/../.." };
         let expected = if cfg!(windows) {
-            "file:///C:"
+            "file:///C:/"
         } else {
             "file:///"
         };

@@ -132,9 +132,17 @@ pub fn load_schema(path: &Path) -> Result<(Schema, LoadReport), String> {
 /// Reads the JSON Schema `document`, written in a file of `folder`, as [`load_schema`] reads
 /// one: its `$ref`s to files are relative to `folder`.
 pub fn load_schema_in(folder: &Path, document: &Value) -> Result<(Schema, LoadReport), String> {
-    // A folder's URI ends with a slash, so that a reference is resolved inside it.
-    let uri = uri_of(folder).map_or_else(String::new, |uri| format!("{uri}/"));
-    SchemaLoader::new().load_asking(&uri, document, beside(folder))
+    SchemaLoader::new().load_asking(&folder_uri(folder), document, beside(folder))
+}
+
+/// The URI of `folder`, which ends with a slash, so that a reference is resolved inside it;
+/// empty for a relative path.
+fn folder_uri(folder: &Path) -> String {
+    let uri = uri_of(folder).unwrap_or_default();
+    match uri.is_empty() || uri.ends_with('/') {
+        true => uri,
+        false => uri + "/",
+    }
 }
 
 /// Gives a load the documents that are files at their relative paths from `folder`.
@@ -329,6 +337,19 @@ pub fn find<'e>(entries: &'e [Entry], path: &Path) -> Option<(usize, &'e Entry)>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A folder's URI ends with one slash, the root's too (roadmap 0.38 #26).
+    #[test]
+    fn a_folder_uri_ends_with_one_slash() {
+        let (folder, root, expected, expected_root) = if cfg!(windows) {
+            (r"C:\work", r"C:\", "file:///C:/work/", "file:///C:/")
+        } else {
+            ("/work", "/", "file:///work/", "file:///")
+        };
+        assert_eq!(folder_uri(Path::new(folder)), expected);
+        assert_eq!(folder_uri(Path::new(root)), expected_root);
+        assert_eq!(folder_uri(Path::new("work")), "");
+    }
 
     #[test]
     fn the_result_type_and_the_context_path_are_declared() {

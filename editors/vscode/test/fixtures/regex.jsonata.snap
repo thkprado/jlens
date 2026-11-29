@@ -172,3 +172,20 @@
 #              ^ string.regexp.jsonata punctuation.definition.string.begin.jsonata
 #               ^ string.regexp.jsonata
 #                ^ string.regexp.jsonata punctuation.definition.string.end.jsonata
+>«a»and /b/
+#^ string.template.jsonata punctuation.definition.string.template.begin.jsonata
+# ^ string.template.jsonata
+#  ^ string.template.jsonata punctuation.definition.string.template.end.jsonata
+#   ^^^ keyword.operator.logical.jsonata
+#       ^ string.regexp.jsonata punctuation.definition.string.begin.jsonata
+#        ^ string.regexp.jsonata
+#         ^ string.regexp.jsonata punctuation.definition.string.end.jsonata
+>"a"or <<c>>
+#^ string.quoted.double.jsonata punctuation.definition.string.begin.jsonata
+# ^ string.quoted.double.jsonata
+#  ^ string.quoted.double.jsonata punctuation.definition.string.end.jsonata
+#   ^^ keyword.operator.logical.jsonata
+#     ^ string.template.jsonata
+#      ^^ string.template.jsonata punctuation.definition.string.template.begin.jsonata
+#        ^ string.template.jsonata
+#         ^^ string.template.jsonata punctuation.definition.string.template.end.jsonata

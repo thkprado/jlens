@@ -117,3 +117,31 @@
 # ^ variable.other.member.jsonata
 #   ^ invalid.illegal.operator.jsonata
 #    ^ variable.other.member.jsonata
+>`a`and b
+#^ variable.other.member.quoted.jsonata punctuation.definition.name.begin.jsonata
+# ^ variable.other.member.quoted.jsonata
+#  ^ variable.other.member.quoted.jsonata punctuation.definition.name.end.jsonata
+#   ^^^ keyword.operator.logical.jsonata
+#       ^ variable.other.member.jsonata
+>"a"or"b"
+#^ string.quoted.double.jsonata punctuation.definition.string.begin.jsonata
+# ^ string.quoted.double.jsonata
+#  ^ string.quoted.double.jsonata punctuation.definition.string.end.jsonata
+#   ^^ keyword.operator.logical.jsonata
+#     ^ string.quoted.double.jsonata punctuation.definition.string.begin.jsonata
+#      ^ string.quoted.double.jsonata
+#       ^ string.quoted.double.jsonata punctuation.definition.string.end.jsonata
+>'a'in'b'
+#^ string.quoted.single.jsonata punctuation.definition.string.begin.jsonata
+# ^ string.quoted.single.jsonata
+#  ^ string.quoted.single.jsonata punctuation.definition.string.end.jsonata
+#   ^^ keyword.operator.in.jsonata
+#     ^ string.quoted.single.jsonata punctuation.definition.string.begin.jsonata
+#      ^ string.quoted.single.jsonata
+#       ^ string.quoted.single.jsonata punctuation.definition.string.end.jsonata
+>«a»and b
+#^ string.template.jsonata punctuation.definition.string.template.begin.jsonata
+# ^ string.template.jsonata
+#  ^ string.template.jsonata punctuation.definition.string.template.end.jsonata
+#   ^^^ keyword.operator.logical.jsonata
+#       ^ variable.other.member.jsonata
