@@ -1770,7 +1770,7 @@ impl<'a> Sink<'_, 'a> {
     /// Writes the items of a JSON array, or the fields of a JSON object, given as text: an
     /// array's items in an array, an object's fields in an object. They are converted at once,
     /// with everything they hold, rather than one level at a time. When the text is not valid
-    /// JSON, or nests deeper than 128 levels, nothing is written and the error is returned.
+    /// JSON, or nests deeper than 1,000 levels, nothing is written and the error is returned.
     ///
     /// Use it for a level that is cheaper to serialize than to write value by value.
     pub fn json_members(&mut self, text: &str) -> std::result::Result<(), String> {

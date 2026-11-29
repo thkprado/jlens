@@ -698,8 +698,8 @@ pub(crate) fn not_json(message: String) -> Vec<u8> {
     failure(&Error::new("U2001").with("message", message), "")
 }
 
-/// The `U2005` reply for an argument (`options`, `read`, `reads`, `result`, `reader`,
-/// `functions`, `variables`, `function`, `documents`) that is not in its form.
+/// The `U2005` reply for an argument that is not in its form, `kind` its token (the crate's
+/// documentation lists them).
 pub(crate) fn invalid(kind: &str, message: String) -> Vec<u8> {
     failure(
         &Error::new("U2005")

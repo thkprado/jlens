@@ -112,8 +112,8 @@ path between `https://example.com/schemas/order.json` and
 `https://example.com/schemas/common.json` is `common.json`) or not. A document on another
 host, or one with no file there, is not read. A variable's schema in `jlens.json` refers to
 files from the folder of `jlens.json`. For each document that was not found, each `$ref`
-to a place its document does not have, and each keyword not read, `jlens check`, `jlens schema uses` and
-`jlens schema complete` print a `warning:` line on standard error, and one more that names the
+to a place its document does not have, and each keyword not read, `jlens check`, `jlens schema
+uses`, `jlens schema result` and `jlens schema complete` print a `warning:` line on standard error, and one more that names the
 open tuples, and the language server shows a message for each line; the exit code does not change, and `--deny-warnings` counts the warnings of
 expressions only. A file that is there and is not JSON fails the command, as a schema that
 is not JSON does.

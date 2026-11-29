@@ -990,14 +990,15 @@ impl Shape {
                 }
                 let item_shape = self.items.get_or_insert_with(Default::default);
                 for item in items {
-                    item_shape.observe(item);
+                    jlens_core::stack::grow(|| item_shape.observe(item));
                 }
                 JsonType::Array
             }
             JsonValue::Object(map) => {
                 self.objects += 1;
                 for (k, v) in map {
-                    self.fields.entry(k.clone()).or_default().shape.observe(v);
+                    let shape = &mut self.fields.entry(k.clone()).or_default().shape;
+                    jlens_core::stack::grow(|| shape.observe(v));
                 }
                 for field in self.fields.values_mut() {
                     field.required = field.shape.count == self.objects;

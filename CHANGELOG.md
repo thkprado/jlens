@@ -120,6 +120,10 @@ All notable changes are recorded here. The format follows
   `__del__` that evaluates the expression no longer deadlocks, and the collector's clearing does
   the same; the `limits` of
   `evaluate_with_audit` are read under the lock of their `dict`, as the input is.
+- CLI: `eval --now -1000` takes the negative number as the time, where it took it for an
+  option; `jlens schema infer`, `check -f`, `reads -f` and `test` read a file that exists as
+  itself, though its name has `[`, `*` or `?` (`cases[1].json` matched no file); `jlens test`
+  reads a case file nested up to 1,000 levels, as it reads input, where it stopped at 128.
 
 ### Step counts
 

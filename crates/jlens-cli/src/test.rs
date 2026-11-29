@@ -158,7 +158,7 @@ pub fn run(args: TestArgs) -> Result<ExitCode> {
 fn load(path: PathBuf, args: &TestArgs) -> Result<Suite> {
     let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let file: CaseFile =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        crate::parse_json(&text).with_context(|| format!("parsing {}", path.display()))?;
     let source = match (file.expr, &file.file) {
         (Some(expr), None) => expr,
         (None, Some(expr_file)) => {

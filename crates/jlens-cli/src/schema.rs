@@ -156,11 +156,12 @@ pub fn warn(notes: &[String]) {
     }
 }
 
-/// Expands glob patterns (Windows shells do not do it).
+/// Expands glob patterns (Windows shells do not do it). A file that exists is read as itself,
+/// though its name has `[` or another character of a pattern.
 pub fn expand(patterns: &[String]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for pattern in patterns {
-        if pattern.contains(['*', '?', '[']) {
+        if pattern.contains(['*', '?', '[']) && !Path::new(pattern).is_file() {
             let matches: Vec<PathBuf> = glob::glob(pattern)
                 .with_context(|| format!("invalid pattern {pattern}"))?
                 .filter_map(Result::ok)

@@ -63,7 +63,7 @@ pub struct EvalArgs {
     caps: SizeCaps,
     /// The time seen by $now() and $millis(): milliseconds since the epoch, or an ISO 8601
     /// timestamp such as 2026-01-01T00:00:00Z.
-    #[arg(long, value_name = "TIME", value_parser = parse_now)]
+    #[arg(long, value_name = "TIME", value_parser = parse_now, allow_negative_numbers = true)]
     now: Option<i64>,
     /// Seed for $random() and $shuffle(): the same seed gives the same results.
     #[arg(long, value_name = "N")]

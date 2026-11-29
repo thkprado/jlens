@@ -9,7 +9,7 @@ jlens eval      <EXPR> | -f FILE  [-i INPUT | --no-input] [--ndjson] [--filter]
                 [--now TIME] [--seed N]
                 [--explain | --audit json|text] [--audit-level decisions|full] [--trace-log FILE]
 jlens check     <EXPR> | -f FILE...  [--json] [--deny-warnings] [--schema SCHEMA]
-                [--config FILE] [--path FILE]
+                [--config FILE] [--path FILE] [--result-type TYPES] [--context-path PATH]
 jlens reads     <EXPR> | -f FILE...  [--union]
 jlens test      FILE...  [--json] [--timeout MS] [--max-steps N]
                 [--max-string-length BYTES] [--max-array-length N] [--max-result-size BYTES]
@@ -18,6 +18,8 @@ jlens errors    [CODE] [--json]
 jlens schema infer    SAMPLES...  [--each] [--overrides FILE] [-o SCHEMA]
 jlens schema complete <EXPR> | -f FILE  [--schema SCHEMA] [--cursor N] [--json]
 jlens schema uses     <EXPR> | -f FILE  [--schema SCHEMA] [--config FILE] [--path FILE]
+jlens schema result   <EXPR> | -f FILE  [--schema SCHEMA] [--config FILE] [--path FILE]
+                      [--result-type TYPES] [--context-path PATH]
 jlens schema changes  OLD NEW  [--json]
 jlens ast       <EXPR> | -f FILE  [--tokens | --raw] [--recover]
 ```
@@ -26,7 +28,7 @@ Every command takes the expression either as an argument or from a file with `-f
 for anything longer than a one-liner. Shells interpret `$`, `"` and `*` differently, and Windows
 shells (`cmd.exe`, PowerShell) in particular make quoting expressions awkward. Glob patterns in
 `jlens check -f`, `jlens reads -f`, `jlens test` and `jlens schema infer` are expanded by `jlens` itself, so they
-work in every shell.
+work in every shell; a file that exists is read as itself, though its name has `*`, `?` or `[`.
 
 ## Exit codes
 
@@ -440,7 +442,7 @@ The [error reference](../language/errors.md) is generated from the same catalog.
 | `jlens schema result <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE] [--result-type TYPES] [--context-path PATH]` | Print what the typing knows of the expression's result, as JSON: `types` (`null` where they are not known), and the spans, in byte offsets, of the operands that may make it `undefined` or a `sequence`; with an expected type, from `--result-type` or the configuration, `check`: `always`, `never`, `maybe` or `unknown`. An expression with a syntax error has no answer: the error is printed and the exit code is 1, as for `jlens check`. The `resultType` of the [WebAssembly](wasm.md#the-type-of-the-result-and-the-context) and [Java](java.md#the-type-of-the-result-and-the-context) packages answers with types that are not known instead |
 | `jlens schema changes OLD NEW [--json]` | Print what changed between two answers of `jlens schema uses` for one expression, that of the schema it was written against and that of a new version; `no change`, or `{}` with `--json`, when nothing did |
 
-All are described in the [schema guide](schema.md); the last two in
+All are described in the [schema guide](schema.md); `uses` and `changes` in
 [What an expression uses of its schema](schema.md#what-an-expression-uses-of-its-schema).
 
 ## `jlens lsp`

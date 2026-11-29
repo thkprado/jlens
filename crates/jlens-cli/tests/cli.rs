@@ -277,6 +277,11 @@ fn eval_reproducible() {
         "eval_now_invalid",
         &["eval", "--no-input", "--now", "yesterday", "$now()"]
     );
+    // A negative number of milliseconds is a value, not an option.
+    assert_eq!(
+        jlens(&["eval", "--no-input", "--now", "-1000", "$millis()"], None),
+        "exit: 0\n--- stdout\n-1000\n--- stderr\n"
+    );
 }
 
 #[test]
@@ -497,6 +502,15 @@ fn test() {
         "test_failures",
         &["test", "fixtures/cli/test/discount.json"]
     );
+    // A case file is read as input is, nested up to 1,000 levels, not serde_json's 128.
+    let deep = Path::new(env!("CARGO_TARGET_TMPDIR")).join("deep-cases.json");
+    let input = format!("{}1{}", "[".repeat(500), "]".repeat(500));
+    std::fs::write(
+        &deep,
+        format!(r#"{{"expr": "$exists($)", "cases": [{{"input": {input}, "result": true}}]}}"#),
+    )
+    .unwrap();
+    assert!(jlens(&["test", deep.to_str().unwrap()], None).starts_with("exit: 0\n"));
     snapshot!(
         "test_json",
         &["test", "--json", "fixtures/cli/test/discount.json"]
@@ -585,6 +599,11 @@ fn schema() {
     snapshot!(
         "schema_infer_each",
         &["schema", "infer", "--each", "fixtures/cli/samples.json"]
+    );
+    // A file whose name reads as a pattern is read as itself.
+    assert_eq!(
+        jlens(&["schema", "infer", "fixtures/cli/samples[1].json"], None),
+        jlens(&["schema", "infer", "fixtures/cli/samples.json"], None)
     );
     snapshot!(
         "schema_complete",

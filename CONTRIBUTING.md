@@ -22,6 +22,7 @@ CI runs the following; run them before sending a change:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets         # warnings are errors in CI
 cargo test --workspace                         # includes the conformance baseline
+cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt  # and --doc: its UTF-16 searches
 cargo xtask gen-docs --check                   # generated pages are up to date
 cargo xtask doc-check                          # the book's examples run, its links resolve
 cargo xtask wasm-test                          # the browser package, in Node.js and a browser
@@ -32,8 +33,8 @@ cargo deny check                               # advisories, licenses and source
 actionlint                                     # the workflows, with shellcheck on their scripts
 ```
 
-The last check fails on a breaking change while `Cargo.toml` still carries the version of the
-last release. A breaking change is fine before 1.0, but it is deliberate: the change that
+`cargo semver-checks` fails on a breaking change while `Cargo.toml` still carries the version
+of the last release. A breaking change is fine before 1.0, but it is deliberate: the change that
 introduces the first one after a release also raises the minor version in `Cargo.toml` (step 1
 of [Releasing](#releasing)), and records the break in the `Changed` section of `CHANGELOG.md`.
 

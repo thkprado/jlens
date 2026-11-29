@@ -42,9 +42,12 @@ cargo xtask conformance --update-baseline  # also rewrites baseline.txt
 
 | Case | Reason |
 |---|---|
+| `function-string/case019`, `template-strings/case048` | `1/0` overflows to infinity, which JSON cannot hold: jlens fails with `D1001` at the division, where jsonata-js passes the infinity on and the cast to a string fails with `D3001`. |
 | `function-encodeUrl/case002`, `function-encodeUrlComponent/case002` | The data contains a lone UTF-16 surrogate (U+D800), which Rust's UTF-8 strings cannot represent. |
 | `boolean-expresssions/issue765#10` to `#13` | `1e308 * 10` overflows to infinity: jlens fails with `D1001` at the `*`, jsonata-js at the `and` or `or` that converts the infinity to a boolean. The code is the same, the token and position are not. |
 | `function-fromMillis/issue853#30` and `#31` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js writes each component as NaN. |
+| `function-fromMillis/outOfRange#0` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js 2.3.0 writes its names, words, roman numerals and letters as empty strings. |
+| `function-fromMillis/outOfRange#1` | A time zone that is no number: jlens fails with `D3150`, where jsonata-js 2.3.0 writes the words of the NaN date as an empty string. |
 
 ## Property tests
 
@@ -163,7 +166,7 @@ that reaches either limit is skipped. The divergences are printed and written to
 `target/differential/divergences.json`. The command fails when there are any. A seed
 reproduces a run.
 
-Twelve kinds of disagreement are known differences of jsonata-js, listed in the
+Thirteen kinds of disagreement are known differences of jsonata-js, listed in the
 [compatibility notes](../language/compatibility.md). They are not divergences; the command
 counts them apart:
 
@@ -221,6 +224,9 @@ counts them apart:
   operator that fails later.
 - **Exact digits of `$formatBase`**: from 2^53, in a radix that is not a power of two, where
   jsonata-js writes zeros for the digits below the number's precision.
+- **Time zone not a number**: jlens failed with `D3150`, where `$fromMillis` or `$now` is given a
+  time zone that does not start with a number, which jsonata-js reads as NaN and writes as "NaN"
+  in every component.
 
 The `Differential` workflow runs 20,000 cases from a new seed every week, and on demand with a
 chosen number of cases and seed. When it fails, the cases and outcomes are attached to the run.

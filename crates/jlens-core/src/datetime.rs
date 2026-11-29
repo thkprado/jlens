@@ -154,8 +154,14 @@ fn number_to_words(value: f64, ordinal: bool) -> String {
     lookup(value, false, ordinal)
 }
 
-/// The word → value table, in jsonata-js's insertion order (it also builds the parsing regex).
-fn word_values() -> Vec<(String, f64)> {
+/// The word → value table, in jsonata-js's insertion order (it also builds the parsing regex),
+/// built once.
+fn word_values() -> &'static [(String, f64)] {
+    static TABLE: LazyLock<Vec<(String, f64)>> = LazyLock::new(build_word_values);
+    &TABLE
+}
+
+fn build_word_values() -> Vec<(String, f64)> {
     let mut table: Vec<(String, f64)> = Vec::new();
     let mut set = |k: String, v: f64| match table.iter_mut().find(|(key, _)| *key == k) {
         Some(entry) => entry.1 = v,
@@ -1462,8 +1468,8 @@ fn words_by_initial() -> &'static std::collections::HashMap<char, Vec<Vec<char>>
     WORDS.get_or_init(|| {
         let mut map: std::collections::HashMap<char, Vec<Vec<char>>> =
             std::collections::HashMap::new();
-        let words = word_values().into_iter().map(|(w, _)| w);
-        for word in words.chain(std::iter::once("and".to_owned())) {
+        let words = word_values().iter().map(|(w, _)| w.as_str());
+        for word in words.chain(std::iter::once("and")) {
             let upper: Vec<char> = word.to_uppercase().chars().collect();
             map.entry(upper[0]).or_default().push(upper);
         }

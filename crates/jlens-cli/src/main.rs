@@ -231,11 +231,12 @@ pub fn read_json(path: &PathBuf) -> Result<Value> {
     parse_json(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Parses JSON text as `serde_json` does, numbers kept exact, but with arrays and objects
-/// nested up to jlens's limit, 1,000 levels, as `Document::parse` reads them, rather than
-/// `serde_json`'s 128 (0.36 #23). Text nested deeper fails with `Document::parse`'s error,
-/// found by a loop, before `serde_json`'s recursion could exhaust the stack.
-pub fn parse_json(text: &str) -> serde_json::Result<Value> {
+/// Parses JSON text into a `Value` or a case file as `serde_json` does, numbers kept exact, but
+/// with arrays and objects nested up to jlens's limit, 1,000 levels, as `Document::parse` reads
+/// them, rather than `serde_json`'s 128 (0.36 #23). Text nested deeper fails with
+/// `Document::parse`'s error, found by a loop, before `serde_json`'s recursion could exhaust the
+/// stack.
+pub fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T> {
     if nests_deeper(text, 1_000)
         && let Err(e) = jlens_core::Document::parse(text)
     {

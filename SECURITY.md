@@ -21,8 +21,9 @@ jlens evaluates expressions and documents that may come from untrusted users. Th
 vulnerabilities:
 
 - a panic, a stack overflow or an abort on any expression or input;
-- an evaluation that exceeds a limit it was given (depth, time, string or array length) without
-  stopping with `U1001`, or that ignores cancellation;
+- an evaluation that exceeds a limit it was given without stopping with its error (`D1011` for
+  the depth, `D1012` for the time, `U1006` for the steps, `U1001` for a string's, an array's or
+  a result's size), or that ignores cancellation;
 - an evaluation that modifies its input document, or reads anything but its input, its bindings
   and the functions the application registered;
 - memory use out of proportion to the expression and input that a limit does not cover.

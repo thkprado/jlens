@@ -130,7 +130,7 @@ fn explain_node(n: &AuditNode, depth: usize, out: &mut Vec<ExplanationLine>) {
         _ => n.children.iter().collect(),
     };
     for child in relevant {
-        explain_node(child, child_depth, out);
+        crate::stack::grow(|| explain_node(child, child_depth, out));
     }
     filters(n, child_depth, out);
 }

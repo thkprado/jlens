@@ -53,10 +53,13 @@ pub fn build(dev: bool) -> Result<()> {
     if !status.success() {
         bail!("cargo rustc -p jlens-wasm failed: {status}");
     }
-    let wasm = root().join(format!(
-        "target/wasm32-unknown-unknown/{}/jlens_wasm.wasm",
-        if dev { "debug" } else { profile }
-    ));
+    // Cargo runs in the root, where it reads a relative `CARGO_TARGET_DIR` from.
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root().join("target"), |dir| root().join(dir));
+    let wasm = target
+        .join("wasm32-unknown-unknown")
+        .join(if dev { "debug" } else { profile })
+        .join("jlens_wasm.wasm");
 
     check_wasm_bindgen()?;
     let out = pkg_dir();
