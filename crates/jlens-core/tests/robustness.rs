@@ -2766,6 +2766,81 @@ fn regex_literals_stop_on_the_limits() {
     }
 }
 
+/// Values that hold the same arrays many times over are walked within the limits: `$a` takes
+/// forty levels of memory and 2^42 visits to walk whole, which ran past every limit (0.38 #5).
+/// A comparison of two such values reads each pair they share once, and `$distinct` keeps many
+/// `NaN` without comparing them.
+#[test]
+fn shared_values_are_walked_within_the_limits() {
+    let mut shared = String::from("($a := [[], []]; $b := [[], []]; ");
+    for _ in 0..40 {
+        shared.push_str("$a := [[$a], [$a]]; $b := [[$b], [$b]]; ");
+    }
+    let walks = [
+        "$boolean($a)",
+        "$not($a)",
+        "$a ? 1 : 2",
+        "$keys($a)",
+        "$lookup($a, 'x')",
+        "$a.x",
+        "$spread($a)",
+        "{'x': $a}.*",
+        "$a.**",
+        "$string($a)",
+        "$a & ''",
+        "$clone($a)",
+    ];
+    let steps = Options::new().max_steps(1_000);
+    let control = Expression::compile(&format!("{shared}1)")).unwrap();
+    assert!(
+        control
+            .evaluate_with(None, &Bindings::new(), &steps)
+            .is_ok()
+    );
+    for walk in walks {
+        let source = format!("{shared}{walk})");
+        let expr = Expression::compile(&source).unwrap();
+        let options = Options::new().timeout(Duration::from_millis(20));
+        let result = expr.evaluate_with(None, &Bindings::new(), &options);
+        assert_eq!(result.unwrap_err().code(), "D1012", "{walk}");
+        let token = CancelToken::new();
+        let cancel = {
+            let token = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                token.cancel();
+            })
+        };
+        let options = Options::new().cancel_token(token);
+        let result = expr.evaluate_with(None, &Bindings::new(), &options);
+        cancel.join().unwrap();
+        assert_eq!(result.unwrap_err().code(), "U1003", "{walk}");
+        let result = expr.evaluate_with(None, &Bindings::new(), &steps);
+        assert_eq!(result.unwrap_err().code(), "U1006", "{walk}");
+    }
+    let options = Options::new().timeout(Duration::from_secs(1));
+    for (compare, expected) in [
+        ("$a = $b", json!(true)),
+        ("$a != $b", json!(false)),
+        ("$count($distinct([$a, $b]))", json!(1)),
+        ("$count($distinct([$a, [[$b], [[[$b]]]], $b]))", json!(2)),
+    ] {
+        let expr = Expression::compile(&format!("{shared}{compare})")).unwrap();
+        let result = expr.evaluate_with(None, &Bindings::new(), &options);
+        assert_eq!(result.unwrap(), Some(expected), "{compare}");
+    }
+    let nan = Expression::compile("$count($distinct([1..100000].(0/0)))").unwrap();
+    let started = std::time::Instant::now();
+    let result = nan.evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap(), Some(json!(100_000)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // Objects that hold `NaN` share a hash and equal none: compared each with all, polled.
+    let objects = Expression::compile("$distinct([1..20000].{'a': 0/0})").unwrap();
+    let options = Options::new().timeout(Duration::from_millis(200));
+    let result = objects.evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap_err().code(), "D1012");
+}
+
 /// A disjunction of many terms compiles and runs: its alternations were a chain as deep as its
 /// terms in `regress`, which overflowed the stack at a few thousand.
 #[test]

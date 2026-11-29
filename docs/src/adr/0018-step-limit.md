@@ -90,6 +90,16 @@ timeout, a limit an application does not set changes nothing.
    same positions with or without SIMD). A catastrophic pattern therefore stops under a step
    limit alone, about every 10 µs of matching per step charged (ADR 0009's measurements).
 
+   A walk over values costs the same way, one step per 1,024 visits (0.38 #5). A value can hold
+   one array many times over, so forty levels of `[$a, $a]` take forty arrays of memory and
+   2^40 visits to walk, all within a single node's step. The walks of `$boolean`, `$keys`,
+   `$lookup`, `$spread`, `$merge`, `$sort`'s comparisons, `$distinct`, `$string`, `$clone`, `=`,
+   `*` and `**` count each item, field or pair they visit, and at every 1,024th they charge a
+   step, read the clock and the token, as the backtracker's checks do. A walk of fewer than
+   1,024 visits costs nothing beyond its node, and the count depends only on the values, so it
+   is the same on every platform. The fast paths of the aggregates, which charge a step for
+   each item, read the clock once for every 1,024 items too.
+
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
    a size limit (`U1001`, which carries only a message) without reading the message, as it

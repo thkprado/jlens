@@ -25,7 +25,7 @@ use crate::regex::{self, Pattern, Patterns, Regex};
 use crate::signature::Signature;
 use crate::value::{
     self, CONS, Function, Held, KEEP_SINGLETON, Lambda, Map, OUTER_WRAPPER, Object, SEQUENCE,
-    Shared, TUPLE_STREAM, Text, Value,
+    Shared, TUPLE_STREAM, Text, Value, Visits,
 };
 
 /// The variables a frame holds in a list; one more moves them to a table.
@@ -471,6 +471,15 @@ pub(crate) struct Evaluator<'t, 'a> {
     /// `Expression` is shared between threads, so its tree cannot hold the `Rc<str>` a value
     /// takes.
     literals: Vec<Option<Rc<str>>>,
+}
+
+/// A walk's poll, as one of the backtracker's: it spends its steps and reads the clock.
+impl value::Poll for Evaluator<'_, '_> {
+    fn poll(&self, steps: u64) -> Result<()> {
+        self.charge(steps)?;
+        self.timeout()?;
+        self.watch()
+    }
 }
 
 impl Drop for Evaluator<'_, '_> {
@@ -1029,6 +1038,12 @@ impl<'a> Evaluator<'_, 'a> {
         Ok(())
     }
 
+    /// The visits of a walk over values in this evaluation, which polls its limits.
+    #[inline]
+    pub(crate) fn visits(&self) -> Visits<'_> {
+        Visits::new(self)
+    }
+
     /// The size limit of a built string, in bytes.
     pub(crate) fn max_string_length(&self) -> usize {
         self.limits.max_string_length
@@ -1142,14 +1157,18 @@ impl<'a> Evaluator<'_, 'a> {
             }
             NodeKind::Array { items } => self.array_constructor(expr, items, input, env)?,
             NodeKind::Object { pairs } => self.group(pairs, expr, input.clone(), env)?,
-            NodeKind::Name { name } => functions::lookup(input, name),
+            NodeKind::Name { name } => functions::lookup(input, name, &mut self.visits())?,
             NodeKind::String { value } => Value::string(self.literal(expr, value)),
             NodeKind::Template { parts } => self.template(expr, parts, input, env)?,
             NodeKind::Number { value } => Value::Number(*value),
             NodeKind::Bool { value } => Value::Bool(*value),
             NodeKind::Null => Value::Null,
-            NodeKind::Wildcard => wildcard(input, self.limits.max_array_length)?,
-            NodeKind::Descendant => descendants(input, self.limits.max_array_length)?,
+            NodeKind::Wildcard => {
+                wildcard(input, self.limits.max_array_length, &mut self.visits())?
+            }
+            NodeKind::Descendant => {
+                descendants(input, self.limits.max_array_length, &mut self.visits())?
+            }
             NodeKind::Parent { label, .. } => env.lookup(label),
             NodeKind::Condition {
                 condition,
@@ -1157,7 +1176,9 @@ impl<'a> Evaluator<'_, 'a> {
                 otherwise,
             } => {
                 let c = self.eval(condition, input, env)?;
-                let holds = boolean(&c).map_err(|e| e.at(expr.span, expr.position))? == Some(true);
+                let holds = boolean(&c, &mut self.visits())
+                    .map_err(|e| e.at(expr.span, expr.position))?
+                    == Some(true);
                 if let Some(t) = self.tracer.as_deref_mut() {
                     let taken = match (holds, otherwise.is_some()) {
                         (true, _) => Branch::Then,
@@ -1178,7 +1199,9 @@ impl<'a> Evaluator<'_, 'a> {
                 let value = self.eval(lhs, input, env)?;
                 let keep = match op {
                     FallbackOp::Default => {
-                        boolean(&value).map_err(|e| e.at(expr.span, expr.position))? == Some(true)
+                        boolean(&value, &mut self.visits())
+                            .map_err(|e| e.at(expr.span, expr.position))?
+                            == Some(true)
                     }
                     FallbackOp::Coalesce => !value.is_undefined(),
                 };
@@ -1308,7 +1331,7 @@ impl<'a> Evaluator<'_, 'a> {
             && !input.is_array()
             && is_plain_step(step)
         {
-            let value = functions::lookup(input, name);
+            let value = functions::field(input, name);
             if !is_sequence(&value) {
                 self.charge(1)?;
                 return Ok(value);
@@ -1440,7 +1463,7 @@ impl<'a> Evaluator<'_, 'a> {
             let direct = match field {
                 Some(name) if !item.is_array() => {
                     // A field that holds an array is evaluated instead, which spends its step.
-                    let value = functions::lookup(item, name);
+                    let value = functions::field(item, name);
                     if value.is_array() {
                         None
                     } else {
@@ -1771,7 +1794,7 @@ impl<'a> Evaluator<'_, 'a> {
                         results.push(item.clone());
                     }
                 }
-            } else if boolean(&res)? == Some(true) {
+            } else if boolean(&res, &mut self.visits())? == Some(true) {
                 results.push(item.clone());
             }
             if let Some(t) = self.tracer.as_deref_mut() {
@@ -1821,7 +1844,7 @@ impl<'a> Evaluator<'_, 'a> {
                 Some(a) => a.pick(&indexes, results),
                 None => results.extend(indexes.iter().map(|_| input.clone())),
             }
-        } else if boolean(&res)? == Some(true) {
+        } else if boolean(&res, &mut self.visits())? == Some(true) {
             match array {
                 Some(a) => results.extend(a.items().iter().cloned()),
                 None => results.push(input.clone()),
@@ -1922,7 +1945,7 @@ impl<'a> Evaluator<'_, 'a> {
         };
         Ok(match self.eval(expression, input, env)? {
             Value::String(s) => s,
-            v => functions::to_string(&v, false, self.limits.max_string_length)
+            v => functions::to_string(&v, false, self.limits.max_string_length, &mut self.visits())
                 // As in jsonata-js, an error casting the value points at the `{`.
                 .map_err(|e| e.at(*span, *position).with("token", "{"))?
                 .map(Text::from)
@@ -2020,7 +2043,9 @@ impl<'a> Evaluator<'_, 'a> {
         let lhs = self.eval(lhs_node, input, env)?;
 
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            let l = boolean(&lhs).map_err(locate)?.unwrap_or(false);
+            let l = boolean(&lhs, &mut self.visits())
+                .map_err(locate)?
+                .unwrap_or(false);
             let decided = match op {
                 BinaryOp::And if !l => Some(false),
                 BinaryOp::Or if l => Some(true),
@@ -2035,7 +2060,9 @@ impl<'a> Evaluator<'_, 'a> {
                 Some(value) => value,
                 None => {
                     let rhs = self.eval(rhs_node, input, env).map_err(locate)?;
-                    boolean(&rhs).map_err(locate)?.unwrap_or(false)
+                    boolean(&rhs, &mut self.visits())
+                        .map_err(locate)?
+                        .unwrap_or(false)
                 }
             };
             return Ok(Value::Bool(result));
@@ -2063,7 +2090,7 @@ impl<'a> Evaluator<'_, 'a> {
             BinaryOp::Eq | BinaryOp::Ne => Ok(if lhs.is_undefined() || rhs.is_undefined() {
                 Value::Bool(false)
             } else {
-                Value::Bool(lhs.deep_eq(&rhs)? == (op == BinaryOp::Eq))
+                Value::Bool(lhs.deep_eq_within(&rhs, &mut self.visits())? == (op == BinaryOp::Eq))
             }),
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => comparison(&lhs, &rhs, op),
             BinaryOp::Concat => {
@@ -2073,7 +2100,7 @@ impl<'a> Evaluator<'_, 'a> {
                 let side = |v: Value<'a>| -> Result<Text> {
                     Ok(match v {
                         Value::String(s) => s,
-                        v => functions::to_string(&v, false, limit)?
+                        v => functions::to_string(&v, false, limit, &mut self.visits())?
                             .map(Text::from)
                             .unwrap_or_default(),
                     })
@@ -2562,36 +2589,53 @@ impl<'a> Evaluator<'_, 'a> {
         // item or a value that is an array is flattened by the general path.
         let mut count = 0usize;
         let mut other = false;
-        let numbers = items.iter().filter_map(|item| {
-            if item.is_array() {
-                other = true;
-                return None;
+        // The items are read a chunk at a time, the clock and the token read between two, as the
+        // steps they spend are charged after them (0.38 #5). The sum and the extremes run on from
+        // one chunk to the next in the order `sum` and `reduce` take them.
+        let mut reduced = None;
+        for (i, chunk) in items.chunks(Visits::PER_STEP as usize).enumerate() {
+            if i > 0 {
+                self.timeout()?;
+                self.watch()?;
             }
-            match functions::lookup(item, field) {
-                Value::Undefined => None,
-                Value::Number(x) => {
-                    count += 1;
-                    Some(x)
-                }
-                Value::Array(_) => {
+            let numbers = chunk.iter().filter_map(|item| {
+                if item.is_array() {
                     other = true;
+                    return None;
+                }
+                match functions::field(item, field) {
+                    Value::Undefined => None,
+                    Value::Number(x) => {
+                        count += 1;
+                        Some(x)
+                    }
+                    Value::Array(_) => {
+                        other = true;
+                        None
+                    }
+                    _ => {
+                        count += 1;
+                        other |= kind != Aggregate::Count;
+                        None
+                    }
+                }
+            });
+            reduced = match (kind, reduced) {
+                (Aggregate::Sum | Aggregate::Average, None) => Some(numbers.sum()),
+                (Aggregate::Sum | Aggregate::Average, Some(total)) => {
+                    Some(numbers.fold(total, |total, x| total + x))
+                }
+                (Aggregate::Max, _) => reduced.into_iter().chain(numbers).reduce(f64::max),
+                (Aggregate::Min, _) => reduced.into_iter().chain(numbers).reduce(f64::min),
+                (Aggregate::Count, _) => {
+                    numbers.for_each(drop);
                     None
                 }
-                _ => {
-                    count += 1;
-                    other |= kind != Aggregate::Count;
-                    None
-                }
-            }
-        });
+            };
+        }
         let reduced = match kind {
-            Aggregate::Sum | Aggregate::Average => numbers.sum(),
-            Aggregate::Max => numbers.reduce(f64::max).unwrap_or(f64::NAN),
-            Aggregate::Min => numbers.reduce(f64::min).unwrap_or(f64::NAN),
-            Aggregate::Count => {
-                numbers.for_each(drop);
-                0.0
-            }
+            Aggregate::Sum | Aggregate::Average => reduced.unwrap_or(0.0),
+            _ => reduced.unwrap_or(f64::NAN),
         };
         if other || count > self.limits.max_array_length {
             return Ok(None);
@@ -2608,7 +2652,7 @@ impl<'a> Evaluator<'_, 'a> {
             (Aggregate::Average, n) => functions::mean(reduced, n, || {
                 items
                     .iter()
-                    .filter_map(|item| functions::lookup(item, field).as_number())
+                    .filter_map(|item| functions::field(item, field).as_number())
             }),
         }))
     }
@@ -2680,7 +2724,7 @@ impl<'a> Evaluator<'_, 'a> {
         if !is_plain_step(other) || other.attrs.keep_array || !is_plain_step(key) {
             return Ok(None);
         }
-        let value = functions::lookup(base, field);
+        let value = functions::field(base, field);
         if is_sequence(&value) {
             return Ok(None);
         }
@@ -2689,11 +2733,16 @@ impl<'a> Evaluator<'_, 'a> {
             other => std::slice::from_ref(other),
         };
         let mut passed = 0usize;
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
+            // As in `aggregate_field`, the clock read once for each chunk.
+            if i % Visits::PER_STEP as usize == 0 && i > 0 {
+                self.timeout()?;
+                self.watch()?;
+            }
             if item.is_array() {
                 return Ok(None);
             }
-            let passes = match functions::lookup(item, key_name) {
+            let passes = match functions::field(item, key_name) {
                 Value::Undefined => false,
                 Value::String(s) => (*s == *literal) == (*op == BinaryOp::Eq),
                 v if is_sequence(&v) => return Ok(None),
@@ -3245,7 +3294,7 @@ fn plain_fields<'a>(steps: &[Node], input: &Value<'a>, env: &Env<'a>) -> Option<
         let NodeKind::Name { name } = &step.kind else {
             return None;
         };
-        value = functions::lookup(&value, name);
+        value = functions::field(&value, name);
         if value.is_array() && (Some(ii) != last || is_sequence(&value)) {
             return None;
         }
@@ -3389,7 +3438,7 @@ fn array_too_long(limit: usize) -> Error {
 }
 
 /// `*`, whose result holds at most `max` items.
-fn wildcard<'a>(input: &Value<'a>, max: usize) -> Result<Value<'a>> {
+fn wildcard<'a>(input: &Value<'a>, max: usize, visits: &mut Visits<'_>) -> Result<Value<'a>> {
     let input = match input {
         Value::Array(a) if a.has(OUTER_WRAPPER) && !a.items().is_empty() => &a.items()[0],
         other => other,
@@ -3409,7 +3458,7 @@ fn wildcard<'a>(input: &Value<'a>, max: usize) -> Result<Value<'a>> {
         for value in &values {
             match value {
                 Value::Array(_) => {
-                    flatten(value, &mut items, max)?;
+                    flatten(value, &mut items, max, visits)?;
                     plain = true;
                 }
                 other => push_within(&mut items, other.clone(), max)?,
@@ -3420,12 +3469,18 @@ fn wildcard<'a>(input: &Value<'a>, max: usize) -> Result<Value<'a>> {
 }
 
 /// Appends the items of nested arrays to `out`, failing beyond `max` items: an array nested in
-/// itself flattens to far more items than it holds.
-fn flatten<'a>(v: &Value<'a>, out: &mut Vec<Value<'a>>, max: usize) -> Result<()> {
+/// itself flattens to far more items than it holds, and one of empty arrays to none, each a
+/// visit.
+fn flatten<'a>(
+    v: &Value<'a>,
+    out: &mut Vec<Value<'a>>,
+    max: usize,
+    visits: &mut Visits<'_>,
+) -> Result<()> {
     match v {
-        Value::Array(a) => {
-            value::for_each_leaf(a.items(), |item| push_within(out, item.clone(), max))
-        }
+        Value::Array(a) => value::for_each_leaf(a.items(), visits, |item, _| {
+            push_within(out, item.clone(), max)
+        }),
         other => push_within(out, other.clone(), max),
     }
 }
@@ -3438,13 +3493,13 @@ fn push_within<'a>(out: &mut Vec<Value<'a>>, v: Value<'a>, max: usize) -> Result
     Ok(())
 }
 
-/// `**`, whose result holds at most `max` items.
-fn descendants<'a>(input: &Value<'a>, max: usize) -> Result<Value<'a>> {
+/// `**`, whose result holds at most `max` items, each value below `input` a visit.
+fn descendants<'a>(input: &Value<'a>, max: usize, visits: &mut Visits<'_>) -> Result<Value<'a>> {
     if input.is_undefined() {
         return Ok(Value::Undefined);
     }
     let mut out = Vec::new();
-    recurse_descendants(input, &mut out, max, 0)?;
+    recurse_descendants(input, &mut out, max, 0, visits)?;
     Ok(if out.len() == 1 {
         out.pop().unwrap_or_default()
     } else {
@@ -3459,18 +3514,22 @@ fn recurse_descendants<'a>(
     out: &mut Vec<Value<'a>>,
     max: usize,
     depth: usize,
+    visits: &mut Visits<'_>,
 ) -> Result<()> {
     if matches!(input, Value::Array(_) | Value::Object(_)) && depth >= value::MAX_NESTING {
         return Err(value::too_deep());
     }
-    let nested = |v: &Value<'a>, out: &mut Vec<Value<'a>>| {
-        value::nest(depth + 1, || recurse_descendants(v, out, max, depth + 1))
+    let nested = |v: &Value<'a>, out: &mut Vec<Value<'a>>, visits: &mut Visits<'_>| {
+        visits.visit()?;
+        value::nest(depth + 1, || {
+            recurse_descendants(v, out, max, depth + 1, visits)
+        })
     };
     match input {
-        Value::Array(a) => a.items().iter().try_for_each(|i| nested(i, out)),
+        Value::Array(a) => a.items().iter().try_for_each(|i| nested(i, out, visits)),
         Value::Object(o) => {
             push_within(out, input.clone(), max)?;
-            o.borrow().values().try_for_each(|v| nested(v, out))
+            o.borrow().values().try_for_each(|v| nested(v, out, visits))
         }
         // A function is no descendant (jsonata-js#873); `*` still gives those an object holds.
         Value::Function(_) => Ok(()),

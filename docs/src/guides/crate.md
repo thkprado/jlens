@@ -60,8 +60,9 @@ instead of exhausting memory. See [Guardrails](../architecture/evaluator.md#guar
 A timeout reads the clock every 256 steps (defined below), so it costs almost nothing, and
 fires at most 256 steps late; a regular expression reads it at each of its checks. Being a
 clock, it lets the same evaluation pass on a fast machine and fail on a slow one. `Options::max_steps` is a budget that does not depend on the machine: each node
-evaluated is a step, and so is each function a built-in or a host function calls back, and each
-1,024 steps of a regular expression's backtracking. The same expression, input and options take
+evaluated is a step, and so is each function a built-in or a host function calls back, each
+1,024 steps of a regular expression's backtracking, and each 1,024 values a walk over arrays and
+objects visits (`=`, `$string` or `**`, for example). The same expression, input and options take
 the same steps everywhere, natively and in WebAssembly, with or without a tracer, and fail with
 `U1006` once the budget is spent. The header of an [audit](#explaining-results) reports the
 steps an evaluation took (`steps`), to set a budget from. The limit does not bound the work

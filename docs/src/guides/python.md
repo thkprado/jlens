@@ -328,8 +328,8 @@ There is no cancellation from another thread: use `timeout` or `max_steps`.
 
 A timeout reads the clock, so the same evaluation can pass on one machine and fail on another.
 `max_steps` does not depend on the machine: each node evaluated is a step, and so is each
-function a built-in or a host function calls back, and each 1,024 steps of a regular
-expression's backtracking. The same expression, input and options take the same steps on every
+function a built-in or a host function calls back, each 1,024 steps of a regular expression's
+backtracking, and each 1,024 values a walk over arrays and objects visits. The same expression, input and options take the same steps on every
 machine, in WebAssembly too, whichever `evaluate` method reads the input, and fail with `U1006`
 once the budget is spent; the error's `value` is the limit. The header of an audit reports the
 steps an evaluation took (`result["audit"]["header"]["steps"]`), to set a budget from. See

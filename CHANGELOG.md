@@ -45,6 +45,21 @@ All notable changes are recorded here. The format follows
 - The language service types an array constructor as the evaluator builds it: an item that is
   not itself a constructor adds the items of an array it gives. `[lines][0]`, with `lines` an
   array of strings, was typed as an array; it is a string.
+- A value that holds the same arrays many times over is walked within the timeout, the
+  cancellation token and the step limit: forty levels of `$a := [[$a], [$a]]` take little memory
+  and 2^42 visits, and `$boolean`, `$keys`, `$lookup`, `$spread`, `*`, `**`, `$string`, `$clone`
+  and `$distinct` ran past every limit (depth 18 took 220 to 445 ms against a 5 ms timeout).
+  `=` compares a pair of arrays or objects the two values share once, so `$a = $b` over two such
+  values is immediate. `$distinct` keeps many `NaN` without comparing them (8,000 took 265 ms in
+  WebAssembly against a 5 ms timeout), and `$merge`, `$sort`, `$replace` with a string and the
+  aggregates' fast paths read the clock as they loop. `$clone` reserves no more than its size
+  limit allows.
+
+### Step counts
+
+- A walk over arrays and objects spends a step for each 1,024 values it visits, as a regular
+  expression does for each 1,024 steps of its backtracking (ADR 0018). Walks of fewer than
+  1,024 values count as before; `$boolean([[1..3000], 0])` takes 10 steps, 8 before.
 
 ## [0.37.0]
 

@@ -554,10 +554,13 @@ pub(super) fn replace<'a>(
     if let Value::String(p) = &pattern {
         let replacement = replacement.as_str().unwrap_or_default();
         let mut position = 0;
+        // Each occurrence is a visit, as in a walk over values.
+        let mut visits = ev.visits();
         while let Some(found) = s[position..].find(p.as_ref()) {
             if limit.is_some_and(|l| count >= l) {
                 break;
             }
+            visits.visit()?;
             let index = position + found;
             if result.len() + (index - position) + replacement.len() > max {
                 return Err(too_long(max));

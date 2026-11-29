@@ -94,7 +94,7 @@ $ jlens eval -f fixtures/shipping-rule.jsonata -i fixtures/online-store-order.js
 | `--json` | Print a JSON envelope instead of the bare result (see below) |
 | `--timeout MS` | Stop an evaluation that runs longer (error `D1012`) |
 | `--max-depth N` | Stop an evaluation that nests deeper (error `D1011`); the default is 50,000 |
-| `--max-steps N` | Stop an evaluation after this many steps (error `U1006`): each node evaluated, each function called back and each 1,024 steps of a regular expression's backtracking. Unlike `--timeout`, the same on every machine; `--audit json` reports the steps taken in `header.steps` |
+| `--max-steps N` | Stop an evaluation after this many steps (error `U1006`): each node evaluated, each function called back, each 1,024 steps of a regular expression's backtracking and each 1,024 values a walk over arrays and objects visits. Unlike `--timeout`, the same on every machine; `--audit json` reports the steps taken in `header.steps` |
 | `--max-string-length BYTES` | Stop an evaluation that builds a longer string (error `U1001`); the default is 256 MiB |
 | `--max-array-length N` | Stop an evaluation that builds an array of more items (error `U1001`); the default is 16,777,216 |
 | `--max-result-size BYTES` | Stop an evaluation whose result is larger as compact JSON, counting a value each time it appears (error `U1001`); the default is 256 MiB |

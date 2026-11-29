@@ -753,18 +753,123 @@ pub(crate) fn nested_drop(drop: impl FnOnce(bool)) {
     });
 }
 
+/// What a walk over values polls: the evaluation's timeout, cancellation token, failed reads
+/// and steps, each poll spending `steps` of them (ADR 0018).
+pub(crate) trait Poll {
+    /// Fails as the evaluation's next step would, after spending `steps`.
+    fn poll(&self, steps: u64) -> Result<()>;
+}
+
+/// The visits of a walk over the items and fields of values, which polls the evaluation once
+/// every [`Visits::PER_STEP`], a poll standing for a step, as one of the backtracker's does. A
+/// value can hold one array many times over: forty levels of `[$a, $a]` take forty arrays of
+/// memory and 2^40 visits to walk, which would otherwise run past every limit (0.38 #5).
+pub(crate) struct Visits<'p> {
+    /// The visits left before the next poll.
+    left: u32,
+    poll: Option<&'p dyn Poll>,
+}
+
+impl<'p> Visits<'p> {
+    /// How many visits a poll stands for.
+    pub(crate) const PER_STEP: u32 = 1_024;
+
+    /// The visits of a walk that polls `poll`.
+    pub(crate) fn new(poll: &'p dyn Poll) -> Visits<'p> {
+        Visits {
+            left: Visits::PER_STEP,
+            poll: Some(poll),
+        }
+    }
+
+    /// The visits of a walk outside an evaluation, which polls nothing.
+    pub(crate) fn unwatched() -> Visits<'static> {
+        Visits {
+            left: u32::MAX,
+            poll: None,
+        }
+    }
+
+    /// Counts a visit, polling once every [`Visits::PER_STEP`].
+    #[inline]
+    pub(crate) fn visit(&mut self) -> Result<()> {
+        self.add(1)
+    }
+
+    /// Counts `visits`, polling once, for a step each [`Visits::PER_STEP`] they complete.
+    #[inline]
+    pub(crate) fn add(&mut self, visits: usize) -> Result<()> {
+        match u32::try_from(visits) {
+            Ok(visits) if visits < self.left => {
+                self.left -= visits;
+                Ok(())
+            }
+            _ => self.polled(visits),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn polled(&mut self, visits: usize) -> Result<()> {
+        let over = visits as u64 - u64::from(self.left);
+        let per_step = u64::from(Visits::PER_STEP);
+        self.left = Visits::PER_STEP - (over % per_step) as u32;
+        match self.poll {
+            Some(poll) => poll.poll(1 + over / per_step),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The state of a [`Value::deep_eq_within`]: its visits, and the pairs of arrays and objects found
+/// equal. Those after the first [`Equal::COUNTED`] are remembered by address, so that a pair two
+/// values share many times over is compared once, and a comparison that takes few pairs keeps
+/// none (0.38 #5).
+struct Equal<'v, 'p> {
+    visits: &'v mut Visits<'p>,
+    count: usize,
+    found: HashSet<(*const (), *const ()), foldhash::fast::RandomState>,
+}
+
+impl Equal<'_, '_> {
+    /// How many pairs found equal are counted before they are remembered.
+    const COUNTED: usize = 1_024;
+
+    /// Whether `pair` was found equal and remembered.
+    #[inline]
+    fn known(&self, pair: (*const (), *const ())) -> bool {
+        !self.found.is_empty() && self.found.contains(&pair)
+    }
+
+    /// Counts `pair` as found equal, remembering it past [`Equal::COUNTED`].
+    #[inline]
+    fn add(&mut self, pair: (*const (), *const ())) {
+        if self.count < Equal::COUNTED {
+            self.count += 1;
+        } else {
+            self.found.insert(pair);
+        }
+    }
+}
+
 /// Calls `f` with each value of `items` that is not an array, in order, entering the arrays
-/// nested in them. The walk keeps its own stack, so arrays nested at any depth are walked.
-pub(crate) fn for_each_leaf<'v, 'a, E>(
+/// nested in them, each value a visit; `f` is given the visits, to count what it builds. The
+/// walk keeps its own stack, so arrays nested at any depth are walked.
+pub(crate) fn for_each_leaf<'v, 'a>(
     items: &'v [Value<'a>],
-    mut f: impl FnMut(&'v Value<'a>) -> std::result::Result<(), E>,
-) -> std::result::Result<(), E> {
+    visits: &mut Visits<'_>,
+    mut f: impl FnMut(&'v Value<'a>, &mut Visits<'_>) -> Result<()>,
+) -> Result<()> {
     let mut outer = Vec::new();
     let mut iter = items.iter();
     loop {
-        match iter.next() {
+        let next = iter.next();
+        if next.is_some() {
+            visits.visit()?;
+        }
+        match next {
             Some(Value::Array(a)) => outer.push(std::mem::replace(&mut iter, a.items().iter())),
-            Some(leaf) => f(leaf)?,
+            Some(leaf) => f(leaf, visits)?,
             None => match outer.pop() {
                 Some(rest) => iter = rest,
                 None => return Ok(()),
@@ -1081,15 +1186,39 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// Deep equality (jsonata-js `isDeepEqual`), used by `=` and `!=`. Values nested more than
-    /// [`MAX_NESTING`] levels deep are not compared: `U1001`.
-    pub fn deep_eq(&self, other: &Value<'a>) -> Result<bool> {
-        self.deep_eq_at(other, 0)
+    /// [`Value::deep_eq_within`] outside an evaluation.
+    #[cfg(test)]
+    pub(crate) fn deep_eq(&self, other: &Value<'a>) -> Result<bool> {
+        self.deep_eq_within(other, &mut Visits::unwatched())
     }
 
-    /// [`Value::deep_eq`] for values nested in `depth` arrays and objects.
-    fn deep_eq_at(&self, other: &Value<'a>, depth: usize) -> Result<bool> {
-        let nested = |x: &Value<'a>, y: &Value<'a>| nest(depth + 1, || x.deep_eq_at(y, depth + 1));
+    /// Deep equality (jsonata-js `isDeepEqual`), used by `=` and `!=`, each pair of values below
+    /// the two a visit. Values nested more than [`MAX_NESTING`] levels deep are not compared:
+    /// `U1001`.
+    pub(crate) fn deep_eq_within(
+        &self,
+        other: &Value<'a>,
+        visits: &mut Visits<'_>,
+    ) -> Result<bool> {
+        let mut equal = Equal {
+            visits,
+            count: 0,
+            found: HashSet::default(),
+        };
+        self.deep_eq_at(other, 0, &mut equal)
+    }
+
+    /// [`Value::deep_eq_within`] for values nested in `depth` arrays and objects.
+    fn deep_eq_at(
+        &self,
+        other: &Value<'a>,
+        depth: usize,
+        equal: &mut Equal<'_, '_>,
+    ) -> Result<bool> {
+        let nested = |x: &Value<'a>, y: &Value<'a>, equal: &mut Equal<'_, '_>| {
+            equal.visits.visit()?;
+            nest(depth + 1, || x.deep_eq_at(y, depth + 1, equal))
+        };
         match (self, other) {
             (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_))
                 if depth >= MAX_NESTING =>
@@ -1103,20 +1232,29 @@ impl<'a> Value<'a> {
                 if a.items().len() != b.items().len() {
                     return Ok(false);
                 }
+                let pair = (Rc::as_ptr(a) as *const (), Rc::as_ptr(b) as *const ());
+                if equal.known(pair) {
+                    return Ok(true);
+                }
                 for (x, y) in a.items().iter().zip(b.items()) {
-                    if !nested(x, y)? {
+                    if !nested(x, y, equal)? {
                         return Ok(false);
                     }
                 }
+                equal.add(pair);
                 Ok(true)
             }
             (Value::Object(a), Value::Object(b)) => {
                 if Rc::ptr_eq(a, b) {
                     return Ok(true);
                 }
+                let pair = (Rc::as_ptr(a) as *const (), Rc::as_ptr(b) as *const ());
                 let (a, b) = (a.borrow(), b.borrow());
                 if a.len() != b.len() {
                     return Ok(false);
+                }
+                if equal.known(pair) {
+                    return Ok(true);
                 }
                 // Objects of one shape hold their keys in one order: their fields are compared in
                 // pairs, and a key is looked up only from the first pair whose keys differ. The
@@ -1128,16 +1266,17 @@ impl<'a> Value<'a> {
                         unpaired = Some((k, v));
                         break;
                     }
-                    if !nested(v, w)? {
+                    if !nested(v, w, equal)? {
                         return Ok(false);
                     }
                 }
                 for (k, v) in unpaired.into_iter().chain(fields) {
                     match b.get(k) {
-                        Some(w) if nested(v, w)? => {}
+                        Some(w) if nested(v, w, equal)? => {}
                         _ => return Ok(false),
                     }
                 }
+                equal.add(pair);
                 Ok(true)
             }
             _ => Ok(self.strict_eq(other)),
@@ -1898,11 +2037,13 @@ pub(crate) fn too_deep() -> Error {
     )
 }
 
-/// Hashes of values: what [`Value::deep_eq`] finds equal hashes the same, so `0` and `-0` are one
-/// number and the fields of an object count in any order. Values with one hash may still differ.
+/// Hashes of values: what [`Value::deep_eq_within`] finds equal hashes the same, so `0` and `-0`
+/// are one number and the fields of an object count in any order. Values with one hash may still
+/// differ.
 ///
-/// A value can hold one array many times, at each of many levels, which [`Value::deep_eq`] passes
-/// over by comparing pointers, and a walk would take once per path. So past a budget that follows
+/// A value can hold one array many times, at each of many levels, which
+/// [`Value::deep_eq_within`] passes over by comparing pointers, and a walk would take once per
+/// path. So past a budget that follows
 /// the number of items hashed, the hashes of arrays and objects are remembered by address.
 pub(crate) struct DeepHasher {
     state: foldhash::fast::RandomState,
@@ -2137,13 +2278,18 @@ pub(crate) fn write_json_string(out: &mut String, s: &str) {
 
 /// `JSON.stringify` with the replacer jsonata-js uses in `$string`: numbers are rounded to 15
 /// significant digits, infinite numbers raise D1001, functions become `""`.
-pub(crate) fn stringify<'a>(value: &Value<'a>, pretty: bool, limit: usize) -> Result<String> {
+pub(crate) fn stringify<'a>(
+    value: &Value<'a>,
+    pretty: bool,
+    limit: usize,
+    visits: &mut Visits<'_>,
+) -> Result<String> {
     let mut out = String::new();
     let value = match value {
         Value::Array(a) if a.has(OUTER_WRAPPER) && !a.items().is_empty() => &a.items()[0],
         v => v,
     };
-    write_json(&mut out, value, pretty, 0, limit)?;
+    write_json(&mut out, value, pretty, 0, limit, visits)?;
     Ok(out)
 }
 
@@ -2156,13 +2302,15 @@ pub(crate) fn string_too_long(limit: usize) -> Error {
 }
 
 /// Writes the JSON text of a value, failing as soon as the text is longer than `limit` bytes:
-/// a value that appears many times could otherwise make a text far too long to hold.
+/// a value that appears many times could otherwise make a text far too long to hold. Each item
+/// and field is a visit.
 fn write_json<'a>(
     out: &mut String,
     value: &Value<'a>,
     pretty: bool,
     depth: usize,
     limit: usize,
+    visits: &mut Visits<'_>,
 ) -> Result<()> {
     let newline = |out: &mut String, depth: usize| {
         if pretty {
@@ -2183,19 +2331,17 @@ fn write_json<'a>(
         Value::String(s) => write_json_string(out, s),
         Value::Function(_) => out.push_str("\"\""),
         Value::Array(_) | Value::Object(_) if depth >= MAX_NESTING => return Err(too_deep()),
+        Value::Array(a) if a.items().is_empty() => out.push_str("[]"),
         Value::Array(a) => {
-            if a.items().is_empty() {
-                out.push_str("[]");
-                return Ok(());
-            }
             out.push('[');
             for (i, item) in a.items().iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
                 newline(out, depth + 1);
+                visits.visit()?;
                 nest(depth + 1, || {
-                    write_json(out, item, pretty, depth + 1, limit)
+                    write_json(out, item, pretty, depth + 1, limit, visits)
                 })?;
             }
             newline(out, depth);
@@ -2219,7 +2365,10 @@ fn write_json<'a>(
                 if pretty {
                     out.push(' ');
                 }
-                nest(depth + 1, || write_json(out, v, pretty, depth + 1, limit))?;
+                visits.visit()?;
+                nest(depth + 1, || {
+                    write_json(out, v, pretty, depth + 1, limit, visits)
+                })?;
             }
             if !first {
                 newline(out, depth);
@@ -2238,7 +2387,11 @@ fn write_json<'a>(
 /// `null` in an array and left out of an object. Strings and keys are shared with `value`. It
 /// fails as `stringify` does, the text it would write counted and checked against `limit` where
 /// `stringify` checks its text, so that a value too large or too deep fails with the same error.
-pub(crate) fn deep_copy<'a>(value: &Value<'a>, limit: usize) -> Result<Value<'a>> {
+pub(crate) fn deep_copy<'a>(
+    value: &Value<'a>,
+    limit: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Value<'a>> {
     let value = match value {
         Value::Array(a) if a.has(OUTER_WRAPPER) && !a.items().is_empty() => &a.items()[0],
         v => v,
@@ -2247,19 +2400,30 @@ pub(crate) fn deep_copy<'a>(value: &Value<'a>, limit: usize) -> Result<Value<'a>
         len: 0,
         limit,
         keys: Keys::default(),
+        visits,
     };
     copy.value(value, 0)
 }
 
 /// The state of a [`deep_copy`]: the length of the text `stringify` would have written so far,
-/// and the keys of the input JSON copied, shared as in a document.
-struct Copier {
+/// the keys of the input JSON copied, shared as in a document, and its visits, each item and
+/// field one.
+struct Copier<'v, 'p> {
     len: usize,
     limit: usize,
     keys: Keys,
+    visits: &'v mut Visits<'p>,
 }
 
-impl Copier {
+impl Copier<'_, '_> {
+    /// The room to reserve for `len` items or fields: no more than the text left before the
+    /// limit can hold, at least two bytes each, so that a large array or object of a value too
+    /// long reserves no more than the limit allows (0.38 #5).
+    #[inline]
+    fn room(&self, len: usize) -> usize {
+        len.min(self.limit.saturating_sub(self.len) / 2 + 1)
+    }
+
     /// Adds `bytes` of text, which `stringify` checks only after a whole value.
     #[inline]
     fn add(&mut self, bytes: usize) {
@@ -2303,12 +2467,14 @@ impl Copier {
                 let items = a.items();
                 if items.is_empty() {
                     self.add(2);
+                    self.check()?;
                     return Ok(Value::array(Vec::new(), 0));
                 }
-                let mut out = Vec::with_capacity(items.len());
+                let mut out = Vec::with_capacity(self.room(items.len()));
                 for item in items.iter() {
                     // The `[` before the first item, a `,` before each other.
                     self.add(1);
+                    self.visits.visit()?;
                     out.push(nest(depth + 1, || self.value(item, depth + 1))?);
                 }
                 self.add(1);
@@ -2316,13 +2482,14 @@ impl Copier {
             }
             Value::Object(o) => {
                 let o = o.borrow();
-                let mut out = Map::with_capacity(o.len());
+                let mut out = Map::with_capacity(self.room(o.len()));
                 for (k, v) in o.iter() {
                     if v.is_undefined() {
                         continue;
                     }
                     // `{` or `,`, the key, `:`.
                     self.add(json_string_len(k) + 2);
+                    self.visits.visit()?;
                     out.insert(k.clone(), nest(depth + 1, || self.value(v, depth + 1))?);
                 }
                 self.add(if out.is_empty() { 2 } else { 1 });
@@ -2366,21 +2533,24 @@ impl Copier {
             JsonValue::Array(items) => {
                 if items.is_empty() {
                     self.add(2);
+                    self.check()?;
                     return Ok(Value::array(Vec::new(), 0));
                 }
-                let mut out = Vec::with_capacity(items.len());
+                let mut out = Vec::with_capacity(self.room(items.len()));
                 for item in items {
                     self.add(1);
+                    self.visits.visit()?;
                     out.push(nest(depth + 1, || self.json(item, depth + 1))?);
                 }
                 self.add(1);
                 Value::array(out, 0)
             }
             JsonValue::Object(fields) => {
-                let mut out = Map::with_capacity(fields.len());
-                self.keys.reserve(fields.len());
+                let mut out = Map::with_capacity(self.room(fields.len()));
+                self.keys.reserve(self.room(fields.len()));
                 for (k, v) in fields {
                     self.add(json_string_len(k) + 2);
+                    self.visits.visit()?;
                     let v = nest(depth + 1, || self.json(v, depth + 1))?;
                     out.insert(self.keys.get(k), v);
                 }
@@ -2411,7 +2581,12 @@ impl std::fmt::Debug for Value<'_> {
         match self {
             Value::Undefined => f.write_str("undefined"),
             Value::Function(_) => f.write_str("<function>"),
-            other => match stringify(other, false, crate::eval::DEFAULT_MAX_STRING_LENGTH) {
+            other => match stringify(
+                other,
+                false,
+                crate::eval::DEFAULT_MAX_STRING_LENGTH,
+                &mut Visits::unwatched(),
+            ) {
                 Ok(s) => f.write_str(&s),
                 Err(_) => f.write_str("<invalid>"),
             },
@@ -2422,6 +2597,14 @@ impl std::fmt::Debug for Value<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stringify<'a>(value: &Value<'a>, pretty: bool, limit: usize) -> Result<String> {
+        super::stringify(value, pretty, limit, &mut Visits::unwatched())
+    }
+
+    fn deep_copy<'a>(value: &Value<'a>, limit: usize) -> Result<Value<'a>> {
+        super::deep_copy(value, limit, &mut Visits::unwatched())
+    }
 
     #[test]
     fn numbers_print_like_javascript() {

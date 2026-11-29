@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::eval::{Env, Evaluator};
 use crate::signature::Signature;
-use crate::value::{self, Function, Value};
+use crate::value::{self, Function, Value, Visits};
 
 /// The context of a call to a built-in function.
 pub(crate) struct Call<'c, 'a> {
@@ -156,7 +156,7 @@ natives! {
     // String
     "string" "<x-b?:s>" ["arg", "prettify"] 1 String "Casts a value to a string; objects and arrays become JSON" => |ev, a, _| {
         let pretty = matches!(arg(&a, 1), Value::Bool(true));
-        Ok(to_string(&arg(&a, 0), pretty, ev.max_string_length())?.map_or(Value::Undefined, Value::string))
+        Ok(to_string(&arg(&a, 0), pretty, ev.max_string_length(), &mut ev.visits())?.map_or(Value::Undefined, Value::string))
     };
     "substring" "<s-nn?:s>" ["str", "start", "length"] 3 String "Characters from a start position, optionally limited to a length" => s::substring;
     "substringBefore" "<s-s:s>" ["str", "chars"] 2 String "The part of a string before the first occurrence of a substring" => s::substring_before;
@@ -195,8 +195,8 @@ natives! {
     "random" "<:n>" [] 0 Numeric "A pseudo-random number between 0 (inclusive) and 1 (exclusive)" => |ev, _, _| Ok(Value::Number(ev.random()));
 
     // Boolean
-    "boolean" "<x-:b>" ["arg"] 1 Boolean "The effective boolean value of a value" => |_, a, _| Ok(boolean(&arg(&a, 0))?.map_or(Value::Undefined, Value::Bool));
-    "not" "<x-:b>" ["arg"] 1 Boolean "Logical negation of the effective boolean value" => |_, a, _| Ok(boolean(&arg(&a, 0))?.map_or(Value::Undefined, |b| Value::Bool(!b)));
+    "boolean" "<x-:b>" ["arg"] 1 Boolean "The effective boolean value of a value" => |ev, a, _| Ok(boolean(&arg(&a, 0), &mut ev.visits())?.map_or(Value::Undefined, Value::Bool));
+    "not" "<x-:b>" ["arg"] 1 Boolean "Logical negation of the effective boolean value" => |ev, a, _| Ok(boolean(&arg(&a, 0), &mut ev.visits())?.map_or(Value::Undefined, |b| Value::Bool(!b)));
     "exists" "<x:b>" ["arg"] 1 Boolean "Whether a value is defined" => |_, a, _| Ok(Value::Bool(!arg(&a, 0).is_undefined()));
 
     // Higher-order
@@ -209,8 +209,8 @@ natives! {
 
     // Object
     "keys" "<x-:a<s>>" ["arg"] 1 Object "The keys of an object, or the union of keys of an array of objects" => c::keys;
-    "lookup" "<x-s:x>" ["input", "key"] 2 Object "The value of a key in an object, or in each object of an array" => |_, a, _| {
-        Ok(lookup(&arg(&a, 0), text(&a, 1).as_deref().unwrap_or_default()))
+    "lookup" "<x-s:x>" ["input", "key"] 2 Object "The value of a key in an object, or in each object of an array" => |ev, a, _| {
+        lookup(&arg(&a, 0), text(&a, 1).as_deref().unwrap_or_default(), &mut ev.visits())
     };
     "spread" "<x-:a<o>>" ["arg"] 1 Object "Splits an object into an array of single-key objects" => c::spread;
     "merge" "<a<o>:o>" ["arg"] 1 Object "Merges an array of objects into one; later keys win" => c::merge;
@@ -228,7 +228,7 @@ natives! {
     "assert" "<bs?:x>" ["condition", "message"] 2 Misc "Raises an error (D3141) when a condition is false" => c::assert;
     "type" "<x:s>" ["value"] 1 Misc "The type of a value: null, number, string, boolean, array, object or function" => c::type_;
     "eval" "<sx?:x>" ["expr", "focus"] 2 Misc "Parses and evaluates a JSONata expression given as a string" => c::eval;
-    "clone" "<(oa)-:o>" ["arg"] 1 Misc "A deep copy of a value" => |ev, a, _| clone(&arg(&a, 0), ev.max_string_length());
+    "clone" "<(oa)-:o>" ["arg"] 1 Misc "A deep copy of a value" => |ev, a, _| clone(&arg(&a, 0), ev.max_string_length(), &mut ev.visits());
 
     // Encoding
     "base64encode" "<s-:s>" ["str"] 1 Encoding "Encodes a string as Base64 (each character taken as a byte)" => s::base64encode;
@@ -291,7 +291,7 @@ pub(crate) fn native_value<'a>(name: &str) -> Option<Value<'a>> {
 // Helpers shared with the evaluator.
 
 /// The effective boolean value (`$boolean`); `None` for undefined.
-pub(crate) fn boolean<'a>(v: &Value<'a>) -> Result<Option<bool>> {
+pub(crate) fn boolean<'a>(v: &Value<'a>, visits: &mut Visits<'_>) -> Result<Option<bool>> {
     // An array of one item has the value of its item.
     let mut v = v;
     while let Value::Array(a) = v
@@ -304,35 +304,60 @@ pub(crate) fn boolean<'a>(v: &Value<'a>) -> Result<Option<bool>> {
         // Whether any item is true, the items of nested arrays included, all of them checked.
         Value::Array(a) => {
             let mut any = false;
-            value::for_each_leaf(a.items(), |item| {
-                any |= boolean(item)? == Some(true);
-                Ok::<_, Error>(())
+            value::for_each_leaf(a.items(), visits, |item, _| {
+                any |= leaf_boolean(item)? == Some(true);
+                Ok(())
             })?;
             any
         }
+        other => return leaf_boolean(other),
+    }))
+}
+
+/// [`boolean`] of a value that is not an array.
+fn leaf_boolean<'a>(v: &Value<'a>) -> Result<Option<bool>> {
+    Ok(Some(match v {
+        Value::Undefined => return Ok(None),
         Value::String(s) => !s.is_empty(),
         Value::Number(n) => v.is_numeric()? && *n != 0.0,
         Value::Object(o) => !o.borrow().is_empty(),
         Value::Bool(b) => *b,
-        Value::Null | Value::Function(_) => false,
+        Value::Null | Value::Function(_) | Value::Array(_) => false,
     }))
 }
 
-/// Looks up a field in an object, or in each object of an array (flattening one level).
-pub(crate) fn lookup<'a>(input: &Value<'a>, key: &str) -> Value<'a> {
+/// Looks up a field in an object, or in each object of an array (flattening one level), each
+/// item of the array and of the arrays nested in it a visit.
+pub(crate) fn lookup<'a>(
+    input: &Value<'a>,
+    key: &str,
+    visits: &mut Visits<'_>,
+) -> Result<Value<'a>> {
     match input {
         Value::Array(a) => {
             let mut out = Vec::new();
-            let Ok(()) = value::for_each_leaf(a.items(), |item| {
-                match lookup(item, key) {
+            value::for_each_leaf(a.items(), visits, |item, visits| {
+                match field(item, key) {
                     Value::Undefined => {}
-                    Value::Array(inner) => out.extend(inner.items().iter().cloned()),
+                    Value::Array(inner) => {
+                        // Each item appended is a visit too.
+                        out.extend(inner.items().iter().cloned());
+                        return visits.add(inner.len());
+                    }
                     other => out.push(other),
                 }
-                Ok::<_, std::convert::Infallible>(())
-            });
-            Value::sequence(out)
+                Ok(())
+            })?;
+            Ok(Value::sequence(out))
         }
+        other => Ok(field(other, key)),
+    }
+}
+
+/// [`lookup`] in a value that is not an array: the field of an object, or undefined.
+#[inline]
+pub(crate) fn field<'a>(input: &Value<'a>, key: &str) -> Value<'a> {
+    match input {
         Value::Object(o) => o.get(key),
         _ => Value::Undefined,
     }
@@ -355,7 +380,12 @@ pub(crate) fn append<'a>(a: Value<'a>, b: Value<'a>) -> Value<'a> {
 }
 
 /// `$string`: `None` for undefined.
-pub(crate) fn to_string<'a>(v: &Value<'a>, pretty: bool, limit: usize) -> Result<Option<String>> {
+pub(crate) fn to_string<'a>(
+    v: &Value<'a>,
+    pretty: bool,
+    limit: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Option<String>> {
     Ok(Some(match v {
         Value::Undefined => return Ok(None),
         Value::String(s) => s.to_string(),
@@ -363,7 +393,7 @@ pub(crate) fn to_string<'a>(v: &Value<'a>, pretty: bool, limit: usize) -> Result
         Value::Number(n) if !n.is_finite() => {
             return Err(Error::new("D3001").with("value", value::json_number(*n)));
         }
-        other => value::stringify(other, pretty, limit)?,
+        other => value::stringify(other, pretty, limit, visits)?,
     }))
 }
 
@@ -404,11 +434,11 @@ pub(crate) fn mean<'a, I: Iterator<Item = f64>>(
 /// `$clone`: a deep copy with the values jsonata-js gets by serializing and parsing, made
 /// without the text for an array or an object ([`value::deep_copy`]). The text is limited to
 /// `limit` bytes, like a string.
-pub(crate) fn clone<'a>(v: &Value<'a>, limit: usize) -> Result<Value<'a>> {
+pub(crate) fn clone<'a>(v: &Value<'a>, limit: usize, visits: &mut Visits<'_>) -> Result<Value<'a>> {
     if let Value::Array(_) | Value::Object(_) = v {
-        return value::deep_copy(v, limit);
+        return value::deep_copy(v, limit, visits);
     }
-    let Some(text) = to_string(v, false, limit)? else {
+    let Some(text) = to_string(v, false, limit, visits)? else {
         return Ok(Value::Undefined);
     };
     let json: serde_json::Value = serde_json::from_str(&text)

@@ -607,7 +607,8 @@ pub struct Options {
     /// `D1011`.
     pub max_depth: Option<usize>,
     /// Maximum number of steps of one evaluation: each node evaluated, each function called
-    /// back, and one per 1,024 steps of a regular expression's backtracking (ADR 0018). The
+    /// back, one per 1,024 steps of a regular expression's backtracking and one per 1,024
+    /// values a walk over arrays and objects visits, such as `=` or `$string` (ADR 0018). The
     /// same expression, input and options take the same steps on every machine, with or
     /// without a tracer. Exceeding it raises `U1006`. Default: no limit.
     pub max_steps: Option<u64>,
