@@ -73,3 +73,12 @@ that skips the test when the root binds nothing read `path` +3.0%. Those 4 ns ar
 end of every evaluation; the 30 ns it saves go to every evaluation that calls a built-in.
 `recursion`'s side A read 236-238 µs in some runs and 227-229 µs in others, with the same binary:
 compare it within a run, never across runs. Logs: M1 `~/workspaces/logs/v21*.log`.
+
+## The size budget of the `.wasm`
+
+CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
+680 KiB budget. Built locally (the same steps, sizes a few hundred bytes apart from CI's): 6390777
+gave 678 KiB, #4's 08e3036 681.8 KiB (+3 KiB: the argument matcher of signatures, the limits on
+group-by, `*`, `$zip` and ranges), f17f03f and #21's 45e42e5 within 100 bytes of it. The growth is
+the plan's code, not a new dependency, and 0.38 #5-#12 add more limits of the same kind: the budget
+is now 720 KiB, the same headroom the raises of 0.34 and 0.36 left.

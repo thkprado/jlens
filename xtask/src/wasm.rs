@@ -16,8 +16,9 @@ use crate::{root, site, wasm_global};
 /// (`docs/notes/perf-0.37.md` has them from 0.20 on, and what the module is made of).
 ///
 /// 600 KiB from phase 7 to 0.33.0 (583 KiB then); 640 KiB from plan 0.34, whose typing
-/// brought it to 602 KiB at #9, to 0.36 #23, whose fixes brought it to 640.01 KiB; 680 KiB since.
-const SIZE_BUDGET_GZIP: u64 = 680 * 1024;
+/// brought it to 602 KiB at #9, to 0.36 #23, whose fixes brought it to 640.01 KiB; 680 KiB from
+/// then to 0.38 #4, whose limits brought it to 681.8 KiB; 720 KiB since.
+const SIZE_BUDGET_GZIP: u64 = 720 * 1024;
 
 const OUT_NAME: &str = "jlens";
 
