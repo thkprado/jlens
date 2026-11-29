@@ -652,13 +652,29 @@ fn js_key_order(value: &JsonValue) -> JsonValue {
     }
 }
 
-/// `text` with the keys of the array or object it writes, if it writes one, as [`js_key_order`]
-/// puts them.
+/// `text` with the keys of each array or object written in it, as [`js_key_order`] puts them:
+/// the whole text, or a part of it, as a template string writes one between others
+/// (`«a {{'3': 1, '2.5': 2}}»`).
 fn js_key_order_written(text: &str) -> String {
-    match serde_json::from_str::<JsonValue>(text) {
-        Ok(value) if value.is_array() || value.is_object() => js_key_order(&value).to_string(),
-        _ => text.to_owned(),
+    let mut ordered = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(['{', '[']) {
+        ordered.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<JsonValue>();
+        match values.next() {
+            Some(Ok(value)) => {
+                ordered.push_str(&js_key_order(&value).to_string());
+                rest = &rest[values.byte_offset()..];
+            }
+            _ => {
+                ordered.push_str(&rest[..1]);
+                rest = &rest[1..];
+            }
+        }
     }
+    ordered.push_str(rest);
+    ordered
 }
 
 /// The number `key` writes, if JavaScript takes it for an array index: 0 to 2^32 - 2, written as
@@ -1104,5 +1120,9 @@ mod tests {
         let value = json!({ written: written, "s": "{not json" });
         let expected = json!({ ordered: ordered, "s": "{not json" });
         assert!(same(&js_key_order(&value), &expected));
+        // Within other text, as a template string writes it, and more than once.
+        let within = format!("a {{b}} {written} [1, {written}] {{");
+        let expected = format!("a {{b}} {ordered} [1,{ordered}] {{");
+        assert_eq!(js_key_order_written(&within), expected);
     }
 }
