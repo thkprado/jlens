@@ -1205,12 +1205,11 @@ impl<'d> Importer<'d> {
             // The copy of its definition leads back to it: it is a definition of its own, the
             // one it is already when a `$ref` leads to it.
             let target = self.target_at.get(&address(node)).copied();
-            let name = match self.beside.get(&address(node)) {
-                Some(name) => name.clone(),
-                None if let Some(target) = target.filter(|t| self.kept[*t]) => {
-                    self.define(target, reference)
-                }
-                None => {
+            let kept = target.filter(|t| self.kept[*t]);
+            let name = match (self.beside.get(&address(node)), kept) {
+                (Some(name), _) => name.clone(),
+                (None, Some(target)) => self.define(target, reference),
+                (None, None) => {
                     let name = self.add_definition(reference, node);
                     self.beside.insert(address(node), name.clone());
                     name
