@@ -222,6 +222,30 @@ or holds two (one may be held twice): a single value held elsewhere too is freed
 what else holds it, whose drop counts its own depth. The second run measured only the five cases;
 what is left is about 1 to 6 ns. Logs: M1 `~/workspaces/logs/m038-23/`. x86_64 is in #19.
 
+## #24: `jlens-regress`, third pass
+
+On the M1, the engine benchmark as for #10 (aligned, jlens's features with `index-positions`,
+the median of three rounds alternated), `a` being `d344d00`, before #24. The first version,
+`1decfab`, returned from the walk of a loop of one character the iterations that matched before
+it failed (`Result` in place of `Option`): with no interrupt, where the charge is compiled out,
+`lookbehind` (`(?<=the )\w+`) read 169 → 190 µs, +12% in each of nine rounds, the other cases
+within 1.5%. Each change alone told it: the parser's fixes kept 169 µs, the backtracker's alone
+gave 190. The stack frames hardly changed (`run_lookaround` backward 0xf0 → 0x100 bytes); the
+walk's code moved. `fb32886` keeps upstream's walk, and a loop that fails before its minimum
+walks again, out of line and with an interrupt only, to count the code units it read:
+
+| | no interrupt | with one |
+|---|---:|---:|
+| geometric mean of the 17 cases | +0.2% | +0.1% |
+| `lookbehind` | 0.0% | -0.7% |
+| `Unicode text` | +2.1% | -1.4% |
+| `lazy` | -0.2% | +2.1% |
+
+Every other case moved less than 1.2%. Through jlens, `cargo xtask ab d344d00 fb32886`, 10
+rounds, the two regular expression cases, medians: within -1.3% to +0.6% in `document`, with or
+without `--timeout 60000`, and in `evaluate` with it; `evaluate` without it `regex` -3.3% (-1.2%
+fastest), `regex over a long text` -0.2%. Logs: M1 `~/workspaces/logs/038-24/`. x86_64 is in #19.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
