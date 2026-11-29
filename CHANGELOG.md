@@ -127,7 +127,7 @@ All notable changes are recorded here. The format follows
 - `jlens-regress` 0.35.3: a loop whose body matches one character counts a step for each code
   unit it walks, and a backreference for each its group holds, so that a match stops within its
   timeout: `$pad('', 300000, 'a') ~> /[a-z]{150000}b/` ran 125 ms against a 5 ms timeout, each
-  of its attempts a single step; a loop that fails before its minimum counts the characters it
+  of its attempts a single step; a loop that fails before its minimum counts the code units it
   read. A pattern compiles in time linear in its length, or fails with `S0302`: named groups are
   checked in one pass, and fail on the nesting limit before they are checked (2,000 groups in
   16 KB took most of a second); a backreference to a name that several groups share becomes one
@@ -194,7 +194,7 @@ All notable changes are recorded here. The format follows
   unit it walks, and a backreference for each it compares (ADR 0009):
   `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 772 steps, 644 before, and
   `$contains($pad("", 3000, "a"), /[a-z]{1500}b/)` 3,310, 11 before. A loop that fails before
-  its minimum counts the characters it read: `$contains($pad("", 10000, "c"), /a*b{1000000}/)`
+  its minimum counts the code units it read: `$contains($pad("", 10000, "c"), /a*b{1000000}/)`
   takes 28 steps. A search of fewer than
   1,024 steps, these among them, costs nothing beyond its node, as before.
 - A walk over arrays and objects spends a step for each 1,024 values it visits, as a regular
