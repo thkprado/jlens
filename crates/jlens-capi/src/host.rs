@@ -159,9 +159,14 @@ fn make(
 }
 
 /// Frees bindings: 1 when they were live, 0 for an unknown or freed handle. An evaluation
-/// running on another thread keeps them until it returns.
+/// running on another thread keeps them until it returns. This thread drops them at once, as
+/// `document_free` does (0.38 #25); the others at their next call.
 pub fn bindings_free(bindings: u64) -> u32 {
-    u32::from(BINDINGS.remove(bindings).is_some())
+    let freed = BINDINGS.remove(bindings);
+    let live = freed.is_some();
+    drop(freed);
+    crate::api::sweep_if_freed();
+    u32::from(live)
 }
 
 /// A call of a host function in progress, published for the functions it receives.

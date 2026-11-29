@@ -236,9 +236,15 @@ class DocumentTest {
         for (String bad : List.of(
                 "{} x", "{}{}", "{\"inputs\": true}", "{\"everyBinding\": 1}",
                 "{\"input\": {\"\\u+041\": true}}", "{\"input\": {\"a\tb\": true}}",
-                "{\"input\": {\"a\": true}} ]", "{\"everyBinding\": true,}")) {
+                "{\"input\": {\"a\": true}} ]", "{\"everyBinding\": true,}",
+                // 0.38 #25: digits of other scripts were hexadecimal digits ("A" here), and a lone
+                // surrogate, escaped or not, became '?' on its way to the C API.
+                "{\"input\": {\"\\u\u0660\u0660\u0664\u0661\": true}}",
+                "{\"input\": {\"\\u\uFF10041\": true}}", "{\"input\": {\"\\uD800\": true}}",
+                "{\"input\": {\"\\uDC00\\uD800\": true}}", "{\"input\": {\"a\uD800\": true}}")) {
             assertThrows(IllegalArgumentException.class, () -> Reads.fromJson(bad), bad);
         }
+        assertEquals("{\"\uD83D\uDE00\":true}", Read.fromJson("{\"\\uD83D\\ude00\":true}").toJson());
         for (String number : List.of("+1", "01", "1.", ".5", "1e", "-", "1e+")) {
             assertThrows(IllegalStateException.class, () -> Json.parse(number), number);
         }

@@ -15,7 +15,9 @@ import java.util.concurrent.Future;
  * <p>The C API calls {@link #call} back on the evaluating thread, which finds the evaluation's
  * host in {@link #CURRENT}, and the function by the context its {@link Bindings} were made with:
  * the host keeps the functions of its evaluation's bindings, which closing them during the
- * evaluation leaves it (0.37 #4).
+ * evaluation leaves it (0.37 #4). A host function may evaluate again: the host of that
+ * evaluation holds the outer one, whose functions a {@link JsonataFunction} of the outer
+ * evaluation may still call (0.38 #25).
  * An exception gets a number, which the error the evaluation fails with carries back ({@code
  * hostException}). The error of a function a host function called gets a number from the C API
  * ({@code failure}); when the host function lets it through, it replies with that number, so the
@@ -32,6 +34,8 @@ final class Host {
     /** The context of the evaluation's bindings, and their functions; 0 and none without them. */
     private final long context;
     private final Bindings.Function[] functions;
+    /** The host of the evaluation this one runs in, from a host function; null at the top. */
+    private final Host outer;
 
     /** The exceptions the host functions threw, by their numbers. */
     private final List<Throwable> exceptions = new ArrayList<>();
@@ -42,11 +46,13 @@ final class Host {
     Host(Bindings bindings) {
         this.context = bindings.context;
         this.functions = bindings.hosted;
+        this.outer = CURRENT.isBound() ? CURRENT.get() : null;
     }
 
     private Host() {
         this.context = 0;
         this.functions = null;
+        this.outer = null;
     }
 
     /** A call of a host function in progress, which its {@link JsonataFunction}s call through. */
@@ -95,10 +101,20 @@ final class Host {
         }
     }
 
+    /**
+     * Function {@code index} of the bindings made with {@code context}: of this evaluation or of
+     * one it runs in, which keep them though their bindings were closed, or else of the bindings.
+     */
+    private Bindings.Function function(long context, int index) {
+        for (Host host = this; host != null; host = host.outer) {
+            if (host.functions != null && context == host.context) return host.functions[index];
+        }
+        return Bindings.function(context, index);
+    }
+
     private byte[] run(long context, int index, long frame, long arguments) {
         try {
-            Bindings.Function function = functions != null && context == this.context
-                    ? functions[index] : Bindings.function(context, index);
+            Bindings.Function function = function(context, index);
             @SuppressWarnings("unchecked")
             List<Object> args = (List<Object>) Values.decode(Native.bytes(arguments), 0);
             Call call = new Call(function.name(), frame, Thread.currentThread());

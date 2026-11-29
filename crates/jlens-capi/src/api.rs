@@ -112,9 +112,14 @@ fn compile_text(source: u64) -> Result<Vec<u8>, Vec<u8>> {
 }
 
 /// Frees an expression: 1 when it was live, 0 for an unknown or freed handle. An evaluation
-/// running on another thread keeps it until it returns.
+/// running on another thread keeps it until it returns. This thread drops it at once, as
+/// [`document_free`] does (0.38 #25); the others at their next call.
 pub fn expression_free(expression: u64) -> u32 {
-    u32::from(EXPRESSIONS.remove(expression).is_some())
+    let freed = EXPRESSIONS.remove(expression);
+    let live = freed.is_some();
+    drop(freed);
+    sweep_if_freed();
+    u32::from(live)
 }
 
 /// Replies with what expression `expression` reads (ADR 0016), as `Expression::reads` gives
@@ -172,9 +177,14 @@ pub fn options_new(options: u64) -> u64 {
     )
 }
 
-/// Frees options: 1 when they were live, 0 for an unknown or freed handle.
+/// Frees options: 1 when they were live, 0 for an unknown or freed handle. This thread drops
+/// them at once, as [`document_free`] does (0.38 #25); the others at their next call.
 pub fn options_free(options: u64) -> u32 {
-    u32::from(OPTIONS.remove(options).is_some())
+    let freed = OPTIONS.remove(options);
+    let live = freed.is_some();
+    drop(freed);
+    sweep_if_freed();
+    u32::from(live)
 }
 
 /// Parses the JSON text in buffer `text` into a document, keeping the fields of the JSON

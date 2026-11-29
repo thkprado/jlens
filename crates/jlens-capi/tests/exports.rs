@@ -884,6 +884,27 @@ fn a_thread_drops_the_freed_expressions_bindings_and_options_it_found_at_its_nex
     );
 }
 
+#[test]
+fn the_thread_that_frees_an_expression_bindings_or_options_drops_them_at_once() {
+    // As freeing a document does (0.38 #25): the sweep before each free left the object that
+    // free removed, the options last of all, until the thread's next call.
+    let worker = std::thread::spawn(|| {
+        let expression = compile("1");
+        let bindings = handle(with_buffer("[]", |functions| {
+            jlens_bindings_new(functions, 0, None, 0)
+        }));
+        let options = options(r#"{"maxDepth": 10}"#);
+        let result = reply(jlens_evaluate(expression, 0, bindings, options, 0, 0));
+        assert_eq!(result, Reply::Json("1".into()));
+        let found = jlens_capi::api::found();
+        assert_eq!(jlens_expression_free(expression), 1);
+        assert_eq!(jlens_bindings_free(bindings), 1);
+        assert_eq!(jlens_options_free(options), 1);
+        (found, jlens_capi::api::found())
+    });
+    assert_eq!(worker.join().unwrap(), ([1, 1, 1], [0, 0, 0]));
+}
+
 /// Evaluates with the result as values: the decoded value, `None` when undefined.
 fn values_of(expression: u64, input: Option<&str>, options: u64) -> Option<Value> {
     let input = input.map_or(0, buffer);

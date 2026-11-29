@@ -243,7 +243,11 @@ final class Json {
         StringBuilder out = new StringBuilder();
         while (true) {
             char c = next();
-            if (c == '"') return out.toString();
+            if (c == '"') {
+                String string = out.toString();
+                if (!wellFormed(string)) throw malformed();
+                return string;
+            }
             if (c < 0x20) throw malformed();
             if (c != '\\') {
                 out.append(c);
@@ -259,10 +263,11 @@ final class Json {
                 case 'r' -> out.append('\r');
                 case 't' -> out.append('\t');
                 case 'u' -> {
-                    // Four hexadecimal digits: parseInt would take a sign too.
+                    // Four hexadecimal digits, in ASCII: parseInt would take a sign too, and
+                    // Character.digit other scripts' digits ("\u0660" for 0, 0.38 #25).
                     int unit = 0;
                     for (int i = 0; i < 4; i++) {
-                        int digit = Character.digit(next(), 16);
+                        int digit = hex(next());
                         if (digit < 0) throw malformed();
                         unit = unit * 16 + digit;
                     }
@@ -328,6 +333,31 @@ final class Json {
 
     private void expect(char c) {
         if (next() != c) throw malformed();
+    }
+
+    /** The value of the hexadecimal digit {@code c}, in ASCII, or -1. */
+    private static int hex(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    /**
+     * Whether {@code s} holds no lone surrogate, which UTF-8 cannot carry to the C API: it became
+     * {@code '?'} there (0.38 #25).
+     */
+    private static boolean wellFormed(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c) && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) {
+                i++;
+            } else if (Character.isSurrogate(c)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private IllegalStateException malformed() {

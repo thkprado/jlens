@@ -137,6 +137,26 @@ class HostFunctionTest {
         assertThrows(IllegalStateException.class, () -> evaluate("$one()", bindings));
     }
 
+    @Test
+    void anOuterEvaluationKeepsItsFunctionsForANestedOne() {
+        // Roadmap 0.38 #25: a host function closes its bindings and evaluates with others, whose
+        // function calls a JSONata function of the outer evaluation, which calls $seven, of the
+        // closed bindings: only the innermost evaluation's functions were looked up, and the
+        // closed bindings threw.
+        Bindings[] outer = new Bindings[1];
+        outer[0] = Bindings.builder()
+                .function("outer", 1, args -> {
+                    outer[0].close();
+                    JsonataFunction f = (JsonataFunction) args.get(0);
+                    try (Bindings inner = Bindings.builder().function("inner", 0, a -> f.call()).build()) {
+                        return evaluate("$inner()", inner);
+                    }
+                })
+                .function("seven", 0, args -> 7)
+                .build();
+        assertEquals(7L, evaluate("$outer(function() { $seven() })", outer[0]));
+    }
+
     private static final Bindings FUNCTIONS = Bindings.builder()
             .function("add", 2, args -> number(args.get(0)) + number(args.get(1)))
             .function("args", 1, args -> new ArrayList<>(args))
