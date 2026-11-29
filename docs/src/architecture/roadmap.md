@@ -58,7 +58,8 @@ close the plan, as in every release: the dependencies and the upstreams, checked
 Candidates of the outside reviews, not planned. From that of `13dfd9c`: the fuzz targets' throughput
 (a thread and a file write per input; to measure first) and new targets; `release.yml`'s `crates`
 job rerun after a partial failure, a patch release overwriting `:latest`, and `pages.yml` on any
-`v*` tag; CI without `xtask site`, `--features tracing` or `jlens-regress` without its defaults;
+`v*` tag; CI without `xtask site`, `--features tracing` or `jlens-regress` without its defaults; `doc-check`
+without the links of `CONTRIBUTING.md`, `SECURITY.md` and `CHANGELOG.md`;
 the CLI (`--ndjson` or `--filter` with `--no-input`, `check --config` without `--path`, `schema
 fields` and `schema rename`, the Dockerfile's `WORKDIR`); the web editor example; the gaps between
 bindings (`Document` variables in Python and Wasm, Python's `audit_spans_to_chars` and `number()`,
