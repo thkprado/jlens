@@ -124,6 +124,17 @@ the sum with one thread-local, reading the caches only when it changed. Against 
 `object constructor`, +3.7-7.9% here and +0.2-0.7% in the first run, its spread 6-12% in both
 (the noisiest case, as on every platform). M1 `~/workspaces/logs/ab07*.log`.
 
+## #8: the WebAssembly package's input
+
+The Wasm half (dec0650) adds a `charCodeAt` per string and key written to a level's text (a
+trailing high surrogate becomes U+FFFD), a `toJSON` lookup per level read whole, and a clone of
+an `Rc` per evaluation for the registered functions. On the M1, `compare.mjs --pkg --engines
+jsonata-js`, bbfa0a1 against dec0650, four processes of each alternated, each on a fresh copy
+of its package, medians: every case within ±1% in `evaluate`, `evaluateJson` and
+`evaluateDocument` (`index in a variable` against a `Document` reads 1.1 → 1.2 µs, the
+printed decimal), jsonata-js, the control, within 1.9%. The `.wasm` grew 1.4 KB (685 KiB
+gzipped either way). M1 `~/workspaces/logs/038-08/` (`m038-08.sh`).
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
