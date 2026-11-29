@@ -373,10 +373,8 @@ impl<'m> Iterator for NamedGroups<'m> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let size = self.mat.group_names[self.next_group_idx..]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .count();
+        // jlens-regress: a name given to several groups is returned once, and counted once.
+        let size = self.clone().count();
 
         (size, Some(size))
     }

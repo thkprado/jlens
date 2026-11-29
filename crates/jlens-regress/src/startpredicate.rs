@@ -414,6 +414,11 @@ mod units {
     /// Larger sets fall back to an arbitrary predicate.
     const MAX_SET_UNITS: usize = 256;
 
+    /// jlens-regress: a sequence is searched for by its first unit and then the others, so it
+    /// is cut to this many units, which keeps the search linear in the text (a literal of
+    /// 1,000 units took 1,000 comparisons at each position that starts like it).
+    const MAX_SEQUENCE_UNITS: usize = 16;
+
     /// The "IR" for a start predicate.
     enum Units {
         /// No predicate.
@@ -554,10 +559,13 @@ mod units {
 
             // Cats return the first non-None value, as for bytes. A run of chars
             // is taken whole, as it would form literal bytes without UTF-16 support.
+            // jlens-regress: up to `MAX_SEQUENCE_UNITS` of it, so that the search for it takes
+            // time linear in the text; the backtracker matches the rest.
             Node::Cat(nodes) => {
                 let mut seq = Vec::new();
                 for node in nodes {
                     match node {
+                        _ if seq.len() >= MAX_SEQUENCE_UNITS => break,
                         Node::Char { c } => push_units(*c, &mut seq),
                         _ if !seq.is_empty() => break,
                         _ => {
@@ -634,6 +642,11 @@ mod units {
             assert_eq!(predicate("😀x", "u"), seq("😀x"));
             assert_eq!(predicate("😀|😃", "u"), UnitSet1([0xD83D]));
             assert_eq!(predicate("abc|abd", ""), seq("ab"));
+            // jlens-regress: a long literal is searched for by its first 16 units.
+            let long = "ab".repeat(20);
+            assert_eq!(predicate(&long, ""), seq(&long[..16]));
+            assert_eq!(predicate(&format!("{long}|{long}x"), ""), seq(&long[..16]));
+            assert_eq!(predicate(&"😀".repeat(10), "u"), seq(&"😀".repeat(8)));
             assert_eq!(predicate("a|b", ""), UnitSet2([0x61, 0x62]));
             assert_eq!(predicate("k", "i"), UnitSet2([0x4B, 0x6B]));
             assert_eq!(predicate("k", "iu"), UnitSet3([0x4B, 0x6B, 0x212A]));
@@ -751,6 +764,21 @@ mod units {
             for pattern in patterns {
                 for flags in ["", "i", "u", "iu"] {
                     assert_same_matches(pattern, flags, &texts);
+                }
+            }
+            // jlens-regress: literals longer than the units searched for.
+            let a = |n: usize| "a".repeat(n);
+            let texts: Vec<Vec<u16>> = [
+                a(20),
+                format!("{}b", a(17)),
+                format!("{}b{}b", a(16), a(18)),
+            ]
+            .iter()
+            .map(|s| s.encode_utf16().collect())
+            .collect();
+            for pattern in [format!("{}b", a(17)), format!("{}b|{}c", a(16), a(18))] {
+                for flags in ["", "i", "u", "iu"] {
+                    assert_same_matches(&pattern, flags, &texts);
                 }
             }
         }

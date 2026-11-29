@@ -97,6 +97,17 @@ fn test_captures_tc(tc: TestConfig) {
 
     let ng = m.named_groups();
     assert!(ng.eq([("first", Some(0..1)), ("skip", None), ("third", Some(3..4))]));
+
+    // jlens-regress: a name given to several groups is counted once, as it is returned.
+    let m = tc
+        .compile(r"(?:(?<a>x)|(?<a>y))(?<b>z)")
+        .find("yz")
+        .unwrap();
+    let mut ng = m.named_groups();
+    assert_eq!(ng.len(), 2);
+    assert_eq!(ng.next(), Some(("a", Some(0..1))));
+    assert_eq!(ng.len(), 1);
+    assert!(ng.eq([("b", Some(1..2))]));
 }
 
 #[test]
@@ -1647,6 +1658,13 @@ fn run_regexp_unicode_escape_tc(tc: TestConfig) {
     tc.compilef(r#"[\u{41}]+"#, "").match1f("{u4}1").test_eq("{u4}1");
     tc.compilef(r#"[\u{41}]"#, "v").test_succeeds("A");
     tc.compilef(r#"(?<\u{61}>b)"#, "").match1_named_group("b", "a").test_eq("b");
+
+    // jlens-regress: an escape's digits are hexadecimal digits only; `+41` read as `A`.
+    assert!(regress::Regex::with_flags(r#"\u{+41}"#, "u").is_err());
+    assert!(regress::Regex::with_flags(r#"\u+041"#, "u").is_err());
+    tc.compilef(r#"\u+041"#, "").test_fails("A");
+    tc.compilef(r#"\u+041"#, "").match1f("uu041").test_eq("uu041");
+    tc.compilef(r#"\ud83d\u+de00"#, "").test_fails("\u{1F600}");
 }
 
 #[test]
@@ -2787,6 +2805,58 @@ fn test_duplicate_named_groups_same_alternative_rejected() {
 
     // Should reject duplicates in nested groups within same alternative
     assert!(Regex::new(r"(?<a>x)(?:(?<a>y))").is_err());
+}
+
+// jlens-regress: each named group is checked against the last one of its name, which finds
+// the conflicts that checking every pair found.
+#[test]
+fn test_duplicate_named_groups_checked_against_the_last() {
+    use regress::Regex;
+
+    for pattern in [
+        r"(?<a>x)(?:(?<a>y)|(?<a>z))",
+        r"(?:(?<a>x)|(?<a>y))(?<a>z)",
+        r"(?:(?<a>x)|(?:(?<a>y)|z))(?:(?<a>w))",
+        r"(?:(?<a>x)|y)|(?<b>z)(?<b>w)",
+        r"(?:(?:(?<a>x)|(?<a>y))|(?<a>z))(?<a>w)",
+    ] {
+        assert!(Regex::new(pattern).is_err(), "{pattern}");
+    }
+    for pattern in [
+        r"(?<a>x)|(?:(?<a>y)|(?<a>z))",
+        r"(?:(?<a>x)|(?<a>y))|(?<a>z)",
+        r"(?:(?:(?<a>x)|(?<a>y))|(?<a>z))|(?<a>w)",
+        r"(?:(?<a>x)|(?<b>y))(?:(?<c>z)|(?<d>w))",
+    ] {
+        assert!(Regex::new(pattern).is_ok(), "{pattern}");
+    }
+}
+
+// jlens-regress: many named groups nested deep compile in linear time, and fail as soon as they
+// nest past the limit. Checking every pair of names, before the parser met the limit, took most
+// of a second on each pattern in a release build.
+#[test]
+fn test_many_named_groups_nested_deep() {
+    use regress::Regex;
+    use std::time::{Duration, Instant};
+
+    let deep = |levels: usize, groups: usize| {
+        let alternatives = vec!["(?<a>x)"; groups].join("|");
+        format!(
+            "{}{alternatives}{}",
+            "(?:".repeat(levels),
+            ")".repeat(levels)
+        )
+    };
+    let start = Instant::now();
+    assert!(Regex::new(&deep(200, 2000)).is_ok());
+    let err = Regex::new(&deep(1000, 1000)).err().unwrap();
+    assert!(err.text.contains("too deeply nested"), "{}", err.text);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 // Allow nested brackets in v mode.

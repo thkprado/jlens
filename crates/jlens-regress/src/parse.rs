@@ -347,6 +347,15 @@ where
     })
 }
 
+/// jlens-regress: the value of the hexadecimal digits of an escape, or `None` if anything else
+/// is among them. `from_str_radix` alone takes a leading `+`, which read `\u{+41}` as `A`.
+fn hex_value(digits: &str) -> Option<u32> {
+    if digits.starts_with('+') {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
 fn make_cat(nodes: ir::NodeList) -> ir::Node {
     match nodes.len() {
         0 => ir::Node::Empty,
@@ -1923,8 +1932,8 @@ where
                 }
             }
 
-            match u32::from_str_radix(&s, 16) {
-                Ok(u) => {
+            match hex_value(&s) {
+                Some(u) => {
                     if u > 0x10_FFFF {
                         self.input = orig_input;
                         None
@@ -1949,8 +1958,8 @@ where
                     return None;
                 }
             }
-            match u16::from_str_radix(&s, 16) {
-                Ok(u) => {
+            match hex_value(&s).map(|u| u as u16) {
+                Some(u) => {
                     if (0xD800..=0xDBFF).contains(&u) {
                         // Found a high surrogate. Try to parse a low surrogate next
                         // to see if we can rebuild the original `char`
@@ -1973,7 +1982,7 @@ where
                                 s.push(c);
                             }
 
-                            let uu = u16::from_str_radix(&s, 16).ok()?;
+                            let uu = hex_value(&s)? as u16;
                             let ch = char::decode_utf16([u, uu]).next()?.ok()?;
                             Some(u32::from(ch))
                         })();
@@ -2068,21 +2077,26 @@ where
     fn parse_capture_groups(&mut self) -> Result<(), Error> {
         let orig_input = self.input.clone();
 
-        // Pass 1: Collect all named capture groups with their alternative paths
-        let named_group_locations = self.collect_named_group_locations()?;
-
-        // Pass 2: Check for conflicts (duplicates in the same alternative path)
-        self.check_duplicate_conflicts(&named_group_locations)?;
+        // jlens-regress: one pass collects the named groups and checks them for conflicts.
+        self.collect_named_group_locations()?;
 
         self.input = orig_input;
 
         Ok(())
     }
 
-    /// Pass 1: Collect all named capture groups and record which alternative path each appears in.
-    fn collect_named_group_locations(
-        &mut self,
-    ) -> Result<HashMap<String, Vec<AlternativePath>>, Error> {
+    /// Collects all named capture groups, and fails when two with the same name are in the same
+    /// alternative path, or when the groups nest past `MAX_NESTING_DEPTH`.
+    /// Per TC39 proposal, `/(?<a>x)|(?<a>y)/` is valid (different alternatives),
+    /// but `/(?<a>x)(?<a>y)/` is invalid (same alternative).
+    ///
+    /// jlens-regress: each group is checked against the last one of its name only, and the depth
+    /// as the groups open, so that the pass takes time linear in the pattern's length times its
+    /// depth, at most 256. Checking every pair took time quadratic in the number of groups, before
+    /// the parser met the nesting limit (2,000 groups in a pattern of 16 KB took most of a
+    /// second). The last group is enough: the earlier ones are in other alternatives than it, and
+    /// a group in the same path as an earlier one is in the same path as every later one too.
+    fn collect_named_group_locations(&mut self) -> Result<(), Error> {
         // Track parenthesis depth and alternative index at each depth
         let mut paren_depth: usize = 0;
         // Map from depth to current alternative index at that depth
@@ -2092,8 +2106,8 @@ where
         let mut groups: Vec<usize> = Vec::from([0]);
         let mut next_group = 1;
 
-        // Map from group name to all alternative paths where it appears
-        let mut named_group_locations: HashMap<String, Vec<AlternativePath>> = HashMap::new();
+        // Map from group name to the alternative path where it last appears (jlens-regress).
+        let mut named_group_locations: HashMap<String, AlternativePath> = HashMap::new();
 
         loop {
             match self.next().map(to_char_sat) {
@@ -2154,11 +2168,15 @@ where
                             segments.push((group, *alt_indices.get(&d).unwrap_or(&0)));
                         }
 
-                        // Record this location.
-                        named_group_locations
-                            .entry(name.clone())
-                            .or_default()
-                            .push(AlternativePath { segments });
+                        // Check this location against the last one, and record it (jlens-regress).
+                        let path = AlternativePath { segments };
+                        if named_group_locations
+                            .get(&name)
+                            .is_some_and(|last| last.conflicts_with(&path))
+                        {
+                            return error("Duplicate capture group name");
+                        }
+                        named_group_locations.insert(name.clone(), path);
 
                         // Store all occurrences in named_group_indices.
                         self.named_group_indices
@@ -2176,8 +2194,12 @@ where
                             };
                     }
 
-                    // Entering a new group.
+                    // Entering a new group, nested as deep as the parser allows (jlens-regress:
+                    // each group is a disjunction, one level below the pattern's).
                     paren_depth += 1;
+                    if paren_depth >= MAX_NESTING_DEPTH as usize {
+                        return error("Regular expression is too deeply nested");
+                    }
                     alt_indices.insert(paren_depth, 0);
                     groups.push(next_group);
                     next_group += 1;
@@ -2199,27 +2221,6 @@ where
             }
         }
 
-        Ok(named_group_locations)
-    }
-
-    /// Pass 2: Check that named groups with the same name don't conflict.
-    /// Groups conflict if they appear in the same alternative path.
-    /// Per TC39 proposal, `/(?<a>x)|(?<a>y)/` is valid (different alternatives),
-    /// but `/(?<a>x)(?<a>y)/` is invalid (same alternative).
-    fn check_duplicate_conflicts(
-        &self,
-        named_group_locations: &HashMap<String, Vec<AlternativePath>>,
-    ) -> Result<(), Error> {
-        for paths in named_group_locations.values() {
-            // Check each pair of paths for this group name
-            for i in 0..paths.len() {
-                for j in (i + 1)..paths.len() {
-                    if paths[i].conflicts_with(&paths[j]) {
-                        return error("Duplicate capture group name");
-                    }
-                }
-            }
-        }
         Ok(())
     }
 

@@ -94,8 +94,11 @@
       "counts": [["$eval(\"1 + 2\")", 6]]
     },
     {
-      "note": "One step for each 1,024 steps of the backtracker.",
-      "counts": [["$contains(\"aaaaaaaaaaaaaaaaaa!\", /^(a+)+$/)", 644]]
+      "note": "One step for each 1,024 steps of the backtracker, a code unit that a loop of one character walks among them.",
+      "counts": [
+        ["$contains(\"aaaaaaaaaaaaaaaaaa!\", /^(a+)+$/)", 772],
+        ["$contains($pad(\"\", 3000, \"a\"), /[a-z]{1500}b/)", 3308]
+      ]
     },
     {
       "note": "One step for each 1,024 values a walk over arrays and objects visits.",

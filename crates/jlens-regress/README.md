@@ -149,15 +149,30 @@ Found by jlens's examples of the flag `v`:
   `👍` of `👍🏽` alone, and the first person of a family. The corpus missed it, because test262
   anchors these properties (`^\p{RGI_Emoji}+$`) and backtracking finds the longer string.
 
+Found by outside reviews of jlens (0.35.3):
+
+- A loop whose body matches one character counts a step toward the interrupt for each code unit
+  it walks, and a backreference for each code unit of its group: each attempt of
+  `/[a-z]{150000}b/` over 300,000 `a` walked 150,000 characters as one step, so the interrupt was
+  asked once every 100 ms.
+- Named groups are checked for duplicates in one pass, each against the last group of its name,
+  and the pass fails on the nesting limit: it compared every pair of groups of a name, before
+  the parser met the limit, and 2,000 groups in a pattern of 16 KB took most of a second.
+- An escape's digits are hexadecimal digits only: `\u{+41}` and `\u+041` read as `A`, as Rust's
+  `from_str_radix` takes a leading `+`.
+- `NamedGroups`' length counts a name given to several groups once, as the iterator returns it.
+- With the `utf16` feature, a literal start is searched for by its first 16 code units: the
+  search compared the whole literal at each position that began like it.
+
 ## Ported from upstream
 
-Last upstream commit reviewed: `371ab39` (2026-11-22, unreleased after 0.12.0).
+Last upstream commit reviewed: `b1f6521` (2026-11-24, unreleased after 0.12.0).
 
 jlens reviews upstream's new commits when `regress` publishes a release, and otherwise once per
 jlens minor version. Each commit is ported or skipped with its reason in the table below. A port
 is a jlens commit named `jlens-regress: <upstream subject>`, which names the upstream commit and
 brings the tests upstream added for it; the corpus, the tests with the `utf16` feature
-(`cargo test -p jlens-regress --features utf16 --test tests --test interrupt`) and the benchmark
+(`cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt`, and `--doc`) and the benchmark
 run on it, as ADR 0020 says. A port that changes the code raises the version, as above; a review that only
 skips commits changes this README, which ships with the next version.
 
@@ -219,6 +234,7 @@ skips commits changes this README, which ships with the next version.
 | `78d3d0a` | Insn: assert that instructions are 16 bytes | Ported; they are on `wasm32` too |
 | `a103e90` | Insn: store small brackets as inline ranges | Ported |
 | `371ab39` | Insn: replace Char with CodePointRange | Ported. It replaces the fork's fix for a lone surrogate in a loop (above): a range of code points never matches a surrogate in a `&str`, so such a loop that allows zero iterations matches it zero times, as the fix made it, and upstream now behaves the same |
+| `b1f6521` | Fix inverted prohibit-unsafe cfg in uppercase() | Ported: jlens builds with `prohibit-unsafe`, and the build that prohibits `unsafe` read the table of upper cases unchecked |
 
 The upstream README follows.
 

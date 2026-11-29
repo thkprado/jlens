@@ -43,7 +43,9 @@ Choices to make:
      settled by measurement during implementation. Targets: on the catastrophic cases, under
      1 ms between two checks in a release build; on `benches/`, under 2 % slower.
    - As implemented in `jlens-regress`: a step is a failure that sends the backtracker back to
-     its stack, or an iteration of a loop, and *N* is 1,024. Measured with
+     its stack, an iteration of a loop, or a code unit that a loop of one character walks or a
+     backreference compares (0.38 #10: such a loop of 150,000 iterations at each start ran
+     125 ms against a 5 ms timeout), and *N* is 1,024. Measured with
      `cargo run --release -p jlens-regress --example interrupt_cost` on 2026-10-11: on five
      catastrophic patterns, a median of 9 to 13 µs between two checks (maximum about 0.2 ms,
      scheduling noise included); on ordinary matches, within the noise of the run (±4 %, a few

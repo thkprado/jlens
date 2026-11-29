@@ -15,7 +15,17 @@ fn run(
     text: &str,
     stop_at: u32,
 ) -> (Result<Option<regress::Match>, Interrupted>, u32) {
-    let re = Regex::new(pattern).unwrap();
+    run_with_flags(pattern, "", text, stop_at)
+}
+
+/// `run` with `flags`.
+fn run_with_flags(
+    pattern: &str,
+    flags: &str,
+    text: &str,
+    stop_at: u32,
+) -> (Result<Option<regress::Match>, Interrupted>, u32) {
+    let re = Regex::with_flags(pattern, flags).unwrap();
     let calls = Cell::new(0);
     let result = re.find_from_interruptible(text, 0, || {
         calls.set(calls.get() + 1);
@@ -89,6 +99,39 @@ fn lazy_one_character_loops_are_counted() {
     let (result, calls) = run(r"^a*?$", &text, 2);
     assert_eq!(result.unwrap_err(), Interrupted);
     assert_eq!(calls, 2);
+}
+
+#[test]
+fn one_character_loops_count_their_walk() {
+    // Each attempt walks 1,500 characters and fails once: counted as one step a failure, the
+    // 1,501 attempts asked the interrupt once.
+    let text = "a".repeat(3000);
+    for pattern in [r"[a-z]{1500}b", r"a{1500,}b", r"[a-z]+b"] {
+        let (result, calls) = run(pattern, &text, u32::MAX);
+        assert!(result.unwrap().is_none(), "{pattern}");
+        assert!(calls >= 1000, "{pattern}: {calls} calls");
+    }
+    // A lookahead that succeeds leaves no retry to count its walk.
+    let (result, calls) = run(r"(?=a*)a(?!a)", &text, u32::MAX);
+    assert_eq!(result.unwrap().unwrap().range(), 2999..3000);
+    assert!(calls >= 1000, "{calls} calls");
+    let (result, calls) = run(r"[a-z]{1500}b", &text, 2);
+    assert_eq!(result.unwrap_err(), Interrupted);
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn backreferences_count_their_comparison() {
+    // One attempt: the group gives back one character at each retry, and the backreferences
+    // compare up to a tenth of the text each time.
+    let text = "a".repeat(4_000);
+    let pattern = format!("^(a+){}b", r"\1".repeat(9));
+    let (result, calls) = run(&pattern, &text, u32::MAX);
+    assert!(result.unwrap().is_none());
+    assert!(calls >= 300, "{calls} calls");
+    let (result, calls) = run_with_flags(&pattern, "i", &text, u32::MAX);
+    assert!(result.unwrap().is_none());
+    assert!(calls >= 300, "{calls} calls");
 }
 
 #[test]

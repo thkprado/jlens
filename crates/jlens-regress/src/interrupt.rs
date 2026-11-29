@@ -1,8 +1,9 @@
 //! Interruptible matches (jlens-regress; not in regress 0.12.0).
 //!
-//! The backtracker counts steps: every failure that sends it back to its backtrack stack, and
-//! every iteration of a loop. Every [`INTERRUPT_INTERVAL`] steps it asks an [`Interrupt`]
-//! whether to stop. Between two steps it does work bounded by the size of the pattern and the
+//! The backtracker counts steps: every failure that sends it back to its backtrack stack, every
+//! iteration of a loop, and a step for each code unit that a loop whose body matches one
+//! character walks or a backreference compares. Every [`INTERRUPT_INTERVAL`] steps it asks an
+//! [`Interrupt`] whether to stop. Between two steps it does work bounded by the size of the pattern and the
 //! length of the text, so a match that would run for minutes stops shortly after its interrupt
 //! says so.
 
@@ -106,6 +107,36 @@ impl<I: Interrupt> Poll<I> {
         *countdown == 0 && {
             *countdown = INTERRUPT_INTERVAL;
             self.check()
+        }
+    }
+
+    /// Counts `n` steps at once, for an instruction whose work grows with the text: a loop whose
+    /// body matches one character charges the code units it walked, and a backreference the
+    /// length of its group. The interrupt is asked once for each [`INTERRUPT_INTERVAL`] steps,
+    /// as the steps one at a time would. Callers test `I::ENABLED` first.
+    #[inline(always)]
+    pub(crate) fn charge(&mut self, countdown: &mut u32, n: usize) -> bool {
+        if n < *countdown as usize {
+            *countdown -= n as u32;
+            false
+        } else {
+            self.charge_slow(countdown, n)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn charge_slow(&mut self, countdown: &mut u32, mut n: usize) -> bool {
+        loop {
+            n -= *countdown as usize;
+            *countdown = INTERRUPT_INTERVAL;
+            if self.check() {
+                return true;
+            }
+            if n < INTERRUPT_INTERVAL as usize {
+                *countdown -= n as u32;
+                return false;
+            }
         }
     }
 

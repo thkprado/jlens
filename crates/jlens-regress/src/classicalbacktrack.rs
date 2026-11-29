@@ -1056,6 +1056,16 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         // Note we may be in the capture group we are examining, e.g. /(abc\1)/.
                         let matched;
                         if let Some(orig_range) = cg.as_range() {
+                            // The comparison walks the group, which may be as long as the text:
+                            // it counts a step for each code unit (jlens-regress).
+                            if I::ENABLED
+                                && self
+                                    .poll
+                                    .charge(countdown, orig_range.end - orig_range.start)
+                            {
+                                self.bts.truncate(1);
+                                return None;
+                            }
                             if icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
                             } else {
@@ -1182,6 +1192,24 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                                 input, dir, pos, id, min_iters, max_iters, ip,
                             )
                         };
+                        // The walk may be as long as the text: it counts a step for each code
+                        // unit it walked or, when it fails to reach its minimum, for each it may
+                        // have walked: the minimum, or the text left if shorter (jlens-regress).
+                        let walked = match stop {
+                            Some(stop) => distance::<Dir, _>(pos, stop),
+                            None => {
+                                let end = if Dir::FORWARD {
+                                    input.right_end()
+                                } else {
+                                    input.left_end()
+                                };
+                                min_iters.min(distance::<Dir, _>(pos, end))
+                            }
+                        };
+                        if I::ENABLED && self.poll.charge(countdown, walked) {
+                            self.bts.truncate(1);
+                            return None;
+                        }
                         let Some(stop) = stop else {
                             break 'backtrack;
                         };
