@@ -200,6 +200,28 @@ zero test are branches never taken on such data. `f64::maximum`, which is `Math.
 still unstable (Rust 1.100). Logs: M1 `~/workspaces/logs/m038-16.log`, `m038-16b.log`. x86_64 is
 in #19.
 
+## #23: drops in turn, the depth given back on an error, the result's skipped fields
+
+#23 changed three paths every evaluation takes: arrays, objects and frames that hold an array,
+object or function drop what they hold one at a time (`drop_in_turn`), `eval_inner` restores the
+depth after its node however it ends, and writing the result counts the fields it leaves out.
+`cargo xtask ab f9b1d2b <commit>` on the M1, 10 rounds, `evaluate` and `document`:
+
+| Case | `a5ef72f` `evaluate` | `document` | `b439dc7` `evaluate` | `document` |
+|---|---:|---:|---:|---:|
+| `path` | +2.5% | +5.7% (105 → 111 ns) | +0.8% | +1.0% |
+| `index into 10,000 items` | +1.7% | +4.1% | +1.3% | +2.1% |
+| `index in a variable` | +2.5% | +2.1% | +0.6% | +0.0% |
+| `distinct items` | +2.1% | -1.5% | +1.0% | -1.0% |
+
+The other cases of the first run were within ±1% (`regex` `evaluate` -3.8% in its median, -0.3%
+fastest). The first version's cost on the small cases was the root frame: it holds the input, an
+array or object the document holds too, and every frame holding one went through `take_held`.
+`b439dc7` takes that path only for a frame that holds alone an array, object, function or parent,
+or holds two (one may be held twice): a single value held elsewhere too is freed, if ever, by
+what else holds it, whose drop counts its own depth. The second run measured only the five cases;
+what is left is about 1 to 6 ns. Logs: M1 `~/workspaces/logs/m038-23/`. x86_64 is in #19.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
