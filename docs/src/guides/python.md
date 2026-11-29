@@ -70,8 +70,8 @@ returns `None` for both:
 - `max_depth`, `max_string_length`, `max_array_length` and `max_result_size` bound the
   evaluation; see [limits](#limits).
 - `now` fixes `$now()` and `$millis()`: milliseconds since the epoch, a `datetime`, or an
-  ISO 8601 timestamp. A `datetime` without a time zone is local time, as its `timestamp()`
-  reads it.
+  ISO 8601 timestamp, within 8.64e15 ms of 1970, as a JavaScript date (a `ValueError`
+  otherwise). A `datetime` without a time zone is local time, as its `timestamp()` reads it.
 - `seed` (an `int`) fixes `$random()` and `$shuffle()`.
 
 An unknown option raises a `TypeError`, and a value out of range a `ValueError`.

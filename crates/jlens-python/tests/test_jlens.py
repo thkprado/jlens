@@ -78,8 +78,13 @@ def test_input_values():
     assert everything.evaluate([float("nan"), float("inf")]) == [None, None]
     # An int beyond 64 bits becomes the nearest float.
     assert Expression("$ + 0").evaluate(2**70) == float(2**70)
-    # A lone surrogate, which UTF-8 cannot hold, becomes U+FFFD.
+    # A lone surrogate, which UTF-8 cannot hold, becomes U+FFFD; two side by side are two, not a
+    # pair, in a value, a key and a Document (0.38 #25: they became "\U00010000").
     assert everything.evaluate("a\ud800") == "a�"
+    assert everything.evaluate("\ud800\udc00") == "��"
+    assert Expression("$keys($)").evaluate({"\ud800\udc00": 1}) == "��"
+    assert everything.evaluate_document(Document("\ud800\udc00")) == "��"
+    assert everything.evaluate("\U00010000\udfff") == "\U00010000�"
     # Subclasses of str, int and float are read as their base type.
     class Text(str):
         pass
@@ -357,6 +362,12 @@ def test_clock_and_seed():
     assert clock.evaluate(now=millis) == iso
     assert clock.evaluate(now=when) == iso
     assert clock.evaluate(now=iso) == iso
+    # Within 8.64e15 ms of 1970, as a JavaScript date, and as in Java (0.38 #25).
+    millis_clock = Expression("$millis()")
+    for limit in (8_640_000_000_000_000, -8_640_000_000_000_000):
+        assert millis_clock.evaluate(now=limit) == limit
+        with pytest.raises(ValueError):
+            millis_clock.evaluate(now=limit + (1 if limit > 0 else -1))
     random = Expression("[1..5].$random()")
     assert random.evaluate(seed=7) == random.evaluate(seed=7)
     assert random.evaluate(seed=7) != random.evaluate(seed=8)

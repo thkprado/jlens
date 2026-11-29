@@ -102,35 +102,37 @@ fn float(n: f64) -> Scalar<'static> {
     }
 }
 
-/// A `str` as UTF-8. A lone surrogate, which UTF-8 cannot hold, becomes U+FFFD, as it does in
-/// the WebAssembly package.
+/// A `str` as UTF-8. Each lone surrogate, which UTF-8 cannot hold, becomes U+FFFD, as it does
+/// in the WebAssembly package. A `str` is a sequence of code points: two surrogates side by side
+/// are two lone surrogates, not a pair (UTF-16 merged `"\ud800\udc00"` into `"\U00010000"`).
 ///
 /// No Python code runs, since a level is read under a lock (`source.rs`): `str.encode` itself,
-/// not a subclass's `encode`, and `"utf-16"`, which CPython encodes without looking the codec
-/// up (`"utf-16-le"` would run the `encodings` search function the first time), in the
+/// not a subclass's `encode`, and `"utf-32"`, which CPython encodes without looking the codec
+/// up (`"utf-32-le"` would run the `encodings` search function the first time), in the
 /// machine's order, given by its byte order mark.
 fn text<'v>(s: &'v Bound<'_, PyString>) -> Cow<'v, str> {
     s.to_cow().unwrap_or_else(|_| {
         let py = s.py();
         let bytes = PyString::type_object(py)
-            .call_method1(intern!(py, "encode"), (s, "utf-16", "surrogatepass"))
+            .call_method1(intern!(py, "encode"), (s, "utf-32", "surrogatepass"))
             .and_then(|bytes| Ok(bytes.cast_into::<PyBytes>()?));
         let bytes = bytes.as_ref().map_or(&[][..], |bytes| bytes.as_bytes());
-        let (little, units) = match bytes {
-            [0xFE, 0xFF, units @ ..] => (false, units),
-            [0xFF, 0xFE, units @ ..] => (true, units),
-            units => (cfg!(target_endian = "little"), units),
+        let (little, points) = match bytes {
+            [0x00, 0x00, 0xFE, 0xFF, points @ ..] => (false, points),
+            [0xFF, 0xFE, 0x00, 0x00, points @ ..] => (true, points),
+            points => (cfg!(target_endian = "little"), points),
         };
-        let units: Vec<u16> = units
-            .as_chunks::<2>()
+        let text: String = points
+            .as_chunks::<4>()
             .0
             .iter()
-            .map(|&pair| match little {
-                true => u16::from_le_bytes(pair),
-                false => u16::from_be_bytes(pair),
+            .map(|&point| match little {
+                true => u32::from_le_bytes(point),
+                false => u32::from_be_bytes(point),
             })
+            .map(|point| char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect();
-        Cow::Owned(String::from_utf16_lossy(&units))
+        Cow::Owned(text)
     })
 }
 
@@ -413,10 +415,12 @@ fn now(value: &Bound<'_, PyAny>) -> PyResult<i64> {
             "now must be milliseconds since the epoch, a datetime or an ISO 8601 timestamp",
         ));
     };
-    if !millis.is_finite() || millis.abs() >= 9.0e15 {
+    // Within 8.64e15 ms of 1970, as a JavaScript date, and as in Java.
+    let millis = millis.round();
+    if !millis.is_finite() || millis.abs() > 8.64e15 {
         return Err(invalid());
     }
-    Ok(millis.round() as i64)
+    Ok(millis as i64)
 }
 
 /// A `JlensError` for `err`, raised by the expression `source`. Its offsets count code points,
