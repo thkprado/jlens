@@ -60,11 +60,14 @@ function end(s) {
   return c >= 0xd800 && c <= 0xdbff ? s.slice(0, -1) + "�" : s;
 }
 
-// Whether a level of `length` values, the array or object `v`, is returned as its JSON text:
-// not when `v` has a `toJSON`, which JSON.stringify would call a second time (`v` is what the
-// first call returned).
+// The JSON text of a level of `length` values, the array or object `v`, or undefined when it is
+// read value by value: when it holds `n` values or fewer, when `v` has a `toJSON`, which
+// JSON.stringify would call a second time (`v` is what the first call returned), and when
+// JSON.stringify gives no text (a getter of `toJSON` that gives a function only then).
 function whole(v, length, n) {
-  return length > n && typeof v.toJSON !== "function";
+  if (length <= n || typeof v.toJSON === "function") return undefined;
+  const json = JSON.stringify(v);
+  return typeof json === "string" ? json : undefined;
 }
 
 // Whether `v` is an object that is not an array.
@@ -129,7 +132,8 @@ export function jlensRead(node, kind, index, n) {
     if (!put(up.v[n], String(n))) nums.push(1);
   } else if (Array.isArray(up.v)) {
     const items = up.v;
-    if (whole(items, items.length, n)) return JSON.stringify(items);
+    const json = whole(items, items.length, n);
+    if (json !== undefined) return json;
     nums[0] = items.length * 2;
     for (let i = 0; i < items.length; i++) {
       if (!put(items[i], String(i))) nums.push(1);
@@ -137,7 +141,8 @@ export function jlensRead(node, kind, index, n) {
   } else {
     const fields = up.v;
     const keys = Object.keys(fields);
-    if (whole(fields, keys.length, n)) return JSON.stringify(fields);
+    const json = whole(fields, keys.length, n);
+    if (json !== undefined) return json;
     nums[0] = keys.length * 2 + 1;
     for (const key of keys) {
       if (put(fields[key], key)) {
@@ -585,13 +590,7 @@ impl<'a> Sources<'a> for Nested {
 /// would skip the evaluation's destructors.
 fn keep(shared: &Shared, result: Result<JsValue, JsValue>) -> Result<JsValue, String> {
     result.map_err(|e| {
-        let message = match e.is_object() {
-            true => js_sys::Reflect::get(&e, &JsValue::from_str("message"))
-                .ok()
-                .and_then(|m| m.as_string()),
-            false => e.as_string(),
-        };
-        let message = message.unwrap_or_else(|| "an exception".into());
+        let message = crate::convert::message(&e);
         shared.exception.borrow_mut().get_or_insert(e);
         message
     })
@@ -601,7 +600,10 @@ fn keep(shared: &Shared, result: Result<JsValue, JsValue>) -> Result<JsValue, St
 /// reads of the level: of each value when they are an array's items or the one value of an
 /// item or the input, of the object when they are its fields.
 fn write(parts: JsValue, sink: &mut Sink<'_, '_>, shared: &Rc<Shared>, plan: Option<&Rc<Plan>>) {
-    let parts: js_sys::Array = parts.unchecked_into();
+    // The helpers return an array here; anything else would throw through Rust when indexed.
+    let Ok(parts) = parts.dyn_into::<js_sys::Array>() else {
+        return;
+    };
     let nums = parts
         .get(0)
         .unchecked_into::<js_sys::Float64Array>()

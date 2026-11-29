@@ -67,12 +67,38 @@ pub fn from_js(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
     if value.is_undefined() {
         return Ok(None);
     }
-    let text = js_sys::JSON::stringify(value)
-        .map_err(|e| type_error(&format!("{what} cannot be converted to JSON: {e:?}")))?;
+    let text = stringify(value, what)?;
     match text.as_string() {
         Some(text) => parse_json(&text, what).map(Some),
         None => Ok(None),
     }
+}
+
+/// `JSON.stringify(value)`, its exception a `TypeError` that names `what`. The exception's
+/// message is read with [`message`]: formatting it with `Debug` would run its getters, and walk
+/// a circular array, with no `catch` (0.38 #25).
+fn stringify(value: &JsValue, what: &str) -> Result<JsValue, JsValue> {
+    js_sys::JSON::stringify(value)
+        .map(JsValue::from)
+        .map_err(|e| {
+            type_error(&format!(
+                "{what} cannot be converted to JSON: {}",
+                message(&e)
+            ))
+        })
+}
+
+/// The message of an exception: its `message`, read with `Reflect.get`, which catches a
+/// getter's exception (one thrown through Rust would skip the evaluation's destructors), or the
+/// exception itself when it is a string; otherwise "an exception".
+pub fn message(e: &JsValue) -> String {
+    let message = match e.is_object() {
+        true => js_sys::Reflect::get(e, &JsValue::from_str("message"))
+            .ok()
+            .and_then(|m| m.as_string()),
+        false => e.as_string(),
+    };
+    message.unwrap_or_else(|| "an exception".into())
 }
 
 /// Converts a JS value to a jlens document, through `JSON.stringify` and a parse straight into
@@ -81,18 +107,162 @@ pub fn document(value: &JsValue, what: &str) -> Result<Option<jlens_core::Docume
     if value.is_undefined() {
         return Ok(None);
     }
-    let text = js_sys::JSON::stringify(value)
-        .map_err(|e| type_error(&format!("{what} cannot be converted to JSON: {e:?}")))?;
+    let text = stringify(value, what)?;
     match text.as_string() {
-        Some(text) => jlens_core::Document::parse(&text)
+        Some(text) => well_formed(&text, jlens_core::Document::parse)
             .map(Some)
             .map_err(|e| type_error(&format!("{what} is not valid JSON: {e}"))),
         None => Ok(None),
     }
 }
 
+/// Parses the JSON text of a JavaScript value as the input is read: arrays and objects nested
+/// up to 1,000 levels (`serde_json` alone stops at 128), and a lone surrogate U+FFFD.
 pub fn parse_json(text: &str, what: &str) -> Result<Value, JsValue> {
-    serde_json::from_str(text).map_err(|e| type_error(&format!("{what} is not valid JSON: {e}")))
+    well_formed(text, |text| {
+        let mut deserializer = serde_json::Deserializer::from_str(text);
+        deserializer.disable_recursion_limit();
+        let value = serde::de::DeserializeSeed::deserialize(Deep(0), &mut deserializer)?;
+        deserializer.end()?;
+        Ok(value)
+    })
+    .map_err(|e| type_error(&format!("{what} is not valid JSON: {e}")))
+}
+
+/// `parse(text)`, or, when that fails and `text` escapes a lone surrogate (as `JSON.stringify`
+/// writes one), `parse` of the text with each lone surrogate U+FFFD, as the input reads it.
+/// Valid text pays nothing more.
+fn well_formed<T>(
+    text: &str,
+    parse: impl Fn(&str) -> serde_json::Result<T>,
+) -> serde_json::Result<T> {
+    parse(text).or_else(|e| match replace_lone_surrogates(text) {
+        Some(text) => parse(&text),
+        None => Err(e),
+    })
+}
+
+/// JSON text with each escape of a lone surrogate (`\ud800`, not part of a pair) replaced with
+/// `�`; `None` when it has none.
+fn replace_lone_surrogates(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let unit = |at: usize| -> Option<u16> {
+        let escape = bytes.get(at..at + 6)?;
+        if escape[0] != b'\\' || escape[1] != b'u' {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(&escape[2..]).ok()?, 16).ok()
+    };
+    let (mut out, mut copied, mut string, mut i) = (String::new(), 0, false, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => string = !string,
+            b'\\' if string => {
+                if let Some(u) = unit(i) {
+                    let paired = (0xD800..0xDC00).contains(&u)
+                        && unit(i + 6).is_some_and(|low| (0xDC00..0xE000).contains(&low));
+                    if paired {
+                        i += 12;
+                        continue;
+                    }
+                    if (0xD800..0xE000).contains(&u) {
+                        out.push_str(&text[copied..i]);
+                        out.push_str("\\ufffd");
+                        copied = i + 6;
+                    }
+                    i += 6;
+                    continue;
+                }
+                // Any other escape is two bytes: `\"` does not end the string.
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (copied > 0).then(|| out + &text[copied..])
+}
+
+/// Deserializes a `serde_json::Value` at depth `.0`: an array or object nested more than 1,000
+/// levels deep fails, as in `Document::parse`, and so does one for which the stack is too small
+/// (WebAssembly's cannot grow).
+struct Deep(usize);
+
+impl Deep {
+    fn deeper<E: serde::de::Error>(&self) -> Result<usize, E> {
+        if self.0 >= 1_000 {
+            return Err(E::custom("a value is nested more than 1000 levels deep"));
+        }
+        if jlens_core::stack::exhausted() {
+            return Err(E::custom(
+                "the stack is too small for a value nested so deeply",
+            ));
+        }
+        Ok(self.0 + 1)
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for Deep {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Deep {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(Value::from(n))
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(Value::from(n))
+    }
+
+    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+        Ok(Value::String(s.to_owned()))
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Value, E> {
+        Ok(Value::String(s))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let depth = self.deeper()?;
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element_seed(Deep(depth))? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let depth = self.deeper()?;
+        let mut fields = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(Deep(depth))?;
+            fields.insert(key, value);
+        }
+        Ok(Value::Object(fields))
+    }
 }
 
 /// Converts JSON to a JS value, through `JSON.parse`. Numbers are formatted the way
@@ -158,15 +328,22 @@ let nowText = "";
 let set = 0;
 
 // Writes the tag and number of option `i` into `read`. The tag is 0 for undefined or null, 1 for
-// a number, 2 for a Date (its time, NaN when invalid), 3 for a string (`now` only, kept for
-// jlensNow) and 4 for anything else.
+// a number, 2 for a Date (`now` only: its time, NaN when invalid), 3 for a string (`now` only,
+// kept for jlensNow) and 4 for anything else. No code of the caller runs here: a Date is told
+// by `getTime`, which throws for anything else, not by `Object.prototype.toString`, which reads
+// `Symbol.toStringTag` (a getter there could evaluate, and write the options of its call).
 function put(i, v) {
   let tag = 4;
   let n = 0;
   if (v === undefined || v === null) tag = 0;
   else if (typeof v === "number") (tag = 1), (n = v);
-  else if (typeof v === "string" && i === 6) (tag = 3), (nowText = v);
-  else if (Object.prototype.toString.call(v) === "[object Date]") (tag = 2), (n = Date.prototype.getTime.call(v));
+  else if (i === 6 && typeof v === "string") (tag = 3), (nowText = v);
+  else if (i === 6 && typeof v === "object") {
+    try {
+      n = Date.prototype.getTime.call(v);
+      tag = 2;
+    } catch {}
+  }
   read[2 * i] = tag;
   read[2 * i + 1] = n;
   if (tag !== 0) set = 1;
@@ -315,16 +492,20 @@ pub fn options(options: Option<&JsValue>) -> Result<Options, JsValue> {
     Ok(out)
 }
 
-/// An integer number of milliseconds since the epoch, or `None` (an invalid `Date` is `NaN`).
+/// The milliseconds of a JavaScript date, from `-8.64e15` to `8.64e15`, as in Java.
+const MAX_NOW: i64 = 8_640_000_000_000_000;
+
+/// An integer number of milliseconds since the epoch within [`MAX_NOW`] of it, or `None` (an
+/// invalid `Date` is `NaN`).
 fn millis(ms: f64) -> Option<i64> {
-    (ms.fract() == 0.0 && ms.abs() < i64::MAX as f64).then_some(ms as i64)
+    (ms.fract() == 0.0 && ms.abs() <= MAX_NOW as f64).then_some(ms as i64)
 }
 
 /// The milliseconds of an ISO 8601 timestamp.
 fn timestamp(text: &str) -> Option<i64> {
     TO_MILLIS.with(
         |expr| match expr.evaluate(None, &Bindings::new().var("t", text)) {
-            Ok(Some(Value::Number(n))) => n.as_f64().map(|f| f as i64),
+            Ok(Some(Value::Number(n))) => n.as_f64().and_then(millis),
             _ => None,
         },
     )

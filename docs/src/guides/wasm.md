@@ -188,11 +188,13 @@ expr.free();                                 // release it (or let the garbage c
   result, `Date` objects become strings, and functions and `undefined` fields are dropped. See
   [how the input is read](#how-the-input-is-read).
 - **`bindings`** is an object of variables and functions: `{limit: 10}` makes `$limit`
-  available, and a function becomes a [host function](#host-functions).
+  available, and a function becomes a [host function](#host-functions). A variable, like a
+  host function's result, is read through `JSON.stringify` as the input is: arrays and objects
+  nested up to 1,000 levels, and a lone surrogate as U+FFFD.
 - **`options`** sets the [limits](#limits-and-memory) (`timeout`, `maxDepth`, `maxSteps`,
   `maxStringLength`, `maxArrayLength`, `maxResultSize`), and the clock and seed that make an
   evaluation reproducible: `now` fixes `$now()` and `$millis()` (milliseconds since the epoch,
-  a `Date` or an ISO 8601 timestamp), and `seed` fixes `$random()` and `$shuffle()`. The
+  a `Date` or an ISO 8601 timestamp, within 8.64e15 ms of 1970 as a JavaScript date), and `seed` fixes `$random()` and `$shuffle()`. The
   options are read from the object, unlike the input: each once, as a property, so a getter
   or an inherited option works, and `toJSON` is not called. `undefined` and `null` mean the
   default; a number must be finite, so `NaN` or `Infinity` throws a `TypeError`, as an invalid

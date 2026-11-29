@@ -682,6 +682,86 @@ export const cases = [
     throws(() => new j.Expression("$sum([1..1000])").evaluate(null, null, options), (e) => equal(e.code, "U1006"));
   }],
 
+  ["a Date is told for now alone, without reading Symbol.toStringTag (0.38 #25)", (j) => {
+    const type = (what) => (e) => ok(e instanceof TypeError && e.message.includes(what), e.message);
+    // A getter of the tag that evaluated erased the limits written before it.
+    const date = new Date(0);
+    Object.defineProperty(date, Symbol.toStringTag, {
+      get() { new j.Expression("1").evaluate(null, null, {}); return "Date"; },
+    });
+    const sum = new j.Expression("$sum([1..1000])");
+    throws(() => sum.evaluate(null, null, { maxSteps: 5, now: date }), (e) => equal(e.code, "U1006"));
+    // Only `now` takes a Date, and an object tagged "Date" is none (V8's TypeError came through).
+    const one = new j.Expression("1");
+    throws(() => one.evaluate(null, null, { timeout: { [Symbol.toStringTag]: "Date" } }), type("timeout"));
+    throws(() => one.evaluate(null, null, { timeout: new Date(5) }), type("timeout"));
+    throws(() => one.evaluate(null, null, { now: { [Symbol.toStringTag]: "Date" } }), type("now"));
+    const clock = new j.Expression("$millis()");
+    class Day extends Date {}
+    equal(clock.evaluate(null, null, { now: new Day(86400000) }), 86400000, "a subclass of Date");
+    // Within 8.64e15 ms of 1970, as a JavaScript date, and as in Java.
+    for (const now of [8.64e15, -8.64e15]) {
+      equal(clock.evaluate(null, null, { now }), now, `${now}`);
+      throws(() => clock.evaluate(null, null, { now: now + Math.sign(now) }), type("now"));
+    }
+  }],
+
+  ["a value that fails to convert is described without running its getters (0.38 #25)", (j) => {
+    const type = (what) => (e) => ok(e instanceof TypeError && e.message.includes(what), e.message);
+    // Its message was formatted with Debug, which ran the getter, or walked the circular array,
+    // with no catch: the exception went through the module, leaving its frame for good.
+    class Opaque extends Error { get message() { throw new Error("message"); } }
+    const circular = [];
+    circular.push(circular);
+    const expr = new j.Expression("$x");
+    const host = new j.Expression("$f()");
+    for (const thrown of [new Opaque(), circular]) {
+      const value = { toJSON() { throw thrown; } };
+      throws(() => expr.evaluate(null, { x: value }), type("binding x"));
+      throws(() => host.evaluate(null, { f: () => value }), type("the result of $f"));
+      throws(() => expr.evaluateWithAudit(value), type("input"));
+      throws(() => new j.Document(value), type("the document"));
+    }
+    equal(host.evaluate(null, { f: () => 1 }), 1, "still usable");
+  }],
+
+  ["a level whose JSON.stringify gives no text is read value by value (0.38 #25)", (j) => {
+    // A getter of toJSON that gives a function the third time it is read, when JSON.stringify
+    // reads it, which then gives undefined: the text was indexed as an array, and threw.
+    const fields = {};
+    for (let i = 0; i < 17; i++) fields[`k${i}`] = i;
+    let reads = 0;
+    Object.defineProperty(fields, "toJSON", { get: () => (++reads === 3 ? () => undefined : undefined) });
+    equal(new j.Expression("$sum(*)").evaluate(fields), 136);
+    equal(reads, 3, "the reads of toJSON");
+  }],
+
+  ["bindings, host results and audits read 1,000 levels, and a lone surrogate as U+FFFD (0.38 #25)", (j) => {
+    const nested = (n) => {
+      let v = 1;
+      for (let i = 0; i < n; i++) v = [v];
+      return v;
+    };
+    const deep = nested(1000);
+    const expr = new j.Expression("$x");
+    const host = new j.Expression("$f()");
+    equal(expr.evaluate(null, { x: deep }), deep, "a binding");
+    equal(host.evaluate(null, { f: () => deep }), deep, "a host result");
+    equal(new j.Expression("$").evaluateWithAudit(deep).result, deep, "an audit");
+    equal(new j.Expression("$count($x)").evaluate(null, { x: nested(200) }), 1, "200 levels failed at 128");
+    throws(() => expr.evaluate(null, { x: nested(1001) }), (e) => ok(e instanceof TypeError, e.message));
+    // A lone surrogate is U+FFFD, as in the input; a pair, and an escaped backslash before a
+    // "u", stay as they are.
+    const text = ["\uD800", "a\uDC00b", "\uD800😀", "\\ud800", "\\\uD800"];
+    const fixed = ["�", "a�b", "�😀", "\\ud800", "\\�"];
+    equal(new j.Expression("$").evaluate(text), fixed, "the input");
+    equal(expr.evaluate(null, { x: text }), fixed, "a binding");
+    equal(host.evaluate(null, { f: () => text }), fixed, "a host result");
+    equal(new j.Expression("$").evaluateWithAudit(text).result, fixed, "an audit");
+    equal(new j.Expression("$").evaluateDocument(new j.Document(text)), fixed, "a document");
+    equal(new j.Expression("$keys($x)").evaluate(null, { x: { "\uDFFF": 1 } }), "�", "a key");
+  }],
+
   ["evaluateJson reads what a binding hiding a built-in reads (0.38 #8)", (j) => {
     const expr = new j.Expression("$count(a)");
     const bindings = { count: (x) => x.b };
