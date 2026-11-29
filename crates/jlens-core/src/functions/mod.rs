@@ -142,8 +142,8 @@ natives! {
         Value::Array(arr) => Value::Number(arr.len() as f64),
         _ => Value::Number(1.0),
     });
-    "max" "<a<n>:n>" ["array"] 1 Aggregation "Largest number in an array" => |_, a, _| extreme(&arg(&a, 0), f64::max);
-    "min" "<a<n>:n>" ["array"] 1 Aggregation "Smallest number in an array" => |_, a, _| extreme(&arg(&a, 0), f64::min);
+    "max" "<a<n>:n>" ["array"] 1 Aggregation "Largest number in an array" => |_, a, _| extreme(&arg(&a, 0), js_max);
+    "min" "<a<n>:n>" ["array"] 1 Aggregation "Smallest number in an array" => |_, a, _| extreme(&arg(&a, 0), js_min);
     "average" "<a<n>:n>" ["array"] 1 Aggregation "Mean of an array of numbers" => |_, a, _| {
         let items = arg(&a, 0);
         let Some(arr) = items.as_array().filter(|a| !a.items().is_empty()) else {
@@ -411,6 +411,28 @@ fn sum<'a>(items: &Value<'a>) -> Result<Value<'a>> {
         return Ok(Value::Undefined);
     };
     value::finite(a.items().iter().filter_map(Value::as_number).sum())
+}
+
+/// `Math.max` of two numbers: NaN when either is, and +0 above -0 (`f64::max` drops NaN).
+pub(crate) fn js_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a > b || (a == b && b.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// `Math.min` of two numbers: NaN when either is, and -0 below +0 (`f64::min` drops NaN).
+pub(crate) fn js_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a < b || (a == b && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
 }
 
 fn extreme<'a>(items: &Value<'a>, pick: fn(f64, f64) -> f64) -> Result<Value<'a>> {

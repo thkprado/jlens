@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::annotation::{self, Annotation, DocComment};
 use crate::ast::Span;
-use crate::error::{Diagnostic, Error, Result};
+use crate::error::{Diagnostic, Error, Result, utf16_offset};
 use crate::lexer::{Lexer, Lit, TokKind};
 use crate::signature::Signature;
 
@@ -863,8 +863,11 @@ impl<'a> Parser<'a> {
                         .detail("offset")
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0) as usize;
-                    let at = (sig_start + 1 + offset).min(self.src.len());
-                    let err = err.located(self.src, Span::new(sig_start, self.prev_end), at);
+                    // As jsonata-js: the end of `<` plus the UTF-16 offset in the signature's
+                    // tokens, put together without the white space between them.
+                    let into: usize = text.chars().take(offset).map(char::len_utf16).sum();
+                    let at = utf16_offset(self.src, sig_start + 1) + into;
+                    let err = err.at(Span::new(sig_start, self.prev_end), at);
                     return self.handle_error(err);
                 }
             }

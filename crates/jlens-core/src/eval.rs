@@ -2632,8 +2632,8 @@ impl<'a> Evaluator<'_, 'a> {
                 (Aggregate::Sum | Aggregate::Average, Some(total)) => {
                     Some(numbers.fold(total, |total, x| total + x))
                 }
-                (Aggregate::Max, _) => reduced.into_iter().chain(numbers).reduce(f64::max),
-                (Aggregate::Min, _) => reduced.into_iter().chain(numbers).reduce(f64::min),
+                (Aggregate::Max, _) => reduced.into_iter().chain(numbers).reduce(functions::js_max),
+                (Aggregate::Min, _) => reduced.into_iter().chain(numbers).reduce(functions::js_min),
                 (Aggregate::Count, _) => {
                     numbers.for_each(drop);
                     None

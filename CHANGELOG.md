@@ -174,6 +174,13 @@ All notable changes are recorded here. The format follows
 - VS Code: `/` and `<<` after `$in`, `obj.in`, a comment, a wildcard and `%` are division and
   less-than, `.<<…>>` and `./re/` open a template and a regular expression, and `obj.in` is a
   field; quotes and guillemets close inside a template's `{…}`, and a word ends at a guillemet.
+- As in jsonata-js: `$max` and `$min` give NaN for an array holding NaN (they skipped it);
+  `$replace` with a NaN limit replaces nothing; `$number` reads a hexadecimal, octal or binary
+  literal past 2^64 (it gave NaN), rounded to the nearest double, and one with white space
+  around it; `$toMillis` gives NaN for a time past 24:00, an offset of 24 hours or more, a
+  numeric offset or fractional seconds without a time, and a day number beyond the range of
+  dates (it gave a date); `S0401` and `S0402` after a character outside ASCII in a signature
+  are at the right position.
 
 ### Step counts
 

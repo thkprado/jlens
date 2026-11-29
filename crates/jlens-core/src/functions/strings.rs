@@ -535,7 +535,8 @@ pub(super) fn replace<'a>(
         return Err(Error::new("D3010").with("value", "").with("index", 2));
     }
     let limit = check_limit(&a, 3, "D3011", 4)?;
-    if limit.is_some_and(|l| l <= 0.0) {
+    // A NaN limit replaces nothing either: jsonata-js stops when `count < limit` is false.
+    if limit.is_some_and(|l| l.is_nan() || l <= 0.0) {
         return Ok(Value::String(s));
     }
     // A missing replacement removes what the pattern finds, whatever the pattern. jsonata-js

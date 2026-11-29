@@ -1425,6 +1425,15 @@ fn parse_iso8601(s: &str) -> Option<f64> {
         let digits: String = f.chars().chain(std::iter::repeat('0')).take(3).collect();
         digits.parse().unwrap_or(0.0)
     });
+    // As `Date.parse`: 24:00 is the only time in hour 24, an offset is under 24 hours, and a
+    // date without a time takes `Z` but no numeric offset. Nor does it take fractional seconds,
+    // which V8's fallback parser reads as a month or a day (compatibility.md).
+    if (h == 24.0 && (mi != 0.0 || sec != 0.0 || ms != 0.0))
+        || int(9, 0.0) > 23.0
+        || (group(4).is_none() && (group(8).is_some() || group(7).is_some()))
+    {
+        return Some(f64::NAN);
+    }
     let mut millis = days_from_civil(year as i64, month as i64, day as i64) as f64
         * MILLIS_IN_A_DAY
         + h * 3_600_000.0
@@ -2016,7 +2025,13 @@ fn parse_datetime(timestamp: &str, picture: &str, now: f64) -> Result<Option<f64
     let mut day = get('D');
     if date_b {
         let first = date_utc(get('Y'), 0.0, 1.0, 0.0, 0.0, 0.0, 0.0);
-        let derived = fields(first + (get('d') - 1.0) * MILLIS_IN_A_DAY);
+        let at = first + (get('d') - 1.0) * MILLIS_IN_A_DAY;
+        // A day beyond JavaScript's range is an invalid `Date` in jsonata-js, whose month and
+        // day are NaN, and so is the result.
+        if at.is_nan() || at.abs() > MAX_MILLIS {
+            return Ok(Some(f64::NAN));
+        }
+        let derived = fields(at);
         month = derived.month as f64;
         day = derived.day as f64;
     }

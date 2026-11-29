@@ -2347,6 +2347,127 @@ fn a_transform_updates_with_an_object_alone() {
     );
 }
 
+/// Five small differences from jsonata-js 2.3.0, each checked there (0.38 #16).
+#[test]
+fn small_differences_from_jsonata_js() {
+    let is_nan = |expr: &str| eval(&format!("($x := {expr}; $x != $x)"), json!(null));
+    // `Math.max` and `Math.min` give NaN when an item is NaN; `f64::max` dropped it.
+    for expr in [
+        "$max([1, 0 / 0])",
+        "$max([0 / 0, 1])",
+        "$min([1, 0 / 0])",
+        "$min([0 / 0, 1])",
+        "$max(xs)",
+    ] {
+        let source = expr.replace("xs", "[1, 2, 3].($ = 2 ? 0 / 0 : $)");
+        assert_eq!(is_nan(&source), Some(json!(true)), "{expr}");
+    }
+    assert_eq!(eval("$max([1, 3, 2])", json!(null)), Some(json!(3)));
+    assert_eq!(eval("$min(n)", json!({"n": [3, -1, 2]})), Some(json!(-1)));
+    // A NaN limit replaces nothing: `count < limit` is false.
+    for expr in [
+        "$replace('aaa', 'a', 'b', 0 / 0)",
+        "$replace('aaa', /a/, 'b', 0 / 0)",
+        "$replace('aaa', /a/, function($m) {'b'}, 0 / 0)",
+    ] {
+        assert_eq!(eval(expr, json!(null)), Some(json!("aaa")), "{expr}");
+    }
+    assert_eq!(
+        eval("$replace('aaa', 'a', 'b', 1.5)", json!(null)),
+        Some(json!("bba"))
+    );
+    // `Number` rounds a radix literal of any length to the nearest double, and trims white
+    // space and line terminators (U+FEFF is one, U+0085 is not).
+    for (expr, expected) in [
+        (
+            "$number('0x10000000000000000')",
+            json!(18_446_744_073_709_551_616.0),
+        ),
+        (
+            "$number('0x1FFFFFFFFFFFFFFFFF')",
+            json!(590_295_810_358_705_651_712.0),
+        ),
+        (
+            "$number('0o7777777777777777777777777')",
+            json!(3.777_893_186_295_716e22),
+        ),
+        (
+            "$number('0b' & $pad('', 70, '1'))",
+            json!(1.180_591_620_717_411_3e21),
+        ),
+        // Ties to even: 2^53 + 1 rounds down, 2^53 + 3 up.
+        (
+            "$number('0x20000000000001')",
+            json!(9_007_199_254_740_992.0),
+        ),
+        (
+            "$number('0x20000000000003')",
+            json!(9_007_199_254_740_996.0),
+        ),
+        // 2^69 + 2^16 is a tie, kept even; a set bit past the 64th breaks it upwards.
+        (
+            "$number('0x200000000000010000')",
+            json!(590_295_810_358_705_651_712.0),
+        ),
+        (
+            "$number('0x200000000000010001')",
+            json!(590_295_810_358_705_782_784.0),
+        ),
+        ("$number('0x000000000000000000001F')", json!(31)),
+        ("$number('0x10 ')", json!(16)),
+        ("$number(' 0b11')", json!(3)),
+        ("$number('0o17\\t')", json!(15)),
+        ("$number('0x10\\u00a0\\u2028\\ufeff')", json!(16)),
+    ] {
+        assert_eq!(eval(expr, json!(null)), Some(expected), "{expr}");
+    }
+    for expr in ["$number('0x10\\u0085')", "$number('0x1g')"] {
+        assert_eq!(is_nan(expr), Some(json!(true)), "{expr}");
+    }
+    assert_eq!(
+        eval("$number('0x' & $pad('', 300, 'F')) > 1e308", json!(null)),
+        Some(json!(true))
+    );
+    // `Date.parse` rejects a time past 24:00, an offset of 24 hours or more, and a numeric
+    // offset or fractional seconds without a time; and a day number beyond JavaScript's range
+    // is an invalid date.
+    for expr in [
+        "$toMillis('2020-01-01T24:01:00Z')",
+        "$toMillis('2020-01-01T24:00:01Z')",
+        "$toMillis('2020-01-01T24:00:00.001Z')",
+        "$toMillis('2020-01-01T10:00:00+25:00')",
+        "$toMillis('2020-01-01T10:00:00+24:00')",
+        "$toMillis('2020-01-01+01:00')",
+        "$toMillis('2020-01-01-05:00')",
+        "$toMillis('2020-01+01:00')",
+        "$toMillis('2020-01-01.5')",
+        "$toMillis('2024-99999999999999999999', '[Y0001]-[d1]')",
+        "$toMillis('2024-999999999', '[Y0001]-[d1]')",
+    ] {
+        assert_eq!(is_nan(expr), Some(json!(true)), "{expr}");
+    }
+    for (expr, millis) in [
+        ("$toMillis('2020-01-01T24:00:00Z')", 1_577_923_200_000_u64),
+        ("$toMillis('2020-01-01T24:00:00.0001Z')", 1_577_923_200_000),
+        ("$toMillis('2020-01-01T10:00:00+2359')", 1_577_786_460_000),
+        ("$toMillis('2020-01-01Z')", 1_577_836_800_000),
+        ("$toMillis('2021-400', '[Y]-[d]')", 1_612_396_800_000),
+    ] {
+        assert_eq!(eval(expr, json!(null)), Some(json!(millis)), "{expr}");
+    }
+    // `S0401` and `S0402` are at the end of `<` plus the UTF-16 offset in the signature.
+    for (source, code, position) in [
+        ("function($x)<ééé<n>>{$x}", "S0401", 17),
+        ("function($x)<ééé(n<n>)>{$x}", "S0402", 17),
+        ("function($x)<😀<n>>{$x}", "S0401", 16),
+        ("'é' & function($x)<n<s>>{$x}", "S0401", 21),
+    ] {
+        let err = Expression::compile(source).unwrap_err();
+        assert_eq!(err.code(), code, "{source}");
+        assert_eq!(err.position(), Some(position), "{source}");
+    }
+}
+
 #[test]
 fn missing_arguments_behave_as_in_javascript() {
     // Found by `cargo xtask differential`. jsonata-js computes `Math.pow(1, undefined)`, which is

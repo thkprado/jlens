@@ -95,13 +95,66 @@ fn radix_literal(s: &str) -> Option<f64> {
     if !(hex || oct || bin) {
         return None;
     }
+    // `Number` trims JavaScript white space and line terminators first.
+    let s = s.trim_matches(is_js_space);
     let (radix, digits) = match s.get(..2).map(str::to_ascii_lowercase).as_deref() {
         Some("0x") => (16, &s[2..]),
         Some("0o") => (8, &s[2..]),
         Some("0b") => (2, &s[2..]),
         _ => return Some(f64::NAN),
     };
-    Some(u64::from_str_radix(digits, radix).map_or(f64::NAN, |v| v as f64))
+    Some(radix_value(digits, radix))
+}
+
+/// `StrWhiteSpaceChar` of ECMAScript: `WhiteSpace` and `LineTerminator`. Unlike
+/// `char::is_whitespace`, it holds U+FEFF and not U+0085.
+fn is_js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+/// The digits of a literal in radix 2, 8 or 16, rounded to the nearest double (ties to even)
+/// as V8 does, however many there are: NaN for a digit outside the radix, infinity past
+/// `f64::MAX`.
+fn radix_value(digits: &str, radix: u32) -> f64 {
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return f64::NAN;
+    }
+    let width = radix.trailing_zeros();
+    let bits = digits
+        .chars()
+        .filter_map(|c| c.to_digit(radix))
+        .flat_map(|d| (0..width).rev().map(move |k| (d >> k) & 1 == 1))
+        .skip_while(|&bit| !bit);
+    // The first 64 significant bits, whether any later bit is set, and how many there are.
+    let (mut high, mut sticky, mut count) = (0u64, false, 0usize);
+    for bit in bits {
+        if count < 64 {
+            high = high << 1 | u64::from(bit);
+        } else {
+            sticky |= bit;
+        }
+        count += 1;
+    }
+    if count <= 64 {
+        return high as f64;
+    }
+    if count > 1024 {
+        return f64::INFINITY;
+    }
+    // 64 bits hold the 53 kept and the rounding bit; a set lowest bit stands for the dropped
+    // ones, so the conversion rounds as the exact value would. The scale is a power of two.
+    let scale = f64::from_bits(((count - 64 + 1023) as u64) << 52);
+    (high | u64::from(sticky)) as f64 * scale
 }
 
 /// `Math.round`: the nearest integer, halves rounding towards +∞.
