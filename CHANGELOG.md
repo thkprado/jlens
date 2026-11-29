@@ -59,6 +59,14 @@ All notable changes are recorded here. The format follows
 - A binding in the predicate or group-by of a block or a lambda binds in the frame around it,
   as in jsonata-js: `($x := 1; ((1)[$x := 2]); $x)` gave 2, and is 1, as the parentheses
   around `(1)[$x := 2]` are a block with a frame of its own.
+- `Document::from_serialize` counts a tuple or struct variant as the two levels it makes
+  (`{"V": [...]}`) and bytes as an array, so a value nests at most 1,000 levels deep, as
+  `Document::new` reads it: 2,000 levels of variants passed. On WebAssembly it stops before the
+  stack runs out, as `Document::new` does.
+- A field over an array, `$lookup` and `$spread` stop at `max_array_length` as they append,
+  where they stopped after the whole result was built, or at the step limit or the timeout: an
+  array that holds one object many times gives far more items than it holds. Writing a result
+  reserves no more fields for an object than the size limit leaves room for.
 
 ### Step counts
 

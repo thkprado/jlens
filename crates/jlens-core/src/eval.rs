@@ -1049,6 +1049,11 @@ impl<'a> Evaluator<'_, 'a> {
         self.limits.max_string_length
     }
 
+    /// The size limit of a built array, in items.
+    pub(crate) fn max_array_length(&self) -> usize {
+        self.limits.max_array_length
+    }
+
     /// Fails with `U1001` when an array of `len` items would exceed the size limit.
     pub(crate) fn check_array(&self, len: usize) -> Result<()> {
         let limit = self.limits.max_array_length;
@@ -1158,7 +1163,12 @@ impl<'a> Evaluator<'_, 'a> {
             NodeKind::Array { items } => self.array_constructor(expr, items, input, env)?,
             NodeKind::Object { pairs } => self.group(pairs, expr, input.clone(), env)?,
             NodeKind::Name { name } => match input {
-                Value::Array(_) => functions::lookup(input, name, &mut self.visits())?,
+                Value::Array(_) => functions::lookup(
+                    input,
+                    name,
+                    self.limits.max_array_length,
+                    &mut self.visits(),
+                )?,
                 other => functions::field(other, name),
             },
             NodeKind::String { value } => Value::string(self.literal(expr, value)),
@@ -3427,7 +3437,7 @@ fn range<'a>(lhs: &Value<'a>, rhs: &Value<'a>, max: usize) -> Result<Value<'a>> 
 }
 
 /// The error of an array that would exceed the size limit of `limit` items.
-fn array_too_long(limit: usize) -> Error {
+pub(crate) fn array_too_long(limit: usize) -> Error {
     Error::new("U1001").with(
         "message",
         format!("An array would exceed the size limit of {limit} items"),

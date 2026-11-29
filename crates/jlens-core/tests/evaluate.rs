@@ -1649,6 +1649,14 @@ fn the_result_size_cap_counts_shared_values() {
     ] {
         assert_eq!(code(&huge, &caps).as_deref(), Some("U1001"), "{huge}");
     }
+    // A field over arrays, `$lookup` and `$spread` stop at the size limit while they append, not
+    // at the step limit after appending far more: `$t` holds one object 2^20 times.
+    let double = "$d := function($x, $n) { $n = 0 ? $x : $d([[$x], [$x]], $n - 1) }";
+    let few = Options::new().max_array_length(10_000).max_steps(1_000);
+    for huge in ["$t.f", "$lookup($t, 'f')", "$spread($t)"] {
+        let huge = format!("({double}; $t := $d([{{'f': 1}}], 20); {huge})");
+        assert_eq!(code(&huge, &few).as_deref(), Some("U1001"), "{huge}");
+    }
     // A huge value that is not part of the result is fine, and an error that shows one leaves
     // it out.
     let inner = format!("({nest}; $d([1..1000], 30) ~> $type)");
@@ -1831,6 +1839,39 @@ fn documents_serialized_from_rust_match_serde_json() {
         deep = json!([deep]);
     }
     assert!(Document::from_serialize(&deep).is_err());
+    // A tuple or struct variant is two levels (`{"V": [...]}`, `{"V": {...}}`), and bytes an
+    // array: they count so.
+    #[derive(serde::Serialize)]
+    enum Nest {
+        Leaf,
+        Tuple(Box<Nest>, u8),
+        Struct { inner: Box<Nest> },
+    }
+    let nest = |levels: usize, wrap: fn(Box<Nest>) -> Nest| {
+        (0..levels).fold(Nest::Leaf, |inner, _| wrap(Box::new(inner)))
+    };
+    for wrap in [
+        (|inner| Nest::Tuple(inner, 0)) as fn(Box<Nest>) -> Nest,
+        |inner| Nest::Struct { inner },
+    ] {
+        assert!(Document::from_serialize(&nest(500, wrap)).is_ok());
+        assert!(Document::from_serialize(&nest(501, wrap)).is_err());
+    }
+    /// Arrays nested `.0` levels deep around bytes.
+    struct Bytes(usize);
+    impl serde::Serialize for Bytes {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            if self.0 == 0 {
+                return s.serialize_bytes(&[1, 2]);
+            }
+            let mut seq = s.serialize_seq(Some(1))?;
+            seq.serialize_element(&Bytes(self.0 - 1))?;
+            seq.end()
+        }
+    }
+    assert!(Document::from_serialize(&Bytes(999)).is_ok());
+    assert!(Document::from_serialize(&Bytes(1000)).is_err());
 
     mod erased {
         use jlens_core::Document;

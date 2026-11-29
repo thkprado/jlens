@@ -1580,7 +1580,7 @@ impl<'a> Value<'a> {
             Value::Object(o) => {
                 let o = o.borrow();
                 charge(budget, if o.is_empty() { 2 } else { 1 })?;
-                let mut out = builder.object(o.len());
+                let mut out = builder.object(fields_within(o.len(), *budget));
                 for (k, v) in o.iter() {
                     if let Some(value) = match v {
                         Value::Undefined | Value::Function(_) => None,
@@ -1909,7 +1909,7 @@ fn write_json_within<B: Builder>(
         }
         JsonValue::Object(fields) => {
             charge(budget, if fields.is_empty() { 2 } else { 1 })?;
-            let mut out = builder.object(fields.len());
+            let mut out = builder.object(fields_within(fields.len(), *budget));
             for (k, v) in fields {
                 charge(budget, k.len() + 4)?;
                 let v = nest(depth + 1, || {
@@ -1920,6 +1920,14 @@ fn write_json_within<B: Builder>(
             builder.end_object(out)
         }
     })
+}
+
+/// The room to reserve for an object of `len` fields written within `budget`: no more fields
+/// than the budget can pay for, at five bytes each at least (`"":1,`), so that a large object
+/// over a small limit fails before it reserves what it would not fill.
+#[inline]
+fn fields_within(len: usize, budget: usize) -> usize {
+    len.min(budget / 5)
 }
 
 /// Writes a number, or `null` for one that is not finite.
@@ -2647,6 +2655,38 @@ mod tests {
         let len = stringify(&v, false, usize::MAX).unwrap().len();
         assert_eq!(v.to_json_within(len).unwrap(), v.to_json());
         assert!(v.to_json_within(len - 1).is_err());
+    }
+
+    #[test]
+    fn objects_reserve_the_room_their_budget_allows() {
+        /// Keeps the largest room asked for an object.
+        struct Room(usize);
+        impl Builder for Room {
+            type Value = ();
+            type Array = ();
+            type Object = ();
+            fn null(&mut self) {}
+            fn bool(&mut self, _: bool) {}
+            fn number(&mut self, _: f64) {}
+            fn string(&mut self, _: &str) {}
+            fn array(&mut self, _: usize) {}
+            fn push(&mut self, _: &mut (), _: ()) {}
+            fn end_array(&mut self, _: ()) {}
+            fn object(&mut self, len: usize) {
+                self.0 = self.0.max(len);
+            }
+            fn insert(&mut self, _: &mut (), _: &str, _: ()) {}
+            fn end_object(&mut self, _: ()) {}
+        }
+        let mut map = Map::with_capacity(100_000);
+        for i in 0..100_000 {
+            map.insert(Rc::from(i.to_string()), Value::Number(1.0));
+        }
+        let object = Value::object(map);
+        let mut room = Room(0);
+        assert!(object.write_spending(&mut room, &mut 100, 0).is_err());
+        // Each field is at least five bytes (`"":1,`).
+        assert!(room.0 <= 20, "{} fields reserved", room.0);
     }
 
     #[test]

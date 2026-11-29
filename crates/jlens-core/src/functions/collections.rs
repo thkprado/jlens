@@ -221,10 +221,13 @@ pub(super) fn keys<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'
 }
 
 pub(super) fn spread<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
-    spread_value(&arg(&a, 0), &mut ev.visits())
+    spread_value(&arg(&a, 0), ev.max_array_length(), &mut ev.visits())
 }
 
-fn spread_value<'a>(v: &Value<'a>, visits: &mut Visits<'_>) -> R<'a> {
+/// `$spread` of `v`, whose result holds at most `max` items: an array that holds one object
+/// many times would spread to far more than it holds.
+fn spread_value<'a>(v: &Value<'a>, max: usize, visits: &mut Visits<'_>) -> R<'a> {
+    let too_long = || crate::eval::array_too_long(max);
     match v {
         // The items spread, those of nested arrays included. jsonata-js appends each item's
         // result to an empty sequence with `$append`, which makes it a plain array as soon as
@@ -234,12 +237,20 @@ fn spread_value<'a>(v: &Value<'a>, visits: &mut Visits<'_>) -> R<'a> {
             value::for_each_leaf(arr.items(), visits, |item, visits| {
                 match item {
                     Value::Object(o) => {
+                        if items.len() + o.borrow().len() > max {
+                            return Err(too_long());
+                        }
                         items.extend(field_objects(o));
                         // Each field built into an object is a visit too.
                         return visits.add(o.borrow().len());
                     }
                     Value::Undefined => {}
-                    other => items.push(other.clone()),
+                    other => {
+                        if items.len() >= max {
+                            return Err(too_long());
+                        }
+                        items.push(other.clone())
+                    }
                 }
                 Ok(())
             })?;

@@ -42,13 +42,29 @@ pub(super) struct Serializer<'k> {
 }
 
 impl<'k> Serializer<'k> {
+    /// The level of the values of an array or object at `depth`, or the error of one nested
+    /// more than [`MAX_NESTING`] levels deep, as `Document::new` fails. On WebAssembly, whose
+    /// stack cannot grow, the error of a stack too small comes first.
     fn nested(depth: usize) -> Result<usize> {
         if depth >= MAX_NESTING {
             return Err(Error::custom(format!(
                 "a value is nested more than {MAX_NESTING} levels deep"
             )));
         }
+        if crate::stack::exhausted() {
+            return Err(Error::custom(
+                "the stack is too small for a value nested so deeply",
+            ));
+        }
         Ok(depth + 1)
+    }
+
+    /// The serializer of a variant's value, a level below the object `{variant: value}`.
+    fn in_variant(self) -> Result<Self> {
+        Ok(Serializer {
+            depth: Self::nested(self.depth)?,
+            keys: self.keys,
+        })
     }
 
     fn seq(self, len: usize) -> Result<Seq<'k>> {
@@ -155,6 +171,7 @@ impl<'k> ser::Serializer for Serializer<'k> {
     }
 
     fn serialize_bytes(self, v: &[u8]) -> Result<Value<'static>> {
+        Self::nested(self.depth)?;
         Ok(Value::array(
             v.iter().map(|&b| Value::Number(b.into())).collect(),
             0,
@@ -226,7 +243,7 @@ impl<'k> ser::Serializer for Serializer<'k> {
         len: usize,
     ) -> Result<Seq<'k>> {
         let variant = self.keys.get(variant);
-        let mut seq = self.seq(len)?;
+        let mut seq = self.in_variant()?.seq(len)?;
         seq.variant = Some(variant);
         Ok(seq)
     }
@@ -250,7 +267,7 @@ impl<'k> ser::Serializer for Serializer<'k> {
         len: usize,
     ) -> Result<Object<'k>> {
         let variant = self.keys.get(variant);
-        self.map(len, Some(variant))
+        self.in_variant()?.map(len, Some(variant))
     }
 
     fn collect_str<T: ?Sized + std::fmt::Display>(self, value: &T) -> Result<Value<'static>> {

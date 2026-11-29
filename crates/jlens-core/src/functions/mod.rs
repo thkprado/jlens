@@ -210,7 +210,8 @@ natives! {
     // Object
     "keys" "<x-:a<s>>" ["arg"] 1 Object "The keys of an object, or the union of keys of an array of objects" => c::keys;
     "lookup" "<x-s:x>" ["input", "key"] 2 Object "The value of a key in an object, or in each object of an array" => |ev, a, _| {
-        lookup(&arg(&a, 0), text(&a, 1).as_deref().unwrap_or_default(), &mut ev.visits())
+        let key = text(&a, 1);
+        lookup(&arg(&a, 0), key.as_deref().unwrap_or_default(), ev.max_array_length(), &mut ev.visits())
     };
     "spread" "<x-:a<o>>" ["arg"] 1 Object "Splits an object into an array of single-key objects" => c::spread;
     "merge" "<a<o>:o>" ["arg"] 1 Object "Merges an array of objects into one; later keys win" => c::merge;
@@ -325,10 +326,12 @@ fn any_true<'a>(items: &[Value<'a>], visits: &mut Visits<'_>) -> Result<bool> {
 }
 
 /// Looks up a field in an object, or in each object of an array (flattening one level), each
-/// item of the array and of the arrays nested in it a visit.
+/// item of the array and of the arrays nested in it a visit. The result holds at most `max`
+/// items: an array that holds one object many times would append far more than it holds.
 pub(crate) fn lookup<'a>(
     input: &Value<'a>,
     key: &str,
+    max: usize,
     visits: &mut Visits<'_>,
 ) -> Result<Value<'a>> {
     match input {
@@ -338,11 +341,19 @@ pub(crate) fn lookup<'a>(
                 match field(item, key) {
                     Value::Undefined => {}
                     Value::Array(inner) => {
+                        if out.len() + inner.len() > max {
+                            return Err(crate::eval::array_too_long(max));
+                        }
                         // Each item appended is a visit too.
                         out.extend(inner.items().iter().cloned());
                         return visits.add(inner.len());
                     }
-                    other => out.push(other),
+                    other => {
+                        if out.len() >= max {
+                            return Err(crate::eval::array_too_long(max));
+                        }
+                        out.push(other)
+                    }
                 }
                 Ok(())
             })?;
