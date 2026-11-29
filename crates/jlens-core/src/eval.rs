@@ -212,17 +212,31 @@ pub(crate) struct Frame<'a> {
 pub(crate) type Env<'a> = Rc<Frame<'a>>;
 
 impl<'a> Frame<'a> {
-    /// Whether dropping the frame may drop a value or a frame: when it holds an array, object or
-    /// function, held alone or twice by the frame, or a parent only it holds.
+    /// Whether dropping the frame may drop a value or a frame: when it holds alone an array,
+    /// object or function, or a parent, or holds two, which may be one held twice. A single
+    /// one held elsewhere too is freed, if ever, by the drop of what else holds it, which
+    /// counts its own depth: the root frame of most evaluations holds its input so.
     fn holds_any(&mut self) -> bool {
+        /// Whether `v` is held alone, or the second array, object or function of the frame.
+        fn frees(v: &Value<'_>, holders: &mut u32) -> bool {
+            if value::owned(v) {
+                return true;
+            }
+            *holders += u32::from(value::holder(v));
+            *holders > 1
+        }
+        let mut holders = 0;
         let vars = match self.vars.get_mut() {
             Vars::Empty => false,
-            Vars::Call(..) => true,
-            Vars::One(_, value) => value::holder(value),
-            Vars::Few(vars) => vars.iter().any(|(_, v)| value::holder(v)),
-            Vars::Many(vars) => vars.values().any(value::holder),
+            Vars::Call(function, values) => {
+                holders = 1;
+                Rc::strong_count(function) == 1 || values.iter().any(|v| frees(v, &mut holders))
+            }
+            Vars::One(_, value) => frees(value, &mut holders),
+            Vars::Few(vars) => vars.iter().any(|(_, v)| frees(v, &mut holders)),
+            Vars::Many(vars) => vars.values().any(|v| frees(v, &mut holders)),
         };
-        vars || value::holder(&self.input)
+        vars || frees(&self.input, &mut holders)
             || self
                 .parent
                 .as_ref()
