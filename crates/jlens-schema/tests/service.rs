@@ -2189,3 +2189,60 @@ fn value_requests_write_field_paths_as_names() {
     let request = svc.complete(text, text.len()).value_request.unwrap();
     assert_eq!(request.path.as_deref(), Some("`a.b`.`in`"));
 }
+
+/// The cases of the review of `62d38dc` in completion and signature help (roadmap 0.38 #26).
+#[test]
+fn word_operators_as_names_quoted_names_and_brackets_left_over() {
+    let svc = service();
+    let fields = |marked: &str| labels(&svc, marked, Some(CompletionKind::Field));
+    // `and`, `or` and `in` are names where no operand ends before them.
+    assert!(fields("obj.in / 2 + cust|").contains(&"customer".to_owned()));
+    assert!(fields("obj.and << 2 + cust|").contains(&"customer".to_owned()));
+    assert!(fields("(in / 2) + cust|").contains(&"customer".to_owned()));
+    assert_eq!(
+        labels(&svc, "obj.in |", Some(CompletionKind::Operator)),
+        ["and", "or", "in"]
+    );
+    assert!(labels(&svc, "obj and |", Some(CompletionKind::Operator)).is_empty());
+    // The name in backquotes and the literal stand apart from what is around them.
+    assert!(fields("«{customer.`na|»").contains(&"name".to_owned()));
+    assert!(fields("customer.`na|`and true").contains(&"name".to_owned()));
+    assert_eq!(
+        labels(&svc, "items.type in\"app|\"", Some(CompletionKind::Value)),
+        ["\"apparel\""]
+    );
+
+    let active = |marked: &str| {
+        let (text, offset) = cursor(marked);
+        svc.signature_help(&text, offset)
+            .map(|h| (h.name, h.active_param))
+    };
+    // A bracket that matches none closes nothing; one closes those left open inside it.
+    assert_eq!(
+        active("$substring(items[0]], |"),
+        Some(("$substring".to_owned(), 1))
+    );
+    assert_eq!(active("$substring([1, 2), |"), None);
+    assert_eq!(
+        active("$substring({'a': [1}, |"),
+        Some(("$substring".to_owned(), 1))
+    );
+    // Comments before the name and before its parenthesis.
+    assert_eq!(
+        active("customer.name ~> /* c */ $replace('a', |"),
+        Some(("$replace".to_owned(), 2))
+    );
+    assert_eq!(
+        active("$replace /* (c) */ ('a', |"),
+        Some(("$replace".to_owned(), 1))
+    );
+    assert_eq!(
+        active("'/*' & $length /* c */ (|"),
+        Some(("$length".to_owned(), 0))
+    );
+    // Closing brackets that match none, past a deep nesting, in linear time.
+    let text = format!("$substring({}{}, ", "[".repeat(50_000), "}".repeat(50_000));
+    let started = std::time::Instant::now();
+    assert!(svc.signature_help(&text, text.len()).is_none());
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}

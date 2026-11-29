@@ -10,7 +10,7 @@ use jlens_core::{Ast, Diagnostic, Severity, parse_recover_as_body};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::shape::{Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary};
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins};
@@ -489,19 +489,36 @@ enum Lexical {
 }
 
 fn lexical_state(text: &str, offset: usize) -> Lexical {
-    scan(text, offset, |_, _| {})
+    scan(text, offset, |_, _| {}, |_, _| {}).0
+}
+
+/// Whether an operand ends at `offset` in the code of `text`, as [`scan`] tells it: an
+/// operator is expected there.
+fn ends_operand(text: &str, offset: usize) -> bool {
+    matches!(
+        scan(text, offset, |_, _| {}, |_, _| {}),
+        (Lexical::Code, true)
+    )
 }
 
 /// Reads `text` up to `offset` as the lexer reads it, and gives the lexical situation at
 /// `offset`. `code` is given each operator character of the code before `offset`, with its
 /// position: outside strings, comments, backquoted names, regular expressions and the text of
 /// templates. The `{` that opens a template's expression is code, as the `}` that closes it is.
+/// `comment` is given where each comment closed before `offset` starts and ends.
 ///
 /// Whether `/` starts a regular expression and `<<` a template depends on whether an operand
 /// ends before them, which the lexer learns from the parser. The scan tells it from the token
 /// before: a name or a literal, a closing bracket or delimiter, a wildcard or a parent operator
-/// ends an operand; comments are skipped. The scan is linear in `offset`.
-fn scan(text: &str, offset: usize, mut code: impl FnMut(usize, u8)) -> Lexical {
+/// ends an operand; comments are skipped. `and`, `or` and `in` are names where no operand ends
+/// before them, as the parser reads them, and operators after one. The scan is linear in
+/// `offset`. With the situation, it answers whether an operand ends at `offset`.
+fn scan(
+    text: &str,
+    offset: usize,
+    mut code: impl FnMut(usize, u8),
+    mut comment: impl FnMut(usize, usize),
+) -> (Lexical, bool) {
     let bytes = text.as_bytes();
     let offset = offset.min(bytes.len());
     // The template strings open, innermost last: the closing delimiter, and the `{` not yet
@@ -554,7 +571,8 @@ fn scan(text: &str, offset: usize, mut code: impl FnMut(usize, u8)) -> Lexical {
                     i += 1;
                 }
                 if i >= offset {
-                    return Lexical::String(start, (i < bytes.len()).then_some(i + 1));
+                    let end = (i < bytes.len()).then_some(i + 1);
+                    return (Lexical::String(start, end), false);
                 }
                 i += 1;
                 operand = true;
@@ -566,12 +584,15 @@ fn scan(text: &str, offset: usize, mut code: impl FnMut(usize, u8)) -> Lexical {
                         i = close + 1;
                         operand = true;
                     }
-                    close => return Lexical::Backquote(start, close.map(|c| c + 1)),
+                    close => return (Lexical::Backquote(start, close.map(|c| c + 1)), false),
                 }
             }
             b'/' if rest.get(1) == Some(&b'*') => match text[i + 2..].find("*/") {
-                Some(end) if i + 2 + end + 2 <= offset => i += 2 + end + 2,
-                _ => return Lexical::Comment,
+                Some(end) if i + 2 + end + 2 <= offset => {
+                    comment(i, i + 2 + end + 2);
+                    i += 2 + end + 2;
+                }
+                _ => return (Lexical::Comment, false),
             },
             b'/' if !operand => {
                 // As the lexer's `scan_regex` reads it: up to a `/` outside brackets and not
@@ -602,14 +623,14 @@ fn scan(text: &str, offset: usize, mut code: impl FnMut(usize, u8)) -> Lexical {
                     j += 1;
                 }
                 let Some(close) = close else {
-                    return Lexical::Regex;
+                    return (Lexical::Regex, false);
                 };
                 let mut end = close + 1;
                 while matches!(bytes.get(end), Some(b'i' | b'm' | b'u' | b'v')) {
                     end += 1;
                 }
                 if close >= offset || (end > close + 1 && end >= offset) {
-                    return Lexical::Regex;
+                    return (Lexical::Regex, false);
                 }
                 i = end;
                 operand = true;
@@ -649,14 +670,14 @@ fn scan(text: &str, offset: usize, mut code: impl FnMut(usize, u8)) -> Lexical {
                 let len = text[i..]
                     .find(|c: char| !is_word_char(c))
                     .unwrap_or(text.len() - i);
-                operand = !matches!(&text[i..i + len], "and" | "or" | "in");
+                operand = !operand || !matches!(&text[i..i + len], "and" | "or" | "in");
                 i += len;
             }
         }
     }
     match templates.last() {
-        Some((_, 0)) => Lexical::TemplateText,
-        _ => Lexical::Code,
+        Some((_, 0)) => (Lexical::TemplateText, false),
+        _ => (Lexical::Code, operand),
     }
 }
 
@@ -1582,7 +1603,7 @@ impl LanguageService {
                 // Complete a value of the comparison the literal is the right-hand side of; the
                 // whole literal is replaced. The rest of an unclosed literal stays as it is.
                 let end = closed.unwrap_or(offset);
-                let modified = format!("{}{PLACEHOLDER} {}", &text[..start], &text[end..]);
+                let modified = format!("{} {PLACEHOLDER} {}", &text[..start], &text[end..]);
                 let probe = self.probe(&modified, false);
                 let quote = if text[start..].starts_with('\'') {
                     '\''
@@ -1608,7 +1629,7 @@ impl LanguageService {
                 // too.
                 let end = closed.unwrap_or(offset);
                 let prefix = &text[start + 1..offset];
-                let modified = format!("{}{PLACEHOLDER}{}", &text[..start], &text[end..]);
+                let modified = format!("{} {PLACEHOLDER} {}", &text[..start], &text[end..]);
                 let probe = self.probe(&modified, false);
                 let mut items = self.field_items(probe.ctx.as_ref(), prefix);
                 for item in &mut items {
@@ -1653,11 +1674,15 @@ impl LanguageService {
             .chars()
             .rev()
             .collect();
+        // `and`, `or` and `in` are operators where an operand ends before them, and names
+        // elsewhere (`obj.in`).
+        let keyword = matches!(previous_word.as_str(), "and" | "or" | "in")
+            && ends_operand(text, before.len() - previous_word.len());
         let operator_position = !prefix.starts_with('$')
             && before.len() < start
             && previous.is_some_and(|c| is_word_char(c) || ")]}\"'`".contains(c))
             && !before.ends_with('$')
-            && !matches!(previous_word.as_str(), "and" | "or" | "in");
+            && !keyword;
         if operator_position && !after_dot {
             let ops = [
                 ("and", "Both conditions hold"),
@@ -2221,10 +2246,30 @@ impl LanguageService {
         // The brackets open at `offset`, innermost last: each with where it is and the commas
         // read inside it. The braces of a template's expression count as those of an object.
         let mut open: Vec<(u8, usize, usize)> = Vec::new();
-        scan(text, offset, |i, c| match c {
-            b'(' | b'[' | b'{' => open.push((c, i, 0)),
-            b')' | b']' | b'}' => {
-                open.pop();
+        // How many of each kind are open, so that a closing bracket that matches none is
+        // passed over at once.
+        let mut counts = [0_usize; 3];
+        let kind = |c: u8| match c {
+            b'(' | b')' => 0,
+            b'[' | b']' => 1,
+            _ => 2,
+        };
+        // Where each comment starts, by where it ends.
+        let mut comments: HashMap<usize, usize> = HashMap::new();
+        let code = |i, c| match c {
+            b'(' | b'[' | b'{' => {
+                open.push((c, i, 0));
+                counts[kind(c)] += 1;
+            }
+            // A bracket closes the one it matches, and those left open inside it; one that
+            // matches none closes nothing.
+            b')' | b']' | b'}' if counts[kind(c)] > 0 => {
+                while let Some((o, _, _)) = open.pop() {
+                    counts[kind(o)] -= 1;
+                    if kind(o) == kind(c) {
+                        break;
+                    }
+                }
             }
             b',' => {
                 if let Some((_, _, commas)) = open.last_mut() {
@@ -2232,11 +2277,22 @@ impl LanguageService {
                 }
             }
             _ => {}
+        };
+        scan(text, offset, code, |start, end| {
+            comments.insert(end, start);
         });
         let &(b'(', i, commas) = open.last()? else {
             return None;
         };
-        let name_end = text[..i].trim_end().len();
+        // The end of the code before `at`, past spaces and comments.
+        let code_end = |mut at: usize| loop {
+            at = text[..at].trim_end().len();
+            match comments.get(&at) {
+                Some(&start) => at = start,
+                None => break at,
+            }
+        };
+        let name_end = code_end(i);
         let name_start = text[..name_end]
             .char_indices()
             .rev()
@@ -2246,7 +2302,7 @@ impl LanguageService {
         let name = text[name_start..name_end].strip_prefix('$')?;
         let f = self.function(name)?;
         // `~>` passes its left-hand side as the first argument.
-        let chained = text[..name_start].trim_end().ends_with("~>");
+        let chained = text[..code_end(name_start)].ends_with("~>");
         Some(SignatureHelp {
             name: format!("${name}"),
             signature: f.signature,
