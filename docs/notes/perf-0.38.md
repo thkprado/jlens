@@ -99,6 +99,15 @@ Plain, that left `recursion` at +2.5% and +1.7% and `filter + aggregate` at +2.2
 over items` -0.5% and -2.9% (the faster field read of the aggregate's fast path). `recursion`
 never reaches a walk; its one change is a fat pointer passed to `boolean` per condition.
 
+## #22: the size limits while appending
+
+A field over an array compares its result's length with `max_array_length` at each item it
+appends, and writing a result divides the budget left once per object (`fields_within`). On the
+M1, `cargo xtask ab 3c29280 f6333f1`, 10 rounds, `evaluate` and `document` modes, with Spotlight
+indexing (`mds_stores` at 50%): every case within ±1.7% in both, `names over items` +0.3% and
+-0.4%, `path` +1.7% and -2.8% (opposite signs, so no aligned run). M1
+`~/workspaces/logs/ab-038-22-*.log`.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
