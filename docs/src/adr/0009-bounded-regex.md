@@ -99,7 +99,13 @@ Choices to make:
      parser (256 levels), which turns a pattern that overflowed the stack into a syntax error.
    - It keeps the upstream licences (MIT or Apache-2.0) and says in its README that it is a
      fork, of which version, and why.
-   - jlens builds it with `regress`'s `prohibit-unsafe` feature, so that no `unsafe` path runs.
+   - jlens builds it with `regress`'s `prohibit-unsafe` and `index-positions` features, so that
+     no `unsafe` path runs. `prohibit-unsafe` alone left two (0.38 #10): `uppercase` read its
+     table unchecked, its `cfg!` inverted, which `regress` fixed upstream (`b1f6521`), and a
+     position was a pointer whose arithmetic is `unsafe`, which `index-positions` makes an index.
+     Measured on the M1: through jlens, `regex` and `regex over a long text` level or up to 1 %
+     faster; in the engine's own benchmark, 2.8 % slower over its 20 cases without an
+     interrupt, `captures` 15 % (`docs/notes/perf-0.38.md`).
      The workspace lint `unsafe_code = "forbid"` does not apply to it, because the upstream code
      keeps its `unsafe` blocks behind `cfg!` checks.
    - The same API is proposed upstream as an issue and a pull request at

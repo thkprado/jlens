@@ -133,7 +133,9 @@ All notable changes are recorded here. The format follows
   counts a name given to several groups once, as the iterator returns it; with the `utf16`
   feature, a literal is searched for by its first 16 code units, in time linear in the text.
   It takes `regress`'s commit `b1f6521`, which reads the table of upper cases with a check under
-  `prohibit-unsafe`, the feature jlens builds it with.
+  `prohibit-unsafe`, the feature jlens builds it with. jlens now builds it with
+  `index-positions` too, so that no `unsafe` code runs: positions were pointers, whose
+  arithmetic is `unsafe` (ADR 0009).
 
 ### Step counts
 

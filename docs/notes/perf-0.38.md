@@ -135,6 +135,51 @@ of its package, medians: every case within ±1% in `evaluate`, `evaluateJson` an
 printed decimal), jsonata-js, the control, within 1.9%. The `.wasm` grew 1.4 KB (685 KiB
 gzipped either way). M1 `~/workspaces/logs/038-08/` (`m038-08.sh`).
 
+## #10: `jlens-regress` 0.35.3 and positions by index
+
+On the M1, `jlens-regress`'s engine benchmark built aligned with jlens's features
+(`--no-default-features --features std,prohibit-unsafe`), each variant and mode in a target
+directory of its own, the median of three rounds alternated (`a b c`, `c b a`, `a b c`): `a` is
+`45628fb`, before #10; `b` is `46a3b29`, with #10's fixes (a loop of one character and a
+backreference charge their code units, `Poll::charge`); `c` is `b` with `index-positions`.
+
+| | `b` against `a`, no interrupt | with one | `c` against `b`, no interrupt | with one |
+|---|---:|---:|---:|---:|
+| geometric mean of the 20 cases | 0.0% | -0.6% | +2.8% | +0.9% |
+| `captures` (`user=(\w+) id=(\d+)`) | +0.4% | -2.1% | +14.8% | +12.4% |
+| `lookbehind` (`(?<=the )\w+`) | +1.2% | +2.8% | +7.8% | -1.6% |
+| `alternation of words` | +0.1% | +1.6% | +5.9% | +0.1% |
+| `Unicode text` (`\S+`) | -0.1% | -0.7% | +6.2% | +1.7% |
+| `backreference, no match` | 0.0% | -11.4% | +2.2% | +2.3% |
+| `lookahead` | +0.1% | +2.6% | +3.1% | +2.4% |
+
+Every other case moved less than 3% either way. The charges add a subtraction and a comparison
+to each loop of one character and each backreference, with an interrupt only; without one the
+code is the same, and `a` and `b` read the same to within 1.5%.
+
+Through jlens, `cargo xtask ab` on the M1 (not aligned), 10 rounds, the two regular expression
+cases, medians:
+
+| | mode | `regex` | `regex over a long text` |
+|---|---|---:|---:|
+| `b` against `a` | evaluate | +0.8% | +0.4% |
+| | evaluate, `--timeout 60000` | +0.8% | +1.4% |
+| | document | +1.4% | +0.4% |
+| | document, `--timeout 60000` | -0.5% | +0.3% |
+| `c` against `b` | evaluate | -0.8% | -0.9% |
+| | evaluate, `--timeout 60000` | -0.1% | -0.2% |
+| | document | -0.8% | -0.7% |
+| | document, `--timeout 60000` | -0.3% | +0.2% |
+
+jlens turns `index-positions` on: through jlens it costs nothing on the cases `ab` has, and it
+makes ADR 0009's claim true, that no `unsafe` path runs. Its cost is in the engine alone, on
+patterns that read many positions (`captures`, 28 → 33 µs). A third variant, `d`, kept pointers
+and made their arithmetic safe under `prohibit-unsafe` (`wrapping_add`, `wrapping_sub`, the
+difference of addresses): +4.1% and +2.1% over the engine's cases in five more rounds against
+`b`, and through jlens `regex over a long text` +2.1 to +3.6%, as LLVM no longer knows the
+positions stay within the text. It was dropped. M1 `~/workspaces/logs/038-10/` (`m038-10.sh`,
+`m038-10d.sh`).
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
