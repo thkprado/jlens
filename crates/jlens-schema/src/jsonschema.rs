@@ -391,9 +391,10 @@ pub struct OpenTuple {
 const ROOT: &str = "#";
 /// The keywords that, beside the `$ref` of a schema, hold for its target too: the target is
 /// copied in the place of the `$ref`, a definition too, as a shape that refers to a definition
-/// has its shape or its own ([`Shape::references`]), not both. Annotations, and OpenAPI's
-/// `nullable`, which adds a value, leave the reference as it is.
-const BESIDE: [&str; 13] = [
+/// has its shape or its own ([`Shape::references`]), not both: those that hold of its
+/// values, the bounds and the format among them, and the domain of its values. Annotations,
+/// and OpenAPI's `nullable`, which adds a value, leave the reference as it is.
+const BESIDE: [&str; 24] = [
     "type",
     "enum",
     "const",
@@ -405,8 +406,19 @@ const BESIDE: [&str; 13] = [
     "allOf",
     "anyOf",
     "oneOf",
+    "if",
+    "dependentSchemas",
+    "dependencies",
     "items",
     "prefixItems",
+    "additionalItems",
+    "unevaluatedItems",
+    "minItems",
+    "maxItems",
+    "minimum",
+    "maximum",
+    "format",
+    "x-jlens-domain",
 ];
 
 /// Whether the schema `map` has keywords beside its `$ref` that hold for its target too
@@ -1098,6 +1110,16 @@ impl<'d> Importer<'d> {
         Ok((shape, Vec::new()))
     }
 
+    /// Whether the copy of the target of schema `node`'s `$ref` would be cut short at once, as
+    /// the target is being copied already: a reference to it would stand for it, and the
+    /// keywords beside the `$ref` for another value ([`Shape::references`]).
+    fn cut_short(&self, node: &JsonValue) -> bool {
+        match self.references.get(&address(node)) {
+            Some(Target::Found(target)) => (self.copying).contains(&address(self.targets[*target])),
+            _ => false,
+        }
+    }
+
     /// What the import did not follow or read, and the open tuples it met, with the place of
     /// each schema.
     fn report(&self) -> LoadReport {
@@ -1200,10 +1222,11 @@ impl<'d> Importer<'d> {
         let beside = reference.is_some() && beside_reference(map);
         if let Some(reference) = reference
             && beside
-            && self.copying.contains(&address(node))
+            && (self.copying.contains(&address(node)) || self.cut_short(node))
         {
-            // The copy of its definition leads back to it: it is a definition of its own, the
-            // one it is already when a `$ref` leads to it.
+            // The copy of its definition leads back to it, or would be cut short: it is a
+            // definition of its own, the one it is already when a `$ref` leads to it, read
+            // later with nothing being copied.
             let target = self.target_at.get(&address(node)).copied();
             let kept = target.filter(|t| self.kept[*t]);
             let name = match (self.beside.get(&address(node)), kept) {
@@ -1380,25 +1403,31 @@ impl<'d> Importer<'d> {
         if let Some(f) = map.get("format").and_then(JsonValue::as_str) {
             shape.format = Some(f.to_owned());
         }
+        // Beside the bounds of a closed tuple, or those a `$ref` or a branch gives, both hold
+        // (as `merge_all` takes them).
         if let Some(n) = map.get("minItems").and_then(JsonValue::as_u64) {
-            shape.min_items = Some(n);
-            shape.min_items_inferred = map
+            let inferred = map
                 .get("x-jlens-min-items-inferred")
                 .and_then(JsonValue::as_bool)
                 == Some(true);
+            match shape.min_items {
+                Some(m) if m > n => {}
+                Some(m) if m == n => shape.min_items_inferred &= inferred,
+                _ => {
+                    shape.min_items = Some(n);
+                    shape.min_items_inferred = inferred;
+                }
+            }
         }
-        // Beside the bound of a closed tuple, or one a `$ref` or a branch gives: the fewest.
         if let Some(n) = map.get("maxItems").and_then(JsonValue::as_u64) {
             shape.max_items = Some(shape.max_items.map_or(n, |m| m.min(n)));
         }
-        shape.minimum = map
-            .get("minimum")
-            .and_then(JsonValue::as_f64)
-            .or(shape.minimum);
-        shape.maximum = map
-            .get("maximum")
-            .and_then(JsonValue::as_f64)
-            .or(shape.maximum);
+        if let Some(n) = map.get("minimum").and_then(JsonValue::as_f64) {
+            shape.minimum = Some(shape.minimum.map_or(n, |m| m.max(n)));
+        }
+        if let Some(n) = map.get("maximum").and_then(JsonValue::as_f64) {
+            shape.maximum = Some(shape.maximum.map_or(n, |m| m.min(n)));
+        }
         if let Some(t) = map.get("title").and_then(JsonValue::as_str) {
             shape.label = Some(t.to_owned());
         }
@@ -1666,10 +1695,16 @@ fn either(mut branches: Vec<Shape>) -> Shape {
         return either_of(branches);
     }
     let (references, others): (Vec<Shape>, Vec<Shape>) = branches.into_iter().partition(refers);
-    let mut out = match others.is_empty() {
+    let others_empty = others.is_empty();
+    let mut out = match others_empty {
         true => Shape::default(),
         false => either_of(others),
     };
+    // A branch that may be anything leaves the value open: references beside no type would
+    // stand for the definitions alone (see `shape::members`).
+    if !others_empty && out.types.is_empty() && out.references.is_empty() {
+        return out;
+    }
     for branch in references {
         merge(&mut out, branch);
     }

@@ -328,8 +328,12 @@ pub(crate) fn hidden(shape: &Shape, defs: &Definitions) -> bool {
     if shape.hidden || shape.references.is_empty() {
         return shape.hidden;
     }
-    let members = members_of(shape, defs).0;
-    !members.is_empty() && members.iter().all(|member| member.hidden)
+    // Of a reference that may be `null` too (OpenAPI's `nullable`), the definitions.
+    let (members, _) = members_of(shape, defs);
+    let mut members = (members.iter())
+        .filter(|m| !(std::ptr::eq(m.shape, shape) && m.types == [JsonType::Null]))
+        .peekable();
+    members.peek().is_some() && members.all(|member| member.hidden)
 }
 
 /// The shapes `shape` stands for, and whether something is unknown (see [`members`]).
@@ -553,17 +557,27 @@ impl Schema {
         loop {
             let step = pending.next();
             // The shape the next step is taken from: of the shapes this one stands for, the
-            // first that has it, or else the first.
+            // first that has it, or else the first that may (an object, an array), or else the
+            // first definition, as `null` beside a reference does not, or else the first.
             let has = |member: &Sh<'_>| match &step {
                 Some(Step::Field(name)) => member.fields.contains_key(name),
                 Some(Step::Items) => member.items.is_some(),
+                None => false,
+            };
+            let may = |member: &Sh<'_>| match &step {
+                Some(Step::Field(_)) => member.types.contains(&JsonType::Object),
+                Some(Step::Items) => member.types.contains(&JsonType::Array),
                 None => false,
             };
             let members = match shape.references.is_empty() {
                 true => Vec::new(),
                 false => members_of(shape, &self.definitions).0,
             };
-            if let Some(member) = members.iter().find(|m| has(m)).or(members.first())
+            let member = (members.iter().find(|m| has(m)))
+                .or_else(|| members.iter().find(|m| may(m)))
+                .or_else(|| members.iter().find(|m| !std::ptr::eq(m.shape, shape)))
+                .or(members.first());
+            if let Some(member) = member
                 && !std::ptr::eq(member.shape, shape)
             {
                 let (name, definition) = self

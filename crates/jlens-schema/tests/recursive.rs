@@ -443,3 +443,121 @@ fn unknown_fields_unions_and_untyped_branches_of_recursive_schemas() {
         ("unknown", &[][..])
     );
 }
+
+/// The cases of the review of `62d38dc` in the reader, `uses` and the overrides (roadmap 0.38
+/// #26).
+#[test]
+fn branches_keywords_and_cycles_beside_a_definition_kept() {
+    let node = json!({"type": "object", "properties": {
+        "name": {"type": "string"},
+        "next": {"$ref": "#/$defs/node"}
+    }});
+    // A branch that may be anything leaves the value open, read and written back.
+    let open = json!({"$defs": {"node": node}, "anyOf": [{"$ref": "#/$defs/node"}, {}]});
+    assert_eq!(codes(&service(&open), "typo"), [] as [&str; 0]);
+    let back = Schema::from_json_schema(&open).unwrap().to_json_schema();
+    assert_eq!(codes(&service(&back), "typo"), [] as [&str; 0]);
+    let with_true = json!({"$defs": {"node": node}, "anyOf": [{"$ref": "#/$defs/node"}, true]});
+    assert_eq!(codes(&service(&with_true), "typo"), [] as [&str; 0]);
+
+    // The keywords beside a `$ref` kept as a definition hold for it too.
+    let beside = |keywords: Value| {
+        let mut head = json!({"$ref": "#/$defs/node"});
+        head.as_object_mut()
+            .unwrap()
+            .extend(keywords.as_object().unwrap().clone());
+        json!({"$defs": {"node": node}, "type": "object", "properties": {"head": head}})
+    };
+    let conditional = beside(json!({
+        "if": {"required": ["name"]},
+        "then": {"properties": {"extra": {"type": "string"}}}
+    }));
+    assert_eq!(codes(&service(&conditional), "head.extra"), [] as [&str; 0]);
+    assert_eq!(codes(&service(&conditional), "head.typo"), ["W0201"]);
+    let dependent = beside(json!({
+        "dependentSchemas": {"name": {"properties": {"extra": {"type": "string"}}}}
+    }));
+    assert_eq!(codes(&service(&dependent), "head.extra"), [] as [&str; 0]);
+    let bounded = Schema::from_json_schema(&beside(json!({
+        "minimum": 1, "format": "date", "x-jlens-domain": "days"
+    })))
+    .unwrap();
+    let head = bounded.shape_at("head").unwrap();
+    assert_eq!(head.minimum, Some(1.0));
+    assert_eq!(head.format.as_deref(), Some("date"));
+    assert_eq!(head.domain.as_deref(), Some("days"));
+    // Beside a part, the bounds narrow it.
+    let narrowed = Schema::from_json_schema(&json!({
+        "allOf": [{"type": "array", "minItems": 3, "minimum": 10, "maximum": 20}],
+        "minItems": 1, "minimum": 5, "maximum": 30
+    }))
+    .unwrap();
+    assert_eq!(
+        (
+            narrowed.root.min_items,
+            narrowed.root.minimum,
+            narrowed.root.maximum
+        ),
+        (Some(3), Some(10.0), Some(20.0))
+    );
+
+    // A copy cut where it leads back to a schema being copied stays an intersection.
+    let cycle = json!({
+        "$defs": {
+            "a": {"type": "object", "properties": {
+                "child": {"$ref": "#/$defs/b", "properties": {"id": {"enum": ["ok"]}}}
+            }},
+            "b": {"$ref": "#/$defs/a", "required": ["id"]}
+        },
+        "$ref": "#/$defs/b"
+    });
+    assert_eq!(codes(&service(&cycle), "child.id = 'bad'"), ["W0206"]);
+    assert_eq!(codes(&service(&cycle), "child.child.id = 'bad'"), ["W0206"]);
+    let back = Schema::from_json_schema(&cycle).unwrap().to_json_schema();
+    assert_eq!(codes(&service(&back), "child.id = 'bad'"), ["W0206"]);
+
+    // A field one branch lacks is not required.
+    let union = json!({
+        "$defs": {"a": {"type": "object", "required": ["x"], "properties": {
+            "x": {"type": "string"},
+            "self": {"$ref": "#/$defs/a"}
+        }}},
+        "anyOf": [
+            {"$ref": "#/$defs/a"},
+            {"type": "object", "required": ["y"], "properties": {"y": {"type": "string"}}}
+        ]
+    });
+    let used = uses(&service(&union), "x & y")["input"].clone();
+    assert_eq!(
+        (&used["x"]["required"], &used["y"]["required"]),
+        (&json!(false), &json!(false))
+    );
+    let fields = Schema::from_json_schema(&union).unwrap().fields();
+    for name in ["x", "y"] {
+        let field = fields.iter().find(|f| f.path == name).unwrap();
+        assert_eq!(field.required, Some(false));
+    }
+
+    // A `nullable` reference: an override reaches the definition, which hides its values.
+    let nullable = json!({
+        "$defs": {"node": {"type": "object", "x-jlens-hidden": true, "properties": {
+            "value": {"type": "number"},
+            "next": {"$ref": "#/$defs/node", "nullable": true}
+        }}},
+        "type": "object",
+        "properties": {"head": {"$ref": "#/$defs/node", "nullable": true}, "shown": {"type": "string"}}
+    });
+    let mut schema = Schema::from_json_schema(&nullable).unwrap();
+    let overrides: BTreeMap<String, Override> =
+        serde_json::from_value(json!({"head.next.extra": {"type": "string"}})).unwrap();
+    assert!(schema.apply_overrides(&overrides).is_empty());
+    assert!(schema.shape_at("head.extra").is_some());
+    // The reference itself is left as it was.
+    assert!(
+        schema.definitions["node"].fields["next"]
+            .shape
+            .fields
+            .is_empty()
+    );
+    assert_eq!(labels(&service(&nullable), ""), ["shown"]);
+}

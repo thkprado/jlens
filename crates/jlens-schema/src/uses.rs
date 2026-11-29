@@ -204,13 +204,14 @@ fn shapes_of<'a>(shape: &'a Shape, defs: &'a Definitions) -> Option<Vec<Sh<'a>>>
     }
 }
 
-/// The field `name` of a value that may have any of `shapes`, required where every shape that
-/// has it requires it, and whether the first shape that lists it hides it
-/// ([`Shape::hidden`]). `None` when none has it; no shapes when one is open to it with a shape
-/// it does not know ([`Shape::other_field`]).
+/// The field `name` of a value that may have any of `shapes`, required where every shape
+/// requires it, as a branch of `anyOf` that lacks it does not, and whether the first shape that
+/// lists it hides it ([`Shape::hidden`]). `None` when none has it; no shapes when one is open
+/// to it with a shape it does not know ([`Shape::other_field`]).
 fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
     let mut found: Option<(Place<'a>, bool)> = None;
     let mut hidden = None;
+    let mut lacking = false;
     for shape in shapes {
         let (field, is_required, unknown) = match shape.shape.fields.get(name) {
             Some(field) => {
@@ -219,7 +220,10 @@ fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
             }
             None => match shape.shape.other_field(name) {
                 Some(other) => (other, false, *other == Shape::default()),
-                None => continue,
+                None => {
+                    lacking = true;
+                    continue;
+                }
             },
         };
         let (place, _) = found.get_or_insert_with(|| {
@@ -244,7 +248,12 @@ fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
             place.shapes = None;
         }
     }
-    found.map(|(place, _)| (place, hidden == Some(true)))
+    found.map(|(mut place, _)| {
+        if lacking {
+            place.required = Some(false);
+        }
+        (place, hidden == Some(true))
+    })
 }
 
 /// The items of a value that may have any of `shapes`; `None` when none is an array of known
