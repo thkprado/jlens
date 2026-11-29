@@ -20,7 +20,8 @@ What happened since, as of 2026-10-24:
   that, and offered to adapt it into a pull request. The comment has had no reply.
 - **A pull request is not an option.** `regress`'s README has a section "No AI slop". jlens is
   developed with AI assistance, and its fork was written that way. jlens respects the policy and
-  does not send code upstream.
+  does not send code upstream, nor issues: the comment of 2026-10-11 had no reply, and the
+  bugs the fork finds are listed in its README instead.
 - **Upstream moves, in the code the fork changes.** `regress` has 22 commits after `aae35de`,
   none released. Among them: `Regex::find_from_budgeted`, a count of backtracks that now aborts
   the whole match when it runs out (still not a deadline or a cancellation, as ADR 0009
