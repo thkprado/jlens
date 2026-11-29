@@ -108,6 +108,22 @@ indexing (`mds_stores` at 50%): every case within ±1.7% in both, `names over it
 -0.4%, `path` +1.7% and -2.8% (opposite signs, so no aligned run). M1
 `~/workspaces/logs/ab-038-22-*.log`.
 
+## #7: the C API's caches swept at every call
+
+Every export now drops the expressions, bindings and options its thread found once they are
+freed, as it drops the documents' conversions. A first version read each table's thread-local
+cache at every call: three thread-locals and three atomic loads, and a thread-local is a call on
+macOS. On the M1, `cargo xtask java-compare ab` 584cf61 against 190ef58, `cases`, five rounds:
+no case past the 5% mark, but the four that take under 1.3 µs read slower, `path` +2.0%
+(0.201 → 0.205 µs) and +3.8% over Java objects, `index into 10,000 items` +3.1% and +1.6%,
+within their spreads (1.5-4.3%); every case from 9 µs on was level or faster.
+
+The version kept sums the three tables' counts of removals (three atomic loads) and compares
+the sum with one thread-local, reading the caches only when it changed. Against 584cf61 again:
+`path` +1.5% and +2.5%, `index into 10,000 items` -1.9% and -0.5%, the rest within ±3% but
+`object constructor`, +3.7-7.9% here and +0.2-0.7% in the first run, its spread 6-12% in both
+(the noisiest case, as on every platform). M1 `~/workspaces/logs/ab07*.log`.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the

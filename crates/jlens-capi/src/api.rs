@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -43,12 +43,26 @@ thread_local! {
     static FOUND_OPTIONS: RefCell<Cache<Options>> = const { RefCell::new(Cache::new()) };
 }
 
+thread_local! {
+    /// The objects removed from the three tables as this thread last swept, in all.
+    static FOUND_SWEPT: Cell<u64> = const { Cell::new(0) };
+}
+
 /// Drops this thread's expressions, bindings and options that were freed since it last looked,
-/// as [`documents::sweep_if_freed`] drops its conversions: three atomic loads when none was.
+/// as [`documents::sweep_if_freed`] drops its conversions: three atomic loads and one
+/// thread-local when none was, as each thread-local is a call on macOS.
 pub(crate) fn sweep_if_freed() {
-    EXPRESSIONS.sweep(&FOUND_EXPRESSIONS);
-    BINDINGS.sweep(&FOUND_BINDINGS);
-    OPTIONS.sweep(&FOUND_OPTIONS);
+    // Read before the caches are, so that an object freed during the sweep is swept next time.
+    let removed = EXPRESSIONS
+        .removed()
+        .wrapping_add(BINDINGS.removed())
+        .wrapping_add(OPTIONS.removed());
+    if FOUND_SWEPT.get() != removed {
+        FOUND_SWEPT.set(removed);
+        EXPRESSIONS.sweep(&FOUND_EXPRESSIONS);
+        BINDINGS.sweep(&FOUND_BINDINGS);
+        OPTIONS.sweep(&FOUND_OPTIONS);
+    }
 }
 
 /// The number of expressions, bindings and options this thread's evaluations keep, for the
