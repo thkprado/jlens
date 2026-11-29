@@ -11,6 +11,8 @@ All notable changes are recorded here. The format follows
 - `signature::match_arguments` matches arguments against a signature's parameters as the
   evaluator does, with `Param::symbols` and `Param::repeat` (a `Repeat`) for what each takes;
   `jlens-schema`'s call diagnostics use it.
+- `Node::for_each_attr_child` visits the children of a node's predicates, stages and group-by
+  without those of its kind.
 
 ### Changed
 
@@ -54,6 +56,9 @@ All notable changes are recorded here. The format follows
   WebAssembly against a 5 ms timeout), and `$merge`, `$sort`, `$replace` with a string and the
   aggregates' fast paths read the clock as they loop. `$clone` reserves no more than its size
   limit allows.
+- A binding in the predicate or group-by of a block or a lambda binds in the frame around it,
+  as in jsonata-js: `($x := 1; ((1)[$x := 2]); $x)` gave 2, and is 1, as the parentheses
+  around `(1)[$x := 2]` are a block with a frame of its own.
 
 ### Step counts
 

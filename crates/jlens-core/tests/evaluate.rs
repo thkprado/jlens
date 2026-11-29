@@ -384,6 +384,31 @@ fn a_read_in_a_lambdas_body_takes_its_parameter_only_from_a_call_of_that_lambda(
 }
 
 #[test]
+fn a_predicate_or_group_on_a_block_or_lambda_binds_in_the_block_around() {
+    // The stages and the group of a block or a lambda are evaluated in the frame around it, so a
+    // block that holds one that binds needs a frame of its own (0.38 #6). The results are those
+    // of jsonata-js 2.3.0.
+    let cases = [
+        ("($x := 1; ((1)[$x := 2]); $x)", 1),
+        ("($x := 1; ((1){'a': $x := 2}); $x)", 1),
+        ("($x := 1; (function(){1}[$x := 2]); $x)", 1),
+        ("($x := 1; (function(){1}{'a': $x := 2}); $x)", 1),
+        ("($x := 1; ((1)[$x := 2][$x = 2]); $x)", 1),
+        ("($x := 1; (((1)[$x := 2]); $x))", 1),
+        ("($x := 1; ([1, 2].(1)[$x := 2]); $x)", 1),
+        // With no block around but the outer one, the outer one's frame.
+        ("($x := 1; (1)[$x := 2]; $x)", 2),
+        ("($x := 1; ((1)[$x := 2]; $x))", 2),
+        // In a lambda's body, the block's frame, and the call's is not the one bound.
+        ("function($x){ ((1)[$x := 2]; $x) }(1)", 2),
+        ("function($x){ (((1)[$x := 2]); $x) }(1)", 1),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(eval(expr, json!({})), Some(json!(expected)), "{expr}");
+    }
+}
+
+#[test]
 fn a_frame_kept_for_reuse_is_one_nothing_else_holds() {
     // A call's or a block's frame goes back to the evaluation when its scope ends, for the next
     // to reuse (0.32 #4), unless a closure or a thunk still holds it; and a read in a lambda's

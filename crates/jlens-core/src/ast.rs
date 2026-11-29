@@ -684,6 +684,13 @@ impl Node {
             }),
             _ => {}
         }
+        self.for_each_attr_child(f);
+    }
+
+    /// Calls `f` for each child held by the node's attributes, not by its kind: the filters of
+    /// its stages and predicates, and its group-by pairs. A block's or a lambda's are evaluated
+    /// in the frame around it, not in the block's or the call's.
+    pub fn for_each_attr_child<'a>(&'a self, mut f: impl FnMut(&'a Node)) {
         for stage in self.attrs.stages.iter().chain(&self.attrs.predicate) {
             if let Stage::Filter { expr, .. } = stage {
                 f(expr);

@@ -400,10 +400,12 @@ fn shared_name<'a>(items: impl Iterator<Item = &'a Node>) -> bool {
 }
 
 /// The names `node` binds in the frame it is evaluated in: a block that binds has a frame of its
-/// own, and so has a lambda's call.
+/// own, and so has a lambda's call, but their stages and group bind in the frame around them.
 fn bound_names<'a>(node: &'a Node, names: &mut Vec<&'a str>) {
     match &node.kind {
-        NodeKind::Block { .. } | NodeKind::Lambda(_) => return,
+        NodeKind::Block { .. } | NodeKind::Lambda(_) => {
+            return node.for_each_attr_child(|c| bound_names(c, names));
+        }
         NodeKind::Bind { lhs, .. } => {
             if let NodeKind::Variable { name } = &lhs.kind {
                 names.push(name);
@@ -916,16 +918,35 @@ fn unblocked(rng: &mut Rng, depth: u32) -> String {
 }
 
 /// An array or object constructor with a binding in its frame, which another of its parts reads.
-/// The keys of an object are evaluated in order, before its values, in both engines.
+/// The keys of an object are evaluated in order, before its values, in both engines. Or a
+/// predicate or group on a block or lambda, which binds in the frame around it (0.38 #6), here a
+/// block of its own or the block that reads it.
 fn constructed(rng: &mut Rng, depth: u32) -> String {
     let (bound, read) = binding(rng, depth);
-    match rng.below(4) {
+    match rng.below(6) {
         0 => format!("[{bound}, {read}]"),
         1 => format!("[{read}, {bound}]"),
         2 => format!("{{'a': {bound}, 'b': {read}}}"),
-        _ => {
+        3 => {
             let name = rng.pick(BOUND);
             format!("{{{name} := $string({bound}): {read}}}")
+        }
+        _ => {
+            let name = rng.pick(BOUND);
+            let e = expression(rng, depth - 1);
+            let target = match rng.below(2) {
+                0 => format!("({e})"),
+                _ => format!("function(){{ {e} }}"),
+            };
+            let attached = match rng.below(2) {
+                0 => format!("{target}[{bound}]"),
+                _ => format!("{target}{{'a': {bound}}}"),
+            };
+            let attached = match rng.below(2) {
+                0 => format!("({attached})"),
+                _ => attached,
+            };
+            format!("({name} := 0; {attached}; {read})")
         }
     }
 }
@@ -1080,12 +1101,16 @@ mod tests {
             "[$x := 5, $map([1], function($e){ $x })]",
             "{'a': $x := 5, 'b': $x}",
             "a{'a': $x := 5, 'b': $x}",
+            // A block's or a lambda's predicate binds in the frame around it.
+            "[(1)[$x := 5], $x]",
+            "[function(){ 1 }{'a': $x := 5}, $x]",
         ] {
             assert!(concurrent_binding(shared), "{shared}");
         }
         for apart in [
             "[$x, $x]",
             "[($x := 5; $x), $x]",
+            "[((1)[$x := 5]), $x]",
             "[function($e){ $x := 5 }, $x]",
             "{'a': $x := 5}",
             "{($x := 'k'): $x}",

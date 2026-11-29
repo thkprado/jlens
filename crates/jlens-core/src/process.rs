@@ -884,13 +884,6 @@ fn tail_call_optimize_inner(mut expr: Node) -> Node {
     }
 }
 
-/// Decides whether a block needs a frame of its own: when one of its expressions may bind a
-/// variable in the frame it is evaluated in. Each other block gets a frame of its own if it
-/// needs one, and a lambda binds in the frame of its call, so neither is looked into.
-///
-/// `$eval` binds in the frame of its caller, as in jsonata-js, so when `eval` is set (the
-/// expression names `$eval`, or was parsed by it) a block whose expressions call a function
-/// keeps its frame too: the function called may be `$eval` under another name.
 /// Gives each variable read in a lambda's body, outside any lambda or block with a frame of its
 /// own, the place of the parameter it reads ([`Param`]). `lambda` is the address and the
 /// parameters of the innermost lambda around `node`, if any. Runs once the blocks' frames are
@@ -930,18 +923,26 @@ fn place_params(node: &mut Node, lambda: Option<(usize, &[String])>) {
     node.for_each_attr_child_mut(&mut |c| crate::stack::grow(|| place_params(c, lambda)));
 }
 
+/// Decides whether a block needs a frame of its own: when one of its expressions may bind a
+/// variable in the frame it is evaluated in. An inner block gets a frame of its own if it needs
+/// one, and a lambda binds in the frame of its call, so the expressions of neither are looked
+/// into; their stages and group are, as they are evaluated in the frame around them
+/// (`($x := 1; ((1)[$x := 2]); $x)` is 1, as in jsonata-js).
+///
+/// `$eval` binds in the frame of its caller, as in jsonata-js, so when `eval` is set (the
+/// expression names `$eval`, or was parsed by it) a block whose expressions call a function
+/// keeps its frame too: the function called may be `$eval` under another name.
 pub(crate) fn mark_frame(node: &mut Node, eval: bool) {
     fn binds(node: &Node, eval: bool) -> bool {
+        let mut found = false;
+        let mut visit = |c| found = found || crate::stack::grow(|| binds(c, eval));
         match &node.kind {
-            NodeKind::Bind { .. } => true,
-            NodeKind::Function { .. } | NodeKind::Apply { .. } if eval => true,
-            NodeKind::Block { .. } | NodeKind::Lambda(_) => false,
-            _ => {
-                let mut found = false;
-                node.for_each_child(|c| found = found || crate::stack::grow(|| binds(c, eval)));
-                found
-            }
+            NodeKind::Bind { .. } => return true,
+            NodeKind::Function { .. } | NodeKind::Apply { .. } if eval => return true,
+            NodeKind::Block { .. } | NodeKind::Lambda(_) => node.for_each_attr_child(&mut visit),
+            _ => node.for_each_child(&mut visit),
         }
+        found
     }
     if let NodeKind::Block { exprs, frame } = &mut node.kind {
         *frame = exprs.iter().any(|e| binds(e, eval));
