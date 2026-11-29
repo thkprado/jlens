@@ -367,7 +367,8 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
     }
 
     // Drive the loop up to \p max times.
-    // \return the position (min, max), or None on failure.
+    // \return the position (min, max), or on failure the number of iterations
+    // that matched before it (jlens-regress: what the walk is charged).
     #[inline(always)]
     fn run_scm_loop_impl<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
         input: &Input,
@@ -376,13 +377,13 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         max: usize,
         dir: Dir,
         matcher: Scm,
-    ) -> Option<(Input::Position, Input::Position)> {
+    ) -> Result<(Input::Position, Input::Position), usize> {
         debug_assert!(min <= max, "min should be <= max");
         // Drive the iteration min times.
         // That tells us the min position.
-        for _ in 0..min {
+        for matched in 0..min {
             if !matcher.matches(input, dir, &mut pos) {
-                return None;
+                return Err(matched);
             }
         }
         let min_pos = pos;
@@ -395,15 +396,15 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                 break;
             }
         }
-        Some((min_pos, pos))
+        Ok((min_pos, pos))
     }
 
     // Run the loop at \p ip, whose body matches one character, between \p min
     // and \p max times from \p pos. This is always inlined, so that a caller
     // passing constant counts gets a loop specialized to them; callers that
     // walk use with_scm_loop_impl instead, sharing one copy.
-    // \return the positions after min and after the last iteration, or None if
-    // fewer than min iterations match.
+    // \return the positions after min and after the last iteration, or the
+    // number of iterations that matched if fewer than min do.
     #[inline(always)]
     fn with_scm_loop_inline<Dir: Direction>(
         re: &CompiledRegex,
@@ -413,7 +414,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         max: usize,
         dir: Dir,
         ip: IP,
-    ) -> Option<(Input::Position, Input::Position)> {
+    ) -> Result<(Input::Position, Input::Position), usize> {
         match re.insns.iat(ip + 1) {
             &Insn::Bracket(idx) => {
                 let bc = re.brackets.iat(idx as usize);
@@ -504,7 +505,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         max: usize,
         dir: Dir,
         ip: IP,
-    ) -> Option<(Input::Position, Input::Position)> {
+    ) -> Result<(Input::Position, Input::Position), usize> {
         Self::with_scm_loop_inline(re, input, pos, min, max, dir, ip)
     }
 
@@ -512,7 +513,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
     // we don't need to save our position every iteration: we know that our loop
     // body matches a single character so we can backtrack by matching a
     // character backwards.
-    // \return where the loop stops, or None if it failed.
+    // \return where the loop stops, or the iterations that matched if it failed.
     #[allow(clippy::too_many_arguments)]
     fn run_greedy_loop1char<Dir: Direction>(
         &mut self,
@@ -523,7 +524,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         min: usize,
         max: usize,
         ip: IP,
-    ) -> Option<Input::Position> {
+    ) -> Result<Input::Position, usize> {
         // Take as many iterations as possible. Each other stopping point, back
         // to the end of the minimum iterations, is a retry. An entry counts how
         // far back its stopping points go in code units, which costs one
@@ -547,7 +548,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             // Fewer than n code units means fewer than n iterations: the body
             // stopped matching.
             if left == 0 || span < n {
-                return Some(end);
+                return Ok(end);
             }
             crate::util::cold_path();
             n = left.min(LOOP1CHAR_CHUNK_ITERS);
@@ -559,7 +560,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
     // Run the non-greedy 1-char loop at \p ip from \p pos. It takes only the
     // minimum; each retry then tries one more iteration, so the loop never
     // looks further ahead than it has to.
-    // \return where the loop stops, or None if it failed.
+    // \return where the loop stops, or the iterations that matched if it failed.
     #[allow(clippy::too_many_arguments)]
     fn run_nongreedy_loop1char<Dir: Direction>(
         &mut self,
@@ -570,7 +571,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         min: usize,
         max: usize,
         ip: IP,
-    ) -> Option<Input::Position> {
+    ) -> Result<Input::Position, usize> {
         let (min_pos, _) = Self::with_scm_loop_impl(self.re, input, pos, min, min, dir, ip)?;
         if min < max {
             // Count the iterations the quantifier still allows, or 0 if it is
@@ -583,7 +584,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                 pos: min_pos,
             });
         }
-        Some(min_pos)
+        Ok(min_pos)
     }
 
     // Run a lookaround instruction, which is either forwards or backwards
@@ -788,7 +789,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                     // stopping point exists either.
                     let loop_ip = *self.loop1char_ips.iat(*id as usize) as IP;
                     // With constant counts, this inlines to a single match.
-                    let Some((later, _)) =
+                    let Ok((later, _)) =
                         Self::with_scm_loop_inline(self.re, input, *stop, 1, 1, dir, loop_ip)
                     else {
                         self.pop_backtrack();
@@ -1193,24 +1194,17 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             )
                         };
                         // The walk may be as long as the text: it counts a step for each code
-                        // unit it walked or, when it fails to reach its minimum, for each it may
-                        // have walked: the minimum, or the text left if shorter (jlens-regress).
+                        // unit it walked or, when it fails to reach its minimum, for each
+                        // iteration it matched and the one that failed (jlens-regress).
                         let walked = match stop {
-                            Some(stop) => distance::<Dir, _>(pos, stop),
-                            None => {
-                                let end = if Dir::FORWARD {
-                                    input.right_end()
-                                } else {
-                                    input.left_end()
-                                };
-                                min_iters.min(distance::<Dir, _>(pos, end))
-                            }
+                            Ok(stop) => distance::<Dir, _>(pos, stop),
+                            Err(matched) => matched + 1,
                         };
                         if I::ENABLED && self.poll.charge(countdown, walked) {
                             self.bts.truncate(1);
                             return None;
                         }
-                        let Some(stop) = stop else {
+                        let Ok(stop) = stop else {
                             break 'backtrack;
                         };
                         pos = stop;

@@ -154,7 +154,18 @@ Found by outside reviews of jlens (0.35.3):
 - A loop whose body matches one character counts a step toward the interrupt for each code unit
   it walks, and a backreference for each code unit of its group: each attempt of
   `/[a-z]{150000}b/` over 300,000 `a` walked 150,000 characters as one step, so the interrupt was
-  asked once every 100 ms.
+  asked once every 100 ms. A loop that fails before its minimum counts the iterations it matched
+  and the one that failed.
+- A backreference to a name that several groups share becomes a backreference to each group,
+  and a pattern whose backreferences so become more than 10,000 is rejected (`Named
+  backreference limit exceeded`): 3,000 groups of one name and 3,000 backreferences to it made
+  9 million backreferences, in seconds.
+- In `\u{...}`, the parser stops at the first character that is neither a hexadecimal digit nor
+  `}`: it read to the end of the pattern before it failed, so each `(?<\u{` of a pattern read the
+  rest of it.
+- With `v`, a reserved double punctuator is the same character twice, so `[.,]` compiles; `&&`
+  takes no third `&` (`[a&&&]`); and `[` and `]` are syntax characters in `\q{...}`
+  (`[\q{[a]}]`), as in V8.
 - Named groups are checked for duplicates in one pass, each against the last group of its name,
   and the pass fails on the nesting limit: it compared every pair of groups of a name, before
   the parser met the limit, and 2,000 groups in a pattern of 16 KB took most of a second.

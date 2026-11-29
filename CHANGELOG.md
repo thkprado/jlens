@@ -127,9 +127,15 @@ All notable changes are recorded here. The format follows
 - `jlens-regress` 0.35.3: a loop whose body matches one character counts a step for each code
   unit it walks, and a backreference for each its group holds, so that a match stops within its
   timeout: `$pad('', 300000, 'a') ~> /[a-z]{150000}b/` ran 125 ms against a 5 ms timeout, each
-  of its attempts a single step. Named groups are checked in time linear in the pattern, and
-  fail on the nesting limit before they are checked (2,000 groups in 16 KB took most of a
-  second); `\u{+41}` and `\u+041` are no escape of `A`, as in JavaScript; `NamedGroups::len`
+  of its attempts a single step; a loop that fails before its minimum counts the characters it
+  read. A pattern compiles in time linear in its length, or fails with `S0302`: named groups are
+  checked in one pass, and fail on the nesting limit before they are checked (2,000 groups in
+  16 KB took most of a second); a backreference to a name that several groups share becomes one
+  for each group, at most 10,000 in a pattern (3,000 groups and 3,000 backreferences took
+  seconds); a `\u{` with no `}` in a group's name stops at the first character that is not a
+  hexadecimal digit (it read to the end of the pattern, at each group). With the `v` flag,
+  `[.,]` compiles and `[a&&&]` and `[\q{[a]}]` fail, as in V8; `\u{+41}` and `\u+041` are no
+  escape of `A`, as in JavaScript; `NamedGroups::len`
   counts a name given to several groups once, as the iterator returns it; with the `utf16`
   feature, a literal is searched for by its first 16 code units, in time linear in the text.
   It takes `regress`'s commit `b1f6521`, which reads the table of upper cases with a check under
@@ -187,7 +193,9 @@ All notable changes are recorded here. The format follows
 - A regular expression's loop of one character counts a step of the backtracker for each code
   unit it walks, and a backreference for each it compares (ADR 0009):
   `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 772 steps, 644 before, and
-  `$contains($pad("", 3000, "a"), /[a-z]{1500}b/)` 3,308, 11 before. A search of fewer than
+  `$contains($pad("", 3000, "a"), /[a-z]{1500}b/)` 3,310, 11 before. A loop that fails before
+  its minimum counts the characters it read: `$contains($pad("", 10000, "c"), /a*b{1000000}/)`
+  takes 28 steps. A search of fewer than
   1,024 steps, these among them, costs nothing beyond its node, as before.
 - A walk over arrays and objects spends a step for each 1,024 values it visits, as a regular
   expression does for each 1,024 steps of its backtracking (ADR 0018). Walks of fewer than

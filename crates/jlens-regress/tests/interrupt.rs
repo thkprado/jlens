@@ -121,6 +121,18 @@ fn one_character_loops_count_their_walk() {
 }
 
 #[test]
+fn one_character_loops_that_fail_early_count_what_they_read() {
+    // `b{1000000}` fails on the first character at each of the 10,000 attempts: a few steps
+    // each, not the text left.
+    let text = "c".repeat(10_000);
+    for pattern in [r"a*b{1000000}", r"a*b{1000000}?", r"a*[bd]{1000000}"] {
+        let (result, calls) = run(pattern, &text, u32::MAX);
+        assert!(result.unwrap().is_none(), "{pattern}");
+        assert!(calls < 100, "{pattern}: {calls} calls");
+    }
+}
+
+#[test]
 fn backreferences_count_their_comparison() {
     // One attempt: the group gives back one character at each retry, and the backreferences
     // compare up to a tenth of the text each time.

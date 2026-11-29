@@ -356,6 +356,10 @@ fn hex_value(digits: &str) -> Option<u32> {
     u32::from_str_radix(digits, 16).ok()
 }
 
+/// jlens-regress: the most backreferences a pattern's backreferences to names that several
+/// groups share may become, one for each group of the name.
+const MAX_SHARED_NAME_BACKREFS: usize = 10_000;
+
 fn make_cat(nodes: ir::NodeList) -> ir::Node {
     match nodes.len() {
         0 => ir::Node::Empty,
@@ -554,6 +558,9 @@ where
     /// Note duplicate names may appear in distinct alternations, per the TC39 proposal.
     /// See <https://github.com/tc39/proposal-duplicate-named-capturing-groups>
     named_group_indices: HashMap<CaptureGroupName, Vec<u32>>,
+
+    /// jlens-regress: the backreferences made so far for names that several groups share.
+    shared_name_backrefs: usize,
 
     /// Whether a lookbehind was encountered.
     has_lookbehind: bool,
@@ -1271,6 +1278,10 @@ where
             // ClassIntersection :: ClassSetOperand && [lookahead ≠ &]
             ClassSetOperator::Intersection => {
                 loop {
+                    // jlens-regress: the lookahead.
+                    if self.peek() == Some(0x26 /* & */) {
+                        return error("Unexpected character in class set intersection");
+                    }
                     let operand = self.consume_class_set_operand()?;
                     result.intersect_operand(fold_operand(icase, operand));
                     match self.next() {
@@ -1473,14 +1484,16 @@ where
                 }
             }
             // [lookahead ∉ ClassSetReservedDoublePunctuator] SourceCharacter but not ClassSetSyntaxCharacter
-            0x28 /* ( */ | 0x29 /* ) */ | 0x7B /* { */ | 0x7D /* } */ | 0x2F /* / */
-            | 0x2D /* - */ | 0x7C /* | */ => error("Invalid class set character"),
+            // jlens-regress: `[` and `]` too, which reach here in `\q{...}`.
+            0x28 /* ( */ | 0x29 /* ) */ | 0x5B /* [ */ | 0x5D /* ] */ | 0x7B /* { */
+            | 0x7D /* } */ | 0x2F /* / */ | 0x2D /* - */ | 0x7C /* | */ => {
+                error("Invalid class set character")
+            }
             _ => {
-                if Self::is_class_set_reserved_double_punctuator(cp)
-                    && let Some(cp) = self.peek()
-                        && Self::is_class_set_reserved_double_punctuator(cp) {
-                            return error("Invalid class set character");
-                        }
+                // jlens-regress: a reserved double punctuator is the same character twice.
+                if Self::is_class_set_reserved_double_punctuator(cp) && self.peek() == Some(cp) {
+                    return error("Invalid class set character");
+                }
                 Ok(cp)
             }
         }
@@ -1878,12 +1891,18 @@ where
                             icase: self.flags.icase,
                         }
                     }
-                    _ => {
+                    n => {
                         // Unusual case of multiple groups sharing a name. These groups are in
                         // different alternatives, so at most one of them can participate. A
                         // backreference to a group that did not participate matches the empty
                         // string, so a concatenation of the backreferences matches exactly the
                         // group that participated.
+                        // jlens-regress: their number is capped, as it grows as the product of
+                        // the groups and the backreferences.
+                        self.shared_name_backrefs += n;
+                        if self.shared_name_backrefs > MAX_SHARED_NAME_BACKREFS {
+                            return error("Named backreference limit exceeded");
+                        }
                         let icase = self.flags.icase;
                         make_cat(
                             group_indices
@@ -1923,8 +1942,10 @@ where
             loop {
                 match self.next().and_then(char::from_u32) {
                     Some('}') => break,
-                    Some(c) => s.push(c),
-                    None => {
+                    // jlens-regress: only hexadecimal digits, so that a `\u{` with no `}`
+                    // fails at the first other character, not at the pattern's end.
+                    Some(c) if c.is_ascii_hexdigit() => s.push(c),
+                    _ => {
                         // Surrogates not supported in code point escapes.
                         self.input = orig_input;
                         return None;
@@ -2289,6 +2310,7 @@ where
         loop_count: 0,
         group_count: 0,
         named_group_indices: HashMap::new(),
+        shared_name_backrefs: 0,
         group_count_max: 0,
         has_lookbehind: false,
         depth: 0,

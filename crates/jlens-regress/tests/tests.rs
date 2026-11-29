@@ -2859,6 +2859,38 @@ fn test_many_named_groups_nested_deep() {
     );
 }
 
+// jlens-regress: a pattern compiles in time linear in its length, or fails. A backreference to
+// a name that several groups share becomes one backreference for each, so their product is
+// capped: 3,000 groups of one name and 3,000 backreferences to it took seconds. A `\u{` with
+// no `}` in a group's name read to the pattern's end, at each group.
+#[test]
+fn test_patterns_compile_in_linear_time() {
+    use regress::Regex;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let shared = |n: usize| format!("(?:{}){}", vec!["(?<a>x)"; n].join("|"), r"\k<a>".repeat(n));
+    assert!(Regex::new(&shared(100)).is_ok());
+    let err = Regex::new(&shared(3000)).err().unwrap();
+    assert!(err.text.contains("limit"), "{}", err.text);
+    assert!(
+        Regex::new(&format!(
+            "{}{}",
+            r"(?<\u{)".repeat(10_000),
+            "}".repeat(10_000)
+        ))
+        .is_err()
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    // A name may still spell a code point with leading zeros.
+    let re = Regex::new(r"(?<\u{0000000061}>x)\k<a>").unwrap();
+    assert_eq!(re.find("xx").unwrap().range(), 0..2);
+}
+
 // Allow nested brackets in v mode.
 #[test]
 fn test_v_mode_nested_class_scan() {
@@ -3117,4 +3149,36 @@ fn test_long_disjunction() {
     let found = re.find("x150y").unwrap();
     assert_eq!(found.group(151), Some(0..5));
     assert_eq!(found.groups().filter(Option::is_some).count(), 2);
+}
+
+// jlens-regress: the `v` flag's class sets as in V8: a reserved double punctuator is a pair of
+// one character, `&&` takes no third `&`, and `[` and `]` are syntax characters in `\q{...}`.
+#[test]
+fn test_v_mode_class_set_syntax() {
+    for pattern in [r"[.,]", r"[!?]", r"[:;]", r"[.,.]", r"[a&&b]", r"[\q{.,}]"] {
+        assert!(
+            regress::Regex::with_flags(pattern, "v").is_ok(),
+            "{pattern}"
+        );
+    }
+    for pattern in [
+        r"[..]",
+        r"[a&&&]",
+        r"[a&&&&b]",
+        r"[a&&b&&&]",
+        r"[\q{[a]}]",
+        r"[\q{]}]",
+        r"[\q{a]}]",
+        r"[\q{a[}]",
+        r"[a-]",
+        r"[\q{a&&b}]",
+        r"[\q{..}]",
+    ] {
+        assert!(
+            regress::Regex::with_flags(pattern, "v").is_err(),
+            "{pattern}"
+        );
+    }
+    let re = regress::Regex::with_flags(r"^[.,]+$", "v").unwrap();
+    assert!(re.find(".,.").is_some());
 }
