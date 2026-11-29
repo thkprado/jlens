@@ -35,7 +35,8 @@ pub struct Renamed {
 pub struct RenameEdit {
     /// The bytes of the name in the expression: the name of a step, with its backquotes.
     pub span: Span,
-    /// What replaces it: the new name, between backquotes when it is not a plain one.
+    /// What replaces it: the new name, between backquotes when it is not a plain one, or
+    /// between parentheses when it is `function` or `λ` and called.
     pub text: String,
 }
 
@@ -72,17 +73,35 @@ pub enum UnsureReason {
 }
 
 /// A name as it replaces the one at `span`: between backquotes when it is not a plain name, or
-/// when the text beside it would run into it (`` `a`and b `` read as `xand b`).
+/// when the text beside it would run into it (`` `a`and b `` read as `xand b`). A field called
+/// as a function and renamed `function` or `λ` goes between parentheses, which the parser does
+/// not read as a lambda's definition (`` `function`(1) `` would be one).
 fn written_at(source: &str, span: Span, name: &str) -> String {
     let text = field_insert(name);
     let runs_on = |c: Option<char>| c.is_some_and(is_word_char);
-    if !text.starts_with('`')
+    if matches!(name, "function" | "λ") && called(&source[span.end..]) {
+        format!("({name})")
+    } else if !text.starts_with('`')
         && (runs_on(source[..span.start].chars().next_back())
             || runs_on(source[span.end..].chars().next()))
     {
         format!("`{name}`")
     } else {
         text
+    }
+}
+
+/// Whether the text after a name opens its arguments: `(`, past spaces and comments.
+fn called(mut rest: &str) -> bool {
+    loop {
+        rest = rest.trim_start();
+        match rest.strip_prefix("/*") {
+            Some(comment) => match comment.find("*/") {
+                Some(end) => rest = &comment[end + 2..],
+                None => return false,
+            },
+            None => return rest.starts_with('('),
+        }
     }
 }
 
@@ -241,7 +260,12 @@ impl LanguageService {
     /// a function of the application take it, a renamed field named by a string given to
     /// `$lookup`, a step that reads both a renamed field and another.
     ///
-    /// The table is of the input's fields; variables' are not renamed. It fails, saying why,
+    /// The table is of the input's fields, as [`uses`](Self::uses) reads them: of the value
+    /// the expression is evaluated against, which a context path
+    /// ([`with_context_path`](Self::with_context_path)) does not change. An expression
+    /// evaluated as the body of `items.( … )` is renamed as the application compiles it, with
+    /// that prefix, and its edits are those inside the body. Variables' fields are not
+    /// renamed. It fails, saying why,
     /// on a path it cannot read, an entry that moves a field to another parent, a field renamed
     /// twice or two renamed to the same path, and a name holding a backquote, which JSONata
     /// cannot write.

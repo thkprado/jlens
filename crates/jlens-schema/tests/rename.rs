@@ -473,3 +473,90 @@ fn paths_with_stray_backquotes_or_dots_fail() {
     assert_eq!(renamed("a", &[(".a", "b")]), "b");
     assert_eq!(renamed("a", &[("$[].a", "$[].b")]), "b");
 }
+
+#[test]
+fn reduce_starts_from_an_item_without_an_initial_value() {
+    let table = [("items[].k", "items[].k_v2")];
+    // The accumulator is the first item, then the object the body builds: `$a.k` and the
+    // result's `k` read both.
+    let (text, unsure) = rename(
+        "$reduce(items, function($a, $v) { {'k': $a.k + $v.k} }).k",
+        &table,
+    );
+    assert_eq!(
+        text,
+        "$reduce(items, function($a, $v) { {'k': $a.k + $v.k_v2} }).k"
+    );
+    let reasons: Vec<_> = unsure.iter().map(|u| (u.0.as_str(), u.2)).collect();
+    assert_eq!(
+        reasons,
+        [("k", UnsureReason::Mixed), ("k", UnsureReason::Mixed)]
+    );
+    // So does an initial value that may be undefined.
+    let (text, unsure) = rename(
+        "$reduce(items, function($acc, $v) { $acc.k }, missing)",
+        &table,
+    );
+    assert_eq!(
+        text,
+        "$reduce(items, function($acc, $v) { $acc.k }, missing)"
+    );
+    assert_eq!(unsure.len(), 1, "{unsure:?}");
+    // An object written as the initial value keeps its names; the items are renamed.
+    assert_eq!(
+        renamed(
+            "$reduce(items, function($acc, $v) { {'k': $acc.k + $v.k} }, {'k': 0}).k",
+            &table
+        ),
+        "$reduce(items, function($acc, $v) { {'k': $acc.k + $v.k_v2} }, {'k': 0}).k"
+    );
+}
+
+#[test]
+fn a_called_field_renamed_function_is_no_lambda() {
+    // `function(1)` and `` `function`(1) `` would define a lambda (`S0208` here).
+    assert_eq!(renamed("foo(1)", &[("foo", "function")]), "(function)(1)");
+    // The function may read its context, `a`, which is unsure.
+    let (text, _) = rename(r#"a.foo /* c */ ($x){"k": 1}"#, &[("a.foo", "a.λ")]);
+    assert_eq!(text, r#"a.(λ) /* c */ ($x){"k": 1}"#);
+    // Not called, it is a name.
+    assert_eq!(renamed("foo + 1", &[("foo", "function")]), "function + 1");
+}
+
+#[test]
+fn a_step_written_as_a_string_is_renamed_whole() {
+    for (text, table, expected) in [
+        (r#"a."""#, ("a.``", "a.x"), "a.x"),
+        ("a.''", ("a.``", "a.x"), "a.x"),
+        (r#"a."\"""#, (r#"a.`"`"#, "a.x"), "a.x"),
+        (r#"a."\"\"""#, (r#"a.`""`"#, "a.x"), "a.x"),
+        (r#"a."b""#, ("a.b", "a.x"), "a.x"),
+    ] {
+        assert_eq!(renamed(text, &[table]), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_context_path_leaves_the_table_of_the_compiled_expression() {
+    // As `uses`, `rename` reads the expression as it is evaluated: a body evaluated inside
+    // `items.( … )` is renamed with that prefix, and its edits are those inside the body.
+    let service = LanguageService::new(None).with_context_path("items[]");
+    let table = [("items[].price", "items[].unitPrice")];
+    assert_eq!(renamed_with(&service, "price * qty", &table), "price * qty");
+    let prefix = "items.(";
+    let text = format!("{prefix}price * qty + $$.items[0].price)");
+    let expression = Expression::compile(&text).unwrap();
+    let renamed = service.rename(&expression, table).unwrap();
+    let mut body = text[prefix.len()..text.len() - 1].to_owned();
+    for edit in renamed.edits.iter().rev() {
+        let span = edit.span.start - prefix.len()..edit.span.end - prefix.len();
+        body.replace_range(span, &edit.text);
+    }
+    assert_eq!(body, "unitPrice * qty + $$.items[0].unitPrice");
+}
+
+fn renamed_with(service: &LanguageService, text: &str, table: &[(&str, &str)]) -> String {
+    let (text, unsure) = rename_with(service, text, table);
+    assert_eq!(unsure, [], "{text}");
+    text
+}

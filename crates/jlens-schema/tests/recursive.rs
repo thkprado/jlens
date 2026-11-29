@@ -394,3 +394,52 @@ proptest! {
         prop_assert!(service.uses(&whole).input.is_some());
     }
 }
+
+/// The three cases of the review of `13dfd9c` (roadmap 0.38 #15).
+#[test]
+fn unknown_fields_unions_and_untyped_branches_of_recursive_schemas() {
+    // A field of no shape is listed, also under an array that holds itself.
+    let array = service(&json!({"type": "array", "items": {"$ref": "#"}}));
+    assert_eq!(
+        uses(&array, "foo")["input"],
+        json!({
+            "$": {"types": ["array"]},
+            "[]": {"types": ["array"]},
+            "[].foo": {"unknown": true, "whole": true}
+        })
+    );
+    // Read whole, a union with a definition listed already gives its fields from all the
+    // shapes: `next.name` may be the definition's.
+    let union = service(&json!({
+        "$defs": {"n": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "next": {"anyOf": [
+                {"$ref": "#/$defs/n"},
+                {"type": "object", "required": ["name"], "properties": {"name": {"type": "integer"}}}
+            ]}
+        }}},
+        "$ref": "#/$defs/n"
+    }));
+    assert_eq!(
+        uses(&union, "$string($)")["input"]["next.name"],
+        json!({"types": ["integer", "string"], "required": false})
+    );
+    // A branch with no type may be anything: the types are unknown, as the summary says.
+    let untyped = json!({
+        "$defs": {"a": {"type": "object", "properties": {
+            "v": {"type": "string"},
+            "self": {"$ref": "#/$defs/a"}
+        }}},
+        "anyOf": [{"$ref": "#/$defs/a"}, {"type": "object", "properties": {"v": {}}}]
+    });
+    assert_eq!(
+        uses(&service(&untyped), "v")["input"]["v"],
+        json!({"whole": true, "required": false})
+    );
+    let fields = Schema::from_json_schema(&untyped).unwrap().fields();
+    let v = fields.iter().find(|f| f.path == "v").unwrap();
+    assert_eq!(
+        (v.type_summary.as_str(), v.types.as_slice()),
+        ("unknown", &[][..])
+    );
+}

@@ -535,16 +535,15 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
                 let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
                 (text.len() >= 2 && text.ends_with(quote)).then_some(span.start)
             };
-            let start = match (matches, start) {
-                (true, Some(start)) => start,
-                _ => match string_step() {
-                    Some(start) => start,
-                    None => {
-                        // A step the parser made, with no name of its own in the source.
-                        complete = false;
-                        continue;
-                    }
-                },
+            // A string first: its name, empty or ending in an escaped quote (`a.""`,
+            // `a."\""`), may match the text before `pos`.
+            let start = match (string_step(), matches, start) {
+                (Some(start), _, _) | (None, true, Some(start)) => start,
+                _ => {
+                    // A step the parser made, with no name of its own in the source.
+                    complete = false;
+                    continue;
+                }
             };
             Span::new(start, pos)
         };
@@ -1063,6 +1062,7 @@ impl<'n> Analysis<'n> {
                 self.call(procedure, args, context, scope)
             }
             NodeKind::Partial { procedure, args } => {
+                self.step_variable(procedure, context, scope);
                 self.used(procedure, context, scope);
                 for arg in args {
                     self.used(arg, context, scope);
@@ -1275,13 +1275,7 @@ impl<'n> Analysis<'n> {
         if let Some(native) = self.builtin(procedure, scope) {
             return self.native(native, args, context, scope);
         }
-        // `name()` for `$name()` fails with T1005 when a variable `name` is true.
-        if let NodeKind::Path { steps, .. } = &procedure.kind
-            && let Some(NodeKind::Name { name }) = steps.first().map(|s| &s.kind)
-        {
-            let variable = self.variable(name, context, scope);
-            self.mark_all(&variable);
-        }
+        self.step_variable(procedure, context, scope);
         let function = self.eval(procedure, context, scope);
         self.mark_all(&function);
         // A host function can read the context of its call, unless it is marked.
@@ -1309,6 +1303,17 @@ impl<'n> Analysis<'n> {
             self.use_whole(&places);
         }
         self.built()
+    }
+
+    /// `name()` for `$name()` fails with `T1005` when a variable `name` is true, and `name(?)`
+    /// with `T1007`: the variable is read.
+    fn step_variable(&mut self, procedure: &'n Node, context: &[Place], scope: usize) {
+        if let NodeKind::Path { steps, .. } = &procedure.kind
+            && let Some(NodeKind::Name { name }) = steps.first().map(|s| &s.kind)
+        {
+            let variable = self.variable(name, context, scope);
+            self.mark_all(&variable);
+        }
     }
 
     /// Reads places whole without letting a binding escape: a function called where it is
@@ -1443,10 +1448,27 @@ impl<'n> Analysis<'n> {
     ) -> Places {
         let items = self.arg(array, context, scope);
         self.need(&items);
-        self.use_args(rest, context, scope);
-        // Without an initial value, `$reduce` starts from the first item, and returns it when
-        // it is the only one.
-        let from_items = name == "reduce" && rest.is_empty();
+        // `$reduce`'s accumulator: its initial value, or the first item when that is
+        // undefined (left out, or an argument that may give nothing), then what the body
+        // gives, which it reads whole as the next call's accumulator may be any of them.
+        let mut acc = Vec::new();
+        if name == "reduce" {
+            let (init, others) = match rest.split_first() {
+                Some((init, others)) => (Some(init), others),
+                None => (None, rest),
+            };
+            if let Some(init) = init {
+                acc = self.arg(init, context, scope);
+            }
+            if init.is_none_or(|init| !matches!(init, Arg::Node(node) if never_undefined(node))) {
+                self.join(&mut acc, items.clone());
+            }
+            let built = self.built();
+            self.join(&mut acc, built);
+            self.use_args(others, context, scope);
+        } else {
+            self.use_args(rest, context, scope);
+        }
         let lambda = self.new_scope(scope);
         let seq = self.next_seq();
         for (ii, param) in def.params.iter().enumerate() {
@@ -1454,9 +1476,7 @@ impl<'n> Analysis<'n> {
                 ("map" | "filter" | "single", 0 | 2) | ("sort", 0 | 1) | ("reduce", 1 | 3) => {
                     items.clone()
                 }
-                ("reduce", 0) if from_items => items.clone(),
-                // The accumulator, which the initial value or the body may make an object.
-                ("reduce", 0) => self.built(),
+                ("reduce", 0) => acc.clone(),
                 _ => Vec::new(),
             };
             self.bind(lambda, param, places, seq);
@@ -1464,9 +1484,10 @@ impl<'n> Analysis<'n> {
         let body = self.eval(&def.body, context, lambda);
         match name {
             "map" => body,
-            "reduce" if !from_items => {
+            "reduce" => {
                 self.use_whole(&body);
-                self.built()
+                self.join(&mut acc, body);
+                acc
             }
             _ => {
                 self.use_whole(&body);
@@ -1512,6 +1533,21 @@ fn inline_lambda(node: &Node) -> Option<&LambdaDef> {
         NodeKind::Lambda(def) if !def.thunk && is_plain(node) => Some(def),
         _ => None,
     }
+}
+
+/// Whether a node always gives a value: a literal, an object constructor or a lambda, with
+/// no stage that could filter it out.
+fn never_undefined(node: &Node) -> bool {
+    is_plain(node)
+        && matches!(
+            node.kind,
+            NodeKind::String { .. }
+                | NodeKind::Number { .. }
+                | NodeKind::Bool { .. }
+                | NodeKind::Null
+                | NodeKind::Object { .. }
+                | NodeKind::Lambda(_)
+        )
 }
 
 /// A string written as an argument.
@@ -1673,6 +1709,30 @@ mod tests {
             reads("$reduce(items, function($a, $v) { $a + $v.n }).m"),
             json!({"input": {"items": true}, "bindings": {}})
         );
+        // Without an initial value, the accumulator starts as the first item.
+        assert_eq!(
+            reads("$reduce(items, function($a, $v) { {'k': $a.k + $v.k} }).k"),
+            json!({"input": {"items": {"k": true}}, "bindings": {}})
+        );
+        // An initial value that may be undefined lets it start so too, and give the first item
+        // whole; a literal does not.
+        assert_eq!(
+            reads("$reduce(items, function($acc, $v) { $acc.a }, missing)"),
+            json!({"input": {"items": true, "missing": true}, "bindings": {}})
+        );
+        assert_eq!(
+            reads("$reduce(items, function($acc, $v) { $acc.a + $v.b }, {'a': 0})"),
+            json!({"input": {"items": {"b": true}}, "bindings": {}})
+        );
+    }
+
+    #[test]
+    fn a_call_reads_the_variable_its_error_names() {
+        // `T1005` and `T1007` name `$foo` when `foo` is undefined and `$foo` true; a step's
+        // call names its own.
+        for (source, name) in [("foo()", "foo"), ("foo(?)", "foo"), ("a.foo(?, 1)", "foo")] {
+            assert_eq!(reads(source)["bindings"], json!({name: true}), "{source}");
+        }
     }
 
     #[test]

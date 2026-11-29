@@ -143,7 +143,10 @@ impl Use {
                 }
             }
         }
-        if shapes.len() > 1 {
+        // A shape with no type, which accepts any value (`{}`), leaves the types unknown.
+        if shapes.iter().any(|shape| shape.types.is_empty()) {
+            types.clear();
+        } else if shapes.len() > 1 {
             types.sort();
         }
         Use {
@@ -340,6 +343,15 @@ fn walk<'a>(
         } = next;
         match (read, &place.shapes) {
             (Some(Read::Fields(fields)), Some(shapes)) => {
+                // A path step maps over arrays: the same fields are read of the items, unless
+                // the array holds itself, which they were read of already.
+                let mut arrays = arrays;
+                let again = shapes
+                    .iter()
+                    .any(|s| arrays.contains(&(s.shape as *const Shape)));
+                let items = (!again && !fields.is_empty())
+                    .then(|| items_of(shapes))
+                    .flatten();
                 for (name, read) in fields {
                     match field_of(shapes, name) {
                         Some((place, _)) => pending.push(Pending {
@@ -349,7 +361,7 @@ fn walk<'a>(
                             arrays: Vec::new(),
                         }),
                         // A field of an array's items is looked for there.
-                        None if shapes.iter().any(|s| s.items.is_some()) => {}
+                        None if items.is_some() => {}
                         None => pending.push(Pending {
                             place: unknown.clone(),
                             path: join(&path, name),
@@ -358,12 +370,7 @@ fn walk<'a>(
                         }),
                     }
                 }
-                // A path step maps over arrays: the same fields are read of the items.
-                let mut arrays = arrays;
-                let again = shapes
-                    .iter()
-                    .any(|s| arrays.contains(&(s.shape as *const Shape)));
-                if !again && let Some(items) = items_of(shapes).filter(|_| !fields.is_empty()) {
+                if let Some(items) = items {
                     arrays.extend(shapes.iter().map(|s| s.shape as *const Shape));
                     pending.push(Pending {
                         place: items,
@@ -388,14 +395,16 @@ fn walk<'a>(
                     wholes += 1;
                     (wholes, 0)
                 });
-                // Where the schema repeats, what is under the value is listed already.
-                let shapes: Vec<Sh> = shapes
+                // Where the schema repeats, what is under the value is listed already: the
+                // names and items of the shapes not listed yet are, each read in all the
+                // shapes, which a union with a listed definition keeps.
+                let new: Vec<Sh> = shapes
                     .iter()
                     .copied()
                     .filter(|s| listed.insert((whole, s.shape)))
                     .collect();
                 let mut names: Vec<&str> = Vec::new();
-                for shape in &shapes {
+                for shape in &new {
                     for name in shape.shape.fields.keys() {
                         if !names.contains(&name.as_str()) {
                             names.push(name);
@@ -403,7 +412,7 @@ fn walk<'a>(
                     }
                 }
                 for name in names {
-                    match field_of(&shapes, name) {
+                    match field_of(shapes, name) {
                         Some((_, true)) if listing => {}
                         Some((place, _)) => {
                             below.insert((whole, depth + 1, join(&path, name)), place);
@@ -411,7 +420,9 @@ fn walk<'a>(
                         None => {}
                     }
                 }
-                if let Some(items) = items_of(&shapes) {
+                if new.iter().any(|s| s.items.is_some())
+                    && let Some(items) = items_of(shapes)
+                {
                     below.insert((whole, depth + 1, format!("{path}[]")), items);
                 }
             }
@@ -511,7 +522,12 @@ impl ListedField {
                         }
                     }
                 }
-                parts.join(" | ")
+                // As the types: one written shape that may be anything makes the value so.
+                if parts.iter().any(|p| p == "unknown") {
+                    "unknown".to_owned()
+                } else {
+                    parts.join(" | ")
+                }
             }
         };
         field

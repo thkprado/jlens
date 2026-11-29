@@ -201,3 +201,44 @@ fn parsing_cut_by_the_reads_of_a_suite_case_gives_its_cut_input() {
     }
     assert!(compared > 700, "{compared} inputs compared");
 }
+
+/// Cases past the suite's that a cut once changed.
+#[test]
+fn cases_past_the_suite_give_their_result_on_the_fields_they_read() {
+    let cases = [
+        // `$reduce` starts from the first item when its initial value is undefined.
+        (
+            "$reduce(items, function($acc, $v) { $acc.a }, missing)",
+            r#"{"items": [{"a": 1}, {"a": 2}]}"#,
+        ),
+        (
+            "$reduce(items, function($a, $v) { {'k': $a.k + $v.k} }).k",
+            r#"{"items": [{"k": 1}, {"k": 2}, {"k": 3}]}"#,
+        ),
+    ];
+    for (source, input) in cases {
+        let expr = Expression::compile(source).unwrap();
+        let input: Value = serde_json::from_str(input).unwrap();
+        let whole = expr.evaluate(Some(&input), &Bindings::new()).unwrap();
+        assert!(whole.is_some(), "{source}");
+        let read = expr.reads().input().cloned().unwrap();
+        let cut = Document::parse_cut(&input.to_string(), &read).unwrap();
+        let cut = expr
+            .evaluate_document(&cut, &Bindings::new(), &Options::default())
+            .unwrap();
+        assert_eq!(cut, whole, "{source}");
+    }
+}
+
+/// `T1007` names a binding, which the reads keep (it gave `T1008` once bindings were cut).
+#[test]
+fn a_partial_application_of_no_function_names_its_binding_when_cut() {
+    let expr = Expression::compile("foo(?)").unwrap();
+    let mut values = Map::new();
+    values.insert("foo".to_owned(), Value::Bool(true));
+    let reads = expr.reads();
+    let err = expr
+        .evaluate_with(None, &bindings(&values, Some(&reads)), &Options::default())
+        .unwrap_err();
+    assert_eq!(err.code(), "T1007");
+}

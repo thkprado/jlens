@@ -862,7 +862,8 @@ in a predicate, a parent kept in a variable (`$o := order; $o.total`), the paren
 written as a string (`customer."name"`). The same name under another parent, or of an object the
 expression builds, is left alone. A new name that is not a plain one is written between
 backquotes, and so is one the text beside it would run into (`` `a`and b `` with `a` renamed `x`
-gives `` `x`and b ``). An entry renames the last name of its path. A field under a renamed parent
+gives `` `x`and b ``). A field called as a function and renamed `function` or `λ` is written
+between parentheses, `(function)(1)`, which defines no lambda. An entry renames the last name of its path. A field under a renamed parent
 follows it without an entry of its own, and an entry for it gives it under the new parent
 (`lines[].qty` to `items[].quantity`), as a table built from the two versions' fields does; an
 entry that moves a field to another parent fails, and so do a field renamed twice, two fields
@@ -881,6 +882,11 @@ be sure of, in `unsure`, where it leaves the text as written for someone to look
 
 The result of the expression is not listed: an expression that returns an object holding a
 renamed field returns it with its new name. Only the fields of the input are renamed, not those
-of variables. The [WebAssembly](wasm.md#fields-renamed-by-a-new-version) and
+of variables. As for `uses`, the input is the value the expression is evaluated against, which
+a [context path](#an-expression-that-is-the-body-of-a-step) does not change: a rule evaluated
+as the body of `items.( … )` is renamed as the application compiles it, prefix included, so
+that `price` is read as `items[].price` and `$$.items[0].price` as well; the edits inside the
+body are its own, their spans moved back by the prefix's length. The
+[WebAssembly](wasm.md#fields-renamed-by-a-new-version) and
 [Java](java.md#fields-renamed-by-a-new-version) packages call it `service.rename(...)`, with the
 spans in UTF-16 code units.
