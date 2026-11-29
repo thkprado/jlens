@@ -698,7 +698,7 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
             vars.set(name, value);
         }
     }
-    let env = Rc::new(Frame {
+    let mut env = Rc::new(Frame {
         vars: RefCell::new(vars),
         parent: None,
         input: input.clone(),
@@ -743,7 +743,17 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
             Err(e) => t.end(Outcome::Error(e)),
         }
     }
-    Ok(result?.1)
+    let out = result?.1;
+    // The root frame keeps a fresh function for each built-in the expression called
+    // (`Frame::builtin`), which only it holds: its drop took the path of a deep one for them at
+    // every evaluation, a list allocated and walked (+2% for `$sum(items.quantity)` against a
+    // `Document`, 0.38 #21). Held by nothing else, it drops its bindings here, each of them
+    // counting its own depth as a value does. Telling such functions apart in the frame's drop
+    // instead cost `recursion` 2%.
+    if let Some(root) = Rc::get_mut(&mut env) {
+        drop(std::mem::replace(root.vars.get_mut(), Vars::Empty));
+    }
+    Ok(out)
 }
 
 /// Spreads a user seed over all 64 bits, so that nearby seeds start the generator far apart.

@@ -33,5 +33,43 @@ path moved it by as much), `sort + map` +1.5% (neutral in each step alone: -0.2%
 **`names over items` against a `Document`, from #14.** `$sum(items.quantity)`, 1.71 → 1.74 µs:
 +2.0% for `ab 0d91388 29a5e81`, +0.1% for #4. Aligned it stays (+2.3%), so it is not placement;
 the aggregate makes no call, so it is not the drops of frames on a call's path; and a probe with
-`Array::item`'s new bounds check reverted kept it (+0.2% against #14). Left to #21, which
-bisects #14's parts.
+`Array::item`'s new bounds check reverted kept it (+0.2% against #14). Found and removed by
+#21, below: the drop of the root frame.
+
+## #21: the root frame's built-ins
+
+**Cause.** `Frame::builtin` keeps a fresh function in the root frame for each built-in an
+evaluation calls, so that a second lookup finds it. Only the frame holds it, and since #14 a
+function only one holder has counts as owned (`value::owned`): at the end of every evaluation that
+called a built-in, the root frame's drop took the path of a deep one, a list allocated, the
+thread-local depth read and the list walked. `$sum(items.quantity)` against a `Document`, 1.7 µs,
+made 3 allocations per evaluation instead of 2 (288 bytes instead of 192); 30 ns is what an
+evaluation that short shows, and every evaluation calling a built-in paid it.
+
+**How it was found.** Variant commits of #14 on the M1, `ab 0d91388 vX --mode document --case
+"names over items"`, ~2 min each: without `Function`'s drop, +2.0% (no change); without `Frame`'s
+drop, +0.2%; without the `Function` arm of `owned`, +0.1%; without all three, +0.1%. A variant
+without the arm has every function the size of #14's but `Frame::take_held` (+68 bytes), and
+comment-only commits on `0d91388` and on #14 (other layouts, `path` moved by 25 KB and 536 bytes)
+kept their times (+0.0% and +1.9%): the cost followed the code. The variants pointed at the
+frame's drop and at `owned`; counting allocations (a scratch crate with a counting
+`GlobalAlloc`, the commit as a path dependency) showed the extra one, and a print in the frame's
+drop showed it once per evaluation, on a frame without parent holding one function: the root's.
+
+**Fix, and two that were not kept.** `evaluate` empties the root frame's bindings when nothing
+else holds it, before it drops, so the frame's drop finds nothing owned. Two fixes in the frame's
+drop gave `names over items` back but cost `recursion`, whose frames that drop does not touch
+(17 drops per evaluation, one past the quick test): `owned` false for a built-in, a host function
+or a regex, +2.4% (document) and +2.9% (evaluate); the same test in the frame's drop alone
+(`owned_deep`), +1.5% to +2.9% in six runs, plain, aligned and with a comment-only commit on top,
+where a comment-only commit on `7d1128b` stayed within 0.6%. Its drop glue grew 260 bytes and no
+function's stack frame changed; the cause was not looked for further.
+
+**Results, `7d1128b` (#4) against the fix, M1.** Evaluate and document modes, 10 rounds: `names
+over items` -1.4% and -1.8%, every other case within ±1.6% but `path` against a `Document`,
++4.0% (101 → 105 ns), and `index in a variable`, +2.4% there. With 20 rounds on those cases:
+`path` +5.0%, `index in a variable` +1.7%, `names over items` -1.8%, `recursion` +0.2%; a variant
+that skips the test when the root binds nothing read `path` +3.0%. Those 4 ns are the test at the
+end of every evaluation; the 30 ns it saves go to every evaluation that calls a built-in.
+`recursion`'s side A read 236-238 µs in some runs and 227-229 µs in others, with the same binary:
+compare it within a run, never across runs. Logs: M1 `~/workspaces/logs/v21*.log`.
