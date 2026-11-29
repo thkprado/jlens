@@ -36,11 +36,11 @@ intermediate numbers) is kept outside the book, in
 The workload is in `benches/` at the repository root. It is shared by the native benchmarks and
 by the comparisons with jsonata-js, with the other Python packages and with the JVM
 implementations:
-- `benches/cases.json` lists seventeen expressions: path navigation, a name mapped over the
+- `benches/cases.json` lists eighteen expressions: path navigation, a name mapped over the
   items, filters with aggregation, grouping, sorting, string and regex functions, number
   formatting, an object constructor, a transform, a recursive function, the shipping rule from
   the guides, two indexes into a long array (one of them held in a variable), a regex over a
-  20 KB text, `$distinct` over the items, and a path with tuples.
+  20 KB text, `$distinct` over the items, `$max` and `$min`, and a path with tuples.
 - `benches/orders-200.json` is a 24 KB store order with 200 items, the input of most cases.
 - `benches/items-10000.json` is an array of 10,000 small items, the input of the two index
   cases, `items[0].code` and `($i := 0; items[$i].code)`: they cost little only when an index
