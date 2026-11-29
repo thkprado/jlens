@@ -384,6 +384,32 @@ fn json_text_is_cut_by_what_the_bindings_host_functions_read() {
     assert_eq!(jlens_buffer_free(input), 1);
 }
 
+/// A host function named after a built-in shadows it, which the analysis does not follow: the
+/// JSON text is then parsed whole (0.38 #8; `$count(a)` gave undefined).
+#[test]
+fn json_text_is_not_cut_by_a_built_in_a_host_function_hides() {
+    // `$count` is the sixth function, `$args`.
+    let functions = r#"[{"name": "f0"}, {"name": "f1"}, {"name": "f2"}, {"name": "f3"},
+        {"name": "f4"}, {"name": "count"}]"#;
+    let Reply::Handle(bindings) = make(Some(functions), None) else {
+        panic!("bindings")
+    };
+    let input = buffer(br#"{"a": {"b": 42}}"#);
+    let text = buffer(b"$count(a).b");
+    let Reply::Handle(expression) = reply(jlens_compile(text)) else {
+        panic!("compiles")
+    };
+    for _ in 0..2 {
+        let result = reply(jlens_evaluate(expression, input, bindings, 0, 0, 0));
+        assert_eq!(result, Reply::Json(json!(42)));
+    }
+    assert_eq!(jlens_expression_free(expression), 1);
+    assert_eq!(jlens_bindings_free(bindings), 1);
+    for buffer in [input, text] {
+        assert_eq!(jlens_buffer_free(buffer), 1);
+    }
+}
+
 #[test]
 fn host_functions_call_the_functions_they_receive() {
     let bindings = bindings();

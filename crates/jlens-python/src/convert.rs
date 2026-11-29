@@ -27,7 +27,7 @@ pyo3::create_exception!(
 pub const CIRCULAR: &str = "Circular reference detected";
 
 /// The deepest value [`to_json`] converts, as jlens-core's own limit on values.
-const MAX_NESTING: usize = 1000;
+pub const MAX_NESTING: usize = 1000;
 
 /// A Python value that is not an array or an object.
 pub enum Scalar<'v> {
@@ -501,7 +501,11 @@ pub fn audit_options(
             }
         };
     }
-    for (name, value) in limits.into_iter().flat_map(|limits| limits.iter()) {
+    // The limits are taken under the lock, so that another thread cannot change the `dict`
+    // halfway, and read after it, as `to_json` reads members.
+    let limits =
+        limits.map(|limits| with_critical_section(limits, || limits.iter().collect::<Vec<_>>()));
+    for (name, value) in limits.into_iter().flatten() {
         let name: String = name
             .extract()
             .map_err(|_| PyTypeError::new_err("the names of the limits must be str"))?;

@@ -285,8 +285,13 @@ fn evaluate_text(
     let document = match input {
         0 => None,
         input => {
-            // With host functions, what the expression reads is narrower than `compiled.read`.
+            // With host functions, what the expression reads is narrower than `compiled.read`;
+            // with a binding that hides a built-in, which the analysis takes for the built-in,
+            // the input is read whole.
             let bound = match &bindings {
+                Some(bound) if compiled.expression.hides_builtin(&bound.bindings) => {
+                    Some(Cow::Owned(Read::Whole))
+                }
                 Some(bound) if bound.functions => Some(bound_read(&compiled, bound)),
                 _ => None,
             };

@@ -69,8 +69,9 @@ class Expression:
     ) -> str | None:
         """Like `evaluate`, with the input document and the result as JSON text: `None` for an
         undefined result, `"null"` for `null`. The fields of the input that the expression does
-        not read (`reads()`) are skipped while parsing, checked as JSON syntax only. Other
-        Python threads run during the evaluation."""
+        not read (`reads()`) are skipped while parsing, checked as JSON syntax only, unless a
+        binding hides a built-in function the expression names. Other Python threads run during
+        the evaluation."""
 
     def evaluate_document(
         self,

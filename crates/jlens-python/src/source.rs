@@ -19,7 +19,9 @@
 //! objects (those two, and error messages) can start a collection.
 //!
 //! The arrays and objects of a level are written as members of one [`Level`], so that each
-//! costs the core one allocation, not two.
+//! costs the core one allocation, not two. An array or object nested more than
+//! [`MAX_NESTING`] levels deep stops the evaluation with `U1004`, as in the other bindings, so
+//! that the chain of levels stays short; it is dropped without recursion all the same.
 //!
 //! A path step looks its one field up in a `dict` not read whole yet (`read_field`), with the
 //! key's `str` taken from [`Keys`] when the expression names it, so that a lookup neither builds
@@ -36,7 +38,7 @@ use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::convert::{self, Scalar};
+use crate::convert::{self, MAX_NESTING, Scalar};
 
 /// The fields an expression reads of its input, as interned `str`s, made once per expression.
 pub type Keys = HashMap<Box<str>, Py<PyString>, foldhash::fast::RandomState>;
@@ -52,6 +54,8 @@ struct Level<'k, 'py> {
     keys: &'k Keys,
     /// The level whose member `value` is.
     up: Option<Rc<Level<'k, 'py>>>,
+    /// How many arrays and objects hold the members, themselves included.
+    depth: usize,
     /// The first member, the level made for it, and the others: a level holding one array or
     /// object allocates nothing more.
     first: Bound<'py, PyAny>,
@@ -68,6 +72,32 @@ impl<'k, 'py> Level<'k, 'py> {
             Some(i) => f(&self.others.borrow()[i as usize]),
         }
     }
+
+    /// A writer of the values of `member`, one level deeper; an error for a member nested
+    /// more than [`MAX_NESTING`] levels deep, whose values are not read, as in the C API.
+    fn writer<'l>(
+        &'l self,
+        member: &'l Bound<'py, PyAny>,
+        this: Option<&'l Rc<Self>>,
+    ) -> Result<Writer<'l, 'k, 'py>, String> {
+        match self.depth <= MAX_NESTING {
+            true => Ok(Writer::new(self.keys, Some(member), this, self.depth + 1)),
+            false => Err(format!("it is nested more than {MAX_NESTING} levels deep")),
+        }
+    }
+}
+
+impl Drop for Level<'_, '_> {
+    /// Drops the levels above that only this one holds in a loop, not one inside the other.
+    fn drop(&mut self) {
+        let mut up = self.up.take();
+        while let Some(level) = up {
+            up = match Rc::try_unwrap(level) {
+                Ok(mut level) => level.up.take(),
+                Err(_) => None,
+            };
+        }
+    }
 }
 
 /// Writes the values of a level being read, `value` (none for the input), a member of `up`.
@@ -77,6 +107,8 @@ struct Writer<'l, 'k, 'py> {
     up: Option<&'l Rc<Level<'k, 'py>>>,
     /// The level of the arrays and objects written, made when the first one is met.
     level: Option<Rc<Level<'k, 'py>>>,
+    /// The depth of the arrays and objects written.
+    depth: usize,
 }
 
 impl<'l, 'k, 'py> Writer<'l, 'k, 'py> {
@@ -84,12 +116,14 @@ impl<'l, 'k, 'py> Writer<'l, 'k, 'py> {
         keys: &'k Keys,
         value: Option<&'l Bound<'py, PyAny>>,
         up: Option<&'l Rc<Level<'k, 'py>>>,
+        depth: usize,
     ) -> Self {
         Writer {
             keys,
             value,
             up,
             level: None,
+            depth,
         }
     }
 
@@ -122,6 +156,7 @@ impl<'l, 'k, 'py> Writer<'l, 'k, 'py> {
                         value: self.value.cloned(),
                         keys: self.keys,
                         up: self.up.cloned(),
+                        depth: self.depth,
                         first: item.clone(),
                         others: RefCell::default(),
                         this: this.clone(),
@@ -188,7 +223,7 @@ where
     'py: 'a,
 {
     fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
-        Writer::new(self.1, None, None).put(sink, &self.0)
+        Writer::new(self.1, None, None, 1).put(sink, &self.0)
     }
 }
 
@@ -200,7 +235,7 @@ where
     fn read(&self, index: u32, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
         let this = self.this.upgrade();
         self.with(index, |member| {
-            Writer::new(self.keys, Some(member), this.as_ref()).read(member, sink)
+            self.writer(member, this.as_ref())?.read(member, sink)
         })
     }
 
@@ -215,7 +250,7 @@ where
             };
             if let Some(item) = item.map_err(|e| e.to_string())? {
                 let this = self.this.upgrade();
-                Writer::new(self.keys, Some(member), this.as_ref()).put(sink, &item)?;
+                self.writer(member, this.as_ref())?.put(sink, &item)?;
             }
             Ok(true)
         })
@@ -234,7 +269,7 @@ where
     fn read_item(&self, index: u32, item: usize, sink: &mut Sink<'_, 'a>) -> Result<bool, String> {
         self.with(index, |member| {
             let this = self.this.upgrade();
-            let mut writer = Writer::new(self.keys, Some(member), this.as_ref());
+            let mut writer = self.writer(member, this.as_ref())?;
             if let Ok(list) = member.cast::<PyList>() {
                 // Code that ran since the length was read may have made the list shorter: an
                 // item past its end is undefined.

@@ -115,28 +115,26 @@ impl Error {
 
     /// The human-readable message, built from the code's template and the error details.
     pub fn message(&self) -> String {
-        // The lexer's S0302 is an unterminated literal; the regex engine's carries its own
-        // reason, as JavaScript's SyntaxError does (0.36 #23).
-        if let (true, Some(reason)) = (
-            self.0.code == "S0302",
-            self.0.details.get("message").and_then(JsonValue::as_str),
-        ) {
-            let detail = |key| self.0.details.get(key).and_then(JsonValue::as_str);
+        let detail = |key| self.0.details.get(key).and_then(JsonValue::as_str);
+        let given = detail("message");
+        // The lexer's S0302 is an unterminated literal; the regex engine's carries the pattern
+        // and its own reason, as JavaScript's SyntaxError does (0.36 #23).
+        if let ("S0302", Some(reason), Some(pattern)) =
+            (self.0.code.as_str(), given, detail("value"))
+        {
             return format!(
-                "Invalid regular expression: /{}/{}: {reason}",
-                detail("value").unwrap_or_default(),
+                "Invalid regular expression: /{pattern}/{}: {reason}",
                 detail("flags").unwrap_or_default()
             );
         }
+        // A `message` the template does not take is the message: that of a host function's
+        // error, which may carry a code of the catalog without its template's details
+        // (0.38 #8).
         match template(&self.0.code) {
-            Some(template) => populate(template, &self.0.details),
-            None => self
-                .0
-                .details
-                .get("message")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("Unknown error")
-                .to_owned(),
+            Some(template) if given.is_none() || template.contains("message}}") => {
+                populate(template, &self.0.details)
+            }
+            _ => given.unwrap_or("Unknown error").to_owned(),
         }
     }
 

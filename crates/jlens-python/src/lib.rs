@@ -118,13 +118,20 @@ impl Expression {
         };
         let name = name.trim_start_matches('$').to_owned();
         let mut registered = self.registered.write().unwrap_or_else(|e| e.into_inner());
-        registered.retain(|r| r.name != name);
+        // The function replaced is dropped after the lock: its `__del__` may evaluate the
+        // expression.
+        let replaced = registered
+            .iter()
+            .position(|r| r.name == name)
+            .map(|at| registered.remove(at));
         registered.push(Registered {
             name,
             function: implementation.clone().unbind(),
             signature,
             arity,
         });
+        drop(registered);
+        drop(replaced);
         Ok(())
     }
 
@@ -191,7 +198,8 @@ impl Expression {
 
     /// Like `evaluate`, with the input document and the result as JSON text: `None` for an
     /// undefined result, `"null"` for `null`. The fields of the input that the expression does
-    /// not read (`reads()`, without bindings) are skipped while parsing. The evaluation lets
+    /// not read (`reads()`, without bindings) are skipped while parsing, unless a binding hides
+    /// a built-in function the expression names. The evaluation lets
     /// other Python threads run, and attaches again to call a host function written in Python.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (input=None, bindings=None, *,
@@ -223,10 +231,16 @@ impl Expression {
             now,
             seed,
         })?;
+        // A binding that hides a built-in, which the analysis takes for the built-in: the input
+        // is read whole.
+        let read = match self.inner.hides_builtin(&bindings) {
+            true => &Read::Whole,
+            false => self.input_read(),
+        };
         let result = py.detach(|| {
             let document = match input {
                 Some(text) => Some(
-                    jlens_core::Document::parse_cut(text, self.input_read())
+                    jlens_core::Document::parse_cut(text, read)
                         .map_err(|e| Failure::Input(format!("input is not valid JSON: {e}")))?,
                 ),
                 None => None,
@@ -394,8 +408,11 @@ impl Expression {
     }
 
     fn __clear__(&self) {
+        // The functions are dropped after the lock, as in `register_function`.
         let mut registered = self.registered.write().unwrap_or_else(|e| e.into_inner());
-        drop(std::mem::take(&mut *registered));
+        let cleared = std::mem::take(&mut *registered);
+        drop(registered);
+        drop(cleared);
     }
 }
 
@@ -405,7 +422,7 @@ fn json_error(e: serde_json::Error) -> PyErr {
 
 impl Expression {
     /// What the expression reads of its input, without bindings: a superset of what it reads
-    /// with any bindings. An expression that does not read its input needs none of its fields.
+    /// with any bindings that hide no built-in ([`jlens_core::Expression::hides_builtin`]). An expression that does not read its input needs none of its fields.
     fn input_read(&self) -> &Read {
         self.input_read.get_or_init(|| {
             self.inner

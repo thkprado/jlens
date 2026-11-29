@@ -349,14 +349,21 @@ impl Variables {
         bindings: &Bindings,
         documents: &[(&str, &Document)],
     ) -> Option<&BTreeMap<String, Read>> {
+        match self.hides(bindings, documents) {
+            true => None,
+            false => self.reads.as_ref(),
+        }
+    }
+
+    /// Whether `bindings` or `documents` hide a built-in the expression names.
+    pub(crate) fn hides(&self, bindings: &Bindings, documents: &[(&str, &Document)]) -> bool {
         let hides = |name: &str| self.builtins.binary_search(&name).is_ok();
-        let hidden = bindings.iter().any(|(name, _)| hides(name))
+        bindings.iter().any(|(name, _)| hides(name))
             || documents.iter().any(|&(name, _)| hides(name))
             || self
                 .builtins
                 .iter()
-                .any(|name| bindings.get_function(name).is_some());
-        if hidden { None } else { self.reads.as_ref() }
+                .any(|name| bindings.get_function(name).is_some())
     }
 }
 

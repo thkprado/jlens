@@ -162,6 +162,22 @@ fn errors_point_at_the_call() {
     assert_eq!(err.message(), "The rate service is down");
     assert_eq!(err.position(), Some(10));
     assert_eq!(err.token().as_deref(), Some("rate"));
+    // With a code of the catalog, the message given stays the message: the template, filled
+    // with the call's token, gave `The right side of the "sub" operator…` (0.38 #8).
+    let inner = Expression::compile("1 + 'a'").unwrap();
+    let message = inner
+        .evaluate(None, &Bindings::new())
+        .unwrap_err()
+        .message();
+    let sub = HostFunction::new(0, move |_, _| {
+        Err(Error::new("T2002").with("message", message.clone()))
+    });
+    let err = eval_with("$sub()", None, &Bindings::new().function("sub", sub)).unwrap_err();
+    assert_eq!(err.code(), "T2002");
+    assert_eq!(
+        err.message(),
+        r#"The right side of the "+" operator must evaluate to a number"#
+    );
 }
 
 #[test]
@@ -292,6 +308,19 @@ fn bindings_shadow_built_in_functions() {
     assert_eq!(
         eval("($sum := function($a) { 0 }; $sum([1]))", None, &b),
         Some(json!(0))
+    );
+    // The analysis takes `$sum` as the built-in: an application that cuts its input by it asks
+    // first whether the bindings hide one (0.38 #8).
+    let expr = Expression::compile("$sum(a)").unwrap();
+    assert!(expr.hides_builtin(&b));
+    assert!(expr.hides_builtin(&Bindings::new().var("sum", 1)));
+    assert!(!expr.hides_builtin(&Bindings::new()));
+    assert!(!expr.hides_builtin(&Bindings::new().function("count", add()).var("x", 1)));
+    // `count()` looks up a variable `count`.
+    assert!(
+        Expression::compile("count()")
+            .unwrap()
+            .hides_builtin(&Bindings::new().var("count", 1))
     );
 }
 

@@ -13,9 +13,19 @@ All notable changes are recorded here. The format follows
   `jlens-schema`'s call diagnostics use it.
 - `Node::for_each_attr_child` visits the children of a node's predicates, stages and group-by
   without those of its kind.
+- `Expression::hides_builtin` tells whether bindings hide a built-in the expression names,
+  which `reads` and `reads_with` take as the built-in's: the input of that evaluation must not
+  be cut by them.
 
 ### Changed
 
+- An error whose `message` its code's template does not take has that message: a host
+  function's error with a code of the catalog, such as `T2002` from an evaluation it ran, kept
+  its code and took the template's message, filled with the host function's name
+  (`The right side of the "sub" operator…`), in `Error::message` and the audits.
+- Python: input nested more than 1,000 levels deep fails with `U1004` where the evaluation
+  reads the level past them, as in the Java package; a deeper list read down to its bottom
+  overflowed the stack when its levels were dropped.
 - A range with an end beyond ±(2^53 − 1) fails with `T2003` or `T2004`, as an end that is not an
   integer does: `[1e20..1e20]` gave `[9223372036854776000]`, and jsonata-js fails without a
   code.
@@ -87,6 +97,13 @@ All notable changes are recorded here. The format follows
 - The C API drops the expressions, bindings and options a thread found once they are freed, at
   that thread's next call, as it drops the documents: a thread that stopped evaluating kept
   them.
+- `evaluate_json` in Python and `evaluateJson` in Java, with a binding named after a built-in
+  the expression calls, parse the input whole: `$count(a)` with a host function `count` read
+  `a` cut as the built-in reads it, and gave undefined where `evaluate` gave the field.
+- Python: `register_function` drops the function it replaces after the lock, so that a
+  `__del__` that evaluates the expression no longer deadlocks, and the collector's clearing does
+  the same; the `limits` of
+  `evaluate_with_audit` are read under the lock of their `dict`, as the input is.
 
 ### Step counts
 

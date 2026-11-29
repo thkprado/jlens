@@ -233,6 +233,13 @@ def test_deep_values_fail_cleanly():
     with pytest.raises(ValueError):
         Expression("$").evaluate(None, {"deep": deep})
     assert Expression("$").evaluate(deep_list(900)) == deep_list(900)
+    # Read one level at a time, input nested past 1,000 levels fails as in the other bindings,
+    # and the levels read are dropped without recursion (0.38 #8).
+    bottom = Expression("($f := function($v) { $type($v) = 'array' ? $f($v[0]) : $v }; $f($))")
+    assert bottom.evaluate(deep_list(1000)) == 1
+    raises("U1004", bottom.evaluate, deep_list(1001))
+    error = raises("U1004", bottom.evaluate, deep_list(100_000))
+    assert "1000 levels" in str(error)
     # Closures chained by a tail-recursive function are dropped without recursion, and the
     # audit of a deep recursion nests at most 250 levels (0.38 #14).
     closures = "$f := function($n, $g) { $n = 0 ? $g : $f($n - 1, function() { $g() }) }"
@@ -261,6 +268,9 @@ def test_evaluate_json():
     assert Expression("$x").evaluate_json(None, {"x": [1]}) == "[1]"
     with pytest.raises(ValueError):
         expr.evaluate_json("{")
+    # A binding that hides a built-in, which the cut takes for the built-in (0.38 #8).
+    shadowed = Expression("$count(a)")
+    assert shadowed.evaluate_json('{"a": {"b": 42}}', {"count": lambda x: x["b"]}) == "42"
 
 
 def test_bindings():
@@ -635,6 +645,21 @@ def test_host_functions_in_the_bindings():
     assert Expression("$len('abc')").evaluate(None, {"len": len}) == 3
 
 
+DEL_EVALUATES = """
+from jlens import Expression
+expr = Expression("$tax()")
+seen = []
+class Evaluates:
+    def __call__(self):
+        return 1
+    def __del__(self):
+        seen.append(expr.evaluate(None, {"tax": lambda: 0}))
+expr.register_function("tax", Evaluates())
+expr.register_function("tax", lambda: 3)
+print(seen)
+"""
+
+
 def test_register_function():
     expr = Expression("$tax(100) + price.$tax()")
     expr.register_function("tax", lambda amount, rate: amount * (rate or 0.25), "<n-n?:n>")
@@ -653,6 +678,10 @@ def test_register_function():
     assert info.value.code.startswith("S04")
     with pytest.raises(TypeError):
         expr.register_function("f", 1)
+    # A function replaced is dropped after the lock: its `__del__` may evaluate the expression
+    # (0.38 #8). In a new interpreter, as the deadlock held the GIL.
+    run = subprocess.run([sys.executable, "-c", DEL_EVALUATES], capture_output=True, timeout=30)
+    assert (run.returncode, run.stdout.strip()) == (0, b"[0]"), run.stderr.decode(errors="replace")
     # Usable from other threads, given a large enough stack on musl (see the Python guide).
     musl = platform.libc_ver()[0] == "musl"
     previous = threading.stack_size(8 << 20) if musl else 0
@@ -833,6 +862,12 @@ def test_evaluate_with_audit():
     assert failing["result"] is None
     limited = Expression("[1..100]").evaluate_with_audit(max_array_length=50)
     assert limited["error"]["code"] == "U1001"
+    # A host function's error keeps its message, also with a code of the catalog (0.38 #8).
+    inner = Expression("1 + 'a'")
+    host = Expression("$sub()").evaluate_with_audit(None, {"sub": lambda: inner.evaluate()})
+    message = 'The right side of the "+" operator must evaluate to a number'
+    assert (host["error"]["code"], host["error"]["message"]) == ("T2002", message)
+    assert host["audit"]["header"]["error"]["message"] == message
 
     with pytest.raises(ValueError):
         expr.evaluate_with_audit(level="everything")

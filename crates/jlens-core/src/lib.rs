@@ -204,6 +204,22 @@ impl Expression {
         reads::analyse(&self.compiled.ast, bindings)
     }
 
+    /// Whether `bindings` hold a variable or a host function named after a built-in function
+    /// the expression names. Such a binding shadows the built-in during the evaluation, but
+    /// [`reads`](Expression::reads) and [`reads_with`](Expression::reads_with) take the name as
+    /// the built-in's: the input of that evaluation must not be cut by them.
+    ///
+    /// The built-ins the expression names are found by the first call with bindings, and kept.
+    pub fn hides_builtin(&self, bindings: &Bindings) -> bool {
+        if bindings.vars.is_empty() && bindings.functions.is_none() {
+            return false;
+        }
+        self.compiled
+            .variables
+            .get_or_init(|| reads::variables(&self.compiled.ast))
+            .hides(bindings, &[])
+    }
+
     /// Where in its source the expression reads each field and uses a value whole, by the
     /// analysis of [`reads_with`](Expression::reads_with) with `bindings`: what rewriting the
     /// names of renamed fields takes ([`reads::Sites`]).

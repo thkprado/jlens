@@ -275,6 +275,7 @@ expressions.
   keep them all. The keys are those of the JSON form, which the other packages and the CLI share.
 - **A binding named after a built-in function** shadows it during the evaluation, but the
   analysis takes the name as the built-in's: such an application cannot cut its input by it.
+  `evaluate_json` checks this itself, and then parses the input whole.
 
 `Document.from_json(text, read)` parses JSON text cut by a `Read`, the `"input"` of `reads()` or
 of `union_reads()`. It skips the fields the `Read` leaves out, which on a wide document is
