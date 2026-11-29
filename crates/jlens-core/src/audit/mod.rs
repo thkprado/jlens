@@ -281,7 +281,8 @@ pub struct AuditHeader {
     pub expression_hash: String,
     /// FNV-1a 64-bit hash of the input document's JSON text, in hexadecimal.
     pub input_hash: String,
-    /// The evaluation timestamp (`$now()`), in ISO 8601.
+    /// The evaluation timestamp in ISO 8601, as JavaScript's `toISOString` writes it: `$now()`
+    /// for the years 0 to 9999, a sign and six digits for the others (`+010000-01-01T00:00:00.000Z`).
     pub timestamp: String,
     /// Wall-clock duration of the evaluation, in milliseconds.
     pub duration_ms: f64,

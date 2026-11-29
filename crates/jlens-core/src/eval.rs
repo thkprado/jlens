@@ -3005,7 +3005,12 @@ impl<'a> Evaluator<'_, 'a> {
                 };
                 let from = match args.next() {
                     Some(Value::Number(n)) if n > 0.0 => {
-                        crate::regex::Offset::from_utf16(&text, n as usize)
+                        let from = crate::regex::Offset::from_utf16(&text, n as usize);
+                        // `RegExp.prototype.exec` finds nothing from a `lastIndex` past the end.
+                        if from.utf16 < n as usize {
+                            return Ok(Value::Undefined);
+                        }
+                        from
                     }
                     _ => crate::regex::Offset::START,
                 };
@@ -3104,7 +3109,10 @@ impl<'a> Evaluator<'_, 'a> {
             }
             Function::Native(_) | Function::Host(_) => {
                 let params = match &**f {
-                    Function::Native(native) => native.params.len(),
+                    // jsonata-js reads the parameters from the function's source text, and
+                    // `''.split(',')` gives one: a function declared with none, such as `$zip`,
+                    // takes the first argument.
+                    Function::Native(native) => native.params.len().max(1),
                     _ => f.arity(),
                 };
                 Value::function(Function::Partial {

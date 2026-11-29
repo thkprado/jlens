@@ -2435,6 +2435,8 @@ fn small_differences_from_jsonata_js() {
         "$toMillis('2020-01-01T24:01:00Z')",
         "$toMillis('2020-01-01T24:00:01Z')",
         "$toMillis('2020-01-01T24:00:00.001Z')",
+        "$toMillis('2020-01-01T24:00:00.0001Z')",
+        "$toMillis('2020-01-01T24:00:00.0000000001Z')",
         "$toMillis('2020-01-01T10:00:00+25:00')",
         "$toMillis('2020-01-01T10:00:00+24:00')",
         "$toMillis('2020-01-01+01:00')",
@@ -2448,7 +2450,8 @@ fn small_differences_from_jsonata_js() {
     }
     for (expr, millis) in [
         ("$toMillis('2020-01-01T24:00:00Z')", 1_577_923_200_000_u64),
-        ("$toMillis('2020-01-01T24:00:00.0001Z')", 1_577_923_200_000),
+        ("$toMillis('2020-01-01T24:00:00.0000Z')", 1_577_923_200_000),
+        ("$toMillis('2020-01-01T10:00:00.0009Z')", 1_577_872_800_000),
         ("$toMillis('2020-01-01T10:00:00+2359')", 1_577_786_460_000),
         ("$toMillis('2020-01-01Z')", 1_577_836_800_000),
         ("$toMillis('2021-400', '[Y]-[d]')", 1_612_396_800_000),
@@ -2740,4 +2743,82 @@ fn the_input_is_found_as_a_variable_unless_it_is_hidden() {
         .evaluate(None, &bindings)
         .unwrap();
     assert_eq!(result, None);
+}
+
+/// Small differences from jsonata-js 2.3.0, a second pass, each checked there (0.38 #27).
+#[test]
+fn small_differences_from_jsonata_js_second_pass() {
+    let none = json!(null);
+    // A built-in declared with no parameter in JavaScript, such as `zip()`, takes one in a
+    // partial application, as jsonata-js reads the parameters from the function's text.
+    for (expr, expected) in [
+        ("$zip([1,2], ?)([3,4])", json!([[1], [2]])),
+        ("$zip(?, [1,2])([3,4])", json!([[3], [4]])),
+        ("$zip(?)([3,4])", json!([[3], [4]])),
+        ("$zip([1], ?, ?)([2], [3])", json!([[1]])),
+        ("$random(?)(5) < 1", json!(true)),
+    ] {
+        assert_eq!(eval(expr, none.clone()), Some(expected), "{expr}");
+    }
+    // A bare `%` in a predicate is the step's parent, as `(%)` is; it reached the grandparent
+    // (jsonata-js leaves it unresolved: compatibility.md).
+    let input = json!({"a": {"b": [1, 2]}, "e": {"f": {}}});
+    for (expr, expected) in [
+        ("a[%]", Some(json!({"b": [1, 2]}))),
+        ("a[(%)]", Some(json!({"b": [1, 2]}))),
+        ("a[%].b", Some(json!([1, 2]))),
+        ("a.b[%]", Some(json!([1, 2]))),
+        ("a.b[%].%", Some(json!([{"b": [1, 2]}, {"b": [1, 2]}]))),
+        ("e.f[%]", Some(json!({}))),
+        ("b[%]", None),
+    ] {
+        assert_eq!(eval(expr, input.clone()), expected, "{expr}");
+    }
+    for source in ["$[%]", "$[(%)]"] {
+        let err = Expression::compile(source).unwrap_err();
+        assert_eq!(err.code(), "S0217", "{source}");
+    }
+    // `$replace` keeps `start + length` as jsonata-js does, and `substring` reads a negative
+    // or NaN offset as 0.
+    let matcher = |start: &str| {
+        format!(
+            "$replace('hello', function($s){{{{'match': 'e', 'start': {start}, 'end': 0, \
+             'groups': [], 'next': function(){{$u}}}}}}, 'X')"
+        )
+    };
+    for (start, expected) in [
+        ("-2", "Xhello"),
+        ("0/0", "Xhello"),
+        ("-9", "Xhello"),
+        ("1.5", "hXllo"),
+        ("3", "helXo"),
+        ("1e300", "helloX"),
+    ] {
+        let expr = matcher(start);
+        assert_eq!(eval(&expr, none.clone()), Some(json!(expected)), "{expr}");
+    }
+    // A regex called from past the string's end finds nothing, as `RegExp.prototype.exec`.
+    for (expr, expected) in [
+        ("(/a*/)('a', 5)", None),
+        ("(/a*/)('a', 2)", None),
+        (
+            "(/a*/)('a', 1)",
+            Some(json!({"match": "", "start": 1, "end": 1, "groups": []})),
+        ),
+        (
+            "(/a*/)('a', 1.9)",
+            Some(json!({"match": "", "start": 1, "end": 1, "groups": []})),
+        ),
+        (
+            "(/a*/)('a', -1)",
+            Some(json!({"match": "a", "start": 0, "end": 1, "groups": []})),
+        ),
+        (
+            "(/b/)('😀b', 2)",
+            Some(json!({"match": "b", "start": 2, "end": 3, "groups": []})),
+        ),
+        ("(/b/)('😀b', 4)", None),
+    ] {
+        assert_eq!(eval(expr, none.clone()), expected, "{expr}");
+    }
 }

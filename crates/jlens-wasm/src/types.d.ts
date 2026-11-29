@@ -157,7 +157,7 @@ export interface AuditHeader {
   expressionHash: string;
   /** FNV-1a 64-bit hash of the input document's JSON text, in hexadecimal. */
   inputHash: string;
-  /** The evaluation timestamp (`$now()`), in ISO 8601. */
+  /** The evaluation timestamp in ISO 8601, as `Date.prototype.toISOString` writes it. */
   timestamp: string;
   durationMs: number;
   /** The steps the evaluation took, which an evaluation without an audit takes too. */

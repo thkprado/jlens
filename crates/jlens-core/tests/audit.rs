@@ -250,3 +250,31 @@ fn host_callback_nests_under_the_call() {
         ".header.durationMs" => "[duration]",
     });
 }
+
+/// The header's timestamp is written as `Date.prototype.toISOString` writes it, for any year
+/// of a JavaScript date: the default picture of `$now()` kept the year modulo 10,000, so the
+/// year 10000 read as 0000 (0.38 #27).
+#[test]
+fn the_timestamp_is_an_instant_for_any_year() {
+    let expr = Expression::compile("1").unwrap();
+    for (now, timestamp) in [
+        (0, "1970-01-01T00:00:00.000Z"),
+        (-1, "1969-12-31T23:59:59.999Z"),
+        (253_402_300_799_999, "9999-12-31T23:59:59.999Z"),
+        (253_402_300_800_000, "+010000-01-01T00:00:00.000Z"),
+        (8_640_000_000_000_000, "+275760-09-13T00:00:00.000Z"),
+        (-62_167_219_200_000, "0000-01-01T00:00:00.000Z"),
+        (-62_198_755_200_000, "-000001-01-01T00:00:00.000Z"),
+        (-8_640_000_000_000_000, "-271821-04-20T00:00:00.000Z"),
+    ] {
+        let tree = expr
+            .evaluate_audited(
+                None,
+                &Bindings::new(),
+                &Options::default().now(now),
+                &AuditOptions::decisions(),
+            )
+            .1;
+        assert_eq!(tree.header.timestamp, timestamp, "{now}");
+    }
+}

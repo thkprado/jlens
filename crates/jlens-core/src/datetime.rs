@@ -836,6 +836,31 @@ fn fields(millis: f64) -> Fields {
     }
 }
 
+/// `Date.prototype.toISOString`: a year past 0..=9999 has a sign and six digits
+/// (`+010000-01-01T00:00:00.000Z`), which `Date.parse` and Java's `Instant.parse` read; `None`
+/// for NaN or a date beyond the range. The default picture of `$fromMillis` writes the year
+/// modulo 10,000 instead, as jsonata-js does.
+pub(crate) fn iso_instant(millis: f64) -> Option<String> {
+    if millis.is_nan() || millis.abs() > MAX_MILLIS {
+        return None;
+    }
+    let f = fields(millis);
+    let year = if (0..=9999).contains(&f.year) {
+        format!("{:04}", f.year)
+    } else {
+        format!("{}{:06}", if f.year < 0 { '-' } else { '+' }, f.year.abs())
+    };
+    Some(format!(
+        "{year}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        f.month + 1,
+        f.day,
+        f.hours,
+        f.minutes,
+        f.seconds,
+        f.ms
+    ))
+}
+
 /// ISO 8601: the week (and the month-week in XPath F&O) starts on the Monday of the week that
 /// contains the first Thursday.
 fn start_of_first_week(year: i64, month: i64) -> f64 {
@@ -1427,8 +1452,10 @@ fn parse_iso8601(s: &str) -> Option<f64> {
     });
     // As `Date.parse`: 24:00 is the only time in hour 24, an offset is under 24 hours, and a
     // date without a time takes `Z` but no numeric offset. Nor does it take fractional seconds,
-    // which V8's fallback parser reads as a month or a day (compatibility.md).
-    if (h == 24.0 && (mi != 0.0 || sec != 0.0 || ms != 0.0))
+    // which V8's fallback parser reads as a month or a day (compatibility.md). At hour 24 every
+    // digit of the fraction counts, not only the milliseconds kept (`24:00:00.0001` is NaN).
+    let fraction = group(7).is_some_and(|f| f.bytes().any(|b| b != b'0'));
+    if (h == 24.0 && (mi != 0.0 || sec != 0.0 || fraction))
         || int(9, 0.0) > 23.0
         || (group(4).is_none() && (group(8).is_some() || group(7).is_some()))
     {

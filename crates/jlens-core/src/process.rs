@@ -613,14 +613,17 @@ impl<'a> Processor<'a> {
         let stage_span = Span::new(pos.saturating_sub(1), span.end);
         {
             let step = last_step(&mut result);
-            for slot in predicate.attrs.seeking_parent.clone() {
+            // A bare `%` is the step's parent, as `(%)` is: jsonata-js reads only the slots
+            // the predicate passes up, so it leaves that one unresolved (compatibility.md).
+            let seeking = ancestry(&predicate);
+            for &slot in &seeking {
                 if self.slots[slot].level == 1 {
                     self.seek_parent(step, slot)?;
                 } else {
                     self.slots[slot].level -= 1;
                 }
             }
-            step.attrs.seeking_parent.extend(ancestry(&predicate));
+            step.attrs.seeking_parent.extend(seeking);
             let stage = Stage::Filter {
                 constant: is_constant(&predicate),
                 expr: Box::new(predicate),

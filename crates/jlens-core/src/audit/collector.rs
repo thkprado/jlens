@@ -66,8 +66,7 @@ impl AuditCollector {
                 engine: concat!("jlens-core ", env!("CARGO_PKG_VERSION")).into(),
                 expression_hash: fnv1a(&self.source),
                 input_hash: self.input_hash,
-                timestamp: crate::datetime::from_millis(self.timestamp, None, None, usize::MAX)
-                    .unwrap_or_default(),
+                timestamp: crate::datetime::iso_instant(self.timestamp).unwrap_or_default(),
                 duration_ms: self
                     .started
                     .map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0),

@@ -615,10 +615,18 @@ pub(super) fn replace<'a>(
         return Ok(Value::String(s));
     }
     let mut slicer = Utf16Slicer::new(&s);
-    let mut position = 0; // UTF-16 offset
+    // UTF-16 offsets, kept as jsonata-js keeps them: `str.substring(position, start)` and
+    // `position = start + length` with the matcher's `start`, which may be negative or NaN.
+    // `as usize` reads them as `substring` does: NaN and below zero as 0, past the string as its
+    // end (0.38 #14, #27).
+    let mut position = 0.0;
     while !matches.is_undefined() && limit.is_none_or(|l| count < l) {
-        let start = field_usize(&matches, "start");
-        push_within(&mut result, &slicer.slice(position, Some(start)), max)?;
+        let start = field(&matches, "start").as_number().unwrap_or(0.0);
+        push_within(
+            &mut result,
+            &slicer.slice(position as usize, Some(start as usize)),
+            max,
+        )?;
         match &replacement {
             Value::String(r) => substitute_object(&mut result, r, &matches, max)?,
             func => match ev.callback(func, vec![matches.clone()], call.env, call.unwrapped(2))? {
@@ -633,12 +641,11 @@ pub(super) fn replace<'a>(
             },
         }
         let matched_len = field(&matches, "match").as_str().map_or(0, utf16_len);
-        // A matcher may give a `start` past the string, read as `usize::MAX` (0.38 #14).
-        position = start.saturating_add(matched_len);
+        position = start + matched_len as f64;
         count += 1.0;
         matches = evaluate_matcher(ev, &field(&matches, "next"), Value::Undefined, call, true)?;
     }
-    push_within(&mut result, &slicer.slice(position, None), max)?;
+    push_within(&mut result, &slicer.slice(position as usize, None), max)?;
     Ok(Value::string(result))
 }
 
