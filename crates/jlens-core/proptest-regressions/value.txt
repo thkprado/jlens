@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc d38345d9c233fac3fcfe8694e040a0d64e1a3be61373e3852394445769eceb41 # shrinks to shape = Array([Object([("", Null), ("\u{1}a", Number(inf))])], 0), limit = 9
 cc 4d3e708302f3305b0deeefcca841eeb35f3eae9bffd44b9de967f86d9fa779fb # shrinks to shape = Object([("a😀\"", Array([Undefined, Function], 0)), ("", Array([Number(inf)], 0))]), limit = 21
+cc b472b1b74e152a111199bed9d65b4ac8120ca46629da48132c67cbab7919efd9 # shrinks to shape = Array([Array([Undefined, String(""), Input(Array [Array [], false])], 0), Object([("", Null), ("aé\u{1}", Number(inf))])], 0), limit = 24
