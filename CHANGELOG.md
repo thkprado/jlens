@@ -141,7 +141,9 @@ All notable changes are recorded here. The format follows
   Nested disjunctions keep their alternations at most 256 deep before they balance them, and are
   optimized in time linear in their terms: 254 disjunctions of 64 terms, nested (33 KB),
   overflowed the stack of Wasm. With `utf16` and `u`, a backreference never splits a surrogate
-  pair (`/(\uD83D)\1.*x/u` panicked).
+  pair (`/(\uD83D)\1.*x/u` panicked). In a lookbehind, a string of a class of `v` matches
+  backwards (`"ab" ~> /(?<=[\q{ab}])/vi` matched `"ba"` only), and named groups keep their names
+  (`a` and `b` were swapped in `(?<=(?<a>x)(?<b>y))`).
   It takes `regress`'s commit `b1f6521`, which reads the table of upper cases with a check under
   `prohibit-unsafe`, the feature jlens builds it with. jlens now builds it with
   `index-positions` too, so that no `unsafe` code runs: positions were pointers, whose

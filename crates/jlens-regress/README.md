@@ -185,6 +185,10 @@ Found by outside reviews of jlens (0.35.3):
 - With `utf16` and `u`, a backreference never ends inside a surrogate pair, nor starts inside one
   in a lookbehind: `/(\uD83D)\1/u` matched the high half of a pair, and a loop after it then
   stepped back over the whole pair, past its minimum, which panicked.
+- In a lookbehind, a string of a class of `v` that takes several instructions (with `i`, or a lone
+  surrogate, or any string under `utf16`) reads them backwards: `[\q{ab}]` with `vi` matched
+  `ba` and not `ab`. A group's name goes with its number: the groups of a lookbehind are emitted
+  in reverse, and in `(?<=(?<a>x)(?<b>y))` the names went to each other's groups.
 
 ## Ported from upstream
 

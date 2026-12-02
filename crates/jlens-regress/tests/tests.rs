@@ -3261,3 +3261,40 @@ fn test_nested_disjunctions_stay_shallow() {
         start.elapsed()
     );
 }
+
+// jlens-regress: in a lookbehind, a string of a `v` class that lowers to several instructions
+// matches backwards, as the lookbehind reads, and named groups keep their names. A string's
+// instructions were emitted in its order, so that `[\q{ab}]` with `vi` matched `ba`, and the
+// names were given in the order the reversed groups were emitted, so `a` named `y`.
+#[test]
+fn test_lookbehind_strings_and_names() {
+    test_with_configs(test_lookbehind_strings_and_names_tc)
+}
+
+fn test_lookbehind_strings_and_names_tc(tc: TestConfig) {
+    for flags in ["v", "vi"] {
+        let re = tc.compilef(r"(?<=[\q{ab}])", flags);
+        assert_eq!(re.find("ab").map(|m| m.range()), Some(2..2), "{flags}");
+        assert!(re.find("ba").is_none(), "{flags}");
+        let re = tc.compilef(r"(?<=[\q{abc|d}])x", flags);
+        assert_eq!(re.find("abcx").map(|m| m.range()), Some(3..4), "{flags}");
+        assert!(re.find("cbax").is_none(), "{flags}");
+        // A lookahead in a lookbehind reads forwards again.
+        let re = tc.compilef(r"(?<=(?=[\q{ab}])..)x", flags);
+        assert_eq!(re.find("abx").map(|m| m.range()), Some(2..3), "{flags}");
+        assert!(re.find("bax").is_none(), "{flags}");
+    }
+    let re = tc.compile(r"(?<=(?<a>x)(?<b>y))z");
+    let found = re.find("xyz").unwrap();
+    assert_eq!(found.named_group("a"), Some(0..1));
+    assert_eq!(found.named_group("b"), Some(1..2));
+    let names: Vec<_> = found.named_groups().collect();
+    assert_eq!(names, vec![("a", Some(0..1)), ("b", Some(1..2))]);
+    let re = tc.compile(r"(?<p>y)(?<=(?<a>x)(y)(?<b>y))(?<n>w)(?<z>q)?");
+    let found = re.find("xyyw").unwrap();
+    assert_eq!(found.named_group("p"), Some(2..3));
+    assert_eq!(found.named_group("n"), Some(3..4));
+    assert_eq!(found.named_group("a"), Some(0..1));
+    assert_eq!(found.named_group("b"), Some(2..3));
+    assert_eq!(found.named_group("z"), None);
+}

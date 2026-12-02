@@ -163,9 +163,19 @@ impl Emitter {
     }
 
     // Emit a sequence of code points, lowering to literal bytes (UTF-8).
+    // jlens-regress: `backwards` in a lookbehind, which reads the last piece first; each piece
+    // reads its bytes in their order.
     #[cfg(not(feature = "utf16"))]
-    fn emit_code_point_sequence(&mut self, cps: &[u32], icase: bool) -> Result<(), Error> {
-        let pieces = lower_code_point_sequence(cps, icase, self.result.flags.unicode);
+    fn emit_code_point_sequence(
+        &mut self,
+        cps: &[u32],
+        icase: bool,
+        backwards: bool,
+    ) -> Result<(), Error> {
+        let mut pieces = lower_code_point_sequence(cps, icase, self.result.flags.unicode);
+        if backwards {
+            pieces.reverse();
+        }
         for piece in pieces {
             self.emit_node(&Node::from(piece))?;
         }
@@ -173,10 +183,17 @@ impl Emitter {
     }
 
     // Emit a sequence of code points, in a UTF-16 friendly way.
+    // jlens-regress: `backwards` in a lookbehind, which reads the last code point first.
     #[cfg(feature = "utf16")]
-    fn emit_code_point_sequence(&mut self, cps: &[u32], icase: bool) -> Result<(), Error> {
+    fn emit_code_point_sequence(
+        &mut self,
+        cps: &[u32],
+        icase: bool,
+        backwards: bool,
+    ) -> Result<(), Error> {
         let unicode = self.result.flags.unicode;
-        for &cp in cps {
+        for i in 0..cps.len() {
+            let cp = cps[if backwards { cps.len() - 1 - i } else { i }];
             let chars = unicode::expand_code_point(cp, icase, unicode);
             let node = match chars.len() {
                 0 => panic!("Char should always unfold to at least itself"),
@@ -191,7 +208,12 @@ impl Emitter {
 
     /// Lower a `Node::StringSet` to a right-leaning chain of `Insn::Alt` over the
     /// alternatives.
-    fn emit_string_set(&mut self, alternatives: &[Box<[u32]>], icase: bool) -> Result<(), Error> {
+    fn emit_string_set(
+        &mut self,
+        alternatives: &[Box<[u32]>],
+        icase: bool,
+        backwards: bool,
+    ) -> Result<(), Error> {
         let Some((last, priors)) = alternatives.split_last() else {
             // Empty string sets always fail.
             self.emit_insn(Insn::JustFail);
@@ -203,7 +225,7 @@ impl Emitter {
         for cps in priors.iter() {
             // Start with an alt jumping to the next string.
             let alt_idx = self.emit_insn_offset(Insn::Alt { secondary: 0 });
-            self.emit_code_point_sequence(cps, icase)?;
+            self.emit_code_point_sequence(cps, icase, backwards)?;
             // On success, jump past the remaining alternatives.
             // On failure, the Alt resumes at the next alternative.
             jump_fixups.push(self.emit_insn_offset(Insn::Jump { target: 0 }));
@@ -215,7 +237,7 @@ impl Emitter {
         }
         // Emit the last alternative.
         // Note this naturally falls through to the end of the string set.
-        self.emit_code_point_sequence(last, icase)?;
+        self.emit_code_point_sequence(last, icase, backwards)?;
         // Fix up any "on success" jumps.
         let end = self.next_offset();
         for jump_idx in jump_fixups {
@@ -293,6 +315,8 @@ impl Emitter {
             },
             NodeLookaroundAssertionFinish {
                 lookaround_instruction_index: u32,
+                // jlens-regress: whether the lookaround is itself in a lookbehind.
+                outer_in_lookbehind: bool,
             },
             NodeAltMiddle {
                 alt_instruction_index: u32,
@@ -309,6 +333,8 @@ impl Emitter {
         }
 
         let mut stack = vec![Emitter::Node(node)];
+        // jlens-regress: whether the node emitted is matched backwards, in a lookbehind.
+        let mut in_lookbehind = false;
 
         while let Some(inst) = stack.pop() {
             match inst {
@@ -329,7 +355,9 @@ impl Emitter {
                 }
                 Emitter::NodeLookaroundAssertionFinish {
                     lookaround_instruction_index,
+                    outer_in_lookbehind,
                 } => {
+                    in_lookbehind = outer_in_lookbehind;
                     self.emit_insn(Insn::Goal);
                     // Fix up the continuation.
                     let next_insn = self.next_offset();
@@ -407,7 +435,7 @@ impl Emitter {
                     Node::StringSet {
                         alternatives,
                         icase,
-                    } => self.emit_string_set(alternatives, *icase)?,
+                    } => self.emit_string_set(alternatives, *icase, in_lookbehind)?,
                     Node::MatchAny => self.emit_insn(Insn::MatchAny),
                     Node::MatchAnyExceptLineTerminator => {
                         self.emit_insn(Insn::MatchAnyExceptLineTerminator)
@@ -452,7 +480,14 @@ impl Emitter {
                     Node::CaptureGroup { id, contents, name } => {
                         let group = *id;
                         self.result.groups += 1;
-                        self.group_names.push(name.as_deref().unwrap_or("").into());
+                        // jlens-regress: the name goes with the group's number. A lookbehind's
+                        // groups are emitted in reverse, so that pushing the names in the
+                        // order emitted gave them to each other's groups.
+                        let index = group as usize;
+                        if self.group_names.len() <= index {
+                            self.group_names.resize(index + 1, "".into());
+                        }
+                        self.group_names[index] = name.as_deref().unwrap_or("").into();
                         self.emit_insn(Insn::BeginCaptureGroup(group));
                         stack.push(Emitter::EndCaptureGroup { group });
                         stack.push(Emitter::Node(contents));
@@ -481,7 +516,9 @@ impl Emitter {
                         };
                         stack.push(Emitter::NodeLookaroundAssertionFinish {
                             lookaround_instruction_index: lookaround,
+                            outer_in_lookbehind: in_lookbehind,
                         });
+                        in_lookbehind = *backwards;
                         stack.push(Emitter::Node(contents));
                     }
                     &Node::WordBoundary {
