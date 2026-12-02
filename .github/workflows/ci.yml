@@ -307,6 +307,7 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: "{x86_64,aarch64}-*"
           path: dist
           merge-multiple: true
       - run: cargo xtask npm-cli dist
@@ -366,6 +367,7 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: "{x86_64,aarch64}-*"
           path: dist
           merge-multiple: true
       - working-directory: editors/vscode
@@ -426,6 +428,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: "{x86_64,aarch64}-*"
           path: dist
           merge-multiple: true
       - run: sha256sum -- *.tar.gz > SHA256SUMS
@@ -507,6 +510,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: "{x86_64,aarch64}-*"
           path: dist
           merge-multiple: true
       - run: sha256sum -- *.zip > SHA256SUMS
