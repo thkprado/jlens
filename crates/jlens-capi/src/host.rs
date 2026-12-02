@@ -345,7 +345,9 @@ fn call_in(frame: u64, index: u32, arguments: u64) -> Result<Vec<u8>, Vec<u8>> {
             .call
             .function(index as usize)
             .ok_or_else(|| invalid("function", format!("argument {index} is not a function")))?;
-        match callable.call(&args) {
+        // The function runs in the evaluation of its frame, whose source the host calls it
+        // makes take for their errors, not that of an evaluation nested since.
+        match SOURCE.set(found.source, || callable.call(&args)) {
             Ok(None) => Ok(vec![REPLY_UNDEFINED]),
             Ok(Some(value)) => {
                 let mut encoder = Encoder::new(vec![REPLY_VALUES]);

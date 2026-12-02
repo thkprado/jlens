@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
 import org.junit.jupiter.api.Test;
@@ -114,5 +116,34 @@ class ExpressionTest {
                 assertEquals(expected, pad.evaluate(Map.of("n", n)));
             }
         }
+    }
+
+    @Test
+    void loneSurrogatesBecomeReplacementCharacters() throws Exception {
+        // 0.38 #33: a lone surrogate became '?' on its way to the C API, as the rest of jlens
+        // reads it as U+FFFD: `s = '?'` was true, and a key "\uD800" took the value of "?".
+        try (Expression equal = Expression.compile("[s = '?', s = '\uFFFD']");
+                Expression keys = Expression.compile("[$keys($), `?`, $merge([$]).`?`]");
+                Expression variable = Expression.compile("[$x, $f()]");
+                Expression lone = Expression.compile("'a\uD800'");
+                Bindings bindings = Bindings.builder().value("x", "\uDC00")
+                        .function("f", 0, a -> "b\uD800").build();
+                Document document = Document.fromJson("\"\uDBFF\"")) {
+            assertEquals(List.of(false, true), equal.evaluate(Map.of("s", "\uD800")));
+            Map<String, Object> input = new LinkedHashMap<>();
+            input.put("?", 2L);
+            input.put("\uD800", 1L);
+            assertEquals(List.of("?", "\uFFFD", 2L, 2L), keys.evaluate(input));
+            assertEquals(List.of("\uFFFD", "b\uFFFD"), variable.evaluate(null, bindings));
+            assertEquals("a\uFFFD", lone.evaluate());
+            assertEquals("\uFFFD", Expression.compile("$").evaluate(document));
+        }
+        // Json.quote writes U+FFFD, which Read.fromJson reads back: it refused its own toJson.
+        String json = new Read.Fields(Map.of("\uD800", Read.WHOLE)).toJson();
+        assertEquals("{\"\uFFFD\":true}", json);
+        assertEquals(new Read.Fields(Map.of("\uFFFD", Read.WHOLE)), Read.fromJson(json));
+        // A pair stays a pair; its halves apart are lone.
+        assertEquals("😀x�x�",
+                Expression.compile("$").evaluate("😀x\uD83Dx\uDE00"));
     }
 }

@@ -282,6 +282,37 @@ fn eval_reproducible() {
         jlens(&["eval", "--no-input", "--now", "-1000", "$millis()"], None),
         "exit: 0\n--- stdout\n-1000\n--- stderr\n"
     );
+    // Within 8.64e15 ms of 1970, as a JavaScript date and in the packages (0.38 #33: an audit's
+    // timestamp was "", and the run exited 0); in a test file too.
+    for now in ["8640000000000001", "-8640000000000001"] {
+        let out = jlens(
+            &["eval", "--no-input", "--now", now, "--audit", "json", "1"],
+            None,
+        );
+        assert!(out.starts_with("exit: 2\n"), "{out}");
+    }
+    let out = jlens(
+        &[
+            "eval",
+            "--no-input",
+            "--now",
+            "8640000000000000",
+            "$millis()",
+        ],
+        None,
+    );
+    assert!(
+        out.starts_with("exit: 0\n--- stdout\n8640000000000000\n"),
+        "{out}"
+    );
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("far-now.json");
+    std::fs::write(
+        &file,
+        r#"{"expr": "$millis()", "now": 8640000000000001, "cases": [{"result": 1}]}"#,
+    )
+    .unwrap();
+    let out = jlens(&["test", file.to_str().unwrap()], None);
+    assert!(out.contains("now must"), "{out}");
 }
 
 #[test]

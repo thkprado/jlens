@@ -539,9 +539,37 @@ final class Native {
         }
     }
 
-    /** A new buffer holding {@code text} in UTF-8. */
+    /** A new buffer holding {@code text} in UTF-8, as {@link #utf8} writes it. */
     static long buffer(String text) {
-        return buffer(text.getBytes(StandardCharsets.UTF_8));
+        return buffer(utf8(text));
+    }
+
+    /**
+     * {@code text} in UTF-8, each lone surrogate, which UTF-8 cannot hold, as U+FFFD, as the rest
+     * of jlens reads it: {@code getBytes} wrote {@code '?'} (0.38 #33). A text whose UTF-8 is as
+     * long as it is ASCII but for such {@code '?'}s, each at the index of its surrogate;
+     * otherwise any surrogate makes it look for lone ones.
+     */
+    static byte[] utf8(String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        int length = text.length();
+        if (bytes.length == length) {
+            for (int i = 0; i < length; i++) {
+                if (bytes[i] == '?' && Character.isSurrogate(text.charAt(i))) {
+                    return replaced(text);
+                }
+            }
+            return bytes;
+        }
+        for (int i = 0; i < length; i++) {
+            if (Character.isSurrogate(text.charAt(i))) return replaced(text);
+        }
+        return bytes;
+    }
+
+    /** {@code text} in UTF-8, with U+FFFD for each lone surrogate. */
+    private static byte[] replaced(String text) {
+        return Json.wellFormed(text).getBytes(StandardCharsets.UTF_8);
     }
 
     static void free(long buffer) {

@@ -5,7 +5,6 @@ import java.lang.invoke.VarHandle;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -208,7 +207,7 @@ final class Writer {
     }
 
     private void text(String s) {
-        byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+        byte[] utf8 = Native.utf8(s);
         room(4 + utf8.length);
         u32(utf8.length);
         System.arraycopy(utf8, 0, out, at, utf8.length);

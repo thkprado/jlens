@@ -2,7 +2,6 @@ package io.github.thkprado.jlens;
 
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
@@ -785,7 +784,7 @@ public final class Expression implements AutoCloseable {
     }
 
     private static byte[] utf8(String text) {
-        return text == null ? null : text.getBytes(StandardCharsets.UTF_8);
+        return text == null ? null : Native.utf8(text);
     }
 
     /**

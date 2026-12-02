@@ -193,8 +193,7 @@ final class Reader implements AutoCloseable {
     /** Replaces the level being written with the failure {@code e}. */
     private void fail(Throwable e) {
         at = 4;
-        byte[] message = (e instanceof Unreadable ? e.getMessage() : e.toString())
-                .getBytes(StandardCharsets.UTF_8);
+        byte[] message = Native.utf8(e instanceof Unreadable ? e.getMessage() : e.toString());
         room(1 + message.length);
         out[at++] = FAILED;
         System.arraycopy(message, 0, out, at, message.length);
@@ -324,7 +323,7 @@ final class Reader implements AutoCloseable {
     }
 
     private void text(String s) {
-        key(s.getBytes(StandardCharsets.UTF_8));
+        key(Native.utf8(s));
     }
 
     /** A text already in UTF-8. */
@@ -419,7 +418,7 @@ final class Reader implements AutoCloseable {
                     byte[][] keys = new byte[n][];
                     Shape[] shapes = new Shape[n];
                     for (int i = 0; i < n; i++) {
-                        keys[i] = names[i].getBytes(StandardCharsets.UTF_8);
+                        keys[i] = Native.utf8(names[i]);
                         shapes[i] = of(fields.get(names[i]));
                     }
                     yield new Shape(names, keys, shapes);

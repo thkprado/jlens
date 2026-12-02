@@ -175,13 +175,13 @@ fn load(path: PathBuf, args: &TestArgs) -> Result<Suite> {
     options.seed = file.seed;
     options.now = match &file.now {
         None => None,
-        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::Number(n)) => n.as_i64().and_then(eval::now_within),
         Some(Value::String(s)) => eval::parse_now(s).ok(),
         Some(_) => None,
     };
     if file.now.is_some() && options.now.is_none() {
         bail!(
-            "{}: now must be milliseconds since the epoch or an ISO 8601 timestamp",
+            "{}: now must be milliseconds since the epoch or an ISO 8601 timestamp, within 8.64e15 ms of 1970",
             path.display()
         );
     }

@@ -253,6 +253,21 @@ All notable changes are recorded here. The format follows
   level that failed to read there gave `U1004` for `U1006`). An audit writes its result within
   the size limit of the result, and the filters of the nodes it drops add to their parent's,
   one for each predicate (the root of `[1..12000].([1][false])` held 9,501).
+- Python: a `str` with a lone surrogate is encoded as UTF-8 with CPython's own
+  `surrogatepass`, so no error handler a program registers under that name runs while a level
+  is read (one that changed the dict raised a `PanicException`, one that raised gave `""`).
+- WebAssembly: a host function's `length` gives an arity of at most 65,535 (`Infinity` trapped
+  in `$f(?)`, and the expression could no longer be used or freed), and a partial application
+  of a host function checks `max_array_length`. An array's `length` is read once, as
+  `JSON.stringify` reads it, inside the helper: a `Proxy` whose `length` was `2.5` gave one
+  item, `17.5` read the items as an object's fields, and a `Symbol` threw through the module.
+- Java: a lone surrogate in a string or key sent to the native library is U+FFFD, as in the
+  other packages; it became `?` (`s = '?'` was true, and a key `"\uD800"` took the value of
+  `"?"`), and `Read.toJson` wrote it as it was, which `Read.fromJson` refused. An error of a
+  function called back from a nested evaluation has its `start` and `end` in its own
+  expression, not in the nested one's.
+- The C API's options and the CLI (`--now`, a test file's `now`) refuse a `now` past 8.64e15 ms
+  either side of 1970, as the packages do: an audit's timestamp was `""`.
 
 ### Step counts
 

@@ -1,7 +1,6 @@
 package io.github.thkprado.jlens;
 
 import java.lang.ref.Cleaner;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -98,7 +97,7 @@ public final class Schema implements AutoCloseable {
      *     jlens refuses ({@code U2005}, with the token {@code schema})
      */
     public static Schema fromJson(String text) {
-        return fromJson(text.getBytes(StandardCharsets.UTF_8));
+        return fromJson(Native.utf8(text));
     }
 
     /**
@@ -239,7 +238,7 @@ public final class Schema implements AutoCloseable {
          * @return this loader
          */
         public Loader document(String uri, String text) {
-            return document(uri, text.getBytes(StandardCharsets.UTF_8));
+            return document(uri, Native.utf8(text));
         }
 
         /**
@@ -266,7 +265,7 @@ public final class Schema implements AutoCloseable {
          *     {@code schema})
          */
         public Schema load(String text) {
-            return load(text.getBytes(StandardCharsets.UTF_8));
+            return load(Native.utf8(text));
         }
 
         /**

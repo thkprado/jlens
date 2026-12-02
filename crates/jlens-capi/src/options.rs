@@ -24,14 +24,18 @@ struct Given {
     max_string_length: Option<usize>,
     max_array_length: Option<usize>,
     max_result_size: Option<usize>,
-    /// Milliseconds since the epoch.
+    /// Milliseconds since the epoch, within [`MAX_NOW`].
     now: Option<i64>,
     seed: Option<u64>,
 }
 
+/// The farthest `now` from 1970, in milliseconds either way, as a JavaScript date: an audit's
+/// timestamp past it was empty.
+const MAX_NOW: u64 = 8_640_000_000_000_000;
+
 /// Reads options from JSON text: an object with `timeout` (milliseconds), `maxDepth`,
 /// `maxSteps`, `maxStringLength`, `maxArrayLength`, `maxResultSize`, `now` (milliseconds since
-/// the epoch) and `seed`. The error is a message.
+/// the epoch, within 8.64e15 either way) and `seed`. The error is a message.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Options, String> {
     let given: Given = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let timeout = given
@@ -41,6 +45,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Options, String> {
                 .map_err(|_| "timeout must be a non-negative number of milliseconds".to_owned())
         })
         .transpose()?;
+    if given.now.is_some_and(|now| now.unsigned_abs() > MAX_NOW) {
+        return Err("now must lie within 8.64e15 ms of 1970, as a JavaScript date".to_owned());
+    }
     let mut options = Options::default();
     options.timeout = timeout;
     options.max_depth = given.max_depth;

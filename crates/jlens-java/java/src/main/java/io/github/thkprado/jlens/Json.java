@@ -154,6 +154,7 @@ final class Json {
 
     /** {@code value} as a JSON string. */
     static String quote(String value) {
+        value = wellFormed(value);
         StringBuilder out = new StringBuilder(value.length() + 2).append('"');
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
@@ -245,7 +246,7 @@ final class Json {
             char c = next();
             if (c == '"') {
                 String string = out.toString();
-                if (!wellFormed(string)) throw malformed();
+                if (!isWellFormed(string)) throw malformed();
                 return string;
             }
             if (c < 0x20) throw malformed();
@@ -343,11 +344,27 @@ final class Json {
         return -1;
     }
 
+    /** {@code s} with each lone surrogate replaced by U+FFFD, as UTF-8 carries it. */
+    static String wellFormed(String s) {
+        if (isWellFormed(s)) return s;
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c) && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) {
+                out.append(c).append(s.charAt(++i));
+            } else {
+                out.append(Character.isSurrogate(c) ? '\uFFFD' : c);
+            }
+        }
+        return out.toString();
+    }
+
     /**
      * Whether {@code s} holds no lone surrogate, which UTF-8 cannot carry to the C API: it became
      * {@code '?'} there (0.38 #25).
      */
-    private static boolean wellFormed(String s) {
+    private static boolean isWellFormed(String s) {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (Character.isHighSurrogate(c) && i + 1 < s.length()

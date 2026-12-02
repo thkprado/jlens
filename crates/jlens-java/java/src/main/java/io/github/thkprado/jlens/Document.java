@@ -4,7 +4,6 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.Cleaner;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Map;
 
@@ -73,7 +72,7 @@ public final class Document implements AutoCloseable {
      * @throws JlensException when the text is not JSON ({@code U2001})
      */
     public static Document fromJson(String text, Read read) {
-        return fromJson(text.getBytes(StandardCharsets.UTF_8), read);
+        return fromJson(Native.utf8(text), read);
     }
 
     /**
@@ -119,8 +118,7 @@ public final class Document implements AutoCloseable {
         int count = 0;
         for (Map.Entry<String, Document> entry : documents.entrySet()) {
             String key = entry.getKey();
-            byte[] name = (key.startsWith("$") ? key.substring(1) : key)
-                    .getBytes(StandardCharsets.UTF_8);
+            byte[] name = Native.utf8(key.startsWith("$") ? key.substring(1) : key);
             long handle = entry.getValue().live();
             int end = at + 12 + name.length;
             if (end > list.length) list = Arrays.copyOf(list, Math.max(end, list.length * 2));

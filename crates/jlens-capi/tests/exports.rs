@@ -373,6 +373,11 @@ fn the_clock_and_the_seed_are_options() {
     assert_eq!(json(evaluate_with(random, None, fixed)), first);
     let document = document("[]", None);
     assert_eq!(json(on_document(random, document, fixed)), first);
+    let latest = options(r#"{"now": 8640000000000000}"#);
+    assert_eq!(
+        json(evaluate_with(now, None, latest)),
+        json!([8_640_000_000_000_000_i64, "5760-09-13T00:00:00.000Z"])
+    );
     let other = options(r#"{"seed": 43, "timeout": null}"#);
     assert_ne!(json(evaluate_with(random, None, other)), first);
     jlens_document_free(document);
@@ -386,6 +391,10 @@ fn options_not_in_their_form_fail_with_u2005() {
         r#"{"maxSteps": -1}"#,
         r#"{"seed": 1.5}"#,
         r#"{"now": "2026-10-25"}"#,
+        // Within 8.64e15 ms of 1970, as a JavaScript date and in the other packages (0.38 #33:
+        // an audit's timestamp was "").
+        r#"{"now": 8640000000000001}"#,
+        r#"{"now": -8640000000000001}"#,
         "[]",
         "{",
     ] {

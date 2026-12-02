@@ -100,7 +100,7 @@ $ jlens eval -f fixtures/shipping-rule.jsonata -i fixtures/online-store-order.js
 | `--max-string-length BYTES` | Stop an evaluation that builds a longer string (error `U1001`); the default is 256 MiB |
 | `--max-array-length N` | Stop an evaluation that builds an array of more items (error `U1001`); the default is 16,777,216 |
 | `--max-result-size BYTES` | Stop an evaluation whose result is larger as compact JSON, counting a value each time it appears (error `U1001`); the default is 256 MiB |
-| `--now TIME` | The time seen by `$now()` and `$millis()`: milliseconds since the epoch, or an ISO 8601 timestamp such as `2026-01-01T00:00:00Z` |
+| `--now TIME` | The time seen by `$now()` and `$millis()`: milliseconds since the epoch, or an ISO 8601 timestamp such as `2026-01-01T00:00:00Z`, within 8.64e15 ms of 1970, as a JavaScript date |
 | `--seed N` | Seed `$random()` and `$shuffle()`: the same seed gives the same results |
 
 Results are printed the way JavaScript prints JSON, so they match jsonata-js output: `2^64` prints

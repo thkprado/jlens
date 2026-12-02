@@ -157,6 +157,33 @@ class HostFunctionTest {
         assertEquals(7L, evaluate("$outer(function() { $seven() })", outer[0]));
     }
 
+    @Test
+    void anErrorOfAnOuterFunctionHasItsSpanInItsOwnSource() {
+        // Roadmap 0.38 #33: $mid, called from a nested evaluation, took that evaluation's source,
+        // "$inner()", for the offsets of the errors it received: 8 and 8 for 38 and 45.
+        String source = "$outer(function() { $mid(function() { 1 + 'a' }) })";
+        List<OptionalInt> spans = new ArrayList<>();
+        try (Bindings outer = Bindings.builder()
+                .function("outer", 1, args -> {
+                    JsonataFunction f = (JsonataFunction) args.get(0);
+                    try (Bindings inner = Bindings.builder().function("inner", 0, a -> f.call()).build()) {
+                        return evaluate("$inner()", inner);
+                    }
+                })
+                .function("mid", 1, args -> {
+                    try {
+                        return ((JsonataFunction) args.get(0)).call();
+                    } catch (JlensException e) {
+                        spans.addAll(List.of(e.position(), e.start(), e.end()));
+                        return 0;
+                    }
+                })
+                .build()) {
+            assertEquals(0L, evaluate(source, outer));
+        }
+        assertEquals(List.of(OptionalInt.of(41), OptionalInt.of(38), OptionalInt.of(45)), spans);
+    }
+
     private static final Bindings FUNCTIONS = Bindings.builder()
             .function("add", 2, args -> number(args.get(0)) + number(args.get(1)))
             .function("args", 1, args -> new ArrayList<>(args))

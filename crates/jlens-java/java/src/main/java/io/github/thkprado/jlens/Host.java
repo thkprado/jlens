@@ -1,6 +1,5 @@
 package io.github.thkprado.jlens;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -156,7 +155,7 @@ final class Host {
     }
 
     private static byte[] error(String envelope) {
-        byte[] text = envelope.getBytes(StandardCharsets.UTF_8);
+        byte[] text = Native.utf8(envelope);
         byte[] reply = new byte[1 + text.length];
         reply[0] = REPLY_ERROR;
         System.arraycopy(text, 0, reply, 1, text.length);
