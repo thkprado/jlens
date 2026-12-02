@@ -246,6 +246,50 @@ rounds, the two regular expression cases, medians: within -1.3% to +0.6% in `doc
 without `--timeout 60000`, and in `evaluate` with it; `evaluate` without it `regex` -3.3% (-1.2%
 fastest), `regex over a long text` -0.2%. Logs: M1 `~/workspaces/logs/038-24/`. x86_64 is in #19.
 
+## #31: the core's limits, fourth pass
+
+The fixes whose effect a test cannot show, measured with the release CLI on the Ryzen, the old
+binary built from `bd08224` (peak working set sampled every 5 ms, so a short spike may be missed):
+
+| Expression | Options | Before | After |
+|---|---|---:|---:|
+| `[1..1000000]^(1, …)`, twenty terms | `--max-steps 1100` | 197 ms, 511 MB | 30 ms, the range's array |
+| `$append([1..1000000], [1..1000000])` | `--max-array-length 1500000` | 106 ms, 122 MB | 65 ms, 52 MB |
+| `$uppercase($pad('', 3000000, 'ΐ'))` | `--max-string-length 7000000` | 147 ms, 61 MB | 118 ms, 27 MB |
+| `$string([$pad('', 3000000, '\u0001')])` | `--max-string-length 4000000` | 149 ms, 64 MB | 30 ms, 8 MB |
+| `$encodeUrlComponent($pad('', 3000000, 'é'))` | `--max-string-length 7000000` | 71 ms, 52 MB | 40 ms, 26 MB |
+| a transform deleting 5,999 of 6,000 fields | | 72 ms, 9 MB | 25 ms, 4 MB |
+
+Several changes are on common paths (the result's JSON, the field and step fast paths, `in`,
+constant filters, order-by, `$distinct`, signatures), so `cargo xtask ab bd08224 <commit>` on the
+M1, 10 rounds, `evaluate` and `document`. The first commit, `c12c00d`, was within ±1% but for:
+
+| Case | `c12c00d` `evaluate` | `document` | cause |
+|---|---:|---:|---|
+| `index in a variable` | +2.5% | +7.0% (427 → 457 ns) | `items_or_self` copied the predicate's numbers to count them |
+| `recursion` | +3.1% | +2.3% | the code of `in` and of a range, counted, inside the operators' `match` |
+| `sort + map` | +1.6% | +1.9% | the keys of a term grown as the comparisons reach them |
+| `distinct items` | +0.0% | +1.3% | a visit for each item, inside the loop |
+
+`c5bcc07` counts the numbers without the copy and puts `in` and the range out of line
+(`recursion` +0.2%, `index in a variable` +0.0% and +0.9%). `sort + map` stayed at +2.5%, and
+counting the comparisons a step at a time (`ad22611`) did not move it. Bisected with two commits on
+a scratch branch, each against `bd08224`: the new order-by without its count, +0.9% and +1.3%; with
+its count and the old allocation, +0.1% and -0.1%. Growing a few hundred keys was the cost, so
+`5828fa9` allocates up to 4,096 keys of a term at once (96 KB) and grows them past that, where the
+growth is a small part of the comparisons. Its full run:
+
+| Case | `evaluate` | `document` |
+|---|---:|---:|
+| `sort + map` | +1.1% | +1.3% |
+| `recursion` | +1.3% | +1.1% |
+| `index in a variable` | +1.8% | +0.7% |
+| `regex over a long text` | +1.1% | +1.0% |
+| `distinct items` | +0.9% | +2.9% |
+
+and the rest within ±1%. `b0d012e` counts the items of `$distinct` once, before its loop:
+`distinct items` -0.2% and -0.6%, `sort + map` +1.3% and +1.2%. Logs: M1 `~/workspaces/logs/m038-31/`. x86_64 is in #19.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
@@ -254,4 +298,4 @@ gave 678 KiB, #4's 08e3036 681.8 KiB (+3 KiB: the argument matcher of signatures
 group-by, `*`, `$zip` and ranges), f17f03f and #21's 45e42e5 within 100 bytes of it. The growth is
 the plan's code, not a new dependency, and 0.38 #5-#12 add more limits of the same kind: the budget
 is now 720 KiB, the same headroom the raises of 0.34 and 0.36 left. #5's walks brought it to
-684 KiB (built locally).
+684 KiB (built locally). #31's code brought it to 703 KiB.

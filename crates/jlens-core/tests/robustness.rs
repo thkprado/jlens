@@ -3146,14 +3146,14 @@ fn the_core_counts_its_work_fourth_pass() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// An order-by allocates the keys of a term as far as the comparisons reach: twenty tied terms
-/// over a million items took 512 MB under 100 steps, as the first comparison reached every
-/// term, and 52 MB now (0.38 #31).
+/// An order-by allocates the keys of a term as far as the comparisons reach, past 4,096: twenty
+/// tied terms over a million items took 511 MB under 1,100 steps, as the first comparison reached
+/// every term, where the range's array now dominates (0.38 #31). The range takes 977 of them.
 #[test]
 fn an_order_by_allocates_its_keys_within_the_steps() {
     let terms = vec!["1"; 20].join(", ");
     let source = format!("[1..1000000]^({terms})");
-    let options = Options::new().max_steps(100);
+    let options = Options::new().max_steps(1_100);
     assert_eq!(
         code_under(&source, None, &options).as_deref(),
         Some("U1006")
