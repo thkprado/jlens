@@ -86,7 +86,7 @@ impl JsonType {
 }
 
 /// The structure of the values found at one place in the documents.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shape {
     /// The types seen. `Integer` is dropped as soon as a non-integral number is seen.
@@ -184,6 +184,42 @@ pub struct Shape {
     /// The common string format so far: `None` before any string, `Some(None)` when they differ.
     #[serde(skip)]
     pub(crate) common_format: Option<Option<&'static str>>,
+}
+
+/// A derived clone would copy the shapes inside (fields, items, other fields) with no check
+/// of the stack: a schema the reader allows, cloned by `either_of`, overflowed a 256 KiB
+/// debug thread on Linux. Each shape is copied through [`jlens_core::stack::grow`]; listing
+/// the fields keeps a new one from being left out.
+impl Clone for Shape {
+    fn clone(&self) -> Self {
+        jlens_core::stack::grow(|| Shape {
+            types: self.types.clone(),
+            fields: self.fields.clone(),
+            items: self.items.clone(),
+            prefix_items: self.prefix_items.clone(),
+            minimum: self.minimum,
+            maximum: self.maximum,
+            min_items: self.min_items,
+            min_items_inferred: self.min_items_inferred,
+            max_items: self.max_items,
+            format: self.format.clone(),
+            enumeration: self.enumeration.clone(),
+            enumeration_inferred: self.enumeration_inferred,
+            domain: self.domain.clone(),
+            examples: self.examples.clone(),
+            description: self.description.clone(),
+            label: self.label.clone(),
+            hidden: self.hidden,
+            references: self.references.clone(),
+            other_fields: self.other_fields.clone(),
+            extensions: self.extensions.clone(),
+            count: self.count,
+            objects: self.objects,
+            strings: self.strings,
+            distinct: self.distinct.clone(),
+            common_format: self.common_format,
+        })
+    }
 }
 
 /// A field of an object shape.
