@@ -2460,9 +2460,16 @@ impl<'a> Evaluator<'_, 'a> {
         // `items` for each term the first comparison reached, 512 MB under 100 steps for twenty
         // tied terms (0.38 #31). A comparison of cached keys counts as a visit.
         let mut keys: Vec<Vec<Option<Value<'a>>>> = vec![Vec::new(); terms.len()];
+        // The comparisons are counted here and given to `visit` a step's worth at a time: a call
+        // for each made `sort + map` 2% slower.
+        let mut compared = 0;
         let mut swap = |&a: &usize, &b: &usize| -> Result<bool> {
             let mut comp = 0;
-            self.visit(1)?;
+            compared += 1;
+            if compared == Visits::PER_STEP {
+                compared = 0;
+                self.visit(Visits::PER_STEP as usize)?;
+            }
             for (t, term) in terms.iter().enumerate() {
                 if comp != 0 {
                     break;
@@ -2470,7 +2477,9 @@ impl<'a> Evaluator<'_, 'a> {
                 let term_keys = &mut keys[t];
                 let reached = a.max(b) + 1;
                 if term_keys.len() < reached {
-                    term_keys.resize(reached, None);
+                    // Doubled, up to the items: at most twice the slots reached.
+                    let len = reached.max(2 * term_keys.len()).min(items.len());
+                    term_keys.resize(len, None);
                 }
                 let mut key = |ev: &mut Self, i: usize| -> Result<Value<'a>> {
                     let slot = &mut term_keys[i];
@@ -2527,6 +2536,7 @@ impl<'a> Evaluator<'_, 'a> {
             Ok(comp == 1)
         };
         let order = functions::merge_sort((0..items.len()).collect(), &mut swap)?;
+        self.visit(compared as usize)?;
         let sorted = order.into_iter().map(|i| items[i].clone()).collect();
         // jsonata-js returns a plain array, so a filter or group-by after the sort takes its
         // tuples for items and `$` shows them; jlens keeps the tuple stream (compatibility.md).
