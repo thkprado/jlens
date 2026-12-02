@@ -329,6 +329,28 @@ with an interrupt, medians against `31ce201`:
 and the other seven cases within ±1.4%. Logs: M1 `~/workspaces/logs/m038-32.log` and
 `m038-32b.log`. x86_64 is in #19.
 
+## #33: the strings Java sends
+
+`String.getBytes` writes `?` for a lone surrogate, so `Native.utf8` looks for lone surrogates in
+every string and key sent to the C API, JSON texts included. The first version, c01a4ba, scanned
+the chars of a text whose UTF-8 was not as long as it (any non-ASCII), and the bytes of one that
+was. On the M1, `cargo xtask java-compare ab` against 4100d04, `documents` and `cases`, five rounds:
+every JSON text column +5-12%, marked (a 10 MB text: 21.9 → 23.5 ms, about 0.15 ns per byte),
+`regex over a long text` +35-41% in three columns (20 KB of Greek, Japanese and Portuguese), and
+`distinct items` and `names over items` over Java objects +8.6% and +8.8%.
+
+A lone surrogate always becomes a `?`, so efc2734 first looks for a `?` byte, eight bytes at a time
+(a long read through a `VarHandle`, the exact zero-byte test); with none the text is sent as it is.
+With some, an ASCII-length text checks the chars at those indexes, any other scans its chars. Against
+4100d04 again: JSON text columns +1-3% (the 10 MB text +1.3-2.6%), `regex over a long text` within
+±1.2%; marked, `$` over 1,000 items as JSON text +5.9% (B's spread 5.3%; +1.7% over 100,000 items)
+and `distinct items` over Java objects +5.5%, `names over items` +5.2% unmarked. A micro-test of
+eight short keys on the M1: `getBytes` 5.2 ns, `utf8` 7.0 ns, and a plain loop under 16 bytes
+9.7 ns, slower, so the extra ~1.8 ns a string stays.
+The C API's and the CLI's changes are off the evaluation's path, as are Python's (a `str` with a lone
+surrogate only) and Wasm's (one helper call per array read). Logs: M1
+`~/workspaces/logs/m038-33-ab.log` and `m038-33b-ab.log`. x86_64 is in #19.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
