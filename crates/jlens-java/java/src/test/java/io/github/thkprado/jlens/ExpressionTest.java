@@ -142,6 +142,20 @@ class ExpressionTest {
         String json = new Read.Fields(Map.of("\uD800", Read.WHOLE)).toJson();
         assertEquals("{\"\uFFFD\":true}", json);
         assertEquals(new Read.Fields(Map.of("\uFFFD", Read.WHOLE)), Read.fromJson(json));
+        // Native.utf8 looks for '?' eight bytes at a time: a mark at every place of a text of up
+        // to 20 chars, beside a lone surrogate, a '?', a pair or an accent.
+        for (int length = 1; length <= 20; length++) {
+            for (int at = 0; at < length; at++) {
+                for (String mark : List.of("\uD800", "\uDFFF", "?", "😀", "é?")) {
+                    for (String rest : List.of("x", "?", "é")) {
+                        String text = rest.repeat(at) + mark + rest.repeat(length - at - 1);
+                        String fixed = text.replace("\uD800", "�").replace("\uDFFF", "�");
+                        assertEquals(new String(fixed.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8),
+                                new String(Native.utf8(text), StandardCharsets.UTF_8), text);
+                    }
+                }
+            }
+        }
         // A pair stays a pair; its halves apart are lone.
         assertEquals("😀x�x�",
                 Expression.compile("$").evaluate("😀x\uD83Dx\uDE00"));

@@ -12,7 +12,9 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.invoke.VarHandle;
 import java.lang.ref.Cleaner;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystemException;
@@ -546,25 +548,46 @@ final class Native {
 
     /**
      * {@code text} in UTF-8, each lone surrogate, which UTF-8 cannot hold, as U+FFFD, as the rest
-     * of jlens reads it: {@code getBytes} wrote {@code '?'} (0.38 #33). A text whose UTF-8 is as
-     * long as it is ASCII but for such {@code '?'}s, each at the index of its surrogate;
-     * otherwise any surrogate makes it look for lone ones.
+     * of jlens reads it: {@code getBytes} writes {@code '?'} for it (0.38 #33). With no {@code '?'}
+     * among the bytes, which {@link #mark} finds eight at a time, there is none; in a text whose
+     * UTF-8 is as long as it is ASCII but for such marks, each byte is the char of its index;
+     * otherwise any surrogate makes it look for lone ones. Scanning every char cost 7% of
+     * evaluating a JSON text of 10 MB.
      */
     static byte[] utf8(String text) {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        int length = text.length();
-        if (bytes.length == length) {
-            for (int i = 0; i < length; i++) {
-                if (bytes[i] == '?' && Character.isSurrogate(text.charAt(i))) {
-                    return replaced(text);
-                }
+        int at = mark(bytes, 0);
+        if (at < 0) return bytes;
+        if (bytes.length == text.length()) {
+            for (; at >= 0; at = mark(bytes, at + 1)) {
+                if (Character.isSurrogate(text.charAt(at))) return replaced(text);
             }
             return bytes;
         }
-        for (int i = 0; i < length; i++) {
+        for (int i = 0; i < text.length(); i++) {
             if (Character.isSurrogate(text.charAt(i))) return replaced(text);
         }
         return bytes;
+    }
+
+    private static final VarHandle LONGS =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final long MARKS = 0x3F3F_3F3F_3F3F_3F3FL;
+    private static final long LOW_BITS = 0x7F7F_7F7F_7F7F_7F7FL;
+
+    /** The index of the first {@code '?'} of {@code bytes} from {@code from}, or -1. */
+    private static int mark(byte[] bytes, int from) {
+        int i = from;
+        for (; i <= bytes.length - 8; i += 8) {
+            long zeros = (long) LONGS.get(bytes, i) ^ MARKS;
+            // The high bit of each byte that is 0, exactly: no carry crosses a byte.
+            long found = ~(((zeros & LOW_BITS) + LOW_BITS) | zeros | LOW_BITS);
+            if (found != 0) return i + (Long.numberOfTrailingZeros(found) >>> 3);
+        }
+        for (; i < bytes.length; i++) {
+            if (bytes[i] == '?') return i;
+        }
+        return -1;
     }
 
     /** {@code text} in UTF-8, with U+FFFD for each lone surrogate. */
