@@ -54,6 +54,12 @@ All notable changes are recorded here. The format follows
   object, and refuses text after it, members other than `input`, `bindings` and
   `everyBinding`, a non-boolean `everyBinding`, and escapes and numbers JSON does not write.
 
+### Security
+
+- The VS Code extension bundles `minimatch` 11.0.10 instead of 11.0.3, past
+  [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw), a pattern of many
+  wildcard parts that took quadratic time to compile.
+
 ### Fixed
 
 - A signature is matched in time polynomial in its parameters and the arguments, without
