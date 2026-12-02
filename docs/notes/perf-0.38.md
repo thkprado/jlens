@@ -290,6 +290,45 @@ growth is a small part of the comparisons. Its full run:
 and the rest within ±1%. `b0d012e` counts the items of `$distinct` once, before its loop:
 `distinct items` -0.2% and -0.6%, `sort + map` +1.3% and +1.2%. Logs: M1 `~/workspaces/logs/m038-31/`. x86_64 is in #19.
 
+## #32: `jlens-regress`, fourth pass
+
+The compile times a test cannot pin, with the release build of `jlens-regress` on the Ryzen, before
+(`31ce201`) and after (`dbe2d8a`), each pattern at two sizes to show its growth:
+
+| Pattern | Size | Before | After |
+|---|---:|---:|---:|
+| `[[\p{RGI_Emoji}×n]--[\p{Basic_Emoji}×n]]` with `v` | 232 / 456 B | 147 / 512 ms | 10 / 17 ms |
+| 8,000 / 16,000 literals of 21 bytes, `\|` | 176 / 352 KB | 54 / 155 ms | 38 / 83 ms |
+| `(?<=a…a)`, 20,000 / 40,000 `a` | 20 / 40 KB | 89 / 340 ms | 3.0 / 4.9 ms |
+| a class of 40,000 / 80,000 characters, descending | 80 / 160 KB | 37 / 150 ms | 0.5 / 1.1 ms |
+| `[[…]&&[…]]`, 5,000 / 10,000 characters each, `v` | 40 / 80 KB | 15 / 60 ms | 0.4 / 0.8 ms |
+| `[\p{L}×n]` with `vi`, 500 / 1,000 operands | 2.5 / 5 KB | 74 / 150 ms | 24 / 46 ms |
+
+A debug build, which the tests run, took 2 to 84 s on the first six at the larger size. The
+`vi` case stays at ~46 µs an operand, linear: the folding of `\p{L}` itself. 254 disjunctions of
+2,000 terms nested (1 MB) compile in 445 ms, as a flat disjunction of as many terms does.
+
+The matcher changed on its path (`5e92543`), so on the M1, `cargo xtask ab 31ce201 dbe2d8a`, 10
+rounds: every case within ±1.8% in `evaluate`, `document` and `source`, the two regular expression
+cases within ±1.3%. The engine benchmark, aligned, default features, two rounds alternated:
+without an interrupt every case within ±2.2% (`literal` reads 5 or 8 µs a process, on both sides);
+with one, `lookbehind` +7.1% and +4.6%, `lookahead` +5.2% and +2.6%, `Unicode text` +2.0% and +3.8%.
+Each lookaround charged its groups, none in the usual one, and each one-character loop read the
+interrupted flag after its walk, which a walk that matched never sets. `e2662ac` charges a
+lookaround only when it saves groups and puts a loop's failure out of line. Three rounds alternated,
+with an interrupt, medians against `31ce201`:
+
+| Case | `dbe2d8a` | `e2662ac` |
+|---|---:|---:|
+| `lookahead` | +3.4% | +0.1% |
+| `lookbehind` | +3.2% | -0.2% |
+| `Unicode text` | +2.8% | +0.5% |
+| `Unicode property` | +1.3% | -0.1% |
+| `lines` | +0.7% | -3.6% |
+
+and the other seven cases within ±1.4%. Logs: M1 `~/workspaces/logs/m038-32.log` and
+`m038-32b.log`. x86_64 is in #19.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
