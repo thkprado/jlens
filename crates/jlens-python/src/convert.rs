@@ -45,7 +45,7 @@ pub fn scalar<'v>(value: &'v Bound<'_, PyAny>) -> Result<Option<Scalar<'v>>, Str
     // The built-in types themselves first: each test compares the type, where the tests of
     // subclasses below call into Python for the type's flags.
     if let Ok(s) = value.cast_exact::<PyString>() {
-        return Ok(Some(Scalar::String(text(s))));
+        return Ok(Some(Scalar::String(text(s)?)));
     }
     if value.is_exact_instance_of::<PyInt>()
         && let Ok(n) = value.extract::<i64>()
@@ -80,7 +80,7 @@ pub fn scalar<'v>(value: &'v Bound<'_, PyAny>) -> Result<Option<Scalar<'v>>, Str
     } else if value.is_instance_of::<PyFloat>() {
         float(value.extract::<f64>().map_err(|e| e.to_string())?)
     } else if let Ok(s) = value.cast::<PyString>() {
-        Scalar::String(text(s))
+        Scalar::String(text(s)?)
     } else if value.is_instance_of::<PyDict>()
         || value.is_instance_of::<PyList>()
         || value.is_instance_of::<PyTuple>()
@@ -107,39 +107,38 @@ fn float(n: f64) -> Scalar<'static> {
 /// are two lone surrogates, not a pair (UTF-16 merged `"\ud800\udc00"` into `"\U00010000"`).
 ///
 /// No Python code runs, since a level is read under a lock (`source.rs`): `str.encode` itself,
-/// not a subclass's `encode`, and `"utf-32"`, which CPython encodes without looking the codec
-/// up (`"utf-32-le"` would run the `encodings` search function the first time), in the
-/// machine's order, given by its byte order mark.
-fn text<'v>(s: &'v Bound<'_, PyString>) -> Cow<'v, str> {
-    s.to_cow().unwrap_or_else(|_| {
-        let py = s.py();
-        let bytes = PyString::type_object(py)
-            .call_method1(intern!(py, "encode"), (s, "utf-32", "surrogatepass"))
-            .and_then(|bytes| Ok(bytes.cast_into::<PyBytes>()?));
-        let bytes = bytes.as_ref().map_or(&[][..], |bytes| bytes.as_bytes());
-        let (little, points) = match bytes {
-            [0x00, 0x00, 0xFE, 0xFF, points @ ..] => (false, points),
-            [0xFF, 0xFE, 0x00, 0x00, points @ ..] => (true, points),
-            points => (cfg!(target_endian = "little"), points),
-        };
-        let text: String = points
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&point| match little {
-                true => u32::from_le_bytes(point),
-                false => u32::from_be_bytes(point),
-            })
-            .map(|point| char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect();
-        Cow::Owned(text)
-    })
+/// not a subclass's `encode`, to `"utf-8"` with `"surrogatepass"`, which CPython encodes
+/// without looking the codec or the error handler up (`"utf-32"` called the handler, which a
+/// program may register under that name). Each surrogate comes out as its own three bytes,
+/// replaced by U+FFFD's three. An encoding that fails (out of memory) is an error.
+fn text<'v>(s: &'v Bound<'_, PyString>) -> Result<Cow<'v, str>, String> {
+    if let Ok(text) = s.to_cow() {
+        return Ok(text);
+    }
+    let py = s.py();
+    let bytes = PyString::type_object(py)
+        .call_method1(intern!(py, "encode"), (s, "utf-8", "surrogatepass"))
+        .and_then(|bytes| Ok(bytes.cast_into::<PyBytes>()?))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = bytes.as_bytes().to_vec();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0xED && bytes[i + 1] >= 0xA0 {
+            bytes[i..i + 3].copy_from_slice("\u{FFFD}".as_bytes());
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(bytes)
+        .map(Cow::Owned)
+        .map_err(|e| e.to_string())
 }
 
 /// Reads a key of a `dict`, which must be a `str`.
 pub fn key<'v>(key: &'v Bound<'_, PyAny>) -> Result<Cow<'v, str>, String> {
     match key.cast::<PyString>() {
-        Ok(s) => Ok(text(s)),
+        Ok(s) => text(s),
         Err(_) => Err(format!("keys must be str, not {}", type_name(key))),
     }
 }

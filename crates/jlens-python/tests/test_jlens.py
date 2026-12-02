@@ -1,6 +1,7 @@
 """The Python package: the cases of the WebAssembly suite (crates/jlens-wasm/tests/suite.mjs)
 that apply to it, and the conversions of Python values."""
 
+import codecs
 import collections
 import copy
 import datetime
@@ -125,6 +126,24 @@ def test_no_python_code_while_a_level_is_read():
         assert Expression("$").evaluate(container) == (
             ["a�", "😀"] if isinstance(container, list) else {"k�": "�"}
         )
+    assert calls == []
+
+    # Nor an error handler a program registers as "surrogatepass": `"utf-8"` encodes with
+    # CPython's own (0.38 #33: `"utf-32"` called it, which emptied the dict or gave "").
+    def handler(error):
+        calls.append(error)
+        container.clear()
+        raise RuntimeError("boom")
+
+    original = codecs.lookup_error("surrogatepass")
+    codecs.register_error("surrogatepass", handler)
+    try:
+        for container in ([Text("a\ud800"), "\udc00\ud800"], {"k\udc00": "\ud800", "b": 1}):
+            assert Expression("$").evaluate(container) == (
+                ["a�", "��"] if isinstance(container, list) else {"k�": "�", "b": 1}
+            )
+    finally:
+        codecs.register_error("surrogatepass", original)
     assert calls == []
 
 
