@@ -53,6 +53,8 @@ All notable changes are recorded here. The format follows
   gave a time no date has. `Reads.fromJson` reads strict JSON: it takes spaces around the
   object, and refuses text after it, members other than `input`, `bindings` and
   `everyBinding`, a non-boolean `everyBinding`, and escapes and numbers JSON does not write.
+- The VS Code extension bundles `vscode-languageclient` 12.0.0 (protocol 3.18.7), which takes
+  `minimatch` 11.
 
 ### Security
 
