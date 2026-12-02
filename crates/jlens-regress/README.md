@@ -176,6 +176,15 @@ Found by outside reviews of jlens (0.35.3):
 - `NamedGroups`' length counts a name given to several groups once, as the iterator returns it.
 - With the `utf16` feature, a literal start is searched for by its first 16 code units: the
   search compared the whole literal at each position that began like it.
+- A disjunction keeps upstream's chain of alternations only while the chains it nests in leave
+  the tree at most 256 alternations deep; past that, it is a balanced tree too: 254 disjunctions
+  of 64 terms, nested (33 KB), made a tree 16,000 alternations deep, which overflowed the stack
+  of Wasm. The optimizer tells whether a node holds a capture group from what its children told,
+  where it walked the subtree of each node: such a pattern took a second to compile in a debug
+  build, and one of 1 MB took 31 s.
+- With `utf16` and `u`, a backreference never ends inside a surrogate pair, nor starts inside one
+  in a lookbehind: `/(\uD83D)\1/u` matched the high half of a pair, and a loop after it then
+  stepped back over the whole pair, past its minimum, which panicked.
 
 ## Ported from upstream
 

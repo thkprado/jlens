@@ -195,22 +195,36 @@ fn remove_empties(n: &mut Node, _w: &Walk) -> PassAction {
     }
 }
 
-/// Check if a node contains any capture groups (direct or nested)
-fn contains_capture_groups(node: &Node) -> bool {
-    match node {
-        Node::CaptureGroup { .. } => true,
-        Node::Cat(nodes) => nodes.iter().any(contains_capture_groups),
-        Node::Alt(left, right) => contains_capture_groups(left) || contains_capture_groups(right),
-        Node::Loop { loopee, .. } => contains_capture_groups(loopee),
-        Node::LookaroundAssertion { contents, .. } => contains_capture_groups(contents),
-        _ => false,
+/// jlens-regress: whether a node contains capture groups (direct or nested), told from what its
+/// children told in the same postorder walk, which `groups` holds, one entry for each child
+/// walked whose parent is not yet. Asking each node walked its subtree again, so that a tree as
+/// deep as its nodes took time quadratic in them.
+fn contains_capture_groups(node: &Node, w: &Walk, groups: &mut Vec<bool>) -> bool {
+    let children = match node {
+        Node::Cat(nodes) => nodes.len(),
+        Node::Alt(..) => 2,
+        Node::Loop { .. }
+        | Node::Loop1CharBody { .. }
+        | Node::CaptureGroup { .. }
+        | Node::LookaroundAssertion { .. } => 1,
+        _ => 0,
+    };
+    debug_assert!(groups.len() >= children);
+    let first = groups.len().saturating_sub(children);
+    let contains =
+        matches!(node, Node::CaptureGroup { .. }) || groups[first..].iter().any(|&below| below);
+    groups.truncate(first);
+    if w.depth > 0 {
+        groups.push(contains);
     }
+    contains
 }
 
 // If a node can never match, replace it with an always fails node.
-fn propagate_early_fails(n: &mut Node, _w: &Walk) -> PassAction {
-    // Don't optimize nodes containing capture groups to preserve user-visible group numbers
-    if contains_capture_groups(n) {
+fn propagate_early_fails(n: &mut Node, w: &Walk, groups: &mut Vec<bool>) -> PassAction {
+    // Don't optimize nodes containing capture groups to preserve user-visible group numbers.
+    // jlens-regress: a node replaced contains none, as told to its parent.
+    if contains_capture_groups(n, w, groups) {
         return PassAction::Keep;
     }
 
@@ -520,7 +534,10 @@ pub fn optimize(r: &mut Regex) {
             changed |= run_pass(r, &mut form_literal_bytes);
         }
         changed |= run_pass(r, &mut remove_empties);
-        changed |= run_pass(r, &mut propagate_early_fails);
+        let mut groups = Vec::new();
+        changed |= run_pass(r, &mut |n: &mut Node, w: &Walk| {
+            propagate_early_fails(n, w, &mut groups)
+        });
         if !changed {
             break;
         }

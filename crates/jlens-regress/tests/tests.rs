@@ -2388,6 +2388,46 @@ mod utf16_tests {
             .collect();
         assert_eq!(empties, vec![0..0, 2..2, 3..3, 4..4, 5..5]);
     }
+
+    // jlens-regress: with `u`, a backreference never ends inside a surrogate pair, nor starts
+    // inside one in a lookbehind: the text is a list of code points. `\1` matched the high half
+    // of a pair, and a loop after it then stepped back over the whole pair, past its minimum (a
+    // panic, or an unreachable state in release).
+    #[test]
+    fn test_utf16_backreferences_keep_surrogate_pairs() {
+        let re = |pattern: &str| regress::Regex::with_flags(pattern, "u").unwrap();
+        let pair_after_high = [0xD83D, 0xD83D, 0xDE00];
+        for pattern in [r"(\uD83D)\1", r"(\uD83D)\1.*x", r"(\uD83D)\1.*"] {
+            assert!(
+                re(pattern)
+                    .find_from_utf16(&pair_after_high, 0)
+                    .next()
+                    .is_none(),
+                "{pattern}"
+            );
+        }
+        let low_after_pair = [0xD83D, 0xDE00, 0xDE00, 'x' as u16];
+        assert!(
+            re(r"(?<=\1(\uDE00))x")
+                .find_from_utf16(&low_after_pair, 0)
+                .next()
+                .is_none()
+        );
+        // Whole code points still match.
+        let pairs = to_utf16("😀😀x");
+        let found = |pattern: &str| re(pattern).find_from_utf16(&pairs, 0).next().unwrap();
+        assert_eq!(found(r"(😀)\1").range(), 0..4);
+        assert_eq!(found(r"(?<=\1(😀))x").range(), 4..5);
+        // Without `u`, code units are characters.
+        let ucs2 = regress::Regex::new(r"(\uD83D)\1").unwrap();
+        assert_eq!(
+            ucs2.find_from_ucs2(&pair_after_high, 0)
+                .next()
+                .unwrap()
+                .range(),
+            0..2
+        );
+    }
 }
 
 #[test]
@@ -3181,4 +3221,43 @@ fn test_v_mode_class_set_syntax() {
     }
     let re = regress::Regex::with_flags(r"^[.,]+$", "v").unwrap();
     assert!(re.find(".,.").is_some());
+}
+
+// jlens-regress: the alternations of nested disjunctions stay within a depth the walks of the tree
+// can afford, and are optimized in time linear in their terms. Each disjunction of 64 terms was a
+// chain as deep as its terms, so that 254 of them nested (33 KB) made a tree 16,000 alternations
+// deep, which overflowed the stack of Wasm, and the optimizer asked at each node whether a capture
+// group lay below it.
+#[test]
+fn test_nested_disjunctions_stay_shallow() {
+    use std::time::{Duration, Instant};
+    let nested = |terms: usize, levels: usize| {
+        format!(
+            "{}x{}",
+            format!("{}(?:", "b|".repeat(terms - 1)).repeat(levels),
+            ")".repeat(levels)
+        )
+    };
+    // A debug build's frames are large: two terms nested as deep as the parser accepts need more
+    // than 1 MiB, and more with `utf16`.
+    let compile = |pattern: String, stack: usize| {
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let re = Regex::new(&pattern).unwrap();
+                re.find("x").map(|m| m.range())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let start = Instant::now();
+    assert_eq!(compile(nested(2, 254), 4 << 20), Some(0..1));
+    assert_eq!(compile(nested(64, 254), 4 << 20), Some(0..1));
+    assert_eq!(compile(nested(500, 254), 4 << 20), Some(0..1));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
 }

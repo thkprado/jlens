@@ -138,6 +138,10 @@ All notable changes are recorded here. The format follows
   escape of `A`, as in JavaScript; `NamedGroups::len`
   counts a name given to several groups once, as the iterator returns it; with the `utf16`
   feature, a literal is searched for by its first 16 code units, in time linear in the text.
+  Nested disjunctions keep their alternations at most 256 deep before they balance them, and are
+  optimized in time linear in their terms: 254 disjunctions of 64 terms, nested (33 KB),
+  overflowed the stack of Wasm. With `utf16` and `u`, a backreference never splits a surrogate
+  pair (`/(\uD83D)\1.*x/u` panicked).
   It takes `regress`'s commit `b1f6521`, which reads the table of upper cases with a check under
   `prohibit-unsafe`, the feature jlens builds it with. jlens now builds it with
   `index-positions` too, so that no `unsafe` code runs: positions were pointers, whose

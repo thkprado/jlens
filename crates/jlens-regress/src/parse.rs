@@ -130,7 +130,8 @@ impl ClassSet {
             if has_empty {
                 nodes.push(ir::Node::Empty);
             }
-            make_alt(nodes)
+            // jlens-regress: at most three terms, left out of the depth of alternations.
+            make_alt_chain(nodes)
         }
     }
 
@@ -368,17 +369,44 @@ fn make_cat(nodes: ir::NodeList) -> ir::Node {
     }
 }
 
-fn make_alt(mut nodes: ir::NodeList) -> ir::Node {
-    // jlens-regress: a long disjunction becomes a balanced tree of alternations, so that its depth
-    // grows with the logarithm of its terms. A chain as deep as the terms overflowed the stack of
-    // the recursive walks, and of dropping it, at a few thousand terms, and `contains_capture_groups`
-    // at each of its nodes made optimizing it quadratic. Alternation is associative, so that the
-    // terms are tried in the same order; shorter disjunctions keep upstream's chain.
+/// jlens-regress: the deepest a chain of alternations may leave the alternations of a tree.
+const MAX_CHAINED_ALT_DEPTH: u32 = 256;
+
+/// jlens-regress: the alternation of `nodes`, whose own alternations are `depths` deep, and the
+/// depth of alternations it makes.
+///
+/// A long disjunction becomes a balanced tree of alternations, so that its depth grows with the
+/// logarithm of its terms. A chain as deep as the terms overflowed the stack of the recursive
+/// walks, and of dropping it, at a few thousand terms, and `contains_capture_groups` at each of
+/// its nodes made optimizing it quadratic. Alternation is associative, so that the terms are
+/// tried in the same order. Shorter disjunctions keep upstream's chain, unless the chains of the
+/// disjunctions it nests in would pass `MAX_CHAINED_ALT_DEPTH`: 254 disjunctions of 64 terms,
+/// nested, made a tree 16,000 alternations deep.
+fn make_alt(mut nodes: ir::NodeList, depths: &[u32]) -> (ir::Node, u32) {
     const CHAIN: usize = 64;
-    if nodes.len() > CHAIN {
-        let right = nodes.split_off(nodes.len() / 2);
-        return ir::Node::Alt(Box::new(make_alt(nodes)), Box::new(make_alt(right)));
+    debug_assert_eq!(nodes.len(), depths.len());
+    let last = nodes.len().saturating_sub(1);
+    // A chain puts its `i`th term below `i + 1` alternations, and its last below `last`.
+    let chained = depths
+        .iter()
+        .enumerate()
+        .map(|(i, depth)| depth + (i + 1).min(last) as u32)
+        .max()
+        .unwrap_or(0);
+    if nodes.len() > 1 && (nodes.len() > CHAIN || chained > MAX_CHAINED_ALT_DEPTH) {
+        let half = nodes.len() / 2;
+        let right = nodes.split_off(half);
+        let (left, left_depth) = make_alt(nodes, &depths[..half]);
+        let (right, right_depth) = make_alt(right, &depths[half..]);
+        return (
+            ir::Node::Alt(Box::new(left), Box::new(right)),
+            1 + left_depth.max(right_depth),
+        );
     }
+    (make_alt_chain(nodes), chained)
+}
+
+fn make_alt_chain(nodes: ir::NodeList) -> ir::Node {
     let mut mright = None;
     for node in nodes.into_iter().rev() {
         match mright {
@@ -567,6 +595,9 @@ where
 
     /// Current recursion nesting depth.
     depth: u32,
+
+    /// jlens-regress: the depth of the alternations in the term being parsed, so far.
+    alt_depth: u32,
 }
 
 impl<I> Parser<I>
@@ -649,12 +680,19 @@ where
         if self.depth > MAX_NESTING_DEPTH {
             return error("Regular expression is too deeply nested");
         }
+        // jlens-regress: the depth of alternations of the term that encloses this disjunction, so
+        // far, and of each of its own terms.
+        let outer = core::mem::take(&mut self.alt_depth);
         let mut terms = vec![self.consume_term()?];
+        let mut depths = vec![core::mem::take(&mut self.alt_depth)];
         while self.try_consume('|') {
-            terms.push(self.consume_term()?)
+            terms.push(self.consume_term()?);
+            depths.push(core::mem::take(&mut self.alt_depth));
         }
         self.depth -= 1;
-        Ok(make_alt(terms))
+        let (node, depth) = make_alt(terms, &depths);
+        self.alt_depth = outer.max(depth);
+        Ok(node)
     }
 
     /// ES6 21.2.2.5 Term.
@@ -2314,6 +2352,7 @@ where
         group_count_max: 0,
         has_lookbehind: false,
         depth: 0,
+        alt_depth: 0,
     };
     p.try_parse()
 }
