@@ -2435,7 +2435,7 @@ fn write_json<'a>(
     visits: &mut Visits<'_>,
 ) -> Result<()> {
     // What is written is checked before it is: a string's escapes take up to six times its
-    // bytes, and an indent two bytes a level (0.38 #31).
+    // bytes, besides its quotes, and an indent two bytes a level (0.38 #31).
     let room = |out: &String, len: usize| {
         if out.len().saturating_add(len) > limit {
             return Err(string_too_long(limit));
@@ -2453,7 +2453,8 @@ fn write_json<'a>(
         Ok(())
     };
     let string = |out: &mut String, s: &str| -> Result<()> {
-        if out.len().saturating_add(s.len().saturating_mul(6)) > limit {
+        let most = s.len().saturating_mul(6).saturating_add(2);
+        if out.len().saturating_add(most) > limit {
             room(out, json_string_len(s))?;
         }
         write_json_string(out, s);
@@ -2628,8 +2629,7 @@ impl Copier<'_, '_> {
                     if v.is_undefined() {
                         continue;
                     }
-                    // `{` or `,`, the key, `:`.
-                    self.add(json_string_len(k) + 2);
+                    self.key(k)?;
                     self.visits.visit()?;
                     out.insert(k.clone(), nest(depth + 1, || self.value(v, depth + 1))?);
                 }
@@ -2639,6 +2639,15 @@ impl Copier<'_, '_> {
         };
         self.check()?;
         Ok(copy)
+    }
+
+    /// Adds the `{` or `,` before a field and its key, which `stringify` checks before it
+    /// writes it, so that a key too long fails before its value does, then the `:`.
+    fn key(&mut self, key: &str) -> Result<()> {
+        self.add(json_string_len(key) + 1);
+        self.check()?;
+        self.add(1);
+        Ok(())
     }
 
     /// A number as its text in `stringify` parses back: rounded, and `0` for `-0`.
@@ -2690,7 +2699,7 @@ impl Copier<'_, '_> {
                 let mut out = Map::with_capacity(self.room(fields.len()));
                 self.keys.reserve(self.room(fields.len()));
                 for (k, v) in fields {
-                    self.add(json_string_len(k) + 2);
+                    self.key(k)?;
                     self.visits.visit()?;
                     let v = nest(depth + 1, || self.json(v, depth + 1))?;
                     out.insert(self.keys.get(k), v);

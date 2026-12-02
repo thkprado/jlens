@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d38345d9c233fac3fcfe8694e040a0d64e1a3be61373e3852394445769eceb41 # shrinks to shape = Array([Object([("", Null), ("\u{1}a", Number(inf))])], 0), limit = 9
+cc 4d3e708302f3305b0deeefcca841eeb35f3eae9bffd44b9de967f86d9fa779fb # shrinks to shape = Object([("a😀\"", Array([Undefined, Function], 0)), ("", Array([Number(inf)], 0))]), limit = 21
