@@ -149,7 +149,13 @@ All notable changes are recorded here. The format follows
   and a backreference counts only what it may read (`/^(.+)\1$/` over 10,000 `a` counted
   50 million steps for 12.5 million compared). The lookarounds of a pattern save at most 2^20
   groups at once, or the pattern fails with `S0302` (250 nested around 65,000 groups took
-  520 MB).
+  520 MB). A pattern compiles in time linear in its length: its properties of strings and
+  `\q{...}` make at most 100,000 strings, or it fails with `S0302`; class sets look strings up
+  in sorted order (232 bytes of `[[\p{RGI_Emoji}…]--[…]]` took 150 ms, and seconds a few times
+  longer); out-of-line literals are reused through a map (16,000 literals took 160 ms); a
+  lookbehind merges its literal from the end (`(?<=a{40000})` written out took 340 ms); classes
+  sort their characters once and join sets in one walk (40,000 characters in descending order
+  took 150 ms).
   It takes `regress`'s commit `b1f6521`, which reads the table of upper cases with a check under
   `prohibit-unsafe`, the feature jlens builds it with. jlens now builds it with
   `index-positions` too, so that no `unsafe` code runs: positions were pointers, whose

@@ -98,6 +98,15 @@ pub(crate) fn interval_contains(interval: &[Interval], cp: u32) -> bool {
     interval.binary_search_by(|iv| iv.compare(cp)).is_ok()
 }
 
+/// jlens-regress: push `iv`, which starts no earlier than the last interval of `ivs`, merging it
+/// with that interval if they overlap or abut.
+fn push_merging(ivs: &mut Vec<Interval>, iv: Interval) {
+    match ivs.last_mut() {
+        Some(last) if last.mergeable(iv) => *last = merge_intervals(*last, &iv),
+        _ => ivs.push(iv),
+    }
+}
+
 /// Merge two intervals, which must be overlapping or abutting.
 fn merge_intervals(x: Interval, y: &Interval) -> Interval {
     debug_assert!(x.mergeable(*y), "Ranges not mergeable");
@@ -155,6 +164,18 @@ impl CodePointSet {
         let res = CodePointSet { ivs };
         res.assert_is_well_formed();
         res
+    }
+
+    /// jlens-regress: construct from any intervals, which are sorted and merged. A class adds its
+    /// characters and ranges this way at once: adding each into a sorted vector moved the ones
+    /// after it, so that a class of 40,000 characters in descending order took 150 ms.
+    pub fn from_intervals(mut ivs: Vec<Interval>) -> CodePointSet {
+        ivs.sort_unstable_by_key(|iv| iv.first);
+        let mut merged: Vec<Interval> = Vec::with_capacity(ivs.len());
+        for iv in ivs {
+            push_merging(&mut merged, iv);
+        }
+        CodePointSet::from_sorted_disjoint_intervals(merged)
     }
 
     /// Add an interval of code points to the set.
@@ -216,14 +237,29 @@ impl CodePointSet {
     }
 
     /// Add another code point set.
-    pub fn add_set(&mut self, mut rhs: CodePointSet) {
-        // Prefer to add to the set with more intervals.
-        if self.ivs.len() < rhs.ivs.len() {
-            core::mem::swap(self, &mut rhs);
+    /// jlens-regress: merging the two sorted lists, in time linear in their intervals. Adding
+    /// each interval of one to the other moved those after it.
+    pub fn add_set(&mut self, rhs: CodePointSet) {
+        if rhs.ivs.is_empty() {
+            return;
         }
-        for iv in rhs.intervals() {
-            self.add(*iv)
+        if self.ivs.is_empty() {
+            *self = rhs;
+            return;
         }
+        let mut merged: Vec<Interval> = Vec::with_capacity(self.ivs.len() + rhs.ivs.len());
+        let (mut left, mut right) = (self.ivs.iter().peekable(), rhs.ivs.iter().peekable());
+        loop {
+            let next = match (left.peek(), right.peek()) {
+                (Some(l), Some(r)) if l.first <= r.first => left.next(),
+                (Some(_), Some(_)) => right.next(),
+                (Some(_), None) => left.next(),
+                (None, _) => right.next(),
+            };
+            let Some(&iv) = next else { break };
+            push_merging(&mut merged, iv);
+        }
+        *self = CodePointSet::from_sorted_disjoint_intervals(merged);
     }
 
     /// \return the intervals
@@ -313,16 +349,25 @@ impl CodePointSet {
     }
 
     /// Intersect the set with the given intervals.
+    ///
+    /// Invariants: The intervals must be sorted and disjoint.
+    /// jlens-regress: walking both lists once, where each interval was compared with each of the
+    /// set's.
     pub(crate) fn intersect(&mut self, intervals: &[Interval]) {
         let mut new_ivs = Vec::new();
-        for iv in intervals {
-            for self_iv in self.intervals() {
-                if iv.overlaps(*self_iv) {
-                    new_ivs.push(Interval {
-                        first: cmp::max(iv.first, self_iv.first),
-                        last: cmp::min(iv.last, self_iv.last),
-                    });
-                }
+        let (mut i, mut j) = (0, 0);
+        while let (Some(&iv), Some(&self_iv)) = (intervals.get(i), self.ivs.get(j)) {
+            if iv.overlaps(self_iv) {
+                new_ivs.push(Interval {
+                    first: cmp::max(iv.first, self_iv.first),
+                    last: cmp::min(iv.last, self_iv.last),
+                });
+            }
+            // The interval that ends first overlaps nothing further in the other list.
+            if iv.last < self_iv.last {
+                i += 1;
+            } else {
+                j += 1;
             }
         }
         self.ivs = new_ivs;

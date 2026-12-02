@@ -435,7 +435,12 @@ fn form_literal_bytes(n: &mut Node, walk: &Walk) -> PassAction {
         Node::Cat(nodes) => {
             // Find and merge adjacent ByteSeq.
             let mut modified = false;
-            for idx in 1..nodes.len() {
+            // jlens-regress: in a lookbehind, from the end, so that each merge appends a node's
+            // bytes to those merged so far; from the start, it copied those merged so far after
+            // each node's, so that `(?<=a{20000})` written out took 90 ms.
+            let len = nodes.len();
+            for step in 1..len {
+                let idx = if walk.in_lookbehind { len - step } else { step };
                 let (prev_slice, curr_slice) = nodes.split_at_mut(idx);
                 match (
                     get_literal_bytes(prev_slice.last_mut().unwrap()),
@@ -450,6 +455,7 @@ fn form_literal_bytes(n: &mut Node, walk: &Walk) -> PassAction {
                             // example, if we have (<=ab), then we will get Cat(b, a) but we want
                             // literal bytes "ab".
                             curr_bytes.append(prev_bytes);
+                            core::mem::swap(prev_bytes, curr_bytes);
                         } else {
                             prev_bytes.append(curr_bytes);
                             core::mem::swap(prev_bytes, curr_bytes);

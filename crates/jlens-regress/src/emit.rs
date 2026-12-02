@@ -15,9 +15,13 @@ use crate::types::{BracketContents, CaptureGroupID, LoopID};
 #[cfg(feature = "utf16")]
 use crate::unicode;
 #[cfg(not(feature = "std"))]
+use alloc::collections::BTreeMap;
+#[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, string::ToString, vec::Vec};
 use core::convert::TryInto;
 use core::ops::Range;
+#[cfg(feature = "std")]
+use std::collections::BTreeMap;
 
 /// \return the bounds of a loop with the given quantifier.
 fn loop_bounds(quant: &ir::Quantifier) -> LoopBounds {
@@ -89,6 +93,9 @@ struct Emitter {
 
     // List of group names, in order, with empties for unnamed groups.
     group_names: Vec<Box<str>>,
+
+    // jlens-regress: where each out-of-line byte literal starts in the buffer.
+    byte_literals: BTreeMap<Box<[u8]>, usize>,
 }
 
 impl Emitter {
@@ -113,12 +120,16 @@ impl Emitter {
         debug_assert!(!seq.is_empty(), "Byte sequence should not be empty");
         if seq.len() > MAX_INLINE_BYTE_SEQ_LENGTH {
             // Out-of-line. Reuse an existing occurrence in the buffer if any.
+            // jlens-regress: an occurrence of the same literal, looked up in a map: searching the
+            // whole buffer for each literal took time quadratic in the literals (16,000 of 21
+            // bytes took 160 ms), and a literal within another is rare.
             let buffer = &mut self.result.byte_literal_buffer;
-            let start = match memchr::memmem::find(buffer, seq) {
-                Some(start) => start,
+            let start = match self.byte_literals.get(seq) {
+                Some(&start) => start,
                 None => {
                     let start = buffer.len();
                     buffer.extend_from_slice(seq);
+                    self.byte_literals.insert(Box::from(seq), start);
                     start
                 }
             };
@@ -566,6 +577,7 @@ pub fn emit(n: &ir::Regex) -> Result<CompiledRegex, Error> {
     let mut emitter = Emitter {
         next_loop_id: 0,
         group_names: Vec::new(),
+        byte_literals: BTreeMap::new(),
         result: CompiledRegex {
             insns: Vec::new(),
             brackets: Vec::new(),

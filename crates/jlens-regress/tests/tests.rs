@@ -3298,3 +3298,96 @@ fn test_lookbehind_strings_and_names_tc(tc: TestConfig) {
     assert_eq!(found.named_group("b"), Some(2..3));
     assert_eq!(found.named_group("z"), None);
 }
+
+// jlens-regress: a pattern compiles in time linear in its length, or fails. Each of these took
+// seconds in a debug build: the strings of `v` classes were compared each with each, out-of-line
+// literals searched the whole buffer for each, a lookbehind's literal copied the bytes merged so
+// far at each character, a class added each character into a sorted vector, intersections
+// compared each interval with each, and `vi` folded each operand one character at a time.
+fn assert_compiles_quickly(pattern: &str, flags: &str) {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let compiled = Regex::with_flags(pattern, flags);
+    let elapsed = start.elapsed();
+    assert!(compiled.is_ok(), "{:?}", compiled.err());
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "{} bytes: {elapsed:?}",
+        pattern.len()
+    );
+}
+
+#[test]
+fn test_class_set_strings_compile_quickly() {
+    let emoji = format!(
+        "[[{}]--[{}]]",
+        r"\p{RGI_Emoji}".repeat(8),
+        r"\p{Basic_Emoji}".repeat(8)
+    );
+    assert_compiles_quickly(&emoji, "v");
+    let re = Regex::with_flags(&emoji, "v").unwrap();
+    assert!(re.find("👍🏽").is_some());
+    assert!(re.find("⌚").is_none());
+    // A string given twice is one string.
+    let re = Regex::with_flags(r"^[\q{ab|ab|a|ab}]$", "v").unwrap();
+    assert!(re.find("ab").is_some());
+    assert!(re.find("a").is_some());
+    // The strings a pattern's properties and `\q{...}` make are capped.
+    let err = Regex::with_flags(&format!("[{}]", r"\p{RGI_Emoji}".repeat(100)), "v")
+        .err()
+        .unwrap();
+    assert!(err.text.contains("limit"), "{}", err.text);
+    let err = Regex::with_flags(&r"\p{RGI_Emoji}".repeat(100), "v")
+        .err()
+        .unwrap();
+    assert!(err.text.contains("limit"), "{}", err.text);
+}
+
+#[test]
+fn test_literals_compile_quickly() {
+    let literals: Vec<String> = (0..8_000)
+        .map(|i| format!("literal-number-{i:06}"))
+        .collect();
+    assert_compiles_quickly(&literals.join("|"), "");
+    let re = Regex::new(&literals.join("|")).unwrap();
+    assert_eq!(re.find("a literal-number-007999!").unwrap().range(), 2..23);
+    // A literal given twice is stored once, and both match.
+    let re = Regex::new("(abcdefghijklmnopq)-abcdefghijklmnopq").unwrap();
+    assert!(re.find("abcdefghijklmnopq-abcdefghijklmnopq").is_some());
+}
+
+#[test]
+fn test_lookbehind_literals_compile_quickly() {
+    let pattern = format!("(?<={}b)c", "a".repeat(80_000));
+    assert_compiles_quickly(&pattern, "");
+    let re = Regex::new(&pattern).unwrap();
+    let text = format!("{}bc", "a".repeat(80_000));
+    assert_eq!(re.find(&text).unwrap().range(), 80_001..80_002);
+    assert!(re.find(&format!("{}ac", "a".repeat(80_001))).is_none());
+}
+
+#[test]
+fn test_classes_compile_quickly() {
+    let descending: String = (0..40_000u32)
+        .rev()
+        .map(|i| char::from_u32(0x10000 + 2 * i).unwrap())
+        .collect();
+    assert_compiles_quickly(&format!("[{descending}]"), "u");
+    assert_compiles_quickly(&format!("[{descending}]"), "v");
+    let re = Regex::with_flags(&format!("^[{descending}]$"), "u").unwrap();
+    assert!(re.find("\u{10002}").is_some());
+    assert!(re.find("\u{10003}").is_none());
+    let ascending: String = (0..10_000u32)
+        .map(|i| char::from_u32(0x10000 + 2 * i).unwrap())
+        .collect();
+    let intersection = format!("[[{ascending}]&&[{ascending}]]");
+    assert_compiles_quickly(&intersection, "v");
+    let re = Regex::with_flags(&format!("^{intersection}$"), "v").unwrap();
+    assert!(re.find("\u{10004}").is_some());
+    assert!(re.find("\u{10005}").is_none());
+    let letters = format!("[{}]", r"\p{L}".repeat(100));
+    assert_compiles_quickly(&letters, "vi");
+    let re = Regex::with_flags(&format!("^{letters}$"), "vi").unwrap();
+    assert!(re.find("K").is_some());
+    assert!(re.find("1").is_none());
+}

@@ -193,7 +193,9 @@ fn uppercase(cu: u32) -> u32 {
 
 // Add all folded characters in the given interval to the given code point set.
 // This skips characters which fold to themselves.
-fn fold_interval(table: &[FoldRange], iv: Interval, recv: &mut CodePointSet) {
+// jlens-regress: `recv` collects the characters, for `CodePointSet::from_intervals`: adding each
+// to a set moved those after it.
+fn fold_interval(table: &[FoldRange], iv: Interval, recv: &mut Vec<Interval>) {
     let overlaps = table.equal_range_by(|tr| {
         if tr.first() > iv.last {
             Ordering::Greater
@@ -218,7 +220,7 @@ fn fold_interval(table: &[FoldRange], iv: Interval, recv: &mut CodePointSet) {
             for cu in first_trans..(last_trans + 1) {
                 let cs = fr.add_delta(cu);
                 if cs != cu {
-                    recv.add_one(cs);
+                    recv.push(Interval::new(cs, cs));
                 }
             }
         } else {
@@ -229,7 +231,7 @@ fn fold_interval(table: &[FoldRange], iv: Interval, recv: &mut CodePointSet) {
             let mut cu = start_aligned;
             while cu <= last_trans {
                 let cs = fr.add_delta(cu);
-                recv.add_one(cs);
+                recv.push(Interval::new(cs, cs));
                 cu += modulo;
             }
         }
@@ -238,7 +240,7 @@ fn fold_interval(table: &[FoldRange], iv: Interval, recv: &mut CodePointSet) {
 
 /// Find all characters that fold into the given interval and add them to the given code point set.
 /// This skips characters which fold to themselves.
-fn unfold_interval(table: &[FoldRange], iv: Interval, recv: &mut CodePointSet) {
+fn unfold_interval(table: &[FoldRange], iv: Interval, recv: &mut Vec<Interval>) {
     // Note: We still need to check all ranges because the relationship between
     // transformed_from and transformed_to intervals can be complex
     for tr in table.iter() {
@@ -253,7 +255,7 @@ fn unfold_interval(table: &[FoldRange], iv: Interval, recv: &mut CodePointSet) {
         let mut process_cp = |cp| {
             let tcp = tr.apply(cp);
             if tcp != cp && iv.contains(tcp) {
-                recv.add_one(cp);
+                recv.push(Interval::new(cp, cp));
             }
         };
 
@@ -341,29 +343,30 @@ pub fn add_icase_code_points(input: CodePointSet) -> CodePointSet {
 
 /// jlens-regress: `add_icase_code_points` in either mode. Without `u` or `v`, the variants are
 /// those of Canonicalize's uppercase, not of case folding: `[k]` matches `K`, not the Kelvin sign.
-pub(crate) fn add_case_variants(mut input: CodePointSet, unicode: bool) -> CodePointSet {
+pub(crate) fn add_case_variants(input: CodePointSet, unicode: bool) -> CodePointSet {
     let table: &[FoldRange] = if unicode { &FOLDS } else { &TO_UPPERCASE };
-    let mut folded = input.clone();
+    let mut ivs = input.intervals().to_vec();
     for iv in input.intervals() {
-        fold_interval(table, *iv, &mut folded)
+        fold_interval(table, *iv, &mut ivs)
     }
+    let folded = CodePointSet::from_intervals(ivs);
 
-    // Reuse input storage.
-    input.clone_from(&folded);
+    let mut ivs = folded.intervals().to_vec();
     for iv in folded.intervals() {
-        unfold_interval(table, *iv, &mut input);
+        unfold_interval(table, *iv, &mut ivs);
     }
-    input
+    CodePointSet::from_intervals(ivs)
 }
 
 /// jlens-regress: MaybeSimpleCaseFolding of a set, for a class set with the `v` and `i` flags:
 /// the simple case folding of each of its characters.
 pub(crate) fn fold_set(mut cps: CodePointSet) -> CodePointSet {
-    let mut folded = CodePointSet::new();
+    let mut ivs = Vec::new();
     for iv in cps.intervals() {
-        fold_interval(&FOLDS, *iv, &mut folded);
+        fold_interval(&FOLDS, *iv, &mut ivs);
     }
-    cps.remove(folding_characters().intervals());
+    let mut folded = CodePointSet::from_intervals(ivs);
+    with_folding_characters(|folding| cps.remove(folding.intervals()));
     folded.add_set(cps);
     folded
 }
@@ -371,24 +374,38 @@ pub(crate) fn fold_set(mut cps: CodePointSet) -> CodePointSet {
 /// jlens-regress: the complement of a folded set among the characters that fold to themselves
 /// (CharacterComplement, whose AllCharacters are those with the `v` and `i` flags).
 pub(crate) fn folded_complement(mut cps: CodePointSet) -> CodePointSet {
-    cps.add_set(folding_characters());
+    cps.add_set(with_folding_characters(CodePointSet::clone));
     cps.inverted()
+}
+
+/// jlens-regress: `f` of the characters whose simple case folding is another character, computed
+/// once with `std`: a class with `v` and `i` asked for them at each operand.
+#[cfg(feature = "std")]
+fn with_folding_characters<R>(f: impl FnOnce(&CodePointSet) -> R) -> R {
+    static FOLDING: std::sync::OnceLock<CodePointSet> = std::sync::OnceLock::new();
+    f(FOLDING.get_or_init(folding_characters))
+}
+
+/// jlens-regress: `f` of the characters whose simple case folding is another character.
+#[cfg(not(feature = "std"))]
+fn with_folding_characters<R>(f: impl FnOnce(&CodePointSet) -> R) -> R {
+    f(&folding_characters())
 }
 
 /// The characters whose simple case folding is another character.
 fn folding_characters() -> CodePointSet {
-    let mut result = CodePointSet::new();
+    let mut result = Vec::new();
     for fr in FOLDS.iter() {
         let modulo = fr.predicate_mask() + 1;
         let mut cp = fr.first();
         while cp <= fr.last() {
             if fr.apply(cp) != cp {
-                result.add_one(cp);
+                result.push(Interval::new(cp, cp));
             }
             cp += modulo;
         }
     }
-    result
+    CodePointSet::from_intervals(result)
 }
 
 pub(crate) enum PropertyEscapeKind {
@@ -627,8 +644,9 @@ mod tests {
                         expected.add_one(fc);
                     }
                 }
-                let mut cps = CodePointSet::default();
-                fold_interval(&FOLDS, Interval { first, last }, &mut cps);
+                let mut ivs = Vec::new();
+                fold_interval(&FOLDS, Interval { first, last }, &mut ivs);
+                let cps = CodePointSet::from_intervals(ivs);
                 assert_eq!(cps.intervals(), expected.intervals());
 
                 from = last;

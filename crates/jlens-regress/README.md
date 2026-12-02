@@ -200,6 +200,17 @@ Found by outside reviews of jlens (0.35.3):
 - The lookarounds of a pattern may save at most 2^20 groups at once, or the pattern is rejected
   (`Lookaround group limit exceeded`): each saves the groups it holds while those it is in hold
   theirs, and 250 of them nested around 65,000 groups saved 520 MB on an empty text.
+- A pattern compiles in time linear in its length. The properties of strings and the `\q{...}`
+  of a pattern make at most 100,000 strings, or it is rejected (`Class string limit exceeded`):
+  each `\p{RGI_Emoji}` makes 3,600. A class set's intersections and subtractions look its
+  strings up in sorted order, where they compared each with each (`[[\p{RGI_Emoji}…]--[…]]`, 232
+  bytes, took 150 ms), and a string given twice is tried once. Out-of-line literals reuse an
+  equal literal found in a map, where each searched the whole buffer; a lookbehind merges its
+  literal from the end, where each character copied the bytes merged so far (`(?<=a{40000})`
+  written out took 340 ms). A class sorts and merges its characters once, at its end, where each
+  was inserted into a sorted vector (40,000 characters in descending order took 150 ms); sets of
+  code points are joined and intersected by walking both once; and case folding collects its
+  characters before it makes a set, the characters that fold computed once.
 
 ## Ported from upstream
 

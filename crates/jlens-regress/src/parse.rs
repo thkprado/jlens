@@ -303,20 +303,34 @@ impl ClassSetAlternativeStrings {
         self.0.extend(other);
     }
 
+    // jlens-regress: `other` sorted, so that each string is looked up in logarithmic time; it
+    // was compared with each of `other`'s.
+    fn sorted(other: &[Box<[CodePoint]>]) -> Vec<&[CodePoint]> {
+        let mut sorted: Vec<&[CodePoint]> = other.iter().map(|string| &**string).collect();
+        sorted.sort_unstable();
+        sorted
+    }
+
     fn intersect(&mut self, other: &[Box<[CodePoint]>]) {
-        self.0.retain(|string| other.contains(string));
+        let other = Self::sorted(other);
+        self.0
+            .retain(|string| other.binary_search(&&**string).is_ok());
     }
 
     fn remove(&mut self, other: &[Box<[CodePoint]>]) {
-        self.0.retain(|string| !other.contains(string));
+        let other = Self::sorted(other);
+        self.0
+            .retain(|string| other.binary_search(&&**string).is_err());
     }
 
     fn into_node(self, icase: bool) -> ir::Node {
         // ClassSetAlternativeStrings are matched longest first.
         // "iterating in descending order of length" per ES2027
         let mut alternatives = self.0;
-        #[allow(clippy::unnecessary_sort_by)]
-        alternatives.sort_by(|a, b| b.len().cmp(&a.len()));
+        // jlens-regress: a string given twice is tried once. Strings of one length match no text
+        // in common, so that their order among themselves does not change what matches.
+        alternatives.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        alternatives.dedup();
         ir::Node::StringSet {
             alternatives,
             icase,
@@ -368,6 +382,11 @@ fn make_cat(nodes: ir::NodeList) -> ir::Node {
         _ => ir::Node::Cat(nodes),
     }
 }
+
+/// jlens-regress: the most strings the properties of strings and the `\q{...}` of a pattern may
+/// make. Each `\p{RGI_Emoji}` makes 3,600, so that a few hundred bytes of them made millions,
+/// and the class sets they were in took seconds to compute.
+const MAX_CLASS_STRINGS: usize = 100_000;
 
 /// jlens-regress: the most groups the lookarounds of a pattern may save at once. A lookaround
 /// saves the groups it holds, while those it is in hold theirs: 250 lookarounds nested around
@@ -508,20 +527,22 @@ fn fold_range(icase: bool, first: CodePoint, last: CodePoint) -> CodePointSet {
     }
 }
 
-fn add_class_atom(bc: &mut BracketContents, atom: ClassAtom) {
+/// jlens-regress: the intervals of a class's atoms are collected, and made a set once, at the
+/// class's end (`CodePointSet::from_intervals`).
+fn add_class_atom(ivs: &mut Vec<Interval>, atom: ClassAtom) {
     match atom {
-        ClassAtom::CodePoint(c) => bc.cps.add_one(c),
+        ClassAtom::CodePoint(c) => ivs.push(Interval { first: c, last: c }),
         ClassAtom::CharacterClass {
             class_type,
             positive,
         } => {
-            bc.cps.add_set(codepoints_from_class(class_type, positive));
+            ivs.extend_from_slice(codepoints_from_class(class_type, positive).intervals());
         }
         ClassAtom::Range { iv, negate } => {
             if negate {
-                bc.cps.add_set(iv.inverted());
+                ivs.extend_from_slice(iv.inverted().intervals());
             } else {
-                bc.cps.add_set(iv);
+                ivs.extend_from_slice(iv.intervals());
             }
         }
     }
@@ -607,6 +628,9 @@ where
     /// jlens-regress: the most groups the lookarounds parsed so far, in the innermost lookaround,
     /// save at once while they run.
     lookaround_saved_groups: usize,
+
+    /// jlens-regress: the strings of properties of strings and `\q{...}` made so far.
+    class_strings: usize,
 }
 
 impl<I> Parser<I>
@@ -650,6 +674,15 @@ where
             2..=MAX_CHAR_SET_LENGTH => ir::Node::CharSet(class),
             _ => panic!("Unicode case fold exceeded maximum expansion"),
         }
+    }
+
+    /// jlens-regress: count `n` more strings of a class, failing past `MAX_CLASS_STRINGS`.
+    fn count_class_strings(&mut self, n: usize) -> Result<(), Error> {
+        self.class_strings += n;
+        if self.class_strings > MAX_CLASS_STRINGS {
+            return error("Class string limit exceeded");
+        }
+        Ok(())
     }
 
     /// Peek at the next character.
@@ -1027,6 +1060,8 @@ where
             invert,
             cps: CodePointSet::default(),
         };
+        // jlens-regress: the intervals of the atoms, made a set at the end.
+        let mut atoms: Vec<Interval> = Vec::new();
 
         loop {
             match self.peek().map(to_char_sat) {
@@ -1035,6 +1070,7 @@ where
                 }
                 Some(']') => {
                     self.consume(']');
+                    result.cps = CodePointSet::from_intervals(atoms);
                     if self.flags.icase {
                         result.cps = unicode::add_case_variants(result.cps, self.flags.unicode);
                     }
@@ -1050,14 +1086,14 @@ where
 
             // Check for a dash; we may have a range.
             if !self.try_consume('-') {
-                add_class_atom(&mut result, first);
+                add_class_atom(&mut atoms, first);
                 continue;
             }
 
             let Some(second) = self.try_consume_bracket_class_atom()? else {
                 // No second atom. For example: [a-].
-                add_class_atom(&mut result, first);
-                add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')));
+                add_class_atom(&mut atoms, first);
+                add_class_atom(&mut atoms, ClassAtom::CodePoint(u32::from('-')));
                 continue;
             };
 
@@ -1069,7 +1105,7 @@ where
                         "Range values reversed, start char code is greater than end char code.",
                     );
                 }
-                result.cps.add(Interval {
+                atoms.push(Interval {
                     first: *c1,
                     last: *c2,
                 });
@@ -1082,9 +1118,9 @@ where
             }
 
             // If it does not match a range treat as any match single characters.
-            add_class_atom(&mut result, first);
-            add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')));
-            add_class_atom(&mut result, second);
+            add_class_atom(&mut atoms, first);
+            add_class_atom(&mut atoms, ClassAtom::CodePoint(u32::from('-')));
+            add_class_atom(&mut atoms, second);
         }
     }
 
@@ -1290,10 +1326,16 @@ where
 
         match op {
             ClassSetOperator::Union => {
+                // jlens-regress: the characters and ranges of the union, added at its end
+                // (`CodePointSet::from_intervals`).
+                let mut atoms: Vec<Interval> = Vec::new();
                 loop {
                     let operand = match self.peek() {
                         Some(0x5D /* ] */) => {
                             self.consume(']');
+                            result
+                                .codepoints
+                                .add_set(CodePointSet::from_intervals(atoms));
                             return Ok(result);
                         }
                         Some(_) => self.consume_class_set_operand()?,
@@ -1311,14 +1353,19 @@ where
                                 if first > last {
                                     return error("Invalid class set range");
                                 }
-                                result.codepoints.add_set(fold_range(icase, first, last));
+                                atoms.extend_from_slice(fold_range(icase, first, last).intervals());
                             }
                             _ => {
                                 return error("Invalid class set range");
                             }
                         };
                     } else {
-                        result.union_operand(fold_operand(icase, operand));
+                        match fold_operand(icase, operand) {
+                            ClassSetOperand::ClassSetCharacter(c) => {
+                                atoms.push(Interval { first: c, last: c })
+                            }
+                            operand => result.union_operand(operand),
+                        }
                     }
                 }
             }
@@ -1432,6 +1479,7 @@ where
                                 }
                             }
                         }
+                        self.count_class_strings(alternatives.len())?;
                         Ok(ClassStringDisjunction(ClassSetAlternativeStrings(alternatives), may_contain_strings))
                     }
                     // CharacterClassEscape :: d
@@ -1474,6 +1522,7 @@ where
                                 )))
                             }
                             PropertyEscapeKind::StringSet(strings) => {
+                                self.count_class_strings(strings.len())?;
                                 Ok(ClassStringDisjunction(ClassSetAlternativeStrings(strings.iter().map(|s| Box::from(*s)).collect()), true))
                             }
                         }
@@ -1878,10 +1927,13 @@ where
                     PropertyEscapeKind::StringSet(_) if negate => error("Invalid character escape"),
                     // jlens-regress: longest first, as in a class; the table's order matched
                     // the `👍` of `👍🏽` alone.
-                    PropertyEscapeKind::StringSet(strings) => Ok(ClassSetAlternativeStrings(
-                        strings.iter().map(|s| Box::from(*s)).collect(),
-                    )
-                    .into_node(self.flags.icase)),
+                    PropertyEscapeKind::StringSet(strings) => {
+                        self.count_class_strings(strings.len())?;
+                        Ok(ClassSetAlternativeStrings(
+                            strings.iter().map(|s| Box::from(*s)).collect(),
+                        )
+                        .into_node(self.flags.icase))
+                    }
                 }
             }
 
@@ -2370,6 +2422,7 @@ where
         depth: 0,
         alt_depth: 0,
         lookaround_saved_groups: 0,
+        class_strings: 0,
     };
     p.try_parse()
 }
