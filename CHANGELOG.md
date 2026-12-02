@@ -72,6 +72,11 @@ All notable changes are recorded here. The format follows
   against `max_array_length`, which they could pass; a range checks it before it is built.
 - An order-by keeps the keys of a term once a comparison reaches it: a thousand terms over a
   hundred thousand items took gigabytes up front.
+- A predicate, a group-by or `[]` on a block or a condition that ends in a call, in tail
+  position of a lambda, and `[]` on such a call, are applied, as jsonata-js's main does since
+  pull request #885, ahead of its release: `function($x){ ($append($x, 2))[0] }` gave the whole
+  array, as jsonata-js 2.3.0 does. The suite comes from its main at `b0c5b68`, with #885's
+  cases and #886's, which jlens already passed.
 
 - A chain of closures or partial applications built by a tail-recursive function
   (`$f($n - 1, function() { $g() })`, `$pad(?, $acc)`) no longer overflows the stack when it is

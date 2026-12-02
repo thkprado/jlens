@@ -490,7 +490,8 @@ fn sequence_first(expr: &str) -> bool {
 /// ancestor, filtered, followed by another order-by or ending a path with a group-by, where
 /// jsonata-js gives the filter, order-by or group-by its internal tuples, or binding a position
 /// (`#$j`), which jsonata-js leaves unbound. And a
-/// call with a group-by in tail position of a lambda, whose group-by jsonata-js drops. And
+/// call in tail position of a lambda with a group-by or `[]`, or in a block or condition with a
+/// predicate, a group-by or `[]`, which jsonata-js 2.3.0 drops. And
 /// `$fromMillis` with a computed picture, where a marker with an unknown component and a
 /// presentation gives jsonata-js the text "undefined" and jlens `D3132`. And a left side of `??`
 /// or `?:` that binds, in the frame it is evaluated in, a name it reads: jsonata-js evaluates
@@ -536,7 +537,7 @@ fn dropped_quirk(expr: &str) -> bool {
                 }
                 _ => false,
             },
-            NodeKind::Lambda(def) => tail_group(&def.body),
+            NodeKind::Lambda(def) => tail_processed(&def.body, false),
             NodeKind::Fallback { lhs, .. } => {
                 let mut bound = Vec::new();
                 bound_names(lhs, &mut bound);
@@ -581,17 +582,31 @@ fn gives_regex(node: &Node) -> bool {
     }
 }
 
-/// Whether a call in tail position of `body`, a lambda's, has a group-by. jsonata-js runs such a
-/// call in its trampoline without the group-by; jlens applies it. The left side of `??` and `?:`
-/// is in tail position in jsonata-js, which copies it into the `then` of a condition.
-fn tail_group(body: &Node) -> bool {
-    match &body.kind {
-        NodeKind::Function { .. } => body.attrs.group.is_some() && body.attrs.predicate.is_empty(),
+/// Whether a call in tail position of `node`, a lambda's body, has its result processed: by a
+/// group-by or `[]` on the call, or by a predicate, a group-by or `[]` on a block or condition
+/// around it (`processed`). jsonata-js 2.3.0 runs such a call in its trampoline alone, unless
+/// the call has a predicate; jlens, and jsonata-js's main since its pull request #885, apply
+/// them. The left side of `??` and `?:` is in tail position in jsonata-js, which copies it into
+/// the `then` of a condition.
+fn tail_processed(node: &Node, processed: bool) -> bool {
+    let processed = processed
+        || node.attrs.group.is_some()
+        || node.attrs.keep_array
+        || !node.attrs.predicate.is_empty();
+    match &node.kind {
+        NodeKind::Function { .. } => processed && node.attrs.predicate.is_empty(),
         NodeKind::Condition {
             then, otherwise, ..
-        } => tail_group(then) || otherwise.as_deref().is_some_and(tail_group),
-        NodeKind::Fallback { lhs, rhs, .. } => tail_group(lhs) || tail_group(rhs),
-        NodeKind::Block { exprs, .. } => exprs.last().is_some_and(tail_group),
+        } => {
+            tail_processed(then, processed)
+                || otherwise
+                    .as_deref()
+                    .is_some_and(|e| tail_processed(e, processed))
+        }
+        NodeKind::Fallback { lhs, rhs, .. } => {
+            tail_processed(lhs, processed) || tail_processed(rhs, processed)
+        }
+        NodeKind::Block { exprs, .. } => exprs.last().is_some_and(|e| tail_processed(e, processed)),
         _ => false,
     }
 }
@@ -1117,6 +1132,28 @@ mod tests {
             "$append($x := 5, $x)",
         ] {
             assert!(!concurrent_binding(apart), "{apart}");
+        }
+    }
+
+    #[test]
+    fn a_processed_tail_call_is_a_dropped_quirk() {
+        for dropped in [
+            "function() { $zip(items){'k': $} }",
+            "function($x){ $filter($x, function($v){ true })[] }",
+            "function($x){ ($append($x, 2))[0] }",
+            "function($o){ ($o ? $spread($o) : 0){ $keys(): 1 } }",
+            "function($x){ ($y := 1; $x ?? $f($y))[] }",
+        ] {
+            assert!(dropped_quirk(dropped), "{dropped}");
+        }
+        for kept in [
+            "function($x){ $append($x, 2) }",
+            "function($x){ $append($x, 2)[0] }",
+            "function($x){ ($append($x, 2)[0]){'k': $} }",
+            "function($x){ ($append($x, 2); 1)[0] }",
+            "($append($x, 2))[0]",
+        ] {
+            assert!(!dropped_quirk(kept), "{kept}");
         }
     }
 

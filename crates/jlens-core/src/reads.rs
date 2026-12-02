@@ -1083,8 +1083,9 @@ impl<'n> Analysis<'n> {
                 Vec::new()
             }
             NodeKind::Variable { name } => self.variable(name, context, scope),
-            // A tail call, evaluated where it stands. A call with a predicate or a group-by is not
-            // one (`tail_call_optimize`), so the trampoline runs what the node says.
+            // A tail call, evaluated where it stands. A call with a predicate, a group-by or `[]`,
+            // or inside an expression with one, is not one (`tail_call_optimize`), so the
+            // trampoline runs what the node says.
             // Its body, always a call, reads its arguments with this context, and its function
             // the context of the lambda's call.
             NodeKind::Lambda(def) if def.thunk => {

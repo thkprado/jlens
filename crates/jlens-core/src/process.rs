@@ -836,19 +836,21 @@ fn variable_name(raw: &Raw) -> String {
 /// Wraps function calls in tail position in a thunk, so the trampoline in the evaluator can
 /// run tail-recursive functions without growing the stack.
 ///
-/// The trampoline makes the call alone, so a call with a predicate or a group-by is left as
-/// it is. jsonata-js leaves out a call with a predicate only, and drops a group-by on a tail
-/// call: jlens applies it (`compatibility.md`).
+/// The trampoline makes the call alone, so an expression whose result is processed further, by
+/// a predicate, a group-by or `[]`, is left as it is, and so is every call inside it, as in
+/// jsonata-js's main since its pull request #885. jsonata-js 2.3.0 leaves out a call with a
+/// predicate only (`compatibility.md`).
 fn tail_call_optimize(expr: Node) -> Node {
     // A chain of conditions in a lambda's body recurses hundreds of times, with nodes by value.
     crate::stack::grow(|| tail_call_optimize_inner(expr))
 }
 
 fn tail_call_optimize_inner(mut expr: Node) -> Node {
+    if !expr.attrs.predicate.is_empty() || expr.attrs.group.is_some() || expr.attrs.keep_array {
+        return expr;
+    }
     match &mut expr.kind {
-        NodeKind::Function { .. }
-            if expr.attrs.predicate.is_empty() && expr.attrs.group.is_none() =>
-        {
+        NodeKind::Function { .. } => {
             let (span, pos) = (expr.span, expr.pos);
             Node::new(
                 NodeKind::Lambda(Arc::new(LambdaDef {

@@ -637,6 +637,33 @@ fn a_group_by_on_a_tail_call_is_applied() {
 }
 
 #[test]
+fn what_follows_a_tail_call_in_a_processed_expression_is_applied() {
+    // A predicate, a group-by or `[]` on a block or a condition that ends in a call, and `[]` on
+    // the call, as jsonata-js's main does since its pull request #885; 2.3.0 drops them.
+    for (source, want) in [
+        ("(function($x){ ($append($x, 2))[0] })([1])", json!(1)),
+        (
+            "(function($x){ $filter($x, function($v){ true })[] })(['a'])",
+            json!(["a"]),
+        ),
+        (
+            "(function($o){ ($spread($o)){ $keys(): 1 } })({'a': 5})",
+            json!({"a": 1}),
+        ),
+        (
+            "(function($o){ ($o ? $spread($o) : 0){ $keys(): 1 } })({'a': 5})",
+            json!({"a": 1}),
+        ),
+        (
+            "(function($x){ ($y := 1; $append($x, $y))[-1] })(0)",
+            json!(1),
+        ),
+    ] {
+        assert_eq!(eval(source, json!(null)), Some(want), "{source}");
+    }
+}
+
+#[test]
 fn a_tail_call_takes_the_context_jsonata_js_gives_it() {
     // A call that takes the context, in tail position of a lambda applied by a built-in function
     // or `~>`, takes null, unless the lambda was passed as it is: by a tail call, or bound by a

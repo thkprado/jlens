@@ -1728,6 +1728,11 @@ sorting/case017
 sorting/case018
 sorting/case019
 sorting/case020
+sorting/case021
+sorting/case022
+sorting/case023
+sorting/case024
+sorting/case025
 string-concat/case000
 string-concat/case001
 string-concat/case002
@@ -1752,6 +1757,12 @@ tail-recursion/case006
 tail-recursion/case007
 tail-recursion/case008
 tail-recursion/case009
+tail-recursion/case010
+tail-recursion/case011
+tail-recursion/case012
+tail-recursion/case013
+tail-recursion/case014
+tail-recursion/case015
 template-strings/case000
 template-strings/case001
 template-strings/case002
