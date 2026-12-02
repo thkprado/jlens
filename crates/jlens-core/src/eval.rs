@@ -1933,8 +1933,9 @@ impl<'a> Evaluator<'_, 'a> {
             res = Value::array(vec![res], 0);
         }
         if res.is_array_of_numbers()? {
-            // The numbers each item would read, as `filter_items` counts them.
-            let numbers = res.items_or_self().len();
+            // The numbers each item would read, as `filter_items` counts them. Counted without
+            // `items_or_self`, which copies them: `items[$i]` took 7% more (0.38 #31).
+            let numbers = res.as_array().map_or(1, |a| a.items().len());
             if numbers > 1 {
                 self.visit(numbers.saturating_mul(len))?;
             }
@@ -2214,30 +2215,41 @@ impl<'a> Evaluator<'_, 'a> {
                 self.check_string(l.len() + r.len())
                     .map(|()| Value::String(Text::join(l, r)))
             }
-            BinaryOp::Range => range(&lhs, &rhs, self.limits.max_array_length).and_then(|v| {
-                // Each item a visit (0.38 #31).
-                self.visit(v.as_array().map_or(0, |a| a.len()))?;
-                Ok(v)
-            }),
+            BinaryOp::Range => self.range_counted(&lhs, &rhs),
             // The items are compared where they are: a copy of the list, for each item of a
             // predicate such as `items[code in $codes]`, took most of the time of a long list.
             // Each item compared is a visit: 200,000 for each of fifty items took 102 ms under a
             // step limit of 1,000 (0.38 #31).
-            BinaryOp::In => Ok(Value::Bool(
-                !lhs.is_undefined()
-                    && match &rhs {
-                        Value::Array(a) => {
-                            let items = a.items();
-                            let found = items.iter().position(|item| item.strict_eq(&lhs));
-                            self.visit(found.map_or(items.len(), |i| i + 1))?;
-                            found.is_some()
-                        }
-                        rhs => rhs.strict_eq(&lhs),
-                    },
-            )),
+            BinaryOp::In => self.member(&lhs, &rhs).map(Value::Bool),
             BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
         };
         result.map_err(locate)
+    }
+
+    /// `lhs..rhs`, each item a visit (0.38 #31). Out of line, as `in`: their code in the operators'
+    /// match made `recursion` 2-3% slower.
+    #[inline(never)]
+    fn range_counted(&self, lhs: &Value<'a>, rhs: &Value<'a>) -> Result<Value<'a>> {
+        let v = range(lhs, rhs, self.limits.max_array_length)?;
+        self.visit(v.as_array().map_or(0, |a| a.len()))?;
+        Ok(v)
+    }
+
+    /// `lhs in rhs`, each item compared a visit (0.38 #31).
+    #[inline(never)]
+    fn member(&self, lhs: &Value<'a>, rhs: &Value<'a>) -> Result<bool> {
+        if lhs.is_undefined() {
+            return Ok(false);
+        }
+        Ok(match rhs {
+            Value::Array(a) => {
+                let items = a.items();
+                let found = items.iter().position(|item| item.strict_eq(lhs));
+                self.visit(found.map_or(items.len(), |i| i + 1))?;
+                found.is_some()
+            }
+            rhs => rhs.strict_eq(lhs),
+        })
     }
 
     fn array_constructor(
@@ -2450,11 +2462,11 @@ impl<'a> Evaluator<'_, 'a> {
         let mut keys: Vec<Vec<Option<Value<'a>>>> = vec![Vec::new(); terms.len()];
         let mut swap = |&a: &usize, &b: &usize| -> Result<bool> {
             let mut comp = 0;
+            self.visit(1)?;
             for (t, term) in terms.iter().enumerate() {
                 if comp != 0 {
                     break;
                 }
-                self.visit(1)?;
                 let term_keys = &mut keys[t];
                 let reached = a.max(b) + 1;
                 if term_keys.len() < reached {
