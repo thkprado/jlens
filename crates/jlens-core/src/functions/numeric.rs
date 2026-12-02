@@ -22,7 +22,8 @@ pub(super) fn number<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<
             {
                 Value::Number(v)
             } else if let Some(v) = radix_literal(&s) {
-                Value::Number(v)
+                // D1001 for a literal past `f64::MAX`, as for any number that overflows.
+                return crate::value::finite(v);
             } else {
                 return Err(Error::new("D3030")
                     .with("value", s.as_ref())

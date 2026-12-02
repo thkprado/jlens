@@ -19,6 +19,13 @@ fn eval(expr: &str, input: Value) -> Option<Value> {
         .unwrap_or_else(|e| panic!("{expr}: {e}"))
 }
 
+fn eval_err(expr: &str, input: Value) -> String {
+    Expression::compile(expr)
+        .unwrap()
+        .evaluate(Some(&input), &Bindings::new())
+        .map_or_else(|e| e.code().to_string(), |v| panic!("{expr}: {v:?}"))
+}
+
 #[test]
 fn shipping_rule_fixture_reaches_the_expected_decision() {
     let rule = Expression::compile(&fixture("shipping-rule.jsonata")).unwrap();
@@ -2424,9 +2431,23 @@ fn small_differences_from_jsonata_js() {
     for expr in ["$number('0x10\\u0085')", "$number('0x1g')"] {
         assert_eq!(is_nan(expr), Some(json!(true)), "{expr}");
     }
+    // A literal that overflows fails with D1001, as any number that overflows (0.38 #29): 256
+    // `f`s round up to 2^1024, more digits are past it.
+    for expr in [
+        "$number('0x' & $pad('', 256, 'f'))",
+        "$number('0x' & $pad('', 300, 'F'))",
+        "$number('0b1' & $pad('', 1024, '0'))",
+        "$formatNumber($number('0x' & $pad('', 256, 'f')), '#')",
+    ] {
+        assert_eq!(eval_err(expr, json!(null)), "D1001", "{expr}");
+    }
+    // 53 ones, a rounding bit of 0 and a set bit below it: `f64::MAX`.
     assert_eq!(
-        eval("$number('0x' & $pad('', 300, 'F')) > 1e308", json!(null)),
-        Some(json!(true))
+        eval(
+            "$number('0x' & $pad('', 13, 'f') & 'b' & $pad('', 242, 'f'))",
+            json!(null)
+        ),
+        Some(json!(f64::MAX))
     );
     // `Date.parse` rejects a time past 24:00, an offset of 24 hours or more, and a numeric
     // offset or fractional seconds without a time; and a day number beyond JavaScript's range
@@ -2609,6 +2630,55 @@ fn signatures_match_in_polynomial_time() {
         .unwrap_err();
     assert_eq!(err.code(), "T0410");
     assert_eq!(err.detail("index"), Some(&json!(2)));
+}
+
+#[test]
+fn a_choice_holding_a_closing_bracket_matches_no_argument() {
+    // jsonata-js pastes a choice into a regular expression's class: `(s]?)` gives `[s]?m]`,
+    // which needs `m]` in the argument types. Before 0.38 #29 jlens read `?m]` as the
+    // quantifier, and `+nm]` as `+` (0.38 #29).
+    for source in [
+        "function($x)<(s]?)>{$x}()",
+        "function($x)<(s]?)>{$x}('a')",
+        "function($x)<(s]?)?>{$x}()",
+        "function($x)<(s]+n)>{$x}('a', 'b')",
+        "function($x)<(s]+n)>{$x}('a')",
+        "function($x)<(s])>{$x}('a')",
+        "function($x, $y)<(s]n)>{$x}('a', 1)",
+    ] {
+        let err = Expression::compile(source)
+            .unwrap()
+            .evaluate(None, &Bindings::new())
+            .unwrap_err();
+        assert_eq!(err.code(), "T0410", "{source}");
+        assert_eq!(err.detail("index"), Some(&json!(1)), "{source}");
+    }
+    assert_eq!(
+        eval("function($x)<(sn)+>{$x}('a', 1)", json!(null)),
+        Some(json!("a"))
+    );
+}
+
+#[test]
+fn a_block_around_a_tail_call_that_binds_has_a_frame() {
+    // The trampoline evaluates a tail call's arguments in the frame its thunk was made in: the
+    // block around it needs a frame of its own, or `$x := 2` binds in the lambda's and `$g`
+    // reads 2 (0.38 #29). jsonata-js gives 1 for each.
+    for source in [
+        "(function() { ($x := 1; $g := function() { $x }; ($g($x := 2))) })()",
+        "(function() { ($x := 1; $g := function() { $x }; (true ? $g($x := 2))) })()",
+        "(function() { ($x := 1; $g := function() { $x }; ($g($eval('$x := 2')))) })()",
+    ] {
+        assert_eq!(eval(source, json!(null)), Some(json!(1)), "{source}");
+    }
+    // In a block where the call is not the last expression, the binding holds after it.
+    assert_eq!(
+        eval(
+            "(function() { ($x := 1; $g := function() { $x }; ($g($x := 2); $x)) })()",
+            json!(null)
+        ),
+        Some(json!(2))
+    );
 }
 
 #[test]

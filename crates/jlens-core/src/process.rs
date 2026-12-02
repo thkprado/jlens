@@ -942,6 +942,9 @@ pub(crate) fn mark_frame(node: &mut Node, eval: bool) {
         match &node.kind {
             NodeKind::Bind { .. } => return true,
             NodeKind::Function { .. } | NodeKind::Apply { .. } if eval => return true,
+            // The trampoline evaluates a tail call's procedure and arguments in the frame the
+            // thunk was made in, so its body is looked into as if the call were in place.
+            NodeKind::Lambda(def) if def.thunk => node.for_each_child(&mut visit),
             NodeKind::Block { .. } | NodeKind::Lambda(_) => node.for_each_attr_child(&mut visit),
             _ => node.for_each_child(&mut visit),
         }

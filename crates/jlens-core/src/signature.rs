@@ -157,11 +157,21 @@ impl Repeat {
 }
 
 /// The set of symbols of a parameter pattern (`[sm]?` gives `sm`) and its quantifier (`?`).
+///
+/// jsonata-js pastes a choice into a regular expression's class, so a `]` in it ends the class:
+/// `(s]?)` gives `[s]?m]`, where `m]` must follow in the argument types, which hold no `]`. A
+/// pattern with more than a quantifier after its class gives no symbol and no quantifier: the
+/// parameter matches no argument, and every call fails with `T0410`, as in jsonata-js.
 fn split_pattern(pattern: &str) -> (&str, &str) {
     match pattern.strip_prefix('[') {
         Some(rest) => {
             let close = rest.find(']').unwrap_or(rest.len());
-            (&rest[..close], &rest[(close + 1).min(rest.len())..])
+            let quantifier = &rest[(close + 1).min(rest.len())..];
+            if quantifier.chars().all(|c| c == '?' || c == '+') {
+                (&rest[..close], quantifier)
+            } else {
+                ("", "")
+            }
         }
         None => pattern.split_at(pattern.len().min(1)),
     }

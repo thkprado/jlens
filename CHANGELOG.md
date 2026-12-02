@@ -207,6 +207,11 @@ All notable changes are recorded here. The format follows
   numeric offset or fractional seconds without a time, and a day number beyond the range of
   dates (it gave a date); `S0401` and `S0402` after a character outside ASCII in a signature
   are at the right position.
+- A block around a tail call that binds a variable has a frame of its own, as in jsonata-js:
+  in `($g($x := 2))` at the end of a lambda, `$g` read the new `$x` (also through `$eval` and a
+  condition). A choice of types that holds `]` in a signature matches no argument, as in
+  jsonata-js: `<(s]+n)>` accepted strings. `$number` of a radix literal past the largest
+  double fails with `D1001`, as any number that overflows (`"0x"` and 256 `f`s gave `null`).
 
 ### Step counts
 
