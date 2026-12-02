@@ -54,7 +54,7 @@ All notable changes are recorded here. The format follows
   object, and refuses text after it, members other than `input`, `bindings` and
   `everyBinding`, a non-boolean `everyBinding`, and escapes and numbers JSON does not write.
 - The VS Code extension bundles `vscode-languageclient` 12.0.0 (protocol 3.18.7), which takes
-  `minimatch` 11.
+  `minimatch` 11; its grammar test runs on `vscode-textmate` 9.4.0.
 
 ### Security
 
