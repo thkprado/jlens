@@ -27,6 +27,10 @@ use jlens_core::Offsets;
 /// The detail of an error that refers to an exception kept in the frame.
 const EXCEPTION: &str = "hostException";
 
+/// The largest arity a function's `length` gives, the most parameters V8 lets a function
+/// declare: a partial application (`$f(?)`) holds a place for each.
+const MAX_ARITY: f64 = 65_535.0;
+
 #[wasm_bindgen(inline_js = r#"
 // Wraps `inner`, which takes the arguments as an array, in a function with an `arity` property,
 // as jsonata-js does. Returns the function, and a function that ends it: from then on, it throws
@@ -86,7 +90,8 @@ impl Scope {
     }
 
     /// A host function that calls `function`, bound as `$name`. Without a signature, its arity
-    /// is the function's `length`, read with `Reflect.get`: the exception of a getter is
+    /// is the function's `length`, at most [`MAX_ARITY`] (`Infinity` included; `NaN` is 0),
+    /// read with `Reflect.get`: the exception of a getter is
     /// returned, not thrown through Rust. It is marked as not reading the context of its call,
     /// which a JavaScript function cannot read (`this` is `undefined`), for `Expression.reads`.
     pub fn function(
@@ -100,7 +105,7 @@ impl Scope {
             None => js_sys::Reflect::get(function, &JsValue::from_str("length"))?
                 .as_f64()
                 .filter(|n| *n >= 0.0)
-                .map_or(0, |n| n.min(u32::MAX.into()) as usize),
+                .map_or(0, |n| n.min(MAX_ARITY) as usize),
         };
         let index = FRAMES.with(|frames| {
             let functions = &mut frames.borrow_mut()[self.frame].functions;

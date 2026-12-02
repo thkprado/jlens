@@ -3245,6 +3245,8 @@ impl<'a> Evaluator<'_, 'a> {
                     Function::Native(native) => native.params.len().max(1),
                     _ => f.arity(),
                 };
+                // A place for each parameter: a host's arity is whatever it declares.
+                self.check_array(params)?;
                 Value::function(Function::Partial {
                     target: f.clone(),
                     args: (0..params)

@@ -9,7 +9,8 @@ export type Bindings = Record<string, unknown>;
  * A JavaScript function called from an expression. Arguments and the result are converted
  * through JSON: `undefined` stands for undefined, and a function argument arrives as a
  * `Callable`. `this` is `undefined`; use a signature with `-` to receive the context value.
- * Without a signature, `length` tells higher-order functions how many arguments to pass. An
+ * Without a signature, `length` tells higher-order functions how many arguments to pass (at most
+ * 65,535; a `length` that is not a number of 0 or more counts as 0). An
  * exception it throws is rethrown by the evaluation, with the `position` and `token` of the call
  * when it has none. Returning a promise fails with `U1002`.
  */

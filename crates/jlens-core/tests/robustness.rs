@@ -3190,6 +3190,26 @@ fn a_constant_filter_checks_the_array_length() {
     assert_eq!(plain.unwrap(), Some(json!(vec![1; 20])));
 }
 
+/// A partial application of a host function holds a place for each of its parameters, within
+/// `max_array_length`: an arity of `usize::MAX`, which the Wasm package read from a function's
+/// `length` of `Infinity`, overflowed the capacity of a vector (0.38 #33).
+#[test]
+fn a_partial_application_checks_the_array_length() {
+    let expr = Expression::compile("$f(?)(5)").unwrap();
+    let options = Options::new().max_array_length(10);
+    for (arity, expected) in [(usize::MAX, Err("U1001")), (11, Err("U1001")), (10, Ok(5))] {
+        let bindings =
+            Bindings::new().function("f", HostFunction::new(arity, |args, _| Ok(args[0].clone())));
+        let result = expr.evaluate_with(None, &bindings, &options);
+        let result = result.map(|v| v.unwrap()).map_err(|e| e.code().to_owned());
+        assert_eq!(
+            result,
+            expected.map(|n| json!(n)).map_err(str::to_owned),
+            "{arity}"
+        );
+    }
+}
+
 /// Built-ins check the size limits before they allocate their results, which were checked once
 /// built (0.38 #31).
 #[test]

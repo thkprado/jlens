@@ -762,6 +762,44 @@ export const cases = [
     equal(new j.Expression("$keys($x)").evaluate(null, { x: { "\uDFFF": 1 } }), "�", "a key");
   }],
 
+  ["a host function's length is a finite arity, and $f(?) within maxArrayLength (0.38 #33)", (j) => {
+    // A length of Infinity trapped in $f(?), and left the expression borrowed.
+    const f = (x) => x;
+    Object.defineProperty(f, "length", { value: Infinity });
+    const expr = new j.Expression("$f(?)(5)");
+    equal(expr.evaluate(null, { f }), 5);
+    throws(() => expr.evaluate(null, { f }, { maxArrayLength: 10 }), (e) => equal(e.code, "U1001"));
+    Object.defineProperty(f, "length", { value: NaN });
+    equal(expr.evaluate(null, { f }), undefined, "NaN is 0: no place for the argument");
+    expr.free();
+  }],
+
+  ["an array's length is read once, as JSON.stringify reads it (0.38 #33)", (j) => {
+    const lengthy = (items, length) =>
+      new Proxy(items, { get: (t, p, r) => (p === "length" ? length : Reflect.get(t, p, r)) });
+    // A length that is not whole is cut, as ToLength does (2.5 gave [10]), and an array is never
+    // read as an object (17.5 gave [7, 7], and `$.(a + b)` threw).
+    equal(new j.Expression("$").evaluate(lengthy([10, 20, 30], 2.5)), [10, 20], "2.5");
+    const objects = Array.from({ length: 18 }, () => ({ a: 7, b: 7 }));
+    equal(new j.Expression("a").evaluate(lengthy(objects, 17.5)), Array(17).fill(7), "17.5");
+    equal(new j.Expression("$sum($.(a + b))").evaluate(lengthy(objects, 17.5)), 238, "a + b");
+    equal(new j.Expression("$").evaluate(lengthy([1, 2], "1")), [1], "a string");
+    equal(new j.Expression("$").evaluate(lengthy([1, 2], -1)), [], "below 0");
+    // A length that cannot be a number throws inside the helper (a Symbol threw through the
+    // module, and the expression could no longer be freed).
+    const expr = new j.Expression("$[0] + $f()");
+    for (const length of [Symbol("x"), 1n, { valueOf() { throw new RangeError("length"); } }]) {
+      throws(() => expr.evaluate(lengthy([1, 2], length), { f: () => 1 }), (e) => ok(e instanceof TypeError || e instanceof RangeError, e.message));
+      equal(expr.evaluate([1, 2], { f: () => 1 }), 2, "still usable");
+    }
+    expr.free();
+    // Read once by each read of the array.
+    let reads = 0;
+    const counted = lengthy([1, 2, 3], { valueOf: () => (++reads, 3) });
+    equal(new j.Expression("$").evaluate(counted), [1, 2, 3]);
+    equal(reads, 1, "the reads of the length");
+  }],
+
   ["evaluateJson reads what a binding hiding a built-in reads (0.38 #8)", (j) => {
     const expr = new j.Expression("$count(a)");
     const bindings = { count: (x) => x.b };

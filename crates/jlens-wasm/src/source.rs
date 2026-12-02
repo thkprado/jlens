@@ -70,6 +70,17 @@ function whole(v, length, n) {
   return typeof json === "string" ? json : undefined;
 }
 
+// The length of the array `a` as JSON.stringify reads it (ToLength), read once: a whole number,
+// 0 below 1, and a RangeError past 2^31 - 1 (twice it, the level's first number, must stay an
+// even 32-bit number). A length that is no number (a Proxy's Symbol or BigInt) throws here,
+// inside the helper.
+function lengthOf(a) {
+  const n = Math.trunc(+a.length);
+  if (!(n > 0)) return 0;
+  if (n > 0x7fffffff) throw new RangeError("Invalid array length");
+  return n;
+}
+
 // Whether `v` is an object that is not an array.
 function isObject(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -132,10 +143,11 @@ export function jlensRead(node, kind, index, n) {
     if (!put(up.v[n], String(n))) nums.push(1);
   } else if (Array.isArray(up.v)) {
     const items = up.v;
-    const json = whole(items, items.length, n);
+    const length = lengthOf(items);
+    const json = whole(items, length, n);
     if (json !== undefined) return json;
-    nums[0] = items.length * 2;
-    for (let i = 0; i < items.length; i++) {
+    nums[0] = length * 2;
+    for (let i = 0; i < length; i++) {
       if (!put(items[i], String(i))) nums.push(1);
     }
   } else {
@@ -163,10 +175,11 @@ export function jlensRead(node, kind, index, n) {
 export function jlensItems(nodes, index, n, keys) {
   const up = nodes[index];
   const items = up.v;
-  if (items.length <= n) return jlensRead(nodes, 1, index, n);
+  const length = lengthOf(items);
+  if (length <= n) return jlensRead(nodes, 1, index, n);
   const first = items[0];
   if (!isObject(first)) return jlensRead(nodes, 1, index, n);
-  const nums = [items.length * 2];
+  const nums = [length * 2];
   let text = "";
   const nested = [];
   // Writes `v`, unwrapped, an array or object as a node under `parent`: false when
@@ -199,7 +212,7 @@ export function jlensItems(nodes, index, n, keys) {
         return false;
     }
   };
-  for (let i = 0; i < items.length; i++) {
+  for (let i = 0; i < length; i++) {
     const v = unwrap(i === 0 ? first : items[i], String(i));
     if (!isObject(v)) {
       if (!put(v, up)) nums.push(1);
@@ -250,7 +263,7 @@ export function jlensField(nodes, index, key) {
 
 // The length of the array of the node `nodes[index]`.
 export function jlensLength(nodes, index) {
-  return nodes[index].v.length;
+  return lengthOf(nodes[index].v);
 }
 "#)]
 extern "C" {
