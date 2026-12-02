@@ -189,6 +189,17 @@ Found by outside reviews of jlens (0.35.3):
   surrogate, or any string under `utf16`) reads them backwards: `[\q{ab}]` with `vi` matched
   `ba` and not `ab`. A group's name goes with its number: the groups of a lookbehind are emitted
   in reverse, and in `(?<=(?<a>x)(?<b>y))` the names went to each other's groups.
+- Under an interrupt, a loop whose body matches one character counts its steps at least every
+  65,536 iterations as it walks: `/^\p{L}{300000}/u` walked 600,000 characters, and `\p{L}*` the
+  whole text, before the interrupt was asked. A literal of more than 15 bytes counts a step for
+  each when it fits in the text left (a literal of 200,000 bytes was compared at each position
+  as one step), and a lookaround a step for each group it saves (10,000 groups saved and
+  restored at each attempt counted nothing). A backreference counts only what it may read: a
+  group longer than the text left fails at once, and `/^(.+)\1$/` over 10,000 `a` counted
+  50 million steps for 12.5 million compared.
+- The lookarounds of a pattern may save at most 2^20 groups at once, or the pattern is rejected
+  (`Lookaround group limit exceeded`): each saves the groups it holds while those it is in hold
+  theirs, and 250 of them nested around 65,000 groups saved 520 MB on an empty text.
 
 ## Ported from upstream
 

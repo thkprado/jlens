@@ -48,6 +48,10 @@ const LOOP1CHAR_CHUNK_ITERS: usize = if cfg!(debug_assertions) {
     u32::MAX as usize / 4
 };
 
+/// jlens-regress: the most iterations a 1-char loop walks between two counts of its steps, when
+/// an interrupt may stop the match: a walk as long as the text asked the interrupt nothing.
+const LOOP1CHAR_POLL_ITERS: usize = 1 << 16;
+
 /// The code units from `from` to `to`, travelling in direction `Dir`.
 #[inline(always)]
 fn distance<Dir: Direction, P: PositionType>(from: P, to: P) -> usize {
@@ -525,11 +529,47 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             + 1
     }
 
+    // jlens-regress: walk the minimum of a 1-char loop longer than LOOP1CHAR_POLL_ITERS in
+    // chunks, counting the steps of each, and of a chunk that fails what it read.
+    // \return the position after the minimum, or None if the loop failed or was interrupted
+    // (`self.poll.interrupted`).
+    #[cold]
+    #[inline(never)]
+    fn walk_minimum<Dir: Direction>(
+        &mut self,
+        input: &Input,
+        dir: Dir,
+        mut pos: Input::Position,
+        min: usize,
+        ip: IP,
+        countdown: &mut u32,
+    ) -> Option<Input::Position> {
+        let mut left = min;
+        while left > 0 {
+            let n = left.min(LOOP1CHAR_POLL_ITERS);
+            let Some((end, _)) = Self::with_scm_loop_impl(self.re, input, pos, n, n, dir, ip)
+            else {
+                let read = Self::failed_walk(self.re, input, pos, n, dir, ip);
+                self.poll.charge(countdown, read);
+                return None;
+            };
+            if self.poll.charge(countdown, distance::<Dir, _>(pos, end)) {
+                return None;
+            }
+            pos = end;
+            left -= n;
+        }
+        Some(pos)
+    }
+
     // Run the greedy 1-char loop at \p ip from \p pos. The big idea here is that
     // we don't need to save our position every iteration: we know that our loop
     // body matches a single character so we can backtrack by matching a
     // character backwards.
     // \return where the loop stops, or None if it failed.
+    // jlens-regress: with an interrupt, the walk counts a step for each code unit it walks on
+    // `countdown`, at least every LOOP1CHAR_POLL_ITERS iterations, and returns None if
+    // interrupted (`self.poll.interrupted`).
     #[allow(clippy::too_many_arguments)]
     fn run_greedy_loop1char<Dir: Direction>(
         &mut self,
@@ -540,17 +580,32 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         min: usize,
         max: usize,
         ip: IP,
+        countdown: &mut u32,
     ) -> Option<Input::Position> {
         // Take as many iterations as possible. Each other stopping point, back
         // to the end of the minimum iterations, is a retry. An entry counts how
         // far back its stopping points go in code units, which costs one
         // subtraction here; counting iterations would slow the walk. The walk
         // goes in chunks so that each entry's count fits.
+        let chunk = if I::ENABLED {
+            LOOP1CHAR_CHUNK_ITERS.min(LOOP1CHAR_POLL_ITERS)
+        } else {
+            LOOP1CHAR_CHUNK_ITERS
+        };
+        let (pos, walk_min) = if I::ENABLED && min > LOOP1CHAR_POLL_ITERS {
+            (self.walk_minimum(input, dir, pos, min, ip, countdown)?, 0)
+        } else {
+            (pos, min)
+        };
         let mut left = max - min;
-        let mut n = left.min(LOOP1CHAR_CHUNK_ITERS);
+        let mut n = left.min(chunk);
         let (mut start, mut end) =
-            Self::with_scm_loop_impl(self.re, input, pos, min, min + n, dir, ip)?;
+            Self::with_scm_loop_impl(self.re, input, pos, walk_min, walk_min + n, dir, ip)?;
+        let mut walked = distance::<Dir, _>(pos, end);
         loop {
+            if I::ENABLED && self.poll.charge(countdown, walked) {
+                return None;
+            }
             let span = distance::<Dir, _>(start, end);
             debug_assert!(span <= 4 * LOOP1CHAR_CHUNK_ITERS, "Chunk too long");
             if span > 0 {
@@ -567,9 +622,10 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                 return Some(end);
             }
             crate::util::cold_path();
-            n = left.min(LOOP1CHAR_CHUNK_ITERS);
+            n = left.min(chunk);
             start = end;
             (_, end) = Self::with_scm_loop_impl(self.re, input, start, 0, n, dir, ip)?;
+            walked = distance::<Dir, _>(start, end);
         }
     }
 
@@ -577,6 +633,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
     // minimum; each retry then tries one more iteration, so the loop never
     // looks further ahead than it has to.
     // \return where the loop stops, or None if it failed.
+    // jlens-regress: counts its walk as run_greedy_loop1char does.
     #[allow(clippy::too_many_arguments)]
     fn run_nongreedy_loop1char<Dir: Direction>(
         &mut self,
@@ -587,8 +644,22 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         min: usize,
         max: usize,
         ip: IP,
+        countdown: &mut u32,
     ) -> Option<Input::Position> {
-        let (min_pos, _) = Self::with_scm_loop_impl(self.re, input, pos, min, min, dir, ip)?;
+        let (pos, walk_min) = if I::ENABLED && min > LOOP1CHAR_POLL_ITERS {
+            (self.walk_minimum(input, dir, pos, min, ip, countdown)?, 0)
+        } else {
+            (pos, min)
+        };
+        let (min_pos, _) =
+            Self::with_scm_loop_impl(self.re, input, pos, walk_min, walk_min, dir, ip)?;
+        if I::ENABLED
+            && self
+                .poll
+                .charge(countdown, distance::<Dir, _>(pos, min_pos))
+        {
+            return None;
+        }
         if min < max {
             // Count the iterations the quantifier still allows, or 0 if it is
             // unbounded. The optimizer keeps bounded counts within a u32.
@@ -620,6 +691,16 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         // Copy capture groups, because if the match fails (or if we are inverted)
         // we need to restore these.
         let range = (start_group as usize)..(end_group as usize);
+        // jlens-regress: saving the groups, and restoring them, counts a step for each; if
+        // interrupted, the caller sees `self.poll.interrupted`.
+        if I::ENABLED {
+            let mut countdown = self.poll.countdown;
+            let stop = self.poll.charge(&mut countdown, range.len());
+            self.poll.countdown = countdown;
+            if stop {
+                return false;
+            }
+        }
         // jlens-regress: the groups go on `saved_groups` and the lookaround runs on a spare
         // backtrack stack, both reused by the next lookaround; nested ones take theirs above.
         let store = self.lookarounds.get_or_insert_with(Default::default);
@@ -827,6 +908,16 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         }
     }
 
+    /// jlens-regress: the code units from `pos` to the end of the text, in direction `Dir`.
+    #[inline(always)]
+    fn text_left<Dir: Direction>(input: &Input, pos: Input::Position) -> usize {
+        if Dir::FORWARD {
+            distance::<Dir, _>(pos, input.right_end())
+        } else {
+            distance::<Dir, _>(pos, input.left_end())
+        }
+    }
+
     /// Attempt to match at a given IP and position.
     fn try_at_pos<Dir: Direction>(
         &mut self,
@@ -943,6 +1034,15 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                     }
                     &Insn::ByteSeqN((start, end)) => {
                         let v = re.byte_literal_buffer.iat(start as usize..end as usize);
+                        // jlens-regress: the comparison may be as long as the literal: a step for
+                        // each byte, when it fits in the text left.
+                        if I::ENABLED
+                            && v.len() <= Self::text_left::<Dir>(input, pos)
+                            && self.poll.charge(countdown, v.len())
+                        {
+                            self.bts.truncate(1);
+                            return None;
+                        }
                         next_or_bt!(input.match_byte_slice(dir, &mut pos, v))
                     }
 
@@ -1074,14 +1174,23 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         let matched;
                         if let Some(orig_range) = cg.as_range() {
                             // The comparison walks the group, which may be as long as the text:
-                            // it counts a step for each code unit (jlens-regress).
-                            if I::ENABLED
-                                && self
-                                    .poll
-                                    .charge(countdown, orig_range.end - orig_range.start)
-                            {
-                                self.bts.truncate(1);
-                                return None;
+                            // it counts a step for each code unit it may read (jlens-regress).
+                            // A group longer than the text left fails at once; ignoring case,
+                            // the comparison reads up to the end of the text.
+                            if I::ENABLED {
+                                let len = orig_range.end - orig_range.start;
+                                let left = Self::text_left::<Dir>(input, pos);
+                                let read = if icase {
+                                    len.min(left)
+                                } else if len <= left {
+                                    len
+                                } else {
+                                    0
+                                };
+                                if self.poll.charge(countdown, read) {
+                                    self.bts.truncate(1);
+                                    return None;
+                                }
                             }
                             if icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
@@ -1203,22 +1312,28 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             max: max_iters,
                         } = bounds.into();
                         let stop = if greedy {
-                            self.run_greedy_loop1char(input, dir, pos, id, min_iters, max_iters, ip)
+                            self.run_greedy_loop1char(
+                                input, dir, pos, id, min_iters, max_iters, ip, countdown,
+                            )
                         } else {
                             self.run_nongreedy_loop1char(
-                                input, dir, pos, id, min_iters, max_iters, ip,
+                                input, dir, pos, id, min_iters, max_iters, ip, countdown,
                             )
                         };
                         // The walk may be as long as the text: it counts a step for each code
                         // unit it walked or, when it fails to reach its minimum, for each it
                         // read, walked again to count them (jlens-regress). Failing with no more
-                        // than its result keeps the walk's code as fast as upstream's.
+                        // than its result keeps the walk's code as fast as upstream's. A minimum
+                        // past LOOP1CHAR_POLL_ITERS counted what it read as it walked.
                         if I::ENABLED {
-                            let walked = match stop {
-                                Some(stop) => distance::<Dir, _>(pos, stop),
-                                None => Self::failed_walk(re, input, pos, min_iters, dir, ip),
-                            };
-                            if self.poll.charge(countdown, walked) {
+                            if stop.is_none()
+                                && !self.poll.interrupted
+                                && min_iters <= LOOP1CHAR_POLL_ITERS
+                            {
+                                let read = Self::failed_walk(re, input, pos, min_iters, dir, ip);
+                                self.poll.charge(countdown, read);
+                            }
+                            if self.poll.interrupted {
                                 self.bts.truncate(1);
                                 return None;
                             }

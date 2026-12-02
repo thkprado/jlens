@@ -143,7 +143,13 @@ All notable changes are recorded here. The format follows
   overflowed the stack of Wasm. With `utf16` and `u`, a backreference never splits a surrogate
   pair (`/(\uD83D)\1.*x/u` panicked). In a lookbehind, a string of a class of `v` matches
   backwards (`"ab" ~> /(?<=[\q{ab}])/vi` matched `"ba"` only), and named groups keep their names
-  (`a` and `b` were swapped in `(?<=(?<a>x)(?<b>y))`).
+  (`a` and `b` were swapped in `(?<=(?<a>x)(?<b>y))`). A loop of one character counts its
+  steps as it walks, at least every 65,536 iterations (`/\p{L}{300000}/u` ran 96 ms under a
+  5 ms timeout), a literal of more than 15 bytes and a lookaround's saved groups count theirs,
+  and a backreference counts only what it may read (`/^(.+)\1$/` over 10,000 `a` counted
+  50 million steps for 12.5 million compared). The lookarounds of a pattern save at most 2^20
+  groups at once, or the pattern fails with `S0302` (250 nested around 65,000 groups took
+  520 MB).
   It takes `regress`'s commit `b1f6521`, which reads the table of upper cases with a check under
   `prohibit-unsafe`, the feature jlens builds it with. jlens now builds it with
   `index-positions` too, so that no `unsafe` code runs: positions were pointers, whose

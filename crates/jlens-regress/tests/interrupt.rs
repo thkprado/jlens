@@ -147,6 +147,90 @@ fn backreferences_count_their_comparison() {
 }
 
 #[test]
+fn backreferences_count_only_what_they_compare() {
+    // The group gives back one character at each retry: past the middle of the text, the
+    // backreference no longer fits in what is left and fails at once. Counting the group then
+    // made 50 million steps of the 12.5 million compared.
+    let text = format!("{}b", "a".repeat(10_000));
+    let (result, calls) = run(r"^(.+)\1$", &text, u32::MAX);
+    assert!(result.unwrap().is_none());
+    assert!((10_000..15_000).contains(&calls), "{calls} calls");
+    // Ignoring case, the comparison reads the text up to the group's length or the text's end.
+    let (result, calls) = run_with_flags(r"^(.+)\1$", "i", &text, u32::MAX);
+    assert!(result.unwrap().is_none());
+    assert!((20_000..30_000).contains(&calls), "{calls} calls");
+}
+
+// The `utf16` feature forms no literals of bytes: the literal is 200,001 instructions, tried at
+// each position.
+#[cfg(not(feature = "utf16"))]
+#[test]
+fn long_literals_count_their_comparison() {
+    // A literal of 200,001 bytes, compared whole at each of the first 100 positions.
+    let pattern = format!("(?:{}b|c)", "a".repeat(200_000));
+    let text = "a".repeat(200_100);
+    let (result, calls) = run(&pattern, &text, u32::MAX);
+    assert!(result.unwrap().is_none());
+    assert!(calls >= 10_000, "{calls} calls");
+}
+
+#[test]
+fn lookarounds_count_the_groups_they_save() {
+    // Each of the 500 lookaheads saves and restores 10,000 groups.
+    let pattern = format!("a(?=b{})", "()".repeat(10_000));
+    let (result, calls) = run(&pattern, &"a".repeat(500), u32::MAX);
+    assert!(result.unwrap().is_none());
+    assert!(calls >= 2_000, "{calls} calls");
+}
+
+#[test]
+fn nested_lookarounds_save_a_bounded_number_of_groups() {
+    // Each lookaround saves the groups it holds, while those it is in hold theirs: 250 of them
+    // around 65,000 groups saved 16 million groups, 520 MB, on an empty text.
+    let nested = |depth: usize, groups: usize| {
+        format!(
+            "{}{}{}",
+            "(?=".repeat(depth),
+            "()".repeat(groups),
+            ")".repeat(depth)
+        )
+    };
+    let err = Regex::new(&nested(250, 65_000)).err().unwrap();
+    assert!(err.text.contains("limit"), "{}", err.text);
+    let re = Regex::new(&nested(10, 1_000)).unwrap();
+    assert_eq!(re.find("").unwrap().range(), 0..0);
+}
+
+#[test]
+fn one_character_loops_ask_the_interrupt_as_they_walk() {
+    // One attempt, which walks 999,999 letters, fails at `!`, and walks them again to count
+    // them: the first question to the interrupt came after both walks.
+    let text = format!("{}!", "a".repeat(999_999));
+    let time = |stop_at: u32| {
+        let start = std::time::Instant::now();
+        let (result, _) = run_with_flags(r"^\p{L}{1000000}", "u", &text, stop_at);
+        (result, start.elapsed())
+    };
+    let (result, whole) = time(u32::MAX);
+    assert!(result.unwrap().is_none());
+    let (result, first) = time(1);
+    assert_eq!(result.unwrap_err(), Interrupted);
+    assert!(first * 4 < whole, "{first:?} of {whole:?}");
+    // A greedy loop with no minimum asks as it walks too.
+    let text = "a".repeat(1_000_000);
+    let time = |stop_at: u32| {
+        let start = std::time::Instant::now();
+        let (result, _) = run_with_flags(r"^\p{L}*!", "u", &text, stop_at);
+        (result, start.elapsed())
+    };
+    let (result, whole) = time(u32::MAX);
+    assert!(result.unwrap().is_none());
+    let (result, first) = time(1);
+    assert_eq!(result.unwrap_err(), Interrupted);
+    assert!(first * 4 < whole, "{first:?} of {whole:?}");
+}
+
+#[test]
 fn short_matches_never_call_the_interrupt() {
     let (result, calls) = run(r"(\d+)-(\d+)", "tel 555-0100", 1);
     let m = result.unwrap().unwrap();

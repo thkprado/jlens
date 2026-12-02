@@ -369,6 +369,11 @@ fn make_cat(nodes: ir::NodeList) -> ir::Node {
     }
 }
 
+/// jlens-regress: the most groups the lookarounds of a pattern may save at once. A lookaround
+/// saves the groups it holds, while those it is in hold theirs: 250 lookarounds nested around
+/// 65,000 groups saved 16 million, 520 MB, on an empty text.
+const MAX_LOOKAROUND_SAVED_GROUPS: usize = 1 << 20;
+
 /// jlens-regress: the deepest a chain of alternations may leave the alternations of a tree.
 const MAX_CHAINED_ALT_DEPTH: u32 = 256;
 
@@ -598,6 +603,10 @@ where
 
     /// jlens-regress: the depth of the alternations in the term being parsed, so far.
     alt_depth: u32,
+
+    /// jlens-regress: the most groups the lookarounds parsed so far, in the innermost lookaround,
+    /// save at once while they run.
+    lookaround_saved_groups: usize,
 }
 
 impl<I> Parser<I>
@@ -1677,8 +1686,15 @@ where
         params: LookaroundParams,
     ) -> Result<ir::Node, Error> {
         let start_group = self.group_count;
+        // jlens-regress: the groups the lookarounds in this one save while it runs.
+        let outer = core::mem::take(&mut self.lookaround_saved_groups);
         let contents = self.consume_disjunction()?;
         let end_group = self.group_count;
+        let saved = (end_group - start_group) as usize + self.lookaround_saved_groups;
+        if saved > MAX_LOOKAROUND_SAVED_GROUPS {
+            return error("Lookaround group limit exceeded");
+        }
+        self.lookaround_saved_groups = outer.max(saved);
         Ok(ir::Node::LookaroundAssertion {
             negate: params.negate,
             backwards: params.backwards,
@@ -2353,6 +2369,7 @@ where
         has_lookbehind: false,
         depth: 0,
         alt_depth: 0,
+        lookaround_saved_groups: 0,
     };
     p.try_parse()
 }
