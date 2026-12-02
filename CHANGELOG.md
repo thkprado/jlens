@@ -196,7 +196,17 @@ All notable changes are recorded here. The format follows
   copied already is a definition of its own, where its keywords stood for another value (a
   lost `W0206`). A field that one branch of a union lacks is not required, in `uses` and
   `Schema::fields`; an override through a `nullable` `$ref` changes the definition, not the
-  `null` beside it, and `x-jlens-hidden` on that definition hides the field.
+  `null` beside it, and `x-jlens-hidden` on that definition hides the field. A branch that may
+  be anything also leaves the value open beside a `nullable` `$ref` or one in a nested `anyOf`
+  (a false `W0201`, and the `$ref` alone on export). The fields that `then` and `else` declare,
+  the other fields of the branches of `anyOf` and `unevaluatedItems` beside the items of a
+  branch are read as one branch or another, not merged: a `const` of each lists both values (a
+  false `W0206`), a field under them that only one requires is not required, and a branch that
+  says nothing of `additionalProperties` leaves the other fields unknown (a false `W0210`). The
+  keywords beside a `$ref` to a `$ref` hold for the definition it leads to (`W0206` was lost,
+  and `required` beside it dropped), and `then` or `dependentSchemas` beside `allOf: [{"$ref":
+  …}]` keep their fields (a false `W0201`). Loading a schema nested as deep as the reader
+  allows no longer overflows a small stack.
 - `LanguageService` reads regular expression literals as the lexer does: nothing completes
   inside one, and its commas and brackets are not those of a call. Signature help reads an
   expression once (it read it again for each character before the cursor, minutes for a long

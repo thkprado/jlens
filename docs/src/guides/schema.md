@@ -162,7 +162,8 @@ How some are read:
   and the keywords beside it: even a recursive target is copied in the place of the `$ref` when
   keywords beside it say more of the value than annotations do, such as `required`,
   `properties` or `type`, so that `{"$ref": "#/$defs/node", "required": ["id"]}` is a node
-  whose `id` is always there, at any depth.
+  whose `id` is always there, at any depth. A target that is only a `$ref` itself is looked
+  through: the keywords hold for the definition it leads to.
 - **`required`** holds wherever it is written: beside `properties`, in a branch of `allOf` or
   beside a `$ref` whose other parts list the field, or with no `properties` at all. A field it
   names that nothing lists has the shape that `patternProperties` or `additionalProperties`
@@ -175,17 +176,25 @@ How some are read:
   result that needs it gets `W0214`. A field that several branches declare has the types of
   any of them, and an `enum` or a `const` lists the values of every branch, where each lists
   them (a branch of `null` alone lists `null`). A branch that gives no type, such as `{}` or
-  `{"minLength": 1}`, leaves the type unknown, as any value may match it, but for one with
-  `const` or `enum`, whose type is that of its values; a `type` beside the `anyOf` still holds.
+  `{"minLength": 1}`, leaves the type unknown, as any value may match it, even beside a branch
+  that refers to a definition, but for one with `const` or `enum`, whose type is that of its
+  values; a `type` beside the `anyOf` still holds. The other fields of the branches
+  (`additionalProperties`, `patternProperties`) are read the same way: a branch that says
+  nothing of them leaves them unknown.
   `oneOf` is read as `anyOf`: that only one branch matches only narrows.
 - **`then` and `else`**, read only beside `if`, and the schemas of **`dependentSchemas`** and
   of draft-07's **`dependencies`** hold for some of the values only. The fields they declare,
-  at any depth, are fields the object may have, none required; a field that `then` makes a
-  string and `else` a number is either. What else they say only narrows, and is left out.
+  at any depth, are fields the object may have, none required, read as the branches of `anyOf`
+  are: a field that `then` makes a string and `else` a number is either, one that each gives a
+  `const` has both values, and a field under it that only one of them requires is not
+  required. Beside a reference kept as a definition (`allOf: [{"$ref": …}]` with `then`), they
+  make an object of their own that the value may be too. What else they say only narrows, and
+  is left out.
 - **A tuple**, `prefixItems` or draft-07's `items` as an array, has items of one position or
   another, or of the rest (`items` after `prefixItems`, `additionalItems`,
   `unevaluatedItems`), as a step over the array takes them all, read as the branches of
-  `anyOf` are. With no schema for the rest, any item may follow, and
+  `anyOf` are. `unevaluatedItems` beside the items or the tuple of a branch of `allOf` is read
+  as one more such branch. With no schema for the rest, any item may follow, and
   the items are not known, unless `maxItems` keeps the array to the tuple or the rest is
   `false`; the schema keeps that bound, and writes such a tuple back with `"items": false`. A literal index inside the tuple has the type of its position, whether items may
   follow or not: with `point` a tuple of two numbers, `point[1]` is a number and `point[1] >

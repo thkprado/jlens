@@ -426,6 +426,18 @@ const BESIDE: [&str; 24] = [
 fn beside_reference(map: &Map<String, JsonValue>) -> bool {
     map.keys().any(|k| BESIDE.contains(&k.as_str()))
 }
+
+/// Whether `node` is a schema that only refers to another: a `$ref` with no keyword beside it
+/// that holds for its target ([`BESIDE`]).
+fn only_refers(node: &JsonValue) -> bool {
+    match node {
+        JsonValue::Object(map) => {
+            map.get("$ref").is_some_and(JsonValue::is_string) && !beside_reference(map)
+        }
+        _ => false,
+    }
+}
+
 /// Where [`Schema::to_json_schema`] writes the definitions.
 const DEFINITIONS: &str = "#/$defs/";
 
@@ -939,6 +951,9 @@ struct Importer<'d> {
     beside: HashMap<usize, String>,
     /// The index of each target among the targets, by its address.
     target_at: HashMap<usize, usize>,
+    /// The schema read next whose `$ref` holds beside the keywords of another (see
+    /// [`Importer::follow`]), by its address.
+    inherit: Option<usize>,
 }
 
 impl<'d> Importer<'d> {
@@ -991,8 +1006,7 @@ impl<'d> Importer<'d> {
                     continue;
                 };
                 if let Some(Target::Found(target)) = references.get(&address(node))
-                    && map.get("$ref").is_some_and(JsonValue::is_string)
-                    && !beside_reference(map)
+                    && only_refers(node)
                 {
                     under.push(*target);
                 }
@@ -1024,6 +1038,7 @@ impl<'d> Importer<'d> {
             copying: Vec::new(),
             beside: HashMap::new(),
             target_at,
+            inherit: None,
         }
     }
 
@@ -1061,7 +1076,8 @@ impl<'d> Importer<'d> {
     /// The shape in the place of the `$ref` of schema `node`, and the fields its target
     /// requires without listing them, as [`Importer::import_part`] gives them. A definition is
     /// copied where `node` has keywords `beside` the `$ref` ([`BESIDE`]), which hold for it
-    /// too, while the load's budget allows.
+    /// too, while the load's budget allows. They hold beside the `$ref` of the copy too, a
+    /// target that only refers to another.
     fn follow(
         &mut self,
         node: &'d JsonValue,
@@ -1077,6 +1093,7 @@ impl<'d> Importer<'d> {
                 if size <= self.copies {
                     self.copies -= size;
                     self.copying.push(address(node));
+                    self.inherit = Some(address(self.targets[target]));
                     let copy = self.import_part(self.targets[target], depth + 1);
                     self.copying.pop();
                     return copy;
@@ -1112,12 +1129,25 @@ impl<'d> Importer<'d> {
 
     /// Whether the copy of the target of schema `node`'s `$ref` would be cut short at once, as
     /// the target is being copied already: a reference to it would stand for it, and the
-    /// keywords beside the `$ref` for another value ([`Shape::references`]).
+    /// keywords beside the `$ref` for another value ([`Shape::references`]). A target that only
+    /// refers to another is copied as that one ([`Importer::follow`]), which is looked at too.
     fn cut_short(&self, node: &JsonValue) -> bool {
-        match self.references.get(&address(node)) {
-            Some(Target::Found(target)) => (self.copying).contains(&address(self.targets[*target])),
-            _ => false,
+        let mut node = node;
+        // A chain of such targets that leads back to its start ends within their number.
+        for _ in 0..=self.targets.len() {
+            let Some(Target::Found(target)) = self.references.get(&address(node)) else {
+                return false;
+            };
+            let target = self.targets[*target];
+            if self.copying.contains(&address(target)) {
+                return true;
+            }
+            match only_refers(target) {
+                true => node = target,
+                false => return false,
+            }
         }
+        false
     }
 
     /// What the import did not follow or read, and the open tuples it met, with the place of
@@ -1205,6 +1235,20 @@ impl<'d> Importer<'d> {
         node: &'d JsonValue,
         depth: usize,
     ) -> Result<(Shape, Vec<String>), String> {
+        // Besides the depth, the stack bounds the recursion: grown natively, checked in Wasm.
+        if jlens_core::stack::exhausted() {
+            return Err("the schema is nested too deep".into());
+        }
+        jlens_core::stack::grow(|| self.import_part_inner(node, depth))
+    }
+
+    fn import_part_inner(
+        &mut self,
+        node: &'d JsonValue,
+        depth: usize,
+    ) -> Result<(Shape, Vec<String>), String> {
+        // Whether the schema is copied beside the keywords of another, which hold for it too.
+        let inherited = self.inherit.take() == Some(address(node));
         if depth > 64 {
             return Err("the schema is nested too deep".into());
         }
@@ -1219,10 +1263,12 @@ impl<'d> Importer<'d> {
             return Ok((Shape::default(), Vec::new()));
         }
         let reference = map.get("$ref").and_then(JsonValue::as_str);
-        let beside = reference.is_some() && beside_reference(map);
+        let beside = reference.is_some() && (inherited || beside_reference(map));
+        // A target copied beside the keywords of another was looked at with them (see
+        // `follow`): its chain is the other's.
         if let Some(reference) = reference
             && beside
-            && (self.copying.contains(&address(node)) || self.cut_short(node))
+            && (self.copying.contains(&address(node)) || (!inherited && self.cut_short(node)))
         {
             // The copy of its definition leads back to it, or would be cut short: it is a
             // definition of its own, the one it is already when a `$ref` leads to it, read
@@ -1351,7 +1397,7 @@ impl<'d> Importer<'d> {
             // beside it, as `properties` do.
             match shape.other_fields.take() {
                 Some(mut before) => {
-                    union_others(&mut before, other);
+                    union_others(&mut before, other, Holds::Both);
                     shape.other_fields = Some(before);
                 }
                 None => shape.other_fields = Some(Box::new(other)),
@@ -1519,12 +1565,15 @@ impl<'d> Importer<'d> {
                 shape.items = Some(Box::new(own));
                 add_type(shape, "array");
             } else if let Some(rest @ JsonValue::Object(_)) = rest {
-                // `unevaluatedItems` alone: the items of the branches, or else every item.
+                // `unevaluatedItems` alone: the items after the positions of the branches, or
+                // else every item. Where a branch gives the items, those of another that may be
+                // anything are left to it: an item has the shape of one or the other.
                 let rest = self.import(rest, depth + 1)?;
-                match &mut shape.items {
-                    Some(items) => merge(items, rest),
-                    None => shape.items = Some(Box::new(rest)),
-                }
+                let items = match shape.items.take() {
+                    Some(items) => either(vec![*items, rest]),
+                    None => tuple_items(&shape.prefix_items, Some(rest)),
+                };
+                shape.items = Some(Box::new(items));
                 add_type(shape, "array");
             }
             return Ok(false);
@@ -1599,30 +1648,33 @@ fn place_required(shape: &mut Shape, names: Vec<String>) {
 /// What else they say only narrows the values, as any schema beside `shape` does, and is left
 /// out.
 fn add_conditions(shape: &mut Shape, conditions: Vec<Shape>) {
+    jlens_core::stack::grow(|| add_conditions_inner(shape, conditions));
+}
+
+fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>) {
     if conditions.is_empty() {
         return;
     }
+    // A shape that only refers to definitions has their fields, which are known: those the
+    // conditions add make an object of its own beside them, which the value may be too (see
+    // `shape::members`), as `allOf: [{"$ref": …}]` with `then` gives it.
+    let refers = shape.types.is_empty() && !shape.references.is_empty();
     // An object whose fields were not known stays one whose fields are not known.
-    let open = shape.fields.is_empty() && shape.other_fields.is_none();
-    let mut added: IndexMap<String, Shape> = IndexMap::new();
+    let open = !refers && shape.fields.is_empty() && shape.other_fields.is_none();
+    // The shapes of a field the conditions add, one or another, as those of `then` and `else`.
+    let mut added: IndexMap<String, Vec<Shape>> = IndexMap::new();
     let mut under: IndexMap<String, Vec<Shape>> = IndexMap::new();
     let mut items = Vec::new();
     for condition in conditions {
         for (name, field) in condition.fields {
-            if shape.fields.contains_key(&name) {
-                under.entry(name).or_default().push(field.shape);
-            } else {
-                match added.entry(name) {
-                    indexmap::map::Entry::Occupied(mut e) => merge(e.get_mut(), field.shape),
-                    indexmap::map::Entry::Vacant(e) => {
-                        e.insert(field.shape);
-                    }
-                }
+            match shape.fields.contains_key(&name) {
+                true => under.entry(name).or_default().push(field.shape),
+                false => added.entry(name).or_default().push(field.shape),
             }
         }
         if let Some(other) = condition.other_fields {
             match &mut shape.other_fields {
-                Some(mine) => union_others(mine, *other),
+                Some(mine) => union_others(mine, *other, Holds::Either),
                 None if !open => shape.other_fields = Some(other),
                 None => {}
             }
@@ -1657,15 +1709,18 @@ fn add_conditions(shape: &mut Shape, conditions: Vec<Shape>) {
             rest: Some(Box::default()),
         }));
     }
-    for (name, field_shape) in added {
+    for (name, shapes) in added {
         shape.fields.insert(
             name,
             Field {
-                shape: field_shape,
+                shape: either(shapes),
                 required: false,
                 presence: 0.0,
             },
         );
+    }
+    if refers && (!shape.fields.is_empty() || shape.other_fields.is_some()) {
+        add_type(shape, "object");
     }
 }
 
@@ -1685,7 +1740,11 @@ fn add_type(shape: &mut Shape, name: &str) {
 /// values (`const`, `enum`), whose types are theirs, and one that only refers to definitions,
 /// which adds them, as shapes the value may have besides those of the other branches
 /// ([`Shape::references`]).
-fn either(mut branches: Vec<Shape>) -> Shape {
+fn either(branches: Vec<Shape>) -> Shape {
+    jlens_core::stack::grow(|| either_inner(branches))
+}
+
+fn either_inner(mut branches: Vec<Shape>) -> Shape {
     if branches.len() == 1 {
         return branches.pop().unwrap_or_default();
     }
@@ -1793,8 +1852,11 @@ fn either_of(mut branches: Vec<Shape>) -> Shape {
         out.enumeration = Some(values);
         out.enumeration_inferred = values_inferred;
     }
+    // A branch that may be anything leaves the value open: the references of another, beside
+    // `null` say, would stand for their definitions alone (see `shape::members`).
     if unknown {
         out.types.clear();
+        out.references.clear();
     }
     out
 }
@@ -1870,6 +1932,10 @@ fn merge_all(shape: &mut Shape, other: Shape) {
 }
 
 fn merge_as(shape: &mut Shape, other: Shape, holds: Holds) {
+    jlens_core::stack::grow(|| merge_as_inner(shape, other, holds));
+}
+
+fn merge_as_inner(shape: &mut Shape, other: Shape, holds: Holds) {
     // An object of either shape may have a field either may have. Of both, one that says
     // nothing of its fields leaves them to the other.
     let open = |s: &Shape| -> Option<Box<OtherFields>> {
@@ -1886,7 +1952,7 @@ fn merge_as(shape: &mut Shape, other: Shape, holds: Holds) {
     let (mine, theirs) = (open(shape), open(&other));
     shape.other_fields = match (mine, theirs) {
         (Some(mut a), Some(b)) => {
-            union_others(&mut a, *b);
+            union_others(&mut a, *b, holds);
             Some(a)
         }
         (a, b) => a.or(b),
@@ -2005,27 +2071,33 @@ fn merge_as(shape: &mut Shape, other: Shape, holds: Holds) {
 }
 
 /// Adds the other fields of `other` to those of `shape`: an object may have a field either
-/// may have. A pattern of one takes the other's rest too, where that has one.
-fn union_others(shape: &mut OtherFields, other: OtherFields) {
+/// may have. A pattern of one takes the other's rest too, where that has one. Where one or the
+/// other holds (`holds`), a field has the shape that one gives or the other ([`either`]): one
+/// that says nothing of it leaves it unknown.
+fn union_others(shape: &mut OtherFields, other: OtherFields, holds: Holds) {
+    let join = |a: &mut Shape, b: Shape| match holds {
+        Holds::Both => merge(a, b),
+        Holds::Either => *a = either(vec![std::mem::take(a), b]),
+    };
     let mut patterns = std::mem::take(&mut shape.patterns);
     for (_, p) in &mut patterns {
         if let Some(rest) = &other.rest {
-            merge(p, (**rest).clone());
+            join(p, (**rest).clone());
         }
     }
     for (pattern, mut p) in other.patterns {
         if let Some(rest) = &shape.rest {
-            merge(&mut p, (**rest).clone());
+            join(&mut p, (**rest).clone());
         }
         match patterns.iter_mut().find(|(q, _)| *q == pattern) {
-            Some((_, q)) => merge(q, p),
+            Some((_, q)) => join(q, p),
             None => patterns.push((pattern, p)),
         }
     }
     shape.patterns = patterns;
     shape.rest = match (shape.rest.take(), other.rest) {
         (Some(mut a), Some(b)) => {
-            merge(&mut a, *b);
+            join(&mut a, *b);
             Some(a)
         }
         (a, b) => a.or(b),

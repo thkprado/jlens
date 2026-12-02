@@ -310,3 +310,46 @@ fn deep_shapes_are_walked_within_the_stack() {
         .unwrap();
     assert!(walked);
 }
+
+#[test]
+fn a_schema_as_deep_as_the_reader_allows_loads_within_the_stack() {
+    // Each level two schemas deep: a branch of `anyOf`, and a field of it.
+    let branches = |levels: usize| {
+        let mut doc = json!({"type": "string"});
+        for _ in 0..levels {
+            doc = json!({
+                "allOf": [{"type": "object"}],
+                "anyOf": [
+                    {"type": "object", "properties": {"a": doc}},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]
+            });
+        }
+        doc
+    };
+    // And through the fields of `then`, which hold for some values only.
+    let conditions = |levels: usize| {
+        let mut doc = json!({"type": "string"});
+        for _ in 0..levels {
+            doc = json!({"type": "object", "if": {"required": ["a"]}, "then": {"properties": {"a": doc}}});
+        }
+        doc
+    };
+    // Built here: a document this deep takes more stack to build than to read.
+    let (shallow, deep, conditional) = (branches(32), branches(48), conditions(30));
+    let loaded = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn_scoped(scope, || {
+                (
+                    Schema::from_json_schema(&shallow).is_ok(),
+                    Schema::from_json_schema(&deep).is_err(),
+                    Schema::from_json_schema(&conditional).is_ok(),
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(loaded, (true, true, true), "{loaded:?}");
+}

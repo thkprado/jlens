@@ -321,13 +321,18 @@ fn document() -> impl Strategy<Value = Value> {
         "#/properties/p/items",
         "#/$defs/missing",
     ]);
-    let place = (target, 0..7u8).prop_map(|(target, form)| match form {
+    let place = (target, 0..8u8).prop_map(|(target, form)| match form {
         0 => json!({"$ref": target}),
         1 => json!({"$ref": target, "description": "d", "type": "object"}),
         2 => json!({"anyOf": [{"$ref": target}, {"type": "null"}]}),
         3 => json!({"type": "array", "items": {"$ref": target}}),
         4 => json!({"allOf": [{"$ref": target}], "properties": {"own": {"type": "string"}}}),
         5 => json!({"type": "string", "enum": ["a", "b"]}),
+        6 => json!({
+            "allOf": [{"$ref": target}],
+            "if": {"required": ["own"]},
+            "then": {"properties": {"own": {"type": "string"}}}
+        }),
         _ => json!({"type": "array", "items": {"type": "array", "items": {"$ref": target}}}),
     });
     prop::collection::vec(place, 9).prop_map(|p| {
@@ -560,4 +565,123 @@ fn branches_keywords_and_cycles_beside_a_definition_kept() {
             .is_empty()
     );
     assert_eq!(labels(&service(&nullable), ""), ["shown"]);
+}
+
+/// The cases of the review of `7dde824` in the reader (roadmap 0.38 #34).
+#[test]
+fn open_branches_conditions_and_references_through_a_wrapper() {
+    let node = json!({"type": "object", "properties": {
+        "name": {"type": "string"},
+        "a": {"type": "string"},
+        "next": {"$ref": "#/$defs/node"}
+    }});
+    // A branch that may be anything leaves the value open, beside a `nullable` reference too.
+    let nullable = json!({"$defs": {"node": node}, "anyOf": [
+        {"$ref": "#/$defs/node", "nullable": true}, {}
+    ]});
+    let nested = json!({"$defs": {"node": node}, "anyOf": [
+        {"anyOf": [{"$ref": "#/$defs/node"}, {"type": "null"}]}, {}
+    ]});
+    for open in [nullable, nested] {
+        assert_eq!(codes(&service(&open), "typo"), [] as [&str; 0]);
+        let back = Schema::from_json_schema(&open).unwrap().to_json_schema();
+        assert_eq!(codes(&service(&back), "typo"), [] as [&str; 0], "{back}");
+    }
+
+    // `then` and `else` are one or the other.
+    let conditional = json!({
+        "type": "object",
+        "properties": {"kind": {"type": "string"}},
+        "if": {"properties": {"kind": {"const": "a"}}},
+        "then": {"properties": {
+            "code": {"const": "A"},
+            "detail": {"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}}
+        }},
+        "else": {"properties": {
+            "code": {"const": "B"},
+            "detail": {"type": "object", "required": ["y"], "properties": {"y": {"type": "string"}}}
+        }}
+    });
+    assert_eq!(codes(&service(&conditional), "code = 'B'"), [] as [&str; 0]);
+    assert_eq!(codes(&service(&conditional), "code = 'C'"), ["W0206"]);
+    let detail = Schema::from_json_schema(&conditional).unwrap();
+    let detail = &detail.shape_at("detail").unwrap().fields;
+    assert_eq!((detail["x"].required, detail["y"].required), (false, false));
+    // So are the other fields of the branches of `anyOf`.
+    let others = json!({"anyOf": [
+        {"type": "object", "additionalProperties": {"type": "string"}},
+        {"type": "object", "additionalProperties": true}
+    ]});
+    assert_eq!(codes(&service(&others), "foo = 1"), [] as [&str; 0]);
+    // And the items of a branch and those `unevaluatedItems` gives.
+    let unevaluated = json!({
+        "allOf": [{"type": "array", "items": {"const": "A"}}],
+        "unevaluatedItems": {"const": "B"}
+    });
+    assert_eq!(codes(&service(&unevaluated), "$[$ = 'B']"), [] as [&str; 0]);
+    assert_eq!(codes(&service(&unevaluated), "$[$ = 'C']"), ["W0206"]);
+
+    // The keywords beside a `$ref` to a `$ref` hold for the definition it leads to.
+    let wrapped = json!({
+        "$defs": {"node": node, "wrapper": {"$ref": "#/$defs/node"}},
+        "type": "object",
+        "properties": {
+            "x": {"$ref": "#/$defs/wrapper", "properties": {"a": {"const": "only"}}},
+            "y": {"$ref": "#/$defs/wrapper", "required": ["a"]}
+        }
+    });
+    assert_eq!(codes(&service(&wrapped), "x.a = 'wrong'"), ["W0206"]);
+    assert_eq!(codes(&service(&wrapped), "x.typo"), ["W0201"]);
+    let back = Schema::from_json_schema(&wrapped).unwrap().to_json_schema();
+    assert_eq!(codes(&service(&back), "x.a = 'wrong'"), ["W0206"]);
+    let schema = Schema::from_json_schema(&wrapped).unwrap();
+    assert!(schema.shape_at("y").unwrap().fields["a"].required);
+    // A copy cut where it leads back, through a wrapper, to a schema being copied.
+    let cycle = json!({
+        "$defs": {
+            "a": {"type": "object", "properties": {
+                "child": {"$ref": "#/$defs/w", "properties": {"id": {"enum": ["ok"]}}}
+            }},
+            "b": {"$ref": "#/$defs/a", "required": ["id"]},
+            "w": {"$ref": "#/$defs/b"}
+        },
+        "$ref": "#/$defs/b"
+    });
+    assert_eq!(codes(&service(&cycle), "child.id = 'bad'"), ["W0206"]);
+    assert_eq!(codes(&service(&cycle), "child.child.id = 'bad'"), ["W0206"]);
+
+    // The conditions beside a branch of `allOf` that only refers to a definition.
+    let beside = |keywords: Value| {
+        let mut head = json!({"allOf": [{"$ref": "#/$defs/node"}]});
+        head.as_object_mut()
+            .unwrap()
+            .extend(keywords.as_object().unwrap().clone());
+        json!({"$defs": {"node": node}, "type": "object", "properties": {"head": head}})
+    };
+    let conditional = beside(json!({
+        "if": {"required": ["name"]},
+        "then": {"properties": {"extra": {"type": "string"}}}
+    }));
+    assert_eq!(codes(&service(&conditional), "head.extra"), [] as [&str; 0]);
+    assert_eq!(codes(&service(&conditional), "head.typo"), ["W0201"]);
+    let dependent = beside(json!({
+        "dependentSchemas": {"name": {"properties": {"extra": {"type": "string"}}}}
+    }));
+    assert_eq!(codes(&service(&dependent), "head.extra"), [] as [&str; 0]);
+    assert_eq!(codes(&service(&dependent), "head.typo"), ["W0201"]);
+    // The definition's fields are known still.
+    assert_eq!(codes(&service(&conditional), "head.name"), [] as [&str; 0]);
+    assert_eq!(codes(&service(&dependent), "head.next.typo"), ["W0201"]);
+
+    // `unevaluatedItems` after a tuple that a branch leaves open: an item is at a position or
+    // after them.
+    let after = json!({
+        "allOf": [{"type": "array", "prefixItems": [{"const": "A"}]}],
+        "unevaluatedItems": {"const": "B"}
+    });
+    assert_eq!(
+        codes(&service(&after), "$[$ = 'A' or $ = 'B']"),
+        [] as [&str; 0]
+    );
+    assert_eq!(codes(&service(&after), "$[$ = 'C']"), ["W0206"]);
 }
