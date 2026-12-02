@@ -529,6 +529,27 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             + 1
     }
 
+    // jlens-regress: after a 1-char loop failed, count what it read unless its walk counted it
+    // already, a minimum past LOOP1CHAR_POLL_ITERS.
+    // \return whether the match was interrupted.
+    #[cold]
+    #[inline(never)]
+    fn loop1char_failed<Dir: Direction>(
+        &mut self,
+        input: &Input,
+        pos: Input::Position,
+        min: usize,
+        dir: Dir,
+        ip: IP,
+        countdown: &mut u32,
+    ) -> bool {
+        if !self.poll.interrupted && min <= LOOP1CHAR_POLL_ITERS {
+            let read = Self::failed_walk(self.re, input, pos, min, dir, ip);
+            self.poll.charge(countdown, read);
+        }
+        self.poll.interrupted
+    }
+
     // jlens-regress: walk the minimum of a 1-char loop longer than LOOP1CHAR_POLL_ITERS in
     // chunks, counting the steps of each, and of a chunk that fails what it read.
     // \return the position after the minimum, or None if the loop failed or was interrupted
@@ -692,8 +713,9 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         // we need to restore these.
         let range = (start_group as usize)..(end_group as usize);
         // jlens-regress: saving the groups, and restoring them, counts a step for each; if
-        // interrupted, the caller sees `self.poll.interrupted`.
-        if I::ENABLED {
+        // interrupted, the caller sees `self.poll.interrupted`. A lookaround with no groups, the
+        // usual one, skips the count.
+        if I::ENABLED && !range.is_empty() {
             let mut countdown = self.poll.countdown;
             let stop = self.poll.charge(&mut countdown, range.len());
             self.poll.countdown = countdown;
@@ -1325,18 +1347,13 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         // read, walked again to count them (jlens-regress). Failing with no more
                         // than its result keeps the walk's code as fast as upstream's. A minimum
                         // past LOOP1CHAR_POLL_ITERS counted what it read as it walked.
-                        if I::ENABLED {
-                            if stop.is_none()
-                                && !self.poll.interrupted
-                                && min_iters <= LOOP1CHAR_POLL_ITERS
-                            {
-                                let read = Self::failed_walk(re, input, pos, min_iters, dir, ip);
-                                self.poll.charge(countdown, read);
-                            }
-                            if self.poll.interrupted {
-                                self.bts.truncate(1);
-                                return None;
-                            }
+                        // A walk that an interrupt stopped returned None too.
+                        if I::ENABLED
+                            && stop.is_none()
+                            && self.loop1char_failed(input, pos, min_iters, dir, ip, countdown)
+                        {
+                            self.bts.truncate(1);
+                            return None;
                         }
                         let Some(stop) = stop else {
                             break 'backtrack;

@@ -103,7 +103,11 @@ CLI or the server); in Wasm, `audit_options` and `LanguageService::new` taking f
 symbols as undefined, and `unwrap` of a `Boolean` subclass or of `Object.create(Boolean.prototype)`;
 Java's `Writer` checking cycles in `O(depth²)` before its depth limit, the C API's schema
 variables trimming every leading `$` (`$$x` overwrote `x`), and `Options.java`'s cache evicting
-too much under concurrent misses.
+too much under concurrent misses. Found in 0.38 #32: `jlens-regress` asks its interrupt only at
+backtracks and loops, so a program of many one-character instructions (a literal written out with
+`i`, or any literal under `utf16`) runs up to 1,024 attempts of its whole length between two
+questions (200,000 characters with `i`: the first at 150 ms), and `backref_icase` compares a group
+of any length between two.
 
 ## 0.39: what the Java adoption shows
 
