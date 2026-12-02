@@ -407,6 +407,10 @@ pub(crate) const DEFAULT_MAX_DEPTH: usize = 50_000;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const DEFAULT_MAX_DEPTH: usize = 500;
 
+/// The keys of an order-by's term allocated when a comparison first reaches it, 96 KB: past
+/// them, they grow with the items the comparisons reach (0.38 #31).
+const KEYS_AT_ONCE: usize = 4_096;
+
 /// How many steps a timeout lets pass between two reads of the clock (ADR 0018): reading it
 /// costs about as much as a step, more in WebAssembly, and a timeout fires at most this many
 /// steps late.
@@ -2477,8 +2481,13 @@ impl<'a> Evaluator<'_, 'a> {
                 let term_keys = &mut keys[t];
                 let reached = a.max(b) + 1;
                 if term_keys.len() < reached {
-                    // Doubled, up to the items: at most twice the slots reached.
-                    let len = reached.max(2 * term_keys.len()).min(items.len());
+                    // At least `KEYS_AT_ONCE` slots, then doubled, up to the items: at most
+                    // twice those reached past them. Growing a few hundred made `sort + map` 2%
+                    // slower on the M1.
+                    let len = reached
+                        .max(2 * term_keys.len())
+                        .max(KEYS_AT_ONCE)
+                        .min(items.len());
                     term_keys.resize(len, None);
                 }
                 let mut key = |ev: &mut Self, i: usize| -> Result<Value<'a>> {
