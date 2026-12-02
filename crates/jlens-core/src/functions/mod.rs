@@ -218,7 +218,7 @@ natives! {
     "each" "<o-f:a>" ["obj", "func"] 2 Object "Applies a function to each key/value pair of an object" => c::each;
 
     // Array
-    "append" "<xx:a>" ["arg1", "arg2"] 2 Array "Concatenates two values into an array" => |_, a, _| Ok(append(arg(&a, 0), arg(&a, 1)));
+    "append" "<xx:a>" ["arg1", "arg2"] 2 Array "Concatenates two values into an array" => |ev, a, _| append_within(arg(&a, 0), arg(&a, 1), ev.max_array_length());
     "reverse" "<a:a>" ["arr"] 1 Array "Reverses an array" => c::reverse;
     "sort" "<af?:a>" ["arr", "comparator"] 2 Array "Sorts an array, optionally with a comparator function" => c::sort;
     "shuffle" "<a:a>" ["arr"] 1 Array "Shuffles an array into a random order" => c::shuffle;
@@ -341,12 +341,15 @@ pub(crate) fn lookup<'a>(
                 match field(item, key) {
                     Value::Undefined => {}
                     Value::Array(inner) => {
-                        if out.len() + inner.len() > max {
+                        // Read before they are counted, as a level of the input tells a length
+                        // it may fail to read (0.38 #31).
+                        let items = inner.items();
+                        if items.len() > max - out.len() {
                             return Err(crate::eval::array_too_long(max));
                         }
                         // Each item appended is a visit too.
-                        out.extend(inner.items().iter().cloned());
-                        return visits.add(inner.len());
+                        out.extend(items.iter().cloned());
+                        return visits.add(items.len());
                     }
                     other => {
                         if out.len() >= max {
@@ -370,6 +373,20 @@ pub(crate) fn field<'a>(input: &Value<'a>, key: &str) -> Value<'a> {
         Value::Object(o) => o.get(key),
         _ => Value::Undefined,
     }
+}
+
+/// `$append`, failing with `U1001` before it allocates a result of more than `max` items: it was
+/// counted once built (0.38 #31).
+fn append_within<'a>(a: Value<'a>, b: Value<'a>, max: usize) -> Result<Value<'a>> {
+    let len = |v: &Value<'a>| match v {
+        Value::Undefined => 0,
+        Value::Array(arr) => arr.items().len(),
+        _ => 1,
+    };
+    if !a.is_undefined() && !b.is_undefined() && len(&a).saturating_add(len(&b)) > max {
+        return Err(crate::eval::array_too_long(max));
+    }
+    Ok(append(a, b))
 }
 
 /// `$append`: concatenates, treating non-arrays as single items. The result is a plain array.

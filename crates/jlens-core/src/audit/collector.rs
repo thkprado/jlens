@@ -221,9 +221,27 @@ impl Tracer for AuditCollector {
             self.node_count += 1;
             self.attach(frame.node, frame.below);
         } else if let Some(parent) = self.stack.last_mut() {
-            // Collapse: the parent adopts this node's recorded descendants and filters.
+            // Collapse: the parent adopts this node's recorded descendants and filters. A filter
+            // of a predicate the parent holds already adds to it: the root of
+            // `[1..12000].([1][false])` gathered 9,501 of one predicate beside a truncated tree
+            // (0.38 #31).
             parent.node.children.append(&mut frame.node.children);
-            parent.node.filters.append(&mut frame.node.filters);
+            for filter in frame.node.filters.drain(..) {
+                match parent
+                    .node
+                    .filters
+                    .iter_mut()
+                    .find(|f| f.node == filter.node)
+                {
+                    Some(held) => {
+                        held.tested += filter.tested;
+                        held.passed += filter.passed;
+                        let room = limits.max_rejected.saturating_sub(held.rejected.len());
+                        held.rejected.extend(filter.rejected.into_iter().take(room));
+                    }
+                    None => parent.node.filters.push(filter),
+                }
+            }
             parent.below = parent.below.max(frame.below);
         }
     }

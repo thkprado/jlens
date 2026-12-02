@@ -98,10 +98,17 @@ timeout, a limit an application does not set changes nothing.
    step, read the clock and the token, as the backtracker's checks do. `$zip` counts each item
    of its tuples, and the JSON of a result, of a host function's arguments and context and of
    what a function it calls back returns counts the fields it leaves out, functions and
-   undefined, which spend nothing of the size limit (0.38 #23). A walk of fewer than
-   1,024 visits costs nothing beyond its node, and the count depends only on the values, so it
-   is the same on every platform. The fast paths of the aggregates, which charge a step for
-   each item, read the clock once for every 1,024 items too.
+   undefined, which spend nothing of the size limit (0.38 #23). Since 0.38 #31 the JSON of a
+   result counts every item and field it writes; a signature's match counts its table, a word
+   per 64 cells before it is allocated and a cell per cell it fills, and the items of an
+   `a<T>` argument; and the items of a range, those `in` compares, the numbers a predicate
+   gives when it gives several, the comparisons of an order-by, the `$` of a replacement, the
+   items `$distinct` hashes, the parts of `$split`, and what a transform walks, stores and
+   deletes are visits too. A walk of fewer than 1,024 visits costs nothing beyond its node,
+   and the count depends only on the values, so it is the same on every platform. The fast
+   paths of the aggregates, which charge a step for each item, read the clock once for every
+   1,024 items too, and read a chunk of items only when the steps left pay for it: otherwise
+   they give way to the general path, which reads no level past the budget (0.38 #31).
 
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from

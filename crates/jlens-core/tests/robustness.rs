@@ -3064,3 +3064,298 @@ fn zip_counts_its_tuples_against_the_limits() {
     let result = expr.evaluate_with(None, &Bindings::new(), &options);
     assert_eq!(result.unwrap(), Some(json!(50_000)));
 }
+
+/// The code of the error `source` gives under `options`, or `None` when it succeeds.
+fn code_under(
+    source: &str,
+    input: Option<&serde_json::Value>,
+    options: &Options,
+) -> Option<String> {
+    let expr = Expression::compile(source).unwrap();
+    let result = expr.evaluate_with(input, &Bindings::new(), options);
+    result.err().map(|e| e.code().to_owned())
+}
+
+/// Work that ran past the step limit, uncounted, now counts against it (0.38 #31). Each case
+/// succeeded under the limit it fails under here, most of them in tens or hundreds of
+/// milliseconds, and succeeds under the larger one.
+#[test]
+fn the_core_counts_its_work_fourth_pass() {
+    let numbers = json!((0..200_000).collect::<Vec<u32>>());
+    let optional = "n?".repeat(50_000);
+    let args = vec!["1"; 300].join(", ");
+    // A signature's table of 50,000 parameters by 301 arguments ran 2.8 s under 500 steps.
+    let signature = format!("function($a)<{optional}>{{$a}}({args}, 'x')");
+    let cases: Vec<(String, Option<&serde_json::Value>, u64, Option<&str>)> = vec![
+        (signature, None, 500, Some("T0410")),
+        // The items of an `a<n>` argument, each a visit.
+        ("$sum($)".into(), Some(&numbers), 100, None),
+        // The items and fields a result writes: an array held 2^18 times, 2^20 items.
+        (
+            "($d := function($x, $n) { $n = 0 ? $x : $d([$x, $x], $n - 1) }; $d([1, 1], 18))"
+                .into(),
+            None,
+            500,
+            None,
+        ),
+        // A replacement's `$`s: 200,000 `$1` with no group wrote nothing for 2.3 s.
+        (
+            "$length($replace($pad('', 50, 'a'), /a/, $pad('', 200000, '$1')))".into(),
+            None,
+            100,
+            None,
+        ),
+        // Distinct items, and the parts of a split by a string.
+        ("$count($distinct($))".into(), Some(&numbers), 100, None),
+        (
+            "$count($split($pad('', 500000, 'a'), ''))".into(),
+            None,
+            100,
+            None,
+        ),
+        // The numbers a predicate gives, the items `in` compares and those of a range.
+        (
+            "($nums := [100000..200000]; $count([1..100][($; $nums)]))".into(),
+            None,
+            500,
+            None,
+        ),
+        (
+            "($a := $; [1..50].(-1 in $a))[0]".into(),
+            Some(&numbers),
+            1_000,
+            None,
+        ),
+        ("$count([1..200000])".into(), None, 100, None),
+        // What a transform's update stores is walked for each match.
+        (
+            "($big := [1..200000]; $count([1..20].({}) ~> |$|{'x': $big}|))".into(),
+            None,
+            500,
+            None,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (source, input, steps, otherwise) in &cases {
+        let under = code_under(source, *input, &Options::new().max_steps(*steps));
+        let over = code_under(source, *input, &Options::new().max_steps(100 * steps));
+        if under.as_deref() != Some("U1006") || over.as_deref() != *otherwise {
+            wrong.push(format!("{source:.80}: {under:?}, {over:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An order-by allocates the keys of a term as far as the comparisons reach: twenty tied terms
+/// over a million items took 512 MB under 100 steps, as the first comparison reached every
+/// term, and 52 MB now (0.38 #31).
+#[test]
+fn an_order_by_allocates_its_keys_within_the_steps() {
+    let terms = vec!["1"; 20].join(", ");
+    let source = format!("[1..1000000]^({terms})");
+    let options = Options::new().max_steps(100);
+    assert_eq!(
+        code_under(&source, None, &options).as_deref(),
+        Some("U1006")
+    );
+    // Ties go to the next terms, whose keys are kept as they are reached.
+    let source =
+        "[{'a': 1, 'b': 3}, {'a': 0, 'b': 9}, {'a': 1, 'b': 2}, {'a': 1, 'b': 1}]^(a, b).b";
+    let expr = Expression::compile(source).unwrap();
+    assert_eq!(
+        expr.evaluate(None, &Bindings::new()).unwrap(),
+        Some(json!([9, 1, 2, 3]))
+    );
+}
+
+/// A constant predicate counts the items its positions select, as one evaluated for each item
+/// does: `[1][$z]` with twenty zeros gave twenty items under a limit of ten, and `U1001` in an
+/// audit (0.38 #31).
+#[test]
+fn a_constant_filter_checks_the_array_length() {
+    let input = json!({"z": vec![0; 20]});
+    let options = Options::new().max_array_length(10);
+    let expr = Expression::compile("($z := z; [1][$z])").unwrap();
+    let plain = expr.evaluate_with(Some(&input), &Bindings::new(), &options);
+    assert_eq!(plain.unwrap_err().code(), "U1001");
+    let (audited, _) = expr.evaluate_audited(
+        Some(&input),
+        &Bindings::new(),
+        &options,
+        &AuditOptions::full(),
+    );
+    assert_eq!(audited.unwrap_err().code(), "U1001");
+    let options = Options::new().max_array_length(20);
+    let plain = expr.evaluate_with(Some(&input), &Bindings::new(), &options);
+    assert_eq!(plain.unwrap(), Some(json!(vec![1; 20])));
+}
+
+/// Built-ins check the size limits before they allocate their results, which were checked once
+/// built (0.38 #31).
+#[test]
+fn built_ins_check_the_size_limits_before_they_allocate() {
+    let items = json!((0..100_000).collect::<Vec<u32>>());
+    let fields: serde_json::Map<String, serde_json::Value> =
+        (0..1_000).map(|i| (i.to_string(), json!(i))).collect();
+    let object = json!(fields);
+    let control = json!("\u{1}".repeat(400));
+    let accented = json!("\u{e9}".repeat(800));
+    let iota = json!("\u{390}".repeat(250));
+    let nested = json!([[[[[[[[[[1]]]]]]]]]]);
+    let ten = Options::new().max_array_length(10);
+    let strings = |n| Options::new().max_string_length(n);
+    let cases: Vec<(&str, &serde_json::Value, Options)> = vec![
+        ("$zip($, $)", &items, ten.clone()),
+        ("$append($, $)", &items, ten.clone()),
+        ("$reverse($)", &items, ten.clone()),
+        ("$shuffle($)", &items, ten.clone()),
+        ("$keys($)", &object, ten.clone()),
+        ("$spread($)", &object, ten.clone()),
+        ("$keys([$, {'x': 1}])", &object, ten.clone()),
+        // The tuples of `$zip` are counted before the steps they take.
+        ("$zip($, $)", &items, ten.clone().max_steps(100)),
+        // Strings that grow: escapes, indents, percent-encoding, Base64 and another case.
+        ("$string([$])", &control, strings(1_000)),
+        ("$string({$: 1})", &control, strings(1_000)),
+        ("$string($, true)", &nested, strings(40)),
+        ("$encodeUrlComponent($)", &control, strings(1_000)),
+        ("$encodeUrl($)", &control, strings(1_000)),
+        ("$base64encode($)", &accented, strings(1_000)),
+        ("$base64decode($base64encode($))", &accented, strings(1_100)),
+        ("$uppercase($)", &iota, strings(1_000)),
+    ];
+    let mut wrong = Vec::new();
+    for (source, input, options) in &cases {
+        let code = code_under(source, Some(input), options);
+        if code.as_deref() != Some("U1001") {
+            wrong.push(format!("{source}: {code:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A string whose case takes fewer bytes, as the Kelvin sign's lower case, fits.
+    let kelvin = json!("\u{212a}".repeat(500));
+    assert_eq!(
+        code_under("$lowercase($)", Some(&kelvin), &strings(1_000)),
+        None
+    );
+    assert_eq!(
+        code_under("$lowercase($)", Some(&iota), &strings(1_000)),
+        None
+    );
+}
+
+/// A transform that deletes several fields removes them in one pass, keeping the others in their
+/// order: a shift for each took the fields times the keys (0.38 #31).
+#[test]
+fn a_transform_deletes_its_fields_in_one_pass() {
+    let source = "$merge([1..6000].{$string($): $}) ~> |$|{}, [1..5999].$string()|";
+    let expr = Expression::compile(source).unwrap();
+    let options = Options::new().max_steps(100_000);
+    let result = expr.evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap(), Some(json!({"6000": 6000})));
+    let expr =
+        Expression::compile("{'a': 1, 'b': 2, 'c': 3, 'd': 4} ~> |$|{}, ['c', 'a', 'x', 'c']|")
+            .unwrap();
+    let result = expr.evaluate(None, &Bindings::new()).unwrap().unwrap();
+    assert_eq!(serde_json::to_string(&result).unwrap(), r#"{"b":2,"d":4}"#);
+}
+
+/// The filters of the nodes an audit drops past its limit go to their parent, one for each
+/// predicate: the root of `[1..12000].([1][false])` gathered 9,501 of one predicate beside a
+/// truncated tree (0.38 #31). The items they tested are all counted.
+#[test]
+fn an_audit_gathers_one_filter_per_predicate_past_its_limit() {
+    let expr = Expression::compile("[1..12000].([1][false])").unwrap();
+    let (result, audit) = expr.evaluate_audited(
+        None,
+        &Bindings::new(),
+        &Options::new(),
+        &AuditOptions::full(),
+    );
+    assert_eq!(result.unwrap(), None);
+    assert!(audit.truncated);
+    fn tested(node: &jlens_core::audit::AuditNode) -> usize {
+        node.filters.iter().map(|f| f.tested).sum::<usize>()
+            + node.children.iter().map(tested).sum::<usize>()
+    }
+    let root = audit.root.unwrap();
+    assert_eq!(root.filters.len(), 1);
+    assert_eq!(tested(&root), 12_000);
+}
+
+/// An array of objects read from a source, one of which fails to read.
+struct Items {
+    me: std::rc::Weak<Items>,
+    len: u32,
+    broken: u32,
+}
+
+/// The input of [`Items`]: `{"items": [...]}`, its level 0.
+struct ItemsRoot(Rc<Items>);
+
+impl<'j> Sources<'j> for Items {
+    fn read(&self, index: u32, sink: &mut Sink<'_, 'j>) -> Result<(), String> {
+        let me = self.me.upgrade().unwrap();
+        match index {
+            0 => {
+                sink.key("items");
+                sink.array_of(&me, 1);
+                Ok(())
+            }
+            1 => {
+                for i in 0..self.len {
+                    sink.object_of(&me, i + 2);
+                }
+                Ok(())
+            }
+            i if i == self.broken + 2 => Err("the level is gone".into()),
+            _ => {
+                sink.key("p");
+                sink.number(1.0);
+                sink.key("c");
+                sink.string("x");
+                Ok(())
+            }
+        }
+    }
+
+    fn length(&self, index: u32) -> Option<usize> {
+        Some(match index {
+            0 => 1,
+            1 => self.len as usize,
+            _ => 2,
+        })
+    }
+}
+
+impl<'j> Source<'j> for ItemsRoot {
+    fn read(&self, sink: &mut Sink<'_, 'j>) -> Result<(), String> {
+        sink.object_of(&self.0, 0);
+        Ok(())
+    }
+}
+
+/// An aggregate's fast path reads no item past the steps left: it read every item before it
+/// counted them, so that a level past them that failed to read gave `U1004` where the general
+/// path gives `U1006` (0.38 #31).
+#[test]
+fn an_aggregate_reads_no_item_past_the_steps() {
+    let input = ItemsRoot(Rc::new_cyclic(|me| Items {
+        me: me.clone(),
+        len: 5_000,
+        broken: 3_000,
+    }));
+    for source in [
+        "$sum(items.p)",
+        "$count(items.p)",
+        "$count(items[c = 'x'])",
+        "items.p",
+    ] {
+        let expr = Expression::compile(source).unwrap();
+        let options = Options::new().max_steps(100);
+        let result = expr.evaluate_source(&input, &Bindings::new(), &options);
+        assert_eq!(result.unwrap_err().code(), "U1006", "{source}");
+        let result = expr.evaluate_source(&input, &Bindings::new(), &Options::new());
+        assert_eq!(result.unwrap_err().code(), "U1004", "{source}");
+    }
+}

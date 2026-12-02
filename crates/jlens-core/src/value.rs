@@ -1545,9 +1545,10 @@ impl<'a> Value<'a> {
     }
 
     /// Writes a value with `builder` (ADR 0017), as [`Value::to_json_spending`] converts it,
-    /// spending the length of its compact JSON text from `budget`. A field left out, undefined
-    /// or a function, spends nothing from it but counts as a visit: an object of a thousand
-    /// functions held 2^16 times by an array wrote 2^16 bytes in 390 ms (0.38 #23).
+    /// spending the length of its compact JSON text from `budget`. Each item and field counts
+    /// as a visit, those left out too, which spend nothing from the budget: an object of a
+    /// thousand functions held 2^16 times by an array wrote 2^16 bytes in 390 ms (0.38 #23), and
+    /// an array held 2^16 times wrote 2^17 items with no visit (0.38 #31).
     pub(crate) fn write_spending<B: Builder>(
         &self,
         builder: &mut B,
@@ -1556,7 +1557,7 @@ impl<'a> Value<'a> {
         depth: usize,
     ) -> std::result::Result<Option<B::Value>, TooLarge> {
         if let Some(json) = self.unread() {
-            return write_json_within(json, builder, budget, depth).map(Some);
+            return write_json_within(json, builder, budget, visits, depth).map(Some);
         }
         if let Some(member) = self.member()
             && let Some(built) = builder.input(member)
@@ -1587,7 +1588,9 @@ impl<'a> Value<'a> {
             Value::Array(a) => {
                 let items = a.items();
                 charge(budget, 1 + items.len().max(1))?;
-                let mut out = builder.array(items.len());
+                visits.add(items.len()).map_err(TooLarge::Limit)?;
+                // Each item takes a byte at least: no more room than the budget pays for.
+                let mut out = builder.array(items.len().min(*budget));
                 for v in items.iter() {
                     let item = match v {
                         Value::Undefined | Value::Function(_) => {
@@ -1608,13 +1611,11 @@ impl<'a> Value<'a> {
             Value::Object(o) => {
                 let o = o.borrow();
                 charge(budget, if o.is_empty() { 2 } else { 1 })?;
+                visits.add(o.len()).map_err(TooLarge::Limit)?;
                 let mut out = builder.object(fields_within(o.len(), *budget));
                 for (k, v) in o.iter() {
                     if let Some(value) = match v {
-                        Value::Undefined | Value::Function(_) => {
-                            visits.visit().map_err(TooLarge::Limit)?;
-                            None
-                        }
+                        Value::Undefined | Value::Function(_) => None,
                         v => {
                             charge(budget, k.len() + 4)?;
                             nest(depth + 1, || {
@@ -1901,11 +1902,13 @@ fn copy_json(json: &JsonValue, depth: usize) -> JsonValue {
 }
 
 /// Writes input JSON nested in `depth` arrays and objects with `builder`, as [`copy_json`] copies
-/// it, spending the length of the text from `budget` as [`Value::to_json_spending`] does.
+/// it, spending the length of the text from `budget` and counting its items and fields as
+/// [`Value::write_spending`] does.
 fn write_json_within<B: Builder>(
     json: &JsonValue,
     builder: &mut B,
     budget: &mut usize,
+    visits: &mut Visits<'_>,
     depth: usize,
 ) -> std::result::Result<B::Value, TooLarge> {
     if matches!(json, JsonValue::Array(_) | JsonValue::Object(_)) && depth >= MAX_NESTING {
@@ -1931,10 +1934,11 @@ fn write_json_within<B: Builder>(
         }
         JsonValue::Array(items) => {
             charge(budget, 1 + items.len().max(1))?;
-            let mut out = builder.array(items.len());
+            visits.add(items.len()).map_err(TooLarge::Limit)?;
+            let mut out = builder.array(items.len().min(*budget));
             for v in items {
                 let item = nest(depth + 1, || {
-                    write_json_within(v, builder, budget, depth + 1)
+                    write_json_within(v, builder, budget, visits, depth + 1)
                 })?;
                 builder.push(&mut out, item);
             }
@@ -1942,11 +1946,12 @@ fn write_json_within<B: Builder>(
         }
         JsonValue::Object(fields) => {
             charge(budget, if fields.is_empty() { 2 } else { 1 })?;
+            visits.add(fields.len()).map_err(TooLarge::Limit)?;
             let mut out = builder.object(fields_within(fields.len(), *budget));
             for (k, v) in fields {
                 charge(budget, k.len() + 4)?;
                 let v = nest(depth + 1, || {
-                    write_json_within(v, builder, budget, depth + 1)
+                    write_json_within(v, builder, budget, visits, depth + 1)
                 })?;
                 builder.insert(&mut out, k, v);
             }
@@ -2074,6 +2079,41 @@ impl Inspect for Value<'_> {
     }
 }
 
+/// The result of an evaluation as a tracer's `end` sees it: its JSON is written within the
+/// size limit of the result, which the evaluation wrote it in already, where it was written
+/// with no limit, again (0.38 #31).
+#[derive(Debug)]
+pub(crate) struct Finished<'v, 'a> {
+    pub(crate) value: &'v Value<'a>,
+    pub(crate) limit: usize,
+}
+
+impl Inspect for Finished<'_, '_> {
+    fn to_json(&self) -> Option<JsonValue> {
+        self.value.to_json_within(self.limit).unwrap_or(None)
+    }
+
+    fn to_json_polled(
+        &self,
+        limit: usize,
+        poll: &dyn Poll,
+    ) -> std::result::Result<Option<JsonValue>, TooLarge> {
+        self.value.to_json_polled(limit.min(self.limit), poll)
+    }
+
+    fn capture(&self, limits: &crate::audit::CaptureLimits) -> Option<JsonValue> {
+        Inspect::capture(self.value, limits)
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        Inspect::as_bool(self.value)
+    }
+
+    fn signature_symbol(&self) -> char {
+        self.value.signature_symbol()
+    }
+}
+
 /// Takes `bytes` from `budget`, failing when there are not enough left.
 fn charge(budget: &mut usize, bytes: usize) -> std::result::Result<(), TooLarge> {
     *budget = budget.checked_sub(bytes).ok_or(TooLarge::Size)?;
@@ -2119,6 +2159,8 @@ pub(crate) struct DeepHasher {
     budget: usize,
     /// The hash and the levels of each array or object, by address, once the budget has run out.
     known: HashMap<usize, (u64, usize), foldhash::fast::RandomState>,
+    /// The items and fields walked since [`DeepHasher::take_walked`] was last called.
+    walked: usize,
 }
 
 /// A value's hash, and how many levels of arrays and objects it holds.
@@ -2136,7 +2178,14 @@ impl DeepHasher {
             state: foldhash::fast::RandomState::default(),
             budget: items.saturating_mul(Self::BUDGET_PER_ITEM),
             known: HashMap::default(),
+            walked: 0,
         }
+    }
+
+    /// The items and fields of arrays and objects walked since the last call, for the caller to
+    /// count as visits.
+    pub(crate) fn take_walked(&mut self) -> usize {
+        std::mem::take(&mut self.walked)
     }
 
     /// The hash of `value`, or `None` when it holds what comparing it may fail on or not, by what
@@ -2188,6 +2237,7 @@ impl DeepHasher {
 
     fn array(&mut self, items: &[Value<'_>], depth: usize) -> Hashed {
         self.budget = self.budget.saturating_sub(items.len() + 1);
+        self.walked += items.len();
         let mut hasher = self.state.build_hasher();
         hasher.write_u8(7);
         hasher.write_usize(items.len());
@@ -2202,6 +2252,7 @@ impl DeepHasher {
 
     fn object(&mut self, map: &Map<'_>, depth: usize) -> Hashed {
         self.budget = self.budget.saturating_sub(map.len() + 1);
+        self.walked += map.len();
         // Fields are added up, which leaves out their order.
         let mut fields = 0u64;
         let mut levels = 0;
@@ -2383,11 +2434,30 @@ fn write_json<'a>(
     limit: usize,
     visits: &mut Visits<'_>,
 ) -> Result<()> {
-    let newline = |out: &mut String, depth: usize| {
-        if pretty {
-            out.push('\n');
-            out.push_str(&"  ".repeat(depth));
+    // What is written is checked before it is: a string's escapes take up to six times its
+    // bytes, and an indent two bytes a level (0.38 #31).
+    let room = |out: &String, len: usize| {
+        if out.len().saturating_add(len) > limit {
+            return Err(string_too_long(limit));
         }
+        Ok(())
+    };
+    let newline = |out: &mut String, depth: usize| -> Result<()> {
+        if pretty {
+            room(out, 1 + 2 * depth)?;
+            out.push('\n');
+            for _ in 0..depth {
+                out.push_str("  ");
+            }
+        }
+        Ok(())
+    };
+    let string = |out: &mut String, s: &str| -> Result<()> {
+        if out.len().saturating_add(s.len().saturating_mul(6)) > limit {
+            room(out, json_string_len(s))?;
+        }
+        write_json_string(out, s);
+        Ok(())
     };
     match value {
         Value::Undefined | Value::Null => out.push_str("null"),
@@ -2399,7 +2469,7 @@ fn write_json<'a>(
                 out.push_str(&js_number(round15(*n)));
             }
         }
-        Value::String(s) => write_json_string(out, s),
+        Value::String(s) => string(out, s)?,
         Value::Function(_) => out.push_str("\"\""),
         Value::Array(_) | Value::Object(_) if depth >= MAX_NESTING => return Err(too_deep()),
         Value::Array(a) if a.items().is_empty() => out.push_str("[]"),
@@ -2409,13 +2479,13 @@ fn write_json<'a>(
                 if i > 0 {
                     out.push(',');
                 }
-                newline(out, depth + 1);
+                newline(out, depth + 1)?;
                 visits.visit()?;
                 nest(depth + 1, || {
                     write_json(out, item, pretty, depth + 1, limit, visits)
                 })?;
             }
-            newline(out, depth);
+            newline(out, depth)?;
             out.push(']');
         }
         Value::Object(o) => {
@@ -2430,8 +2500,8 @@ fn write_json<'a>(
                     out.push(',');
                 }
                 first = false;
-                newline(out, depth + 1);
-                write_json_string(out, k);
+                newline(out, depth + 1)?;
+                string(out, k)?;
                 out.push(':');
                 if pretty {
                     out.push(' ');
@@ -2442,7 +2512,7 @@ fn write_json<'a>(
                 })?;
             }
             if !first {
-                newline(out, depth);
+                newline(out, depth)?;
             }
             out.push('}');
         }

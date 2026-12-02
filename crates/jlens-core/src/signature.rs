@@ -18,7 +18,7 @@
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::value::Value;
+use crate::value::{Value, Visits};
 
 /// A parsed function signature.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -222,6 +222,20 @@ pub fn match_arguments<P>(
     repeat: impl Fn(&P) -> Repeat,
     accepts: impl Fn(&P, usize) -> bool,
 ) -> std::result::Result<Vec<(usize, usize)>, usize> {
+    let mut visits = Visits::unwatched();
+    match_arguments_within(params, args, repeat, accepts, &mut visits)
+        .unwrap_or_else(|_| unreachable!("unwatched visits do not fail"))
+}
+
+/// [`match_arguments`] within an evaluation's limits: the table it allocates counts a visit per
+/// 64 bits before it is allocated, and its rows a visit per cell they fill (0.38 #31).
+pub(crate) fn match_arguments_within<P>(
+    params: &[P],
+    args: usize,
+    repeat: impl Fn(&P) -> Repeat,
+    accepts: impl Fn(&P, usize) -> bool,
+    visits: &mut Visits<'_>,
+) -> Result<std::result::Result<Vec<(usize, usize)>, usize>> {
     // Most calls match with each parameter taking every argument it accepts, the first path a
     // backtracking match tries.
     let mut spans = Vec::with_capacity(params.len());
@@ -238,13 +252,13 @@ pub fn match_arguments<P>(
         spans.push((start, pos));
     }
     if spans.len() == params.len() && pos == args {
-        return Ok(spans);
+        return Ok(Ok(spans));
     }
-    let Some(mut table) = Table::new(params.len(), args) else {
-        return Err(0);
+    let Some(mut table) = Table::new(params.len(), args, visits)? else {
+        return Ok(Err(0));
     };
-    if table.fill(params, &repeat, &accepts, true) {
-        return table.spans(params, &repeat, &accepts).ok_or(0);
+    if table.fill(params, &repeat, &accepts, true, visits)? {
+        return Ok(table.spans(params, &repeat, &accepts).ok_or(0));
     }
     // The longest run of parameters that match from the first argument, found forward: the
     // positions where the parameters so far can end.
@@ -252,6 +266,7 @@ pub fn match_arguments<P>(
     reach[0] = true;
     let mut matched = 0;
     for p in params {
+        visits.add(args + 1)?;
         let r = repeat(p);
         let mut next: Vec<bool> = reach
             .iter()
@@ -274,15 +289,16 @@ pub fn match_arguments<P>(
         matched += 1;
     }
     if matched == 0 {
-        return Err(0);
+        return Ok(Err(0));
     }
     let prefix = &params[..matched];
-    let Some(mut table) = Table::new(prefix.len(), args) else {
-        return Err(0);
+    drop(reach);
+    let Some(mut table) = Table::new(prefix.len(), args, visits)? else {
+        return Ok(Err(0));
     };
-    table.fill(prefix, &repeat, &accepts, false);
+    table.fill(prefix, &repeat, &accepts, false, visits)?;
     let spans = table.spans(prefix, &repeat, &accepts).unwrap_or_default();
-    Err(spans.last().map_or(0, |span| span.1))
+    Ok(Err(spans.last().map_or(0, |span| span.1)))
 }
 
 /// Whether the parameters from `i` on match the arguments from `pos` on, a bit for each pair.
@@ -294,15 +310,22 @@ struct Table {
 
 impl Table {
     /// The table, or `None` when its bits are more than a `usize` counts, as on a 32-bit
-    /// target, where the product wrapped to a table too small for its indexes (0.38 #23).
-    fn new(params: usize, args: usize) -> Option<Self> {
-        let width = args.checked_add(1)?;
-        let bits = params.checked_add(1)?.checked_mul(width)?;
-        Some(Table {
+    /// target, where the product wrapped to a table too small for its indexes (0.38 #23). Its
+    /// words count as visits before they are allocated.
+    fn new(params: usize, args: usize, visits: &mut Visits<'_>) -> Result<Option<Self>> {
+        let Some(width) = args.checked_add(1) else {
+            return Ok(None);
+        };
+        let Some(bits) = params.checked_add(1).and_then(|p| p.checked_mul(width)) else {
+            return Ok(None);
+        };
+        let words = bits.div_ceil(64);
+        visits.add(words)?;
+        Ok(Some(Table {
             width,
             args,
-            bits: vec![0; bits.div_ceil(64)],
-        })
+            bits: vec![0; words],
+        }))
     }
 
     fn get(&self, i: usize, pos: usize) -> bool {
@@ -323,7 +346,8 @@ impl Table {
         repeat: &impl Fn(&P) -> Repeat,
         accepts: &impl Fn(&P, usize) -> bool,
         anchored: bool,
-    ) -> bool {
+        visits: &mut Visits<'_>,
+    ) -> Result<bool> {
         let args = self.args;
         for pos in 0..=args {
             if !anchored || pos == args {
@@ -331,6 +355,7 @@ impl Table {
             }
         }
         for (i, p) in params.iter().enumerate().rev() {
+            visits.add(args + 1)?;
             let r = repeat(p);
             // Whether this parameter can take one or more arguments from `pos + 1` on.
             let mut more = false;
@@ -344,7 +369,7 @@ impl Table {
                 }
             }
         }
-        self.get(0, 0)
+        Ok(self.get(0, 0))
     }
 
     /// The ranges of the greedy match the filled table allows: each parameter takes as many
@@ -385,20 +410,23 @@ fn array_type_name(subtype: &str) -> &'static str {
 
 impl Signature {
     /// Checks `args` against the signature and returns them adjusted: missing context
-    /// arguments are filled in and single values are wrapped where an array is expected.
+    /// arguments are filled in and single values are wrapped where an array is expected. The
+    /// match and the items of an `a<T>` argument count as `visits`.
     pub(crate) fn validate<'a>(
         &self,
         args: Vec<Value<'a>>,
         context: &Value<'a>,
+        visits: &mut Visits<'_>,
     ) -> Result<Vec<Value<'a>>> {
         let symbols: Vec<char> = args.iter().map(Value::signature_symbol).collect();
         let pieces: Vec<(&str, Repeat)> = self.params.iter().map(Param::piece).collect();
-        let matched = match_arguments(
+        let matched = match_arguments_within(
             &pieces,
             symbols.len(),
             |p| p.1,
             |p, index| p.0.contains(symbols[index]),
-        );
+            visits,
+        )?;
         let spans = match matched {
             Ok(spans) => spans,
             Err(good_to) => {
@@ -450,6 +478,7 @@ impl Signature {
                                 && let Some(first) = a.items().first()
                             {
                                 let item_type = first.signature_symbol();
+                                visits.add(a.items().len())?;
                                 array_ok = item_type == want
                                     && a.items().iter().all(|v| v.signature_symbol() == item_type);
                             }
@@ -517,9 +546,14 @@ mod tests {
     /// A table whose bits a `usize` cannot count is refused, not wrapped to a small one.
     #[test]
     fn a_table_past_usize_is_refused() {
-        assert!(Table::new(usize::MAX / 2, 2).is_none());
-        assert!(Table::new(2, usize::MAX).is_none());
-        assert!(Table::new(3, 4).is_some_and(|t| t.bits.len() == 1));
+        let visits = &mut Visits::unwatched();
+        assert!(Table::new(usize::MAX / 2, 2, visits).unwrap().is_none());
+        assert!(Table::new(2, usize::MAX, visits).unwrap().is_none());
+        assert!(
+            Table::new(3, 4, visits)
+                .unwrap()
+                .is_some_and(|t| t.bits.len() == 1)
+        );
     }
 
     #[test]

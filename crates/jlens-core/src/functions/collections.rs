@@ -87,9 +87,11 @@ pub(super) fn zip<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_
         .map(|v| v.as_array().map_or(&[][..], |arr| arr.items()))
         .collect();
     let length = arrays.iter().map(|items| items.len()).min().unwrap_or(0);
-    // Each tuple holds an item of each argument, a visit each.
+    // Each tuple holds an item of each argument, a visit each. The tuples are counted before
+    // they are allocated (0.38 #31).
     if length > 0 {
         ev.check_array(arrays.len())?;
+        ev.check_array(length)?;
     }
     let mut visits = Visits::new(&*ev);
     let mut tuples = Vec::with_capacity(length);
@@ -176,11 +178,22 @@ fn entries<'a>(v: &Value<'a>) -> Vec<(Rc<str>, Value<'a>)> {
 /// than in the list.
 const KEYS_LISTED: usize = 16;
 
-fn keys_of<'a>(v: &Value<'a>, out: &mut Vec<Rc<str>>, visits: &mut Visits<'_>) -> Result<()> {
+///
+/// The keys are at most `max`, counted before they are kept (0.38 #31).
+fn keys_of<'a>(
+    v: &Value<'a>,
+    out: &mut Vec<Rc<str>>,
+    max: usize,
+    visits: &mut Visits<'_>,
+) -> Result<()> {
     match v {
         // The keys of one object are distinct.
         Value::Object(o) => {
-            out.extend(o.borrow().keys().cloned());
+            let o = o.borrow();
+            if o.len() > max {
+                return Err(crate::eval::array_too_long(max));
+            }
+            out.extend(o.keys().cloned());
             Ok(())
         }
         Value::Array(a) => {
@@ -195,6 +208,9 @@ fn keys_of<'a>(v: &Value<'a>, out: &mut Vec<Rc<str>>, visits: &mut Visits<'_>) -
                             None => !out.contains(k),
                         };
                         if new {
+                            if out.len() >= max {
+                                return Err(crate::eval::array_too_long(max));
+                            }
                             out.push(k.clone());
                             if found.is_none() && out.len() > KEYS_LISTED {
                                 found = Some(out.iter().cloned().collect());
@@ -211,7 +227,12 @@ fn keys_of<'a>(v: &Value<'a>, out: &mut Vec<Rc<str>>, visits: &mut Visits<'_>) -
 
 pub(super) fn keys<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
     let mut out = Vec::new();
-    keys_of(&arg(&a, 0), &mut out, &mut ev.visits())?;
+    keys_of(
+        &arg(&a, 0),
+        &mut out,
+        ev.max_array_length(),
+        &mut ev.visits(),
+    )?;
     Ok(Value::sequence(
         out.into_iter().map(Value::string).collect(),
     ))
@@ -254,7 +275,14 @@ fn spread_value<'a>(v: &Value<'a>, max: usize, visits: &mut Visits<'_>) -> R<'a>
             let plain = arr.items().iter().any(|item| !item.is_undefined());
             Ok(Value::array(items, if plain { 0 } else { SEQUENCE }))
         }
-        Value::Object(o) => Ok(Value::sequence(field_objects(o))),
+        Value::Object(o) => {
+            // Counted before the objects are built (0.38 #31).
+            if o.borrow().len() > max {
+                return Err(too_long());
+            }
+            visits.add(o.borrow().len())?;
+            Ok(Value::sequence(field_objects(o)))
+        }
         other => Ok(other.clone()),
     }
 }
@@ -305,14 +333,22 @@ pub(super) fn each<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
     Ok(Value::sequence(out))
 }
 
-pub(super) fn reverse<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
+pub(super) fn reverse<'a>(
+    ev: &mut Evaluator<'_, 'a>,
+    a: Vec<Value<'a>>,
+    _: &Call<'_, 'a>,
+) -> R<'a> {
     let arr = arg(&a, 0);
     match &arr {
         Value::Undefined => Ok(Value::Undefined),
-        Value::Array(items) if items.len() > 1 => Ok(Value::array(
-            items.items().iter().rev().cloned().collect(),
-            0,
-        )),
+        // The items are read, and counted, before the copy is allocated (0.38 #31).
+        Value::Array(items) if items.items().len() > 1 => {
+            ev.check_array(items.items().len())?;
+            Ok(Value::array(
+                items.items().iter().rev().cloned().collect(),
+                0,
+            ))
+        }
         _ => Ok(arr),
     }
 }
@@ -369,11 +405,13 @@ pub(super) fn shuffle<'a>(
     let Value::Array(items) = &arr else {
         return Ok(arr);
     };
-    if items.len() <= 1 {
+    // The items are read, and counted, before the copy is allocated (0.38 #31).
+    if items.items().len() <= 1 {
         return Ok(arr.clone());
     }
+    ev.check_array(items.items().len())?;
     // The 'inside-out' variant of the Fisher-Yates shuffle, as in jsonata-js.
-    let mut result: Vec<Value<'a>> = Vec::with_capacity(items.len());
+    let mut result: Vec<Value<'a>> = Vec::with_capacity(items.items().len());
     for (i, item) in items.items().iter().enumerate() {
         let j = (ev.random() * (i + 1) as f64).floor() as usize;
         if j == i {
@@ -451,17 +489,16 @@ fn keep_by_list<'i, 'a>(
 /// through `deep_eq`, 100,000 numbers of eight values took 2.19 ms against a `Document`, and take
 /// 0.31 ms here.
 ///
-/// Each value compared with the items kept is a visit, and so is each item an array or an
-/// object is compared with.
+/// Each item kept a value is compared with is a visit: one for the value alone made the list
+/// quadratic in the items for a linear count (0.38 #31).
 #[inline]
 fn is_kept<'a>(kept: &[Value<'a>], v: &Value<'a>, visits: &mut Visits<'_>) -> Result<bool> {
-    visits.visit()?;
+    visits.add(kept.len() + 1)?;
     match v {
         Value::Number(x) => Ok(kept.iter().any(|k| matches!(k, Value::Number(y) if y == x))),
         Value::String(x) => Ok(kept.iter().any(|k| matches!(k, Value::String(y) if y == x))),
         Value::Array(_) | Value::Object(_) => {
             for k in kept {
-                visits.visit()?;
                 if v.deep_eq_walk(k, visits)? {
                     return Ok(true);
                 }
@@ -489,7 +526,7 @@ fn keep_by_first_fields<'i, 'a>(
         return Ok(items);
     };
     keep_by_table(out, items, &mut table, DISTINCT_BY_LIST, visits, |v| {
-        fields.of_item(v)
+        fields.of_item(v).map(|hash| (hash, 0))
     })
 }
 
@@ -509,10 +546,12 @@ fn keep_by_hash<'i, 'a>(
         let Some(hash) = hasher.hash(kept) else {
             return Ok(items);
         };
+        visits.add(1 + hasher.take_walked())?;
         table.add(Some(hash));
     }
     keep_by_table(out, items, &mut table, usize::MAX, visits, |v| {
-        hasher.hash(v)
+        let hash = hasher.hash(v)?;
+        Some((hash, hasher.take_walked()))
     })
 }
 
@@ -522,7 +561,9 @@ fn keep_by_hash<'i, 'a>(
 /// 5 ns per item, 7% of what they take.
 ///
 /// `NaN` equals no value, so it is kept with no hash: each would otherwise be compared with
-/// every one kept before, as all have one hash (0.38 #5). Each comparison is a visit.
+/// every one kept before, as all have one hash (0.38 #5). `hash` gives an item's hash and the
+/// arrays' items and objects' fields it walked for it. Each item, each of those and each
+/// comparison is a visit: distinct items took none (0.38 #31).
 #[inline(always)]
 fn keep_by_table<'i, 'a>(
     out: &mut Vec<Value<'a>>,
@@ -530,19 +571,21 @@ fn keep_by_table<'i, 'a>(
     table: &mut Kept,
     limit: usize,
     visits: &mut Visits<'_>,
-    mut hash: impl FnMut(&Value<'a>) -> Option<u64>,
+    mut hash: impl FnMut(&Value<'a>) -> Option<(u64, usize)>,
 ) -> Result<&'i [Value<'a>]> {
     for (i, v) in items.iter().enumerate() {
         if let Value::Number(n) = v
             && n.is_nan()
         {
+            visits.visit()?;
             table.add(None);
             out.push(v.clone());
             continue;
         }
-        let Some(hash) = hash(v) else {
+        let Some((hash, walked)) = hash(v) else {
             return Ok(&items[i..]);
         };
+        visits.add(1 + walked)?;
         let mut compared = 0;
         let mut earlier = table.first(hash);
         let mut seen = false;

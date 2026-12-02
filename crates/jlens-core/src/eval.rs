@@ -440,6 +440,9 @@ pub(crate) struct Evaluator<'t, 'a> {
     steps: Cell<u64>,
     /// The steps of the budget left after the next checkpoint.
     reserve: Cell<u64>,
+    /// The visits left before the next poll of [`Self::visit`], for loops of the evaluator that
+    /// call back into it between two: a [`Visits`] borrows it.
+    visits_left: Cell<u32>,
     /// When the evaluation started, read only when it has a timeout.
     started: Option<Instant>,
     /// Frames that may be part of reference cycles (a frame binding a closure that captures
@@ -696,6 +699,7 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
         depth: 0,
         steps: Cell::new(first),
         reserve: Cell::new(budget - first),
+        visits_left: Cell::new(Visits::PER_STEP),
         started: limits.timeout.map(|_| Instant::now()),
         rng: limits.seed.map_or(0, |seed| splitmix64(seed) | 1),
         limits,
@@ -771,10 +775,11 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
         Ok(()) => result,
     };
     let steps = ev.steps_taken();
+    let limit = ev.limits.max_result_size;
     if let Some(t) = ev.tracer.as_deref_mut() {
         t.steps(steps);
         match &result {
-            Ok((v, _)) => t.end(Outcome::Value(ValueRef(v))),
+            Ok((value, _)) => t.end(Outcome::Value(ValueRef(&value::Finished { value, limit }))),
             Err(e) => t.end(Outcome::Error(e)),
         }
     }
@@ -985,6 +990,20 @@ impl<'a> Evaluator<'_, 'a> {
         self.timeout()
     }
 
+    /// Whether `steps` are left to spend, without spending them: a fast path that reads the
+    /// input before it charges gives way to the general path where they are not, so that it
+    /// reads no level the general path would not reach (0.38 #31).
+    #[inline]
+    fn can_spend(&self, steps: u64) -> bool {
+        self.steps.get() >= steps || self.steps.get().saturating_add(self.reserve.get()) >= steps
+    }
+
+    /// Gives back `steps` spent by a fast path that then gave way to the general path.
+    #[cold]
+    fn refund(&self, steps: u64) {
+        self.steps.set(self.steps.get() + steps);
+    }
+
     /// The steps the evaluation has taken so far.
     fn steps_taken(&self) -> u64 {
         self.limits.max_steps.unwrap_or(u64::MAX) - self.steps.get() - self.reserve.get()
@@ -1068,6 +1087,30 @@ impl<'a> Evaluator<'_, 'a> {
     #[inline]
     pub(crate) fn visits(&self) -> Visits<'_> {
         Visits::new(self)
+    }
+
+    /// Counts `visits` as [`Visits::add`] does, the count kept from one call to the next, for a
+    /// loop that evaluates between two (0.38 #31).
+    #[inline]
+    pub(crate) fn visit(&self, visits: usize) -> Result<()> {
+        let left = self.visits_left.get();
+        match u32::try_from(visits) {
+            Ok(visits) if visits < left => {
+                self.visits_left.set(left - visits);
+                Ok(())
+            }
+            _ => self.visit_polled(visits),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_polled(&self, visits: usize) -> Result<()> {
+        let over = visits as u64 - u64::from(self.visits_left.get());
+        let per_step = u64::from(Visits::PER_STEP);
+        self.visits_left
+            .set(Visits::PER_STEP - (over % per_step) as u32);
+        value::Poll::poll(self, 1 + over / per_step)
     }
 
     /// The size limit of a built string, in bytes.
@@ -1377,11 +1420,13 @@ impl<'a> Evaluator<'_, 'a> {
             && !input.is_array()
             && is_plain_step(step)
         {
+            // The step is spent before the field is read, as the general path spends it.
+            self.charge(1)?;
             let value = functions::field(input, name);
             if !is_sequence(&value) {
-                self.charge(1)?;
                 return Ok(value);
             }
+            self.refund(1);
         } else if plain
             && steps.iter().enumerate().all(|(ii, step)| {
                 is_plain_step(step)
@@ -1391,6 +1436,7 @@ impl<'a> Evaluator<'_, 'a> {
                         _ => false,
                     }
             })
+            && self.can_spend(steps.len() as u64)
             && let Some((value, taken)) = plain_fields(steps, input, env)
         {
             self.charge(taken)?;
@@ -1508,12 +1554,14 @@ impl<'a> Evaluator<'_, 'a> {
         for item in items {
             let direct = match field {
                 Some(name) if !item.is_array() => {
-                    // A field that holds an array is evaluated instead, which spends its step.
+                    // A field that holds an array is evaluated instead, which spends its step:
+                    // the one spent before the field is read is given back.
+                    self.guardrails()?;
                     let value = functions::field(item, name);
                     if value.is_array() {
+                        self.refund(1);
                         None
                     } else {
-                        self.guardrails()?;
                         Some(value)
                     }
                 }
@@ -1819,6 +1867,11 @@ impl<'a> Evaluator<'_, 'a> {
             }
             if res.is_array_of_numbers()? {
                 let numbers = res.items_or_self();
+                // Several numbers are a visit each: 100,000 for each of a hundred items took
+                // 461 ms under a step limit of 500 (0.38 #31). One is the predicate's step.
+                if numbers.len() > 1 {
+                    self.visit(numbers.len())?;
+                }
                 // A position given many times selects its item as many times
                 // (`[0..9][($i := $; [1..20].$i)]` is 200 items), so the results can pass the
                 // size limit with no array of the size built: they are counted then. One
@@ -1880,12 +1933,21 @@ impl<'a> Evaluator<'_, 'a> {
             res = Value::array(vec![res], 0);
         }
         if res.is_array_of_numbers()? {
+            // The numbers each item would read, as `filter_items` counts them.
+            let numbers = res.items_or_self().len();
+            if numbers > 1 {
+                self.visit(numbers.saturating_mul(len))?;
+            }
             let mut indexes: Vec<usize> = res
                 .items_or_self()
                 .iter()
                 .filter_map(|n| item_index(n.as_number().unwrap_or(f64::NAN), len))
                 .collect();
             indexes.sort_unstable();
+            // As `filter_items` counts the items that several positions select (0.38 #31).
+            if indexes.len() > 1 {
+                self.check_array(results.len().saturating_add(indexes.len()))?;
+            }
             match array {
                 Some(a) => a.pick(&indexes, results),
                 None => results.extend(indexes.iter().map(|_| input.clone())),
@@ -2152,13 +2214,24 @@ impl<'a> Evaluator<'_, 'a> {
                 self.check_string(l.len() + r.len())
                     .map(|()| Value::String(Text::join(l, r)))
             }
-            BinaryOp::Range => range(&lhs, &rhs, self.limits.max_array_length),
+            BinaryOp::Range => range(&lhs, &rhs, self.limits.max_array_length).and_then(|v| {
+                // Each item a visit (0.38 #31).
+                self.visit(v.as_array().map_or(0, |a| a.len()))?;
+                Ok(v)
+            }),
             // The items are compared where they are: a copy of the list, for each item of a
             // predicate such as `items[code in $codes]`, took most of the time of a long list.
+            // Each item compared is a visit: 200,000 for each of fifty items took 102 ms under a
+            // step limit of 1,000 (0.38 #31).
             BinaryOp::In => Ok(Value::Bool(
                 !lhs.is_undefined()
                     && match &rhs {
-                        Value::Array(a) => a.items().iter().any(|item| item.strict_eq(&lhs)),
+                        Value::Array(a) => {
+                            let items = a.items();
+                            let found = items.iter().position(|item| item.strict_eq(&lhs));
+                            self.visit(found.map_or(items.len(), |i| i + 1))?;
+                            found.is_some()
+                        }
                         rhs => rhs.strict_eq(&lhs),
                     },
             )),
@@ -2283,9 +2356,10 @@ impl<'a> Evaluator<'_, 'a> {
 
         let mut result = Map::default();
         for (key, (data, pair_index)) in groups {
-            let data = join_group(data, self.limits.max_array_length)?;
+            let max = self.limits.max_array_length;
+            let data = join_group(data, max, &mut self.visits())?;
             let (context, frame) = if reduce {
-                let mut tuple = reduce_tuple_stream(&data, self.limits.max_array_length)?;
+                let mut tuple = reduce_tuple_stream(&data, max, &mut self.visits())?;
                 let context = tuple.shift_remove("@").unwrap_or_default();
                 let tuple = Value::object(tuple);
                 (context, self.frame_from_tuple(env, &tuple))
@@ -2367,9 +2441,12 @@ impl<'a> Evaluator<'_, 'a> {
         let is_tuple = arr.is_tuple_stream();
         // jsonata-js evaluates the keys of both items at every comparison. Each item's key for
         // each term is kept on first use instead: the keys are still evaluated in the order
-        // jsonata-js first evaluates them, so the first error is the same. A term's keys are
-        // allocated when a comparison first reaches it: a later term breaks ties only, and
-        // `items × terms` slots up front took gigabytes for many terms.
+        // jsonata-js first evaluates them, so the first error is the same. A term's keys grow
+        // to the last item a comparison reached in it: a later term breaks ties only, and the
+        // merge sort reaches the items in their order, each first through the first term, whose
+        // keys take steps. `items × terms` slots up front took gigabytes for many terms, and
+        // `items` for each term the first comparison reached, 512 MB under 100 steps for twenty
+        // tied terms (0.38 #31). A comparison of cached keys counts as a visit.
         let mut keys: Vec<Vec<Option<Value<'a>>>> = vec![Vec::new(); terms.len()];
         let mut swap = |&a: &usize, &b: &usize| -> Result<bool> {
             let mut comp = 0;
@@ -2377,9 +2454,11 @@ impl<'a> Evaluator<'_, 'a> {
                 if comp != 0 {
                     break;
                 }
+                self.visit(1)?;
                 let term_keys = &mut keys[t];
-                if term_keys.is_empty() {
-                    term_keys.resize(items.len(), None);
+                let reached = a.max(b) + 1;
+                if term_keys.len() < reached {
+                    term_keys.resize(reached, None);
                 }
                 let mut key = |ev: &mut Self, i: usize| -> Result<Value<'a>> {
                     let slot = &mut term_keys[i];
@@ -2632,13 +2711,20 @@ impl<'a> Evaluator<'_, 'a> {
         let mut count = 0usize;
         let mut other = false;
         // The items are read a chunk at a time, the clock and the token read between two, as the
-        // steps they spend are charged after them (0.38 #5). The sum and the extremes run on from
-        // one chunk to the next in the order `sum` and `reduce` take them.
+        // steps they spend are charged after them (0.38 #5). A chunk is read only when the steps
+        // left pay for it and the items before it, or the general path takes over, which fails
+        // where they run out (0.38 #31). The sum and the extremes run on from one chunk to the
+        // next in the order `sum` and `reduce` take them.
         let mut reduced = None;
+        let mut seen = 2 + taken;
         for (i, chunk) in items.chunks(Visits::PER_STEP as usize).enumerate() {
             if i > 0 {
                 self.timeout()?;
                 self.watch()?;
+            }
+            seen += chunk.len() as u64;
+            if !self.can_spend(seen) {
+                return Ok(None);
             }
             let numbers = chunk.iter().filter_map(|item| {
                 if item.is_array() {
@@ -2766,6 +2852,11 @@ impl<'a> Evaluator<'_, 'a> {
         if !is_plain_step(other) || other.attrs.keep_array || !is_plain_step(key) {
             return Ok(None);
         }
+        // As in `aggregate_field`, nothing is read past the steps left.
+        let mut seen = 3 + taken;
+        if !self.can_spend(seen) {
+            return Ok(None);
+        }
         let value = functions::field(base, field);
         if is_sequence(&value) {
             return Ok(None);
@@ -2776,10 +2867,18 @@ impl<'a> Evaluator<'_, 'a> {
         };
         let mut passed = 0usize;
         for (i, item) in items.iter().enumerate() {
-            // As in `aggregate_field`, the clock read once for each chunk.
-            if i % Visits::PER_STEP as usize == 0 && i > 0 {
-                self.timeout()?;
-                self.watch()?;
+            // As in `aggregate_field`, the clock read once for each chunk, and the chunk read
+            // when the steps left pay for it.
+            if i % Visits::PER_STEP as usize == 0 {
+                if i > 0 {
+                    self.timeout()?;
+                    self.watch()?;
+                }
+                let chunk = (items.len() - i).min(Visits::PER_STEP as usize) as u64;
+                seen += 4 * chunk;
+                if !self.can_spend(seen) {
+                    return Ok(None);
+                }
             }
             if item.is_array() {
                 return Ok(None);
@@ -2910,14 +3009,14 @@ impl<'a> Evaluator<'_, 'a> {
         match &**f {
             Function::Lambda(lambda) => {
                 let args = match (&lambda.def.signature, lambda.validate) {
-                    (Some(sig), true) => sig.validate(args, input)?,
+                    (Some(sig), true) => sig.validate(args, input, &mut self.visits())?,
                     _ => args,
                 };
                 self.apply_lambda(f, lambda, args)
             }
             Function::Native(native) => {
                 let args = match &native.signature {
-                    Some(sig) => sig.validate(args, input)?,
+                    Some(sig) => sig.validate(args, input, &mut self.visits())?,
                     None => args,
                 };
                 let result = (native.imp)(
@@ -2933,7 +3032,7 @@ impl<'a> Evaluator<'_, 'a> {
             }
             Function::Host(host) => {
                 let args = match host.signature() {
-                    Some(sig) => sig.validate(args, input)?,
+                    Some(sig) => sig.validate(args, input, &mut self.visits())?,
                     None => args,
                 };
                 let result = self.call_host(host, &args, input, env)?;
@@ -2987,7 +3086,7 @@ impl<'a> Evaluator<'_, 'a> {
                 span,
                 position,
             } => {
-                let args = transform_signature().validate(args, input)?;
+                let args = transform_signature().validate(args, input, &mut self.visits())?;
                 let closure_env = closure_env.clone();
                 self.transform(
                     def,
@@ -3200,7 +3299,7 @@ impl<'a> Evaluator<'_, 'a> {
         }
         let matches = matches.items_or_self();
         // Only the copy can change: every match is checked before any is (jsonata-js#870).
-        if !reads_copy_alone(&def.pattern) && outside_copy(&result, &matches) {
+        if !reads_copy_alone(&def.pattern) && outside_copy(&result, &matches, &mut self.visits())? {
             return Err(Error::new("D1014"));
         }
         for m in matches {
@@ -3215,7 +3314,7 @@ impl<'a> Evaluator<'_, 'a> {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if let Value::Object(target) = &m {
-                    match reaches(entries.iter().map(|(_, v)| v), target) {
+                    match reaches(entries.iter().map(|(_, v)| v), target, &mut self.visits())? {
                         // jsonata-js would build a circular object here, which cannot be
                         // converted to JSON; jlens reports it instead.
                         Reach::Itself => {
@@ -3247,9 +3346,19 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 if let Value::Object(target) = &m {
                     let mut target = target.borrow_mut();
-                    for d in list {
-                        if let Value::String(key) = d {
+                    // Each field removed by its own shift took the fields times the keys, with
+                    // no visit (0.38 #31): several keys are removed in one pass, each key and
+                    // field a visit.
+                    self.visit(list.len())?;
+                    match &list[..] {
+                        [Value::String(key)] => {
                             target.shift_remove(key.as_ref());
+                        }
+                        _ => {
+                            self.visit(target.len())?;
+                            let keys: std::collections::HashSet<&str, foldhash::fast::RandomState> =
+                                list.iter().filter_map(Value::as_str).collect();
+                            target.retain(|k, _| !keys.contains(k.as_ref()));
                         }
                     }
                 }
@@ -3589,7 +3698,11 @@ fn recurse_descendants<'a>(
 
 /// Merges a sequence of tuples into one, appending the values of each field into at most `max`
 /// items.
-fn reduce_tuple_stream<'a>(stream: &Value<'a>, max: usize) -> Result<Map<'a>> {
+fn reduce_tuple_stream<'a>(
+    stream: &Value<'a>,
+    max: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Map<'a>> {
     let Value::Array(a) = stream else {
         return Ok(tuple_map(stream));
     };
@@ -3608,25 +3721,33 @@ fn reduce_tuple_stream<'a>(stream: &Value<'a>, max: usize) -> Result<Map<'a>> {
     }
     fields
         .into_iter()
-        .map(|(k, v)| Ok((k, join_group(v, max)?)))
+        .map(|(k, v)| Ok((k, join_group(v, max, visits)?)))
         .collect()
 }
 
 /// Joins values as successive `functions::append` calls would, without copying the sequence
 /// at each step: undefined values are skipped, a single value is kept as it is, and arrays are
-/// flattened one level, into at most `max` items.
-fn join_group<'a>(values: Vec<Value<'a>>, max: usize) -> Result<Value<'a>> {
+/// flattened one level, into at most `max` items, each a visit. An array's items are read
+/// before they are counted, and the count stops at `max`, which a sum could wrap past on a
+/// 32-bit target (0.38 #31).
+fn join_group<'a>(
+    values: Vec<Value<'a>>,
+    max: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Value<'a>> {
     let mut values: Vec<Value<'a>> = values.into_iter().filter(|v| !v.is_undefined()).collect();
     Ok(match values.len() {
         0 => Value::Undefined,
         1 => values.pop().unwrap_or_default(),
         _ => {
-            let len = values
-                .iter()
-                .map(|v| v.as_array().map_or(1, |a| a.len()))
-                .sum();
-            if len > max {
-                return Err(array_too_long(max));
+            let mut len = 0usize;
+            for v in &values {
+                let n = v.as_array().map_or(1, |a| a.items().len());
+                len = len
+                    .checked_add(n)
+                    .filter(|&len| len <= max)
+                    .ok_or_else(|| array_too_long(max))?;
+                visits.add(n)?;
             }
             let mut items = Vec::with_capacity(len);
             for v in values {
@@ -3683,8 +3804,13 @@ fn reads_copy_alone(pattern: &Node) -> bool {
 
 /// Whether one of a transform's `matches` is a function, or an array or object that is neither
 /// `copy` nor reached from it through arrays and objects (jsonata-js's `objectsWithin`). The walk
-/// stops once every match is found; matching the copy itself needs none.
-fn outside_copy<'a>(copy: &Value<'a>, matches: &[Value<'a>]) -> bool {
+/// stops once every match is found; matching the copy itself needs none. Each array or object
+/// walked, and each of its items or fields, is a visit (0.38 #31).
+fn outside_copy<'a>(
+    copy: &Value<'a>,
+    matches: &[Value<'a>],
+    visits: &mut Visits<'_>,
+) -> Result<bool> {
     fn address(value: &Value<'_>) -> Option<*const ()> {
         match value {
             Value::Array(a) => Some(Rc::as_ptr(a) as *const ()),
@@ -3696,7 +3822,7 @@ fn outside_copy<'a>(copy: &Value<'a>, matches: &[Value<'a>]) -> bool {
     let mut pending = Set::default();
     for m in matches {
         if m.is_function() {
-            return true;
+            return Ok(true);
         }
         pending.extend(address(m));
     }
@@ -3713,43 +3839,55 @@ fn outside_copy<'a>(copy: &Value<'a>, matches: &[Value<'a>]) -> bool {
         match &v {
             // An array or object not read yet holds only values of the input, none of which
             // exists before its parent is read, so none is a match.
-            Value::Object(o) if !o.is_unread() => stack.extend(o.borrow().values().cloned()),
-            Value::Array(a) if !a.is_unread() => stack.extend(a.items().iter().cloned()),
+            Value::Object(o) if !o.is_unread() => {
+                let o = o.borrow();
+                visits.add(1 + o.len())?;
+                stack.extend(o.values().cloned());
+            }
+            Value::Array(a) if !a.is_unread() => {
+                visits.add(1 + a.items().len())?;
+                stack.extend(a.items().iter().cloned());
+            }
             _ => {}
         }
     }
-    !pending.is_empty()
+    Ok(!pending.is_empty())
 }
 
 /// Whether `object` can be reached from `values` (or is one of them) through arrays and
 /// objects, or else whether a function can be. Shared substructures are visited once, so this is
-/// linear in the size of `values`.
+/// linear in the size of `values`, each array or object and each of its items or fields a visit:
+/// a list of 200,000 stored in each of twenty matches was walked with none (0.38 #31).
 fn reaches<'v, 'a: 'v>(
     values: impl Iterator<Item = &'v Value<'a>>,
     object: &Rc<Object<'a>>,
-) -> Reach {
+    visits: &mut Visits<'_>,
+) -> Result<Reach> {
     let mut seen: std::collections::HashSet<*const ()> = std::collections::HashSet::new();
     let mut stack: Vec<Value<'a>> = values.cloned().collect();
     let mut function = false;
     while let Some(v) = stack.pop() {
         match &v {
-            Value::Object(o) if Rc::ptr_eq(o, object) => return Reach::Itself,
+            Value::Object(o) if Rc::ptr_eq(o, object) => return Ok(Reach::Itself),
             Value::Function(_) => function = true,
             // An array or object not read yet holds only values of the input, none of which
             // exists before its parent is read.
             Value::Object(o) if o.is_unread() => {}
             Value::Array(a) if a.is_unread() => {}
             Value::Object(o) if seen.insert(Rc::as_ptr(o) as *const ()) => {
-                stack.extend(o.borrow().values().cloned());
+                let o = o.borrow();
+                visits.add(1 + o.len())?;
+                stack.extend(o.values().cloned());
             }
             Value::Array(a) if seen.insert(Rc::as_ptr(a) as *const ()) => {
+                visits.add(1 + a.items().len())?;
                 stack.extend(a.items().iter().cloned());
             }
             _ => {}
         }
     }
-    match function {
+    Ok(match function {
         true => Reach::Function,
         false => Reach::Nothing,
-    }
+    })
 }

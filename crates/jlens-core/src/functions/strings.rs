@@ -10,7 +10,7 @@ use super::{Call, arg, num, text};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::regex::{self, Matches, Offset};
-use crate::value::{Map, Text, Value};
+use crate::value::{Map, Text, Value, Visits};
 
 type R<'a> = Result<Value<'a>>;
 
@@ -197,19 +197,41 @@ pub(super) fn substring_after<'a>(
 }
 
 pub(super) fn lowercase<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
-    Ok(text(&a, 0).map_or(Value::Undefined, |s| Value::string(s.to_lowercase())))
+    let Some(s) = text(&a, 0) else {
+        return Ok(Value::Undefined);
+    };
+    case_within(&s, ev.max_string_length(), |c| {
+        c.to_lowercase().map(char::len_utf8).sum()
+    })?;
+    Ok(Value::string(s.to_lowercase()))
 }
 
 pub(super) fn uppercase<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
-    Ok(text(&a, 0).map_or(Value::Undefined, |s| Value::string(s.to_uppercase())))
+    let Some(s) = text(&a, 0) else {
+        return Ok(Value::Undefined);
+    };
+    case_within(&s, ev.max_string_length(), |c| {
+        c.to_uppercase().map(char::len_utf8).sum()
+    })?;
+    Ok(Value::string(s.to_uppercase()))
+}
+
+/// Fails with `U1001` before a string's case is changed when the result would pass `max` bytes:
+/// a character takes up to three times its bytes in another case (`ΐ` to `Ϊ́`), which was
+/// allocated before the result was checked (0.38 #31). Counted only when it could pass.
+fn case_within(s: &str, max: usize, len: impl Fn(char) -> usize) -> Result<()> {
+    if s.len().saturating_mul(3) > max && s.chars().map(len).sum::<usize>() > max {
+        return Err(too_long(max));
+    }
+    Ok(())
 }
 
 pub(super) fn length<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
@@ -409,7 +431,8 @@ pub(super) fn match_<'a>(
 /// `whole` is the text matched, `group_count` the number of groups and `group(i)` group `i`,
 /// counted from 0, when it is a string.
 /// Fails with `U1001` before `out` would pass `max` bytes: a replacement of many `$0`s
-/// multiplies the text matched.
+/// multiplies the text matched. Each `$` is a visit: a replacement of 200,000 `$1`s with no group
+/// wrote nothing for 2.3 s under a step limit of 100 (0.38 #31).
 fn substitute<'g>(
     out: &mut String,
     replacement: &str,
@@ -417,6 +440,7 @@ fn substitute<'g>(
     group_count: usize,
     group: impl Fn(usize) -> Option<&'g str>,
     max: usize,
+    visits: &mut Visits<'_>,
 ) -> Result<()> {
     // `$` and digits are ASCII, so the text is walked by bytes and cut only beside them.
     let bytes = replacement.as_bytes();
@@ -425,6 +449,7 @@ fn substitute<'g>(
         let Some(offset) = bytes[position..].iter().position(|&c| c == b'$') else {
             break;
         };
+        visits.visit()?;
         let index = position + offset;
         push_within(out, &replacement[position..index], max)?;
         position = index + 1;
@@ -465,7 +490,8 @@ fn substitute<'g>(
                         {
                             push_within(out, sub, max)?;
                         }
-                        position += i.to_string().len();
+                        // As jsonata-js steps past the digits of the number it read.
+                        position += i.checked_ilog10().map_or(1, |digits| digits as usize + 1);
                     }
                     None => push_within(out, "$", max)?,
                 }
@@ -481,6 +507,7 @@ fn substitute_object<'a>(
     replacement: &str,
     matched: &Value<'a>,
     max: usize,
+    visits: &mut Visits<'_>,
 ) -> Result<()> {
     let groups = field(matched, "groups");
     let groups: &[Value<'a>] = match &groups {
@@ -495,6 +522,7 @@ fn substitute_object<'a>(
         groups.len(),
         |i| groups.get(i).and_then(Value::as_str),
         max,
+        visits,
     )
 }
 
@@ -595,6 +623,7 @@ pub(super) fn replace<'a>(
                 f.groups.len(),
                 |i| f.group(&s, i),
                 max,
+                &mut ev.visits(),
             )?;
             position = f.end;
             count += 1.0;
@@ -628,7 +657,7 @@ pub(super) fn replace<'a>(
             max,
         )?;
         match &replacement {
-            Value::String(r) => substitute_object(&mut result, r, &matches, max)?,
+            Value::String(r) => substitute_object(&mut result, r, &matches, max, &mut ev.visits())?,
             func => match ev.callback(func, vec![matches.clone()], call.env, call.unwrapped(2))? {
                 Value::String(r) => push_within(&mut result, &r, max)?,
                 other => {
@@ -669,14 +698,18 @@ pub(super) fn split<'a>(
     if limit.is_none_or(|l| l > 0.0) {
         if let Value::String(sep) = &separator {
             let take = limit.map_or(usize::MAX, |l| l as usize);
+            // Each part is a visit (0.38 #31).
+            let mut visits = ev.visits();
             if sep.is_empty() {
                 for c in s.chars().take(take) {
                     ev.check_array(out.len() + 1)?;
+                    visits.visit()?;
                     out.push(Value::string(c.to_string()));
                 }
             } else {
                 for part in s.split(sep.as_ref()).take(take) {
                     ev.check_array(out.len() + 1)?;
+                    visits.visit()?;
                     out.push(Value::string(part));
                 }
             }
@@ -772,7 +805,7 @@ pub(super) fn join<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub(super) fn base64encode<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
@@ -780,6 +813,11 @@ pub(super) fn base64encode<'a>(
         return Ok(Value::Undefined);
     };
     let bytes: Vec<u8> = s.encode_utf16().map(|u| u as u8).collect();
+    // The length of the result is known before it is allocated (0.38 #31).
+    let max = ev.max_string_length();
+    if bytes.len().div_ceil(3).saturating_mul(4) > max {
+        return Err(too_long(max));
+    }
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [
@@ -800,20 +838,21 @@ pub(super) fn base64encode<'a>(
 }
 
 pub(super) fn base64decode<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
     let Some(s) = text(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    // Node reads each UTF-16 code unit as its low byte: `Ĵ` (U+0134) is the digit `4`.
-    let mut sextets = Vec::with_capacity(s.len());
+    // Node reads each UTF-16 code unit as its low byte: `Ĵ` (U+0134) is the digit `4`. A sextet
+    // takes a byte: four took four times the text (0.38 #31).
+    let mut sextets: Vec<u8> = Vec::with_capacity(s.len());
     for c in s.encode_utf16().map(|u| u as u8 as char) {
         let v = match c {
-            'A'..='Z' => c as u32 - 'A' as u32,
-            'a'..='z' => c as u32 - 'a' as u32 + 26,
-            '0'..='9' => c as u32 - '0' as u32 + 52,
+            'A'..='Z' => c as u8 - b'A',
+            'a'..='z' => c as u8 - b'a' + 26,
+            '0'..='9' => c as u8 - b'0' + 52,
             '+' | '-' => 62,
             '/' | '_' => 63,
             '=' => break,
@@ -821,11 +860,18 @@ pub(super) fn base64decode<'a>(
         };
         sextets.push(v);
     }
+    // Each byte becomes a character of up to two bytes: the result is checked as it grows when
+    // it could pass the size limit.
+    let max = ev.max_string_length();
+    let checked = (sextets.len() / 4 + 1).saturating_mul(6) > max;
     let mut out = String::new();
     for chunk in sextets.chunks(4) {
+        if checked && out.len() > max {
+            return Err(too_long(max));
+        }
         let mut n = 0u32;
         for (i, v) in chunk.iter().enumerate() {
-            n |= v << (18 - 6 * i);
+            n |= u32::from(*v) << (18 - 6 * i);
         }
         let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
         let count = match chunk.len() {
@@ -875,12 +921,16 @@ const KEPT_IN_COMPONENT: [bool; 128] = kept(false);
 const KEPT_IN_URL: [bool; 128] = kept(true);
 
 /// Escapes each byte of `s` that `keep` does not hold as `%XX`, and copies the runs of those it
-/// holds whole. The result's length is counted first, so that it is allocated once.
-fn encode(s: &str, keep: &[bool; 128]) -> String {
+/// holds whole. The result's length is counted first, so that it is allocated once, and fails
+/// with `U1001` past `max` bytes before it is (0.38 #31).
+fn encode(s: &str, keep: &[bool; 128], max: usize) -> Result<String> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let escaped = |b: u8| b >= 0x80 || !keep[usize::from(b)];
     let bytes = s.as_bytes();
     let count = bytes.iter().filter(|&&b| escaped(b)).count();
+    if s.len().saturating_add(count.saturating_mul(2)) > max {
+        return Err(too_long(max));
+    }
     let mut out = String::with_capacity(s.len() + 2 * count);
     // Where the bytes kept as they are, not yet copied, start: always a character's start, as
     // every byte of a character past ASCII is escaped.
@@ -900,7 +950,7 @@ fn encode(s: &str, keep: &[bool; 128]) -> String {
     if run < bytes.len() {
         out.push_str(&s[run..]);
     }
-    out
+    Ok(out)
 }
 
 /// Decodes the escapes of `s` as `decodeURIComponent` does, or, with `keep_reserved`, as
@@ -969,23 +1019,33 @@ fn url_error(name: &str, s: &str) -> Error {
 }
 
 pub(super) fn encode_url_component<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
-    Ok(text(&a, 0).map_or(Value::Undefined, |s| {
-        Value::string(encode(&s, &KEPT_IN_COMPONENT))
-    }))
+    let Some(s) = text(&a, 0) else {
+        return Ok(Value::Undefined);
+    };
+    Ok(Value::string(encode(
+        &s,
+        &KEPT_IN_COMPONENT,
+        ev.max_string_length(),
+    )?))
 }
 
 pub(super) fn encode_url<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
-    Ok(text(&a, 0).map_or(Value::Undefined, |s| {
-        Value::string(encode(&s, &KEPT_IN_URL))
-    }))
+    let Some(s) = text(&a, 0) else {
+        return Ok(Value::Undefined);
+    };
+    Ok(Value::string(encode(
+        &s,
+        &KEPT_IN_URL,
+        ev.max_string_length(),
+    )?))
 }
 
 pub(super) fn decode_url_component<'a>(
@@ -1021,10 +1081,13 @@ mod tests {
     #[test]
     fn url_round_trips() {
         assert_eq!(
-            encode("a b/ç?x=1", &KEPT_IN_COMPONENT),
+            encode("a b/ç?x=1", &KEPT_IN_COMPONENT, usize::MAX).unwrap(),
             "a%20b%2F%C3%A7%3Fx%3D1"
         );
-        assert_eq!(encode("a b/ç?x=1", &KEPT_IN_URL), "a%20b/%C3%A7?x=1");
+        assert_eq!(
+            encode("a b/ç?x=1", &KEPT_IN_URL, usize::MAX).unwrap(),
+            "a%20b/%C3%A7?x=1"
+        );
         assert_eq!(decode("a%20b%2F%C3%A7", false).as_deref(), Some("a b/ç"));
         assert_eq!(decode("a%2Fb", true).as_deref(), Some("a%2Fb"));
         assert_eq!(decode("%E0%A4%A", false), None);
@@ -1119,7 +1182,7 @@ mod tests {
         #[test]
         fn url_encoding_gives_what_it_gave(s in "([\\x00-\\x7f]|[ç€𝄞]){0,12}") {
             for (keep, reserved) in [(&KEPT_IN_COMPONENT, ""), (&KEPT_IN_URL, URI_RESERVED)] {
-                let encoded = encode(&s, keep);
+                let encoded = encode(&s, keep, usize::MAX).unwrap();
                 proptest::prop_assert_eq!(&encoded, &encode_by_chars(&s, reserved));
                 proptest::prop_assert_eq!(decode(&encoded, false), Some(s.clone()));
             }

@@ -212,6 +212,21 @@ All notable changes are recorded here. The format follows
   condition). A choice of types that holds `]` in a signature matches no argument, as in
   jsonata-js: `<(s]+n)>` accepted strings. `$number` of a radix literal past the largest
   double fails with `D1001`, as any number that overflows (`"0x"` and 256 `f`s gave `null`).
+- Work that ran past `timeout`, `max_steps` and the cancel token counts against them: a
+  signature matched against many arguments (50,000 `n?` against 300 ran 2.8 s under 500 steps),
+  the JSON of a result that holds an array many times, `$replace` with a regular expression and
+  a replacement of many `$`, `$distinct` of distinct items, `$split` by a string, a predicate
+  that gives many positions, `in`, a range, and what a transform stores and copies. An
+  order-by allocates the keys of its later terms as the comparisons reach them (twenty tied
+  terms over a million items took 512 MB under 100 steps), and a transform removes several
+  fields in one pass. A constant predicate checks `max_array_length` (`[1][$z]` gave twenty
+  items under a limit of ten). `$zip`, `$append`, `$keys`, `$reverse`, `$shuffle`, `$spread`,
+  `$string`, `$encodeUrl`, `$encodeUrlComponent`, `$base64encode`, `$base64decode`,
+  `$uppercase` and `$lowercase` fail with `U1001` before they allocate a result past the size
+  limits, not once it is built. An aggregate of a field reads no item past the steps left (a
+  level that failed to read there gave `U1004` for `U1006`). An audit writes its result within
+  the size limit of the result, and the filters of the nodes it drops add to their parent's,
+  one for each predicate (the root of `[1..12000].([1][false])` held 9,501).
 
 ### Step counts
 
@@ -224,7 +239,11 @@ All notable changes are recorded here. The format follows
   1,024 steps, these among them, costs nothing beyond its node, as before.
 - A walk over arrays and objects spends a step for each 1,024 values it visits, as a regular
   expression does for each 1,024 steps of its backtracking (ADR 0018). Walks of fewer than
-  1,024 values count as before; `$boolean([[1..3000], 0])` takes 10 steps, 8 before.
+  1,024 values count as before; `$boolean([[1..3000], 0])` takes 12 steps, 8 before.
+- The items of a range, of an `a<n>` argument and of a result's JSON, the items `in` compares,
+  the numbers a predicate gives when it gives several, a signature's table, the `$` of a
+  replacement, the items of `$distinct` and the parts of `$split` are such visits:
+  `($x := [[1..3000], 0]; $y := [[1..3000], 0]; $x = $y)` takes 25 steps, 20 before.
 
 ## [0.37.0]
 
