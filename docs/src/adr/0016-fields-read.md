@@ -206,6 +206,11 @@ environment in which it is called, the bindings included. Its `Reads` is the inp
 binding the expression names whole, and the *every binding* flag, which tells the application
 to keep all its bindings.
 
+A transform whose pattern, update or delete assigns a variable, outside a lambda or a block of
+its own, gives up on the input and the bindings named in the same way (amendment of 0.38): the
+assignment runs in the frame of the transform's definition, where code after any of its calls
+sees it, and the analysis does not place those calls.
+
 ### 8. The API
 
 - **Rust:** a module `jlens_core::reads` with `Read` and `Reads`; `Expression::reads()`, and

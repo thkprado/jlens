@@ -61,7 +61,7 @@ use crate::ast::{
     Ast, FallbackOp, LambdaDef, Node, NodeId, NodeKind, Span, Stage, TemplatePart, TransformDef,
 };
 use crate::functions::{self, Native};
-use crate::signature::Signature;
+use crate::signature::{Repeat, Signature};
 use crate::{Bindings, Document};
 
 /// The most field names a [`Read`] nests. The analysis reads a value whole at this depth, and
@@ -408,7 +408,8 @@ struct Scope {
 struct Var {
     /// The union of the places of every value assigned to the variable.
     places: Places,
-    /// When the variable was first assigned, on the clock of [`Analysis::seq`].
+    /// When the variable was first assigned, or surely assigned once it is `sure`, on the clock
+    /// of [`Analysis::seq`].
     seq: usize,
     /// Whether an assignment surely runs. A variable assigned only in a branch may still name
     /// what an outer scope or a binding holds.
@@ -463,6 +464,10 @@ struct Analysis<'n> {
     /// A function that takes its context when an argument is missing (a lambda with `-` in its
     /// signature, or such a built-in) may be called through a variable.
     context_functions: bool,
+    /// The call about to be analysed is the thunk of a tail call: the trampoline applies its
+    /// function with the context of the lambda's call, which a function reading its context
+    /// reads (0.38 #30).
+    tail: bool,
     /// See [`Variables::builtins`]. A field counts too: `name()` looks up a variable `name`.
     builtins: BTreeSet<&'static str>,
     /// How many nodes around the one being analysed, within its scope, may leave it out: all
@@ -612,6 +617,7 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
         calls: Vec::new(),
         escaped: false,
         context_functions: false,
+        tail: false,
         builtins: BTreeSet::new(),
         conditional: 0,
         sites,
@@ -682,12 +688,12 @@ impl<'n> Analysis<'n> {
         let scope = self.new_scope(deferred.scope);
         match deferred.body {
             Body::Lambda(def) => {
-                if def
-                    .signature
-                    .as_ref()
-                    .is_some_and(|s| s.params.iter().any(|p| p.context))
-                {
+                if def.signature.as_ref().is_some_and(takes_context) {
                     self.context_functions = true;
+                    // A higher-order built-in calls it with the context of its definition,
+                    // which its context parameter may take.
+                    self.site = def.body.span;
+                    self.use_whole(&deferred.context);
                 }
                 let seq = self.next_seq();
                 // An argument is used whole where the function is called; here it is an object
@@ -883,7 +889,11 @@ impl<'n> Analysis<'n> {
         let var = self.scopes[scope].vars.remove(name);
         let var = match var {
             Some(mut var) => {
-                var.sure |= sure;
+                // Sure from this assignment on, when the ones before may not have run.
+                if sure && !var.sure {
+                    var.seq = seq;
+                    var.sure = true;
+                }
                 self.join(&mut var.places, places);
                 var
             }
@@ -1044,8 +1054,10 @@ impl<'n> Analysis<'n> {
                 value
             }
             NodeKind::Bind { lhs, rhs } => {
-                // A function assigned as it is defined sees its own variable.
-                let early = matches!(&rhs.kind, NodeKind::Lambda(def) if !def.thunk);
+                // A function assigned as it is defined sees its own variable; with a predicate
+                // or a group, which may call it, it is assigned once they have run.
+                let early =
+                    matches!(&rhs.kind, NodeKind::Lambda(def) if !def.thunk) && is_plain(rhs);
                 let mut seq = self.next_seq();
                 let value = self.eval(rhs, context, scope);
                 if !early {
@@ -1058,8 +1070,9 @@ impl<'n> Analysis<'n> {
                 value
             }
             NodeKind::Function { procedure, args } => {
+                let tail = std::mem::take(&mut self.tail);
                 let args = args.iter().map(Arg::Node).collect();
-                self.call(procedure, args, context, scope)
+                self.call(procedure, args, context, scope, tail)
             }
             NodeKind::Partial { procedure, args } => {
                 self.step_variable(procedure, context, scope);
@@ -1072,12 +1085,27 @@ impl<'n> Analysis<'n> {
             NodeKind::Variable { name } => self.variable(name, context, scope),
             // A tail call, evaluated where it stands. A call with a predicate or a group-by is not
             // one (`tail_call_optimize`), so the trampoline runs what the node says.
-            NodeKind::Lambda(def) if def.thunk => self.eval(&def.body, context, scope),
+            // Its body, always a call, reads its arguments with this context, and its function
+            // the context of the lambda's call.
+            NodeKind::Lambda(def) if def.thunk => {
+                self.tail = true;
+                self.eval(&def.body, context, scope)
+            }
             NodeKind::Lambda(def) => {
                 self.defer(Body::Lambda(def), context, scope);
                 Vec::new()
             }
             NodeKind::Transform(def) => {
+                // Its pattern, update and delete run in the frame of its definition, where
+                // the variables they bind are seen once it has been called: the analysis does
+                // not follow them there (0.38 #30).
+                if [Some(&def.pattern), Some(&def.update), def.delete.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(binds_in_frame)
+                {
+                    self.everything = true;
+                }
                 self.defer(Body::Transform(def), &[], scope);
                 Vec::new()
             }
@@ -1256,11 +1284,15 @@ impl<'n> Analysis<'n> {
         if let NodeKind::Function { procedure, args } = &rhs.kind {
             let mut all = vec![Arg::Value(value)];
             all.extend(args.iter().map(Arg::Node));
-            return self.call(procedure, all, context, scope);
+            return self.call(procedure, all, context, scope, false);
         }
-        // `x ~> $f` applies `$f` without a context.
+        // `x ~> $f` applies `$f` without a context, or composes it after a function `x`, and
+        // the composition, called through a variable, gives `$f` the context of the call.
         if let Some(native) = self.builtin(rhs, scope) {
-            return self.native(native, vec![Arg::Value(value)], &[], scope);
+            if has_context_param(native) && may_give_function(lhs) {
+                self.context_functions = true;
+            }
+            return self.native(native, vec![Arg::Value(value)], &[], scope, false);
         }
         let function = self.eval(rhs, context, scope);
         self.use_whole(&function);
@@ -1275,9 +1307,10 @@ impl<'n> Analysis<'n> {
         args: Vec<Arg<'n>>,
         context: &[Place],
         scope: usize,
+        tail: bool,
     ) -> Places {
         if let Some(native) = self.builtin(procedure, scope) {
-            return self.native(native, args, context, scope);
+            return self.native(native, args, context, scope, tail);
         }
         self.step_variable(procedure, context, scope);
         let function = self.eval(procedure, context, scope);
@@ -1286,7 +1319,9 @@ impl<'n> Analysis<'n> {
         let mut reads_context = false;
         for name in function.iter().filter_map(Place::binding) {
             match self.marked.get(name) {
-                Some(Some(signature)) => self.signature_context(signature, args.len(), context),
+                Some(Some(signature)) => {
+                    self.signature_context(signature, args.len(), context, tail)
+                }
                 Some(None) => {}
                 None => reads_context = true,
             }
@@ -1298,7 +1333,7 @@ impl<'n> Analysis<'n> {
                 && self.marked.contains_key(name.as_str())
                 && !self.lookup(name, scope).1);
         if reads_context {
-            self.use_whole(context);
+            self.read_context(context, true, tail);
         } else if !direct {
             self.calls.push((procedure.span, context.to_vec()));
         }
@@ -1334,12 +1369,17 @@ impl<'n> Analysis<'n> {
         args: Vec<Arg<'n>>,
         context: &[Place],
         scope: usize,
+        tail: bool,
     ) -> Places {
-        self.native_context(native, args.len(), context);
+        if let Some(signature) = &native.signature {
+            self.signature_context(signature, args.len(), context, tail);
+        }
         let name = native.name;
         if let [array, Arg::Node(function), rest @ ..] = args.as_slice()
             && matches!(name, "map" | "filter" | "single" | "sort" | "reduce")
             && let Some(def) = inline_lambda(function)
+            // A context parameter moves the arguments where the signature places them.
+            && !def.signature.as_ref().is_some_and(takes_context)
         {
             return self.higher_order(name, array, def, rest, context, scope);
         }
@@ -1397,28 +1437,40 @@ impl<'n> Analysis<'n> {
         }
     }
 
-    fn native_context(&mut self, native: &Native, count: usize, context: &[Place]) {
-        if let Some(signature) = &native.signature {
-            self.signature_context(signature, count, context);
+    /// A function reads the context of its call, whole or as a scalar; for the thunk of a tail
+    /// call, the context of the lambda's call, which may be that of any call of a function.
+    fn read_context(&mut self, context: &[Place], whole: bool, tail: bool) {
+        if tail {
+            self.context_functions = true;
+        } else if whole {
+            self.use_whole(context);
+        } else {
+            self.need(context);
         }
     }
 
     /// A function whose first parameter takes the context (`-`) reads it when the arguments
     /// can leave that parameter empty: whole if it accepts objects or arrays, else as a scalar,
     /// which a cut keeps. A later parameter that takes it reads it whole.
-    fn signature_context(&mut self, signature: &Signature, count: usize, context: &[Place]) {
+    fn signature_context(
+        &mut self,
+        signature: &Signature,
+        count: usize,
+        context: &[Place],
+        tail: bool,
+    ) {
         let Some((first, rest)) = signature.params.split_first() else {
             return;
         };
         if rest.iter().any(|param| param.context) {
-            self.use_whole(context);
+            self.read_context(context, true, tail);
             return;
         }
         let Some(pattern) = first.context_pattern.as_deref().filter(|_| first.context) else {
             return;
         };
         let (min, max) = rest.iter().fold((0, Some(0)), |(min, max), param| {
-            let (low, high) = repetition(&param.pattern);
+            let (low, high) = repetition(param.repeat());
             (min + low, max.zip(high).map(|(m, h)| m + h))
         });
         let fits = max.is_none_or(|max| count <= max);
@@ -1431,11 +1483,7 @@ impl<'n> Analysis<'n> {
             fits
         };
         if skipped {
-            if pattern.contains(['a', 'o']) {
-                self.use_whole(context);
-            } else {
-                self.need(context);
-            }
+            self.read_context(context, pattern.contains(['a', 'o']), tail);
         }
     }
 
@@ -1570,15 +1618,47 @@ fn takes_context(signature: &Signature) -> bool {
     signature.params.iter().any(|p| p.context)
 }
 
-/// How many arguments a parameter pattern takes: `?` none or one, `+` one or more.
-fn repetition(pattern: &str) -> (usize, Option<usize>) {
-    if pattern.ends_with('?') {
-        (0, Some(1))
-    } else if pattern.ends_with('+') {
-        (1, None)
-    } else {
-        (1, Some(1))
+/// How many arguments a parameter takes, as the signature reads its pattern (`n+?` is one or
+/// more).
+fn repetition(repeat: Repeat) -> (usize, Option<usize>) {
+    match repeat {
+        Repeat::One => (1, Some(1)),
+        Repeat::Optional => (0, Some(1)),
+        Repeat::OneOrMore => (1, None),
     }
+}
+
+/// Whether a node may give a function, which `~>` composes: not a literal other than a regex,
+/// nor what an operator or an object constructor gives.
+fn may_give_function(node: &Node) -> bool {
+    !matches!(
+        node.kind,
+        NodeKind::String { .. }
+            | NodeKind::Number { .. }
+            | NodeKind::Bool { .. }
+            | NodeKind::Null
+            | NodeKind::Binary { .. }
+            | NodeKind::Negate { .. }
+            | NodeKind::Template { .. }
+            | NodeKind::Object { .. }
+    )
+}
+
+/// Whether evaluating a node binds a variable in the frame it is evaluated in: not in a
+/// lambda's body or in a block with a frame of its own, whose predicates and group still run
+/// there.
+fn binds_in_frame(node: &Node) -> bool {
+    crate::stack::grow(|| {
+        let mut binds = matches!(node.kind, NodeKind::Bind { .. });
+        let mut visit = |child: &Node| binds = binds || binds_in_frame(child);
+        match node.kind {
+            NodeKind::Lambda(_) | NodeKind::Block { frame: true, .. } => {
+                node.for_each_attr_child(&mut visit)
+            }
+            _ => node.for_each_child(&mut visit),
+        }
+        binds
+    })
 }
 
 #[cfg(test)]

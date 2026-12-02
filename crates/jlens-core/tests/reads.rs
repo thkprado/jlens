@@ -235,6 +235,100 @@ fn cases_past_the_suite_give_their_result_on_the_fields_they_read() {
     }
 }
 
+/// The analysis of 0.38 #30: each expression gives its result on the input cut by its reads,
+/// against the bindings they were analysed with.
+#[test]
+fn reads_follow_what_jsonata_js_reads_fourth_pass() {
+    use jlens_core::HostFunction;
+    // A host function that gives the field `secret` of its context, or of its first argument.
+    let secret = |args: &[Option<Value>], call: &jlens_core::HostCall<'_>| {
+        let from = args.first().cloned().flatten().or_else(|| call.input());
+        Ok(from.and_then(|value| value.get("secret").cloned()))
+    };
+    let bindings = Bindings::new()
+        .function("host", HostFunction::new(0, secret))
+        .function(
+            "marked",
+            HostFunction::with_signature("<o-n+?:o>", secret)
+                .unwrap()
+                .without_input(),
+        );
+    let a_b = r#"{"a": {"secret": 1}, "b": {"secret": 2}}"#;
+    let cases = [
+        // A transform binds in the block that holds it, as jsonata-js does.
+        (
+            r#"($x := a; {} ~> |$|{"k": $exists($x := $$.b)}|; $x.secret)"#,
+            a_b,
+        ),
+        (
+            r#"($t := |$|{"k": $exists($count := function($v) { $v.secret })}|; {} ~> $t; $count(a))"#,
+            a_b,
+        ),
+        // A built-in composed after a function reads the context of the call.
+        ("($fn := $type ~> $lookup; $fn(1))", r#"{"number": 42}"#),
+        (
+            "($fn := function($x) { $x } ~> $lookup; a.$fn('secret'))",
+            a_b,
+        ),
+        // The thunk of a tail call calls with the context of the lambda's call.
+        (
+            "($f := (1).(function() { $lookup('secret') }); b.$f())",
+            a_b,
+        ),
+        ("($f := (1).(function() { $host() }); b.$f())", a_b),
+        // A signature with a context parameter places the arguments of a higher-order call.
+        (
+            "$map(items, function($ctx, $v)<l-on:n>{ $v.secret })",
+            r#"{"items": [{"secret": 42}]}"#,
+        ),
+        (
+            "$count($filter(items, function($ctx, $v)<l-on:b>{ $v.secret = 42 }))",
+            r#"{"items": [{"secret": 42}, {"secret": 1}]}"#,
+        ),
+        (
+            "(function() { $map([10], function($ctx)<o-n:n>{ $ctx.secret }) })()",
+            r#"{"secret": 42}"#,
+        ),
+        // A variable assigned for sure after a conditional assignment is sure from then only.
+        (
+            "($x := a; (false ? $x := b : 0; $f := function() { $x.secret }; $r := $f(); $x := {}; $r))",
+            a_b,
+        ),
+        // A lambda with a predicate or a group is bound once they have run.
+        (
+            "($f := a; ($f := function() { $f.secret }[$r := $()]; $r))",
+            a_b,
+        ),
+        (
+            r#"($f := a; ($f := function() { $f.secret }{"k": $()}; $f.k))"#,
+            a_b,
+        ),
+        // `n+?` repeats one or more times: the context goes to the first parameter.
+        ("b.$marked(1, 2)", a_b),
+    ];
+    let mut failures = Vec::new();
+    for (source, input) in cases {
+        let expr = Expression::compile(source).unwrap();
+        let input: Value = serde_json::from_str(input).unwrap();
+        let whole = expr.evaluate(Some(&input), &bindings).unwrap();
+        assert!(whole.is_some(), "{source}");
+        let read = expr.reads_with(&bindings).input().cloned();
+        let cut = match &read {
+            Some(read) => Document::parse_cut(&input.to_string(), read).unwrap(),
+            None => Document::undefined(),
+        };
+        let cut = expr
+            .evaluate_document(&cut, &bindings, &Options::default())
+            .unwrap();
+        if cut != whole {
+            failures.push(format!(
+                "{source}: {whole:?} whole, {cut:?} cut by {read:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `T1007` names a binding, which the reads keep (it gave `T1008` once bindings were cut).
 #[test]
 fn a_partial_application_of_no_function_names_its_binding_when_cut() {
