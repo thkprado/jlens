@@ -537,7 +537,9 @@ fn dropped_quirk(expr: &str) -> bool {
                 }
                 _ => false,
             },
-            NodeKind::Lambda(def) => tail_processed(&def.body, false),
+            NodeKind::Lambda(def) => {
+                tail_processed(&def.body, false) || tail_fallback_call(&def.body)
+            }
             NodeKind::Fallback { lhs, .. } => {
                 let mut bound = Vec::new();
                 bound_names(lhs, &mut bound);
@@ -607,6 +609,37 @@ fn tail_processed(node: &Node, processed: bool) -> bool {
             tail_processed(lhs, processed) || tail_processed(rhs, processed)
         }
         NodeKind::Block { exprs, .. } => exprs.last().is_some_and(|e| tail_processed(e, processed)),
+        _ => false,
+    }
+}
+
+/// Whether a `??` or `?:` in tail position of `node`, a lambda's body, has a call in tail
+/// position of its left side. jsonata-js evaluates that side twice, the second time as a tail
+/// call, whose built-in that takes the context gets null when a built-in calls the lambda back:
+/// on an object, `$map('x', function($e){ $boolean() ?? 1 })` is `false` there, `true` in jlens,
+/// which evaluates that side once, as `$boolean()` alone is outside a lambda.
+fn tail_fallback_call(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Condition {
+            then, otherwise, ..
+        } => tail_fallback_call(then) || otherwise.as_deref().is_some_and(tail_fallback_call),
+        NodeKind::Fallback { lhs, rhs, .. } => {
+            tail_call(lhs) || tail_fallback_call(lhs) || tail_fallback_call(rhs)
+        }
+        NodeKind::Block { exprs, .. } => exprs.last().is_some_and(tail_fallback_call),
+        _ => false,
+    }
+}
+
+/// Whether `node` is a call, or ends in one through a block, a condition, `??` or `?:`.
+fn tail_call(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Function { .. } => true,
+        NodeKind::Condition {
+            then, otherwise, ..
+        } => tail_call(then) || otherwise.as_deref().is_some_and(tail_call),
+        NodeKind::Fallback { lhs, rhs, .. } => tail_call(lhs) || tail_call(rhs),
+        NodeKind::Block { exprs, .. } => exprs.last().is_some_and(tail_call),
         _ => false,
     }
 }
@@ -1152,6 +1185,28 @@ mod tests {
             "function($x){ ($append($x, 2)[0]){'k': $} }",
             "function($x){ ($append($x, 2); 1)[0] }",
             "($append($x, 2))[0]",
+        ] {
+            assert!(!dropped_quirk(kept), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_call_left_of_a_tail_default_is_a_dropped_quirk() {
+        for dropped in [
+            "function($e){ $boolean() ?? 1 }",
+            "function($e){ $boolean() ?: 1 }",
+            "function($e){ ($y := $z; ($boolean() ?? $floor($[0]))) }",
+            "function($e){ $e ? 0 : ($e ? $string() : 1) ?? 2 }",
+            "function($e){ 0 ?? ($string() ?: 1) }",
+        ] {
+            assert!(dropped_quirk(dropped), "{dropped}");
+        }
+        for kept in [
+            "$boolean() ?? 1",
+            "function($e){ 1 ?? $boolean() }",
+            "function($e){ ($boolean() ?? 1; 2) }",
+            "function($e){ [$boolean() ?? 1] }",
+            "function($e){ $e.($boolean() ?? 1) }",
         ] {
             assert!(!dropped_quirk(kept), "{kept}");
         }
