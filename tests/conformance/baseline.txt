@@ -1079,6 +1079,10 @@ function-spread/case000
 function-spread/case001
 function-spread/case002
 function-spread/case003
+function-spread/case004
+function-spread/case005
+function-spread/case006
+function-spread/case007
 function-sqrt/case000
 function-sqrt/case001
 function-sqrt/case002

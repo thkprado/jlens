@@ -489,3 +489,33 @@ smaller. Three items moved to 0.38: a result kept as a `Document`, ADR 0015 and 
 block's predicate. The release's check on x86_64 found nothing to change. How it was measured is
 in [`docs/notes/perf-0.37.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.37.md).
 ([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0370))
+
+## 0.38
+
+*The outside reviews' fixes.* The applications in Java adopting jlens evaluate it with 0.37's
+features and this plan's fixes, so it took what four outside reviews of the code found, of
+`285e0b7`, `13dfd9c`, `62d38dc` and `7dde824`, each claim checked before it was listed and each
+fix a test that failed first; the items that wait for the adoption's reports moved to 0.39. The
+core no longer overflows the stack dropping a long chain of closures or a deep audit, matches a
+signature in polynomial time where twenty `n+` against forty arguments backtracked for hours, and
+walks a value that holds the same arrays many times within the timeout, the step limit and the
+size limits, which it checks before it allocates; the work of signatures, ranges, `in`, `$split`
+and transforms counts against them. A binding in a block's predicate binds in the block, and
+small differences from jsonata-js were closed (`$max` of NaN, `$number` of a radix literal past
+2^64, `$toMillis` past 24:00). `jlens-regress` 0.35.3 runs no `unsafe` code, counts the steps of
+a loop of one character and of a backreference, so that a match stops within its timeout, and
+compiles a pattern in time linear in its length; the parser bugs it shares with `regress` were
+not reported there. The JSON Schema reader reads the branches of `anyOf`, a tuple's items, `then`
+and `else` and the keywords beside a `$ref` as one branch or another, where it merged them into
+false warnings; the language service, the server and the VS Code grammar read regular
+expressions, templates and the names `and`, `or` and `in` as the parser does. The WebAssembly,
+Python and Java packages and the C API hold up under hostile values: getters and proxies that
+throw, lone surrogates, a `size()` that throws, a `__del__` that evaluates. jsonata-js 2.3.1,
+published as the plan closed, applies a predicate on a tail call as jlens did since #17 (pull
+request #885); jlens passes its suite but for the two documented differences, and 0.39 makes it
+the reference. Natively, every benchmark is within 3% of 0.37.0 but the shortest, where emptying
+the root frame costs a few nanoseconds and saves 30 to any evaluation that calls a built-in;
+WebAssembly leaves 0.39 a lead (`group-by` 5% slower against a `Document`), and the x86_64 check
+three more. How it was measured is in
+[`docs/notes/perf-0.38.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.38.md).
+([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0380))

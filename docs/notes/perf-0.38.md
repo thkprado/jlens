@@ -2,7 +2,9 @@
 
 How the measurements of roadmap 0.38 were made: methods, traps and intermediate numbers that the
 [performance page](../src/architecture/performance.md) leaves out. The item numbers are those of
-the plan in [the roadmap](../src/architecture/roadmap.md).
+the plan, whose table the tag keeps in
+[the roadmap](https://github.com/thkprado/jlens/blob/v0.38.0/docs/src/architecture/roadmap.md#038-the-outside-reviews-fixes);
+[the roadmap's history](../src/architecture/roadmap-history.md#038) sums it up.
 
 ## #4 and #14: signatures, drops of functions and frames
 

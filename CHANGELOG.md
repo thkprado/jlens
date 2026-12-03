@@ -6,6 +6,21 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.38.0]
+
+The outside reviews' fixes. Four outside reviews of the code found where input could still
+overflow the stack, run past the limits an application sets or give a wrong result, and each
+case was fixed with a test that failed first: chains of closures and deep audits dropped without
+recursion, signatures matched in polynomial time, values that hold the same arrays many times
+walked within the timeout and the step limit, sizes checked before a result is allocated.
+`jlens-regress` 0.35.3 runs no `unsafe` code, counts the steps of its loops and backreferences,
+and compiles a pattern in time linear in its length. The JSON Schema reader reads `anyOf`,
+tuples, `then` and `else` and keywords beside a `$ref` as one branch or another; the language
+service and the VS Code extension read the language as the parser does; the WebAssembly,
+Python and Java packages and the C API hold up under hostile values. A predicate on a tail call
+is applied as in jsonata-js 2.3.1, whose suite jlens passes but for two documented differences.
+Every benchmark is within 3% of 0.37.0 natively, but the shortest cases.
+
 ### Added
 
 - `signature::match_arguments` matches arguments against a signature's parameters as the
@@ -73,10 +88,11 @@ All notable changes are recorded here. The format follows
 - An order-by keeps the keys of a term once a comparison reaches it: a thousand terms over a
   hundred thousand items took gigabytes up front.
 - A predicate, a group-by or `[]` on a block or a condition that ends in a call, in tail
-  position of a lambda, and `[]` on such a call, are applied, as jsonata-js's main does since
-  pull request #885, ahead of its release: `function($x){ ($append($x, 2))[0] }` gave the whole
-  array, as jsonata-js 2.3.0 does. The suite comes from its main at `b0c5b68`, with #885's
-  cases and #886's, which jlens already passed.
+  position of a lambda, and `[]` on such a call, are applied, as jsonata-js 2.3.1 does (pull
+  request #885): `function($x){ ($append($x, 2))[0] }` gave the whole array, as jsonata-js 2.3.0
+  does. The suite comes from jsonata-js 2.3.1, with the cases of #885, #886 and #887 (`$spread`
+  returns a function unchanged, GHSA-hq59-fr42-mc8m), which jlens already passed; jlens passes
+  1,985 of its 1,987 cases.
 
 - A chain of closures or partial applications built by a tail-recursive function
   (`$f($n - 1, function() { $g() })`, `$pad(?, $acc)`) no longer overflows the stack when it is
@@ -2386,7 +2402,8 @@ The first release.
   crates, WebAssembly, auditing and schemas, plus the architecture, performance and decision
   records.
 
-[Unreleased]: https://github.com/thkprado/jlens/compare/v0.37.0...HEAD
+[Unreleased]: https://github.com/thkprado/jlens/compare/v0.38.0...HEAD
+[0.38.0]: https://github.com/thkprado/jlens/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/thkprado/jlens/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/thkprado/jlens/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/thkprado/jlens/compare/v0.34.0...v0.35.0
