@@ -351,6 +351,79 @@ The C API's and the CLI's changes are off the evaluation's path, as are Python's
 surrogate only) and Wasm's (one helper call per array read). Logs: M1
 `~/workspaces/logs/m038-33-ab.log` and `m038-33b-ab.log`. x86_64 is in #19.
 
+## #18: the release measured
+
+Measured on 2026-12-02 on the M1 at `78aa491` against v0.37.0. Thermal pressure nominal at each
+step; Rust 1.100.1, Node.js 24.23.0 (24.22.3 for 0.37), OpenJDK 25.0.5.1, Python 3.14.10. New
+version since 0.37: `jsonatapy` 2.3.0 (a wheel now, no build from source); jsonata-js 2.3.0,
+jsonata2js 0.1.2, `jsonata2py` 0.1.3, jsonata-python 0.7.2, jsonata-java 0.9.11 and
+jsonata-jvm-compiler 1.0.7 have not changed, and ran once for the row #16 added, `max and min`.
+Scripts and logs: M1 `~/workspaces/logs/038-18/` (`m038-18.sh run`, 2 h 25 min unattended;
+`m038-18b.sh` for the aligned runs and the bisect, `m038-18t.sh` for criterion's `transform`).
+
+- **Natively**, `cargo xtask ab v0.37.0 HEAD`, 10 rounds, twice in each mode: every case within
+  ±3.1% but the shortest. `path` +1.7 and +2.5% (`evaluate`), +7.1% in both (`document`, 99 →
+  106 ns), +3.9 and +4.2% (`source`); the index into 10,000 items +2.3 to +3.7%, the index in a
+  variable up to +3.1%. Faster: `names over items` −2.8 and −2.9% and `group-by` −2.4 and −2.5%
+  against a `Document`, `regex` −0.4 to −2.4%. Built aligned (the plain programs moved aside),
+  `path` +7.0% (`document`) and +3.3% (`evaluate`), `index in a variable` +4.7% and +2.5%: not
+  the layout.
+- **The bisect of `path`**, aligned, `document`, 10 rounds, v0.37.0 against eleven commits of the
+  plan: +1.0% at #4's `f17f03f`, +6.0% at #21's `45e42e5`, then +5.0 to +8.0% at every later
+  commit (`ecab5f3`, `f6333f1`, `bbfa0a1`, `1a80664`, `b439dc7`, `bd08224`, `b0d012e`, `4100d04`,
+  `5d75c4d`). It is #21's trade, measured there (+4.0 to +5.0%, the test that empties the root
+  frame, 4 ns, for the 30 ns that every evaluation calling a built-in saves); the step's spread
+  is the timer's at 100 ns. Left as it is.
+- **Python**, `python.py ab`, two comparisons of five rounds: `regex` against a `Document` −4.2%
+  in both, marked; every other case within ±3.2% (`index in a variable` against a `Document`
+  −3.2% and −2.5%).
+- **WebAssembly**, `compare.mjs --pkg --engines jsonata-js`, four processes of each build
+  alternated: against a `Document`, `group-by` +4.9% (54.7 → 57.3 µs, every run of 0.38 above
+  every run of 0.37.0) and `max and min` +4.4% (22.9 → 23.9 µs), `tuples` +3.3%; `regex` with
+  `evaluate` −4.3% (118 → 113 µs), `number formatting` against a `Document` −4.8%; the index
+  cases +0.1 µs, the table's resolution; every other case within ±3%. Natively these cases are
+  level or faster, so not looked into further; a candidate for 0.39. jsonata-js 2.3.0, the
+  control, within ±1.6% between the two sides.
+- **Java**, `cargo xtask java-compare ab`, every part, five rounds, once: marked faster, `regex`
+  against a `Document` −5.0% and `recursion` from JSON text −5.8%; marked slower, the shortest:
+  `$` over Java objects +8.3% (1,000 items) and +9.8% (100,000), 0.52 → 0.56 µs, and
+  `items[0].name` against a `Document` +5.6% (346 → 365 ns), at least the native fixed cost
+  above; not looked into further. Every other case within ±5%; the threads −0.5 to −2.5%.
+- **The tables.** Natively, `bench-table`, three copies within 3.0% (`strings`): `transform` with
+  `evaluate` read 223, 224 and 227 µs, where 0.37's table read 189 µs and `ab` level (+0.3 to
+  +0.9%). criterion's `evaluate` alone on that case, one build after the other, twice: 0.37.0
+  186.2 and 184.8 µs, HEAD 186.7 and 186.6 µs. The table takes 187 µs: the whole run, not the
+  code, made it slower (each copy runs every group before it). Python: three runs of jlens and
+  `jsonatapy`, one of the rest; jsonata-python within 2.1% of 0.37's column. `jsonatapy` 2.3.0
+  within 6% of 2.2.17 but number formatting (+9%, +11% converted once); `python.py limits` gives
+  2.2.17's answers. Java: two JVMs, the faster of each time; jsonata-java within 4% of its 0.37
+  column but `distinct items` (22 → 23 µs, two digits), `path` (8.3 → 7.7 µs) and the index into
+  10,000 items (151 → 138 µs).
+  jsonata-jvm-compiler's `index in a variable` read 34.7 µs in both JVMs, where its column, kept
+  from 0.34, reads 6.8 µs: the version has not changed, so the column stays.
+- **The regular expression engine**, aligned, three runs without an interrupt and two with: the
+  first run with one read `literal` 8.3 µs, the second 5.1 µs (the faster kept, as in 0.37); the
+  medians within 2% of 0.37's table but `literal` (5.3 → 5.0 µs); the interrupt 3.2% over the 17
+  cases (geometric mean) where it was 2.8%, `lookahead` 425 → 436 µs and `lookbehind` +11.8%.
+
+**The checks**, on the Ryzen, on `78aa491`: `cargo xtask differential --cases 20000` (seed
+1796256531864610300) and `regex-differential --cases 20000` (seed 1796256589156448700), no
+difference; the robustness properties with `PROPTEST_CASES=100000` (82 in four crates) and the
+schema's `recursive`, `references` and `keywords` (33), all pass. The fuzz workflow on `5d75c4d`
+(run 47000819920), every target green. A first differential run found one difference (seed
+1796256291050604500), a call left of `??` in tail position of a lambda: jsonata-js evaluates that
+side twice, the second as a tail call; a rule of `differential.rs` and an example in
+`compatibility.md` (`78aa491`).
+
+**The sizes**, on the final code. The module, built on the Ryzen with `cargo xtask wasm`
+(`gzip -9` and brotli by Python's modules): 1,923,912 bytes, 714.0 KiB gzipped (673.8 KiB for
+0.37.0's published module, +6.0%), 526.7 KiB with brotli at quality 11 (496.2, +6.1%), 605 KiB
+at quality 5; `jlens.global.js` 1,022 KiB gzipped (973.8, +5.0%), 722.7 KiB with brotli;
+`jlens.js` 9.2 KiB gzipped; the npm package unpacks to 4.7 MB (4.4). `cargo xtask wasm` prints
+716 KiB, 4 KiB under the 720 KiB budget. The WebAssembly guide's tables have these numbers. The
+JAR of the seven targets, from CI's `java-jar` artifact of `5d75c4d` (run 46999772505):
+12,341,127 bytes against 11,865,130 for 0.37.0 on Maven Central (+4.0%).
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
@@ -359,4 +432,4 @@ gave 678 KiB, #4's 08e3036 681.8 KiB (+3 KiB: the argument matcher of signatures
 group-by, `*`, `$zip` and ranges), f17f03f and #21's 45e42e5 within 100 bytes of it. The growth is
 the plan's code, not a new dependency, and 0.38 #5-#12 add more limits of the same kind: the budget
 is now 720 KiB, the same headroom the raises of 0.34 and 0.36 left. #5's walks brought it to
-684 KiB (built locally). #31's code brought it to 703 KiB.
+684 KiB (built locally). #31's code brought it to 703 KiB. The final code, 716 KiB (#18).
