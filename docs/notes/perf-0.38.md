@@ -424,6 +424,90 @@ at quality 5; `jlens.global.js` 1,022 KiB gzipped (973.8, +5.0%), 722.7 KiB with
 JAR of the seven targets, from CI's `java-jar` artifact of `5d75c4d` (run 46999772505):
 12,341,127 bytes against 11,865,130 for 0.37.0 on Maven Central (+4.0%).
 
+## #19: the release's x86_64 check, on the Ryzen
+
+The plan changed the evaluation (#4, #5, #14, #21, #23, #31) and the C API's Java side (#33)
+measuring them on the M1 alone, so on 2026-12-03 the Ryzen 7 3700X, left idle, compared `ea54243`
+with 0.37.0: natively under Windows (`cargo xtask ab v0.37.0 HEAD`, 10 rounds, twice in each
+mode, then twice aligned in `document` and `evaluate` mode), in Python under Linux in WSL (Python
+3.14.8, `python.py ab`, five rounds, twice, the second with 400 bytes added to the environment)
+and in Java under Windows (`java-compare ab`, `documents` and `cases`, five rounds). In three of
+the four `evaluate` runs a busy stretch moved B's or A's medians by 8 to 38% where the fastest
+rounds stayed level; those runs are read by their fastest rounds.
+
+- **Natively**, faster: `filter + aggregate` −3.5 to −5.2% in five of the six runs (−1.7% in the
+  fastest rounds of the disturbed one; −5.0 and −5.5% aligned), `recursion` −2.3 to −3.0% in
+  every mode, the shipping rule −2.7 and −2.8% with `evaluate`. Slower, the shortest cases: `path` +4.8 and +5.3% against a `Document` (228 →
+  240 ns), +2.1 to +4.2% in the other modes' fastest rounds; the index into 10,000 items +1.3 to
+  +3.8% and the index in a variable up to +3.5%. Against a `Document` only, `names over items`
+  +5.8 and +4.8% (fastest −0.2 and +2.8%) and `distinct items` +5.2 and +5.0%. No other case
+  past ±3.5% in both runs of a mode, in medians or fastest rounds, but `strings` against a
+  `Document`, −14% in its medians (0.37.0 bimodal: its fastest round 76.3 µs, its median 89.3;
+  −1.3 and −2.0% fastest). The regex engine's items (#10, #24, #32): `regex` and `regex over a
+  long text` level in every mode, within ±1.0% in the medians (+2.4% in a fastest round) but
+  `regex` from a `Source` in the second run, −15%, a slow stretch of 0.37.0's (fastest +1.4%).
+- **Built aligned** (the flags of [the performance page](../src/architecture/performance.md)):
+  `names over items` −1.5% in both runs, so its +5% was the layout; the rest stays. Against a
+  `Document`, `path` +9.5 and +10.0% (222 → 243 ns), the index into 10,000 items +4.1 and +3.4%,
+  the index in a variable +4.5 and +5.2%, `distinct items` +4.2 and +4.3%; with `evaluate`,
+  `path` +4.6% in both fastest rounds (565 → 591 ns), the index cases +3.1 to +5.4%, `distinct
+  items` −0.1 and −1.2%.
+- **The bisect**, aligned, `document`, 10 rounds, v0.37.0 against fourteen commits of the plan,
+  the four cases:
+
+  | Commit | `path` | index into 10,000 | index in a variable | `distinct items` |
+  |---|---:|---:|---:|---:|
+  | `29a5e81` (#14) | +1.8% | +1.7% | +2.2% | +0.6% |
+  | `f17f03f` (#4) | +4.5% | −0.7% | +0.2% | +0.2% |
+  | `45e42e5` (#21) | +5.9% | −1.3% | +0.8% | +0.5% |
+  | `5c42465` (#5) | +7.7% | +0.0% | +1.5% | +8.8% |
+  | `ecab5f3` (#5) | +6.4% | −0.1% | +0.2% | +4.8% |
+  | `f6333f1` (#22) | +5.9% | −0.7% | +0.4% | +4.7% |
+  | `c3d76b8` (#15) | +5.5% | −1.3% | +0.9% | +4.8% |
+  | `6a48c1c` (#16) | +6.8% | −1.5% | −0.8% | +3.5% |
+  | `a5ef72f` (#23) | +9.4% | +1.7% | +2.9% | +4.4% |
+  | `b439dc7` (#23) | +7.7% | +4.8% | +3.5% | +5.5% |
+  | `bd08224` (#30) | +7.7% | +4.9% | +4.5% | +3.6% |
+  | `c12c00d` (#31) | +7.2% | +2.4% | +8.5% | +3.7% |
+  | `b0d012e` (#31) | +7.7% | +3.5% | +5.5% | +4.8% |
+  | `7c472ec` (#17) | +10.4% | +2.9% | +2.5% | +5.0% |
+
+  `path`'s 21 ns are steps of 3 to 6 ns: #14, #4, #21 (the trade the M1's bisect found) and #23's
+  first commit, which `b439dc7` takes back in part. The index cases move at #23, where the M1
+  had `b439dc7` take back all but 1 to 2%: on x86_64 it stays at 25 to 50 ns. `distinct items`
+  moves at #5, `5c42465` +8.8% and `ecab5f3` +4.8%, where the M1 read it within ±0.5% aligned:
+  `is_kept` compared objects with `deep_eq` and now with `deep_eq_walk`, which counts a visit for
+  each field and keeps the pairs found equal. The case's 200 objects of six fields, all distinct,
+  take 120 such comparisons while the first 16 are kept, then a table by their first fields that
+  compares none. Natively it is level with `evaluate` and from a `Source`.
+- **In Python**, the two runs agree. Marked in both: with Python values, the index into 10,000
+  items +5.4 and +6.0% and the index in a variable +5.7 and +5.8%; `distinct items` +4.3 and
+  +4.7%, and against a `Document` +3.4 and +4.3% (marked in the padded run). `regex over a long
+  text` +5.8 to +8.9%, unmarked: 0.37.0's spread 9 to 17%, its runs at 155 µs or at 166 µs, HEAD
+  steady at 166 to 169 µs, the case 0.30 found bimodal between 160 and 170 µs in Linux LTO
+  libraries. `path` +4.5% marked in the first run, +1.4% in the second; `regex` against a
+  `Document` −3.0 and −3.3%; every other case within +3.2%.
+- **In Java**, once, against the 5% mark (`documents` and `cases`, both JARs built on the Ryzen,
+  about 45 minutes with the harness's build). On the input converted once, the shortest cases' fixed cost again: marked, `path`
+  +6.2% (357 → 380 ns), `items[0].name` +5.5 and +6.4% (1,000 and 100,000 items), the index into
+  10,000 items +6.9%, `$` over Java objects +5.8 and +6.1% (0.82 → 0.87 µs; +8 to +10% on the M1
+  in #18); the index in a variable +4.8 and +5.0%, unmarked. As JSON text, #33's scan: +0.3 to
+  +4.4% (the 10 MB text +0.9 to +1.9%, 0.06 ns a byte; the M1 had +1.3 to +2.6%), but `path`
+  +6.0%, marked (31.0 → 32.9 µs on 24 KB, 0.08 ns a byte), and the index cases' 299 KB +4.1 and
+  +4.2% (64 µs, more than the scan; not separated). Also marked: `distinct items` over Java
+  objects +5.2% (#33's M1 run had +5.5%), `transform` over Java objects +5.1% (+4.8% as JSON
+  text, +3.7% converted), and `regex over a long text` converted +6.4% (198 → 211 µs, +2.0 to
+  +4.1% in its other columns), where the native and Python runs are level or bimodal; one run,
+  not repeated. Faster: `filter + aggregate` −0.9 to −3.2%, the shipping rule as JSON text −3.7%.
+
+Nothing goes to the performance page, and nothing calls for a change before the release: the
+shortest cases' 20 to 50 ns are the plan's limits and drops, each a few ns and measured on the M1
+when it was made, which add up to more on x86_64; `distinct items`' 0.6 µs is the count of #5's
+walk; the JSON texts' share is #33's scan. Three leads for 0.39, with #18's: the fixed cost of
+an evaluation on x86_64 (`b439dc7`'s share above all), `deep_eq_walk` over objects that differ
+early, and Java's `regex over a long text` and `transform`, measured again before anything else.
+Logs and scripts: Ryzen WSL `~/jlens-0.38-19-logs/`.
+
 ## The size budget of the `.wasm`
 
 CI run 46203138890 failed on 7d1128b: the gzipped `.wasm` was 697,818 bytes, 1,498 over the
