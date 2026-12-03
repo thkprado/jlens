@@ -6,6 +6,13 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The release workflow drafts the GitHub release only once every archive is built and, on a
+  tag, the libraries are published: a build cancelled because no runner took it is no failure,
+  and 0.38.0's first attempt drafted a release without that archive, before any library was
+  published.
+
 ## [0.38.0]
 
 The outside reviews' fixes. Four outside reviews of the code found where input could still

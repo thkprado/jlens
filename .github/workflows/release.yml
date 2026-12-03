@@ -448,9 +448,14 @@ jobs:
     # It waits for the channels of tier 1 (CONTRIBUTING.md, Channels) and the binaries it
     # attaches, not for those of tier 2 (npm-cli, container, vscode), so that one of those failing
     # holds neither the draft nor, with it, Homebrew and Scoop. crates, npm, pypi and maven are
-    # skipped when the workflow is run by hand.
+    # skipped when the workflow is run by hand. Each result is named: a job cancelled before it
+    # ran (a runner never acquired) is no failure, and 0.38.0's first attempt drafted a release
+    # without the archive of the build that was cancelled, and before any library was published.
     needs: [crates, npm, pypi, maven, binaries]
-    if: ${{ !failure() && !cancelled() }}
+    if: >-
+      ${{ !cancelled() && needs.binaries.result == 'success' && (github.event_name != 'push' ||
+      (needs.crates.result == 'success' && needs.npm.result == 'success' &&
+      needs.pypi.result == 'success' && needs.maven.result == 'success')) }}
     runs-on: ubuntu-latest
     # contents creates the release; the others sign and store the attestations.
     permissions:
