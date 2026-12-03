@@ -122,6 +122,8 @@ and #4 from that of `285e0b7`. #5, `check` and `test` in a project's CI, needs n
 comes first, while the reports are awaited, and #6, small differences from jsonata-js found by
 0.38 #28's review, follows it for the same reason. The rest of the plan, its habitual items among them,
 is drafted when it starts.
+0.38 #18 leaves it a lead to measure first: against a `Document`, `group-by` and `max and min`
+take 4 to 5% more in WebAssembly than in 0.37.0, where native builds do not.
 
 | # | Item | Done when | Status |
 |---|---|---|---|
