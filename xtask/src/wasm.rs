@@ -137,12 +137,15 @@ const BINARYEN_NPM: &str = "binaryen@132.0.0";
 /// Runs `wasm-opt -Os` in place: the installed binaryen if there is one, otherwise binaryen
 /// from npm (through `npx`), otherwise nothing.
 fn optimize(wasm: &Path) -> Result<()> {
-    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
     let mut command = if Command::new("wasm-opt").arg("--version").output().is_ok() {
         Command::new("wasm-opt")
-    } else if Command::new(npx).arg("--version").output().is_ok() {
+    } else if npx()
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
         println!("wasm-opt not found; using {BINARYEN_NPM} from npm");
-        let mut command = Command::new(npx);
+        let mut command = npx();
         command.args(["--yes", "-p", BINARYEN_NPM, "wasm-opt"]);
         command
     } else {
@@ -171,6 +174,18 @@ fn optimize(wasm: &Path) -> Result<()> {
         bail!("wasm-opt failed: {status}");
     }
     Ok(())
+}
+
+/// `npx`, through cmd on Windows: Node's installer ships it as `npx.cmd`, which `Command` does
+/// not find, and nvm-windows 2 as `npx.exe`; `cmd /C npx` runs either.
+fn npx() -> Command {
+    if cfg!(windows) {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "npx"]);
+        cmd
+    } else {
+        Command::new("npx")
+    }
 }
 
 pub fn workspace_version() -> Result<String> {
