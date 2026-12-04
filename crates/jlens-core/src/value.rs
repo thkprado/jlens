@@ -2356,6 +2356,23 @@ pub(crate) fn json_number(n: f64) -> JsonValue {
     }
 }
 
+/// `StrWhiteSpaceChar` of ECMAScript: `WhiteSpace` and `LineTerminator`. Unlike
+/// `char::is_whitespace`, it holds U+FEFF and not U+0085. `Number`, `parseInt` and the regex
+/// class `\s` skip these.
+pub(crate) fn is_js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
 /// Formats a number exactly like JavaScript's `Number.prototype.toString`.
 pub(crate) fn js_number(n: f64) -> String {
     if n == 0.0 {

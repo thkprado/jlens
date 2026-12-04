@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use crate::error::{Error, Result};
 use crate::functions::Decimal;
-use crate::value::js_number;
+use crate::value::{is_js_space, js_number};
 
 const FEW: [&str; 20] = [
     "Zero",
@@ -715,9 +715,10 @@ fn parse_decimal(v: &str, f: &IntegerFormat) -> f64 {
     js_parse_int(&digits)
 }
 
-/// `parseInt(s, 10)`: leading sign and digits, NaN if there are none.
+/// `parseInt(s, 10)`: leading sign and digits after JavaScript's white space, NaN if there are
+/// none.
 fn js_parse_int(s: &str) -> f64 {
-    let s = s.trim_start();
+    let s = s.trim_start_matches(is_js_space);
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1.0, r),
         None => (1.0, s.strip_prefix('+').unwrap_or(s)),
@@ -1080,7 +1081,8 @@ fn analyse_datetime_picture(picture: &str) -> Result<(Vec<Part>, usize)> {
             pos = start + close;
             let marker: String = chars[start + 1..pos]
                 .iter()
-                .filter(|c| !c.is_whitespace())
+                // `split(/\s+/)`: JavaScript's white space, with U+FEFF and without U+0085.
+                .filter(|&&c| !is_js_space(c))
                 .collect();
             let marker: Vec<char> = marker.chars().collect();
             let component = marker.first().copied().unwrap_or(' ');
@@ -1281,7 +1283,9 @@ fn format_component(
             return Ok(String::new());
         };
         if m.component == 'Y' && m.n != -1 {
-            v %= 10f64.powi(m.n as i32);
+            // `Math.pow(10, n)`: a width past 32 bits stays itself (`[Y,1--4294967294]` is
+            // "NaN", as 10 to that power is 0), where `powi` would wrap it.
+            v %= 10f64.powf(m.n as f64);
         }
         if let Some(names) = m.names {
             let name = match m.component {

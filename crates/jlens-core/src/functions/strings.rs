@@ -647,13 +647,16 @@ pub(super) fn replace<'a>(
     // UTF-16 offsets, kept as jsonata-js keeps them: `str.substring(position, start)` and
     // `position = start + length` with the matcher's `start`, which may be negative or NaN.
     // `as usize` reads them as `substring` does: NaN and below zero as 0, past the string as its
-    // end (0.38 #14, #27).
+    // end (0.38 #14, #27). A missing `start` slices to the end, and makes `position` NaN.
     let mut position = 0.0;
     while !matches.is_undefined() && limit.is_none_or(|l| count < l) {
-        let start = field(&matches, "start").as_number().unwrap_or(0.0);
+        let start = match field(&matches, "start") {
+            Value::Undefined => None,
+            v => Some(v.as_number().unwrap_or(0.0)),
+        };
         push_within(
             &mut result,
-            &slicer.slice(position as usize, Some(start as usize)),
+            &slicer.slice(position as usize, start.map(|s| s as usize)),
             max,
         )?;
         match &replacement {
@@ -670,7 +673,7 @@ pub(super) fn replace<'a>(
             },
         }
         let matched_len = field(&matches, "match").as_str().map_or(0, utf16_len);
-        position = start + matched_len as f64;
+        position = start.unwrap_or(f64::NAN) + matched_len as f64;
         count += 1.0;
         matches = evaluate_matcher(ev, &field(&matches, "next"), Value::Undefined, call, true)?;
     }
@@ -750,9 +753,13 @@ pub(super) fn split<'a>(
                 let mut slicer = Utf16Slicer::new(&s);
                 let mut start = 0;
                 while !matches.is_undefined() && limit.is_none_or(|l| count < l) {
-                    let m_start = field_usize(&matches, "start");
+                    // `str.substring(start, matches.start)`: to the end without `start`.
+                    let m_start = match field(&matches, "start") {
+                        Value::Undefined => None,
+                        _ => Some(field_usize(&matches, "start")),
+                    };
                     ev.check_array(out.len() + 1)?;
-                    out.push(Value::string(slicer.slice(start, Some(m_start))));
+                    out.push(Value::string(slicer.slice(start, m_start)));
                     start = field_usize(&matches, "end");
                     matches = evaluate_matcher(
                         ev,

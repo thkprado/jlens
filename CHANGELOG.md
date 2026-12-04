@@ -20,6 +20,12 @@ All notable changes are recorded here. The format follows
   tag, the libraries are published: a build cancelled because no runner took it is no failure,
   and 0.38.0's first attempt drafted a release without that archive, before any library was
   published.
+- As in jsonata-js: `$fromMillis` writes "NaN" for a year whose width modifier is a negative
+  number past 32 bits (`[Y,1--4294967294]` wrapped to a width of 2); `$parseInteger`, a time
+  zone and a picture's marker skip U+FEFF and not U+0085, JavaScript's white space; `$replace`
+  and `$split` with a matcher whose result has no `start` take the rest of the string (they
+  read it as 0); and `$number` finds an octal or binary literal at any `0o` or `0b`, so
+  `"0o90o7"` gives NaN, not `D3030`.
 
 ## [0.38.0]
 

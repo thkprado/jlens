@@ -2919,3 +2919,92 @@ fn small_differences_from_jsonata_js_second_pass() {
         assert_eq!(eval(expr, none.clone()), expected, "{expr}");
     }
 }
+
+/// Small differences from jsonata-js 2.3.0, a third pass, each checked there (0.39 #6).
+#[test]
+fn small_differences_from_jsonata_js_third_pass() {
+    let none = json!(null);
+    let cases = |cases: &[(&str, serde_json::Value)]| {
+        for (expr, expected) in cases {
+            assert_eq!(eval(expr, json!(null)), Some(expected.clone()), "{expr}");
+        }
+    };
+    // A year's width past 32 bits stays itself: `Math.pow(10, -4294967294)` is 0, so the year
+    // is NaN; `powi` wrapped the width to 2 and gave "70".
+    cases(&[
+        ("$fromMillis(0, '[Y,1--4294967294]')", json!("NaN")),
+        ("$fromMillis(1e12, '[Y,1--4294967294]')", json!("NaN")),
+        ("$fromMillis(0, '[Y,1--400]')", json!("NaN")),
+        ("$fromMillis(0, '[Y,1--2]')", json!("0")),
+        ("$fromMillis(0, '[Y,1--1]')", json!("1970")),
+        ("$fromMillis(0, '[Y,1-2]')", json!("70")),
+    ]);
+    // `parseInt` and `split(/\s+/)` skip JavaScript's white space: U+FEFF is in it, U+0085 is
+    // not. In `$parseInteger`, in a time zone, and in a picture's marker.
+    cases(&[
+        ("$parseInteger('\\ufeff12', '#0')", json!(12)),
+        ("$parseInteger('\\u00a012', '#0')", json!(12)),
+        ("$fromMillis(0, '[H]', '\\ufeff+0100')", json!("1")),
+        ("$fromMillis(0, '[Y,\\ufeff2]')", json!("70")),
+        ("$fromMillis(0, '[Y,2-\\ufeff4]')", json!("1970")),
+        ("$fromMillis(0, '[Y,\\u00852]')", json!("1970")),
+    ]);
+    assert_eq!(
+        eval(
+            "($x := $parseInteger('\\u008512', '#0'); $x != $x)",
+            none.clone()
+        ),
+        Some(json!(true))
+    );
+    assert_eq!(
+        eval_err("$fromMillis(0, '[H]', '\\u0085+0100')", none.clone()),
+        "D3150"
+    );
+    // A matcher's result without `start`: `str.substring(position, undefined)` takes the rest
+    // of the string, and the next position is NaN, read as 0.
+    let matcher = |fields: &str, next: &str| {
+        format!(r#"function($s){{ {{{fields}, "groups": [], "next": {next}}} }}"#)
+    };
+    let last = matcher(r#""match": "c", "start": 2"#, "function(){ undefined }");
+    let two = matcher(r#""match": "b""#, &last);
+    let one = matcher(r#""match": "b", "end": 2"#, "function(){ undefined }");
+    for (expr, expected) in [
+        (format!("$replace('abcd', {two}, 'x')"), json!("abcdxabxd")),
+        (
+            format!("$replace('abcd', {two}, 'x', 1)"),
+            json!("abcdxabcd"),
+        ),
+        (format!("$replace('abc', {one}, 'x')"), json!("abcxabc")),
+        (
+            format!("$split('abcd', {two})"),
+            json!(["abcd", "ab", "abcd"]),
+        ),
+        (format!("$split('abcd', {two}, 1)"), json!(["abcd"])),
+        (format!("$split('abc', {one})"), json!(["abc", "c"])),
+    ] {
+        assert_eq!(eval(&expr, none.clone()), Some(expected), "{expr}");
+    }
+    // A `start` of null is 0, as `substring` reads it.
+    let null_start = matcher(r#""match": "b", "start": null"#, "function(){ undefined }");
+    assert_eq!(
+        eval(&format!("$replace('abc', {null_start}, 'x')"), none.clone()),
+        Some(json!("xbc"))
+    );
+    // The regex of `Number` finds an octal literal anywhere and a binary one at the end, at
+    // any of the places its prefix occurs; `Number` then reads the whole string, NaN here.
+    for expr in [
+        "$number('0o90o7')",
+        "$number('0b20b1')",
+        "$number('0b10o7')",
+        "$number('0o70b1')",
+    ] {
+        assert_eq!(
+            eval(&format!("($x := {expr}; $x != $x)"), none.clone()),
+            Some(json!(true)),
+            "{expr}"
+        );
+    }
+    for expr in ["$number('a0o8')", "$number('0b12')"] {
+        assert_eq!(eval_err(expr, none.clone()), "D3030", "{expr}");
+    }
+}

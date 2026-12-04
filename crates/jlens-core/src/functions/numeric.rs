@@ -6,7 +6,7 @@ use std::rc::Rc;
 use super::{Call, arg, num, text};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
-use crate::value::{Value, js_number};
+use crate::value::{Value, is_js_space, js_number};
 
 type R<'a> = Result<Value<'a>>;
 
@@ -74,20 +74,18 @@ fn is_decimal_literal(s: &str) -> bool {
 
 /// Hexadecimal, octal and binary literals (`0x1F`, `0o17`, `0b101`). jsonata-js accepts any
 /// string its (loosely anchored) regex matches and returns `Number(arg)`, which is NaN unless
-/// the whole string is a valid literal.
+/// the whole string is a valid literal. The regex tries each place a prefix occurs, so
+/// `"0o90o7"` matches at its second `0o`.
 fn radix_literal(s: &str) -> Option<f64> {
     let is = |prefix: &[&str], valid: fn(char) -> bool, at_start: bool, at_end: bool| -> bool {
         prefix.iter().any(|p| {
-            let found = if at_start {
-                s.starts_with(p).then_some(0)
-            } else {
-                s.find(p)
-            };
-            found.is_some_and(|i| {
-                let rest = &s[i + 2..];
-                let n = rest.chars().take_while(|&c| valid(c)).count();
-                n > 0 && (!at_end || i + 2 + n == s.len())
-            })
+            s.match_indices(p)
+                .take_while(|&(i, _)| !at_start || i == 0)
+                .any(|(i, _)| {
+                    let rest = &s[i + 2..];
+                    let n = rest.chars().take_while(|&c| valid(c)).count();
+                    n > 0 && (!at_end || i + 2 + n == s.len())
+                })
         })
     };
     let hex = is(&["0x", "0X"], |c| c.is_ascii_hexdigit(), true, false);
@@ -105,22 +103,6 @@ fn radix_literal(s: &str) -> Option<f64> {
         _ => return Some(f64::NAN),
     };
     Some(radix_value(digits, radix))
-}
-
-/// `StrWhiteSpaceChar` of ECMAScript: `WhiteSpace` and `LineTerminator`. Unlike
-/// `char::is_whitespace`, it holds U+FEFF and not U+0085.
-fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
 }
 
 /// The digits of a literal in radix 2, 8 or 16, rounded to the nearest double (ties to even)
