@@ -765,6 +765,7 @@ dependencies = [
  "insta",
  "jlens-core",
  "jlens-lsp",
+ "jlens-regress",
  "jlens-schema",
  "mimalloc",
  "serde",

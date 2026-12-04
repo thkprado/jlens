@@ -6,6 +6,14 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `jlens check` and `jlens test` in a project's CI, with no change to the CLI: the CLI guide
+  holds a GitHub Actions workflow that installs a pinned release, verifies its attestation and
+  runs both; the problem matcher `.github/matchers/jlens-check.json` turns each problem that
+  `check` reports into an annotation on its line; and the pre-commit hook `jlens-check` checks
+  the staged `.jsonata` files with the CLI from npm, so nothing is built.
+
 ### Fixed
 
 - The release workflow drafts the GitHub release only once every archive is built and, on a

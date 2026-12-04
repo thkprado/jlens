@@ -283,7 +283,7 @@ after them, whose items are checked only at a literal index inside the tuple. Se
 [A schema in several documents](schema.md#a-schema-in-several-documents) and
 [the keywords jlens reads](schema.md#the-keywords-jlens-reads).
 
-To validate a directory of rules in CI, warnings included:
+To validate a directory of rules, warnings included (in CI, as [below](#in-continuous-integration)):
 
 ```sh
 jlens check --deny-warnings -f 'rules/*.jsonata'
@@ -465,3 +465,66 @@ spans, stages and annotations. Flags show earlier stages of the pipeline:
 `jlens ast` is mostly useful for understanding how an expression is read, for example which part
 an [annotation](../language/annotations.md) covers. The [parsing chapter](../architecture/parser.md)
 explains the tree.
+
+## In continuous integration
+
+A project that keeps its expressions in files can check them, and run their test cases, on each
+change. On GitHub Actions, this workflow installs a pinned release of `jlens`, then runs `check`
+with warnings as errors, and `test`:
+
+```yaml
+name: Expressions
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  jlens:
+    runs-on: ubuntu-latest
+    env:
+      JLENS_VERSION: 0.38.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install jlens
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive="jlens-$JLENS_VERSION-x86_64-unknown-linux-musl"
+          gh release download "v$JLENS_VERSION" --repo thkprado/jlens --pattern "$archive.tar.gz"
+          gh attestation verify "$archive.tar.gz" --repo thkprado/jlens
+          tar -xzf "$archive.tar.gz"
+          echo "$PWD/$archive" >> "$GITHUB_PATH"
+          curl -fsSL -o jlens-check.json \
+            "https://raw.githubusercontent.com/thkprado/jlens/v$JLENS_VERSION/.github/matchers/jlens-check.json"
+          echo "::add-matcher::$PWD/jlens-check.json"
+      - run: jlens check --deny-warnings -f 'rules/*.jsonata'
+      - run: jlens test 'tests/*.json'
+```
+
+`gh attestation verify` checks that the archive is the one the release workflow of jlens built
+(see [Installation](../getting-started/installation.md#command-line)). The last line of the
+installation adds the problem matcher `.github/matchers/jlens-check.json` of the release, which
+reads `check`'s report: each error and warning becomes an annotation on its line, shown in the
+pull request's changes. `check` reads the `jlens.json` of the repository's root, if there is
+one, as it does on your machine. The release archives run on other runners too: on
+`ubuntu-24.04-arm`, take `aarch64-unknown-linux-musl`.
+
+With [pre-commit](https://pre-commit.com), the hook `jlens-check` of this repository (from 0.39.0
+on) checks the staged `.jsonata` files before each commit, warnings included. It installs the
+`jlens-cli` package of the release from npm, so nothing is built; pre-commit provides Node.js
+if it is missing:
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/thkprado/jlens
+    rev: v0.38.0
+    hooks:
+      - id: jlens-check
+```
+
+The hook runs `jlens check --deny-warnings -f` followed by the files. Its `args` give the
+options and must end with `-f`: `args: [-f]` lets warnings pass (pre-commit shows a passing
+hook's output only with `verbose: true`), and `args: [--schema,
+order.schema.json, -f]` checks against a schema. Give `files` a pattern to check files with
+another extension.

@@ -1,0 +1,13 @@
+# The hooks this repository offers to pre-commit (https://pre-commit.com), from 0.39.0 on. A
+# project names a release's tag as its `rev`; the hook installs the CLI of that release from npm
+# (`jlens-cli`, which holds the release binaries), so nothing is built. The CLI guide says how
+# to use it, and a test in crates/jlens-cli keeps the version below that of the workspace.
+- id: jlens-check
+  name: jlens check
+  description: Check JSONata expressions with jlens, warnings included.
+  # `-f` takes the files pre-commit appends, so `args` must end with it.
+  entry: jlens check
+  args: [--deny-warnings, -f]
+  language: node
+  additional_dependencies: [jlens-cli@0.38.0]
+  files: \.jsonata$

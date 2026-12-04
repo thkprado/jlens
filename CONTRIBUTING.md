@@ -139,7 +139,10 @@ channel lacks the version and fix it apart.
    [has its own](#checks)), and the project's `<version>` in `crates/jlens-java/java/pom.xml`
    (`cargo xtask java` fails while they differ). Also the version of the Maven and Gradle snippets of `docs/src/getting-started/installation.md` and
    `docs/src/guides/java.md`, and of the `Cargo.toml` snippets of the installation page and of
-   `docs/src/guides/crate.md`. Before measuring, merge what Dependabot proposes
+   `docs/src/guides/crate.md`, and the versions that a project's CI takes: `JLENS_VERSION` and
+   `rev` in the CLI guide's [section on CI](docs/src/guides/cli.md#in-continuous-integration),
+   and `jlens-cli@` in `.pre-commit-hooks.yaml` (`crates/jlens-cli/tests/ci.rs` fails while
+   they differ from the workspace's). Before measuring, merge what Dependabot proposes
    (`.github/dependabot.yml`) and bring the dependencies to their newest versions, as new
    advisories keep coming: `cargo update`, here and in `fuzz/`; `npm outdated` and
    `npm audit` in `editors/vscode` and `benches/compare`; the versions in both `pom.xml` files,
