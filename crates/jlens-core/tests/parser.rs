@@ -477,10 +477,7 @@ fn node_ids_are_unique_and_preordered() {
 }
 
 /// Every expression of the official suite must parse, except those whose expected error is a
-/// static (`S0xxx`) one, which must fail with exactly that code. The cases of jsonata-js's
-/// template strings (`«...»`, pull request #860 of its main branch), which jlens does not have
-/// yet, are left out: the group `template-strings` and the expressions that hold one in other
-/// groups.
+/// static (`S0xxx`) one, which must fail with exactly that code.
 #[test]
 fn official_suite_expressions_parse() {
     let groups =
@@ -511,10 +508,6 @@ fn official_suite_expressions_parse() {
                     }
                     _ => continue,
                 };
-                let group_name = group.file_name().unwrap().to_string_lossy();
-                if group_name == "template-strings" || expr.contains('«') {
-                    continue;
-                }
                 let code = case
                     .get("code")
                     .or_else(|| case.get("error").and_then(|e| e.get("code")))

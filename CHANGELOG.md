@@ -14,6 +14,13 @@ All notable changes are recorded here. The format follows
   `check` reports into an annotation on its line; and the pre-commit hook `jlens-check` checks
   the staged `.jsonata` files with the CLI from npm, so nothing is built.
 
+### Changed
+
+- jlens follows jsonata-js 2.3.1, which gives the results jlens already gave for a group-by on
+  a call in tail position of a lambda, an order-by after a step that binds a variable, and
+  `$spread` of a function. The differential tests run against it, and two rows of
+  `compatibility.md` are gone.
+
 ### Fixed
 
 - The release workflow drafts the GitHub release only once every archive is built and, on a

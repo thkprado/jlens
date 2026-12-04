@@ -838,8 +838,7 @@ fn variable_name(raw: &Raw) -> String {
 ///
 /// The trampoline makes the call alone, so an expression whose result is processed further, by
 /// a predicate, a group-by or `[]`, is left as it is, and so is every call inside it, as in
-/// jsonata-js's main since its pull request #885. jsonata-js 2.3.0 leaves out a call with a
-/// predicate only (`compatibility.md`).
+/// jsonata-js since 2.3.1 (pull request #885; 2.3.0 left out a call with a predicate only).
 fn tail_call_optimize(expr: Node) -> Node {
     // A chain of conditions in a lambda's body recurses hundreds of times, with nodes by value.
     crate::stack::grow(|| tail_call_optimize_inner(expr))

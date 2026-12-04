@@ -46,8 +46,8 @@ cargo xtask conformance --update-baseline  # also rewrites baseline.txt
 | `function-encodeUrl/case002`, `function-encodeUrlComponent/case002` | The data contains a lone UTF-16 surrogate (U+D800), which Rust's UTF-8 strings cannot represent. |
 | `boolean-expresssions/issue765#10` to `#13` | `1e308 * 10` overflows to infinity: jlens fails with `D1001` at the `*`, jsonata-js at the `and` or `or` that converts the infinity to a boolean. The code is the same, the token and position are not. |
 | `function-fromMillis/issue853#30` and `#31` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js writes each component as NaN. |
-| `function-fromMillis/outOfRange#0` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js 2.3.0 writes its names, words, roman numerals and letters as empty strings. |
-| `function-fromMillis/outOfRange#1` | A time zone that is no number: jlens fails with `D3150`, where jsonata-js 2.3.0 writes the words of the NaN date as an empty string. |
+| `function-fromMillis/outOfRange#0` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js writes its names, words, roman numerals and letters as empty strings. |
+| `function-fromMillis/outOfRange#1` | A time zone that is no number: jlens fails with `D3150`, where jsonata-js writes the words of the NaN date as an empty string. |
 
 ## Property tests
 
@@ -139,7 +139,7 @@ whose tail calls were marked without growing the stack. They are not tracked fur
 ## Differential testing
 
 The suite covers the cases its authors thought of. Differential testing covers others: it
-generates expressions and runs them in jlens and in jsonata-js 2.3.0, which must agree on the
+generates expressions and runs them in jlens and in jsonata-js 2.3.1, which must agree on the
 result or, when the expression fails, on the error code.
 
 ```sh
@@ -216,8 +216,9 @@ counts them apart:
   a regular expression literal applied with `~>` to anything but a string literal,
   `$substringBefore` / `$substringAfter` whose `chars` is not a string literal,
   `$replace` whose replacement is neither a string literal nor a lambda, `$fromMillis` with a
-  computed picture, which may hold a marker with an unknown component and a presentation, or a
-  left side of `??` or `?:` that binds a name it reads, which jsonata-js evaluates twice
+  computed picture, which may hold a marker with an unknown component and a presentation, a
+  position (`#$j`) bound right after an order-by that follows a step binding `@`, `#` or an
+  ancestor, which jsonata-js leaves unbound, or a left side of `??` or `?:` that binds a name it reads, which jsonata-js evaluates twice
   (`$count($x := [$x, 1]) ?: 0`).
 - **Overflow to infinity**: jlens failed with `D1001`, which it raises only where a number
   overflows to infinity (`1 / 0`). jsonata-js passes the infinity on, to its result or to an

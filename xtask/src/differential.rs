@@ -1,4 +1,4 @@
-//! `cargo xtask differential`: generated expressions run in jlens and in jsonata-js 2.3.0,
+//! `cargo xtask differential`: generated expressions run in jlens and in jsonata-js 2.3.1,
 //! which must agree on the result or on the error code.
 //!
 //! The generator is seeded, so a run is reproduced by its seed. The cases go to
@@ -27,7 +27,6 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use jlens_core::ast::Stage;
 use jlens_core::{Bindings, Document, Expression, Node, NodeKind, Options};
 use serde_json::{Value as JsonValue, json};
 
@@ -487,11 +486,7 @@ fn sequence_first(expr: &str) -> bool {
 /// whose `chars` is not a string literal, which jsonata-js searches as "undefined" when missing;
 /// `$replace` whose replacement is neither a string literal nor a lambda, which jsonata-js
 /// writes as "undefined" when missing; and an order-by after a step that binds `@`, `#` or an
-/// ancestor, filtered, followed by another order-by or ending a path with a group-by, where
-/// jsonata-js gives the filter, order-by or group-by its internal tuples, or binding a position
-/// (`#$j`), which jsonata-js leaves unbound. And a
-/// call in tail position of a lambda with a group-by or `[]`, or in a block or condition with a
-/// predicate, a group-by or `[]`, which jsonata-js 2.3.0 drops. And
+/// ancestor, binding a position (`#$j`), which jsonata-js leaves unbound. And
 /// `$fromMillis` with a computed picture, where a marker with an unknown component and a
 /// presentation gives jsonata-js the text "undefined" and jlens `D3132`. And a left side of `??`
 /// or `?:` that binds, in the frame it is evaluated in, a name it reads: jsonata-js evaluates
@@ -507,16 +502,7 @@ fn dropped_quirk(expr: &str) -> bool {
             NodeKind::Path { steps, .. } => steps.iter().enumerate().any(|(ii, step)| {
                 matches!(step.kind, NodeKind::Sort { .. })
                     && steps[..ii].iter().any(|s| s.attrs.tuple)
-                    && (step.attrs.index.is_some()
-                        || step
-                            .attrs
-                            .stages
-                            .iter()
-                            .any(|s| matches!(s, Stage::Filter { .. }))
-                        || steps
-                            .get(ii + 1)
-                            .is_some_and(|s| matches!(s.kind, NodeKind::Sort { .. }))
-                        || ii + 1 == steps.len() && node.attrs.group.is_some())
+                    && step.attrs.index.is_some()
             }),
             NodeKind::Apply { lhs, rhs } => gives_regex(rhs) && !string_literal(lhs),
             NodeKind::Function { procedure, args } => match &procedure.kind {
@@ -537,9 +523,7 @@ fn dropped_quirk(expr: &str) -> bool {
                 }
                 _ => false,
             },
-            NodeKind::Lambda(def) => {
-                tail_processed(&def.body, false) || tail_fallback_call(&def.body)
-            }
+            NodeKind::Lambda(def) => tail_fallback_call(&def.body),
             NodeKind::Fallback { lhs, .. } => {
                 let mut bound = Vec::new();
                 bound_names(lhs, &mut bound);
@@ -580,35 +564,6 @@ fn gives_regex(node: &Node) -> bool {
         NodeKind::Regex { .. } => true,
         NodeKind::Block { exprs, .. } => exprs.last().is_some_and(gives_regex),
         NodeKind::Array { items } => matches!(&items[..], [item] if gives_regex(item)),
-        _ => false,
-    }
-}
-
-/// Whether a call in tail position of `node`, a lambda's body, has its result processed: by a
-/// group-by or `[]` on the call, or by a predicate, a group-by or `[]` on a block or condition
-/// around it (`processed`). jsonata-js 2.3.0 runs such a call in its trampoline alone, unless
-/// the call has a predicate; jlens, and jsonata-js's main since its pull request #885, apply
-/// them. The left side of `??` and `?:` is in tail position in jsonata-js, which copies it into
-/// the `then` of a condition.
-fn tail_processed(node: &Node, processed: bool) -> bool {
-    let processed = processed
-        || node.attrs.group.is_some()
-        || node.attrs.keep_array
-        || !node.attrs.predicate.is_empty();
-    match &node.kind {
-        NodeKind::Function { .. } => processed && node.attrs.predicate.is_empty(),
-        NodeKind::Condition {
-            then, otherwise, ..
-        } => {
-            tail_processed(then, processed)
-                || otherwise
-                    .as_deref()
-                    .is_some_and(|e| tail_processed(e, processed))
-        }
-        NodeKind::Fallback { lhs, rhs, .. } => {
-            tail_processed(lhs, processed) || tail_processed(rhs, processed)
-        }
-        NodeKind::Block { exprs, .. } => exprs.last().is_some_and(|e| tail_processed(e, processed)),
         _ => false,
     }
 }

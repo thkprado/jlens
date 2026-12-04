@@ -2547,8 +2547,8 @@ impl<'a> Evaluator<'_, 'a> {
         let order = functions::merge_sort((0..items.len()).collect(), &mut swap)?;
         self.visit(compared as usize)?;
         let sorted = order.into_iter().map(|i| items[i].clone()).collect();
-        // jsonata-js returns a plain array, so a filter or group-by after the sort takes its
-        // tuples for items and `$` shows them; jlens keeps the tuple stream (compatibility.md).
+        // The tuple stream is kept, so a filter or group-by after the sort sees the bound
+        // variables, as in jsonata-js since 2.3.1 (pull request #886).
         let flags = if is_tuple { SEQUENCE | TUPLE_STREAM } else { 0 };
         Ok(Value::array(sorted, flags))
     }

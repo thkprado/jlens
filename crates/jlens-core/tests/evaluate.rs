@@ -639,7 +639,7 @@ fn a_group_by_on_a_tail_call_is_applied() {
 #[test]
 fn what_follows_a_tail_call_in_a_processed_expression_is_applied() {
     // A predicate, a group-by or `[]` on a block or a condition that ends in a call, and `[]` on
-    // the call, as jsonata-js's main does since its pull request #885; 2.3.0 drops them.
+    // the call, as jsonata-js does since 2.3.1 (pull request #885); 2.3.0 dropped them.
     for (source, want) in [
         ("(function($x){ ($append($x, 2))[0] })([1])", json!(1)),
         (
@@ -1254,8 +1254,9 @@ fn a_tuple_binds_each_of_its_fields() {
 
 #[test]
 fn an_order_by_keeps_the_tuple_stream() {
-    // jsonata-js gives a filter, group-by or second order-by after the sort its internal tuples,
-    // unless the stream has a single item (compatibility.md); jlens keeps the tuple stream.
+    // jsonata-js 2.3.0 gave a filter, group-by or second order-by after the sort its internal
+    // tuples, unless the stream had a single item; jlens and 2.3.1 (pull request #886) keep the
+    // tuple stream.
     let input = json!({"items": [{"p": 2, "t": "a"}, {"p": 1, "t": "b"}, {"p": 3, "t": "a"}]});
     for (expr, expected) in [
         ("items@$o^($o.p){'s': $o.p}", json!({"s": [1, 2, 3]})),
