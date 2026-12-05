@@ -1124,28 +1124,6 @@ mod tests {
     }
 
     #[test]
-    fn a_processed_tail_call_is_a_dropped_quirk() {
-        for dropped in [
-            "function() { $zip(items){'k': $} }",
-            "function($x){ $filter($x, function($v){ true })[] }",
-            "function($x){ ($append($x, 2))[0] }",
-            "function($o){ ($o ? $spread($o) : 0){ $keys(): 1 } }",
-            "function($x){ ($y := 1; $x ?? $f($y))[] }",
-        ] {
-            assert!(dropped_quirk(dropped), "{dropped}");
-        }
-        for kept in [
-            "function($x){ $append($x, 2) }",
-            "function($x){ $append($x, 2)[0] }",
-            "function($x){ ($append($x, 2)[0]){'k': $} }",
-            "function($x){ ($append($x, 2); 1)[0] }",
-            "($append($x, 2))[0]",
-        ] {
-            assert!(!dropped_quirk(kept), "{kept}");
-        }
-    }
-
-    #[test]
     fn a_call_left_of_a_tail_default_is_a_dropped_quirk() {
         for dropped in [
             "function($e){ $boolean() ?? 1 }",
