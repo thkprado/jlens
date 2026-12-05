@@ -10,6 +10,7 @@ use jlens_core::{Ast, Diagnostic, Severity, parse_recover_as_body};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::shape::{Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary};
@@ -312,13 +313,23 @@ fn result_diagnostics(
         }
     }
     if let Some(span) = result.undefined {
-        let source = text.get(span.start..span.end).unwrap_or_default();
         out.push(Diagnostic::new(
             Severity::Warning,
             "W0214",
             span,
-            &[("token", source), ("expected", &wanted)],
+            &[("token", &quoted(text, span)), ("expected", &wanted)],
         ));
+    }
+}
+
+/// The source of `span` as a message quotes it in its prose: whole when it takes one line, else
+/// its first line and `…`, so that the message keeps to one line, where the CLI prints it and a
+/// CI's problem matcher reads it.
+fn quoted(text: &str, span: Span) -> Cow<'_, str> {
+    let source = text.get(span.start..span.end).unwrap_or_default().trim();
+    match source.find(['\n', '\r']) {
+        Some(end) => Cow::Owned(format!("{}…", source[..end].trim_end())),
+        None => Cow::Borrowed(source),
     }
 }
 
@@ -1028,7 +1039,7 @@ fn value_diagnostics(
             Severity::Warning,
             "W0206",
             node.span,
-            &[("value", source), ("hint", &hint)],
+            &[("value", &quoted(text, node.span)), ("hint", &hint)],
         ));
     }
 }
@@ -1155,9 +1166,11 @@ fn several_diagnostic(
     sides: Option<[(&Node, &Ty<'_>); 2]>,
     out: &mut Vec<Diagnostic>,
 ) {
-    let source = |span: Span| text.get(span.start..span.end).unwrap_or_default();
     let short = |node: &Node| {
-        let value = source(node.span).trim();
+        let value = text
+            .get(node.span.start..node.span.end)
+            .unwrap_or_default()
+            .trim();
         if value.len() > 40 || value.contains('\n') {
             "…"
         } else {
@@ -1167,7 +1180,7 @@ fn several_diagnostic(
     let value = short(node);
     let array = always_array(ty);
     let reason = match (array, token) {
-        (false, _) => format!("may be several values, because of {}", source(cause)),
+        (false, _) => format!("may be several values, because of {}", quoted(text, cause)),
         (true, "<" | "<=" | ">" | ">=") => "is an array, which has no order".to_owned(),
         (true, "=" | "!=") => "is an array, which never equals one value".to_owned(),
         (true, "in") => {
@@ -1284,12 +1297,14 @@ fn equality_diagnostics(
         if set.contains(symbol) {
             continue;
         }
-        let source = text.get(node.span.start..node.span.end).unwrap_or_default();
         out.push(Diagnostic::new(
             Severity::Warning,
             "W0210",
             node.span,
-            &[("value", source), ("type", &describe(&symbols))],
+            &[
+                ("value", &quoted(text, node.span)),
+                ("type", &describe(&symbols)),
+            ],
         ));
     }
 }

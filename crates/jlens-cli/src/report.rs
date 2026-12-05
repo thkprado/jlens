@@ -1,5 +1,6 @@
 //! Human-readable rendering of diagnostics, with the offending source line and a caret.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use jlens_core::{Diagnostic, Severity};
@@ -29,8 +30,22 @@ pub fn render(source: &str, name: &str, d: &Diagnostic) -> String {
     let width = source[start..end].chars().count().max(1);
     let gutter = line_no.to_string().len();
 
+    // The message keeps to its line, which a CI's problem matcher reads before ` --> `: the
+    // service quotes a source of several lines by its first, and any other line break is a space.
+    let message = if d.message.contains(['\n', '\r']) {
+        Cow::Owned(
+            d.message
+                .split(['\n', '\r'])
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    } else {
+        Cow::Borrowed(d.message.as_str())
+    };
     let mut out = String::new();
-    let _ = writeln!(out, "{severity}[{}]: {}", d.code, d.message);
+    let _ = writeln!(out, "{severity}[{}]: {message}", d.code);
     let _ = writeln!(out, "{:gutter$}--> {name}:{line_no}:{column}", "");
     let _ = writeln!(out, "{:gutter$} |", "");
     let _ = writeln!(out, "{line_no} | {line_text}");
@@ -73,5 +88,20 @@ mod tests {
         let ast = jlens_core::parse_recover(src);
         let text = render(src, "rule.jsonata", &ast.diagnostics[0]);
         assert!(text.contains("--> rule.jsonata:4:1"), "{text}");
+    }
+
+    #[test]
+    fn keeps_a_message_on_its_line() {
+        let d = Diagnostic {
+            severity: Severity::Warning,
+            code: "W0000".into(),
+            message: "because of a[\r\n  b\n]; and so on".into(),
+            span: jlens_core::ast::Span { start: 0, end: 1 },
+        };
+        let text = render("a[\n  b\n]", "<expr>", &d);
+        assert!(
+            text.starts_with("warning[W0000]: because of a[ b ]; and so on\n --> <expr>:1:1\n"),
+            "{text}"
+        );
     }
 }

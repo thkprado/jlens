@@ -20,6 +20,9 @@ All notable changes are recorded here. The format follows
   a call in tail position of a lambda, an order-by after a step that binds a variable, and
   `$spread` of a function. The differential tests run against it, and two rows of
   `compatibility.md` are gone.
+- The warnings that quote the expression (`W0206`, `W0210`, `W0214` and `W0215`) quote a source
+  written over several lines by its first line and `…`, so that `check` prints each message on
+  one line and the problem matcher annotates it.
 
 ### Fixed
 

@@ -147,6 +147,57 @@ fn the_matcher_reads_a_line_past_nine() {
 }
 
 #[test]
+fn the_matcher_reads_a_warning_that_quotes_several_lines() {
+    // W0206, W0210, W0214 and W0215 quote the expression's source, which may span lines: the
+    // message quotes its first line, so that the header keeps to one line.
+    let schema = "fixtures/cli/order.schema.json";
+    let cases = [
+        (
+            "items[\n  type = 'electronic'\n].quantity > 1",
+            None,
+            "W0215",
+            "The left side of > may be several values, because of items[…; compare one of them, \
+             such as `$max(…)`, or test each one in a filter",
+            (1, 1),
+        ),
+        (
+            "items[type = 'electro\nnic'].code",
+            None,
+            "W0206",
+            "The value 'electro… is not one of the allowed values; did you mean `'electronic'`?",
+            (1, 14),
+        ),
+        (
+            "items[unitPrice = 'ten\nthousand'].code",
+            None,
+            "W0210",
+            "The value 'ten… never equals a number",
+            (1, 19),
+        ),
+        (
+            "(\n  items[\n    type = 'toy'\n  ][0].code\n)",
+            Some("string"),
+            "W0214",
+            "The result may be undefined, not a string, because of items[…",
+            (2, 3),
+        ),
+    ];
+    for (expr, result_type, code, message, (line, column)) in cases {
+        let mut args = vec!["--schema", schema];
+        if let Some(types) = result_type {
+            args.extend(["--result-type", types]);
+        }
+        args.push(expr);
+        let output = check(&args);
+        assert_eq!(
+            problems(&output),
+            [problem("warning", code, message, "<expr>", line, column)],
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn the_ci_files_pin_the_workspace_version() {
     let hooks = read(".pre-commit-hooks.yaml");
     assert!(
