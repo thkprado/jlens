@@ -524,17 +524,19 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
             span
         } else {
             // The name ends at `pos`, between backquotes when it is not a plain one, or written
-            // as a string (`a."b"`), which may hold escapes.
-            let quoted = source[..pos].ends_with('`');
-            let start = pos.checked_sub(name.len() + if quoted { 2 } else { 0 });
-            let written = start.and_then(|start| source.get(start..pos));
-            let matches = written.is_some_and(|text| {
-                if quoted {
-                    text.len() >= 2 && text[1..text.len() - 1] == name && text.starts_with('`')
-                } else {
-                    text == name
-                }
+            // as a string (`a."b"`), which may hold escapes. A plain name may end in a
+            // backquote too (`` a.b` ``).
+            let backquoted = pos.checked_sub(name.len() + 2).filter(|&start| {
+                source.get(start..pos).is_some_and(|text| {
+                    text.len() >= 2
+                        && text.starts_with('`')
+                        && text.ends_with('`')
+                        && text[1..text.len() - 1] == *name
+                })
             });
+            let plain = pos
+                .checked_sub(name.len())
+                .filter(|&start| source.get(start..pos) == Some(name.as_str()));
             let string_step = || {
                 let text = source.get(span.start..pos)?;
                 let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
@@ -542,9 +544,9 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
             };
             // A string first: its name, empty or ending in an escaped quote (`a.""`,
             // `a."\""`), may match the text before `pos`.
-            let start = match (string_step(), matches, start) {
-                (Some(start), _, _) | (None, true, Some(start)) => start,
-                _ => {
+            let start = match string_step().or(backquoted).or(plain) {
+                Some(start) => start,
+                None => {
                     // A step the parser made, with no name of its own in the source.
                     complete = false;
                     continue;
@@ -805,18 +807,24 @@ impl<'n> Analysis<'n> {
         }
     }
 
-    /// Adds `from` to `into`; past [`MAX_PLACES`], uses them all.
+    /// Adds `from` to `into`; past [`MAX_PLACES`], uses them all. It stops looking for
+    /// duplicates there, so that a long `from` costs in proportion to its length.
     fn join(&mut self, into: &mut Places, from: Places) {
-        for place in from {
+        let mut from = from.into_iter();
+        for place in from.by_ref() {
             if !into.contains(&place) {
                 into.push(place);
+                if into.len() > MAX_PLACES {
+                    break;
+                }
             }
         }
         if into.len() > MAX_PLACES {
             if let Some(recorder) = &mut self.sites {
                 recorder.lost = true;
             }
-            let all = std::mem::take(into);
+            let mut all = std::mem::take(into);
+            all.extend(from);
             self.use_whole(&all);
         }
     }
@@ -913,6 +921,7 @@ impl<'n> Analysis<'n> {
     /// The places a variable of the expression may hold, and whether it was found in a scope,
     /// and whether it is surely bound there. A function body analysed after its definition
     /// also reaches past a variable assigned after the definition, which a call may precede.
+    /// Past [`MAX_PLACES`] it keeps duplicates, which [`Analysis::join`] then uses whole.
     fn lookup(&self, name: &str, scope: usize) -> (Places, bool, bool) {
         let mut out: Places = Vec::new();
         let mut found = false;
@@ -927,7 +936,7 @@ impl<'n> Analysis<'n> {
             if let Some(var) = self.scopes[id].vars.get(name) {
                 found = true;
                 for place in &var.places {
-                    if !out.contains(place) {
+                    if out.len() > MAX_PLACES || !out.contains(place) {
                         out.push(place.clone());
                     }
                 }
@@ -1020,7 +1029,9 @@ impl<'n> Analysis<'n> {
                 if !found {
                     self.everything = true;
                 }
-                places
+                let mut value = Vec::new();
+                self.join(&mut value, places);
+                value
             }
             NodeKind::Condition {
                 condition,
@@ -1439,11 +1450,14 @@ impl<'n> Analysis<'n> {
     }
 
     /// A function reads the context of its call, whole or as a scalar; for the thunk of a tail
-    /// call, the context of the lambda's call, which may be that of any call of a function.
+    /// call, the context of the lambda's call, which may be that of any call of a function, or
+    /// `context`, the input the lambda was made in, which a built-in calling it back gives it
+    /// when it was passed as it is (0.36 #19).
     fn read_context(&mut self, context: &[Place], whole: bool, tail: bool) {
         if tail {
             self.context_functions = true;
-        } else if whole {
+        }
+        if whole {
             self.use_whole(context);
         } else {
             self.need(context);
@@ -1974,6 +1988,39 @@ mod tests {
         let text = serde_json::to_string(&json).unwrap();
         let back: Reads = serde_json::from_str(&text).unwrap();
         assert_eq!(serde_json::to_value(back).unwrap(), json);
+    }
+
+    /// A variable assigned in many nested conditionals may hold more places than
+    /// [`MAX_PLACES`]: they are read whole, in proportion to their number (0.39 #10; 100 levels
+    /// of 128 fields took ~270 ms when each place was compared with all the others).
+    #[test]
+    fn many_places_of_a_variable_are_read_whole_at_the_cap() {
+        let fields: Vec<String> = (0..128).map(|i| format!("a{i}")).collect();
+        let mut source = format!("($b := [{}]; ", fields.join(", "));
+        for level in 0..100 {
+            source.push_str(&format!("(c ? $x := $b.f{level} : 0; "));
+        }
+        source.push_str("$x");
+        source.push_str(&")".repeat(101));
+        let started = std::time::Instant::now();
+        let json = reads(&source);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(json["input"]["a0"]["f0"], json!(true));
+        assert_eq!(json["input"]["a127"]["f99"], json!(true));
+        let expr = Expression::compile(&source).unwrap();
+        assert!(!expr.sites_with(&Bindings::new()).complete);
+    }
+
+    /// A plain name may end in a backquote, which `sites` takes as written (0.39 #10).
+    #[test]
+    fn a_plain_name_ending_in_a_backquote_is_a_site() {
+        for (source, name, span) in [("x.a`", "a`", 2..4), ("x.`a`", "a", 2..5)] {
+            let expr = Expression::compile(source).unwrap();
+            let sites = expr.sites_with(&Bindings::new());
+            assert!(sites.complete, "{source}");
+            let site = sites.fields.iter().find(|site| site.name == name).unwrap();
+            assert_eq!(site.span.start..site.span.end, span, "{source}");
+        }
     }
 
     #[test]

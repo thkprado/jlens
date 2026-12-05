@@ -36,6 +36,13 @@ All notable changes are recorded here. The format follows
   and `$split` with a matcher whose result has no `start` take the rest of the string (they
   read it as 0); and `$number` finds an octal or binary literal at any `0o` or `0b`, so
   `"0o90o7"` gives NaN, not `D3030`.
+- `reads` keeps the input a lambda was made in when a built-in calls it back and a call in tail
+  position of its body takes that input as its context:
+  `$map([1], function($e) { $map([2], function($f) { $string() }) })` gave `["{}"]` on an input
+  cut by its reads, as did the bindings `evaluate_document_with` converts. The analysis of a
+  variable that may hold many places takes time in proportion to them (100 nested conditional
+  assignments of 128 fields took ~270 ms), and `sites` lists a plain name that ends in a
+  backquote (`` x.a` ``).
 
 ## [0.38.0]
 

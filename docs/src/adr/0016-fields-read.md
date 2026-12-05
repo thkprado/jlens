@@ -334,6 +334,16 @@ call out, as it leaves out a call with a predicate. A tail call is then the call
 analysis evaluates the thunk's body again, as it did before #7, and applies the group-by where
 the evaluator does: `function($y) { $zip(items){1: 1} }` gives one object, and needs `items`.
 
+### Follow-up: a callback's own context (0.39 #10)
+
+The trampoline applies a tail call's function with the context of the lambda's call. A built-in
+that calls back a lambda passed to it as it is gives the lambda the input it was made in, as
+jsonata-js does (0.36 #19), so a tail call of its body reads that input too: in
+`$map([1], function($e) { $map([2], function($f) { $string() }) })`, `$string()` gives the whole
+input. The analysis counted only the contexts of calls, so the cut input gave `["{}"]`. A function
+called in tail position now also reads the context the lambda's body is analysed with, as it
+would outside a tail call.
+
 ## Amendment: the evaluation reads its variables by the analysis (0.27)
 
 Until now the analysis served applications: jlens did not act on it, but for the CLI, which parses

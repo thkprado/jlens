@@ -341,3 +341,45 @@ fn a_partial_application_of_no_function_names_its_binding_when_cut() {
         .unwrap_err();
     assert_eq!(err.code(), "T1007");
 }
+
+/// A lambda passed as it is takes the input it was made in, which a call in tail position of
+/// its body takes as its context (0.39 #10): each expression gives jsonata-js 2.3.1's result
+/// on its input and bindings cut by its reads.
+#[test]
+fn a_callback_passed_as_it_is_keeps_its_context_when_cut() {
+    let cases = [
+        (
+            r#"$map([1], function($e) { $map([2], function($f) { $string() }) })"#,
+            r#"{"secret": 42}"#,
+            r#"["{\"secret\":42}"]"#,
+        ),
+        (
+            r#"($p := a.($map(?, function($v) { $string() })); b.$p([1]))"#,
+            r#"{"a": {"secret": 42}, "b": {"other": 1}}"#,
+            r#""{\"secret\":42}""#,
+        ),
+    ];
+    for (source, input, expected) in cases {
+        let expr = Expression::compile(source).unwrap();
+        let input: Value = serde_json::from_str(input).unwrap();
+        let expected: Value = serde_json::from_str(expected).unwrap();
+        let read = expr.reads().input().cloned().unwrap();
+        let cut = Document::parse_cut(&input.to_string(), &read).unwrap();
+        let cut = expr
+            .evaluate_document(&cut, &Bindings::new(), &Options::default())
+            .unwrap();
+        assert_eq!(cut, Some(expected.clone()), "{source} cut by {read:?}");
+        let whole = expr.evaluate(Some(&input), &Bindings::new()).unwrap();
+        assert_eq!(whole, Some(expected), "{source}");
+    }
+    // The bindings `evaluate_document_with` cuts by the reads.
+    let expr = Expression::compile(
+        r#"$x.$map([1], function($e) { $map([2], function($f) { $string() }) })"#,
+    )
+    .unwrap();
+    let bindings = Bindings::new().var("x", serde_json::json!({"secret": 42}));
+    let result = expr
+        .evaluate_document_with(&Document::undefined(), &[], &bindings, &Options::default())
+        .unwrap();
+    assert_eq!(result, Some(serde_json::json!("{\"secret\":42}")));
+}
