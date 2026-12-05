@@ -43,10 +43,12 @@ jobs:
           cargo fmt --manifest-path fuzz/Cargo.toml --check
           cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --all-features
       - run: cargo test --workspace
+      # One command per step: on Windows a `run:` is PowerShell, which fails a step only by its
+      # last command's exit code.
       - name: UTF-16 searches of jlens-regress, which jlens does not build
-        run: |
-          cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt
-          cargo test -p jlens-regress --features utf16 --doc
+        run: cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt
+      - name: UTF-16 searches of jlens-regress, doc tests
+        run: cargo test -p jlens-regress --features utf16 --doc
       - name: Generated docs are up to date
         run: cargo xtask gen-docs --check
       - name: Conformance report
@@ -536,10 +538,15 @@ jobs:
       # Scoop is not installed on the runners; its installer refuses an administrator unless told.
       - name: Install Scoop, then the manifest, and run jlens
         shell: pwsh
+        # PowerShell fails a step only by its last command's exit code. `scoop` is a script, whose
+        # exit code never throws, so it is checked; native commands throw after it (not inside
+        # Scoop, which runs commands that it expects to fail).
         run: |
           Invoke-Expression "& {$(Invoke-RestMethod https://get.scoop.sh)} -RunAsAdmin"
           $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
           scoop install C:\jlens-dist\jlens.json
+          if (-not $?) { throw "scoop install exited with $LASTEXITCODE" }
+          $PSNativeCommandUseErrorActionPreference = $true
           jlens --version
           $sum = '{"a": [1, 2]}' | jlens eval '$sum(a)'
           if ($sum -ne '3') { throw "jlens printed $sum" }
