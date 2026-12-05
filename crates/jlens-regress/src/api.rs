@@ -419,7 +419,8 @@ impl Regex {
 
     /// Construct a regex by parsing `pattern` with `flags`, where
     /// `pattern` is an iterator of `u32` Unicode codepoints.
-    /// An Error may be returned if the syntax is invalid.
+    /// An Error may be returned if the syntax is invalid, or (jlens-regress) if a
+    /// value is past U+10FFFF.
     /// This allows parsing regular expressions from exotic strings in
     /// other encodings, such as UTF-16 or UTF-32.
     pub fn from_unicode<I, F>(pattern: I, flags: F) -> Result<Regex, Error>

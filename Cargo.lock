@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "jlens-regress"
-version = "0.35.3"
+version = "0.35.4"
 dependencies = [
  "hashbrown",
  "memchr",

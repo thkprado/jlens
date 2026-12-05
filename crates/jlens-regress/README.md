@@ -212,6 +212,15 @@ Found by outside reviews of jlens (0.35.3):
   code points are joined and intersected by walking both once; and case folding collects its
   characters before it makes a set, the characters that fold computed once.
 
+Found by outside reviews of jlens (0.35.4):
+
+- With `utf16`, a backreference keeps surrogate pairs whole without `u` too, as `find_from_utf16`
+  steps over whole pairs in any mode: `(\uD800)a\1` matched the high half of a pair, and
+  `(\uD800)a\1.*z` then stepped back past the start of the text, a panic in a debug build and
+  undefined behaviour in release with the default features.
+- `Regex::from_unicode` rejects a value past U+10FFFF (`Invalid code point`): `u32::MAX` in a
+  negated class wrapped around and corrupted the set in a release build.
+
 ## Ported from upstream
 
 Last upstream commit reviewed: `b1f6521` (2026-11-24, unreleased after 0.12.0).

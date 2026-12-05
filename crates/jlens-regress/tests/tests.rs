@@ -2428,6 +2428,69 @@ mod utf16_tests {
             0..2
         );
     }
+
+    // jlens-regress: `find_from_utf16` steps over whole surrogate pairs without `u` too, so its
+    // backreferences keep them whole as well. `(\uD800)a\1` matched `0..3`, the high half of the
+    // pair, and `.*z` then stepped back past zero (a panic, or undefined behaviour in release).
+    #[test]
+    fn test_utf16_backreferences_keep_surrogate_pairs_without_u() {
+        let re = |pattern: &str| regress::Regex::new(pattern).unwrap();
+        let pair_after_a = [0xD800, 'a' as u16, 0xD800, 0xDC00];
+        for pattern in [r"(\uD800)a\1", r"(\uD800)a\1.*z", r"(\uD800)a\1.*"] {
+            assert!(
+                re(pattern)
+                    .find_from_utf16(&pair_after_a, 0)
+                    .next()
+                    .is_none(),
+                "{pattern}"
+            );
+        }
+        let low_after_pair = ['z' as u16, 0xD800, 0xDC00, 'a' as u16, 0xDC00, 'a' as u16];
+        assert!(
+            re(r"a(?<=z.*\1a(\uDC00))")
+                .find_from_utf16(&low_after_pair, 0)
+                .next()
+                .is_none()
+        );
+        // A lone surrogate still matches a lone one, and a pair a pair.
+        let lone = [0xD800, 'a' as u16, 0xD800, 'z' as u16];
+        assert_eq!(
+            re(r"(\uD800)a\1.*z")
+                .find_from_utf16(&lone, 0)
+                .next()
+                .unwrap()
+                .range(),
+            0..4
+        );
+        let pairs = to_utf16("😀a😀");
+        assert_eq!(
+            re(r"(😀)a\1")
+                .find_from_utf16(&pairs, 0)
+                .next()
+                .unwrap()
+                .range(),
+            0..5
+        );
+    }
+}
+
+// jlens-regress: `Regex::from_unicode` refuses a value past U+10FFFF, which broke the invariants
+// of a code point set (`[^` and `u32::MAX` wrapped around) and of a packed instruction.
+#[test]
+fn test_from_unicode_refuses_values_past_the_last_code_point() {
+    let pattern = |c: u32| ['[' as u32, '^' as u32, c, ']' as u32];
+    for c in [0x110000, 0x200000, u32::MAX] {
+        for flags in ["", "u", "v"] {
+            assert!(
+                regress::Regex::from_unicode(pattern(c).into_iter(), flags).is_err(),
+                "{c:#X} {flags}"
+            );
+        }
+        assert!(regress::Regex::from_unicode([c].into_iter(), "").is_err());
+    }
+    let re = regress::Regex::from_unicode(pattern(0x10FFFF).into_iter(), "u").unwrap();
+    assert!(re.find("\u{10FFFF}").is_none());
+    assert!(re.find("a").is_some());
 }
 
 #[test]

@@ -1260,12 +1260,12 @@ impl<'a> InputIndexer for Utf16Input<'a> {
         } else {
             return false;
         };
-        // jlens-regress: with `unicode`, the text is a list of code points, so the range compared
-        // never splits a surrogate pair at its far end. Ending between the halves of a pair left
-        // the matcher there, and a loop after it then stepped back over the whole pair, past
-        // its minimum.
+        // jlens-regress: this input steps over whole surrogate pairs, with or without `unicode`
+        // (`find_from_ucs2` reads code units), so the range compared never splits a pair at its
+        // far end. Ending between the halves of a pair left the matcher there, and a loop after
+        // it then stepped back over the whole pair, past its minimum.
         let far_end = if Dir::FORWARD { end } else { start };
-        if self.unicode && self.is_inside_surrogate_pair(self.pos_to_offset(far_end)) {
+        if self.is_inside_surrogate_pair(self.pos_to_offset(far_end)) {
             return false;
         }
 

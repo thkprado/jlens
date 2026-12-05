@@ -2,7 +2,7 @@
 
 use crate::{
     api, charclasses,
-    codepointset::{CodePoint, CodePointSet, Interval, interval_contains},
+    codepointset::{CODE_POINT_MAX, CodePoint, CodePointSet, Interval, interval_contains},
     insn::MAX_CHAR_SET_LENGTH,
     ir,
     types::{
@@ -2410,6 +2410,12 @@ pub fn try_parse<I>(pattern: I, flags: api::Flags) -> Result<ir::Regex, Error>
 where
     I: Iterator<Item = u32> + Clone,
 {
+    // jlens-regress: `Regex::from_unicode` takes any `u32`, and a value past U+10FFFF broke the
+    // invariants of a code point set (`[^` and `u32::MAX` wrapped around) and of a packed
+    // instruction.
+    if let Some(c) = pattern.clone().find(|&c| c > CODE_POINT_MAX) {
+        return error(format!("Invalid code point: {c:#X}"));
+    }
     let mut p = Parser {
         input: pattern.peekable(),
         flags,
