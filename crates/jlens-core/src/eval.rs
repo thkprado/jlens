@@ -3215,7 +3215,7 @@ impl<'a> Evaluator<'_, 'a> {
                 let args = match host.signature() {
                     // A `-` parameter takes the context as `HostCall::input` gives it.
                     Some(sig) => {
-                        sig.validate(args, crate::host::context(input), &mut self.visits())?
+                        sig.validate_host(args, crate::host::context(input), &mut self.visits())?
                     }
                     None => args,
                 };
@@ -3264,7 +3264,7 @@ impl<'a> Evaluator<'_, 'a> {
                     Function::Host(host) => {
                         let full = match host.signature() {
                             Some(sig) => {
-                                sig.validate(full, &Value::Undefined, &mut self.visits())?
+                                sig.validate_host(full, &Value::Undefined, &mut self.visits())?
                             }
                             None => full,
                         };

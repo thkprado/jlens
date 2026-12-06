@@ -174,6 +174,48 @@ fn a_context_parameter_takes_an_input_array_unwrapped() {
     );
 }
 
+/// An array parameter with `-` gets an array from the context, as from an argument: a single
+/// value is wrapped and the items are checked against the subtype, where jsonata-js passes the
+/// context as it is (compatibility.md).
+#[test]
+fn an_array_context_parameter_gets_an_array() {
+    let first = |signature| {
+        HostFunction::with_signature(signature, |args, _| {
+            let items = args[0]
+                .as_ref()
+                .expect("an array, as the signature requires");
+            Ok(Some(items.as_array().expect("an array")[0].clone()))
+        })
+        .unwrap()
+    };
+    let b = Bindings::new()
+        .function("first", first("<a-:x>"))
+        .function("firstn", first("<a<n>-:n>"));
+    assert_eq!(eval("$first()", Some(json!(5)), &b), Some(json!(5)));
+    assert_eq!(
+        eval("a.$first()", Some(json!({"a": "x"})), &b),
+        Some(json!("x"))
+    );
+    assert_eq!(eval("$first()", Some(json!([7, 8])), &b), Some(json!(7)));
+    assert_eq!(eval("$firstn()", Some(json!(5)), &b), Some(json!(5)));
+    assert_eq!(eval("$firstn()", Some(json!([7, 8])), &b), Some(json!(7)));
+    for (source, input) in [
+        ("$firstn()", json!("x")),
+        ("$firstn()", json!([1, "x"])),
+        ("a.$firstn()", json!({"a": {"b": 1}})),
+    ] {
+        let err = eval_with(source, Some(input), &b).unwrap_err();
+        assert_eq!(err.code(), "T0412", "{source}");
+    }
+    // No context: the function gets undefined, as for an argument left out.
+    let b = b.function(
+        "given",
+        HostFunction::with_signature("<a-:b>", |args, _| Ok(Some(json!(args[0].is_some()))))
+            .unwrap(),
+    );
+    assert_eq!(eval("$given()", None, &b), Some(json!(false)));
+}
+
 /// A partial application checks a host function's signature, as a call does, so the function
 /// gets what its signature promises; jsonata-js checks none (compatibility.md).
 #[test]

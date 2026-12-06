@@ -418,6 +418,28 @@ impl Signature {
         context: &Value<'a>,
         visits: &mut Visits<'_>,
     ) -> Result<Vec<Value<'a>>> {
+        self.check(args, context, visits, false)
+    }
+
+    /// [`Self::validate`] for a host function, which gets what the signature promises: the
+    /// context value an array parameter takes is checked and wrapped as an argument is, where
+    /// jsonata-js and the built-ins pass it as it is (`compatibility.md`).
+    pub(crate) fn validate_host<'a>(
+        &self,
+        args: Vec<Value<'a>>,
+        context: &Value<'a>,
+        visits: &mut Visits<'_>,
+    ) -> Result<Vec<Value<'a>>> {
+        self.check(args, context, visits, true)
+    }
+
+    fn check<'a>(
+        &self,
+        args: Vec<Value<'a>>,
+        context: &Value<'a>,
+        visits: &mut Visits<'_>,
+        host: bool,
+    ) -> Result<Vec<Value<'a>>> {
         let symbols: Vec<char> = args.iter().map(Value::signature_symbol).collect();
         let pieces: Vec<(&str, Repeat)> = self.params.iter().map(Param::piece).collect();
         let matched = match_arguments_within(
@@ -444,11 +466,14 @@ impl Signature {
             let matched = &symbols[start..end];
             if matched.is_empty() {
                 if let (true, Some(pattern)) = (param.context, &param.context_pattern) {
-                    if split_pattern(pattern)
-                        .0
-                        .contains(context.signature_symbol())
-                    {
-                        validated.push(context.clone());
+                    let symbol = context.signature_symbol();
+                    if split_pattern(pattern).0.contains(symbol) {
+                        validated.push(if host && param.ty == "a" {
+                            let single = symbol.to_string();
+                            array_arg(param, symbol, &single, context.clone(), arg_index, visits)?
+                        } else {
+                            context.clone()
+                        });
                     } else {
                         let mut err = Error::new("T0411").with("index", arg_index + 1);
                         if let Some(v) = context.to_json_detail() {
@@ -466,37 +491,7 @@ impl Signature {
             for &single in matched {
                 let mut arg = args.get(arg_index).cloned().unwrap_or_default();
                 if param.ty == "a" {
-                    if single == 'm' {
-                        arg = Value::Undefined;
-                    } else {
-                        let mut array_ok = true;
-                        if let Some(subtype) = &param.subtype {
-                            if single != 'a' && matched_str != *subtype {
-                                array_ok = false;
-                            } else if let (Value::Array(a), Some(want)) =
-                                (&arg, subtype.chars().next())
-                                && let Some(first) = a.items().first()
-                            {
-                                let item_type = first.signature_symbol();
-                                visits.add(a.items().len())?;
-                                array_ok = item_type == want
-                                    && a.items().iter().all(|v| v.signature_symbol() == item_type);
-                            }
-                        }
-                        if !array_ok {
-                            let mut err = Error::new("T0412").with("index", arg_index + 1).with(
-                                "type",
-                                array_type_name(param.subtype.as_deref().unwrap_or("")),
-                            );
-                            if let Some(v) = arg.to_json_detail() {
-                                err = err.with("value", v);
-                            }
-                            return Err(err);
-                        }
-                        if single != 'a' {
-                            arg = Value::array(vec![arg], 0);
-                        }
-                    }
+                    arg = array_arg(param, single, &matched_str, arg, arg_index, visits)?;
                 }
                 validated.push(arg);
                 arg_index += 1;
@@ -504,6 +499,50 @@ impl Signature {
         }
         Ok(validated)
     }
+}
+
+/// The value an array parameter takes for `arg`, whose symbol is `single` among the symbols
+/// `matched` for the parameter: undefined stays so, an array has its items checked against the
+/// subtype, and a single value of the subtype is wrapped in an array (`T0412` otherwise).
+fn array_arg<'a>(
+    param: &Param,
+    single: char,
+    matched: &str,
+    arg: Value<'a>,
+    index: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Value<'a>> {
+    if single == 'm' {
+        return Ok(Value::Undefined);
+    }
+    let mut array_ok = true;
+    if let Some(subtype) = &param.subtype {
+        if single != 'a' && matched != *subtype {
+            array_ok = false;
+        } else if let (Value::Array(a), Some(want)) = (&arg, subtype.chars().next())
+            && let Some(first) = a.items().first()
+        {
+            let item_type = first.signature_symbol();
+            visits.add(a.items().len())?;
+            array_ok =
+                item_type == want && a.items().iter().all(|v| v.signature_symbol() == item_type);
+        }
+    }
+    if !array_ok {
+        let mut err = Error::new("T0412").with("index", index + 1).with(
+            "type",
+            array_type_name(param.subtype.as_deref().unwrap_or("")),
+        );
+        if let Some(v) = arg.to_json_detail() {
+            err = err.with("value", v);
+        }
+        return Err(err);
+    }
+    Ok(if single != 'a' {
+        Value::array(vec![arg], 0)
+    } else {
+        arg
+    })
 }
 
 impl Param {

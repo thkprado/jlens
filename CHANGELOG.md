@@ -95,7 +95,9 @@ All notable changes are recorded here. The format follows
   signature and completes the arguments as a call does (`T0410`, `T0412`), where jsonata-js
   checks none: `$twice(?, 2)(123)` gave `<fx:x>` the number `123` in place of a function. A
   parameter with `-` takes an input array itself, as `HostCall::input` gives it, not the
-  wrapper that makes it one context value (`[[1, 2]]` for `[1, 2]`, as jsonata-js passes it).
+  wrapper that makes it one context value (`[[1, 2]]` for `[1, 2]`, as jsonata-js passes it),
+  and as an array parameter it gets an array: `<a<n>-:n>` gives `[5]` for the context `5` and
+  fails with `T0412` for `"x"`, where it passed either as it was.
   `HostCall::input` gives `None` when a level of the input cannot be read from its source, not
   the JSON read before the failure, and the call fails with that level's error. The bindings
   for WebAssembly, Python and Java call through the same functions.
