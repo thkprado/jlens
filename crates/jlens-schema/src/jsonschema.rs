@@ -1876,12 +1876,11 @@ fn either_inner(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     if branches.len() == 1 {
         return branches.pop().unwrap_or_default();
     }
-    let refers =
-        |b: &Shape| b.types.is_empty() && b.enumeration.is_none() && !b.references.is_empty();
-    if !branches.iter().any(refers) {
+    if !branches.iter().any(shape_only_refers) {
         return either_of(branches, copies);
     }
-    let (references, others): (Vec<Shape>, Vec<Shape>) = branches.into_iter().partition(refers);
+    let (references, others): (Vec<Shape>, Vec<Shape>) =
+        branches.into_iter().partition(shape_only_refers);
     let others_empty = others.is_empty();
     let mut out = match others_empty {
         true => Shape::default(),
@@ -1896,6 +1895,12 @@ fn either_inner(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
         merge(&mut out, branch, copies);
     }
     out
+}
+
+/// Whether `shape` only refers to definitions: it says nothing of a value but that it has the
+/// shape of one of them ([`Shape::references`]).
+fn shape_only_refers(shape: &Shape) -> bool {
+    shape.types.is_empty() && shape.enumeration.is_none() && !shape.references.is_empty()
 }
 
 /// [`either`], for branches of which none only refers to definitions.
@@ -2137,6 +2142,11 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
     let numbers =
         |s: &Shape| (s.types.iter()).any(|t| matches!(t, JsonType::Number | JsonType::Integer));
     let (numeric, other_numeric) = (numbers(shape), numbers(&other));
+    // What each says of the values it lists, before the types merge: `null` alone lists one,
+    // and a shape that only refers to definitions leaves its values to them.
+    let null_alone = |s: &Shape| s.enumeration.is_none() && s.types == [JsonType::Null];
+    let (my_null, their_null) = (null_alone(shape), null_alone(&other));
+    let (i_refer, they_refer) = (shape_only_refers(shape), shape_only_refers(&other));
     for t in take(&mut other.types) {
         if !shape.types.contains(&t) {
             shape.types.push(t);
@@ -2237,16 +2247,39 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
         }
         Holds::Either => shape.max_items,
     };
-    // A value of both shapes is one that both list, whichever comes first.
-    match other.enumeration.take() {
-        Some(values) if holds == Holds::Both => {
+    // A value of both shapes is one that both list, whichever comes first. A value of either
+    // is one that either lists, and only if both list theirs, as [`either_of`] reads branches.
+    let theirs = other.enumeration.take();
+    match (holds, shape.enumeration.as_mut(), theirs) {
+        (Holds::Both, _, Some(values)) => {
             narrow_enumeration(shape, values, other.enumeration_inferred);
         }
-        theirs if shape.enumeration.is_none() => {
-            shape.enumeration = theirs;
+        (Holds::Both, _, None) | (Holds::Either, None, None) => {}
+        (Holds::Either, Some(mine), Some(values)) => {
+            for value in values {
+                if !mine.contains(&value) {
+                    mine.push(value);
+                }
+            }
+            shape.enumeration_inferred |= other.enumeration_inferred;
+        }
+        (Holds::Either, Some(_), None) if they_refer => {}
+        (Holds::Either, Some(mine), None) if their_null => {
+            if !mine.contains(&JsonValue::Null) {
+                mine.push(JsonValue::Null);
+            }
+        }
+        (Holds::Either, None, Some(mut values)) if i_refer || my_null => {
+            if my_null && !values.contains(&JsonValue::Null) {
+                values.insert(0, JsonValue::Null);
+            }
+            shape.enumeration = Some(values);
             shape.enumeration_inferred = other.enumeration_inferred;
         }
-        _ => {}
+        (Holds::Either, _, _) => {
+            shape.enumeration = None;
+            shape.enumeration_inferred = false;
+        }
     }
     shape.domain = shape.domain.take().or(other.domain.take());
     for (keyword, value) in take(&mut other.extensions) {
@@ -2489,6 +2522,76 @@ mod tests {
             {"type": "array"}
         ]}));
         assert!(shape.items.is_none());
+    }
+
+    #[test]
+    fn a_merge_of_either_lists_values_only_where_both_do() {
+        let of = |types: Vec<JsonType>, references: Vec<String>| {
+            let mut shape = Shape::default();
+            shape.types = types;
+            shape.references = references;
+            shape
+        };
+        let listing = |values: &[JsonValue], inferred: bool| {
+            let mut shape = of(vec![JsonType::String], vec![]);
+            shape.enumeration = Some(values.to_vec());
+            shape.enumeration_inferred = inferred;
+            shape
+        };
+        let merged = |mut a: Shape, b: Shape| {
+            merge(&mut a, b, &mut Copies::unlimited());
+            (a.enumeration.clone(), a.enumeration_inferred)
+        };
+        let (a, b, c) = (json!("a"), json!("b"), json!("c"));
+        // Both list theirs: the values of either, a guess where either is one.
+        assert_eq!(
+            merged(
+                listing(&[a.clone(), b.clone()], false),
+                listing(&[b.clone(), c.clone()], true)
+            ),
+            (Some(vec![a.clone(), b.clone(), c.clone()]), true)
+        );
+        // One that lists none allows any value of its type, on either side.
+        let string = || of(vec![JsonType::String], vec![]);
+        assert_eq!(
+            merged(listing(std::slice::from_ref(&a), false), string()),
+            (None, false)
+        );
+        assert_eq!(
+            merged(string(), listing(std::slice::from_ref(&a), true)),
+            (None, false)
+        );
+        // `null` alone is one value, as in `either_of`.
+        let null = || of(vec![JsonType::Null], vec![]);
+        assert_eq!(
+            merged(listing(std::slice::from_ref(&a), false), null()),
+            (Some(vec![a.clone(), JsonValue::Null]), false)
+        );
+        assert_eq!(
+            merged(null(), listing(std::slice::from_ref(&a), true)),
+            (Some(vec![JsonValue::Null, a.clone()]), true)
+        );
+        // A shape that only refers to definitions leaves its values to them.
+        let refers = || of(vec![], vec!["#/$defs/x".into()]);
+        assert_eq!(
+            merged(listing(std::slice::from_ref(&a), false), refers()),
+            (Some(vec![a.clone()]), false)
+        );
+        assert_eq!(
+            merged(refers(), listing(std::slice::from_ref(&a), false)),
+            (Some(vec![a.clone()]), false)
+        );
+        // Through a schema: a branch that refers to a recursive definition keeps the list of
+        // the others; one copied in place lists no values of its type.
+        let root = |x: JsonValue| {
+            let doc =
+                json!({"$defs": {"x": x}, "anyOf": [{"enum": ["a", "b"]}, {"$ref": "#/$defs/x"}]});
+            Schema::from_json_schema(&doc).unwrap().root.clone()
+        };
+        let recursive = root(json!({"type": "array", "items": {"$ref": "#/$defs/x"}}));
+        assert_eq!(recursive.references.len(), 1);
+        assert_eq!(recursive.enumeration, Some(vec![a, b]));
+        assert_eq!(root(json!({"type": "string"})).enumeration, None);
     }
 
     #[test]
