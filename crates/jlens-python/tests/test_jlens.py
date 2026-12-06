@@ -251,8 +251,10 @@ def test_deep_results_are_audited_on_a_small_stack():
     # Near the deepest result the core writes (1,000 levels): the audit was converted and
     # dropped by recursion, which overflowed a small stack, at every level (0.39 #20). Windows
     # takes the size as the stack's first commit, not its reserve: the check holds elsewhere.
+    # The results are freed on this thread: on musl, CPython 3.14+ assumes a stack of 4 MB and
+    # frees 990 nested dicts by recursion, which overflows 256 KiB on ARM64 without jlens.
     deep = Expression('($f := function($n) { $n = 0 ? 0 : {"a": $f($n - 1)} }; $f(990))')
-    depths = []
+    depths, kept = [], []
 
     def depth(value):
         levels = 0
@@ -265,6 +267,7 @@ def test_deep_results_are_audited_on_a_small_stack():
             for max_depth in [4, 1000]:
                 audited = deep.evaluate_with_audit(level=level, limits={"max_depth": max_depth})
                 depths.append((depth(audited["result"]), depth(audited["audit"]["header"]["result"])))
+                kept.append(audited)
 
     previous = threading.stack_size(256 << 10)
     try:
