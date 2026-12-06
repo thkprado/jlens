@@ -1,10 +1,14 @@
 package io.github.thkprado.jlens;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The JSON the package reads and writes itself: error envelopes, reads, options, diagnostics
@@ -111,23 +115,41 @@ final class Json {
 
     /**
      * A value as {@link #parse(String)} gives it, as compact JSON text; a map's members in its
-     * order.
+     * order. A number is one of the types {@link Writer} takes, and finite: JSON has no {@code
+     * NaN}, and a value that holds itself has no text (0.39 #26).
+     *
+     * @throws IllegalArgumentException for a number that is not finite or not of those types, a
+     *     map or a list that holds itself, or a value that is not JSON
      */
     static String write(Object value) {
         StringBuilder out = new StringBuilder();
         // What is left to write, the next last: values, and the text between them.
         List<Object> left = new ArrayList<>();
+        // The maps and lists being written, the outermost first.
+        Set<Object> open = Collections.newSetFromMap(new IdentityHashMap<>());
         left.add(value);
         while (!left.isEmpty()) {
             switch (left.removeLast()) {
                 case null -> out.append("null");
                 case Text(String text) -> out.append(text);
+                case Close(Object container, char bracket) -> {
+                    open.remove(container);
+                    out.append(bracket);
+                }
                 case String text -> out.append(quote(text));
                 case Boolean flag -> out.append(flag);
-                case Number number -> out.append(number);
+                case Double number when Double.isFinite(number) -> out.append(number);
+                case Float number when Float.isFinite(number) -> out.append(number);
+                case Integer number -> out.append(number);
+                case Long number -> out.append(number);
+                case Short number -> out.append(number);
+                case Byte number -> out.append(number);
+                case BigInteger number -> out.append(number);
+                case BigDecimal number -> out.append(number);
                 case Map<?, ?> map -> {
+                    opened(open, map);
                     out.append('{');
-                    left.add(new Text("}"));
+                    left.add(new Close(map, '}'));
                     List<Map.Entry<?, ?>> members = new ArrayList<>(map.entrySet());
                     for (int i = members.size() - 1; i >= 0; i--) {
                         left.add(members.get(i).getValue());
@@ -136,8 +158,9 @@ final class Json {
                     }
                 }
                 case List<?> list -> {
+                    opened(open, list);
                     out.append('[');
-                    left.add(new Text("]"));
+                    left.add(new Close(list, ']'));
                     for (int i = list.size() - 1; i >= 0; i--) {
                         left.add(list.get(i));
                         if (i > 0) left.add(new Text(","));
@@ -149,8 +172,18 @@ final class Json {
         return out.toString();
     }
 
+    /** Marks {@code container} as being written: it must not hold itself. */
+    private static void opened(Set<Object> open, Object container) {
+        if (!open.add(container)) {
+            throw new IllegalArgumentException("not a JSON value: a map or a list holds itself");
+        }
+    }
+
     /** Text {@link #write(Object)} writes as it is. */
     private record Text(String text) {}
+
+    /** The end of a map or a list {@link #write(Object)} writes. */
+    private record Close(Object container, char bracket) {}
 
     /** {@code value} as a JSON string. */
     static String quote(String value) {

@@ -365,6 +365,32 @@ class UsesTest {
     }
 
     @Test
+    void jsonTextHasNoNaNAndNoCycle() {
+        // Roadmap 0.39 #26: an enumeration with NaN wrote NaN, which is not JSON, and one that
+        // holds itself looped.
+        List<Object> self = new ArrayList<>();
+        self.add(self);
+        List<Object> shared = List.of(1);
+        for (List<Object> enumeration : List.<List<Object>>of(
+                Arrays.asList(Double.NaN), Arrays.asList(Float.POSITIVE_INFINITY), List.of(self),
+                List.of(new java.util.concurrent.atomic.AtomicLong(1)))) {
+            Uses uses = uses(enumeration);
+            assertThrows(IllegalArgumentException.class, uses::toJson);
+            assertThrows(IllegalArgumentException.class,
+                    () -> uses(List.of("a")).changes(uses).toJson());
+        }
+        // A list met twice, not inside itself, is written twice.
+        assertEquals("{\"input\":{\"a\":{\"enum\":[[1],[1]]}},\"bindings\":{}}",
+                uses(List.of(shared, shared)).toJson());
+    }
+
+    /** An answer whose one path has {@code enumeration}. */
+    private static Uses uses(List<Object> enumeration) {
+        return new Uses(Map.of("a", new Use(false, false, List.of(), enumeration, false, null,
+                null, null)), Map.of(), false);
+    }
+
+    @Test
     void aClosedServiceOrExpressionIsRefused() {
         LanguageService service = LanguageService.of(null);
         Expression expression = Expression.compile("a");

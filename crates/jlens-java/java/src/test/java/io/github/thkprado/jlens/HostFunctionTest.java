@@ -184,6 +184,50 @@ class HostFunctionTest {
         assertEquals(List.of(OptionalInt.of(41), OptionalInt.of(38), OptionalInt.of(45)), spans);
     }
 
+    @Test
+    void aFailureOfAnOuterFunctionBelongsToItsOwnEvaluation() {
+        // Roadmap 0.39 #26: the failure of an outer evaluation's function, called from a nested
+        // one, was kept by the nested evaluation's host, which let it through with the outer
+        // error's byte span, converted in "'é' & $inner()"; the outer evaluation then took it as
+        // an exception, and its audit wrapped it in a cause.
+        String nested = "'€€€€' & $outer(function() { 1 + 'a' })";
+        String direct = "'€€€€' & $plain(function() { 1 + 'a' })";
+        RateException boom = new RateException("The rate service is down");
+        try (Bindings outer = Bindings.builder()
+                        .function("outer", 1, args -> {
+                            JsonataFunction f = (JsonataFunction) args.get(0);
+                            try (Bindings inner = Bindings.builder()
+                                    .function("inner", 0, a -> f.call())
+                                    .build()) {
+                                return evaluate("'é' & $inner()", inner);
+                            }
+                        })
+                        .function("plain", 1, args -> ((JsonataFunction) args.get(0)).call())
+                        .function("boom", 0, args -> {
+                            throw boom;
+                        })
+                        .build();
+                Expression n = Expression.compile(nested);
+                Expression d = Expression.compile(direct);
+                Expression thrown = Expression.compile("$outer(function() { $boom() })")) {
+            // The exception of an outer function the nested evaluation ran is thrown as itself.
+            assertSame(boom, assertThrows(RateException.class,
+                    () -> thrown.evaluateFromJson((String) null, outer)));
+            assertSame(boom, thrown.evaluateWithAudit(null, outer).error().getCause());
+            JlensException expected = assertThrows(JlensException.class,
+                    () -> d.evaluateFromJson((String) null, outer));
+            assertEquals("T2002", expected.code());
+            for (JlensException error : List.of(
+                    assertThrows(JlensException.class, () -> n.evaluateFromJson((String) null, outer)),
+                    n.evaluateWithAudit(null, outer).error())) {
+                assertEquals(expected.code(), error.code());
+                assertEquals(List.of(expected.position(), expected.start(), expected.end()),
+                        List.of(error.position(), error.start(), error.end()));
+                assertNull(error.getCause());
+            }
+        }
+    }
+
     private static final Bindings FUNCTIONS = Bindings.builder()
             .function("add", 2, args -> number(args.get(0)) + number(args.get(1)))
             .function("args", 1, args -> new ArrayList<>(args))

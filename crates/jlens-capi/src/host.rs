@@ -19,7 +19,10 @@
 //! - [`REPLY_ERROR`] then a JSON object: the function failed. With `failure`, a number that
 //!   [`call`] gave, the error is that call's, let through, while the outermost host function
 //!   that call ran in runs: the errors are kept until it returns, so that a host that keeps one
-//!   for later gives the rest too (0.38 #7). Otherwise it is an error of `code`,
+//!   for later gives the rest too (0.38 #7). A failure is taken only by the evaluation it
+//!   belongs to, whose source its offsets are in: from a host function of another evaluation,
+//!   nested in it, the reply is read as if it had no `failure` (0.39 #26). Otherwise it is an
+//!   error of `code`,
 //!   with `message` and `token` when they are given, and `exception`, a number the host gives
 //!   the exception it keeps, which the evaluation's error envelope carries back as
 //!   `hostException` so that the host can throw it again.
@@ -173,14 +176,23 @@ pub fn bindings_free(bindings: u64) -> u32 {
 struct Frame<'a> {
     id: u64,
     call: &'a HostCall<'a>,
-    /// The source of the expression being evaluated, for the offsets of errors.
-    source: &'a str,
+    /// The evaluation the call is made in.
+    evaluation: Evaluation<'a>,
     /// The call this one runs in, if any: a function of an outer call may still be called.
     parent: Option<&'a Frame<'a>>,
 }
 
 scoped_thread_local!(static FRAME: for<'a> &'a Frame<'a>);
-scoped_thread_local!(static SOURCE: for<'a> &'a str);
+scoped_thread_local!(static EVALUATION: for<'a> &'a Evaluation<'a>);
+
+/// An evaluation with host functions.
+#[derive(Clone, Copy)]
+struct Evaluation<'a> {
+    /// The source of its expression, for the offsets of errors.
+    source: &'a str,
+    /// Its number, from [`NUMBERS`]: 0 for none.
+    id: u64,
+}
 
 /// Numbers the frames, and the failures of [`call`], from 1.
 static NUMBERS: AtomicU64 = AtomicU64::new(1);
@@ -188,12 +200,14 @@ static NUMBERS: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     /// The errors of the functions called with [`call`] on this thread, by number, while a
     /// host function runs: one that its host function lets through comes back as its number.
-    static FAILURES: RefCell<Vec<(u64, Error)>> = const { RefCell::new(Vec::new()) };
+    /// Each has the number of the evaluation it belongs to, whose source its offsets are in.
+    static FAILURES: RefCell<Vec<(u64, Error, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `evaluation` of the expression `source`, which the errors of [`call`] are offsets in.
 pub(crate) fn evaluating<R>(source: &str, evaluation: impl FnOnce() -> R) -> R {
-    SOURCE.set(source, evaluation)
+    let id = NUMBERS.fetch_add(1, Ordering::Relaxed);
+    EVALUATION.set(&Evaluation { source, id }, evaluation)
 }
 
 /// Calls host function `index` of the bindings made with `context`.
@@ -238,12 +252,12 @@ fn run(
 
 /// Runs `f` with the frame of call `id` published.
 fn framed<R>(id: u64, call: &HostCall<'_>, f: impl FnOnce() -> R) -> R {
-    let in_source = |source: &str| {
+    let in_evaluation = |evaluation: &Evaluation<'_>| {
         let enter = |parent: Option<&Frame<'_>>| {
             let frame = Frame {
                 id,
                 call,
-                source,
+                evaluation: *evaluation,
                 parent,
             };
             FRAME.set(&frame, f)
@@ -254,10 +268,10 @@ fn framed<R>(id: u64, call: &HostCall<'_>, f: impl FnOnce() -> R) -> R {
             enter(None)
         }
     };
-    if SOURCE.is_set() {
-        SOURCE.with(in_source)
+    if EVALUATION.is_set() {
+        EVALUATION.with(in_evaluation)
     } else {
-        in_source("")
+        in_evaluation(&Evaluation { source: "", id: 0 })
     }
 }
 
@@ -288,12 +302,17 @@ fn read_reply(reply: u64, name: &str) -> jlens_core::Result<Option<Value>> {
 
 /// The error a host function failed with.
 fn host_error(envelope: &Value) -> Error {
+    let evaluation = if EVALUATION.is_set() {
+        EVALUATION.with(|evaluation| evaluation.id)
+    } else {
+        0
+    };
     if let Some(number) = envelope.get("failure").and_then(Value::as_u64)
         && let Some(error) = FAILURES.with_borrow(|failures| {
             failures
                 .iter()
-                .find(|(n, _)| *n == number)
-                .map(|(_, error)| error.clone())
+                .find(|(n, _, of)| *n == number && *of == evaluation)
+                .map(|(_, error, _)| error.clone())
         })
     {
         return error;
@@ -345,9 +364,9 @@ fn call_in(frame: u64, index: u32, arguments: u64) -> Result<Vec<u8>, Vec<u8>> {
             .call
             .function(index as usize)
             .ok_or_else(|| invalid("function", format!("argument {index} is not a function")))?;
-        // The function runs in the evaluation of its frame, whose source the host calls it
-        // makes take for their errors, not that of an evaluation nested since.
-        match SOURCE.set(found.source, || callable.call(&args)) {
+        // The function runs in the evaluation of its frame, which the host calls it makes take
+        // for their errors' offsets and failures, not one nested since.
+        match EVALUATION.set(&found.evaluation, || callable.call(&args)) {
             Ok(None) => Ok(vec![REPLY_UNDEFINED]),
             Ok(Some(value)) => {
                 let mut encoder = Encoder::new(vec![REPLY_VALUES]);
@@ -356,9 +375,10 @@ fn call_in(frame: u64, index: u32, arguments: u64) -> Result<Vec<u8>, Vec<u8>> {
             }
             Err(error) => {
                 let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
-                let mut envelope = envelope(&error, found.source);
+                let mut envelope = envelope(&error, found.evaluation.source);
                 envelope.insert("failure".into(), number.into());
-                FAILURES.with_borrow_mut(|failures| failures.push((number, error)));
+                let of = found.evaluation.id;
+                FAILURES.with_borrow_mut(|failures| failures.push((number, error, of)));
                 let mut reply = vec![REPLY_ERROR];
                 reply.extend_from_slice(
                     jlens_core::format_json(&Value::Object(envelope), false).as_bytes(),

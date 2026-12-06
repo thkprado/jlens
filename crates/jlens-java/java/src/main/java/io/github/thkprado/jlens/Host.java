@@ -20,7 +20,10 @@ import java.util.concurrent.Future;
  * An exception gets a number, which the error the evaluation fails with carries back ({@code
  * hostException}). The error of a function a host function called gets a number from the C API
  * ({@code failure}); when the host function lets it through, it replies with that number, so the
- * error keeps its code and position.
+ * error keeps its code and position. A nested evaluation's host shares the outer one's
+ * exceptions and failures, so that a number means one thing at every level: a host function of
+ * any of them may run a function of another, and the C API takes a failure only in the
+ * evaluation it belongs to, the rest of the reply elsewhere (0.39 #26).
  */
 final class Host {
     /** The host of the evaluation running on this thread with host functions. */
@@ -36,22 +39,29 @@ final class Host {
     /** The host of the evaluation this one runs in, from a host function; null at the top. */
     private final Host outer;
 
-    /** The exceptions the host functions threw, by their numbers. */
-    private final List<Throwable> exceptions = new ArrayList<>();
-    /** The exceptions thrown by {@link JsonataFunction#call}, and the C API's numbers of their errors. */
-    private final Map<Throwable, Long> failures = new IdentityHashMap<>();
+    /** The exceptions the host functions threw, by their numbers; the outermost host's. */
+    private final List<Throwable> exceptions;
+    /**
+     * The exceptions thrown by {@link JsonataFunction#call}, and the C API's numbers of their
+     * errors; the outermost host's.
+     */
+    private final Map<Throwable, Long> failures;
 
     /** The host of an evaluation with {@code bindings}. */
     Host(Bindings bindings) {
         this.context = bindings.context;
         this.functions = bindings.hosted;
         this.outer = CURRENT.isBound() ? CURRENT.get() : null;
+        this.exceptions = outer == null ? new ArrayList<>() : outer.exceptions;
+        this.failures = outer == null ? new IdentityHashMap<>() : outer.failures;
     }
 
     private Host() {
         this.context = 0;
         this.functions = null;
         this.outer = null;
+        this.exceptions = new ArrayList<>();
+        this.failures = new IdentityHashMap<>();
     }
 
     /** A call of a host function in progress, which its {@link JsonataFunction}s call through. */

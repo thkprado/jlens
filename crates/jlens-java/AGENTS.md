@@ -67,6 +67,9 @@ The system property `jlens.library` points the package at a library outside the 
   it leaves them (0.37 #4).
   The upcall never throws: an exception becomes an error reply with its number, and `evaluate`
   throws the same object again. A `JsonataFunction` works on its thread while its call runs.
+  A nested evaluation's `Host` shares the outer one's exceptions and failures, so that a number
+  means one thing at every level; the C API takes a failure only in the evaluation it belongs
+  to (0.39 #26).
 - **Audits** (0.25 #8) are records, decoded from one reply of values; the input is written
   whole, as the core audits JSON values. An error, a host function's exception included (as the
   cause), is the result's, never thrown. Spans are UTF-16, converted by the C API. Trees nest as

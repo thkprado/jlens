@@ -259,6 +259,8 @@ public record UsesChanges(
      *     from paths to a {@link Use}, and {@code changed}, from paths to the components that
      *     changed, each as {@code {"old": …, "new": …}}; an enumeration also has the values
      *     {@code added} and {@code removed}
+     * @throws IllegalArgumentException when an enumeration holds a number that is not finite,
+     *     or of a type JSON text cannot carry, or a map or a list that holds itself
      */
     public String toJson() {
         Map<String, Object> members = new LinkedHashMap<>();

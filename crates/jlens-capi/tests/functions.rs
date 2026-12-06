@@ -17,7 +17,9 @@ const FUNCTIONS: &str = r#"[
     {"name": "fail"},
     {"name": "pass", "arity": 1},
     {"name": "keep", "arity": 1},
-    {"name": "args"}
+    {"name": "args"},
+    {"name": "nest", "arity": 1},
+    {"name": "reach"}
 ]"#;
 
 /// The context the bindings are made with, which `function` checks.
@@ -26,6 +28,10 @@ const CONTEXT: u64 = 7;
 thread_local! {
     /// The frame `$keep` was called in.
     static KEPT: Cell<u64> = const { Cell::new(0) };
+    /// The bindings `$nest` evaluates with, the frame it was called in, the failure `$reach`
+    /// got from its function, and the code of the error its evaluation failed with.
+    static NESTED: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    static INNER: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) };
 }
 
 extern "C" fn function(context: u64, index: u32, frame: u64, arguments: u64) -> u64 {
@@ -49,7 +55,24 @@ extern "C" fn function(context: u64, index: u32, frame: u64, arguments: u64) -> 
             apply(frame, None)
         }
         // $args(...): the arguments as they came, markers included
-        _ => values(&Value::Array(args)),
+        5 => values(&Value::Array(args)),
+        // $nest($f): evaluates `$reach()`, which calls $f, and lets the failure through
+        6 => {
+            let (bindings, _, _) = NESTED.get();
+            NESTED.set((bindings, frame, 0));
+            let inner = failed("'é' & $reach()", bindings);
+            INNER.set(inner["code"].clone());
+            error(json!({"code": inner["code"], "failure": NESTED.get().2}))
+        }
+        // $reach(): calls the function of $nest, and lets its failure through
+        _ => {
+            let (bindings, outer, _) = NESTED.get();
+            let reply = buffers::take(jlens_call(outer, 0, 0)).expect("a reply");
+            let envelope: Value = serde_json::from_slice(&reply[1..]).unwrap();
+            let failure = envelope["failure"].as_u64().unwrap();
+            NESTED.set((bindings, outer, failure));
+            error(json!({"code": "Inner", "failure": failure}))
+        }
     };
     buffers::insert(reply)
 }
@@ -358,8 +381,8 @@ fn json_text_is_cut_by_what_the_bindings_host_functions_read() {
         other => panic!("{other:?}"),
     };
     let same = with(FUNCTIONS);
-    // Without `$args`, the last of the functions.
-    let fewer = with(&format!("{}]", FUNCTIONS.rsplit_once(',').unwrap().0));
+    // Without `$args`.
+    let fewer = with(&FUNCTIONS.replace(r#"{"name": "args"},"#, ""));
     // More sets of functions than an expression keeps reads for.
     let others: Vec<u64> = (0..6)
         .map(|n| {
@@ -489,6 +512,26 @@ fn errors_of_host_functions_keep_their_exception_and_position() {
     assert_eq!(nested["position"], json!(24));
     // `$eval` wraps it, as any error.
     assert_eq!(failed("$eval('$fail()')", bindings)["code"], json!("D3121"));
+    assert_eq!(jlens_bindings_free(bindings), 1);
+}
+
+#[test]
+fn a_failure_is_taken_only_by_the_evaluation_it_belongs_to() {
+    // Roadmap 0.39 #26: a nested evaluation took the outer one's failure, and converted its
+    // byte offsets in its own source.
+    let bindings = bindings();
+    NESTED.set((bindings, 0, 0));
+    let direct = failed("'€€' & $pass(function() { 1 + 'a' })", bindings);
+    let nested = failed("'€€' & $nest(function() { 1 + 'a' })", bindings);
+    assert_eq!(
+        INNER.take(),
+        json!("Inner"),
+        "the nested evaluation's own error"
+    );
+    assert_eq!(direct["code"], json!("T2002"));
+    for key in ["code", "position", "start", "end"] {
+        assert_eq!(nested[key], direct[key], "{key}");
+    }
     assert_eq!(jlens_bindings_free(bindings), 1);
 }
 

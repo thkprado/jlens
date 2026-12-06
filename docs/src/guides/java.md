@@ -90,8 +90,10 @@ undefined result and the text `"null"` for `null`:
 - `now` (an `Instant`) fixes `$now()` and `$millis()`.
 - `seed` fixes `$random()` and `$shuffle()`.
 
-A component left `null` keeps its default, and a negative one throws an
-`IllegalArgumentException`. The package makes each distinct `Options` a native object once, so
+A component left `null` keeps its default. A negative limit throws an
+`IllegalArgumentException`, and so does a `now` more than 8.64e15 ms from 1970, past the range of
+a JavaScript date; a `now` before 1970 is a time like any other, and `seed` takes any `long`, its
+64 bits read as unsigned. The package makes each distinct `Options` a native object once, so
 an application that keeps a few of them pays nothing per evaluation for them.
 
 ## How the input is read

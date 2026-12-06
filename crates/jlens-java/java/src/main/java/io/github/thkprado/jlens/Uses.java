@@ -103,6 +103,8 @@ public record Uses(
      *     true}}, without {@code input} when the expression does not read it and without {@code
      *     everyBinding} when it is false; a {@link Use} has the members that are set, under the
      *     names of its components, the enumeration under {@code enum}
+     * @throws IllegalArgumentException when an enumeration holds a number that is not finite,
+     *     or of a type JSON text cannot carry, or a map or a list that holds itself
      */
     public String toJson() {
         Map<String, Object> members = new LinkedHashMap<>();
