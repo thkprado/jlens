@@ -59,3 +59,30 @@ as #12 (`~/workspaces/logs/m039-29.sh`, logs in `~/workspaces/logs/039-29`), `a`
 +1.5%, `regex` +1.5% median and +0.4% fastest, `regex over a long text` -0.6%; with `--timeout
 60000`, within -5.0% and +1.7%, `regex` +1.7% median and +0.0% fastest. `tuples`' -4.7%/-5.0% is
 on its median only (fastest -0.1%/-0.9%): side A's rounds, not the change.
+
+## #14: the evaluator counts the work of its bulk operations
+
+**What changed on the path.** The array constructor and a step's flattening copy a spliced array
+a chunk of 1,024 items at a time, each chunk a `visit`; a step allocates room for no more results
+than the steps left; the tuple steps, the index stage and a tuple path's last read count a visit
+per tuple; a group-by reads its items where they are (it copied them) and counts one each; `*`
+reads the values where they are; an order-by counts its index. A rope's creation turns on a check
+at each step (the `watched` flag the cancellation token uses), so an evaluation without one pays
+nothing. `cargo xtask ab 9fb0e21 c80a60a --rounds 10` on the M1 (`~/workspaces/logs/m039-14.sh`,
+logs in `~/workspaces/logs/039-14`):
+
+| Mode | Medians | Notes |
+|---|---|---|
+| `evaluate` | -2.7% to +1.6% | `group-by` -2.6%, `distinct items` -2.7%, `recursion` +1.6% (+1.7% fastest) |
+| `document` | -3.4% to +1.9% | `group-by` -3.4%, `path` +1.9% (+0.9% fastest), `recursion` +1.5% |
+| `evaluate`, timeout | -2.7% to +2.4% | `index in a variable` +2.4% (+0.1% fastest), `recursion` +0.0% |
+
+`recursion` is +1.5% in two modes and level with a timeout, on a path the change does not touch
+but through the step's capacity; within the floor of `ab` against itself.
+
+The review's cases on the Ryzen (`jlens eval`, 2 million items read from a file, ~170 ms of it
+parsing): under 500 steps and 10 ms, four copies (`[$a, $a, $a, $a]`), `[1..8].$a`, `$a@$x.$x`,
+`$a{}`, `[[$big]].*` and the order-by stop with `U1006` or `D1012` in the parse's time; the rope
+case (`$h` of 128 MiB) after its first comparison, ~200 ms, one read of two strings within the
+size limit, where it took 518 ms to finish. With a timeout alone, `$a{}` and `-1 in $` finish
+within 10 ms.
