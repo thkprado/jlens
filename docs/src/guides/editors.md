@@ -65,7 +65,10 @@ expressions must give:
 All settings are optional. When `jlens.json` or a JSON file changes, the server reloads the
 configuration and the schemas, and checks the open files again. It relies on the editor's file
 watching, or on the file being saved in the editor. A configuration that cannot be read is
-reported as a message, and its files are checked without settings.
+reported as a message, and its files are checked without settings. The server reads
+`jlens.json` and the schemas only from regular files of at most 32 MiB: a repository opened in
+the editor cannot make it read a device or a pipe. Workspace folders added or removed while the
+editor runs bring their `jlens.json` or take it away.
 
 The client can also pass the same object as `initializationOptions`, relative to the first
 workspace folder. Its patterns come before those of `jlens.json`.
@@ -123,7 +126,8 @@ the `jsonata` language, in files ending in `.jsonata`. It looks for the server i
 1. the setting `jlens.server.path`, the path of a `jlens` program;
 2. the `jlens` binary bundled with the extension, in its packages for Linux, macOS and Windows on
    x86-64, and Linux and macOS on ARM64;
-3. `jlens` on the `PATH`, on other platforms.
+3. `jlens` on the `PATH`, on other platforms: the first that can run, as a shell finds it
+   (on Windows, a folder of the `PATH` may be in quotes).
 
 When it finds none, it says so, and highlighting keeps working. `jlens.server.path` is read
 from user settings only, never from a workspace's: a repository cannot choose which program

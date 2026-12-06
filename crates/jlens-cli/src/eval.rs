@@ -17,6 +17,7 @@ use crate::output::{self, Format, truthy};
 use crate::{ExprSource, print_json, read_json, report};
 
 #[derive(Args)]
+#[command(group = clap::ArgGroup::new("auditing").args(["explain", "audit"]))]
 pub struct EvalArgs {
     #[command(flatten)]
     source: ExprSource,
@@ -75,10 +76,16 @@ pub struct EvalArgs {
     #[arg(long, value_enum, conflicts_with_all = ["ndjson", "filter"])]
     audit: Option<AuditFormat>,
     /// What the audit records (with --explain or --audit).
-    #[arg(long, value_enum, default_value = "decisions")]
+    #[arg(
+        long,
+        value_enum,
+        default_value = "decisions",
+        requires = "auditing",
+        conflicts_with_all = ["ndjson", "filter"]
+    )]
     audit_level: Level,
     /// Write every evaluation event to this file as JSON Lines.
-    #[arg(long, value_name = "FILE", conflicts_with = "ndjson")]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["ndjson", "filter"])]
     trace_log: Option<PathBuf>,
 }
 

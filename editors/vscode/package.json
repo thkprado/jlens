@@ -106,7 +106,7 @@
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node20 --minify",
     "check": "tsc --noEmit",
-    "test": "node --test test/grammar.test.mjs",
+    "test": "node --experimental-strip-types --test test/grammar.test.mjs test/path-search.test.mjs",
     "test:extension": "npm run build && node test/run-extension.mjs"
   },
   "devDependencies": {

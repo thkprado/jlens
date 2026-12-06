@@ -49,6 +49,15 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- The language server reads `jlens.json` and the schemas only from regular files of at most
+  32 MiB (`jlens_lsp::config::MAX_FILE_BYTES`; `jlens check` reads them alike): a `schema`
+  naming `/dev/zero` or `CON` in an untrusted workspace no longer hangs it or fills its memory.
+  It follows workspace folders added and removed while it runs
+  (`workspace/didChangeWorkspaceFolders`). The VS Code extension's search of the `PATH` drops a
+  Windows folder's quotes, and skips a file that cannot run on Linux and macOS.
+- `jlens eval` refuses `--audit-level` with `--ndjson` or `--filter`, or without `--explain` or
+  `--audit`, and `--trace-log` with `--filter`, as the CLI guide says, instead of ignoring them
+  or running anyway.
 - The schema reader copies shapes within a budget in proportion to the schema. A closed tuple
   repeats its positions as its items, a pattern beside a branch of `allOf` takes the branch's
   other fields, and a tuple branch of `anyOf` takes another's items at each position; nested,

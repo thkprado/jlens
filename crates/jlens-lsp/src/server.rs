@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use jlens_schema::{CompletionKind, LanguageService};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
-    DidSaveTextDocument, LogMessage, Notification as _, PublishDiagnostics, ShowMessage,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders, DidCloseTextDocument,
+    DidOpenTextDocument, DidSaveTextDocument, LogMessage, Notification as _, PublishDiagnostics,
+    ShowMessage,
 };
 use lsp_types::request::{
     Completion, HoverRequest, RegisterCapability, Request as _, SignatureHelpRequest,
@@ -17,14 +18,15 @@ use lsp_types::request::{
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
     Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
-    DidChangeWatchedFilesRegistrationOptions, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, Documentation, FileSystemWatcher,
-    GlobPattern, Hover, HoverContents, HoverParams, HoverProviderCapability, InitializeParams,
-    LogMessageParams, MarkupContent, MarkupKind, MessageType, NumberOrString, ParameterInformation,
-    ParameterLabel, PositionEncodingKind, PublishDiagnosticsParams, Registration,
-    RegistrationParams, ServerCapabilities, ServerInfo, ShowMessageParams, SignatureHelp,
-    SignatureHelpOptions, SignatureHelpParams, SignatureInformation, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextEdit, Uri,
+    DidChangeWatchedFilesRegistrationOptions, DidChangeWorkspaceFoldersParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    Documentation, FileSystemWatcher, GlobPattern, Hover, HoverContents, HoverParams,
+    HoverProviderCapability, InitializeParams, LogMessageParams, MarkupContent, MarkupKind,
+    MessageType, NumberOrString, ParameterInformation, ParameterLabel, PositionEncodingKind,
+    PublishDiagnosticsParams, Registration, RegistrationParams, ServerCapabilities, ServerInfo,
+    ShowMessageParams, SignatureHelp, SignatureHelpOptions, SignatureHelpParams,
+    SignatureInformation, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Uri,
+    WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
 };
 use serde_json::Value;
 
@@ -188,6 +190,15 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
             trigger_characters: Some(vec!["(".into(), ",".into()]),
             retrigger_characters: None,
             work_done_progress_options: Default::default(),
+        }),
+        // Folders added to or removed from the workspace are followed, each with its
+        // `jlens.json`.
+        workspace: Some(WorkspaceServerCapabilities {
+            workspace_folders: Some(WorkspaceFoldersServerCapabilities {
+                supported: Some(true),
+                change_notifications: Some(lsp_types::OneOf::Left(true)),
+            }),
+            file_operations: None,
         }),
         ..Default::default()
     }
@@ -434,6 +445,25 @@ impl Server<'_> {
                 else {
                     return Ok(());
                 };
+                self.reload()
+            }
+            DidChangeWorkspaceFolders::METHOD => {
+                let Some(params) = self.params::<DidChangeWorkspaceFoldersParams>(
+                    notification,
+                    DidChangeWorkspaceFolders::METHOD,
+                )?
+                else {
+                    return Ok(());
+                };
+                let removed: Vec<PathBuf> = (params.event.removed.iter())
+                    .filter_map(|f| path_of(&f.uri))
+                    .collect();
+                self.folders.retain(|(root, _)| !removed.contains(root));
+                for path in params.event.added.iter().filter_map(|f| path_of(&f.uri)) {
+                    if !self.folders.iter().any(|(root, _)| *root == path) {
+                        self.folders.push((path, Vec::new()));
+                    }
+                }
                 self.reload()
             }
             #[cfg(test)]

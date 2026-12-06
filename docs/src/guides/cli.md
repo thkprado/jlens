@@ -207,7 +207,7 @@ result: false
 ```
 
 These options apply to a single document; they cannot be combined with `--ndjson` or
-`--filter`.
+`--filter`. `--audit-level` needs `--explain` or `--audit`.
 
 ## `jlens check`
 

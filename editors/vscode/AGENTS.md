@@ -14,6 +14,8 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
 
 - `test/grammar.test.mjs` compares `test/fixtures/*.jsonata` with their `.snap` files
   (`npm test -- --update` rewrites them) and tokenizes the suite and the book.
+  `test/path-search.test.mjs` tests `src/path-search.mts` alone: `.mts`, so that Node strips its
+  types as a module without a warning, and esbuild and `tsc` read it from `./path-search.mjs`.
 - `npm run test:extension` runs `test/extension/` in VS Code on `fixtures/workspace`, with
   `target/debug/jlens` (`cargo build -p jlens-cli` first) or `JLENS_SERVER`.
 

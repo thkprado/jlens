@@ -160,8 +160,41 @@ fn beside(folder: &Path) -> impl FnMut(&str, Option<&str>) -> Result<Option<Valu
 }
 
 fn read(path: &Path) -> Result<Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = read_text(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The most bytes a configuration or a schema file may hold: 32 MiB. A larger one is reported,
+/// and not read.
+pub const MAX_FILE_BYTES: u64 = 32 << 20;
+
+/// The text of the file at `path`, which must be a regular file of at most [`MAX_FILE_BYTES`].
+/// A workspace is not always trusted: a device (`/dev/zero`, `CON`) or a pipe would block the
+/// server or never end, so it is refused before it is opened.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let too_large = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("the file is larger than {} MiB", MAX_FILE_BYTES >> 20),
+        )
+    };
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    // The file may grow after its size was read: the read stops past the limit.
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(text)
 }
 
 /// What a load did not follow or read, for a person: a line for each document that was not
@@ -338,7 +371,7 @@ pub fn parse(value: &Value, root: &Path) -> Result<Vec<Entry>, String> {
 /// Reads `jlens.json` in `root`. A missing file is an empty configuration.
 pub fn load(root: &Path) -> Result<Vec<Entry>, String> {
     let path = root.join(FILE_NAME);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -441,6 +474,33 @@ mod tests {
             assert!(err.contains(&format!("`{old}` is now `{new}`")), "{err}");
         }
         assert!(parse(&json!({"[": {}}), root).is_err());
+    }
+
+    /// Only regular files of at most `MAX_FILE_BYTES` are read (roadmap 0.39 #27): a device
+    /// would block the server, or fill its memory.
+    #[test]
+    fn only_regular_files_of_a_bounded_size_are_read() {
+        let root = std::env::temp_dir().join(format!("jlens-lsp-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("jlens.json")).unwrap();
+        let err = load(&root).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        std::fs::remove_dir(root.join("jlens.json")).unwrap();
+        assert_eq!(load(&root).unwrap().len(), 0, "a missing file is empty");
+
+        let large = std::fs::File::create(root.join("large.json")).unwrap();
+        large.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(large);
+        let err = load_schema(&root.join("large.json")).unwrap_err();
+        assert!(err.contains("larger than 32 MiB"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        #[cfg(unix)]
+        let device = "/dev/zero";
+        #[cfg(windows)]
+        let device = "CON";
+        #[cfg(any(unix, windows))]
+        assert!(load_schema(Path::new(device)).is_err());
     }
 
     #[test]

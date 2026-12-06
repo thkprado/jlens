@@ -434,6 +434,58 @@ fn the_configuration_is_reloaded_when_it_changes() {
     client.shutdown();
 }
 
+/// Folders added to the workspace bring their `jlens.json`, and removed ones take it away
+/// (roadmap 0.39 #27).
+#[test]
+fn workspace_folders_are_followed() {
+    let first = Folder::new("folders-first");
+    let second = Folder::new("folders-second");
+    second.write("order.json", &order_schema());
+    second.write("jlens.json", r#"{"*.jsonata": {"schema": "order.json"}}"#);
+    let (mut client, result) = Client::start(Some(&first.0), json!({}), Value::Null);
+    assert_eq!(
+        result["capabilities"]["workspace"]["workspaceFolders"],
+        json!({"supported": true, "changeNotifications": true})
+    );
+    let rule = second.uri("rule.jsonata");
+    client.open(&rule, "customer.Login");
+    assert!(client.diagnostics(&rule).is_empty(), "not in a folder yet");
+
+    let folder = json!([{"uri": uri(&second.0), "name": "second"}]);
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({"event": {"added": folder, "removed": []}}),
+    );
+    let codes: Vec<String> = client.diagnostics(&rule).into_iter().map(|d| d.0).collect();
+    assert_eq!(codes, ["W0201"]);
+
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({"event": {"added": [], "removed": folder}}),
+    );
+    assert!(client.diagnostics(&rule).is_empty(), "the folder is gone");
+    client.shutdown();
+}
+
+/// A schema that is not a regular file is reported, and not read: a device would block the
+/// server (roadmap 0.39 #27).
+#[cfg(unix)]
+#[test]
+fn a_device_is_not_read_as_a_schema() {
+    let folder = Folder::new("device");
+    folder.write("jlens.json", r#"{"*.jsonata": {"schema": "/dev/zero"}}"#);
+    let (mut client, _) = Client::start(Some(&folder.0), json!({}), Value::Null);
+    let rule = folder.uri("rule.jsonata");
+    client.open(&rule, "customer.Login");
+    assert!(client.diagnostics(&rule).is_empty());
+    let warning = (client.notifications.iter())
+        .find(|n| n.method == "window/showMessage")
+        .expect("a warning");
+    let message = warning.params["message"].as_str().unwrap();
+    assert!(message.contains("not a regular file"), "{message}");
+    client.shutdown();
+}
+
 #[test]
 fn initialization_options_configure_files_too() {
     let folder = Folder::new("options");

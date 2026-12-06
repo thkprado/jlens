@@ -197,6 +197,43 @@ fn eval_cut_input() {
     );
 }
 
+/// The options that explain a result apply to a single document, and `--audit-level` only with
+/// one of those that print the audit: any other combination is refused, not ignored
+/// (roadmap 0.39 #27).
+#[test]
+fn eval_explain_options_refuse_what_they_ignore() {
+    let code = |args: &[&str]| {
+        let mut command = Command::cargo_bin("jlens").unwrap();
+        let out = command
+            .args(args)
+            .write_stdin(r#"{"a":1}"#)
+            .output()
+            .unwrap();
+        out.status.code()
+    };
+    let log = std::env::temp_dir().join(format!("jlens-cli-trace-{}.jsonl", std::process::id()));
+    let log = log.to_str().unwrap();
+    for args in [
+        &["eval", "--ndjson", "--audit-level", "full", "a"][..],
+        &["eval", "--filter", "--audit-level", "full", "a"],
+        &["eval", "--audit-level", "full", "a"],
+        &["eval", "--trace-log", log, "--audit-level", "full", "a"],
+        &["eval", "--filter", "--trace-log", log, "a"],
+        &["eval", "--ndjson", "--trace-log", log, "a"],
+    ] {
+        assert_eq!(code(args), Some(2), "{args:?}");
+    }
+    for args in [
+        &["eval", "--explain", "--audit-level", "full", "a"][..],
+        &["eval", "--audit", "json", "--audit-level", "full", "a"],
+        &["eval", "--trace-log", log, "a"],
+        &["eval", "--filter", "a"],
+    ] {
+        assert_eq!(code(args), Some(0), "{args:?}");
+    }
+    let _ = std::fs::remove_file(log);
+}
+
 /// The input is read up to 1,000 levels deep, not `serde_json`'s 128, the document `--filter`
 /// prints with its integers exact, and deeper input is invalid with no stack overflow
 /// (0.36 #23).

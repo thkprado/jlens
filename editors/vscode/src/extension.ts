@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { LanguageClient } from "vscode-languageclient/node";
+import { searchPath } from "./path-search.mjs";
 
 const INSTALL_URL = "https://thkprado.github.io/jlens/getting-started/installation.html";
 const EXECUTABLE = process.platform === "win32" ? "jlens.exe" : "jlens";
@@ -110,11 +111,9 @@ function findServer(context: vscode.ExtensionContext): Server | string {
   if (isFile(bundled)) {
     return { path: bundled, origin: "bundled" };
   }
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    const candidate = dir && path.join(dir, EXECUTABLE);
-    if (candidate && isFile(candidate)) {
-      return { path: candidate, origin: "PATH" };
-    }
+  const onPath = searchPath(process.env.PATH ?? "", EXECUTABLE, process.platform, isExecutable);
+  if (onPath) {
+    return { path: onPath, origin: "PATH" };
   }
   return "jlens: no language server found. Install the jlens CLI, or set jlens.server.path; highlighting works without it.";
 }
@@ -122,6 +121,20 @@ function findServer(context: vscode.ExtensionContext): Server | string {
 function isFile(file: string): boolean {
   try {
     return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** A file this process may run: on POSIX, one it has the permission to execute, as a shell
+ * skips the others on the `PATH`. */
+function isExecutable(file: string): boolean {
+  if (!isFile(file)) {
+    return false;
+  }
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
   } catch {
     return false;
   }
