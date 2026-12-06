@@ -86,3 +86,28 @@ parsing): under 500 steps and 10 ms, four copies (`[$a, $a, $a, $a]`), `[1..8].$
 case (`$h` of 128 MiB) after its first comparison, ~200 ms, one read of two strings within the
 size limit, where it took 518 ms to finish. With a timeout alone, `$a{}` and `-1 in $` finish
 within 10 ms.
+
+## #15: `$distinct`, order-by, cut input and `&` within their limits
+
+**What changed on the path.** `DeepHasher` counts each array's items and each object's fields as
+visits when it reaches them, a `Visits::add` per array or object, where it summed them and the
+caller added them once per item. An order-by's later terms start their keys at the items reached
+and count the slots they add; the first term keeps `KEYS_AT_ONCE`. `&` and template strings add
+lengths with `checked_add`. `cargo xtask ab bd83fb0 de9c17b --rounds 10` on the M1
+(`~/workspaces/logs/m039-15.sh`, logs in `~/workspaces/logs/039-15`):
+
+| Mode | Medians | Notes |
+|---|---|---|
+| `evaluate` | -2.1% to +1.1% | `distinct items` +0.1%, `strings` -2.1% (-0.3% fastest), `recursion` +1.1% (+0.3% fastest) |
+| `document` | -2.9% to +1.1% | `distinct items` -0.9%, `strings` -2.9% (-0.4% fastest) |
+| `evaluate`, timeout | -2.3% to +0.8% | `index in a variable` -2.3%, `distinct items` -0.2% |
+
+`distinct items` hashes objects through their first fields, not `DeepHasher`. Two cases added to
+the M1's `cases.json` for the run alone (`m039-15b.sh`) take the hasher: `$distinct(items.[productName,
+quantity])` -0.2% (`evaluate`) and -0.5% (`document`), and `items.[[productName], [quantity,
+unitPrice]]`, three counts per item where there was one, +0.8% and +0.7% (+1.1% fastest).
+
+The review's cases on the Ryzen (release `jlens eval`, ~45 ms of it the CLI's start): the
+`$distinct` of a value holding one array along 2^25 paths stops with `U1006` under 500 steps in
+88 ms and with `D1012` under 10 ms in 64 ms, where it took 852 ms; `[1..4096]^(0, …)` with 4,000
+tied terms peaks at 9.7 MiB under 10,000 steps (12.4 MiB under 100,000), where it took 245 MiB.
