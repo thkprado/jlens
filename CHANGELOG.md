@@ -51,7 +51,7 @@ All notable changes are recorded here. The format follows
   crate without `utf16` and with `prohibit-unsafe`, and parses patterns from `&str`, so neither
   reached it.
 - A regular expression whose loop pushes many entries on its backtrack stack at each iteration
-  stops within the limits: `jlens-regress` counted an iteration as one step whatever it pushed,
+  stops within the limits: `jlens-regress` counted an iteration as one step whatever it added,
   and `/((()×10000)){1025}/` over `""` took 2 s and 1.7 GiB before a step limit or a timeout
   stopped it. The stack has a limit too, with or without limits set: a match that passes about
   eight million entries fails with `U1001`, where `/(){100000000}/` took memory until it ran
@@ -59,9 +59,9 @@ All notable changes are recorded here. The format follows
 
 ### Step counts
 
-- A regular expression counts a step of the backtracker for each entry it pushes on its
-  backtrack stack (ADR 0009): `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 2,372 steps,
-  772 before.
+- A regular expression's loop counts a step of the backtracker for each entry an iteration adds
+  to its backtrack stack (ADR 0009): `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 1,604
+  steps, 772 before.
 
 ## [0.38.0]
 

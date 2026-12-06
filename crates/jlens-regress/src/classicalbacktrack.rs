@@ -985,10 +985,9 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         // TODO: we are inconsistent about passing Input by reference or value.
         let input = &inp;
         let re = self.re;
-        // jlens-regress: the depth of the backtrack stack at the last step. Only backtracking
-        // pops entries, so what the stack grew by since is what was pushed, and the next step
-        // counts a step for each entry.
-        let mut pushed_from = self.bts.len();
+        // jlens-regress: the depth of the backtrack stack at the last iteration of a loop. The
+        // next one counts a step for each entry the stack grew by since.
+        let mut last_depth = self.bts.len();
         // These are not really loops, they are just labels that we effectively 'goto'
         // to.
         #[allow(clippy::never_loop)]
@@ -1260,14 +1259,12 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             end_group,
                             negate,
                         );
-                        // A lookaround that outgrew its stack stops the match too, interrupt or
-                        // not (jlens-regress).
                         if I::ENABLED {
                             *countdown = self.poll.countdown;
-                        }
-                        if self.poll.interrupted {
-                            self.bts.truncate(1);
-                            return None;
+                            if self.poll.interrupted {
+                                self.bts.truncate(1);
+                                return None;
+                            }
                         }
                         if matched {
                             ip = continuation as IP;
@@ -1296,14 +1293,12 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             end_group,
                             negate,
                         );
-                        // A lookaround that outgrew its stack stops the match too, interrupt or
-                        // not (jlens-regress).
                         if I::ENABLED {
                             *countdown = self.poll.countdown;
-                        }
-                        if self.poll.interrupted {
-                            self.bts.truncate(1);
-                            return None;
+                            if self.poll.interrupted {
+                                self.bts.truncate(1);
+                                return None;
+                            }
                         }
                         if matched {
                             ip = continuation as IP;
@@ -1339,11 +1334,12 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             return self.stack_exceeded();
                         }
                         if I::ENABLED {
-                            if self.poll.charge(countdown, 1 + (depth - pushed_from)) {
+                            let grown = depth.saturating_sub(last_depth);
+                            if self.poll.charge(countdown, 1 + grown) {
                                 self.bts.truncate(1);
                                 return None;
                             }
-                            pushed_from = depth;
+                            last_depth = depth;
                         }
                         let begin = begin as IP;
                         match self.run_loop(&re.loop_fields(begin), pos, begin, false) {
@@ -1406,15 +1402,11 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
 
             // This after the backtrack loop.
             // A break 'backtrack will jump here.
-            let pushed = self.bts.len() - pushed_from;
-            if I::ENABLED && self.poll.charge(countdown, 1 + pushed) {
+            if I::ENABLED && self.poll.tick(countdown) {
                 self.bts.truncate(1);
                 return None;
             }
             if self.try_backtrack(input, &mut ip, &mut pos, dir) {
-                if I::ENABLED {
-                    pushed_from = self.bts.len();
-                }
                 continue 'nextinsn;
             } else {
                 // We have exhausted the backtracking stack.
@@ -1538,6 +1530,10 @@ impl<Input: InputIndexer, I: Interrupt> BacktrackExecutor<'_, Input, I> {
         let inp = self.input;
         // For anchored regexes, only try matching at the current position
         if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
+            // jlens-regress: as in next_match_with_prefix_search.
+            if self.matcher.poll.interrupted {
+                return None;
+            }
             // If we matched the empty string, we have to increment.
             if end != pos {
                 *next_start = Some(end)
@@ -1568,6 +1564,11 @@ impl<Input: InputIndexer, I: Interrupt> BacktrackExecutor<'_, Input, I> {
                 pos = inp.find_bytes(pos, prefix_search)?;
             }
             if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
+                // jlens-regress: a lookaround that passed the stack's limit failed, so the
+                // match does not stand, interrupt or not.
+                if self.matcher.poll.interrupted {
+                    return None;
+                }
                 // If we matched the empty string, we have to increment.
                 if end != pos {
                     *next_start = Some(end)
@@ -1599,6 +1600,11 @@ impl<Input: InputIndexer, I: Interrupt> BacktrackExecutor<'_, Input, I> {
             // Find the next start location, or None if none.
             pos = inp.find_units(pos, unit_search)?;
             if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
+                // jlens-regress: a lookaround that passed the stack's limit failed, so the
+                // match does not stand, interrupt or not.
+                if self.matcher.poll.interrupted {
+                    return None;
+                }
                 // If we matched the empty string, we have to increment.
                 if end != pos {
                     *next_start = Some(end)

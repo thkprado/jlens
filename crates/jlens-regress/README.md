@@ -220,8 +220,8 @@ Found by outside reviews of jlens (0.35.4):
   undefined behaviour in release with the default features.
 - `Regex::from_unicode` rejects a value past U+10FFFF (`Invalid code point`): `u32::MAX` in a
   negated class wrapped around and corrupted the set in a release build.
-- A step counts each entry pushed on the backtrack stack: a loop's iteration counted one step
-  whatever its body pushed, and `((()×10000)){1025}` over `""` pushed 40 million entries
+- A loop's iteration counts a step for each entry it adds to the backtrack stack: it counted one
+  step whatever its body pushed, and `((()×10000)){1025}` over `""` pushed 40 million entries
   (~1 GiB) before it first asked the interrupt. The stack holds at most `MAX_BACKTRACK_STACK`
   entries, a little under 2^23, with an interrupt or without: past it, the interruptible
   searches return `Interrupted` without asking their interrupt, and the others find no match.

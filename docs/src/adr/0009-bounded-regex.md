@@ -169,8 +169,11 @@ run untrusted expressions to set a timeout. With one set, a regex can no longer 
 A step was a failure or a loop's iteration, whatever the iteration pushed on the backtrack stack.
 A loop around many capture groups pushes four entries for each group at each iteration, so
 `((()×10000)){1025}` over an empty text pushed 40 million entries, about 1 GiB, before the first
-check. A failure and an iteration now count a step for each entry pushed since the step before:
-only backtracking pops entries, so the stack's growth since then is what was pushed. And the stack
+check. An iteration now counts a step for each entry the stack grew by since the iteration before.
+Entries pushed and popped again between two iterations are not counted: each pop is a failure,
+itself a step, and between two steps the backtracker pushes at most what the pattern holds.
+Counting every push at each failure cost 6 to 11% on the engine benchmark's backtracking cases
+with an interrupt, the growth at each iteration nothing measurable. And the stack
 has a limit, `MAX_BACKTRACK_STACK`, a little under 2^23 entries, checked at each iteration, the
 only place where it grows past the size of the pattern. Past it a match fails whether or not it
 has an interrupt: the interruptible searches return `Interrupted` without asking it, which jlens
