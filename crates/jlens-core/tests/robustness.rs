@@ -3390,3 +3390,51 @@ fn an_aggregate_reads_no_item_past_the_steps() {
         assert_eq!(result.unwrap_err().code(), "U1004", "{source}");
     }
 }
+
+/// Bulk work that ran past the limits, uncounted, now counts against them (0.39 #14): copies of
+/// arrays, tuples, a group-by's items, the values of `*`, the keys of one object and the bytes
+/// that reading a rope of `&` copies. Each case succeeded under the limit it fails under here,
+/// and succeeds under the larger one.
+#[test]
+fn the_core_counts_its_work_fifth_pass() {
+    let numbers = json!((0..200_000).collect::<Vec<u32>>());
+    let fields: serde_json::Map<String, serde_json::Value> =
+        (0..200_000).map(|i| (format!("k{i}"), json!(i))).collect();
+    let object = serde_json::Value::Object(fields);
+    // A rope of 4 MiB, each comparison reading two of them.
+    let ropes = "($d := function($s, $n) { $n = 0 ? $s : $d($s & $s, $n - 1) }; \
+                 $h := $d('a', 22); $count([$h & '1', $h & '2'].($ = ($h & 'x'))))";
+    let cases: Vec<(&str, Option<&serde_json::Value>, u64)> = vec![
+        // The items an array constructor copies, and those a step flattens.
+        ("($a := $; $count([$a, $a, $a, $a]))", Some(&numbers), 100),
+        ("($a := $; $count([1..4].$a))", Some(&numbers), 100),
+        // The tuples a step makes, and the items of a group-by with no pairs.
+        ("($a := $; $count([1]@$y.$a))", Some(&numbers), 100),
+        ("($a := $; $a{})", Some(&numbers), 100),
+        // The values of `*`, and the keys of one object read again and again.
+        ("$count($.*)", Some(&object), 100),
+        ("$sum([1..10].$count($keys($$)))", Some(&object), 100),
+        (ropes, None, 400),
+    ];
+    let mut wrong = Vec::new();
+    for (source, input, steps) in &cases {
+        let under = code_under(source, *input, &Options::new().max_steps(*steps));
+        let over = code_under(source, *input, &Options::new().max_steps(100 * steps));
+        if under.as_deref() != Some("U1006") || over.is_some() {
+            wrong.push(format!("{source:.80}: {under:?}, {over:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `$sort` checks the size limit before it copies the items, and `$map` allocates no more room
+/// than the steps and the size limit allow (0.39 #14).
+#[test]
+fn sort_and_map_check_their_size_before_they_copy() {
+    let numbers = json!((0..200_000).collect::<Vec<u32>>());
+    let options = Options::new().max_steps(5).max_array_length(10);
+    let code = code_under("$sort($)", Some(&numbers), &options);
+    assert_eq!(code.as_deref(), Some("U1001"));
+    let code = code_under("$map($, function($x) { $x })", Some(&numbers), &options);
+    assert_eq!(code.as_deref(), Some("U1006"));
+}

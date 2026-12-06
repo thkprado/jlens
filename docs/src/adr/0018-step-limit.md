@@ -110,6 +110,17 @@ timeout, a limit an application does not set changes nothing.
    1,024 items too, and read a chunk of items only when the steps left pay for it: otherwise
    they give way to the general path, which reads no level past the budget (0.38 #31).
 
+   Since 0.39 #14 the bulk operations of the evaluator count as they work, so that a long one
+   reads the clock while it runs: the items an array constructor or a step copies from an
+   array, a chunk at a time, the tuples a step makes and reads, the items of a group-by, the
+   values of `*`, the index of an order-by, the items `in` compares, a chunk at a time, and the
+   keys of a single object given to `$keys`; a range counts its items before it allocates
+   them. A string that `&` joins into a rope is made when something reads it, wherever that
+   is, out of the evaluation's sight: the bytes each read copies are counted on the thread,
+   and the evaluation counts them, a visit for each 16, at its next step and when it ends,
+   once it has made a rope. An audit captures a rope's prefix without making its text, so
+   that it moves no read and counts the same steps.
+
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
    a size limit (`U1001`, which carries only a message) without reading the message, as it
@@ -120,9 +131,10 @@ timeout, a limit an application does not set changes nothing.
    are what is reproducible.
 
    **What the limit does not bound** is the work inside one step, which the size limits
-   already bound: a range (`[1..n]`, up to `max_array_length` items), `$sort` without a
-   function (its comparisons), `$string` and the conversion of the result, deep equality,
-   `$join`, `$reverse`, `$distinct`, reading the input and parsing a `Document`. The work a host
+   already bound: a string built within `max_string_length` (`$join`, `$pad`, a case
+   conversion), a rope's read until the next step counts it, a copy such as `$reverse`'s,
+   reading the input and parsing a `Document`; the walks and copies above were in this list
+   until 0.38 #31 and 0.39 #14 counted them. The work a host
    function does in its own code is the application's to bound; only its calls back count.
    Under a step limit, the time of one evaluation is bounded by the steps times the largest
    step, not by the steps alone.

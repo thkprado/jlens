@@ -64,12 +64,30 @@ All notable changes are recorded here. The format follows
   stopped it. The stack has a limit too, with or without limits set: a match that passes about
   eight million entries fails with `U1001`, where `/(){100000000}/` took memory until it ran
   out.
+- The evaluator counts the work of its bulk operations as visits, a step for each 1,024, while
+  it works (ADR 0018): the items an array constructor or a step copies from an array, the
+  tuples a step makes and reads, the items of a group-by, the values of `*`, the index of an
+  order-by, the items of a range (before it is allocated), those `in` compares (a chunk at a
+  time), and the keys of a single object given to `$keys`. Each ran past a step limit and a
+  timeout: four copies of an array of 2 million items took 399 ms under a limit of 500 steps
+  and 10 ms, and `$big{}` walked every item with no step. Reading a string joined by `&` counts
+  a visit for each 16 bytes it copies, at the next step: each `$h & '1'` read copied all of a
+  long `$h`, 707 ms within 500 steps. `$sort` checks the size limit before it copies the array,
+  and `$map` allocates room for no more results than the steps and the size limit allow. An
+  audit captures the prefix of a joined string it keeps without making its text.
 
 ### Step counts
 
 - A regular expression's loop counts a step of the backtracker for each entry an iteration adds
   to its backtrack stack (ADR 0009): `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 1,604
   steps, 772 before.
+- The copies of arrays, the tuples, the items of a group-by and an order-by, the values of `*`,
+  the keys of one object and the bytes copied by reading a joined string are visits (0.39 #14):
+  `$boolean([[1..3000], 0])` and `$string([[1..3000], 0])` take 15 steps, 12 before, as the
+  constructor copies the range's 3,000 items, and
+  `($x := [[1..3000], 0]; $y := [[1..3000], 0]; $x = $y)` takes 31, 25 before. A step that
+  reads a short array, or a string shorter than 16 KiB, takes the steps it took, as 1,024
+  visits make a step.
 
 ## [0.38.0]
 

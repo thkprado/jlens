@@ -436,6 +436,10 @@ pub(crate) const DEFAULT_MAX_ARRAY_LENGTH: usize = 1 << 24;
 /// nested in itself a few times can stand for far more text than the memory it uses.
 pub(crate) const DEFAULT_MAX_RESULT_SIZE: usize = 1 << 28;
 
+/// The bytes a rope's read copies for each visit it counts (0.39 #14), about as long as a visit
+/// of an item takes.
+const ROPE_BYTES_PER_VISIT: u64 = 16;
+
 /// The state of one evaluation.
 pub(crate) struct Evaluator<'t, 'a> {
     depth: usize,
@@ -491,6 +495,12 @@ pub(crate) struct Evaluator<'t, 'a> {
     /// Whether each step reads [`Self::source`] or the cancellation token: one test on each
     /// node for both when the evaluation has neither.
     watched: bool,
+    /// Whether the evaluation has joined strings with `&` into a rope ([`Text::Joined`]), whose
+    /// reads each step then counts: set with [`Self::watched`].
+    ropes: bool,
+    /// The bytes copied by reading ropes on this thread ([`crate::text::copied`]) when the
+    /// evaluation last counted them, less what was too few for a visit.
+    copied: Cell<u64>,
     /// The stack's floor ([`crate::stack::floor`]) for the segment the evaluation runs on:
     /// below it, a node grows the stack (natively) or fails with `D1011` (WebAssembly).
     stack_floor: usize,
@@ -732,6 +742,8 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
         clock: None,
         tracer,
         watched: source.is_some() || limits_cancel,
+        ropes: false,
+        copied: Cell::new(0),
         source,
         literals: Vec::new(),
         stack_floor: crate::stack::floor(),
@@ -778,6 +790,11 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
     let result = ev.eval(&ast.root, &input, &env).and_then(|v| {
         // A level that could not be read fails the evaluation before its result is written.
         ev.read_failure()?;
+        // Ropes read after the last step are counted too, so that an audit, which reads none
+        // of them but may move a read to another step, counts the same steps.
+        if ev.ropes {
+            ev.ropes_read()?;
+        }
         let output = Output {
             value: &v,
             limit: ev.limits.max_result_size,
@@ -969,8 +986,37 @@ impl<'a> Evaluator<'_, 'a> {
         if self.watched {
             self.read_failure()?;
             self.cancelled()?;
+            if self.ropes {
+                self.ropes_read()?;
+            }
         }
         Ok(())
+    }
+
+    /// Counts the bytes that reading ropes copied since the last step, a visit for each
+    /// [`ROPE_BYTES_PER_VISIT`]: each `$h & '1'` read copied all of a long `$h`, 707 ms of
+    /// copies within 500 steps (0.39 #14). A read happens wherever the text is needed, so it
+    /// is counted at the next step, after it: one read is within the size limit.
+    #[cold]
+    #[inline(never)]
+    fn ropes_read(&self) -> Result<()> {
+        let now = crate::text::copied();
+        let bytes = now.wrapping_sub(self.copied.get());
+        if bytes < ROPE_BYTES_PER_VISIT {
+            return Ok(());
+        }
+        self.copied
+            .set(now.wrapping_sub(bytes % ROPE_BYTES_PER_VISIT));
+        self.visit(usize::try_from(bytes / ROPE_BYTES_PER_VISIT).unwrap_or(usize::MAX))
+    }
+
+    /// Turns on the count of rope reads: from now on, each step counts those since the last.
+    #[cold]
+    #[inline(never)]
+    fn watch_ropes(&mut self) {
+        self.copied.set(crate::text::copied());
+        self.ropes = true;
+        self.watched = true;
     }
 
     /// Spends `steps` of the budget, those the general path would take where a fast path skips
@@ -1014,6 +1060,15 @@ impl<'a> Evaluator<'_, 'a> {
     #[inline]
     fn can_spend(&self, steps: u64) -> bool {
         self.steps.get() >= steps || self.steps.get().saturating_add(self.reserve.get()) >= steps
+    }
+
+    /// The steps left to spend, as a bound on the items a loop that spends a step on each can
+    /// reach: room for them is allocated up front, not for an input far past the budget
+    /// (0.39 #14).
+    #[inline]
+    pub(crate) fn steps_left(&self) -> usize {
+        let left = self.steps.get().saturating_add(self.reserve.get());
+        usize::try_from(left).unwrap_or(usize::MAX)
     }
 
     /// Gives back `steps` spent by a fast path that then gave way to the general path.
@@ -1134,6 +1189,18 @@ impl<'a> Evaluator<'_, 'a> {
             }
             _ => self.visit_polled(visits),
         }
+    }
+
+    /// Appends `items` to `out`, each item a visit, counted a chunk at a time as they are copied,
+    /// so that a long copy reads the clock while it runs, not only before (0.39 #14).
+    #[inline]
+    fn extend_counted(&self, out: &mut Vec<Value<'a>>, items: &[Value<'a>]) -> Result<()> {
+        out.reserve(items.len());
+        for chunk in items.chunks(Visits::PER_STEP as usize) {
+            self.visit(chunk.len())?;
+            out.extend_from_slice(chunk);
+        }
+        Ok(())
     }
 
     #[cold]
@@ -1524,10 +1591,13 @@ impl<'a> Evaluator<'_, 'a> {
                 // The tuple stream carries ancestry information for an enclosing path.
                 result_seq = bindings.clone();
             } else {
-                let items = bindings
-                    .as_array()
-                    .map(|a| a.items().iter().map(|t| tuple_get(t, "@")).collect())
-                    .unwrap_or_default();
+                // Each tuple read is a visit (0.39 #14).
+                let tuples = bindings.as_array().map_or(&[][..], |a| a.items());
+                let mut items = Vec::with_capacity(tuples.len());
+                for tuple in tuples {
+                    self.visit(1)?;
+                    items.push(tuple_get(tuple, "@"));
+                }
                 result_seq = Value::sequence(items);
             }
             tuple_bindings = Some(bindings);
@@ -1582,7 +1652,8 @@ impl<'a> Evaluator<'_, 'a> {
             }
             _ => None,
         };
-        let mut results = Vec::with_capacity(items.len());
+        // Each item spends a step, so the results take no more room than the steps left.
+        let mut results = Vec::with_capacity(items.len().min(self.steps_left()));
         let mut arrays = false;
         for item in items {
             let direct = match field {
@@ -1635,8 +1706,10 @@ impl<'a> Evaluator<'_, 'a> {
         for res in results {
             match &res {
                 Value::Array(a) if !a.has(CONS) => {
+                    // Each item copied is a visit: `[1..8].$a` copied eight times the items of
+                    // `$a` in eight steps (0.39 #14).
                     self.check_array(out.len() + a.items().len())?;
-                    out.extend(a.items().iter().cloned());
+                    self.extend_counted(&mut out, a.items())?;
                 }
                 _ => {
                     self.check_array(out.len() + 1)?;
@@ -1659,6 +1732,8 @@ impl<'a> Evaluator<'_, 'a> {
                     if let Value::Array(a) = &result {
                         let key: Rc<str> = var.as_str().into();
                         for (ee, tuple) in a.items().iter().enumerate() {
+                            // Each tuple given its position is a visit (0.39 #14).
+                            self.visit(1)?;
                             if let Value::Object(o) = tuple {
                                 o.borrow_mut().insert(key.clone(), Value::Number(ee as f64));
                             }
@@ -1690,6 +1765,7 @@ impl<'a> Evaluator<'_, 'a> {
                     // (compatibility.md). The tuples are the path's own, as for an index stage.
                     if let (Some(index), Value::Array(arr)) = (&index, &sorted) {
                         for (ss, tuple) in arr.items().iter().enumerate() {
+                            self.visit(1)?;
                             if let Value::Object(o) = tuple {
                                 o.borrow_mut()
                                     .insert(index.clone(), Value::Number(ss as f64));
@@ -1700,19 +1776,18 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 None => {
                     let sorted = self.sort(step, terms, input, env)?;
-                    let tuples = sorted
-                        .items_or_self()
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ss, item)| {
-                            let mut tuple = Map::default();
-                            tuple.insert(at.clone(), item);
-                            if let Some(index) = &index {
-                                tuple.insert(index.clone(), Value::Number(ss as f64));
-                            }
-                            Value::object(tuple)
-                        })
-                        .collect();
+                    // Each tuple made is a visit (0.39 #14).
+                    let items = sorted.items_or_self();
+                    let mut tuples = Vec::with_capacity(items.len());
+                    for (ss, item) in items.into_iter().enumerate() {
+                        self.visit(1)?;
+                        let mut tuple = Map::default();
+                        tuple.insert(at.clone(), item);
+                        if let Some(index) = &index {
+                            tuple.insert(index.clone(), Value::Number(ss as f64));
+                        }
+                        tuples.push(Value::object(tuple));
+                    }
                     Value::array(tuples, SEQUENCE | TUPLE_STREAM)
                 }
             };
@@ -1726,25 +1801,26 @@ impl<'a> Evaluator<'_, 'a> {
             + usize::from(index.is_some())
             + usize::from(label.is_some());
 
-        let bindings: Vec<Value<'a>> = match tuple_bindings {
-            Some(b) => b.items_or_self(),
-            None => input
-                .as_array()
-                .map(|a| {
-                    a.items()
-                        .iter()
-                        .map(|item| {
-                            let mut t = Map::default();
-                            t.insert(at.clone(), item.clone());
-                            Value::object(t)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+        // The tuples are read where they are, and each made from the input is a visit (0.39 #14).
+        let mut made: Vec<Value<'a>> = Vec::new();
+        let bindings: &[Value<'a>] = match tuple_bindings {
+            Some(Value::Array(a)) => a.items(),
+            Some(b) => std::slice::from_ref(b),
+            None => {
+                let items = input.as_array().map_or(&[][..], |a| a.items());
+                made.reserve(items.len());
+                for item in items {
+                    self.visit(1)?;
+                    let mut t = Map::default();
+                    t.insert(at.clone(), item.clone());
+                    made.push(Value::object(t));
+                }
+                &made
+            }
         };
 
         let mut out = Vec::new();
-        for tuple in &bindings {
+        for tuple in bindings {
             let step_env = self.frame_from_tuple(env, tuple);
             let context = tuple_get(tuple, "@");
             let res = self.eval(step, &context, &step_env);
@@ -1762,8 +1838,11 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 other => (std::slice::from_ref(other), false),
             };
+            // Each tuple made is a visit: `$a@$x.$x` made a tuple for each item of `$a` in one
+            // step (0.39 #14).
             self.check_array(out.len() + items.len())?;
             for (bb, item) in items.iter().enumerate() {
+                self.visit(1)?;
                 let room = match (res_is_tuple, item) {
                     (true, Value::Object(o)) => o.borrow().len(),
                     (true, _) => 0,
@@ -2245,8 +2324,13 @@ impl<'a> Evaluator<'_, 'a> {
                 };
                 let l = side(lhs)?;
                 let r = side(rhs)?;
-                self.check_string(l.len() + r.len())
-                    .map(|()| Value::String(Text::join(l, r)))
+                self.check_string(l.len() + r.len()).map(|()| {
+                    let text = Text::join(l, r);
+                    if text.is_joined() && !self.ropes {
+                        self.watch_ropes();
+                    }
+                    Value::String(text)
+                })
             }
             BinaryOp::Range => self.range_counted(&lhs, &rhs),
             // The items are compared where they are: a copy of the list, for each item of a
@@ -2261,14 +2345,22 @@ impl<'a> Evaluator<'_, 'a> {
 
     /// `lhs..rhs`, each item a visit (0.38 #31). Out of line, as `in`: their code in the operators'
     /// match made `recursion` 2-3% slower.
+    /// The items are counted before they are made: `[1..10000000]` took 374 ms and 240 MB
+    /// under a step limit of 10 (0.39 #14).
     #[inline(never)]
     fn range_counted(&self, lhs: &Value<'a>, rhs: &Value<'a>) -> Result<Value<'a>> {
-        let v = range(lhs, rhs, self.limits.max_array_length)?;
-        self.visit(v.as_array().map_or(0, |a| a.len()))?;
-        Ok(v)
+        let Some((l, r)) = range_bounds(lhs, rhs, self.limits.max_array_length)? else {
+            return Ok(Value::Undefined);
+        };
+        self.visit((r - l + 1) as usize)?;
+        Ok(Value::sequence(
+            (l..=r).map(|n| Value::Number(n as f64)).collect(),
+        ))
     }
 
-    /// `lhs in rhs`, each item compared a visit (0.38 #31).
+    /// `lhs in rhs`, each item compared a visit (0.38 #31), counted a chunk at a time: the
+    /// count after the whole scan let `0 in $big` scan 2 million items past a step limit of
+    /// 200 (0.39 #14).
     #[inline(never)]
     fn member(&self, lhs: &Value<'a>, rhs: &Value<'a>) -> Result<bool> {
         if lhs.is_undefined() {
@@ -2276,10 +2368,14 @@ impl<'a> Evaluator<'_, 'a> {
         }
         Ok(match rhs {
             Value::Array(a) => {
-                let items = a.items();
-                let found = items.iter().position(|item| item.strict_eq(lhs));
-                self.visit(found.map_or(items.len(), |i| i + 1))?;
-                found.is_some()
+                for chunk in a.items().chunks(Visits::PER_STEP as usize) {
+                    let found = chunk.iter().position(|item| item.strict_eq(lhs));
+                    self.visit(found.map_or(chunk.len(), |i| i + 1))?;
+                    if found.is_some() {
+                        return Ok(true);
+                    }
+                }
+                false
             }
             rhs => rhs.strict_eq(lhs),
         })
@@ -2304,8 +2400,10 @@ impl<'a> Evaluator<'_, 'a> {
             } else {
                 match &value {
                     Value::Array(a) => {
+                        // Each item copied is a visit: twenty-one levels of `[$a, $a]` and
+                        // four copies took 399 ms past a step limit of 500 (0.39 #14).
                         self.check_array(out.len() + a.items().len())?;
-                        out.extend(a.items().iter().cloned());
+                        self.extend_counted(&mut out, a.items())?;
                     }
                     other => {
                         self.check_array(out.len() + 1)?;
@@ -2338,16 +2436,21 @@ impl<'a> Evaluator<'_, 'a> {
         if let Some(item) = single {
             return self.object_of_item(pairs, expr, item, env);
         }
-        let mut items = input.items_or_self();
-        if items.is_empty() && !reduce {
+        // The items are read where they are, each a visit: `$big{}` copied and walked them with
+        // no step (0.39 #14).
+        let undefined = [Value::Undefined];
+        let items = match &input {
             // An empty input still produces a literal object.
-            items.push(Value::Undefined);
-        }
+            Value::Array(a) if a.items().is_empty() && !reduce => &undefined[..],
+            Value::Array(a) => a.items().as_slice(),
+            other => std::slice::from_ref(other),
+        };
 
         // key -> (items, index of the key/value pair that produced it); the items are joined once
         // at the end, as jsonata-js's repeated `fn.append` would join them
         let mut groups: IndexMap<Rc<str>, (Vec<Value<'a>>, usize)> = IndexMap::new();
-        for item in &items {
+        for item in items {
+            self.visit(1)?;
             let frame = if reduce {
                 self.frame_from_tuple(env, item)
             } else {
@@ -2484,6 +2587,8 @@ impl<'a> Evaluator<'_, 'a> {
         }
         let items = arr.items();
         let is_tuple = arr.is_tuple_stream();
+        // The index of each item is a visit, counted before the index is allocated (0.39 #14).
+        self.visit(items.len())?;
         // jsonata-js evaluates the keys of both items at every comparison. Each item's key for
         // each term is kept on first use instead: the keys are still evaluated in the order
         // jsonata-js first evaluates them, so the first error is the same. A term's keys grow
@@ -3623,8 +3728,9 @@ fn is_range_integer<'a>(v: &Value<'a>) -> bool {
     matches!(v, Value::Number(n) if n.fract() == 0.0 && n.abs() <= SAFE)
 }
 
-/// `lhs..rhs`, whose result holds at most `max` items.
-fn range<'a>(lhs: &Value<'a>, rhs: &Value<'a>, max: usize) -> Result<Value<'a>> {
+/// The first and last items of `lhs..rhs`, which holds at most `max` items; `None` when it is
+/// undefined.
+fn range_bounds<'a>(lhs: &Value<'a>, rhs: &Value<'a>, max: usize) -> Result<Option<(i64, i64)>> {
     if !lhs.is_undefined() && !is_range_integer(lhs) {
         return Err(Error::new("T2003").with_value("value", lhs));
     }
@@ -3632,10 +3738,10 @@ fn range<'a>(lhs: &Value<'a>, rhs: &Value<'a>, max: usize) -> Result<Value<'a>> 
         return Err(Error::new("T2004").with_value("value", rhs));
     }
     let (Some(l), Some(r)) = (lhs.as_number(), rhs.as_number()) else {
-        return Ok(Value::Undefined);
+        return Ok(None);
     };
     if l > r {
-        return Ok(Value::Undefined);
+        return Ok(None);
     }
     let size = r - l + 1.0;
     if size > 1e7 {
@@ -3644,10 +3750,7 @@ fn range<'a>(lhs: &Value<'a>, rhs: &Value<'a>, max: usize) -> Result<Value<'a>> 
     if size > max as f64 {
         return Err(array_too_long(max));
     }
-    let (l, r) = (l as i64, r as i64);
-    Ok(Value::sequence(
-        (l..=r).map(|n| Value::Number(n as f64)).collect(),
-    ))
+    Ok(Some((l as i64, r as i64)))
 }
 
 /// The error of an array that would exceed the size limit of `limit` items.
@@ -3668,23 +3771,24 @@ fn wildcard<'a>(input: &Value<'a>, max: usize, visits: &mut Visits<'_>) -> Resul
     // array; the flags are reproduced here.
     let mut items = Vec::new();
     let mut plain = false;
+    // Each value is a visit, read where it is: a copy of them all came first, and a value that
+    // is not an array counted nothing (0.39 #14).
+    let mut each = |value: &Value<'a>| -> Result<()> {
+        visits.visit()?;
+        match value {
+            Value::Array(_) => {
+                plain = true;
+                flatten(value, &mut items, max, visits)
+            }
+            other => push_within(&mut items, other.clone(), max),
+        }
+    };
     // In JavaScript an array is an object whose keys are its indices, so `*` also yields the
     // items of an array.
-    let values: Vec<Value<'a>> = match input {
-        Value::Object(o) => o.borrow().values().cloned().collect(),
-        Value::Array(a) => a.items().clone(),
-        _ => Vec::new(),
-    };
-    {
-        for value in &values {
-            match value {
-                Value::Array(_) => {
-                    flatten(value, &mut items, max, visits)?;
-                    plain = true;
-                }
-                other => push_within(&mut items, other.clone(), max)?,
-            }
-        }
+    match input {
+        Value::Object(o) => o.borrow().values().try_for_each(&mut each)?,
+        Value::Array(a) => a.items().iter().try_for_each(&mut each)?,
+        _ => {}
     }
     Ok(Value::array(items, if plain { 0 } else { SEQUENCE }))
 }
@@ -3771,7 +3875,10 @@ fn reduce_tuple_stream<'a>(
     let mut fields: IndexMap<Rc<str>, Vec<Value<'a>>> = IndexMap::new();
     for tuple in a.items() {
         // Read in place: a copy of the tuple's fields would be dropped once read (0.32 #20).
+        // Each tuple and each of its fields is a visit (0.39 #14).
+        visits.visit()?;
         let Value::Object(o) = tuple else { continue };
+        visits.add(o.borrow().len())?;
         for (k, v) in o.borrow().iter() {
             match fields.get_mut(k) {
                 Some(values) => values.push(v.clone()),

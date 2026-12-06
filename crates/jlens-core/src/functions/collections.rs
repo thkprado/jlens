@@ -27,8 +27,15 @@ pub(super) fn map<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'_
         return Ok(Value::Undefined);
     }
     let func = arg(&a, 1);
-    let items = arr.items_or_self();
-    let mut out = Vec::with_capacity(items.len());
+    // The items are read where they are, not copied before the first call.
+    let items = match &arr {
+        Value::Array(a) => a.items().as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    // Each call spends a step, and the result is at most the size limit: room for the whole
+    // input came first, 120 MB for 5 million items under a limit of 10 (0.39 #14).
+    let room = items.len().min(ev.steps_left()).min(ev.max_array_length());
+    let mut out = Vec::with_capacity(room);
     for (i, item) in items.iter().enumerate() {
         let args = hof_args(&func, item.clone(), Value::Number(i as f64), arr.clone());
         let res = call(ev, &func, args, c)?;
@@ -193,6 +200,8 @@ fn keys_of<'a>(
             if o.len() > max {
                 return Err(crate::eval::array_too_long(max));
             }
+            // Each key is a visit, as in an array of objects (0.39 #14).
+            visits.add(o.len())?;
             out.extend(o.keys().cloned());
             Ok(())
         }
@@ -361,6 +370,8 @@ pub(super) fn sort<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
     if items.len() <= 1 {
         return Ok(arr.clone());
     }
+    // The result's size is checked before the items are copied (0.39 #14).
+    ev.check_array(items.items().len())?;
     let comparator = arg(&a, 1);
     let sorted = if comparator.is_undefined() {
         let numbers = arr.is_array_of_numbers()?;

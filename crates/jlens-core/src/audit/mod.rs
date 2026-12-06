@@ -428,14 +428,11 @@ pub(crate) fn capture(v: &Value<'_>, limits: &CaptureLimits, depth: usize) -> Op
         Value::Undefined => return None,
         Value::Function(_) => JsonValue::String("<function>".into()),
         Value::String(s) => {
-            let count = s.chars().count();
-            if count > limits.max_string {
-                let mut t: String = s.chars().take(limits.max_string).collect();
+            let (mut t, more) = s.prefix(limits.max_string);
+            if more {
                 t.push('…');
-                JsonValue::String(t)
-            } else {
-                JsonValue::String(s.to_string())
             }
+            JsonValue::String(t)
         }
         Value::Array(_) | Value::Object(_) if depth >= limits.max_depth.min(MAX_NESTING) => {
             JsonValue::String("…".into())

@@ -7,7 +7,7 @@
 //! loop is never the only reference to its string, since the lambda's frame still holds `$a`
 //! while its body reads it.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
@@ -15,6 +15,19 @@ use std::rc::Rc;
 /// Below this length, `&` copies both sides into one text, as a node would cost more than the
 /// copy it saves.
 const JOIN_MIN: usize = 256;
+
+thread_local! {
+    /// The bytes copied on this thread by the joined strings read, since it started, wrapping.
+    /// A string is read wherever its text is needed, out of an evaluation's sight, so the
+    /// evaluation counts these as visits at its next step (0.39 #14).
+    static COPIED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The bytes the joined strings read on this thread have copied, wrapping: the difference of
+/// two readings is what was copied between them.
+pub(crate) fn copied() -> u64 {
+    COPIED.with(Cell::get)
+}
 
 /// A string value.
 #[derive(Clone)]
@@ -90,6 +103,44 @@ impl Text {
         }
     }
 
+    /// The first `max` characters, and whether more follow, read without making the text of a
+    /// rope: an audit's capture keeps only a prefix, and making the text would count a read
+    /// that the evaluation without the audit may never make (0.39 #14).
+    pub(crate) fn prefix(&self, max: usize) -> (String, bool) {
+        let mut out = String::new();
+        let mut taken = 0;
+        let mut stack = vec![self.clone()];
+        while let Some(part) = stack.pop() {
+            let text: &str = match &part {
+                Text::Flat(s) => s,
+                Text::Joined(j) => match j.text.get() {
+                    Some(text) => text,
+                    None => {
+                        if let Some((left, right)) = &*j.parts.borrow() {
+                            stack.push(right.clone());
+                            stack.push(left.clone());
+                        }
+                        continue;
+                    }
+                },
+            };
+            for (at, _) in text.char_indices() {
+                if taken == max {
+                    out.push_str(&text[..at]);
+                    return (out, true);
+                }
+                taken += 1;
+            }
+            out.push_str(text);
+        }
+        (out, false)
+    }
+
+    /// Whether the string is two joined by `&`, whose text is made when it is read.
+    pub(crate) fn is_joined(&self) -> bool {
+        matches!(self, Text::Joined(_))
+    }
+
     /// Whether both are the same text in memory.
     pub(crate) fn ptr_eq(&self, other: &Text) -> bool {
         match (self, other) {
@@ -145,6 +196,7 @@ impl Joined {
         // The parts are no longer needed: a loop that reads each string it grows would
         // otherwise keep every one of them.
         drop(self.parts.borrow_mut().take());
+        COPIED.with(|copied| copied.set(copied.get().wrapping_add(self.len as u64)));
         self.text.get_or_init(|| out.into())
     }
 }
@@ -391,6 +443,29 @@ mod tests {
         assert_eq!(&*left, format!("{start}{model}"));
         let reversed: String = model.chars().rev().collect();
         assert_eq!(&*right, format!("{reversed}{start}"));
+    }
+
+    #[test]
+    fn a_prefix_is_read_without_making_the_text() {
+        let long = "é".repeat(200);
+        let joined = Text::join(Text::join(flat(&long), flat("ab")), flat(&long));
+        let model = format!("{long}ab{long}");
+        let chars = model.chars().count();
+        for max in [0, 1, 199, 200, 201, 202, 300, chars - 1, chars, chars + 1] {
+            let (prefix, more) = joined.prefix(max);
+            let expected: String = model.chars().take(max).collect();
+            assert_eq!(prefix, expected, "{max}");
+            assert_eq!(more, max < chars, "{max}");
+        }
+        let Text::Joined(j) = &joined else {
+            panic!("a rope")
+        };
+        assert!(j.text.get().is_none());
+        let before = copied();
+        assert_eq!(&*joined, model);
+        assert_eq!(copied() - before, model.len() as u64);
+        // Once made, the text is read as it is.
+        assert_eq!(joined.prefix(2), ("éé".to_owned(), true));
     }
 
     #[test]
