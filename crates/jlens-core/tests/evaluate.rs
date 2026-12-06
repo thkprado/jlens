@@ -3070,3 +3070,81 @@ fn small_differences_from_jsonata_js_third_pass() {
         assert_eq!(eval_err(expr, none.clone()), "D3030", "{expr}");
     }
 }
+
+/// Small differences from jsonata-js 2.3.1, a fourth pass, each checked there (0.39 #18).
+#[test]
+fn small_differences_from_jsonata_js_fourth_pass() {
+    let none = json!(null);
+    // No key looks up nothing; jsonata-js looks up "undefined" (compatibility.md), and jlens
+    // looked up "" before.
+    let keys = r#"{"": 1, "undefined": 2}"#;
+    for expr in [
+        format!("$lookup({keys}, nothing)"),
+        format!("$lookup([{keys}, {keys}], nothing)"),
+        format!("$lookup({keys}, $x)"),
+    ] {
+        assert_eq!(eval(&expr, none.clone()), None, "{expr}");
+    }
+    assert_eq!(
+        eval(&format!("$lookup({keys}, '')"), none.clone()),
+        Some(json!(1))
+    );
+    // A transform, a regex and a match's `next` apply partially, as jsonata-js wraps any
+    // function in a lambda; they failed with `T1008`.
+    let transform = r#"$t := |$|{"b": 2}|"#;
+    let regex_match = |m: i64| json!({"match": "a", "start": m, "end": m + 1, "groups": []});
+    for (expr, expected) in [
+        (
+            format!(r#"({transform}; $f := $t(?); $f({{"a": 1}}))"#),
+            Some(json!({"a": 1, "b": 2})),
+        ),
+        (
+            format!(r#"({transform}; $t(?)([{{"a": 1}}, {{"a": 2}}]))"#),
+            Some(json!([{"a": 1, "b": 2}, {"a": 2, "b": 2}])),
+        ),
+        (format!("({transform}; $t(?)())"), None),
+        (
+            format!(r#"({transform}; $t({{"a": 1}}, ?)({{"a": 3}}))"#),
+            Some(json!({"a": 1, "b": 2})),
+        ),
+        (
+            format!(r#"({transform}; $map([{{"a": 1}}], $t(?)))"#),
+            Some(json!({"a": 1, "b": 2})),
+        ),
+        ("/a/(?)('xa')".into(), Some(regex_match(1))),
+        ("/a/(?)(5)".into(), None),
+        ("/a/(?, 2)('aaa')".into(), Some(regex_match(2))),
+        ("/a/('aaa', ?)(1)".into(), Some(regex_match(1))),
+        ("/a/(?)(?)('ab')".into(), Some(regex_match(0))),
+        (
+            "$map(['a', 'b', 'ba'], /a/(?))".into(),
+            Some(json!([regex_match(0), regex_match(1)])),
+        ),
+        (
+            "($m := /a/('xaya'); $n := $m.next(?); $n())".into(),
+            Some(regex_match(3)),
+        ),
+        (
+            "($m := /a/('xaya'); $n := $m.next(?); $n(5))".into(),
+            Some(regex_match(3)),
+        ),
+        ("($m := /a/('xaya'); $m.next(?)().next())".into(), None),
+    ] {
+        assert_eq!(eval(&expr, none.clone()), expected, "{expr}");
+    }
+    // Past the transform's signature, `$clone`'s refuses a value that is not an object.
+    assert_eq!(
+        eval_err(&format!("({transform}; $t(?)(5))"), none.clone()),
+        "T0410"
+    );
+    // An empty subtype matches no item: only an empty array passes.
+    let lambda = "function($x)<a<>>{ $x }";
+    assert_eq!(
+        eval(&format!("({lambda})([])"), none.clone()),
+        Some(json!([]))
+    );
+    for arg in ["[1]", "[[1]]", "['a', 1]", "1", "[{}]"] {
+        let expr = format!("({lambda})({arg})");
+        assert_eq!(eval_err(&expr, none.clone()), "T0412", "{expr}");
+    }
+}

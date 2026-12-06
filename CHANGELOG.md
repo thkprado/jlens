@@ -91,6 +91,11 @@ All notable changes are recorded here. The format follows
   past a time limit of 10 ms.
 - As in jsonata-js: `$toMillis` gives `null` for a day without a month (`'2020-25'`), which it
   read as a day of January.
+- As in jsonata-js 2.3.1: a transform, a regular expression and a match's `next` apply
+  partially (`$t(?)`, `/a/(?, 2)`), where they failed with `T1008`; and a signature's empty
+  array subtype, `<a<>>`, accepts only an empty array (`T0412`), where it accepted any.
+  `$lookup` with an undefined key gives nothing, where it looked up the key `""`; jsonata-js
+  looks up `"undefined"` (`compatibility.md`).
 - Host functions get the arguments their signature promises. A partial application checks the
   signature and completes the arguments as a call does (`T0410`, `T0412`), where jsonata-js
   checks none: `$twice(?, 2)(123)` gave `<fx:x>` the number `123` in place of a function. A

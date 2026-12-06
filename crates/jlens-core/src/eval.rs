@@ -3270,6 +3270,22 @@ impl<'a> Evaluator<'_, 'a> {
                         };
                         self.call_host(host, &full, &Value::Undefined, env)
                     }
+                    // jsonata-js applies the transform's own function, past its signature.
+                    Function::Transform {
+                        def,
+                        env: closure_env,
+                        span,
+                        position,
+                    } => {
+                        let closure_env = closure_env.clone();
+                        let obj = full.into_iter().next().unwrap_or_default();
+                        self.transform(def, obj, &closure_env)
+                            .map_err(|e| e.at_if_missing(*span, *position))
+                    }
+                    Function::Regex(_) | Function::RegexNext { .. } => {
+                        let target = Value::Function(target.clone());
+                        self.apply_inner(&target, full, &Value::Undefined, env, as_is)
+                    }
                     _ => Err(Error::new("T1006")),
                 }?;
                 self.check_size(result)
@@ -3371,15 +3387,12 @@ impl<'a> Evaluator<'_, 'a> {
         {
             return Err(err_at("T1007", expr).with("token", step_name));
         }
-        let not_a_function = || {
+        let Value::Function(f) = &proc else {
             let e = err_at("T1008", expr);
-            match procedure_name(procedure) {
+            return Err(match procedure_name(procedure) {
                 Some(n) => e.with("token", n),
                 None => e,
-            }
-        };
-        let Value::Function(f) = &proc else {
-            return Err(not_a_function());
+            });
         };
         Ok(match &**f {
             Function::Lambda(lambda) => {
@@ -3400,12 +3413,17 @@ impl<'a> Evaluator<'_, 'a> {
                     env: frame,
                 }))
             }
-            Function::Native(_) | Function::Host(_) => {
+            Function::Native(_)
+            | Function::Host(_)
+            | Function::Transform { .. }
+            | Function::Regex(_)
+            | Function::RegexNext { .. } => {
                 let params = match &**f {
                     // jsonata-js reads the parameters from the function's source text, and
-                    // `''.split(',')` gives one: a function declared with none, such as `$zip`,
-                    // takes the first argument.
+                    // `''.split(',')` gives one: a function declared with none, such as `$zip`
+                    // or a match's `next`, takes the first argument.
                     Function::Native(native) => native.params.len().max(1),
+                    Function::RegexNext { .. } => 1,
                     _ => f.arity(),
                 };
                 // A place for each parameter: a host's arity is whatever it declares.
@@ -3437,7 +3455,6 @@ impl<'a> Evaluator<'_, 'a> {
                         .collect(),
                 })
             }
-            _ => return Err(not_a_function()),
         })
     }
 

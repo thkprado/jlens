@@ -134,7 +134,9 @@ fn valid() -> impl Strategy<Value = String> {
             (
                 prop::collection::vec(
                     (
-                        prop::sample::select(&["n", "s", "a", "a<n>", "x", "j", "(sn)", "f"][..]),
+                        prop::sample::select(
+                            &["n", "s", "a", "a<n>", "a<>", "x", "j", "(sn)", "f"][..]
+                        ),
                         prop::sample::select(&["", "?", "+", "-"][..]),
                     ),
                     0..5
@@ -167,6 +169,10 @@ fn valid() -> impl Strategy<Value = String> {
                 .prop_map(|v| format!("items.«{{%.a}}-{{{v}}}»")),
             (inner.clone(), inner.clone())
                 .prop_map(|(v, u)| format!("{v} ~> |items|{{'p': {u}}}|")),
+            // Partial applications of a transform, a regex and a match's `next` (0.39 #18).
+            (inner.clone(), inner.clone(), inner.clone()).prop_map(|(v, u, d)| {
+                format!("[|a|{{'p': {u}}}|(?)({v}), /a|$/(?, {d})({v}), /a/({v}).next(?)({d})]")
+            }),
             // Any location, which may reach outside the copy (`D1014`), under a `$clone` the
             // transform does not use (0.36 #18).
             (inner.clone(), inner.clone(), inner)

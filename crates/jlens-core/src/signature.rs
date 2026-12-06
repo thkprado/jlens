@@ -519,13 +519,15 @@ fn array_arg<'a>(
     if let Some(subtype) = &param.subtype {
         if single != 'a' && matched != *subtype {
             array_ok = false;
-        } else if let (Value::Array(a), Some(want)) = (&arg, subtype.chars().next())
+        } else if let Value::Array(a) = &arg
             && let Some(first) = a.items().first()
         {
+            // An empty subtype, `a<>`, matches no item, as in jsonata-js.
+            let want = subtype.chars().next();
             let item_type = first.signature_symbol();
             visits.add(a.items().len())?;
-            array_ok =
-                item_type == want && a.items().iter().all(|v| v.signature_symbol() == item_type);
+            array_ok = want == Some(item_type)
+                && a.items().iter().all(|v| v.signature_symbol() == item_type);
         }
     }
     if !array_ok {

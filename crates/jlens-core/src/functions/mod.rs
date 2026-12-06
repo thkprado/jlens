@@ -210,8 +210,11 @@ natives! {
     // Object
     "keys" "<x-:a<s>>" ["arg"] 1 Object "The keys of an object, or the union of keys of an array of objects" => c::keys;
     "lookup" "<x-s:x>" ["input", "key"] 2 Object "The value of a key in an object, or in each object of an array" => |ev, a, _| {
-        let key = text(&a, 1);
-        lookup(&arg(&a, 0), key.as_deref().unwrap_or_default(), ev.max_array_length(), &mut ev.visits())
+        // No key looks up nothing; jsonata-js looks up "undefined" (compatibility.md).
+        let Some(key) = text(&a, 1) else {
+            return Ok(Value::Undefined);
+        };
+        lookup(&arg(&a, 0), &key, ev.max_array_length(), &mut ev.visits())
     };
     "spread" "<x-:a<o>>" ["arg"] 1 Object "Splits an object into an array of single-key objects" => c::spread;
     "merge" "<a<o>:o>" ["arg"] 1 Object "Merges an array of objects into one; later keys win" => c::merge;
