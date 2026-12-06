@@ -15,17 +15,33 @@ const UNROLL_BODY_BUDGET: usize = 256;
 /// Check whether the body of a loop can be unrolled.
 /// The 'budget' indicates the numbers of nodes remaining before we give up.
 /// We also skip loops with nested loops.
-fn is_unrollable(node: &Node, budget: &mut usize) -> bool {
-    if *budget == 0 {
+/// jlens-regress: a node counts as many as the intervals of a bracket, the bytes of a sequence or
+/// the characters of a set. A bracket counted as one, so that four loops `{5}` nested around a
+/// bracket of 30,720 characters copied it 625 times, 274 MiB.
+/// `nested` tells whether a loop was found, which another pass may remove.
+fn is_unrollable(node: &Node, budget: &mut usize, nested: &mut bool) -> bool {
+    let weight = match node {
+        Node::Bracket(contents) => contents.cps.intervals().len(),
+        Node::ByteSequence(bytes) | Node::ByteSet(bytes) => bytes.len(),
+        Node::CharSet(chars) => chars.len(),
+        _ => 1,
+    }
+    .max(1);
+    if *budget < weight {
         return false;
     }
-    *budget -= 1;
+    *budget -= weight;
     match node {
-        Node::Loop { .. } | Node::Loop1CharBody { .. } => false,
-        Node::Cat(nodes) => nodes.iter().all(|n| is_unrollable(n, budget)),
-        Node::Alt(left, right) => is_unrollable(left, budget) && is_unrollable(right, budget),
-        Node::CaptureGroup { contents, .. } => is_unrollable(contents, budget),
-        Node::LookaroundAssertion { contents, .. } => is_unrollable(contents, budget),
+        Node::Loop { .. } | Node::Loop1CharBody { .. } => {
+            *nested = true;
+            false
+        }
+        Node::Cat(nodes) => nodes.iter().all(|n| is_unrollable(n, budget, nested)),
+        Node::Alt(left, right) => {
+            is_unrollable(left, budget, nested) && is_unrollable(right, budget, nested)
+        }
+        Node::CaptureGroup { contents, .. } => is_unrollable(contents, budget, nested),
+        Node::LookaroundAssertion { contents, .. } => is_unrollable(contents, budget, nested),
         _ => true,
     }
 }
@@ -94,15 +110,21 @@ where
         )
     }
 
-    fn run_to_fixpoint(&mut self, n: &mut Node) {
+    /// jlens-regress: \return whether any round changed something. The last round, which
+    /// changes nothing, was what `run_pass` returned, so that `optimize` never ran a second
+    /// round of its passes.
+    fn run_to_fixpoint(&mut self, n: &mut Node) -> bool {
         debug_assert!(!self.changed, "Pass has already been run");
+        let mut changed = false;
         loop {
             self.changed = false;
             self.run_postorder(n);
             if !self.changed {
                 break;
             }
+            changed = true;
         }
+        changed
     }
 }
 
@@ -113,8 +135,7 @@ where
     F: FnMut(&mut Node, &Walk) -> PassAction,
 {
     let mut p = Pass::new(func, r.flags.unicode);
-    p.run_to_fixpoint(&mut r.node);
-    p.changed
+    p.run_to_fixpoint(&mut r.node)
 }
 
 // Here are some optimizations we support.
@@ -312,7 +333,9 @@ fn decat(n: &mut Node, _w: &Walk) -> PassAction {
 }
 
 // Perform simple unrolling of loops that have a minimum.
-fn unroll_loops(n: &mut Node, _w: &Walk) -> PassAction {
+// jlens-regress: `refused` tells whether a body was found holding a loop, which another pass may
+// remove.
+fn unroll_loops(n: &mut Node, _w: &Walk, refused: &mut bool) -> PassAction {
     match n {
         Node::Loop {
             loopee,
@@ -330,7 +353,7 @@ fn unroll_loops(n: &mut Node, _w: &Walk) -> PassAction {
             // Refuse to unroll a body containing nested loops or one too large to
             // be worth duplicating; both would multiply loops (issue #141).
             let mut budget = UNROLL_BODY_BUDGET;
-            if !is_unrollable(loopee, &mut budget) {
+            if !is_unrollable(loopee, &mut budget, refused) {
                 return PassAction::Keep;
             }
 
@@ -533,7 +556,10 @@ pub fn optimize(r: &mut Regex) {
     loop {
         let mut changed = false;
         changed |= run_pass(r, &mut decat);
-        changed |= run_pass(r, &mut unroll_loops);
+        let mut refused = false;
+        changed |= run_pass(r, &mut |n: &mut Node, w: &Walk| {
+            unroll_loops(n, w, &mut refused)
+        });
         changed |= run_pass(r, &mut promote_1char_loops);
         #[cfg(not(feature = "utf16"))]
         {
@@ -544,7 +570,10 @@ pub fn optimize(r: &mut Regex) {
         changed |= run_pass(r, &mut |n: &mut Node, w: &Walk| {
             propagate_early_fails(n, w, &mut groups)
         });
-        if !changed {
+        // jlens-regress: another round only if it may unroll a loop this one did not. Nearly
+        // every first round changes something, as a character made bytes; a second round for
+        // that made compiling a plain pattern 40% slower.
+        if !changed || !refused {
             break;
         }
     }

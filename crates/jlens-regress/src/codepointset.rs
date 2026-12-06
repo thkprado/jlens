@@ -11,7 +11,8 @@ pub const CODE_POINT_MAX: CodePoint = 0x10FFFF;
 /// An inclusive range of code points.
 /// This is more efficient than InclusiveRange because it does not need to carry
 /// around the `Option<bool>`.
-#[derive(Copy, Clone, PartialEq, Eq)]
+/// jlens-regress: ordered, so that the emitter looks brackets up by their intervals.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Interval {
     pub(crate) first: CodePoint,
     pub(crate) last: CodePoint,
@@ -125,10 +126,6 @@ pub struct CodePointSet {
 impl CodePointSet {
     pub fn new() -> CodePointSet {
         CodePointSet { ivs: Vec::new() }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.ivs.clear();
     }
 
     // Return true if the set is empty.
@@ -346,31 +343,6 @@ impl CodePointSet {
         }
 
         self.ivs = result;
-    }
-
-    /// Intersect the set with the given intervals.
-    ///
-    /// Invariants: The intervals must be sorted and disjoint.
-    /// jlens-regress: walking both lists once, where each interval was compared with each of the
-    /// set's.
-    pub(crate) fn intersect(&mut self, intervals: &[Interval]) {
-        let mut new_ivs = Vec::new();
-        let (mut i, mut j) = (0, 0);
-        while let (Some(&iv), Some(&self_iv)) = (intervals.get(i), self.ivs.get(j)) {
-            if iv.overlaps(self_iv) {
-                new_ivs.push(Interval {
-                    first: cmp::max(iv.first, self_iv.first),
-                    last: cmp::min(iv.last, self_iv.last),
-                });
-            }
-            // The interval that ends first overlaps nothing further in the other list.
-            if iv.last < self_iv.last {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-        self.ivs = new_ivs;
     }
 }
 

@@ -3454,3 +3454,82 @@ fn test_classes_compile_quickly() {
     assert!(re.find("K").is_some());
     assert!(re.find("1").is_none());
 }
+
+// jlens-regress: a class set expression compiles in time linear in its operands. Each operand of
+// a union merged the whole set (`[[10,000 characters]\d×20,000]` took 503 ms), each operand of
+// an intersection walked it, and each `--[b]` scanned all the class's strings again.
+#[test]
+fn test_class_set_operations_compile_quickly() {
+    let ascending: String = (0..10_000u32)
+        .map(|i| char::from_u32(0x10000 + 2 * i).unwrap())
+        .collect();
+    let union = format!("[[{ascending}]{}]", r"\d".repeat(20_000));
+    assert_compiles_quickly(&union, "v");
+    let re = Regex::with_flags(&format!("^{union}$"), "v").unwrap();
+    assert!(re.find("\u{10002}").is_some());
+    assert!(re.find("7").is_some());
+    assert!(re.find("\u{10003}").is_none());
+    let intersection = format!("[[{ascending}7]{}]", r"&&\D".repeat(20_000));
+    assert_compiles_quickly(&intersection, "v");
+    let re = Regex::with_flags(&format!("^{intersection}$"), "v").unwrap();
+    assert!(re.find("\u{10002}").is_some());
+    assert!(re.find("7").is_none());
+    assert!(re.find("\u{10003}").is_none());
+    let subtraction = format!(
+        r"[[{}]{}--\q{{👍🏽}}]",
+        r"\p{RGI_Emoji}".repeat(25),
+        "--[b]".repeat(2_000)
+    );
+    assert_compiles_quickly(&subtraction, "v");
+    let re = Regex::with_flags(&format!("^{subtraction}$"), "v").unwrap();
+    assert!(re.find("🇧🇷").is_some());
+    assert!(re.find("👍🏽").is_none());
+    // A string of one code point is kept with the code points, which operations reach.
+    let cases = [
+        (r"[\q{a|bc}--a]", "", &["bc"][..], &["a"][..]),
+        (r"[\q{a|bc}--\q{a}]", "", &["bc"], &["a"]),
+        (r"[\q{a|bc}&&[a-z]]", "", &["a"], &["bc"]),
+        (r"[[a-z]&&\q{a|bc}]", "", &["a"], &["bc", "b"]),
+        (r"[\q{a|bc}&&\q{bc|a}]", "", &["a", "bc"], &["b"]),
+        (r"[\q{A|bc}--a]", "i", &["BC", "bc"], &["a", "A"]),
+        (r"[[\q{a|a|bc}][\q{bc}]]", "", &["a", "bc"], &["b"]),
+        (r"[[^\q{a}b]--c]", "", &["d"], &["a", "b", "c"]),
+    ];
+    for (class, flags, matching, failing) in cases {
+        let re = Regex::with_flags(&format!("^{class}$"), &*format!("v{flags}")).unwrap();
+        for text in matching {
+            assert!(re.find(text).is_some(), "{class} {text}");
+        }
+        for text in failing {
+            assert!(re.find(text).is_none(), "{class} {text}");
+        }
+    }
+}
+
+// jlens-regress: an unrolled loop counts a bracket's intervals and a sequence's bytes, so that
+// unrolling copies in proportion to the pattern: four loops `{5}` nested around a bracket of
+// 30,720 characters copied it 625 times, 274 MiB. A bracket like another is stored once.
+#[test]
+fn test_unrolled_loops_compile_in_proportion() {
+    let big: String = (0..30_720u32)
+        .map(|i| char::from_u32(0x10000 + 2 * i).unwrap())
+        .collect();
+    let nested = format!("^(?:(?:(?:(?:[{big}]){{5}}){{5}}){{5}}){{5}}$");
+    assert_compiles_quickly(&nested, "u");
+    let re = Regex::with_flags(&nested, "u").unwrap();
+    assert!(re.find(&"\u{10002}".repeat(625)).is_some());
+    assert!(re.find(&"\u{10002}".repeat(624)).is_none());
+    // A body whose loop another pass removes is unrolled in a second round.
+    let re = Regex::new("^(?:a{0}b){3}$").unwrap();
+    assert!(re.find("bbb").is_some());
+    assert!(re.find("bb").is_none());
+    let brackets = |pattern: &str| {
+        let mut ire =
+            regress::backends::try_parse(pattern.chars().map(u32::from), "u".into()).unwrap();
+        regress::backends::optimize(&mut ire);
+        regress::backends::emit(&ire).unwrap().brackets.len()
+    };
+    assert_eq!(brackets(&r"\p{L}".repeat(1_000)), 1);
+    assert_eq!(brackets(r"(?:\p{L}\p{N}){5}\p{L}"), 2);
+    assert_compiles_quickly(&r"\p{L}".repeat(10_000), "u");
+}

@@ -134,137 +134,125 @@ impl ClassSet {
             make_alt_chain(nodes)
         }
     }
+}
 
-    fn union_operand(&mut self, operand: ClassSetOperand) {
-        self.may_contain_strings |= operand.may_contain_strings();
-        match operand {
-            ClassSetOperand::ClassSetCharacter(c) => {
-                self.codepoints.add_one(c);
+/// jlens-regress: the operation of a class set expression.
+#[derive(Clone, Copy)]
+enum ClassSetOperator {
+    Union,
+    Intersection,
+    Subtraction,
+}
+
+/// jlens-regress: below this many, the code points an operation gathers wait for more.
+const MIN_PENDING_INTERVALS: usize = 1024;
+
+/// jlens-regress: a class set expression as its operands are read. The set and each operand
+/// were merged at once, so that each `\d` of `[[10,000 characters]\d×20,000]` merged the 10,000
+/// characters again (503 ms), and each `--[b]` of `[[\p{RGI_Emoji}×25]--[b]×2000]` scanned 90,000
+/// strings again (174 ms). Now:
+///
+/// - the operands' code points are gathered, as code points to add (union) or to remove
+///   (subtraction, and each operand's complement for intersection), and merged with the set's
+///   only when they outnumber its intervals, and at `]`;
+/// - the strings to remove are gathered too and removed at `]`; an intersection keeps the set's
+///   strings that are among the operand's, which leaves no more than the operand has;
+/// - a string of one code point is kept with the code points (it matches what the code point
+///   does), so that code points and strings never meet in an operation, and the strings are
+///   deduplicated at `]`.
+struct ClassSetBuilder {
+    set: ClassSet,
+    op: ClassSetOperator,
+    pending: Vec<Interval>,
+    removed: Vec<Box<[CodePoint]>>,
+}
+
+impl ClassSetBuilder {
+    fn new(op: ClassSetOperator) -> Self {
+        ClassSetBuilder {
+            set: ClassSet::new(),
+            op,
+            pending: Vec::new(),
+            removed: Vec::new(),
+        }
+    }
+
+    /// Start with the first operand.
+    fn first(op: ClassSetOperator, operand: ClassSetOperand) -> Self {
+        let mut builder = ClassSetBuilder::new(op);
+        builder.set.may_contain_strings = operand.may_contain_strings();
+        let (codepoints, strings) = operand.into_parts();
+        builder.set.codepoints = codepoints;
+        builder.set.alternatives.0 = strings;
+        builder
+    }
+
+    /// Add the given code points (a union's characters and ranges).
+    fn add_intervals(&mut self, intervals: &[Interval]) {
+        debug_assert!(matches!(self.op, ClassSetOperator::Union));
+        self.pending.extend_from_slice(intervals);
+        self.flush_if_many();
+    }
+
+    fn apply(&mut self, operand: ClassSetOperand) {
+        let may_contain_strings = operand.may_contain_strings();
+        let (codepoints, strings) = operand.into_parts();
+        match self.op {
+            ClassSetOperator::Union => {
+                self.set.may_contain_strings |= may_contain_strings;
+                self.pending.extend_from_slice(codepoints.intervals());
+                self.set.alternatives.0.extend(strings);
             }
-            ClassSetOperand::CharacterClassEscape(cps) => {
-                self.codepoints.add_set(cps);
+            ClassSetOperator::Intersection => {
+                self.set.may_contain_strings &= may_contain_strings;
+                self.pending
+                    .extend_from_slice(codepoints.inverted().intervals());
+                self.set.alternatives.intersect(&strings);
             }
-            ClassSetOperand::Class(class) => {
-                self.codepoints.add_set(class.codepoints);
-                self.alternatives.extend(class.alternatives);
+            ClassSetOperator::Subtraction => {
+                self.pending.extend_from_slice(codepoints.intervals());
+                self.removed.extend(strings);
             }
-            ClassSetOperand::ClassStringDisjunction(s, _) => {
-                self.alternatives.extend(s);
+        }
+        self.flush_if_many();
+    }
+
+    fn flush_if_many(&mut self) {
+        if self.pending.len()
+            > self
+                .set
+                .codepoints
+                .intervals()
+                .len()
+                .max(MIN_PENDING_INTERVALS)
+        {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = CodePointSet::from_intervals(mem::take(&mut self.pending));
+        match self.op {
+            ClassSetOperator::Union => self.set.codepoints.add_set(pending),
+            ClassSetOperator::Intersection | ClassSetOperator::Subtraction => {
+                self.set.codepoints.remove(pending.intervals())
             }
         }
     }
 
-    fn intersect_operand(&mut self, operand: ClassSetOperand) {
-        self.may_contain_strings &= operand.may_contain_strings();
-        match operand {
-            ClassSetOperand::ClassSetCharacter(c) => {
-                if self.codepoints.contains(c) {
-                    self.codepoints =
-                        CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval {
-                            first: c,
-                            last: c,
-                        }]));
-                } else {
-                    self.codepoints.clear();
-                }
-                let mut found_alternative = false;
-                for alternative in &mut self.alternatives.0 {
-                    if alternative.len() == 1 && alternative[0] == c {
-                        found_alternative = true;
-                        break;
-                    }
-                }
-                self.alternatives.0.clear();
-                if found_alternative {
-                    self.alternatives.0.push(Box::from([c]));
-                }
-            }
-            ClassSetOperand::CharacterClassEscape(cps) => {
-                self.codepoints.intersect(cps.intervals());
-                let mut retained = Vec::new();
-                for alternative in &self.alternatives.0 {
-                    if alternative.len() == 1 && cps.contains(alternative[0]) {
-                        retained.push(alternative.clone());
-                    }
-                }
-                self.alternatives.0 = retained;
-            }
-            ClassSetOperand::Class(class) => {
-                let mut retained_codepoints = CodePointSet::new();
-                for alternative in &class.alternatives.0 {
-                    if alternative.len() == 1 && self.codepoints.contains(alternative[0]) {
-                        retained_codepoints.add_one(alternative[0]);
-                    }
-                }
-                let mut retained_alternatives = ClassSetAlternativeStrings::new();
-                for alternative in &self.alternatives.0 {
-                    if alternative.len() == 1 && class.codepoints.contains(alternative[0]) {
-                        retained_alternatives.0.push(alternative.clone());
-                    }
-                }
-                self.codepoints.intersect(class.codepoints.intervals());
-                self.codepoints.add_set(retained_codepoints);
-                self.alternatives.intersect(&class.alternatives);
-                self.alternatives.extend(retained_alternatives);
-            }
-            ClassSetOperand::ClassStringDisjunction(s, _) => {
-                let mut retained = CodePointSet::new();
-                for alternative in &s.0 {
-                    if alternative.len() == 1 && self.codepoints.contains(alternative[0]) {
-                        retained.add_one(alternative[0]);
-                    }
-                }
-                self.codepoints = retained;
-                self.alternatives.intersect(&s);
-            }
+    /// The set, at `]`.
+    fn finish(mut self) -> ClassSet {
+        self.flush();
+        if !self.removed.is_empty() {
+            self.set.alternatives.remove(&self.removed);
         }
-    }
-
-    fn subtract_operand(&mut self, operand: ClassSetOperand) {
-        match operand {
-            ClassSetOperand::ClassSetCharacter(c) => {
-                self.codepoints.remove(&[Interval { first: c, last: c }]);
-                self.alternatives.remove(&[Box::from([c])]);
-            }
-            ClassSetOperand::CharacterClassEscape(cps) => {
-                self.codepoints.remove(cps.intervals());
-                let mut to_remove = ClassSetAlternativeStrings::new();
-                for alternative in &self.alternatives.0 {
-                    if alternative.len() == 1 && cps.contains(alternative[0]) {
-                        to_remove.0.push(alternative.clone());
-                    }
-                }
-                self.alternatives.remove(&to_remove);
-            }
-            ClassSetOperand::Class(class) => {
-                let mut codepoints_removed = CodePointSet::new();
-                for alternative in &class.alternatives.0 {
-                    if alternative.len() == 1 && self.codepoints.contains(alternative[0]) {
-                        codepoints_removed.add_one(alternative[0]);
-                    }
-                }
-                let mut alternatives_removed = ClassSetAlternativeStrings::new();
-                for alternative in &self.alternatives.0 {
-                    if alternative.len() == 1 && class.codepoints.contains(alternative[0]) {
-                        alternatives_removed.0.push(alternative.clone());
-                    }
-                }
-                self.codepoints.remove(codepoints_removed.intervals());
-                self.codepoints.remove(class.codepoints.intervals());
-                self.alternatives.remove(&alternatives_removed);
-                self.alternatives.remove(&class.alternatives);
-            }
-            ClassSetOperand::ClassStringDisjunction(s, _) => {
-                let mut to_remove = CodePointSet::new();
-                for alternative in &s.0 {
-                    if alternative.len() == 1 && self.codepoints.contains(alternative[0]) {
-                        to_remove.add_one(alternative[0]);
-                    }
-                }
-                self.codepoints.remove(to_remove.intervals());
-                self.alternatives.remove(&s);
-            }
-        }
+        let strings = &mut self.set.alternatives.0;
+        strings.sort_unstable();
+        strings.dedup();
+        self.set
     }
 }
 
@@ -288,6 +276,34 @@ impl ClassSetOperand {
             ClassSetOperand::ClassStringDisjunction(_, may_contain_strings) => *may_contain_strings,
         }
     }
+
+    /// jlens-regress: the operand's code points, with its strings of one code point, and its
+    /// other strings.
+    fn into_parts(self) -> (CodePointSet, Vec<Box<[CodePoint]>>) {
+        match self {
+            ClassSetOperand::ClassSetCharacter(c) => (
+                CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval {
+                    first: c,
+                    last: c,
+                }])),
+                Vec::new(),
+            ),
+            ClassSetOperand::CharacterClassEscape(cps) => (cps, Vec::new()),
+            // A class's strings of one code point are among its code points already.
+            ClassSetOperand::Class(class) => (class.codepoints, class.alternatives.0),
+            ClassSetOperand::ClassStringDisjunction(strings, _) => {
+                let mut singles = Vec::new();
+                let mut others = Vec::new();
+                for string in strings {
+                    match *string {
+                        [c] => singles.push(Interval { first: c, last: c }),
+                        _ => others.push(string),
+                    }
+                }
+                (CodePointSet::from_intervals(singles), others)
+            }
+        }
+    }
 }
 
 /// A list of strings matching some property, for use in 'v' regular expressions.
@@ -297,10 +313,6 @@ struct ClassSetAlternativeStrings(Vec<Box<[CodePoint]>>);
 impl ClassSetAlternativeStrings {
     fn new() -> Self {
         ClassSetAlternativeStrings(Vec::new())
-    }
-
-    fn extend(&mut self, other: impl IntoIterator<Item = Box<[CodePoint]>>) {
-        self.0.extend(other);
     }
 
     // jlens-regress: `other` sorted, so that each string is looked up in logarithmic time; it
@@ -1260,12 +1272,11 @@ where
     // CharacterClass :: ClassContents :: ClassSetExpression
     fn consume_class_set_expression(&mut self) -> Result<ClassSet, Error> {
         let icase = self.flags.icase;
-        let mut result = ClassSet::new();
 
         let first = match self.peek() {
             Some(0x5D /* ] */) => {
                 self.consume(']');
-                return Ok(result);
+                return Ok(ClassSet::new());
             }
             Some(_) => self.consume_class_set_operand()?,
             None => {
@@ -1273,29 +1284,29 @@ where
             }
         };
 
-        enum ClassSetOperator {
-            Union,
-            Intersection,
-            Subtraction,
-        }
-
-        let op = match self.peek() {
+        // jlens-regress: the operations go through `ClassSetBuilder`.
+        let mut result = match self.peek() {
             Some(0x5D /* ] */) => {
                 self.consume(']');
-                result.union_operand(fold_operand(icase, first));
-                return Ok(result);
+                return Ok(ClassSetBuilder::first(
+                    ClassSetOperator::Union,
+                    fold_operand(icase, first),
+                )
+                .finish());
             }
             Some(0x26 /* & */) if self.try_consume_str("&&") => {
-                result.union_operand(fold_operand(icase, first.clone()));
-                ClassSetOperator::Intersection
+                ClassSetBuilder::first(ClassSetOperator::Intersection, fold_operand(icase, first))
             }
             Some(0x2D /* - */) => {
                 self.consume('-');
                 if self.peek() == Some(0x2D /* - */) {
                     self.consume('-');
-                    result.union_operand(fold_operand(icase, first.clone()));
-                    ClassSetOperator::Subtraction
+                    ClassSetBuilder::first(
+                        ClassSetOperator::Subtraction,
+                        fold_operand(icase, first),
+                    )
                 } else {
+                    let mut result = ClassSetBuilder::new(ClassSetOperator::Union);
                     match first {
                         ClassSetOperand::ClassSetCharacter(first) => {
                             let ClassSetOperand::ClassSetCharacter(last) =
@@ -1306,69 +1317,58 @@ where
                             if first > last {
                                 return error("Invalid class set range");
                             }
-                            result.codepoints.add_set(fold_range(icase, first, last));
+                            result.add_intervals(fold_range(icase, first, last).intervals());
                         }
                         _ => {
                             return error("Invalid class set range");
                         }
                     };
-                    ClassSetOperator::Union
+                    result
                 }
             }
-            Some(_) => {
-                result.union_operand(fold_operand(icase, first.clone()));
-                ClassSetOperator::Union
-            }
+            Some(_) => ClassSetBuilder::first(ClassSetOperator::Union, fold_operand(icase, first)),
             None => {
                 return error("Unbalanced class set bracket");
             }
         };
 
-        match op {
-            ClassSetOperator::Union => {
-                // jlens-regress: the characters and ranges of the union, added at its end
-                // (`CodePointSet::from_intervals`).
-                let mut atoms: Vec<Interval> = Vec::new();
-                loop {
-                    let operand = match self.peek() {
-                        Some(0x5D /* ] */) => {
-                            self.consume(']');
-                            result
-                                .codepoints
-                                .add_set(CodePointSet::from_intervals(atoms));
-                            return Ok(result);
-                        }
-                        Some(_) => self.consume_class_set_operand()?,
-                        None => return error("Unbalanced class set bracket"),
-                    };
-                    if self.peek() == Some(0x2D /* - */) {
-                        self.consume('-');
-                        match operand {
-                            ClassSetOperand::ClassSetCharacter(first) => {
-                                let ClassSetOperand::ClassSetCharacter(last) =
-                                    self.consume_class_set_operand()?
-                                else {
-                                    return error("Invalid class set range");
-                                };
-                                if first > last {
-                                    return error("Invalid class set range");
-                                }
-                                atoms.extend_from_slice(fold_range(icase, first, last).intervals());
-                            }
-                            _ => {
+        match result.op {
+            ClassSetOperator::Union => loop {
+                let operand = match self.peek() {
+                    Some(0x5D /* ] */) => {
+                        self.consume(']');
+                        return Ok(result.finish());
+                    }
+                    Some(_) => self.consume_class_set_operand()?,
+                    None => return error("Unbalanced class set bracket"),
+                };
+                if self.peek() == Some(0x2D /* - */) {
+                    self.consume('-');
+                    match operand {
+                        ClassSetOperand::ClassSetCharacter(first) => {
+                            let ClassSetOperand::ClassSetCharacter(last) =
+                                self.consume_class_set_operand()?
+                            else {
+                                return error("Invalid class set range");
+                            };
+                            if first > last {
                                 return error("Invalid class set range");
                             }
-                        };
-                    } else {
-                        match fold_operand(icase, operand) {
-                            ClassSetOperand::ClassSetCharacter(c) => {
-                                atoms.push(Interval { first: c, last: c })
-                            }
-                            operand => result.union_operand(operand),
+                            result.add_intervals(fold_range(icase, first, last).intervals());
                         }
+                        _ => {
+                            return error("Invalid class set range");
+                        }
+                    };
+                } else {
+                    match fold_operand(icase, operand) {
+                        ClassSetOperand::ClassSetCharacter(c) => {
+                            result.add_intervals(&[Interval { first: c, last: c }])
+                        }
+                        operand => result.apply(operand),
                     }
                 }
-            }
+            },
             // ClassIntersection :: ClassSetOperand && [lookahead ≠ &]
             ClassSetOperator::Intersection => {
                 loop {
@@ -1377,9 +1377,9 @@ where
                         return error("Unexpected character in class set intersection");
                     }
                     let operand = self.consume_class_set_operand()?;
-                    result.intersect_operand(fold_operand(icase, operand));
+                    result.apply(fold_operand(icase, operand));
                     match self.next() {
-                        Some(0x5D /* ] */) => return Ok(result),
+                        Some(0x5D /* ] */) => return Ok(result.finish()),
                         Some(0x26 /* & */) => {}
                         Some(_) => return error("Unexpected character in class set intersection"),
                         _ => return error("Unbalanced class set bracket"),
@@ -1393,9 +1393,9 @@ where
             ClassSetOperator::Subtraction => {
                 loop {
                     let operand = self.consume_class_set_operand()?;
-                    result.subtract_operand(fold_operand(icase, operand));
+                    result.apply(fold_operand(icase, operand));
                     match self.next() {
-                        Some(0x5D /* ] */) => return Ok(result),
+                        Some(0x5D /* ] */) => return Ok(result.finish()),
                         Some(0x2D /* - */) => {}
                         Some(_) => return error("Unexpected character in class set subtraction"),
                         _ => return error("Unbalanced class set bracket"),

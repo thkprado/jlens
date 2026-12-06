@@ -1465,7 +1465,7 @@ impl<'r, 't, I: Interrupt> BacktrackExecutor<'r, Utf8Input<'t>, I> {
                 bts: storage.bts,
                 s: storage.s,
                 poll: Poll::new(interrupt),
-            loop_depth: 1,
+                loop_depth: 1,
                 lookarounds: storage.lookarounds,
             },
         }

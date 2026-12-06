@@ -1,6 +1,7 @@
 //! Regex compiler back-end: transforms IR into a CompiledRegex
 
 use crate::bytesearch::{ByteArraySet, TruncatedAsciiBitmap};
+use crate::codepointset::Interval;
 use crate::insn::{
     CompiledRegex, InlineLoopBounds, Insn, LoopBounds, MAX_CHAR_SET_LENGTH,
     MAX_INLINE_BYTE_SEQ_LENGTH, pack_char_set,
@@ -96,6 +97,9 @@ struct Emitter {
 
     // jlens-regress: where each out-of-line byte literal starts in the buffer.
     byte_literals: BTreeMap<Box<[u8]>, usize>,
+
+    // jlens-regress: the index of each bracket stored, by its inversion and intervals.
+    brackets: [BTreeMap<Box<[Interval]>, u32>; 2],
 }
 
 impl Emitter {
@@ -433,12 +437,22 @@ impl Emitter {
                         } else if let Some(ascii_contents) = bracket_as_ascii(contents) {
                             self.emit_insn(Insn::AsciiBracket(ascii_contents))
                         } else {
-                            let idx = self.result.brackets.len();
-                            self.result.brackets.push(contents.clone());
-                            let Ok(idx) = idx.try_into() else {
-                                return Err(Error {
-                                    text: "Too many brackets".to_string(),
-                                });
+                            // jlens-regress: a bracket like one stored is not stored again.
+                            // Each `\p{L}` of a pattern, or each copy an unrolled loop makes,
+                            // stored its hundreds of intervals.
+                            let stored = &mut self.brackets[usize::from(contents.invert)];
+                            let idx = match stored.get(contents.cps.intervals()) {
+                                Some(&idx) => idx,
+                                None => {
+                                    let Ok(idx) = self.result.brackets.len().try_into() else {
+                                        return Err(Error {
+                                            text: "Too many brackets".to_string(),
+                                        });
+                                    };
+                                    self.result.brackets.push(contents.clone());
+                                    stored.insert(Box::from(contents.cps.intervals()), idx);
+                                    idx
+                                }
                             };
                             self.emit_insn(Insn::Bracket(idx))
                         }
@@ -578,6 +592,7 @@ pub fn emit(n: &ir::Regex) -> Result<CompiledRegex, Error> {
         next_loop_id: 0,
         group_names: Vec::new(),
         byte_literals: BTreeMap::new(),
+        brackets: [BTreeMap::new(), BTreeMap::new()],
         result: CompiledRegex {
             insns: Vec::new(),
             brackets: Vec::new(),

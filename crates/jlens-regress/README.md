@@ -226,6 +226,17 @@ Found by outside reviews of jlens (0.35.4):
   entries, a little under 2^23, with an interrupt or without: past it, the interruptible
   searches return `Interrupted` without asking their interrupt, and the others find no match.
   `(){100000000}` grew the stack until memory ran out.
+- Class set expressions and unrolled loops compile in proportion to the pattern. A class set
+  gathers its operands' code points and merges them with the set's when they outnumber its
+  intervals, and at `]`; it keeps a string of one code point with its code points and removes
+  strings at `]`: each `\d` of `[[10,000 characters]\d×20,000]` merged the whole set again
+  (503 ms), and each `--[b]` of `[[\p{RGI_Emoji}×25]--[b]×2000]` scanned 90,000 strings again
+  (174 ms). Unrolling a loop counts a bracket's intervals and a sequence's bytes, where a bracket
+  counted as one: four loops `{5}` nested around a bracket of 30,720 characters copied it 625
+  times, 274 MiB. Brackets alike are stored once, where each `\p{L}` of a pattern stored its
+  intervals. The optimizer's passes report what they change, so that another round unrolls a
+  loop whose inner loop a pass removed; it runs only then, as a second round for every pattern
+  made compiling 40% slower.
 
 ## Ported from upstream
 
