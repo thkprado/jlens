@@ -161,6 +161,10 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer, I: Interrupt = NoInter
     bts: Vec<BacktrackInsn<Input>>,
     s: State<Input::Position>,
     poll: Poll<I>,
+    /// jlens-regress: the depth of the backtrack stack at the last iteration of a loop: the
+    /// next one counts a step for each entry the stack grew by since. In memory, as only an
+    /// iteration reads it.
+    loop_depth: usize,
     // jlens-regress: behind a pointer: as fields of their own, they changed the code of the
     // main loop, which searches without a lookaround run.
     lookarounds: Option<Box<Lookarounds<Input>>>,
@@ -187,6 +191,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                 groups: vec![GroupData::new(); re.groups as usize].into_boxed_slice(),
             },
             poll: Poll::new(interrupt),
+            loop_depth: 1,
             lookarounds: None,
         }
     }
@@ -738,8 +743,13 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             .unwrap_or_else(|| vec![BacktrackInsn::Exhausted]);
         core::mem::swap(&mut self.bts, &mut saved_bts);
 
-        // Enter into the lookaround's instruction stream.
+        // Enter into the lookaround's instruction stream. jlens-regress: its loops count the
+        // growth of its own stack.
+        let loop_depth = self.loop_depth;
         let matched = self.try_at_pos(*input, ip, pos, Dir::new()).is_some();
+        if I::ENABLED {
+            self.loop_depth = loop_depth;
+        }
 
         // Put back our bts. The lookaround's holds only `Exhausted` again, as every attempt
         // leaves it.
@@ -963,6 +973,8 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             return self.attempt(inp, ip, pos, dir, &mut 0);
         }
         let mut countdown = self.poll.countdown;
+        // Each attempt starts on a stack that holds only `Exhausted`.
+        self.loop_depth = 1;
         let result = self.attempt(inp, ip, pos, dir, &mut countdown);
         self.poll.countdown = countdown;
         result
@@ -985,9 +997,6 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         // TODO: we are inconsistent about passing Input by reference or value.
         let input = &inp;
         let re = self.re;
-        // jlens-regress: the depth of the backtrack stack at the last iteration of a loop. The
-        // next one counts a step for each entry the stack grew by since.
-        let mut last_depth = self.bts.len();
         // These are not really loops, they are just labels that we effectively 'goto'
         // to.
         #[allow(clippy::never_loop)]
@@ -1334,12 +1343,12 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             return self.stack_exceeded();
                         }
                         if I::ENABLED {
-                            let grown = depth.saturating_sub(last_depth);
+                            let grown = depth.saturating_sub(self.loop_depth);
                             if self.poll.charge(countdown, 1 + grown) {
                                 self.bts.truncate(1);
                                 return None;
                             }
-                            last_depth = depth;
+                            self.loop_depth = depth;
                         }
                         let begin = begin as IP;
                         match self.run_loop(&re.loop_fields(begin), pos, begin, false) {
@@ -1456,6 +1465,7 @@ impl<'r, 't, I: Interrupt> BacktrackExecutor<'r, Utf8Input<'t>, I> {
                 bts: storage.bts,
                 s: storage.s,
                 poll: Poll::new(interrupt),
+            loop_depth: 1,
                 lookarounds: storage.lookarounds,
             },
         }
