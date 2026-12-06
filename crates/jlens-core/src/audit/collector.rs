@@ -1,5 +1,6 @@
 //! Builds an [`AuditTree`] from evaluation events.
 
+use serde_json::Value as JsonValue;
 use web_time::Instant;
 
 use super::{
@@ -19,28 +20,45 @@ pub struct AuditCollector {
     timestamp: f64,
     started: Option<Instant>,
     steps: u64,
+    /// A frame for each node entered and not yet left.
     stack: Vec<Frame>,
+    /// The recorded nodes whose parent is not left yet, in the order they were left: a frame's
+    /// recorded descendants are those from its `start` on, which become its children when it is
+    /// recorded, and stay for its parent when it is not, at no cost (0.39 #19).
+    pending: Vec<AuditNode>,
     root: Option<AuditNode>,
     node_count: usize,
     truncated: bool,
     /// Depth of nested predicate filters; in `Decisions` mode nothing is recorded inside them,
     /// only the filter statistics.
     filter_depth: usize,
-    result: Option<serde_json::Value>,
+    result: Option<JsonValue>,
     error: Option<AuditError>,
 }
 
+/// A node entered: what its events told, until it is left and its [`AuditNode`] made, if it
+/// is recorded.
 struct Frame {
-    node: AuditNode,
+    /// The context value, with [`AuditLevel::Full`].
+    input: Option<JsonValue>,
+    operands: Option<[Option<JsonValue>; 2]>,
+    short_circuited: bool,
+    branch: Option<Branch>,
+    binding: Option<String>,
+    filters: Vec<FilterAudit>,
     suppressed: bool,
     decision: bool,
+    /// The node is an `and` or an `or`, whose operands are recorded.
+    logical: bool,
     /// The levels of the node's recorded descendants, at most [`MAX_TREE_DEPTH`] - 1.
     below: usize,
+    /// Where the node's recorded descendants start in [`AuditCollector::pending`].
+    start: usize,
 }
 
 impl AuditCollector {
     /// A collector for an evaluation of `input` (used for the header's input hash).
-    pub fn new(options: AuditOptions, input: Option<&serde_json::Value>) -> Self {
+    pub fn new(options: AuditOptions, input: Option<&JsonValue>) -> Self {
         let input_text = input.map(|i| i.to_string()).unwrap_or_default();
         AuditCollector {
             options,
@@ -50,6 +68,7 @@ impl AuditCollector {
             started: None,
             steps: 0,
             stack: Vec::new(),
+            pending: Vec::new(),
             root: None,
             node_count: 0,
             truncated: false,
@@ -85,18 +104,41 @@ impl AuditCollector {
         self.options.level
     }
 
-    fn top(&mut self) -> Option<&mut AuditNode> {
-        self.stack.last_mut().map(|f| &mut f.node)
+    fn top(&mut self) -> Option<&mut Frame> {
+        self.stack.last_mut()
     }
 
-    /// Adds a finished node, with `below` levels under it, to its parent, or makes it the root.
-    fn attach(&mut self, node: AuditNode, below: usize) {
-        match self.stack.last_mut() {
-            Some(parent) => {
-                parent.node.children.push(node);
-                parent.below = parent.below.max(below + 1);
-            }
-            None => self.root = Some(node),
+    /// The record of a node left: its description, read from the node now that it is known to
+    /// be recorded, what its events told, its value and its recorded descendants.
+    fn record(
+        &mut self,
+        node: &Node,
+        frame: Frame,
+        outcome: OutcomeKind,
+        output: Option<JsonValue>,
+        error: Option<AuditError>,
+    ) -> AuditNode {
+        let (kind, op) = describe(node);
+        let annotation = node.annotation.as_deref();
+        AuditNode {
+            node: node.id,
+            kind: kind.to_owned(),
+            op,
+            span: node.span,
+            source: snippet(&self.source, node.span, self.options.limits.max_source),
+            label: annotation.and_then(|a| a.label.clone()),
+            message: annotation.and_then(|a| a.message.clone()),
+            check_id: annotation.and_then(|a| a.id.clone()),
+            input: frame.input,
+            output,
+            outcome,
+            error,
+            operands: frame.operands,
+            short_circuited: frame.short_circuited,
+            branch: frame.branch,
+            binding: frame.binding,
+            filters: frame.filters,
+            children: self.pending.split_off(frame.start),
         }
     }
 }
@@ -133,67 +175,54 @@ impl Tracer for AuditCollector {
             return;
         }
         let suppressed = self.filter_depth > 0 && self.level() == AuditLevel::Decisions;
-        let (kind, op) = describe(node);
-        let annotation = node.annotation.as_deref();
-        let limits = &self.options.limits;
+        // An operand of `and` or `or` is recorded, whatever its value: one that is not a
+        // boolean can decide (`items and …` with `items: []`), and `explain` shows it.
+        let operand = self.stack.last().is_some_and(|f| f.logical);
+        // A tree already full records no node but the root, so its input is not read.
+        let full = !self.stack.is_empty() && self.node_count + 1 >= self.options.limits.max_nodes;
         self.stack.push(Frame {
-            node: AuditNode {
-                node: node.id,
-                kind: kind.to_owned(),
-                op,
-                span: node.span,
-                source: if suppressed {
-                    String::new()
-                } else {
-                    snippet(&self.source, node.span, limits.max_source)
-                },
-                label: annotation.and_then(|a| a.label.clone()),
-                message: annotation.and_then(|a| a.message.clone()),
-                check_id: annotation.and_then(|a| a.id.clone()),
-                input: (self.level() == AuditLevel::Full)
-                    .then(|| input.capture(limits))
-                    .flatten(),
-                output: None,
-                outcome: OutcomeKind::Undefined,
-                error: None,
-                operands: None,
-                short_circuited: false,
-                branch: None,
-                binding: None,
-                filters: Vec::new(),
-                children: Vec::new(),
-            },
+            input: (self.level() == AuditLevel::Full && !full)
+                .then(|| input.capture(&self.options.limits))
+                .flatten(),
+            operands: None,
+            short_circuited: false,
+            branch: None,
+            binding: None,
+            filters: Vec::new(),
             suppressed,
-            decision: is_decision(node) || annotation.is_some(),
+            decision: is_decision(node) || node.annotation.is_some() || operand,
+            logical: matches!(
+                node.kind,
+                NodeKind::Binary {
+                    op: BinaryOp::And | BinaryOp::Or,
+                    ..
+                }
+            ),
             below: 0,
+            start: self.pending.len(),
         });
     }
 
-    fn exit(&mut self, _node: &Node, outcome: Outcome<'_>) {
-        let Some(mut frame) = self.stack.pop() else {
+    fn exit(&mut self, node: &Node, outcome: Outcome<'_>) {
+        let Some(frame) = self.stack.pop() else {
             return;
         };
+        if frame.suppressed {
+            return;
+        }
         let limits = self.options.limits;
-        let is_bool = match outcome {
+        let (kind, value, error) = match outcome {
             Outcome::Value(v) => {
-                frame.node.output = v.capture(&limits);
-                frame.node.outcome = match v.as_bool() {
+                let kind = match v.as_bool() {
                     Some(true) => OutcomeKind::True,
                     Some(false) => OutcomeKind::False,
                     None if v.is_undefined() => OutcomeKind::Undefined,
                     None => OutcomeKind::Value,
                 };
-                v.as_bool().is_some()
+                (kind, Some(v), None)
             }
-            Outcome::Error(e) => {
-                frame.node.outcome = OutcomeKind::Error;
-                frame.node.error = Some(e.into());
-                false
-            }
+            Outcome::Error(e) => (OutcomeKind::Error, None, Some(e.into())),
         };
-        if frame.suppressed {
-            return;
-        }
         let is_root = self.stack.is_empty();
         let record = match self.level() {
             AuditLevel::Off => false,
@@ -201,9 +230,11 @@ impl Tracer for AuditCollector {
             AuditLevel::Decisions => {
                 is_root
                     || frame.decision
-                    || is_bool
-                    || frame.node.outcome == OutcomeKind::Error
-                    || !frame.node.filters.is_empty()
+                    || matches!(
+                        kind,
+                        OutcomeKind::True | OutcomeKind::False | OutcomeKind::Error
+                    )
+                    || !frame.filters.is_empty()
             }
         };
         // Keep one slot for the root, which is always recorded. A node dropped for a limit is
@@ -218,28 +249,34 @@ impl Tracer for AuditCollector {
             self.truncated = true;
         }
         if record && !dropped {
+            // The value is captured once the node is known to be recorded: a recursion that
+            // builds a string grew quadratic under audit, each node it left reading the
+            // string's first characters for nothing (0.39 #19).
+            let output = value.and_then(|v| v.capture(&limits));
+            let below = frame.below;
+            let recorded = self.record(node, frame, kind, output, error);
             self.node_count += 1;
-            self.attach(frame.node, frame.below);
+            match self.stack.last_mut() {
+                Some(parent) => {
+                    parent.below = parent.below.max(below + 1);
+                    self.pending.push(recorded);
+                }
+                None => self.root = Some(recorded),
+            }
         } else if let Some(parent) = self.stack.last_mut() {
-            // Collapse: the parent adopts this node's recorded descendants and filters. A filter
-            // of a predicate the parent holds already adds to it: the root of
-            // `[1..12000].([1][false])` gathered 9,501 of one predicate beside a truncated tree
-            // (0.38 #31).
-            parent.node.children.append(&mut frame.node.children);
-            for filter in frame.node.filters.drain(..) {
-                match parent
-                    .node
-                    .filters
-                    .iter_mut()
-                    .find(|f| f.node == filter.node)
-                {
+            // Collapse: the parent adopts this node's recorded descendants, which stay where
+            // they are in `pending`, and its filters. A filter of a predicate the parent holds
+            // already adds to it: the root of `[1..12000].([1][false])` gathered 9,501 of one
+            // predicate beside a truncated tree (0.38 #31).
+            for filter in frame.filters {
+                match parent.filters.iter_mut().find(|f| f.node == filter.node) {
                     Some(held) => {
                         held.tested += filter.tested;
                         held.passed += filter.passed;
                         let room = limits.max_rejected.saturating_sub(held.rejected.len());
                         held.rejected.extend(filter.rejected.into_iter().take(room));
                     }
-                    None => parent.node.filters.push(filter),
+                    None => parent.filters.push(filter),
                 }
             }
             parent.below = parent.below.max(frame.below);

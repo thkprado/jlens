@@ -278,3 +278,194 @@ fn the_timestamp_is_an_instant_for_any_year() {
         assert_eq!(tree.header.timestamp, timestamp, "{now}");
     }
 }
+
+/// Every recorded node, depth first.
+fn nodes(tree: &AuditTree) -> Vec<&jlens_core::audit::AuditNode> {
+    fn walk<'t>(
+        n: &'t jlens_core::audit::AuditNode,
+        out: &mut Vec<&'t jlens_core::audit::AuditNode>,
+    ) {
+        out.push(n);
+        n.children.iter().for_each(|c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    if let Some(root) = &tree.root {
+        walk(root, &mut out);
+    }
+    out
+}
+
+/// Each recorded node's source is the text its span marks in the expression.
+fn assert_spans_are_the_expression(src: &str, tree: &AuditTree) {
+    for n in nodes(tree) {
+        let mut text = src[n.span.start..n.span.end].to_owned();
+        while let Some(start) = text.find("/*") {
+            let end = text[start..].find("*/").unwrap() + start + 2;
+            text.replace_range(start..end, "");
+        }
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(n.source, text, "node {} of {src}", n.node);
+    }
+}
+
+/// The nodes of a text given to `$eval`, and of the composition `~>` builds, are not the
+/// expression's: their spans and ids, read in its source, named other nodes (`$eval('10 > 5')`
+/// gave node 0 twice, one of them `"$eval("`), and the filters of both shared one key. They are
+/// left out; the functions they call from the expression are recorded (0.39 #19).
+#[test]
+fn nodes_of_other_texts_are_left_out() {
+    for src in [
+        "$eval('10 > 5')",
+        "$eval('[1, 2, 3][$ > 1]')[$ > 2]",
+        "$eval('$f(2)', {}) ~> $string()",
+        r#"($f := function($x){ /** @label "double" */ $x * 2 }; ($f ~> $f)(3))"#,
+        r#"($ok := function($x){ /** @label "big" */ $x > 1 }; $eval('$ok(2) and $ok(3)'))"#,
+    ] {
+        for options in [AuditOptions::decisions(), AuditOptions::full()] {
+            let tree = audit(src, &json!({}), options);
+            assert_spans_are_the_expression(src, &tree);
+            for n in nodes(&tree) {
+                for f in &n.filters {
+                    assert_eq!(f.source, "$ > 2", "{src}");
+                }
+            }
+        }
+    }
+    let tree = audit("$eval('10 > 5')", &json!({}), AuditOptions::full());
+    assert!(nodes(&tree).iter().all(|n| n.op.as_deref() != Some(">")));
+    let src = r#"($f := function($x){ /** @label "double" */ $x * 2 }; ($f ~> $f)(3))"#;
+    let tree = audit(src, &json!({}), AuditOptions::decisions());
+    assert_eq!(tree.header.result, Some(json!(12)));
+    let doubled: Vec<_> = nodes(&tree)
+        .into_iter()
+        .filter(|n| n.label.as_deref() == Some("double"))
+        .map(|n| n.output.clone())
+        .collect();
+    assert_eq!(doubled, [Some(json!(6)), Some(json!(12))]);
+    let src = r#"($ok := function($x){ /** @label "big" */ $x > 1 }; $eval('$ok(2) and $ok(3)'))"#;
+    let tree = audit(src, &json!({}), AuditOptions::decisions());
+    let big = nodes(&tree)
+        .into_iter()
+        .filter(|n| n.label.as_deref() == Some("big"))
+        .count();
+    assert_eq!(big, 2);
+}
+
+/// A call in tail position, which the trampoline makes, is recorded where it stands, with its
+/// annotation and the value it has, the last call's: it was never entered, so its `@label`
+/// was lost (0.39 #19).
+#[test]
+fn a_tail_call_keeps_its_label() {
+    let src = r#"(
+        $count := function($n) {
+            $n <= 0 ? "done" : /** @label "again" */ $count($n - 1)
+        };
+        $count(3)
+    )"#;
+    let tree = audit(src, &json!({}), AuditOptions::decisions());
+    assert_spans_are_the_expression(src, &tree);
+    let again: Vec<_> = nodes(&tree)
+        .into_iter()
+        .filter(|n| n.label.as_deref() == Some("again"))
+        .map(|n| n.output.clone())
+        .collect();
+    assert_eq!(again, vec![Some(json!("done")); 3]);
+    assert_eq!(
+        explain(&tree)
+            .lines
+            .iter()
+            .filter(|l| l.text.starts_with("again — "))
+            .count(),
+        3
+    );
+    // Each tail call nests in the one before, so a deep recursion is cut at the tree's depth.
+    let deep = src.replace("$count(3)", "$count(20000)");
+    let expr = Expression::compile(&deep).unwrap();
+    let (result, tree) = expr.evaluate_audited(
+        None,
+        &Bindings::new(),
+        &Options::default(),
+        &AuditOptions::decisions(),
+    );
+    assert_eq!(result.unwrap(), Some(json!("done")));
+    assert!(tree.truncated);
+    assert_eq!(tree.header.result, Some(json!("done")));
+    serde_json::to_string(&tree).unwrap();
+}
+
+/// `explain` shows the operand that decided an `and` or an `or` as `$boolean` takes it, a
+/// boolean or not: `items and …` with `items: []` explained nothing (0.39 #19).
+#[test]
+fn explain_shows_a_decisive_operand_that_is_not_a_boolean() {
+    for (src, input, line) in [
+        (
+            "items and total > 1",
+            json!({"items": [], "total": 2}),
+            "✘ items → []",
+        ),
+        (
+            "total > 1 and items",
+            json!({"items": [], "total": 2}),
+            "✘ items → []",
+        ),
+        (
+            "items or total > 1",
+            json!({"items": [1], "total": 0}),
+            "✔ items → [1]",
+        ),
+        (
+            "total > 1 or name",
+            json!({"name": "x", "total": 0}),
+            "✔ name → \"x\"",
+        ),
+        (
+            "total > 1 and (name or items)",
+            json!({"name": "", "items": 0, "total": 2}),
+            "✘ items → 0",
+        ),
+    ] {
+        let text = explain(&audit(src, &input, AuditOptions::decisions())).to_string();
+        assert!(
+            text.lines().any(|l| l.trim_start() == line),
+            "{src}:\n{text}"
+        );
+    }
+    // The operand that did not decide is not shown.
+    let text = explain(&audit(
+        "total > 1 and items",
+        &json!({"items": [], "total": 2}),
+        AuditOptions::decisions(),
+    ))
+    .to_string();
+    assert!(!text.contains("total > 1"), "{text}");
+}
+
+/// A recursion that builds a string is audited in time proportional to its own: each node it
+/// left captured the string, reading a rope down to its first characters, when only the
+/// recorded nodes need it, and each level past the tree's depth moved the nodes recorded below
+/// it to its parent (20,000 levels: 68 ms, 20.5 s audited; 95 ms now) (0.39 #19).
+#[test]
+fn a_deep_recursion_is_audited_in_linear_time() {
+    let src = r#"(
+        $build := function($n) { $n = 0 ? "" : $build($n - 1) & "x" };
+        $build(20000) ~> $length()
+    )"#;
+    let expr = Expression::compile(src).unwrap();
+    let options = Options::default().max_depth(1_000_000);
+    let started = std::time::Instant::now();
+    let plain = expr
+        .evaluate_with(None, &Bindings::new(), &options)
+        .unwrap();
+    let plain_time = started.elapsed();
+    for audit in [AuditOptions::decisions(), AuditOptions::full()] {
+        let started = std::time::Instant::now();
+        let (result, tree) = expr.evaluate_audited(None, &Bindings::new(), &options, &audit);
+        let audited_time = started.elapsed();
+        eprintln!("plain {plain_time:?}, {:?} {audited_time:?}", audit.level);
+        assert_eq!(result.unwrap(), plain);
+        assert_eq!(tree.header.result, Some(json!(20000)));
+        assert!(tree.truncated);
+        // Linear, with room for a loaded machine: quadratic, it took 300 times as long.
+        assert!(audited_time < plain_time * 30 + std::time::Duration::from_secs(2));
+    }
+}

@@ -600,10 +600,14 @@ fn tuple_map_with_room<'a>(tuple: &Value<'a>, additional: usize) -> Map<'a> {
 }
 
 /// `function($f, $g) { function($x){ $g($f($x)) } }`, used for `$f ~> $g` function chaining.
+/// Its nodes are not the expression's, so a tracer is told nothing of them.
 fn chain_ast() -> &'static Ast {
     static CHAIN: OnceLock<Ast> = OnceLock::new();
     CHAIN.get_or_init(|| {
-        crate::parse("function($f, $g) { function($x){ $g($f($x)) } }").expect("valid chain")
+        let mut ast =
+            crate::parse("function($f, $g) { function($x){ $g($f($x)) } }").expect("valid chain");
+        ast.root.walk_mut(&mut |node| node.attrs.untraced = true);
+        ast
     })
 }
 
@@ -1303,17 +1307,31 @@ impl<'a> Evaluator<'_, 'a> {
     #[cold]
     #[inline(never)]
     fn eval_traced(&mut self, expr: &Node, input: &Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
-        if let Some(t) = self.tracer.as_deref_mut() {
+        if let Some(t) = self.tracer_at(expr) {
             t.enter(expr, ValueRef(input));
         }
         let result = self.eval_grow(expr, input, env);
-        if let Some(t) = self.tracer.as_deref_mut() {
-            match &result {
-                Ok(v) => t.exit(expr, Outcome::Value(ValueRef(v))),
-                Err(e) => t.exit(expr, Outcome::Error(e)),
+        self.trace_exit(expr, &result);
+        result
+    }
+
+    /// The tracer, for an event of `node`: none for a node that is not the expression's
+    /// ([`crate::ast::Attrs::untraced`]).
+    fn tracer_at(&mut self, node: &Node) -> Option<&mut dyn Tracer> {
+        match self.tracer.as_deref_mut() {
+            Some(t) if !node.attrs.untraced => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Tells the tracer that `node` gave `result`.
+    fn trace_exit(&mut self, node: &Node, result: &Result<Value<'a>>) {
+        if let Some(t) = self.tracer_at(node) {
+            match result {
+                Ok(v) => t.exit(node, Outcome::Value(ValueRef(v))),
+                Err(e) => t.exit(node, Outcome::Error(e)),
             }
         }
-        result
     }
 
     /// Evaluates a node a level deeper, the level given back on an error too: a host function
@@ -1380,7 +1398,7 @@ impl<'a> Evaluator<'_, 'a> {
                 let c = self.eval(condition, input, env)?;
                 let holds =
                     boolean(&c, self).map_err(|e| e.at(expr.span, expr.position))? == Some(true);
-                if let Some(t) = self.tracer.as_deref_mut() {
+                if let Some(t) = self.tracer_at(expr) {
                     let taken = match (holds, otherwise.is_some()) {
                         (true, _) => Branch::Then,
                         (false, true) => Branch::Else,
@@ -1405,7 +1423,7 @@ impl<'a> Evaluator<'_, 'a> {
                     }
                     FallbackOp::Coalesce => !value.is_undefined(),
                 };
-                if let Some(t) = self.tracer.as_deref_mut() {
+                if let Some(t) = self.tracer_at(expr) {
                     t.branch(expr, if keep { Branch::Then } else { Branch::Else });
                 }
                 if keep {
@@ -1432,7 +1450,7 @@ impl<'a> Evaluator<'_, 'a> {
             NodeKind::Bind { lhs, rhs } => {
                 let value = self.eval(rhs, input, env)?;
                 if let NodeKind::Variable { name } = &lhs.kind {
-                    if let Some(t) = self.tracer.as_deref_mut() {
+                    if let Some(t) = self.tracer_at(expr) {
                         t.bind(expr, name, ValueRef(&value));
                     }
                     self.bind(env, name, value.clone());
@@ -1945,11 +1963,11 @@ impl<'a> Evaluator<'_, 'a> {
             Value::Array(a) => a.items(),
             other => std::slice::from_ref(other),
         };
-        if let Some(t) = self.tracer.as_deref_mut() {
+        if let Some(t) = self.tracer_at(predicate) {
             t.filter_begin(predicate);
         }
         let tested = self.filter_items(predicate, items, is_tuple, env, &mut results);
-        if let Some(t) = self.tracer.as_deref_mut() {
+        if let Some(t) = self.tracer_at(predicate) {
             t.filter_end(predicate);
         }
         let position = tested?;
@@ -2018,7 +2036,7 @@ impl<'a> Evaluator<'_, 'a> {
             } else if boolean(&res, self)? == Some(true) {
                 results.push(item.clone());
             }
-            if let Some(t) = self.tracer.as_deref_mut() {
+            if let Some(t) = self.tracer_at(predicate) {
                 t.filter_item(predicate, index, ValueRef(item), results.len() > before);
             }
         }
@@ -2283,7 +2301,7 @@ impl<'a> Evaluator<'_, 'a> {
                 _ => None,
             };
             if decided.is_some()
-                && let Some(t) = self.tracer.as_deref_mut()
+                && let Some(t) = self.tracer_at(expr)
             {
                 t.short_circuit(expr);
             }
@@ -2298,7 +2316,7 @@ impl<'a> Evaluator<'_, 'a> {
         }
 
         let rhs = self.eval(rhs_node, input, env)?;
-        if let Some(t) = self.tracer.as_deref_mut()
+        if let Some(t) = self.tracer_at(expr)
             && matches!(
                 op,
                 BinaryOp::Eq
@@ -3146,33 +3164,77 @@ impl<'a> Evaluator<'_, 'a> {
         env: &Env<'a>,
     ) -> Result<Value<'a>> {
         let mut result = self.apply_inner(proc, args, input, env, 0)?;
-        loop {
-            let thunk = match &result {
-                Value::Function(f) if f.is_thunk() => f.clone(),
-                _ => return Ok(result),
-            };
-            let Function::Lambda(lambda) = &*thunk else {
-                return Ok(result);
-            };
-            let NodeKind::Function { procedure, args } = &lambda.def.body.kind else {
-                return Ok(result);
-            };
-            let next = self.eval(procedure, &lambda.input, &lambda.env)?;
-            let mut evaluated = Vec::with_capacity(args.len());
-            for a in args {
-                evaluated.push(self.eval(a, &lambda.input, &lambda.env)?);
-            }
-            let name = procedure_name(procedure);
-            result = self
-                .apply_inner(&next, evaluated, input, env, u64::MAX)
-                .map_err(|e| {
-                    let e = e.at_if_missing(procedure.span, procedure.position);
-                    match name {
-                        Some(n) => e.with_token_if_missing(n),
-                        None => e,
-                    }
-                })?;
+        if self.tracer.is_some() {
+            return self.trampoline_traced(result, input, env);
         }
+        while let Some(thunk) = thunk_of(&result) {
+            result = self.tail_call(&thunk, input, env)?;
+        }
+        Ok(result)
+    }
+
+    /// Makes the call a thunk holds, from the trampoline.
+    fn tail_call(
+        &mut self,
+        thunk: &Function<'a>,
+        input: &Value<'a>,
+        env: &Env<'a>,
+    ) -> Result<Value<'a>> {
+        let Function::Lambda(lambda) = thunk else {
+            unreachable!("a thunk is a lambda");
+        };
+        let NodeKind::Function { procedure, args } = &lambda.def.body.kind else {
+            unreachable!("a thunk's body is a call");
+        };
+        let next = self.eval(procedure, &lambda.input, &lambda.env)?;
+        let mut evaluated = Vec::with_capacity(args.len());
+        for a in args {
+            evaluated.push(self.eval(a, &lambda.input, &lambda.env)?);
+        }
+        let name = procedure_name(procedure);
+        self.apply_inner(&next, evaluated, input, env, u64::MAX)
+            .map_err(|e| {
+                let e = e.at_if_missing(procedure.span, procedure.position);
+                match name {
+                    Some(n) => e.with_token_if_missing(n),
+                    None => e,
+                }
+            })
+    }
+
+    /// The trampoline under a tracer, which is told of each tail call as of a node evaluated
+    /// where the call stands, with its annotation (0.39 #19): it enters the call before making
+    /// it and leaves it with the value of the last call, the value that call has, as each is
+    /// in tail position of the one before. The calls nest as in a recursion, each a frame of a
+    /// tracer that keeps one, as an [`crate::audit::AuditCollector`] does.
+    #[cold]
+    #[inline(never)]
+    fn trampoline_traced(
+        &mut self,
+        mut result: Value<'a>,
+        input: &Value<'a>,
+        env: &Env<'a>,
+    ) -> Result<Value<'a>> {
+        let mut entered: Vec<Arc<crate::ast::LambdaDef>> = Vec::new();
+        let outcome = loop {
+            let Some(thunk) = thunk_of(&result) else {
+                break Ok(result);
+            };
+            if let Function::Lambda(lambda) = &*thunk
+                && let Some(t) = self.tracer_at(&lambda.def.body)
+            {
+                t.enter(&lambda.def.body, ValueRef(&lambda.input));
+                entered.push(lambda.def.clone());
+            }
+            match self.tail_call(&thunk, input, env) {
+                Ok(next) => result = next,
+                Err(e) => break Err(e),
+            }
+        };
+        for def in entered.iter().rev() {
+            self.trace_exit(&def.body, &outcome);
+        }
+        outcome
     }
 
     /// Applies a function once; `unwrapped` is [`Call::unwrapped`] for a built-in one.
@@ -3601,6 +3663,14 @@ enum Aggregate {
 }
 
 /// The name used as the `token` of errors raised by a call: `$name` → `name`.
+/// The thunk a function gave for a call in tail position of its body, for the trampoline.
+fn thunk_of<'a>(result: &Value<'a>) -> Option<Rc<Function<'a>>> {
+    match result {
+        Value::Function(f) if f.is_thunk() => Some(f.clone()),
+        _ => None,
+    }
+}
+
 fn procedure_name(procedure: &Node) -> Option<&str> {
     match &procedure.kind {
         NodeKind::Variable { name } => Some(name),

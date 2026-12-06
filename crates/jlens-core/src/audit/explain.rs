@@ -49,7 +49,7 @@ pub fn explain(tree: &AuditTree) -> Explanation {
     };
     let mut lines = Vec::new();
     if let Some(root) = &tree.root {
-        explain_node(root, 0, &mut lines);
+        explain_node(root, 0, None, &mut lines);
     }
     Explanation { result, lines }
 }
@@ -103,36 +103,67 @@ fn describe(n: &AuditNode) -> String {
     text
 }
 
-fn explain_node(n: &AuditNode, depth: usize, out: &mut Vec<ExplanationLine>) {
-    let shown = is_check(n);
+fn explain_node(n: &AuditNode, depth: usize, judged: Option<bool>, out: &mut Vec<ExplanationLine>) {
+    let shown = judged.is_some() || is_check(n);
     let child_depth = if shown { depth + 1 } else { depth };
     if shown {
+        let passed = n.passed().or(judged);
         out.push(ExplanationLine {
             depth,
-            passed: n.passed(),
+            passed,
             text: describe(n),
-            message: n.message.clone().filter(|_| n.passed() == Some(false)),
+            message: n.message.clone().filter(|_| passed == Some(false)),
             node: n.node,
         });
     }
-    let op = n.op.as_deref();
-    let relevant: Vec<&AuditNode> = match (op, n.passed()) {
-        (Some("and"), Some(false)) => n
-            .children
-            .iter()
-            .filter(|c| c.passed() == Some(false))
-            .collect(),
-        (Some("or"), Some(true)) => n
-            .children
-            .iter()
-            .filter(|c| c.passed() == Some(true))
-            .collect(),
-        _ => n.children.iter().collect(),
-    };
-    for child in relevant {
-        crate::stack::grow(|| explain_node(child, child_depth, out));
+    match deciding(n) {
+        Some((children, value)) => {
+            for child in children {
+                // An unlabelled `and` or `or` below is flattened into its own operands.
+                let judged = (!is_logical(child) && !is_check(child)).then_some(value);
+                crate::stack::grow(|| explain_node(child, child_depth, judged, out));
+            }
+        }
+        None => {
+            // Past the tree's limits, the checks that agree with the result.
+            let relevant = |c: &&AuditNode| match (n.op.as_deref(), n.passed()) {
+                (Some("and"), Some(false)) => c.passed() == Some(false),
+                (Some("or"), Some(true)) => c.passed() == Some(true),
+                _ => true,
+            };
+            for child in n.children.iter().filter(relevant) {
+                crate::stack::grow(|| explain_node(child, child_depth, None, out));
+            }
+        }
     }
     filters(n, child_depth, out);
+}
+
+fn is_logical(n: &AuditNode) -> bool {
+    n.kind == "binary" && matches!(n.op.as_deref(), Some("and" | "or"))
+}
+
+/// The operands that decided an `and` or an `or`, and the value `$boolean` gives each, the
+/// node's own: those of a true `and` or a false `or`; of a false `and` or a true `or`, the left
+/// one when the right was not evaluated, else the right one. Their values need not be booleans
+/// (`items and …` with `items: []`). `None` for another node, and when the operands are not
+/// the node's recorded children, as in a tree truncated by its limits.
+fn deciding(n: &AuditNode) -> Option<(&[AuditNode], bool)> {
+    let value = n.passed()?;
+    let both = match n.op.as_deref() {
+        Some("and") => value,
+        Some("or") => !value,
+        _ => return None,
+    };
+    if !is_logical(n) {
+        return None;
+    }
+    match (n.short_circuited, n.children.len()) {
+        (true, 1) => Some((&n.children, value)),
+        (false, 2) if both => Some((&n.children, value)),
+        (false, 2) => Some((&n.children[1..], value)),
+        _ => None,
+    }
 }
 
 fn filters(n: &AuditNode, depth: usize, out: &mut Vec<ExplanationLine>) {

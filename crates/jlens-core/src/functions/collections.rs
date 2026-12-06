@@ -989,9 +989,12 @@ pub(super) fn eval<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
     };
     let mut ast =
         crate::parse(&source).map_err(|e| Error::new("D3120").with("value", e.message()))?;
-    // The text may call `$eval` under a name bound outside it.
-    ast.root
-        .walk_mut(&mut |node| crate::process::mark_frame(node, true));
+    // The text may call `$eval` under a name bound outside it. Its nodes are not the
+    // expression's, which an audit describes (0.39 #19).
+    ast.root.walk_mut(&mut |node| {
+        crate::process::mark_frame(node, true);
+        node.attrs.untraced = true;
+    });
     // The text runs under the evaluation's limits, so reaching one is no error of the text's
     // own: it passes through, located at this call (ADR 0018, compatibility page).
     ev.eval(&ast.root, &input, c.env)

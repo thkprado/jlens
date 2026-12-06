@@ -43,6 +43,8 @@ result: {"action":"REGULAR_FEE","code":"SHIP_FEE_402","delivery":"SLOW"}
 
 The explanation follows only the decisions that mattered. The `and` chain failed, so it shows
 only the operand that failed, with its business message. The checks that passed are left out.
+An operand need not be a boolean: it decides by the value `$boolean` gives it, so `items and …`
+with no items shows `items → []` as the operand that failed.
 For an approved order, every check is listed with `✔`.
 
 ## In Rust
@@ -94,13 +96,18 @@ The header records:
 
 | Level | Records | Typical use |
 |---|---|---|
-| `decisions` (default) | The root, plus nodes that decide: comparisons, `and`/`or`, conditionals, bindings, nodes producing booleans, nodes with filters, annotated nodes | Explanations, storing the reasons for a decision |
+| `decisions` (default) | The root, plus nodes that decide: comparisons, `and`/`or` and their operands, conditionals, bindings, nodes producing booleans, nodes with filters, annotated nodes | Explanations, storing the reasons for a decision |
 | `full` | Every evaluated node, with its input | Debugging an expression |
 | `off` | Only the header | Recording what was evaluated and the result |
 
 At level `decisions`, nodes that decide nothing are collapsed: their recorded descendants move
 up to the nearest recorded ancestor. Inside a filter, the per-item evaluations are summarized
-into the filter's statistics instead of being recorded one by one.
+into the filter's statistics instead of being recorded one by one. Values are captured only for
+the nodes recorded.
+
+A call in tail position of a function's body, which jlens makes in a loop so that a recursion
+does not grow the stack, is recorded where it stands, with its annotation, nested in the call
+before it, and with the value of the last call, which is its own.
 
 ### Bounds
 
@@ -150,8 +157,9 @@ measures this; see [Performance](../architecture/performance.md).
 
 ## Limitations
 
-- Node spans refer to the expression's own source. For expressions evaluated through `$eval`,
-  and for the internal helper behind function composition (`$f ~> $g`), the reported source
-  snippets refer to a different text.
+- The nodes of a text evaluated by `$eval`, and of the internal helper behind function
+  composition (`$f ~> $g`), are left out, as their spans would not be the expression's: the
+  `$eval` call is recorded with its value, and the expression's own functions they call are
+  recorded where they run.
 - The audit captures values as JSON. Functions appear as `"<function>"`, and undefined values
   are omitted.

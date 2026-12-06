@@ -491,6 +491,11 @@ pub struct Attrs {
     /// For a variable read in a lambda's body, where the call of that lambda holds it.
     #[serde(skip)]
     pub(crate) param: Param,
+    /// The node is not of the expression evaluated but of a text it evaluates (`$eval`'s) or of
+    /// the composition `~>` builds: a tracer is told nothing of it, since its span and its id
+    /// would be read in the expression's source (0.39 #19).
+    #[serde(skip)]
+    pub(crate) untraced: bool,
 }
 
 /// Where a variable read in a lambda's body, outside any lambda or block of its own, finds its
