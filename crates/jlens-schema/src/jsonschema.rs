@@ -184,10 +184,7 @@ impl<'d> SchemaLoader<'d> {
         }
         let mut importer = Importer::new(uri, document, &self.documents);
         let root = match importer.root {
-            Some(root) if importer.kept[root] => Shape {
-                references: vec![importer.define(root, ROOT)],
-                ..Shape::default()
-            },
+            Some(root) if importer.kept[root] => Shape::referring(importer.define(root, ROOT)),
             _ => importer.import(document, 0)?,
         };
         // The definitions found on the way, and those their own shapes refer to.
@@ -1120,11 +1117,7 @@ impl<'d> Importer<'d> {
                 return Ok((Shape::default(), Vec::new()));
             }
         };
-        let shape = Shape {
-            references: vec![name],
-            ..Shape::default()
-        };
-        Ok((shape, Vec::new()))
+        Ok((Shape::referring(name), Vec::new()))
     }
 
     /// Whether the copy of the target of schema `node`'s `$ref` would be cut short at once, as
@@ -1284,11 +1277,7 @@ impl<'d> Importer<'d> {
                     name
                 }
             };
-            let shape = Shape {
-                references: vec![name],
-                ..Shape::default()
-            };
-            return Ok((shape, Vec::new()));
+            return Ok((Shape::referring(name), Vec::new()));
         }
         // The fields required here or by a part that holds beside this schema.
         let mut required: Vec<String> = Vec::new();
@@ -1652,6 +1641,8 @@ fn add_conditions(shape: &mut Shape, conditions: Vec<Shape>) {
 }
 
 fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>) {
+    // A shape drops the shapes inside it without recursion, so its parts are taken, not moved.
+    use std::mem::take;
     if conditions.is_empty() {
         return;
     }
@@ -1665,14 +1656,14 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>) {
     let mut added: IndexMap<String, Vec<Shape>> = IndexMap::new();
     let mut under: IndexMap<String, Vec<Shape>> = IndexMap::new();
     let mut items = Vec::new();
-    for condition in conditions {
-        for (name, field) in condition.fields {
+    for mut condition in conditions {
+        for (name, field) in take(&mut condition.fields) {
             match shape.fields.contains_key(&name) {
                 true => under.entry(name).or_default().push(field.shape),
                 false => added.entry(name).or_default().push(field.shape),
             }
         }
-        if let Some(other) = condition.other_fields {
+        if let Some(other) = condition.other_fields.take() {
             match &mut shape.other_fields {
                 Some(mine) => union_others(mine, *other, Holds::Either),
                 None if !open => shape.other_fields = Some(other),
@@ -1685,11 +1676,11 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>) {
             let under = at.or(condition.items.as_deref()).cloned();
             add_conditions(position, under.into_iter().collect());
         }
-        match condition.items {
+        match condition.items.take() {
             Some(i) => items.push(*i),
-            None => items.extend(condition.prefix_items),
+            None => items.extend(take(&mut condition.prefix_items)),
         }
-        for name in condition.references {
+        for name in take(&mut condition.references) {
             if !shape.references.contains(&name) {
                 shape.references.push(name);
             }
@@ -1935,7 +1926,9 @@ fn merge_as(shape: &mut Shape, other: Shape, holds: Holds) {
     jlens_core::stack::grow(|| merge_as_inner(shape, other, holds));
 }
 
-fn merge_as_inner(shape: &mut Shape, other: Shape, holds: Holds) {
+fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds) {
+    // A shape drops the shapes inside it without recursion, so its parts are taken, not moved.
+    use std::mem::take;
     // An object of either shape may have a field either may have. Of both, one that says
     // nothing of its fields leaves them to the other.
     let open = |s: &Shape| -> Option<Box<OtherFields>> {
@@ -1962,18 +1955,18 @@ fn merge_as_inner(shape: &mut Shape, other: Shape, holds: Holds) {
     let numbers =
         |s: &Shape| (s.types.iter()).any(|t| matches!(t, JsonType::Number | JsonType::Integer));
     let (numeric, other_numeric) = (numbers(shape), numbers(&other));
-    for t in other.types {
+    for t in take(&mut other.types) {
         if !shape.types.contains(&t) {
             shape.types.push(t);
         }
     }
     shape.types.sort();
-    for name in other.references {
+    for name in take(&mut other.references) {
         if !shape.references.contains(&name) {
             shape.references.push(name);
         }
     }
-    for (name, field) in other.fields {
+    for (name, field) in take(&mut other.fields) {
         match shape.fields.get_mut(&name) {
             Some(existing) => {
                 match holds {
@@ -1990,12 +1983,16 @@ fn merge_as_inner(shape: &mut Shape, other: Shape, holds: Holds) {
             }
         }
     }
-    match (&mut shape.items, other.items) {
+    match (&mut shape.items, other.items.take()) {
         (Some(a), Some(b)) => merge_as(a, *b, holds),
         (slot @ None, Some(b)) => *slot = Some(b),
         _ => {}
     }
-    merge_positions(&mut shape.prefix_items, other.prefix_items, holds);
+    merge_positions(
+        &mut shape.prefix_items,
+        take(&mut other.prefix_items),
+        holds,
+    );
     if holds == Holds::Both {
         // An array of both shapes: the more items either asks for, inferred only where no
         // declared bound is as high.
@@ -2037,7 +2034,7 @@ fn merge_as_inner(shape: &mut Shape, other: Shape, holds: Holds) {
         shape.minimum = bounds(shape.minimum, other.minimum, f64::min);
         shape.maximum = bounds(shape.maximum, other.maximum, f64::max);
     }
-    for example in other.examples {
+    for example in take(&mut other.examples) {
         if !shape.examples.contains(&example) {
             shape.examples.push(example);
         }
@@ -2058,16 +2055,16 @@ fn merge_as_inner(shape: &mut Shape, other: Shape, holds: Holds) {
         Holds::Either => shape.max_items,
     };
     if shape.enumeration.is_none() {
-        shape.enumeration = other.enumeration;
+        shape.enumeration = other.enumeration.take();
         shape.enumeration_inferred = other.enumeration_inferred;
     }
-    shape.domain = shape.domain.take().or(other.domain);
-    for (keyword, value) in other.extensions {
+    shape.domain = shape.domain.take().or(other.domain.take());
+    for (keyword, value) in take(&mut other.extensions) {
         shape.extensions.entry(keyword).or_insert(value);
     }
-    shape.format = shape.format.take().or(other.format);
-    shape.description = shape.description.take().or(other.description);
-    shape.label = shape.label.take().or(other.label);
+    shape.format = shape.format.take().or(other.format.take());
+    shape.description = shape.description.take().or(other.description.take());
+    shape.label = shape.label.take().or(other.label.take());
 }
 
 /// Adds the other fields of `other` to those of `shape`: an object may have a field either
@@ -2139,7 +2136,11 @@ impl Shape {
                     rest: (other.rest.as_ref()).map(|rest| Box::new(rest.without_state())),
                 })
             }),
-            ..Shape::default()
+            count: 0,
+            objects: 0,
+            strings: 0,
+            distinct: None,
+            common_format: None,
         };
         for (k, f) in &self.fields {
             copy.fields.insert(
@@ -2240,7 +2241,7 @@ mod tests {
         assert!(schema.root.fields["a"].required && schema.root.fields["b"].required);
 
         // A branch that gives no type leaves the type unknown, even beside a `$ref` branch.
-        let types = |doc: JsonValue| Schema::from_json_schema(&doc).unwrap().root.types;
+        let types = |doc: JsonValue| Schema::from_json_schema(&doc).unwrap().root.types.clone();
         assert_eq!(types(json!({"anyOf": [{"type": "string"}, {}]})), []);
         assert_eq!(types(json!({"oneOf": [{"type": "string"}, true]})), []);
         assert_eq!(
@@ -2268,7 +2269,7 @@ mod tests {
         );
         let shape = at(json!({"anyOf": [{"const": "a"}, {"type": "string"}]}));
         assert_eq!(
-            (shape.types, shape.enumeration),
+            (shape.types.clone(), shape.enumeration.clone()),
             (vec![JsonType::String], None)
         );
 
@@ -2285,7 +2286,7 @@ mod tests {
             {"type": "array", "items": object(json!({"p": {"type": "number"}}), json!(["p"]))},
             {"type": "array", "items": object(json!({"q": {"type": "number"}}), json!(["q"]))}
         ]}));
-        let items = shape.items.unwrap();
+        let items = shape.items.as_deref().unwrap();
         assert!(!items.fields["p"].required && !items.fields["q"].required);
         // An array whose items a branch does not give has unknown items.
         let shape = at(json!({"anyOf": [

@@ -34,6 +34,14 @@ All notable changes are recorded here. The format follows
 - The warnings that quote the expression (`W0206`, `W0210`, `W0214` and `W0215`) quote a source
   written over several lines by its first line and `…`, so that `check` prints each message on
   one line and the problem matcher annotates it.
+- **Breaking:** `jlens_schema::Shape` implements `Drop`, which drops the shapes inside it
+  without recursion (0.39 #20), so a shape can no longer be built with `..Shape::default()` or
+  have a field moved out of it: set the fields on a `Shape::default()`, or `std::mem::take` them.
+- An override path takes at most 1,000 steps, its fields and its `[]` together: a longer one is
+  among the paths `apply_overrides` could not apply, and the WebAssembly package's
+  `inferSchema` refuses it with a `TypeError`. Each step is a shape inside the one before, and
+  `"a.".repeat(6000)` built a chain the stack could not walk (`inferSchema` raised a
+  `RangeError`).
 
 ### Fixed
 

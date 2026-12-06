@@ -1002,6 +1002,17 @@ export const cases = [
       ok(e.message.includes("colour"), e.message);
     });
     throws(() => j.inferSchema(order), (e) => ok(e instanceof TypeError, "not an array"));
+    // A path takes at most 1,000 steps: each is a shape inside the one before, and a longer
+    // one built shapes deeper than the stack walked (a RangeError; 0.39 #20).
+    const deepPath = (steps) => "a.".repeat(steps - 1) + "a";
+    let deepest = j.inferSchema([{}], { [deepPath(1000)]: { description: "deep" } });
+    for (let i = 0; i < 1000; i++) deepest = deepest.properties.a;
+    equal(deepest.description, "deep", "1,000 steps");
+    for (const steps of [1001, 6000]) {
+      throws(() => j.inferSchema([{}], { [deepPath(steps)]: { description: "deep" } }), (e) => {
+        ok(e instanceof TypeError, `${steps} steps: ${e}`);
+      });
+    }
   }],
 
   ["missingOverridePaths", (j) => {

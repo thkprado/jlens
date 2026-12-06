@@ -301,14 +301,50 @@ fn deep_shapes_are_walked_within_the_stack() {
             let copy = schema.root.without_state();
             let summary = schema.root.type_summary();
             let deep = summary.starts_with("array<array<");
-            // Dropped without the deep recursion of a drop, which is not what is tested.
-            std::mem::forget((schema, doc, copy));
+            // A shape drops the shapes inside without recursion (0.39 #20), and so does
+            // `drop_json` a JSON value.
+            drop((schema, copy));
+            jlens_core::drop_json(doc);
             deep
         })
         .unwrap()
         .join()
         .unwrap();
     assert!(walked);
+}
+
+#[test]
+fn override_paths_take_at_most_1000_steps() {
+    // Each step of a path that an override creates is a shape inside the one before: a longer
+    // path built a chain of shapes deeper than any value, which overflowed the stack (0.39 #20).
+    let path = |steps: usize| format!("{}a", "a.".repeat(steps - 1));
+    let overrides = |path: &str| -> BTreeMap<String, Override> {
+        let described = serde_json::from_value(json!({"description": "deep"})).unwrap();
+        BTreeMap::from([(path.to_owned(), described)])
+    };
+    let mut schema = Schema::default();
+    assert!(schema.apply_overrides(&overrides(&path(1000))).is_empty());
+    let deepest = schema.shape_at(&path(1000)).unwrap();
+    assert_eq!(deepest.description.as_deref(), Some("deep"));
+    // `[]` is a step too.
+    for longer in [format!("{}[]", path(1000)), path(1001), path(6000)] {
+        assert_eq!(
+            schema.apply_overrides(&overrides(&longer)),
+            std::slice::from_ref(&longer)
+        );
+        assert!(
+            schema
+                .missing_override_paths(&overrides(&longer))
+                .is_empty()
+        );
+    }
+    // The chain of 1,000 shapes drops on a small stack.
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(move || drop(schema))
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

@@ -231,7 +231,8 @@ may still be absent.
 ## 2. Describe the fields
 
 Samples tell jlens what fields exist, but not what they mean. Overrides add that information.
-An overrides file maps paths to settings; `[]` steps into array items:
+An overrides file maps paths to settings; `[]` steps into array items. A path takes at most
+1,000 steps, its fields and its `[]` together, as deep as a value nests:
 
 ```json
 {

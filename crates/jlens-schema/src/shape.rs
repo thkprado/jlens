@@ -190,6 +190,69 @@ pub struct Shape {
 /// of the stack: a schema the reader allows, cloned by `either_of`, overflowed a 256 KiB
 /// debug thread on Linux. Each shape is copied through [`jlens_core::stack::grow`]; listing
 /// the fields keeps a new one from being left out.
+/// The compiler's drop would drop the shapes inside by recursion, a few frames per level: a
+/// chain of shapes as deep as a value nests overflows a small stack, and the WebAssembly
+/// package's (0.39 #20). The shapes inside that hold shapes of their own are moved to a list and
+/// dropped from it, after their own are moved there too; the others, most of them, drop where
+/// they are.
+impl Drop for Shape {
+    fn drop(&mut self) {
+        if !self.holds_shapes() {
+            return;
+        }
+        let mut pending = Vec::new();
+        self.take_shapes(&mut pending);
+        while let Some(mut shape) = pending.pop() {
+            shape.take_shapes(&mut pending);
+        }
+    }
+}
+
+impl Shape {
+    /// A shape that refers to the definition `name` alone.
+    pub(crate) fn referring(name: String) -> Shape {
+        let mut shape = Shape::default();
+        shape.references = vec![name];
+        shape
+    }
+
+    /// Whether the shape holds other shapes: fields, items, positions or other fields.
+    fn holds_shapes(&self) -> bool {
+        !self.fields.is_empty()
+            || self.items.is_some()
+            || !self.prefix_items.is_empty()
+            || self.other_fields.is_some()
+    }
+
+    /// Moves the shapes inside to `pending`, those that hold shapes of their own; the others
+    /// drop here.
+    fn take_shapes(&mut self, pending: &mut Vec<Shape>) {
+        let mut keep = |shape: Shape| {
+            if shape.holds_shapes() {
+                pending.push(shape);
+            }
+        };
+        for (_, field) in std::mem::take(&mut self.fields) {
+            keep(field.shape);
+        }
+        if let Some(items) = self.items.take() {
+            keep(*items);
+        }
+        for shape in std::mem::take(&mut self.prefix_items) {
+            keep(shape);
+        }
+        if let Some(other) = self.other_fields.take() {
+            let OtherFields { patterns, rest } = *other;
+            for (_, shape) in patterns {
+                keep(shape);
+            }
+            if let Some(rest) = rest {
+                keep(*rest);
+            }
+        }
+    }
+}
+
 impl Clone for Shape {
     fn clone(&self) -> Self {
         jlens_core::stack::grow(|| Shape {
@@ -724,8 +787,9 @@ impl Schema {
     /// Applies overrides: a map from paths (see [`Schema::shape_at`]) to settings. Unknown
     /// paths are created, so overrides can also declare fields the samples did not contain
     /// ([`Schema::missing_override_paths`] lists them first, to catch misspelt paths).
-    /// Returns the paths that could not be applied. A path that goes through a reference to a
-    /// definition changes the definition, and so every place that refers to it.
+    /// Returns the paths that could not be applied, a path of more than 1,000 steps (fields and
+    /// `[]` together) among them. A path that goes through a reference to a definition changes
+    /// the definition, and so every place that refers to it.
     ///
     /// ```
     /// use jlens_schema::{Override, Schema};
@@ -969,6 +1033,12 @@ where
 /// Parses `a.b[].c` into `[(Some("a"), 0), (Some("b"), 1), (Some("c"), 0)]`; `None` for a
 /// backquote that does not open or close a name, or a dot with no name before it
 /// (`..a`, `a..b`, `a.`).
+/// The most steps a path takes, its fields and its `[]` together: as many as a value nests
+/// (1,000 levels). Each step of a path [`Schema::apply_overrides`] creates is a shape inside the
+/// one before, so a longer path, such as `"a.".repeat(6000)`, would build a chain of shapes
+/// deeper than any value, which the stack could not walk.
+pub(crate) const MAX_PATH_STEPS: usize = 1_000;
+
 pub(crate) fn parse_path(path: &str) -> Option<Vec<(Option<String>, usize)>> {
     let path = path.trim();
     let path = path.strip_prefix('$').unwrap_or(path);
@@ -977,6 +1047,7 @@ pub(crate) fn parse_path(path: &str) -> Option<Vec<(Option<String>, usize)>> {
         return Some(Vec::new());
     }
     let mut out = Vec::new();
+    let mut steps = 0;
     for segment in split_path(path) {
         let mut name = segment;
         let mut arrays = 0;
@@ -992,6 +1063,10 @@ pub(crate) fn parse_path(path: &str) -> Option<Vec<(Option<String>, usize)>> {
             name
         };
         if name.contains('`') || (!quoted && name.is_empty() && arrays == 0) {
+            return None;
+        }
+        steps += usize::from(quoted || !name.is_empty()) + arrays;
+        if steps > MAX_PATH_STEPS {
             return None;
         }
         out.push((

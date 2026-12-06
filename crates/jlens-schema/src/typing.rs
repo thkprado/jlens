@@ -140,9 +140,10 @@ impl<'s> Ty<'s> {
                 JsonType::Number,
                 JsonType::String,
             ]
-            .map(|t| Shape {
-                types: vec![t],
-                ..Shape::default()
+            .map(|t| {
+                let mut shape = Shape::default();
+                shape.types = vec![t];
+                shape
             })
         });
         match SHAPES.iter().find(|s| s.types[0] == ty) {
