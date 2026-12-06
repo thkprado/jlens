@@ -42,3 +42,20 @@ within -0.9% and +2.0%, `regex` -0.4% and `regex over a long text` +0.8%; with `
 The step counts change only for loops whose stack grows: `$contains("aaaaaaaaaaaaaaaaaa!",
 /^(a+)+$/)` takes 1,604 steps, 772 before (v1 counted 2,372). `((()×10000)){1025}` over `""` with
 `max_steps(100)` now fails with `U1006` in a few ms; it ran 2 s and took 1.7 GiB before.
+
+## #29: the application sets the backtrack stack's limit
+
+**What changed on the path.** The depth check of #12 compares with a field of `MatchAttempter`,
+set from the `Searcher`, instead of the constant; each search of jlens sets it once. Same method
+as #12 (`~/workspaces/logs/m039-29.sh`, logs in `~/workspaces/logs/039-29`), `a` is `fd105ed`
+(#13), `b` is `f8769ca`.
+
+| Engine benchmark, aligned | Geomean | Cases past ±5% |
+|---|---:|---|
+| no interrupt | -0.1% | `lookbehind` -7.3% (the lead #12 left, back) |
+| with one | +0.0% | none |
+
+`cargo xtask ab fd105ed f8769ca --rounds 10`, `evaluate` mode: every median within -4.7% and
++1.5%, `regex` +1.5% median and +0.4% fastest, `regex over a long text` -0.6%; with `--timeout
+60000`, within -5.0% and +1.7%, `regex` +1.7% median and +0.0% fastest. `tuples`' -4.7%/-5.0% is
+on its median only (fastest -0.1%/-0.9%): side A's rounds, not the change.
