@@ -389,6 +389,8 @@ pub(crate) struct Limits {
     pub max_string_length: usize,
     pub max_array_length: usize,
     pub max_result_size: usize,
+    /// The most entries of a regular expression's backtrack stack.
+    pub max_backtrack_stack: usize,
     pub cancel_token: Option<crate::CancelToken>,
     /// Milliseconds since the epoch to use instead of the system clock.
     pub now: Option<i64>,
@@ -627,14 +629,14 @@ fn evaluator_busy() -> Error {
     )
 }
 
-/// A regular expression's match failed when its backtrack stack grew past
-/// `regress::MAX_BACKTRACK_STACK` entries, with or without limits.
-fn regex_stack_exceeded() -> Error {
+/// A regular expression's match failed when its backtrack stack grew past `limit` entries
+/// (`Options::max_backtrack_stack`), with or without other limits.
+fn regex_stack_exceeded(limit: usize) -> Error {
     Error::new("U1001").with(
         "message",
         format!(
-            "A regular expression's match would exceed the limit of {} backtracking entries",
-            regress::MAX_BACKTRACK_STACK
+            "A regular expression's match would exceed the limit of {limit} entries in its \
+             backtrack stack"
         ),
     )
 }
@@ -1055,6 +1057,17 @@ impl<'a> Evaluator<'_, 'a> {
         Ok(())
     }
 
+    /// A searcher of `text` with `re`, whose backtrack stack holds at most the evaluation's
+    /// limit.
+    pub(crate) fn searcher<'r, 's>(
+        &self,
+        re: &'r regress::Regex,
+        text: &'s str,
+    ) -> regress::Searcher<'r, 's> {
+        re.searcher(text)
+            .max_backtrack_stack(self.limits.max_backtrack_stack)
+    }
+
     /// Finds the first match of a searcher's regex in its text at or after byte offset `from`.
     /// With a timeout, a cancellation token, a step limit or a tracer, the backtracker polls
     /// them, each poll spending a step (ADR 0018), and the match fails as an evaluation step
@@ -1070,9 +1083,9 @@ impl<'a> Evaluator<'_, 'a> {
             && self.limits.max_steps.is_none()
             && self.tracer.is_none()
         {
-            return searcher
-                .find_from(from, regress::NoInterrupt)
-                .map_err(|regress::Interrupted| regex_stack_exceeded());
+            return searcher.find_from(from, regress::NoInterrupt).map_err(
+                |regress::Interrupted| regex_stack_exceeded(self.limits.max_backtrack_stack),
+            );
         }
         let mut stopped = None;
         let found = searcher.find_from(from, || {
@@ -1087,7 +1100,10 @@ impl<'a> Evaluator<'_, 'a> {
         // A search the closure did not stop outgrew its backtrack stack.
         match found {
             Ok(m) => Ok(m),
-            Err(regress::Interrupted) => Err(stopped.unwrap_or_else(regex_stack_exceeded)),
+            Err(regress::Interrupted) => {
+                Err(stopped
+                    .unwrap_or_else(|| regex_stack_exceeded(self.limits.max_backtrack_stack)))
+            }
         }
     }
 

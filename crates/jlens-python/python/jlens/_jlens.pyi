@@ -40,6 +40,7 @@ class Expression:
         max_string_length: int | None = None,
         max_array_length: int | None = None,
         max_result_size: int | None = None,
+        max_backtrack_stack: int | None = None,
         now: int | float | datetime | str | None = None,
         seed: int | None = None,
     ) -> Any:
@@ -49,7 +50,8 @@ class Expression:
 
         `bindings` maps names to values: `{"limit": 10}` defines `$limit`. The options limit the
         evaluation: `timeout` in seconds, `max_depth`, `max_steps`, `max_string_length`
-        (bytes), `max_array_length` (items) and `max_result_size` (bytes of JSON); `now` fixes
+        (bytes), `max_array_length` (items), `max_result_size` (bytes of JSON) and
+        `max_backtrack_stack` (entries of a regular expression's backtrack stack); `now` fixes
         the clock (milliseconds since the epoch, a `datetime` or an ISO 8601 timestamp) and
         `seed` `$random()`. Raises a `JlensError` when the evaluation fails."""
 
@@ -64,6 +66,7 @@ class Expression:
         max_string_length: int | None = None,
         max_array_length: int | None = None,
         max_result_size: int | None = None,
+        max_backtrack_stack: int | None = None,
         now: int | float | datetime | str | None = None,
         seed: int | None = None,
     ) -> str | None:
@@ -84,6 +87,7 @@ class Expression:
         max_string_length: int | None = None,
         max_array_length: int | None = None,
         max_result_size: int | None = None,
+        max_backtrack_stack: int | None = None,
         now: int | float | datetime | str | None = None,
         seed: int | None = None,
     ) -> Any:
@@ -103,6 +107,7 @@ class Expression:
         max_string_length: int | None = None,
         max_array_length: int | None = None,
         max_result_size: int | None = None,
+        max_backtrack_stack: int | None = None,
         now: int | float | datetime | str | None = None,
         seed: int | None = None,
     ) -> AuditResult:

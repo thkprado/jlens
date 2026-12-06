@@ -517,6 +517,9 @@ fn limits(options: &Options) -> eval::Limits {
         max_result_size: options
             .max_result_size
             .unwrap_or(eval::DEFAULT_MAX_RESULT_SIZE),
+        max_backtrack_stack: options
+            .max_backtrack_stack
+            .unwrap_or(regress::MAX_BACKTRACK_STACK),
         cancel_token: options.cancel_token.clone(),
         now: options.now,
         seed: options.seed,
@@ -646,6 +649,12 @@ pub struct Options {
     /// 256 MiB), which also limits the arguments of a host function. A value that appears
     /// several times counts each time, as it does in the text. Exceeding it raises `U1001`.
     pub max_result_size: Option<usize>,
+    /// Maximum number of entries in the backtrack stack of a regular expression's match
+    /// (default 7,864,320). The stack grows as a loop of the pattern iterates, by a few entries
+    /// each time: `^(a|b)*$` takes about five for each character it matches, so the default
+    /// lets it match about 1.5 million. An entry takes 24 bytes, and the stack's memory doubles
+    /// as it grows: the default holds it to about 192 MiB. Exceeding it raises `U1001`.
+    pub max_backtrack_stack: Option<usize>,
 }
 
 impl Options {
@@ -705,6 +714,13 @@ impl Options {
     /// arguments of a host function (`U1001` when exceeded).
     pub fn max_result_size(mut self, bytes: usize) -> Self {
         self.max_result_size = Some(bytes);
+        self
+    }
+
+    /// Sets the maximum number of entries in the backtrack stack of a regular expression's match
+    /// (`U1001` when exceeded).
+    pub fn max_backtrack_stack(mut self, entries: usize) -> Self {
+        self.max_backtrack_stack = Some(entries);
         self
     }
 

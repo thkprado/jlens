@@ -192,7 +192,7 @@ expr.free();                                 // release it (or let the garbage c
   host function's result, is read through `JSON.stringify` as the input is: arrays and objects
   nested up to 1,000 levels, and a lone surrogate as U+FFFD.
 - **`options`** sets the [limits](#limits-and-memory) (`timeout`, `maxDepth`, `maxSteps`,
-  `maxStringLength`, `maxArrayLength`, `maxResultSize`), and the clock and seed that make an
+  `maxStringLength`, `maxArrayLength`, `maxResultSize`, `maxBacktrackStack`), and the clock and seed that make an
   evaluation reproducible: `now` fixes `$now()` and `$millis()` (milliseconds since the epoch,
   a `Date` or an ISO 8601 timestamp, within 8.64e15 ms of 1970 as a JavaScript date), and `seed` fixes `$random()` and `$shuffle()`. The
   options are read from the object, unlike the input: each once, as a property, so a getter
@@ -753,6 +753,7 @@ throws its error, and a table that is not one of renames a `TypeError`.
 | Length of a string built (`maxStringLength`, bytes of UTF-8) | 256 MiB | `U1001` |
 | Items of an array built (`maxArrayLength`) | 16,777,216 | `U1001` |
 | Size of the result as JSON text (`maxResultSize`, bytes) | 256 MiB | `U1001` |
+| Entries of a regular expression's backtrack stack (`maxBacktrackStack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in a value that is returned, compared or serialized | 1,000 levels | `U1001` |
 

@@ -13,6 +13,14 @@ All notable changes are recorded here. The format follows
   runs both; the problem matcher `.github/matchers/jlens-check.json` turns each problem that
   `check` reports into an annotation on its line; and the pre-commit hook `jlens-check` checks
   the staged `.jsonata` files with the CLI from npm, so nothing is built.
+- The application sets the limit on a regular expression's backtrack stack:
+  `Options::max_backtrack_stack` in Rust, `max_backtrack_stack` in Python, `maxBacktrackStack`
+  in JavaScript, Java and the C API, and `--max-backtrack-stack` in `jlens eval` and
+  `jlens test`. The default stays 7,864,320 entries; a higher limit matches longer texts, such
+  as `/^(a|b)*$/` past 1.5 million characters, and a lower one keeps a small host's memory.
+  `U1001`'s message gives the limit. `jlens-regress` takes it per searcher
+  (`Searcher::max_backtrack_stack`). The Java record `Options` has the component
+  `maxBacktrackStack` after `maxResultSize`, which changes its canonical constructor.
 
 ### Changed
 

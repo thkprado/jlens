@@ -381,6 +381,31 @@ fn the_backtrack_stack_has_a_limit() {
     assert_eq!(result.unwrap().unwrap().range(), 0..text.len());
 }
 
+#[test]
+fn a_searcher_sets_the_stack_limit() {
+    let re = Regex::new(r"^(a|b)*$").unwrap();
+    // Below the default: 200,000 characters take about a million entries.
+    let text = "ab".repeat(100_000);
+    let mut low = re.searcher(&text).max_backtrack_stack(100_000);
+    assert_eq!(low.find_from(0, || false).unwrap_err(), Interrupted);
+    assert_eq!(
+        low.find_from(0, regress::NoInterrupt).unwrap_err(),
+        Interrupted
+    );
+    // Above it: 1.8 million characters take more entries than the default allows.
+    let text = "ab".repeat(900_000);
+    let mut default = re.searcher(&text);
+    assert_eq!(
+        default.find_from(0, regress::NoInterrupt).unwrap_err(),
+        Interrupted
+    );
+    let mut high = re
+        .searcher(&text)
+        .max_backtrack_stack(MAX_BACKTRACK_STACK * 2);
+    let found = high.find_from(0, regress::NoInterrupt).unwrap().unwrap();
+    assert_eq!(found.range(), 0..text.len());
+}
+
 /// The interruptible searches of UTF-16 and UCS-2 text.
 #[cfg(feature = "utf16")]
 mod utf16 {

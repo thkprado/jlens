@@ -323,7 +323,7 @@ pub fn bindings(
 }
 
 #[wasm_bindgen(inline_js = r#"
-const read = new Float64Array(16);
+const read = new Float64Array(18);
 let nowText = "";
 let set = 0;
 
@@ -369,6 +369,7 @@ export function jlensOptions(options) {
   const maxStringLength = options.maxStringLength;
   const maxArrayLength = options.maxArrayLength;
   const maxResultSize = options.maxResultSize;
+  const maxBacktrackStack = options.maxBacktrackStack;
   const now = options.now;
   const seed = options.seed;
   set = 0;
@@ -380,6 +381,7 @@ export function jlensOptions(options) {
   put(5, maxResultSize);
   put(6, now);
   put(7, seed);
+  put(8, maxBacktrackStack);
   return set;
 }
 
@@ -420,7 +422,8 @@ enum Opt {
 }
 
 /// Reads the evaluation options: `timeout` (milliseconds), `maxDepth`, `maxSteps`,
-/// `maxStringLength`, `maxArrayLength`, `maxResultSize`, `now` and `seed`. They are read from
+/// `maxStringLength`, `maxArrayLength`, `maxResultSize`, `maxBacktrackStack`, `now` and `seed`.
+/// They are read from
 /// the object itself, not through JSON: `undefined` and `null` mean the default, a number must
 /// be finite, and `now` may be a `Date`.
 pub fn options(options: Option<&JsValue>) -> Result<Options, JsValue> {
@@ -433,7 +436,7 @@ pub fn options(options: Option<&JsValue>) -> Result<Options, JsValue> {
         0 => return Ok(out),
         _ => {}
     }
-    let mut read = [0.0; 16];
+    let mut read = [0.0; 18];
     OPTIONS_READ.with(|array| array.copy_to(&mut read));
     let get = |i: usize| match read[2 * i] as u8 {
         0 => Opt::Unset,
@@ -489,6 +492,7 @@ pub fn options(options: Option<&JsValue>) -> Result<Options, JsValue> {
         })?);
     }
     out.seed = integer(7, "seed")?;
+    out.max_backtrack_stack = count(8, "maxBacktrackStack")?;
     Ok(out)
 }
 

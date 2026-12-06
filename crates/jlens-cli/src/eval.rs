@@ -97,6 +97,11 @@ pub struct SizeCaps {
     /// a value each time it appears (error U1001); the default is 256 MiB.
     #[arg(long, value_name = "BYTES")]
     max_result_size: Option<usize>,
+    /// Stop an evaluation whose regular expression's match would hold more than this many
+    /// entries in its backtrack stack, about five a character for `^(a|b)*$` (error U1001);
+    /// the default is 7,864,320.
+    #[arg(long, value_name = "N")]
+    max_backtrack_stack: Option<usize>,
 }
 
 impl SizeCaps {
@@ -105,6 +110,7 @@ impl SizeCaps {
         options.max_string_length = self.max_string_length;
         options.max_array_length = self.max_array_length;
         options.max_result_size = self.max_result_size;
+        options.max_backtrack_stack = self.max_backtrack_stack;
     }
 }
 

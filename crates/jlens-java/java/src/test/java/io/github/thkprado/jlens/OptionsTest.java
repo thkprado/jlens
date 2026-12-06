@@ -31,6 +31,9 @@ class OptionsTest {
         assertEquals("U1001", code("$pad('', 100)", Options.builder().maxStringLength(10).build()));
         assertEquals("U1001", code("[1..100]", Options.builder().maxArrayLength(10).build()));
         assertEquals("U1001", code("[1..100]", Options.builder().maxResultSize(10).build()));
+        String backtracks = "$contains($pad('', 2000, 'ab'), /^(a|b)*$/)";
+        assertEquals("U1001", code(backtracks, Options.builder().maxBacktrackStack(1000).build()));
+        assertEquals("true", evaluate(backtracks, Options.builder().maxBacktrackStack(100_000).build()));
         assertEquals("100", evaluate(LOOP.formatted(100), Options.DEFAULTS));
     }
 
@@ -116,6 +119,8 @@ class OptionsTest {
     @Test
     void negativeLimitsAreRefused() {
         assertThrows(IllegalArgumentException.class, () -> Options.builder().maxDepth(-1).build());
+        assertThrows(IllegalArgumentException.class,
+                () -> Options.builder().maxBacktrackStack(-1).build());
         assertThrows(IllegalArgumentException.class,
                 () -> Options.builder().timeout(Duration.ofMillis(-1)).build());
     }

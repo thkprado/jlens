@@ -55,6 +55,11 @@ export interface EvaluateOptions {
    */
   maxResultSize?: number;
   /**
+   * Maximum number of entries in the backtrack stack of a regular expression's match (default
+   * 7,864,320, about five a character for `^(a|b)*$`; error `U1001`).
+   */
+  maxBacktrackStack?: number;
+  /**
    * The evaluation's timestamp for `$now()` and `$millis()`: an integer number of milliseconds
    * since the epoch, a valid `Date` or an ISO 8601 timestamp. Default: the system clock.
    */

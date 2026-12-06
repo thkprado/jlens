@@ -67,8 +67,8 @@ returns `None` for both:
 - `timeout` (seconds, a `float`) stops the evaluation with `D1012`.
 - `max_steps` (an `int`) stops it with `U1006` once it has taken that many steps, the same on
   every machine; see [limits](#limits).
-- `max_depth`, `max_string_length`, `max_array_length` and `max_result_size` bound the
-  evaluation; see [limits](#limits).
+- `max_depth`, `max_string_length`, `max_array_length`, `max_result_size` and
+  `max_backtrack_stack` bound the evaluation; see [limits](#limits).
 - `now` fixes `$now()` and `$millis()`: milliseconds since the epoch, a `datetime`, or an
   ISO 8601 timestamp, within 8.64e15 ms of 1970, as a JavaScript date (a `ValueError`
   otherwise). A `datetime` without a time zone is local time, as its `timestamp()` reads it.
@@ -319,6 +319,7 @@ rendering in a user interface. The input is converted whole first, as for a `Doc
 | Length of a string built (`max_string_length`, bytes of UTF-8) | 256 MiB | `U1001` |
 | Items of an array built (`max_array_length`) | 16,777,216 | `U1001` |
 | Size of the result as JSON text (`max_result_size`, bytes) | 256 MiB | `U1001` |
+| Entries of a regular expression's backtrack stack (`max_backtrack_stack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in a value that is returned, compared or serialized | 1,000 levels | `U1001` |
 

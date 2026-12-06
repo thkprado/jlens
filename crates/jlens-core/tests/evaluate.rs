@@ -872,6 +872,47 @@ fn a_regex_backtrack_stack_has_a_limit() {
     assert_eq!(err.code(), "U1006");
 }
 
+#[test]
+fn the_application_sets_the_regex_backtrack_stack_limit() {
+    let input = json!("ab".repeat(1_000));
+    let bindings = Bindings::new();
+    // Every way to run a regex: a literal applied, its next(), and the functions over matches.
+    for source in [
+        "/^(a|b)*$/($)",
+        "/(a|b)*$/($).next()",
+        "$contains($, /^(a|b)*$/)",
+        "$match($, /^(a|b)*$/)",
+        "$replace($, /^(a|b)*$/, 'x')",
+        "$split($, /^(a|b)*$/)",
+    ] {
+        let expr = Expression::compile(source).unwrap();
+        for timeout in [None, Some(Duration::from_secs(60))] {
+            let with = |options: Options| match timeout {
+                Some(t) => options.timeout(t),
+                None => options,
+            };
+            let low = with(Options::new().max_backtrack_stack(1_000));
+            let err = expr
+                .evaluate_with(Some(&input), &bindings, &low)
+                .unwrap_err();
+            assert_eq!(err.code(), "U1001", "{source}");
+            let high = with(Options::new().max_backtrack_stack(100_000));
+            expr.evaluate_with(Some(&input), &bindings, &high)
+                .unwrap_or_else(|e| panic!("{source}: {e}"));
+        }
+    }
+    // Above the default: 1.8 million characters take more entries than it allows.
+    let input = json!("ab".repeat(900_000));
+    let expr = Expression::compile("$contains($, /^(a|b)*$/)").unwrap();
+    let err = expr
+        .evaluate_with(Some(&input), &bindings, &Options::new())
+        .unwrap_err();
+    assert_eq!(err.code(), "U1001");
+    let high = Options::new().max_backtrack_stack(1 << 24);
+    let found = expr.evaluate_with(Some(&input), &bindings, &high).unwrap();
+    assert_eq!(found, Some(json!(true)));
+}
+
 /// `$eval` reports an error of its text as `D3121`, but a limit of the evaluation passes
 /// through, located at the call of `$eval` as `D3121` is.
 #[test]

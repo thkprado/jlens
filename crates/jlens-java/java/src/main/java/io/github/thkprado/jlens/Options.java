@@ -25,6 +25,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * @param maxStringLength the longest string the evaluation may build ({@code U1001})
  * @param maxArrayLength the longest array the evaluation may build ({@code U1001})
  * @param maxResultSize the largest result, in bytes of JSON text ({@code U1001})
+ * @param maxBacktrackStack the most entries the backtrack stack of a regular expression's match
+ *     may hold ({@code U1001}; 7,864,320 by default, about five a character for
+ *     {@code ^(a|b)*$})
  * @param now the time {@code $now()} and {@code $millis()} return, the clock's by default,
  *     within 8.64e15 ms of 1970, as a JavaScript date
  * @param seed the seed of {@code $random()} and {@code $shuffle()}, random by default
@@ -36,6 +39,7 @@ public record Options(
         Integer maxStringLength,
         Integer maxArrayLength,
         Integer maxResultSize,
+        Integer maxBacktrackStack,
         Instant now,
         Long seed) {
 
@@ -44,7 +48,7 @@ public record Options(
     private static final Instant LATEST = Instant.ofEpochMilli(8_640_000_000_000_000L);
 
     /** The defaults: every component {@code null}. */
-    public static final Options DEFAULTS = new Options(null, null, null, null, null, null, null, null);
+    public static final Options DEFAULTS = new Options(null, null, null, null, null, null, null, null, null);
 
     /** Checks that no limit is negative, and that {@code now} is a JavaScript date. */
     public Options {
@@ -54,6 +58,7 @@ public record Options(
         if (maxStringLength != null && maxStringLength < 0) throw negative("maxStringLength");
         if (maxArrayLength != null && maxArrayLength < 0) throw negative("maxArrayLength");
         if (maxResultSize != null && maxResultSize < 0) throw negative("maxResultSize");
+        if (maxBacktrackStack != null && maxBacktrackStack < 0) throw negative("maxBacktrackStack");
         if (now != null && (now.isBefore(EARLIEST) || now.isAfter(LATEST))) {
             // toEpochMilli failed at the first evaluation, or the core read a time no date has
             // (0.38 #7).
@@ -87,6 +92,7 @@ public record Options(
         if (maxStringLength != null) json.add("\"maxStringLength\":" + maxStringLength);
         if (maxArrayLength != null) json.add("\"maxArrayLength\":" + maxArrayLength);
         if (maxResultSize != null) json.add("\"maxResultSize\":" + maxResultSize);
+        if (maxBacktrackStack != null) json.add("\"maxBacktrackStack\":" + maxBacktrackStack);
         if (now != null) json.add("\"now\":" + now.toEpochMilli());
         if (seed != null) json.add("\"seed\":" + Long.toUnsignedString(seed));
         return json.toString();
@@ -217,6 +223,7 @@ public record Options(
         private Integer maxStringLength;
         private Integer maxArrayLength;
         private Integer maxResultSize;
+        private Integer maxBacktrackStack;
         private Instant now;
         private Long seed;
 
@@ -227,6 +234,7 @@ public record Options(
             maxStringLength = from.maxStringLength;
             maxArrayLength = from.maxArrayLength;
             maxResultSize = from.maxResultSize;
+            maxBacktrackStack = from.maxBacktrackStack;
             now = from.now;
             seed = from.seed;
         }
@@ -309,6 +317,17 @@ public record Options(
         }
 
         /**
+         * Sets {@link Options#maxBacktrackStack()}.
+         *
+         * @param maxBacktrackStack the limit, {@code null} for the default
+         * @return this builder
+         */
+        public Builder maxBacktrackStack(Integer maxBacktrackStack) {
+            this.maxBacktrackStack = maxBacktrackStack;
+            return this;
+        }
+
+        /**
          * Sets {@link Options#now()}.
          *
          * @param now the time, {@code null} for the clock's
@@ -350,7 +369,7 @@ public record Options(
          */
         public Options build() {
             return new Options(timeout, maxDepth, maxSteps, maxStringLength, maxArrayLength,
-                    maxResultSize, now, seed);
+                    maxResultSize, maxBacktrackStack, now, seed);
         }
     }
 }

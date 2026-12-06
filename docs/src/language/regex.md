@@ -30,7 +30,9 @@ the expressions come from users.
 
 A match also remembers each place it may backtrack to, such as each iteration of `(a|b)*`. It
 holds about eight million of them at most, with or without a timeout, and fails with `U1001`
-past them: `/^(a|b)*$/` matches a million characters but not two million.
+past them: `/^(a|b)*$/` matches a million characters but not two million. The application sets
+another limit (`max_backtrack_stack`, `maxBacktrackStack` in JavaScript and Java,
+`--max-backtrack-stack` in the CLI), higher for longer texts or lower for a small host.
 
 ## Unicode text
 

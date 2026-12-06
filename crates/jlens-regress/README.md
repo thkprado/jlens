@@ -26,6 +26,9 @@ without the feature.
 `find_from_interruptible` does and keeps the backtracker's storage for the next search of the
 same text, where each `find_from_interruptible` allocates its own. jlens runs every match of a
 text through one, as `$match`, `$replace` and `$split` move from one match to the next.
+`Searcher::max_backtrack_stack(entries)` sets the most entries its backtrack stack holds before a
+search fails, where every other search keeps `MAX_BACKTRACK_STACK`: jlens passes the limit an
+application set.
 
 ```rust
 use regress::Regex;
@@ -225,7 +228,8 @@ Found by outside reviews of jlens (0.35.4):
   (~1 GiB) before it first asked the interrupt. The stack holds at most `MAX_BACKTRACK_STACK`
   entries, a little under 2^23, with an interrupt or without: past it, the interruptible
   searches return `Interrupted` without asking their interrupt, and the others find no match.
-  `(){100000000}` grew the stack until memory ran out.
+  `(){100000000}` grew the stack until memory ran out. A `Searcher` takes another limit
+  (`max_backtrack_stack`), for longer texts or smaller hosts.
 - Class set expressions and unrolled loops compile in proportion to the pattern. A class set
   gathers its operands' code points and merges them with the set's when they outnumber its
   intervals, and at `]`; it keeps a string of one code point with its code points and removes

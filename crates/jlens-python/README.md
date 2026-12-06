@@ -31,7 +31,8 @@ The package is in beta until jlens 1.0.
 | `expr.register_function(name, implementation, signature=None)` | Makes a Python callable available as `$name` to every evaluation |
 
 Callables in the bindings are host functions too. The options are `timeout` (seconds),
-`max_depth`, `max_string_length`, `max_array_length`, `max_result_size`, `now` and `seed`.
+`max_depth`, `max_string_length`, `max_array_length`, `max_result_size`, `max_backtrack_stack`,
+`now` and `seed`.
 Errors are `JlensError` exceptions with the JSONata error `code`, plus `position`, `start`,
 `end`, `token` and `value`; offsets count code points, like `str` indexes.
 

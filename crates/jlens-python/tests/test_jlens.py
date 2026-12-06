@@ -373,6 +373,16 @@ def test_size_limits():
     assert len(shared.evaluate(max_result_size=200)["r"]["s"]) == 40
 
 
+def test_the_backtrack_stack_limit():
+    backtracks = Expression("$contains($pad('', 2000, 'ab'), /^(a|b)*$/)")
+    raises("U1001", backtracks.evaluate, max_backtrack_stack=1000)
+    raises("U1001", backtracks.evaluate_json, max_backtrack_stack=1000)
+    assert backtracks.evaluate(max_backtrack_stack=100_000) is True
+    assert backtracks.evaluate_json(max_backtrack_stack=100_000) == "true"
+    with pytest.raises(ValueError):
+        backtracks.evaluate(max_backtrack_stack=-1)
+
+
 def test_clock_and_seed():
     clock = Expression("$now()")
     when = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)

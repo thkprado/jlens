@@ -153,7 +153,7 @@ impl Expression {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (input=None, bindings=None, *,
         timeout=None, max_depth=None, max_steps=None, max_string_length=None,
-        max_array_length=None, max_result_size=None, now=None, seed=None
+        max_array_length=None, max_result_size=None, max_backtrack_stack=None, now=None, seed=None
     ))]
     fn evaluate<'py>(
         &self,
@@ -166,6 +166,7 @@ impl Expression {
         max_string_length: Option<&Bound<'py, PyAny>>,
         max_array_length: Option<&Bound<'py, PyAny>>,
         max_result_size: Option<&Bound<'py, PyAny>>,
+        max_backtrack_stack: Option<&Bound<'py, PyAny>>,
         now: Option<&Bound<'py, PyAny>>,
         seed: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -177,6 +178,7 @@ impl Expression {
             max_string_length,
             max_array_length,
             max_result_size,
+            max_backtrack_stack,
             now,
             seed,
         })?;
@@ -204,7 +206,7 @@ impl Expression {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (input=None, bindings=None, *,
         timeout=None, max_depth=None, max_steps=None, max_string_length=None,
-        max_array_length=None, max_result_size=None, now=None, seed=None
+        max_array_length=None, max_result_size=None, max_backtrack_stack=None, now=None, seed=None
     ))]
     fn evaluate_json(
         &self,
@@ -217,6 +219,7 @@ impl Expression {
         max_string_length: Option<&Bound<'_, PyAny>>,
         max_array_length: Option<&Bound<'_, PyAny>>,
         max_result_size: Option<&Bound<'_, PyAny>>,
+        max_backtrack_stack: Option<&Bound<'_, PyAny>>,
         now: Option<&Bound<'_, PyAny>>,
         seed: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Option<String>> {
@@ -228,6 +231,7 @@ impl Expression {
             max_string_length,
             max_array_length,
             max_result_size,
+            max_backtrack_stack,
             now,
             seed,
         })?;
@@ -256,7 +260,7 @@ impl Expression {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (document, bindings=None, *,
         timeout=None, max_depth=None, max_steps=None, max_string_length=None,
-        max_array_length=None, max_result_size=None, now=None, seed=None
+        max_array_length=None, max_result_size=None, max_backtrack_stack=None, now=None, seed=None
     ))]
     fn evaluate_document<'py>(
         &self,
@@ -269,6 +273,7 @@ impl Expression {
         max_string_length: Option<&Bound<'py, PyAny>>,
         max_array_length: Option<&Bound<'py, PyAny>>,
         max_result_size: Option<&Bound<'py, PyAny>>,
+        max_backtrack_stack: Option<&Bound<'py, PyAny>>,
         now: Option<&Bound<'py, PyAny>>,
         seed: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -280,6 +285,7 @@ impl Expression {
             max_string_length,
             max_array_length,
             max_result_size,
+            max_backtrack_stack,
             now,
             seed,
         })?;
@@ -321,7 +327,7 @@ impl Expression {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (input=None, bindings=None, *, level=None, limits=None,
         timeout=None, max_depth=None, max_steps=None, max_string_length=None,
-        max_array_length=None, max_result_size=None, now=None, seed=None
+        max_array_length=None, max_result_size=None, max_backtrack_stack=None, now=None, seed=None
     ))]
     fn evaluate_with_audit<'py>(
         &self,
@@ -336,6 +342,7 @@ impl Expression {
         max_string_length: Option<&Bound<'py, PyAny>>,
         max_array_length: Option<&Bound<'py, PyAny>>,
         max_result_size: Option<&Bound<'py, PyAny>>,
+        max_backtrack_stack: Option<&Bound<'py, PyAny>>,
         now: Option<&Bound<'py, PyAny>>,
         seed: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
@@ -352,6 +359,7 @@ impl Expression {
             max_string_length,
             max_array_length,
             max_result_size,
+            max_backtrack_stack,
             now,
             seed,
         })?;

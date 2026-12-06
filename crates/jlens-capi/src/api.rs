@@ -166,8 +166,8 @@ fn union_text(reads: u64) -> Result<Vec<u8>, Vec<u8>> {
 
 /// Makes options from the JSON text in buffer `options`, which stays the caller's, and replies
 /// with their handle or a `U2005` error. The text is an object with `timeout` (milliseconds),
-/// `maxDepth`, `maxSteps`, `maxStringLength`, `maxArrayLength`, `maxResultSize`, `now`
-/// (milliseconds since the epoch) and `seed`, each optional.
+/// `maxDepth`, `maxSteps`, `maxStringLength`, `maxArrayLength`, `maxResultSize`,
+/// `maxBacktrackStack`, `now` (milliseconds since the epoch) and `seed`, each optional.
 pub fn options_new(options: u64) -> u64 {
     reply(
         buffers::with(options, |bytes| options::parse(bytes))

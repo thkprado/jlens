@@ -24,6 +24,7 @@ struct Given {
     max_string_length: Option<usize>,
     max_array_length: Option<usize>,
     max_result_size: Option<usize>,
+    max_backtrack_stack: Option<usize>,
     /// Milliseconds since the epoch, within [`MAX_NOW`].
     now: Option<i64>,
     seed: Option<u64>,
@@ -34,8 +35,8 @@ struct Given {
 const MAX_NOW: u64 = 8_640_000_000_000_000;
 
 /// Reads options from JSON text: an object with `timeout` (milliseconds), `maxDepth`,
-/// `maxSteps`, `maxStringLength`, `maxArrayLength`, `maxResultSize`, `now` (milliseconds since
-/// the epoch, within 8.64e15 either way) and `seed`. The error is a message.
+/// `maxSteps`, `maxStringLength`, `maxArrayLength`, `maxResultSize`, `maxBacktrackStack`, `now`
+/// (milliseconds since the epoch, within 8.64e15 either way) and `seed`. The error is a message.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Options, String> {
     let given: Given = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let timeout = given
@@ -55,6 +56,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Options, String> {
     options.max_string_length = given.max_string_length;
     options.max_array_length = given.max_array_length;
     options.max_result_size = given.max_result_size;
+    options.max_backtrack_stack = given.max_backtrack_stack;
     options.now = given.now;
     options.seed = given.seed;
     Ok(options)

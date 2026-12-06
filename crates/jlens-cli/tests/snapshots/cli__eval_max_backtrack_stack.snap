@@ -1,0 +1,8 @@
+---
+source: crates/jlens-cli/tests/cli.rs
+expression: "jlens(&[\"eval\", \"--no-input\", \"--max-backtrack-stack\", \"100\",\n\"$contains($pad('', 100, 'ab'), /^(a|b)*$/)\"], None)"
+---
+exit: 1
+--- stdout
+--- stderr
+U1001: A regular expression's match would exceed the limit of 100 entries in its backtrack stack (at position 10)

@@ -329,7 +329,7 @@ pub fn bindings<'py>(
 
 /// The evaluation options, as the keyword-only arguments of the `evaluate` methods: `timeout`
 /// (seconds), `max_depth`, `max_steps`, `max_string_length`, `max_array_length`,
-/// `max_result_size`, `now` and `seed`. Absent or `None`, an option keeps its default.
+/// `max_result_size`, `max_backtrack_stack`, `now` and `seed`. Absent or `None`, an option keeps its default.
 pub struct OptionArgs<'a, 'py> {
     pub timeout: Option<&'a Bound<'py, PyAny>>,
     pub max_depth: Option<&'a Bound<'py, PyAny>>,
@@ -337,6 +337,7 @@ pub struct OptionArgs<'a, 'py> {
     pub max_string_length: Option<&'a Bound<'py, PyAny>>,
     pub max_array_length: Option<&'a Bound<'py, PyAny>>,
     pub max_result_size: Option<&'a Bound<'py, PyAny>>,
+    pub max_backtrack_stack: Option<&'a Bound<'py, PyAny>>,
     pub now: Option<&'a Bound<'py, PyAny>>,
     pub seed: Option<&'a Bound<'py, PyAny>>,
 }
@@ -371,6 +372,7 @@ pub fn options(args: OptionArgs<'_, '_>) -> PyResult<Options> {
     out.max_string_length = count("max_string_length", args.max_string_length)?;
     out.max_array_length = count("max_array_length", args.max_array_length)?;
     out.max_result_size = count("max_result_size", args.max_result_size)?;
+    out.max_backtrack_stack = count("max_backtrack_stack", args.max_backtrack_stack)?;
     out.seed = count("seed", args.seed)?.map(|seed| seed as u64);
     if let Some(value) = given(args.now) {
         out.now = Some(now(value)?);

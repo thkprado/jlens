@@ -298,7 +298,7 @@ pub(crate) fn exec<'a>(
     text: &Rc<str>,
     from: Offset,
 ) -> Result<Value<'a>> {
-    let found = find(ev, &mut re.pattern.re.searcher(text), text, from)?;
+    let found = find(ev, &mut ev.searcher(&re.pattern.re, text), text, from)?;
     Ok(object(re, text, found))
 }
 
@@ -309,7 +309,7 @@ pub(crate) fn next<'a>(
     text: &Rc<str>,
     last: Offset,
 ) -> Result<Value<'a>> {
-    let found = find_next(ev, re, &mut re.pattern.re.searcher(text), text, last)?;
+    let found = find_next(ev, re, &mut ev.searcher(&re.pattern.re, text), text, last)?;
     Ok(object(re, text, found))
 }
 
@@ -328,11 +328,11 @@ pub(crate) struct Matches<'r> {
 }
 
 impl<'r> Matches<'r> {
-    pub fn new(re: &'r Regex, text: &'r str) -> Self {
+    pub fn new(ev: &Evaluator<'_, '_>, re: &'r Regex, text: &'r str) -> Self {
         Matches {
             re,
             text,
-            searcher: re.pattern.re.searcher(text),
+            searcher: ev.searcher(&re.pattern.re, text),
             last: None,
         }
     }

@@ -348,7 +348,7 @@ pub(super) fn contains<'a>(
         return Ok(Value::Undefined);
     };
     if let Some(re) = regex::literal(&token) {
-        return Ok(Value::Bool(Matches::new(re, &s).next(ev)?.is_some()));
+        return Ok(Value::Bool(Matches::new(ev, re, &s).next(ev)?.is_some()));
     }
     Ok(match token {
         Value::Undefined => Value::Undefined,
@@ -383,7 +383,7 @@ pub(super) fn match_<'a>(
     {
         // The loop of the general path below, without a match object for each match.
         let keys = &re.keys;
-        let mut matches = Matches::new(re, &s);
+        let mut matches = Matches::new(ev, re, &s);
         let mut found = matches.next(ev)?;
         let mut count = 0.0;
         // Without groups, the matches share one empty array: nothing changes an array of the
@@ -606,7 +606,7 @@ pub(super) fn replace<'a>(
     // A regex literal with a replacement string: the loop below, without a match object for each
     // match. A function as the replacement is given the match object, so it takes that loop.
     if let (Some(re), Value::String(r)) = (regex::literal(&pattern), &replacement) {
-        let mut matches = Matches::new(re, &s);
+        let mut matches = Matches::new(ev, re, &s);
         let mut found = matches.next(ev)?;
         if found.is_none() {
             return Ok(Value::String(s));
@@ -719,7 +719,7 @@ pub(super) fn split<'a>(
         } else if let Some(re) = regex::literal(&separator) {
             // The loop below, without a match object for each match.
             let mut count = 0.0;
-            let mut matches = Matches::new(re, &s);
+            let mut matches = Matches::new(ev, re, &s);
             let mut found = matches.next(ev)?;
             if found.is_none() {
                 out.push(Value::String(s));

@@ -351,6 +351,16 @@ fn eval_size_caps() {
             "($o := {'name': 'abcdef'}; {'l': $o, 'r': $o})"
         ]
     );
+    snapshot!(
+        "eval_max_backtrack_stack",
+        &[
+            "eval",
+            "--no-input",
+            "--max-backtrack-stack",
+            "100",
+            "$contains($pad('', 100, 'ab'), /^(a|b)*$/)"
+        ]
+    );
 }
 
 #[test]

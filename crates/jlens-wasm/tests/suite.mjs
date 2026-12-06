@@ -387,6 +387,9 @@ export const cases = [
     throws(() => shared.evaluateJson(null, null, { maxResultSize: 80 }), (e) => equal(e.code, "U1001"));
     equal(shared.evaluate(null, null, { maxResultSize: 200 }).r.s.length, 40);
     equal(shared.evaluateWithAudit(null, null, { maxResultSize: 80 }).error.code, "U1001", "audited");
+    const backtracks = new j.Expression("$contains($pad('', 2000, 'ab'), /^(a|b)*$/)");
+    throws(() => backtracks.evaluate(null, null, { maxBacktrackStack: 1000 }), (e) => equal(e.code, "U1001"));
+    equal(backtracks.evaluate(null, null, { maxBacktrackStack: 100000 }), true);
   }],
 
   ["clock and seed", (j) => {
@@ -821,6 +824,7 @@ export const cases = [
     throws(() => expr.evaluate(null, () => 1), (e) => ok(e instanceof TypeError, "bindings function"));
     throws(() => expr.evaluate(null, null, { timeout: "soon" }), (e) => ok(e instanceof TypeError, "timeout"));
     throws(() => expr.evaluate(null, null, { maxResultSize: -1 }), (e) => ok(e instanceof TypeError, "size"));
+    throws(() => expr.evaluate(null, null, { maxBacktrackStack: -1 }), (e) => ok(e instanceof TypeError, "stack"));
     throws(() => expr.evaluate(null, null, { now: "yesterday" }), (e) => ok(e instanceof TypeError, "now"));
     throws(() => expr.evaluate(null, null, { seed: 1.5 }), (e) => ok(e instanceof TypeError, "seed"));
     throws(
@@ -847,7 +851,7 @@ export const cases = [
     throws(() => expr.evaluate(null, null, { maxSteps: new Number(5) }), type("boxed number"));
     // NaN and Infinity are not numbers of milliseconds, counts or seeds (JSON.stringify made them
     // null, the default); -0 is 0.
-    for (const key of ["timeout", "maxSteps", "maxDepth", "maxResultSize", "now", "seed"]) {
+    for (const key of ["timeout", "maxSteps", "maxDepth", "maxResultSize", "maxBacktrackStack", "now", "seed"]) {
       for (const n of [NaN, Infinity, -Infinity]) {
         throws(() => expr.evaluate(null, null, { [key]: n }), type(`${key}: ${n}`));
       }

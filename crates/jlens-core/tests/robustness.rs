@@ -481,7 +481,8 @@ proptest! {
                 .clone()
                 .max_string_length(8)
                 .max_array_length(4)
-                .max_result_size(16);
+                .max_result_size(16)
+                .max_backtrack_stack(8);
             let bindings = bindings();
             let input = input();
             let free = expr.evaluate_with(Some(&input), &bindings, &options);
@@ -2648,7 +2649,8 @@ proptest! {
     /// `$match`, `$split`, `$replace` and `$contains` give the same results and errors with a
     /// regex literal as through match objects: empty matches (`D1004`), limits, groups that
     /// take no part, and `$` in a replacement past nine groups, on texts with surrogate pairs,
-    /// with the flags `u` and `v` too, and patterns that only some flags take (`S0302`).
+    /// with the flags `u` and `v` too, and patterns that only some flags take (`S0302`), under
+    /// a backtrack stack limit too (`U1001`).
     #[test]
     fn regex_literals_match_as_match_objects_do(
         text in prop::collection::vec(
@@ -2659,17 +2661,25 @@ proptest! {
         re in prop::sample::select(&[
             "a", "😀", "(a)|(b)", "a(😀)?", "x*", "b*", "a|", "[^a]+", ".",
             "(a)(b)?(c)?(d)?(e)?(f)?(g)?(h)?(i)?(j)?(k)?", r"\p{L}+", r"[\p{L}--a]",
-            r"\p{RGI_Emoji}", r"\P{L}",
+            r"\p{RGI_Emoji}", r"\P{L}", "(a|b|😀)+",
         ][..]),
         flags in prop::sample::select(&["", "i", "u", "v", "iv", "uv", "uu"][..]),
         replacement in prop::sample::select(&[
             "", "[$0]", "$1", "$2$1", "$$", "$", "$10", "$12x", "😀$0é", "$x",
         ][..]),
         limit in prop::option::of(0..5u8),
+        stack in prop::option::of(0..40usize),
     ) {
         let bindings = Bindings::new().var("t", json!(text.concat()));
-        let [literal, objects] = regex_calls(function, re, flags, replacement, limit)
-            .map(|source| Expression::compile(&source).unwrap().evaluate(None, &bindings));
+        let options = match stack {
+            Some(entries) => Options::new().max_backtrack_stack(entries),
+            None => Options::new(),
+        };
+        let [literal, objects] = regex_calls(function, re, flags, replacement, limit).map(|source| {
+            Expression::compile(&source)
+                .unwrap()
+                .evaluate_with(None, &bindings, &options)
+        });
         let (literal, objects) = (outcome(literal), outcome(objects));
         // A regex that does not compile fails where it is evaluated: as an argument at once,
         // behind a function when it is called, which a limit of 0 never does.

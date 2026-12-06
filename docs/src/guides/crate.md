@@ -55,7 +55,8 @@ than 1,000 levels of arrays and objects deep when it is returned, compared or se
 string longer than `Options::max_string_length` (256 MiB), an array longer
 than `Options::max_array_length` (16,777,216 items) or a result larger than
 `Options::max_result_size` (256 MiB of JSON text) stops the evaluation with `U1001`
-instead of exhausting memory. See [Guardrails](../architecture/evaluator.md#guardrails).
+instead of exhausting memory, and so does a regular expression's match that holds more entries
+to backtrack to than `Options::max_backtrack_stack` (7,864,320). See [Guardrails](../architecture/evaluator.md#guardrails).
 
 A timeout reads the clock every 256 steps (defined below), so it costs almost nothing, and
 fires at most 256 steps late; a regular expression reads it at each of its checks. Being a

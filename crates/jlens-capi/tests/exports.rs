@@ -331,6 +331,11 @@ fn each_limit_stops_the_evaluation_with_its_code() {
         ),
         ("[1..100]", r#"{"maxArrayLength": 10}"#, "U1001"),
         ("[1..100]", r#"{"maxResultSize": 10}"#, "U1001"),
+        (
+            "$contains($pad(\"\", 2000, \"ab\"), /^(a|b)*$/)",
+            r#"{"maxBacktrackStack": 1000}"#,
+            "U1001",
+        ),
     ];
     for (source, given, expected) in cases {
         let expression = compile(source);
@@ -349,6 +354,15 @@ fn each_limit_stops_the_evaluation_with_its_code() {
         assert_eq!(jlens_options_free(options), 0);
         jlens_expression_free(expression);
     }
+    // A backtrack stack limit above what the match takes lets it through.
+    let expression = compile("$contains($pad(\"\", 2000, \"ab\"), /^(a|b)*$/)");
+    let high = options(r#"{"maxBacktrackStack": 100000}"#);
+    assert!(!matches!(
+        evaluate_with(expression, None, high),
+        Reply::Error(_)
+    ));
+    jlens_options_free(high);
+    jlens_expression_free(expression);
     let limited = options(r#"{"maxSteps": 10}"#);
     let Reply::Error(error) = evaluate_with(
         compile("$sum($map([1..100], function($x) { $x }))"),

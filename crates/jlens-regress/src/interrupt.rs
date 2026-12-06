@@ -8,7 +8,7 @@
 //! would run for minutes stops shortly after its interrupt says so.
 //!
 //! The backtrack stack holds at most about [`MAX_BACKTRACK_STACK`] entries, whether the match
-//! has an interrupt or not.
+//! has an interrupt or not, unless a [`Searcher`](crate::Searcher) sets another limit.
 
 use core::fmt;
 
@@ -18,13 +18,14 @@ use core::fmt;
 /// calls are well under a millisecond apart while their own cost stays negligible.
 pub const INTERRUPT_INTERVAL: u32 = 1024;
 
-/// The most entries the backtrack stack of a match holds: a match whose stack grows past it
-/// fails. The interruptible searches then return [`Interrupted`] without asking their
+/// The most entries the backtrack stack of a match holds, unless a [`Searcher`](crate::Searcher)
+/// sets another limit ([`Searcher::max_backtrack_stack`](crate::Searcher::max_backtrack_stack)):
+/// a match whose stack grows past it fails. The interruptible searches then return [`Interrupted`] without asking their
 /// interrupt, and the others find no match.
 ///
 /// The stack grows past the size of the pattern only as a loop iterates, by what its body
 /// pushes: an alternative taken, the iteration itself, a capture group's bounds. Each iteration
-/// checks the depth, so a stack holds at most this many entries and those of one iteration.
+/// checks the depth, so a stack holds at most its limit and the entries of one iteration.
 /// The limit is 2^19 entries under 2^23, so that the vector holding the stack, which doubles as
 /// it grows, stops at 2^23 entries: 128 MiB with entries of 16 bytes, 192 MiB with
 /// `index-positions`' 24. `^(a|b)*$` matches about 1.5 million characters within it.

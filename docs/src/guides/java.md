@@ -85,8 +85,8 @@ undefined result and the text `"null"` for `null`:
 - `timeout` (a `Duration`) stops the evaluation with `D1012`.
 - `maxSteps` stops it with `U1006` once it has taken that many steps, the same on every machine;
   see [limits](#limits).
-- `maxDepth`, `maxStringLength`, `maxArrayLength` and `maxResultSize` bound the evaluation; see
-  [limits](#limits).
+- `maxDepth`, `maxStringLength`, `maxArrayLength`, `maxResultSize` and `maxBacktrackStack`
+  bound the evaluation; see [limits](#limits).
 - `now` (an `Instant`) fixes `$now()` and `$millis()`.
 - `seed` fixes `$random()` and `$shuffle()`.
 
@@ -434,6 +434,7 @@ dropped, their recorded descendants going to their parent, and `truncated()` is 
 | Length of a string built (`maxStringLength`, bytes of UTF-8) | 256 MiB | `U1001` |
 | Items of an array built (`maxArrayLength`) | 16,777,216 | `U1001` |
 | Size of the result as JSON text (`maxResultSize`, bytes) | 256 MiB | `U1001` |
+| Entries of a regular expression's backtrack stack (`maxBacktrackStack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in a value that is read, returned, compared or serialized | 1,000 levels | `U1001` |
 

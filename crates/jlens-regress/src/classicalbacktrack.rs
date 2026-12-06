@@ -165,6 +165,10 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer, I: Interrupt = NoInter
     /// next one counts a step for each entry the stack grew by since. In memory, as only an
     /// iteration reads it.
     loop_depth: usize,
+    /// jlens-regress: the most entries the backtrack stack holds before the match fails,
+    /// `MAX_BACKTRACK_STACK` unless a `Searcher` sets another. In memory, as only an iteration
+    /// reads it.
+    max_stack: usize,
     // jlens-regress: behind a pointer: as fields of their own, they changed the code of the
     // main loop, which searches without a lookaround run.
     lookarounds: Option<Box<Lookarounds<Input>>>,
@@ -192,6 +196,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             },
             poll: Poll::new(interrupt),
             loop_depth: 1,
+            max_stack: MAX_BACKTRACK_STACK,
             lookarounds: None,
         }
     }
@@ -795,8 +800,8 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         matched != negate
     }
 
-    /// jlens-regress: fails the match whose backtrack stack grew past `MAX_BACKTRACK_STACK`, as
-    /// an interrupt would, without asking it.
+    /// jlens-regress: fails the match whose backtrack stack grew past its limit, as an interrupt
+    /// would, without asking it.
     #[cold]
     #[inline(never)]
     fn stack_exceeded(&mut self) -> Option<Input::Position> {
@@ -1339,7 +1344,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         // jlens-regress: only an iterating loop grows the stack past the size of
                         // the pattern, so its depth is checked here, interrupt or not.
                         let depth = self.bts.len();
-                        if depth > MAX_BACKTRACK_STACK {
+                        if depth > self.max_stack {
                             return self.stack_exceeded();
                         }
                         if I::ENABLED {
@@ -1466,6 +1471,7 @@ impl<'r, 't, I: Interrupt> BacktrackExecutor<'r, Utf8Input<'t>, I> {
                 s: storage.s,
                 poll: Poll::new(interrupt),
                 loop_depth: 1,
+                max_stack: MAX_BACKTRACK_STACK,
                 lookarounds: storage.lookarounds,
             },
         }
@@ -1501,6 +1507,11 @@ impl<'r, Input: InputIndexer, I: Interrupt> BacktrackExecutor<'r, Input, I> {
 }
 
 impl<Input: InputIndexer, I: Interrupt> BacktrackExecutor<'_, Input, I> {
+    /// jlens-regress: sets the most entries the backtrack stack holds before a match fails.
+    pub(crate) fn set_max_stack(&mut self, entries: usize) {
+        self.matcher.max_stack = entries;
+    }
+
     /// jlens-regress: whether the interrupt stopped the last match.
     pub(crate) fn interrupted(&self) -> bool {
         self.matcher.poll.interrupted

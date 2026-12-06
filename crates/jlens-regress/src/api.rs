@@ -529,6 +529,7 @@ impl Regex {
             re: self,
             text,
             storage: None,
+            max_stack: crate::MAX_BACKTRACK_STACK,
         }
     }
 }
@@ -553,9 +554,30 @@ pub struct Searcher<'r, 't> {
     re: &'r Regex,
     text: &'t str,
     storage: Option<classicalbacktrack::Storage<'t>>,
+    max_stack: usize,
 }
 
 impl Searcher<'_, '_> {
+    /// Sets the most entries the backtrack stack of each search holds: a search whose stack
+    /// grows past it returns [`Interrupted`](crate::Interrupted) without asking its interrupt.
+    /// The default is [`MAX_BACKTRACK_STACK`](crate::MAX_BACKTRACK_STACK), which the other
+    /// searches keep. The stack takes 16 bytes an entry, 24 with `index-positions`, and grows
+    /// as a loop iterates: `^(a|b)*$` takes about 5 entries for each character it matches.
+    ///
+    ///  ```rust
+    ///   use regress::{Interrupted, NoInterrupt, Regex};
+    ///   let re = Regex::new(r"^(a|b)*$").unwrap();
+    ///   let text = "ab".repeat(1000);
+    ///   let mut searcher = re.searcher(&text).max_backtrack_stack(1000);
+    ///   assert_eq!(searcher.find_from(0, NoInterrupt).unwrap_err(), Interrupted);
+    ///   let mut searcher = re.searcher(&text).max_backtrack_stack(100_000);
+    ///   assert!(searcher.find_from(0, NoInterrupt).unwrap().is_some());
+    ///   ```
+    pub fn max_backtrack_stack(mut self, entries: usize) -> Self {
+        self.max_stack = entries;
+        self
+    }
+
     /// Searches the text for the first match at or after byte index `start`, like
     /// [`Regex::find_from_interruptible`].
     ///
@@ -586,6 +608,7 @@ impl Searcher<'_, '_> {
                 interrupt,
             ),
         };
+        executor.set_max_stack(self.max_stack);
         let Some(pos) = executor.initial_position(start) else {
             self.storage = Some(executor.into_storage());
             return Ok(None);
