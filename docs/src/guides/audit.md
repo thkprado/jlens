@@ -150,10 +150,10 @@ You can implement your own tracer, for example to collect metrics, and pass it t
 When no tracer is attached, auditing costs one check per evaluated node. Compared with the
 evaluator before tracing existed, interleaved benchmark runs measured between −5.7% and +2.7%
 across five workloads, within the noise of the machine. With a tracer attached, evaluation does
-more work in proportion to what is recorded. Level `decisions` is the cheapest useful level:
-for the shipping rule on a 200-item document, it takes about three times as long as an
-evaluation without a tracer, and `full` about fifteen times. `cargo bench -p jlens-core -- audit`
-measures this; see [Performance](../architecture/performance.md).
+more work in proportion to what is recorded. Level `decisions` is the cheapest useful level,
+and `full` records every node with its input; [Performance](../architecture/performance.md)
+gives the shipping rule's times at each level, which `cargo bench -p jlens-core -- audit`
+measures.
 
 ## Limitations
 

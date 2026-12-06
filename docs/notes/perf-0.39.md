@@ -132,3 +132,29 @@ over the 200 items of `orders-200.json`.
 The review's cases on the Ryzen (release `jlens eval`, ~11 ms of it the CLI's start): a
 `$formatInteger` picture of 200,000 separators in front of 200,000 `#` takes 73 ms, where it took
 1.8 s, and a fraction picture of 400,000 separators 35 ms, where it took 0.5 s.
+
+## #17, #18 and #19: signatures, then audits that keep their costs
+
+**What changed on the path.** #17 moved the array check of every signature into `array_arg`, and
+#18 touched it again; #19 adds to `apply` one test of the tracer before the trampoline's loop, and
+to the traced path only, a test of the node's `untraced` flag. Two cases were added to the M1's
+`cases.json` for the run alone (`~/workspaces/logs/m039-19.sh`, log in `~/workspaces/logs/039-19`):
+`t19 tail calls`, 500 calls through the trampoline, and `t19 array args`, `$append` and
+`$distinct` over arrays of the 200 items. `cargo xtask ab 9f9abd7 7adb471 --rounds 10 --mode
+evaluate`, before #17 against #19: every case within -1.9% and +1.1% of its median, at the M1's
+floor (`recursion` -1.9%, `filter + aggregate` +1.1%, `shipping rule` +0.7%, `t19 tail calls`
++0.4%, `t19 array args` -0.1%).
+
+**The audit.** The criterion group `audit` (the shipping rule over the 200 items), 9f9abd7 saved
+as the baseline, 7adb471 against it:
+
+| Level | Before | After | Change |
+|---|---:|---:|---:|
+| no tracer | 59.2 µs | 59.7 µs | +0.7% |
+| `decisions` | 809 µs | 369 µs | -54.4% |
+| `full` | 3.92 ms | 3.87 ms | -1.4% |
+
+At `decisions`, a node not recorded no longer makes its source snippet, its strings or its value's
+capture. On the Ryzen (release test build), a recursion of 20,000 levels that builds a string
+takes 92 ms at `decisions` and 88 ms at `full`, 64 ms without a tracer, where both levels took
+20.5 s: each level past the tree's depth moved the nodes recorded below it to its parent.
