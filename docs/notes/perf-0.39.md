@@ -111,3 +111,24 @@ The review's cases on the Ryzen (release `jlens eval`, ~45 ms of it the CLI's st
 `$distinct` of a value holding one array along 2^25 paths stops with `U1006` under 500 steps in
 88 ms and with `D1012` under 10 ms in 64 ms, where it took 852 ms; `[1..4096]^(0, …)` with 4,000
 tied terms peaks at 9.7 MiB under 10,000 steps (12.4 MiB under 100,000), where it took 245 MiB.
+
+## #16: date pictures in linear time, and a day without a month
+
+**What changed on the path.** `format_fraction`, which every `$fromMillis` writing milliseconds
+runs (the default ISO 8601 picture included), writes its digits and separators into one `String`,
+where it made a `String` per digit and joined them. `group_digits` changes only for separators in
+front of the digits, and `parse_iso8601` adds a check of two groups. No case of `cases.json` takes
+dates, so four were added to the M1's for the run alone (`~/workspaces/logs/m039-16.sh`, log in
+`~/workspaces/logs/039-16`): `cargo xtask ab 41a8dcf 27f5e68 --rounds 10 --mode evaluate`, each
+over the 200 items of `orders-200.json`.
+
+| Case | Median | Fastest |
+|---|---|---|
+| `items.$fromMillis(1700000000000 + quantity * 1234567)` | -1.0% (715 -> 707 µs) | -1.1% |
+| `$fromMillis` with `'[D01]/[M01]/[Y0001] [H01]:[m01]:[s01].[f001]'` | -1.6% (614 -> 604 µs) | -1.6% |
+| `$formatInteger(quantity * 1234567, '#,##,##0')` | -0.3% | -0.4% |
+| `$toMillis('2020-01-25T10:00:00.123Z')` | -0.5% | +0.3% |
+
+The review's cases on the Ryzen (release `jlens eval`, ~11 ms of it the CLI's start): a
+`$formatInteger` picture of 200,000 separators in front of 200,000 `#` takes 73 ms, where it took
+1.8 s, and a fraction picture of 400,000 separators 35 ms, where it took 0.5 s.
