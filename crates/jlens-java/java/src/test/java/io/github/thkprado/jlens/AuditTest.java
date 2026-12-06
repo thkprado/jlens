@@ -241,6 +241,38 @@ class AuditTest {
         }
     }
 
+    @Test
+    void deepResultsAuditedOnASmallStack() throws Exception {
+        // Near the deepest result the core writes (1,000 levels): the C API encoded and dropped
+        // the audit by recursion and overflowed a small stack, at every level (0.39 #20).
+        String deep = "($f := function($n) { $n = 0 ? 0 : {\"a\": $f($n - 1)} }; $f(990))";
+        for (AuditLevel level : AuditLevel.values()) {
+            for (int maxDepth : new int[] {4, 1_000}) {
+                AtomicReference<Object> outcome = new AtomicReference<>();
+                AuditOptions options = AuditOptions.of(level)
+                        .withLimits(CaptureLimits.DEFAULTS.withMaxDepth(maxDepth));
+                Thread thread = new Thread(null, () -> {
+                    try (Expression expression = Expression.compile(deep)) {
+                        outcome.set(expression.evaluateWithAudit(null, options));
+                    } catch (Throwable e) {
+                        outcome.set(e);
+                    }
+                }, "small stack", 128 << 10);
+                thread.start();
+                thread.join();
+                AuditResult audit = assertInstanceOf(AuditResult.class, outcome.get(),
+                        level + ", maxDepth " + maxDepth);
+                Object value = audit.result();
+                int depth = 0;
+                while (value instanceof Map<?, ?> map) {
+                    value = map.get("a");
+                    depth++;
+                }
+                assertEquals(990, depth, level + ", maxDepth " + maxDepth);
+            }
+        }
+    }
+
     /** A chain of {@code depth} nodes, the last one's output {@code last}. */
     private static AuditNode chain(int depth, Object last) {
         AuditNode node = null;

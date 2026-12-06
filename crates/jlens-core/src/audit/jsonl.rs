@@ -42,7 +42,7 @@ impl<W: Write> JsonlTracer<W> {
         if self.error.is_some() {
             return;
         }
-        if let Err(e) = writeln!(self.out, "{line}") {
+        if let Err(e) = super::deep::write_line(&mut self.out, line) {
             self.error = Some(e);
         }
     }

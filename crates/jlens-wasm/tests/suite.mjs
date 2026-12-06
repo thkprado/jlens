@@ -443,6 +443,19 @@ export const cases = [
     throws(() => new j.Expression(`(${build}; $build(100000, 1))`).evaluate(), (e) => equal(e.code, "U1001"));
     equal(new j.Expression(`(${build}; $count([$build(100000, 1)]))`).evaluate(), 1, "dropped");
     equal(new j.Expression(`(${build}; $build(1000, 1) = $build(1000, 1))`).evaluate(), true, "1,000 levels");
+    // A result nearly that deep is audited, its captures as deep, and dropped without recursion,
+    // at every level (0.39 #20).
+    const deepResult = new j.Expression(`(${build}; $build(990, 1))`);
+    for (const level of ["off", "decisions", "full"]) {
+      for (const maxDepth of [4, 1000]) {
+        const audited = deepResult.evaluateWithAudit(undefined, null, { level, limits: { maxDepth } });
+        for (const [name, result] of [["result", audited.result], ["header", audited.audit.header.result]]) {
+          let depth = 0;
+          for (let v = result; typeof v === "object"; v = v.a) depth++;
+          equal(depth, 990, `audited ${name}, ${level}, maxDepth ${maxDepth}`);
+        }
+      }
+    }
     // Closures and partial applications chained by a tail-recursive function are dropped
     // without recursion, and an audit tree nests at most 250 levels (0.38 #14): 10,000 closures
     // overflowed the stack.

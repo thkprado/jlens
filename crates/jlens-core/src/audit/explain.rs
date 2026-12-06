@@ -44,7 +44,7 @@ pub struct ExplanationLine {
 pub fn explain(tree: &AuditTree) -> Explanation {
     let result = match (&tree.header.error, &tree.header.result) {
         (Some(e), _) => format!("error {}: {}", e.code, e.message),
-        (None, Some(v)) => v.to_string(),
+        (None, Some(v)) => super::deep::text(v),
         (None, None) => "undefined".into(),
     };
     let mut lines = Vec::new();
@@ -68,7 +68,7 @@ fn is_check(n: &AuditNode) -> bool {
 
 fn value_text(v: &Option<JsonValue>) -> String {
     v.as_ref()
-        .map_or_else(|| "undefined".into(), JsonValue::to_string)
+        .map_or_else(|| "undefined".into(), super::deep::text)
 }
 
 fn describe(n: &AuditNode) -> String {

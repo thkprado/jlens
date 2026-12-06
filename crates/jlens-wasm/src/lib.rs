@@ -241,6 +241,9 @@ impl Expression {
             self.inner
                 .evaluate_audited(input.as_ref(), &bindings, &eval_options, &audit_options);
         let explanation = audit::explain(&tree);
+        // The result, the input and the values the audit captures nest up to 1,000 levels,
+        // which their recursive drops overflow the stack with (0.39 #20).
+        input.into_iter().for_each(jlens_core::drop_json);
         let mut out = serde_json::Map::new();
         match result {
             Ok(Some(value)) => {
@@ -251,7 +254,9 @@ impl Expression {
                 out.insert("error".into(), error_json(&err, &self.offsets));
             }
         }
-        let mut tree = serde_json::to_value(&tree).expect("serializable");
+        let json = serde_json::to_value(&tree).expect("serializable");
+        audit::drop_tree(tree);
+        let mut tree = json;
         convert_audit_spans(&self.offsets, &mut tree);
         out.insert("audit".into(), tree);
         out.insert("explanationText".into(), explanation.to_string().into());
@@ -259,7 +264,10 @@ impl Expression {
             "explanation".into(),
             serde_json::to_value(&explanation).expect("serializable"),
         );
-        Ok(to_js(&Value::Object(out)))
+        let out = Value::Object(out);
+        let js = to_js(&out);
+        jlens_core::drop_json(out);
+        Ok(js)
     }
 
     /// The fields of the input and of the bindings the expression reads (ADR 0016). The

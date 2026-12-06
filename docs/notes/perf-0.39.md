@@ -158,3 +158,13 @@ At `decisions`, a node not recorded no longer makes its source snippet, its stri
 capture. On the Ryzen (release test build), a recursion of 20,000 levels that builds a string
 takes 92 ms at `decisions` and 88 ms at `full`, 64 ms without a tracer, where both levels took
 20.5 s: each level past the tree's depth moved the nodes recorded below it to its parent.
+
+## The size budget of the `.wasm`
+
+CI run 47611565927 failed on #19's 1c624f8: the gzipped `.wasm` was 737,290 bytes, 10 over the
+720 KiB budget (737,450 built locally, with binaryen 132 from npm, as CI builds it). #20 adds
+2,834 bytes (740,284): the audit's values serialized a level at a time on a grown stack, and the
+drops of JSON values and audit trees without recursion; making `explain`'s text the one exception
+in wasm32, where `grow` does nothing, saved 856 of them, not worth a path of its own. The growth is
+the plan's code, not a new dependency, and #21-#28 fix more of the same kind: the budget is now
+760 KiB, the headroom the raises of 0.34, 0.36 and 0.38 left.

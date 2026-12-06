@@ -368,10 +368,17 @@ impl Expression {
                 .evaluate_audited(input.as_ref(), &bindings, &options, &audit_options);
         let explanation = audit::explain(&tree);
         let out = PyDict::new(py);
+        // The result, the input and the values the audit captures nest up to 1,000 levels,
+        // which their recursive drops overflow a small stack with (0.39 #20).
+        input.into_iter().for_each(jlens_core::drop_json);
         match result {
             Ok(value) => {
                 let value = match value {
-                    Some(value) => to_py(py, &value)?,
+                    Some(value) => {
+                        let converted = to_py(py, &value);
+                        jlens_core::drop_json(value);
+                        converted?
+                    }
                     None => py.None().into_bound(py),
                 };
                 out.set_item("result", value)?;
@@ -382,9 +389,13 @@ impl Expression {
                 out.set_item("error", convert::error_dict(py, &err, &self.source)?)?;
             }
         }
-        let mut tree = serde_json::to_value(&tree).map_err(json_error)?;
+        let json = serde_json::to_value(&tree);
+        audit::drop_tree(tree);
+        let mut tree = json.map_err(json_error)?;
         convert::audit_spans_to_chars(&self.source, &mut tree);
-        out.set_item("audit", to_py(py, &tree)?)?;
+        let converted = to_py(py, &tree);
+        jlens_core::drop_json(tree);
+        out.set_item("audit", converted?)?;
         let lines = serde_json::to_value(&explanation).map_err(json_error)?;
         out.set_item("explanation", to_py(py, &lines)?)?;
         out.set_item("explanation_text", explanation.to_string())?;

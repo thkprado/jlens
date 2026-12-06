@@ -59,7 +59,7 @@ struct Frame {
 impl AuditCollector {
     /// A collector for an evaluation of `input` (used for the header's input hash).
     pub fn new(options: AuditOptions, input: Option<&JsonValue>) -> Self {
-        let input_text = input.map(|i| i.to_string()).unwrap_or_default();
+        let input_text = input.map(super::deep::text).unwrap_or_default();
         AuditCollector {
             options,
             source: String::new(),

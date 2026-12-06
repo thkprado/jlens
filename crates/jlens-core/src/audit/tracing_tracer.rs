@@ -29,7 +29,7 @@ impl Tracer for TracingTracer {
             Outcome::Value(v) => {
                 let value = v
                     .capture(&self.limits)
-                    .map(|j| j.to_string())
+                    .map(super::deep::into_text)
                     .unwrap_or_default();
                 tracing::trace!(target: "jlens::eval", node = node.id, kind = node.type_name(), value = %value, "exit");
             }
@@ -42,11 +42,11 @@ impl Tracer for TracingTracer {
     fn operands(&mut self, node: &Node, lhs: ValueRef<'_>, rhs: ValueRef<'_>) {
         let l = lhs
             .capture(&self.limits)
-            .map(|j| j.to_string())
+            .map(super::deep::into_text)
             .unwrap_or_default();
         let r = rhs
             .capture(&self.limits)
-            .map(|j| j.to_string())
+            .map(super::deep::into_text)
             .unwrap_or_default();
         tracing::debug!(target: "jlens::eval", node = node.id, lhs = %l, rhs = %r, "compare");
     }
@@ -62,7 +62,7 @@ impl Tracer for TracingTracer {
     fn bind(&mut self, node: &Node, name: &str, value: ValueRef<'_>) {
         let v = value
             .capture(&self.limits)
-            .map(|j| j.to_string())
+            .map(super::deep::into_text)
             .unwrap_or_default();
         tracing::debug!(target: "jlens::eval", node = node.id, name, value = %v, "bind");
     }

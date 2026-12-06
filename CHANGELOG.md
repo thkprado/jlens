@@ -21,6 +21,9 @@ All notable changes are recorded here. The format follows
   `U1001`'s message gives the limit. `jlens-regress` takes it per searcher
   (`Searcher::max_backtrack_stack`). The Java record `Options` has the component
   `maxBacktrackStack` after `maxResultSize`, which changes its canonical constructor.
+- `jlens_core::drop_json` and `jlens_core::audit::drop_tree` drop a JSON value and an audit
+  tree without recursion. `serde_json` and the compiler drop a level at a time, by recursion: a
+  result 1,000 levels deep, dropped on a thread of 128 KiB, overflows its stack.
 
 ### Changed
 
@@ -122,6 +125,12 @@ All notable changes are recorded here. The format follows
 - The slots an order-by's later terms take for the items their comparisons reach are visits
   (0.39 #15): 400 terms tied over 4,000 items take 22,408 steps, 20,845 before. A sort with
   few ties takes the steps it took, as 1,024 visits make a step.
+- Audits of deep results on small stacks (0.39 #20): an audit tree serializes its captured
+  values and its nodes a level at a time, on a stack grown as the evaluator grows it, and the C
+  API, Python and WebAssembly drop the tree, the result and the input without recursion.
+  Auditing a result 990 levels deep on a thread of 128 KiB overflowed its stack at every level,
+  which in Java aborted the JVM. `explain`, `JsonlTracer` and `TracingTracer` write values the
+  same way, and the input's hash reads it so.
 
 ## [0.38.0]
 

@@ -247,6 +247,35 @@ def test_cycles_fail_cleanly():
     assert Expression("$").evaluate({"x": shared, "y": shared}) == {"x": shared, "y": shared}
 
 
+def test_deep_results_are_audited_on_a_small_stack():
+    # Near the deepest result the core writes (1,000 levels): the audit was converted and
+    # dropped by recursion, which overflowed a small stack, at every level (0.39 #20). Windows
+    # takes the size as the stack's first commit, not its reserve: the check holds elsewhere.
+    deep = Expression('($f := function($n) { $n = 0 ? 0 : {"a": $f($n - 1)} }; $f(990))')
+    depths = []
+
+    def depth(value):
+        levels = 0
+        while isinstance(value, dict):
+            value, levels = value["a"], levels + 1
+        return levels
+
+    def run():
+        for level in ["off", "decisions", "full"]:
+            for max_depth in [4, 1000]:
+                audited = deep.evaluate_with_audit(level=level, limits={"max_depth": max_depth})
+                depths.append((depth(audited["result"]), depth(audited["audit"]["header"]["result"])))
+
+    previous = threading.stack_size(256 << 10)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+    assert depths == [(990, 990)] * 6
+
+
 def test_deep_values_fail_cleanly():
     deep = deep_list(100_000)
     for source in ["$", "$string($)", "$count(**)"]:

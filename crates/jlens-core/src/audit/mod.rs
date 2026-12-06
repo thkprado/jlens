@@ -293,7 +293,10 @@ pub struct AuditHeader {
     /// The level the audit was recorded at.
     pub level: AuditLevel,
     /// The result of the evaluation (absent when undefined or on error).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "deep::option"
+    )]
     pub result: Option<JsonValue>,
     /// The error, if the evaluation failed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,10 +362,16 @@ pub struct AuditNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_id: Option<String>,
     /// The context value (recorded with [`AuditLevel::Full`] only).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "deep::option"
+    )]
     pub input: Option<JsonValue>,
     /// The value produced.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "deep::option"
+    )]
     pub output: Option<JsonValue>,
     /// How the evaluation ended.
     pub outcome: OutcomeKind,
@@ -370,7 +379,10 @@ pub struct AuditNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<AuditError>,
     /// The compared values, for comparisons.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "deep::operands"
+    )]
     pub operands: Option<[Option<JsonValue>; 2]>,
     /// For `and`/`or`: the right side was not evaluated.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -385,7 +397,11 @@ pub struct AuditNode {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub filters: Vec<FilterAudit>,
     /// Recorded evaluations nested inside this one.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        serialize_with = "deep::nodes"
+    )]
     pub children: Vec<AuditNode>,
 }
 
@@ -417,8 +433,146 @@ pub struct FilterAudit {
     /// Items that passed.
     pub passed: usize,
     /// A sample of the items that did not pass.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        serialize_with = "deep::values"
+    )]
     pub rejected: Vec<JsonValue>,
+}
+
+/// Drops an audit tree without recursion: its nodes nest up to [`MAX_TREE_DEPTH`] levels, and
+/// the values they capture up to [`CaptureLimits::max_depth`] levels below each, as the result
+/// does up to 1,000; dropped by `serde_json` and the compiler's drop glue, a level at a time
+/// by recursion, they can overflow a small stack, such as a thread of 128 KiB (see
+/// [`crate::drop_json`]).
+pub fn drop_tree(tree: AuditTree) {
+    if let Some(result) = tree.header.result {
+        crate::drop_json(result);
+    }
+    let mut pending: Vec<AuditNode> = tree.root.into_iter().collect();
+    while let Some(mut node) = pending.pop() {
+        pending.append(&mut node.children);
+        let operands = node.operands.into_iter().flatten().flatten();
+        let rejected = node.filters.into_iter().flat_map(|filter| filter.rejected);
+        node.input
+            .into_iter()
+            .chain(node.output)
+            .chain(operands)
+            .chain(rejected)
+            .for_each(crate::drop_json);
+    }
+}
+
+/// The serialization of the values an audit captures and of its nodes, which nest deep: the
+/// values grow the stack every 16 levels, as the walks over values do ([`nest`]), and each node
+/// is serialized on a stack grown as [`crate::stack::grow`] grows it, so that the derived
+/// serialization does not recurse past what the stack has left.
+mod deep {
+    use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+    use serde_json::Value as JsonValue;
+
+    use super::{AuditNode, nest};
+
+    /// A captured value at a depth below the value serialized first, serialized as `serde_json`
+    /// serializes it.
+    struct Json<'a>(&'a JsonValue, usize);
+
+    impl Serialize for Json<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let Json(value, depth) = *self;
+            match value {
+                JsonValue::Array(items) => nest(depth, || {
+                    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                    for item in items {
+                        seq.serialize_element(&Json(item, depth + 1))?;
+                    }
+                    seq.end()
+                }),
+                JsonValue::Object(fields) => nest(depth, || {
+                    let mut map = serializer.serialize_map(Some(fields.len()))?;
+                    for (key, value) in fields {
+                        map.serialize_entry(key, &Json(value, depth + 1))?;
+                    }
+                    map.end()
+                }),
+                scalar => scalar.serialize(serializer),
+            }
+        }
+    }
+
+    /// A captured value as compact JSON text, as its `Display` writes it.
+    pub(super) fn text(value: &JsonValue) -> String {
+        serde_json::to_string(&Json(value, 0)).unwrap_or_default()
+    }
+
+    /// A captured value as compact JSON text, then dropped (see [`crate::drop_json`]).
+    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
+    pub(super) fn into_text(value: JsonValue) -> String {
+        let text = text(&value);
+        crate::drop_json(value);
+        text
+    }
+
+    /// Writes `value` to `out` as a line of compact JSON, then drops it (see
+    /// [`crate::drop_json`]).
+    pub(super) fn write_line(
+        out: &mut impl std::io::Write,
+        value: JsonValue,
+    ) -> std::io::Result<()> {
+        let written = serde_json::to_writer(&mut *out, &Json(&value, 0));
+        crate::drop_json(value);
+        written?;
+        out.write_all(b"\n")
+    }
+
+    /// A node, serialized by its derived implementation.
+    struct Node<'a>(&'a AuditNode);
+
+    impl Serialize for Node<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            crate::stack::grow(|| self.0.serialize(serializer))
+        }
+    }
+
+    pub(super) fn option<S: Serializer>(
+        value: &Option<JsonValue>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_ref()
+            .map(|value| Json(value, 0))
+            .serialize(serializer)
+    }
+
+    pub(super) fn operands<S: Serializer>(
+        operands: &Option<[Option<JsonValue>; 2]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        operands
+            .as_ref()
+            .map(|[a, b]| {
+                [
+                    a.as_ref().map(|a| Json(a, 0)),
+                    b.as_ref().map(|b| Json(b, 0)),
+                ]
+            })
+            .serialize(serializer)
+    }
+
+    pub(super) fn values<S: Serializer>(
+        values: &[JsonValue],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(values.iter().map(|value| Json(value, 0)))
+    }
+
+    pub(super) fn nodes<S: Serializer>(
+        nodes: &[AuditNode],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(nodes.iter().map(Node))
+    }
 }
 
 /// Captures a value as JSON within `limits`. Truncated arrays end with a `"… N more"` string,

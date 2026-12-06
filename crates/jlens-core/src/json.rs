@@ -20,6 +20,45 @@ pub fn format_json(value: &JsonValue, pretty: bool) -> String {
     out
 }
 
+/// Drops a JSON value without recursion. `serde_json` drops an array or an object by recursion,
+/// a few frames per level, so a value as deep as a result can be (1,000 levels) overflows a
+/// small stack, such as a thread of 128 KiB, when it is dropped; this drops it level by level,
+/// keeping the members it has not dropped yet, one iterator per level.
+///
+/// ```
+/// let mut value = serde_json::Value::from(1);
+/// for _ in 0..100_000 {
+///     value = serde_json::Value::Array(vec![value]);
+/// }
+/// jlens_core::drop_json(value);
+/// ```
+pub fn drop_json(value: JsonValue) {
+    enum Members {
+        Items(std::vec::IntoIter<JsonValue>),
+        Fields(serde_json::map::IntoIter),
+    }
+    let mut pending = Vec::new();
+    let mut next = Some(value);
+    loop {
+        match next.take() {
+            Some(JsonValue::Array(items)) => pending.push(Members::Items(items.into_iter())),
+            Some(JsonValue::Object(fields)) => pending.push(Members::Fields(fields.into_iter())),
+            // A scalar, dropped here.
+            _ => {}
+        }
+        let Some(members) = pending.last_mut() else {
+            return;
+        };
+        next = match members {
+            Members::Items(items) => items.next(),
+            Members::Fields(fields) => fields.next().map(|(_, value)| value),
+        };
+        if next.is_none() {
+            pending.pop();
+        }
+    }
+}
+
 fn write(out: &mut String, value: &JsonValue, pretty: bool, depth: usize) {
     let newline = |out: &mut String, depth: usize| {
         if pretty {

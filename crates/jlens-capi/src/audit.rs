@@ -14,7 +14,7 @@
 //! - `explanationText`: the explanation as text, as `jlens eval --explain` prints it.
 
 use jlens_core::audit::{self, AuditLevel, AuditNode, AuditOptions, CaptureLimits};
-use jlens_core::{Bindings, format_json};
+use jlens_core::{Bindings, drop_json, format_json};
 use serde_json::{Map, Value};
 
 use crate::api::{
@@ -116,7 +116,13 @@ fn audited(
     );
     out.insert("explanationText".into(), explanation.to_string().into());
     let mut encoder = Encoder::new(vec![REPLY_VALUES]);
-    encoder.json(&Value::Object(out));
+    let out = Value::Object(out);
+    encoder.json(&out);
+    // The result, the input and the values the audit captures nest up to 1,000 levels, which
+    // their recursive drops overflow a small stack with (0.39 #20).
+    audit::drop_tree(tree);
+    drop_json(out);
+    input.into_iter().for_each(drop_json);
     Ok(encoder.out)
 }
 
