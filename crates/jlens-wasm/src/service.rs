@@ -265,9 +265,9 @@ impl LanguageService {
 
     /// Suggestions for the word at `offset`, and the range they replace.
     #[wasm_bindgen(skip_typescript)]
-    pub fn complete(&self, text: &str, offset: f64) -> Result<JsValue, JsValue> {
+    pub fn complete(&self, text: &str, offset: JsValue) -> Result<JsValue, JsValue> {
         let offsets = Offsets::new(text);
-        let offset = offsets.to_byte(unit(offset)?);
+        let offset = offsets.to_byte(unit(&offset)?);
         let mut out =
             serde_json::to_value(self.inner.complete(text, offset)).expect("serializable");
         convert_spans(&offsets, &mut out);
@@ -285,9 +285,9 @@ impl LanguageService {
 
     /// The type and description of what is under `offset`, if anything.
     #[wasm_bindgen(skip_typescript)]
-    pub fn hover(&self, text: &str, offset: f64) -> Result<JsValue, JsValue> {
+    pub fn hover(&self, text: &str, offset: JsValue) -> Result<JsValue, JsValue> {
         let offsets = Offsets::new(text);
-        let Some(hover) = self.inner.hover(text, offsets.to_byte(unit(offset)?)) else {
+        let Some(hover) = self.inner.hover(text, offsets.to_byte(unit(&offset)?)) else {
             return Ok(JsValue::UNDEFINED);
         };
         let mut out = serde_json::to_value(hover).expect("serializable");
@@ -319,8 +319,8 @@ impl LanguageService {
 
     /// The parameters of the function call around `offset`, if any.
     #[wasm_bindgen(js_name = signatureHelp, skip_typescript)]
-    pub fn signature_help(&self, text: &str, offset: f64) -> Result<JsValue, JsValue> {
-        let offset = Offsets::new(text).to_byte(unit(offset)?);
+    pub fn signature_help(&self, text: &str, offset: JsValue) -> Result<JsValue, JsValue> {
+        let offset = Offsets::new(text).to_byte(unit(&offset)?);
         Ok(match self.inner.signature_help(text, offset) {
             Some(help) => ser_to_js(&help),
             None => JsValue::UNDEFINED,
@@ -328,14 +328,17 @@ impl LanguageService {
     }
 }
 
-/// An offset in UTF-16 code units, a whole number from 0: a `TypeError` otherwise. One past
-/// the end of the text is the end, as when the caret is there.
-fn unit(offset: f64) -> Result<usize, JsValue> {
-    if offset >= 0.0 && offset.is_finite() && offset.fract() == 0.0 {
-        // Saturates: an offset past `usize` is past the end too.
-        Ok(offset as usize)
-    } else {
-        Err(type_error("offset must be a whole number from 0"))
+/// An offset in UTF-16 code units, a number that is whole and from 0: a `TypeError` otherwise,
+/// for any other value too (`null`, `"3"`), which a parameter of type `f64` would convert. Past
+/// the end of the text is the end, as when the caret is there. `-1` is refused rather than
+/// read as the end: in JavaScript's `slice` and `at` it is the last character.
+fn unit(offset: &JsValue) -> Result<usize, JsValue> {
+    match offset.as_f64() {
+        Some(n) if n >= 0.0 && n.is_finite() && n.fract() == 0.0 => {
+            // Saturates: an offset past `usize` is past the end too.
+            Ok(n as usize)
+        }
+        _ => Err(type_error("offset must be a whole number from 0")),
     }
 }
 

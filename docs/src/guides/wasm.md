@@ -481,8 +481,9 @@ service.signatureHelp("$substring(name, ", 17);
 // { name: "$substring", signature: "<s-nn?:s>", params: ["$str", "$start", "$length"], activeParam: 1, ... }
 ```
 
-Offsets are UTF-16 code units, as JavaScript counts a string, and whole numbers from 0; an offset
-past the end of the text is its end. Any other offset (`-1`, `1.5`, `NaN`) throws a `TypeError`.
+Offsets are UTF-16 code units, as JavaScript counts a string, and numbers that are whole and from
+0; an offset past the end of the text is its end, `text.length`. Any other offset (`-1`, `1.5`,
+`NaN`, `null`, `"3"`) throws a `TypeError`.
 
 The constructor takes one object of options, each optional:
 
@@ -785,7 +786,9 @@ engine's stack, which is about 1 MiB in V8, and deep recursion beyond it raises 
 `RangeError`. Such an error, like any trap, leaves the module instance unusable. The defaults
 keep evaluations inside the engine's stack, with headroom. Raise `maxDepth` only if you have
 measured what your target engines allow. The jlens errors themselves (`JlensError`,
-`TypeError`) never affect the instance.
+`TypeError`) never affect the instance. The stack an evaluation has is what its caller left:
+a host function or a page that evaluates from deep in its own recursion can meet the
+`RangeError` inside jlens, with the same effect.
 
 How deep an evaluation fits depends on the shape of the recursion and on V8's compiler. V8
 first runs the module with its baseline compiler (Liftoff), then recompiles the functions an

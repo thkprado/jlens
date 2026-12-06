@@ -570,13 +570,16 @@ export const cases = [
     // host function trapped. (Probing the stack's limit itself also stops Rust code at points
     // that cannot recover, such as the allocator's.)
     const expr = new j.Expression("$h(function() { $error('x') })");
+    let built = 0;
     const h = (f) => {
       const Original = globalThis.Error;
-      globalThis.Error = function () { throw new Original("no error now"); };
+      globalThis.Error = function () { built++; throw new Original("no error now"); };
       try { f(); } catch {} finally { globalThis.Error = Original; }
       return 1;
     };
     equal(expr.evaluate(null, { h }), 1, "the failure caught");
+    // Proof that the error is built through the global Error, as the case assumes.
+    ok(built > 0, "the replaced Error called");
     equal(expr.evaluate(null, { h }), 1, "evaluated again");
     equal(new j.Expression("$f(function($x) { $x * 2 })").evaluate(null, { f: (g) => g(21) }), 42, "a callback after");
   }],
@@ -589,6 +592,12 @@ export const cases = [
     const failing = Object.assign(new Error("HOST_ERR"), { code: "U1004" });
     const expr = new j.Expression("($d := $distinct(items); $h())");
     throws(() => expr.evaluate({ items }, { h: () => { throw failing; } }), (e) => ok(e === failing, e.message));
+    // A level's exception that a host function rethrows, as a JSONata function gave it, is
+    // still the input's own.
+    const boom = new Error("boom");
+    const input = { get bad() { throw boom; } };
+    const rethrow = (g) => { try { return g(); } catch (e) { throw e; } };
+    throws(() => new j.Expression("$f(function() { $$.bad })").evaluate(input, { f: rethrow }), (e) => ok(e === boom, e.message));
   }],
 
   ["an item past the end of an array a getter shortened (0.39 #23)", (j) => {
@@ -1383,7 +1392,7 @@ export const cases = [
     // As usize, -1 saturated to the end and 2 ** 32 wrapped to 0.
     const service = new j.LanguageService({ functions: [{ name: "rate" }] });
     const text = "$substring(name, ";
-    for (const offset of [-1, 1.5, NaN, Infinity, undefined]) {
+    for (const offset of [-1, 1.5, NaN, Infinity, undefined, null, true, "3", 3n, { valueOf: () => 3 }]) {
       for (const call of ["complete", "hover", "signatureHelp"]) {
         throws(() => service[call](text, offset), (e) => ok(e instanceof TypeError, `${call}(${offset})`));
       }

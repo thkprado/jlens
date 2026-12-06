@@ -140,8 +140,9 @@ All notable changes are recorded here. The format follows
   near the stack's limit) left the host functions' registry borrowed, and every later
   evaluation with a host function trapped. An item past the end of an array that a getter
   shortened after its length was read is undefined, not `null`. `LanguageService`'s
-  `complete`, `hover` and `signatureHelp` throw a `TypeError` for an offset that is not a whole
-  number from 0, where `-1` was the end of the text and `2 ** 32` its start. A host function's
+  `complete`, `hover` and `signatureHelp` throw a `TypeError` for an offset that is not a
+  number, whole and from 0, where `-1` was the end of the text, `2 ** 32` its start and `null`
+  `0`: pass `text.length` for the end. A host function's
   own exception is rethrown over an exception of the input kept from a read the evaluation
   went past (`$distinct` hashing an item whose getter throws).
 
