@@ -114,7 +114,7 @@ impl Expression {
                 .map_err(|e| convert::error(py, &e, signature))?
                 .params
                 .len(),
-            None => host::arity(implementation),
+            None => host::arity(implementation)?,
         };
         let name = name.trim_start_matches('$').to_owned();
         let mut registered = self.registered.write().unwrap_or_else(|e| e.into_inner());
@@ -194,8 +194,9 @@ impl Expression {
                 .inner
                 .evaluate_source_to(&NoInput, &bindings, &options, write),
         }
-        .map_err(|e| self.error(py, &e, host.as_deref()))?;
-        builder.finish(written)
+        .map_err(|e| self.error(py, &e, host.as_deref()));
+        fatal(py, host.as_deref())?;
+        builder.finish(written?)
     }
 
     /// Like `evaluate`, with the input document and the result as JSON text: `None` for an
@@ -252,6 +253,7 @@ impl Expression {
             self.run(document.as_ref(), &bindings, &options)
                 .map(|result| result.map(|v| jlens_core::format_json(&v, false)))
         });
+        fatal(py, host.as_deref())?;
         result.map_err(|e| self.failure(py, e, host.as_deref()))
     }
 
@@ -292,24 +294,24 @@ impl Expression {
         let source = &document.get().source;
         // An array or object is written attached again, once the evaluation has succeeded; any
         // other result once the evaluation has returned, which spares attaching twice.
-        let result = py
-            .detach(|| {
-                let document = converted(source)
-                    .map_err(|e| Failure::Input(format!("the document is not valid JSON: {e}")))?;
-                self.inner
-                    .evaluate_document_to(&document, &bindings, &options, |out| {
-                        if !out.is_array_or_object() {
-                            return Ok(Written::Scalar(out.write(&mut ScalarBuilder)?));
-                        }
-                        Python::attach(|py| {
-                            let mut builder = PyBuilder::new(py);
-                            let written = out.write(&mut builder)?;
-                            Ok(Written::Built(builder.finish(written).map(Bound::unbind)))
-                        })
+        let result = py.detach(|| {
+            let document = converted(source)
+                .map_err(|e| Failure::Input(format!("the document is not valid JSON: {e}")))?;
+            self.inner
+                .evaluate_document_to(&document, &bindings, &options, |out| {
+                    if !out.is_array_or_object() {
+                        return Ok(Written::Scalar(out.write(&mut ScalarBuilder)?));
+                    }
+                    Python::attach(|py| {
+                        let mut builder = PyBuilder::new(py);
+                        let written = out.write(&mut builder)?;
+                        Ok(Written::Built(builder.finish(written).map(Bound::unbind)))
                     })
-                    .map_err(Failure::Evaluation)
-            })
-            .map_err(|e| self.failure(py, e, host.as_deref()))?;
+                })
+                .map_err(Failure::Evaluation)
+        });
+        fatal(py, host.as_deref())?;
+        let result = result.map_err(|e| self.failure(py, e, host.as_deref()))?;
         match result {
             Written::Scalar(scalar) => {
                 let mut builder = PyBuilder::new(py);
@@ -351,7 +353,7 @@ impl Expression {
             None => None,
         };
         let audit_options = convert::audit_options(level, limits)?;
-        let (bindings, _host) = self.bindings(py, bindings)?;
+        let (bindings, host) = self.bindings(py, bindings)?;
         let options = convert::options(convert::OptionArgs {
             timeout,
             max_depth,
@@ -399,6 +401,8 @@ impl Expression {
         let lines = serde_json::to_value(&explanation).map_err(json_error)?;
         out.set_item("explanation", to_py(py, &lines)?)?;
         out.set_item("explanation_text", explanation.to_string())?;
+        // Raised, not reported: it asks the program to stop (0.39 #25).
+        fatal(py, host.as_deref())?;
         Ok(out)
     }
 
@@ -626,4 +630,13 @@ fn _jlens(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(union_reads, m)?)?;
     m.add("JlensError", m.py().get_type::<JlensError>())?;
     Ok(())
+}
+
+/// Raises the exception that is not an `Exception` (`KeyboardInterrupt`, `SystemExit`) a host
+/// function raised during the evaluation, if any, whatever the evaluation gave.
+fn fatal(py: Python<'_>, host: Option<&Host>) -> PyResult<()> {
+    match host.and_then(|host| host.fatal(py)) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }

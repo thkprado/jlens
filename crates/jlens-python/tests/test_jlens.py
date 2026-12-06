@@ -827,6 +827,147 @@ def test_asynchronous_host_functions_fail_with_u1002():
     assert "$fetch" in str(error)
 
 
+def test_awaitables_are_told_by_their_type():
+    import asyncio
+
+    # A coroutine is closed, so that Python does not warn that it was never awaited.
+    made = []
+
+    async def fetch():
+        return 1
+
+    def start():
+        made.append(fetch())
+        return made[-1]
+
+    raises("U1002", Expression("$start()").evaluate, None, {"start": start})
+    assert made[0].cr_frame is None
+    # Another awaitable fails too, left as it is.
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        raises("U1002", Expression("$f()").evaluate, None, {"f": lambda: future})
+        assert not future.done()
+    finally:
+        loop.close()
+
+    # An `__await__` of the instance does not make it awaitable, nor is its `close` called.
+    class Record(dict):
+        pass
+
+    closed = []
+    record = Record(a=1)
+    record.__await__ = None
+    record.close = lambda: closed.append(1)
+    assert Expression("$r()").evaluate(None, {"r": lambda: record}) == {"a": 1}
+    assert closed == []
+    # Nor is a class with `__await__` awaitable: it has no JSON form.
+    with pytest.raises(TypeError):
+        Expression("$f()").evaluate(None, {"f": lambda: asyncio.Future})
+
+
+def test_exceptions_that_are_not_exception_end_the_evaluation():
+    calls = []
+
+    def stop():
+        raise KeyboardInterrupt
+
+    def leave():
+        raise SystemExit(3)
+
+    def swallow(f):
+        calls.append(1)
+        try:
+            return f()
+        except BaseException:
+            return "caught"
+
+    bindings = {"stop": stop, "leave": leave, "swallow": swallow}
+    # Raised by every method, even where the error became another (`$eval`) or was caught.
+    for source in (
+        "$stop()",
+        "$eval('$stop()')",
+        "$swallow(function() { $stop() })",
+        "$map([1, 2, 3], function() { $swallow(function() { $stop() }) })",
+    ):
+        expression = Expression(source)
+        for evaluate in (
+            lambda: expression.evaluate({"a": 1}, bindings),
+            lambda: expression.evaluate_json('{"a": 1}', bindings),
+            lambda: expression.evaluate_document(Document({"a": 1}), bindings),
+            lambda: expression.evaluate_with_audit({"a": 1}, bindings),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                evaluate()
+    # No Python function is called after it: one `$swallow` per expression and method.
+    assert len(calls) == 2 * 4
+    # `evaluate_with_audit` raises it, rather than reporting it as its `error`.
+    with pytest.raises(SystemExit) as info:
+        Expression("$leave()").evaluate_with_audit(None, bindings)
+    assert info.value.code == 3
+    # An `Exception` is still reported.
+    audited = Expression("$f()").evaluate_with_audit(None, {"f": lambda: 1 / 0})
+    assert audited["error"]["code"] == "ZeroDivisionError"
+
+
+def test_the_parameters_of_a_host_function_read_by_inspect():
+    class Callable:
+        def __init__(self, error):
+            self.error = error
+
+        @property
+        def __signature__(self):
+            raise self.error
+
+        def __call__(self, *args):
+            return len(args)
+
+    # A signature inspect cannot read counts as none.
+    assert Expression("$f(1, 2)").evaluate(None, {"f": Callable(RuntimeError())}) == 2
+    expression = Expression("$f(1)")
+    expression.register_function("f", Callable(ValueError()))
+    assert expression.evaluate() == 1
+    # An exception that is not an `Exception` is raised.
+    with pytest.raises(KeyboardInterrupt):
+        Expression("$f()").evaluate(None, {"f": Callable(KeyboardInterrupt())})
+    with pytest.raises(KeyboardInterrupt):
+        Expression("$f()").register_function("f", Callable(KeyboardInterrupt()))
+
+
+def test_an_int_past_the_largest_float_is_an_invalid_value():
+    class Big(int):
+        pass
+
+    for big in (10**400, -(10**400), Big(10**400)):
+        with pytest.raises(ValueError):
+            Document(big)
+        with pytest.raises(ValueError):
+            Expression("$x").evaluate(None, {"x": [big]})
+        with pytest.raises(ValueError):
+            Expression("$").evaluate_with_audit({"a": big})
+        # Read one level at a time, it stops the evaluation as any value without JSON form.
+        raises("U1004", Expression("a").evaluate, {"a": big})
+    with pytest.raises(ValueError):
+        Document.from_json("1e400")
+
+
+def test_a_key_that_only_equals_a_str():
+    class Key:
+        def __hash__(self):
+            return hash("a")
+
+        def __eq__(self, other):
+            return other == "a"
+
+    value = {Key(): 1}
+    # A path step looks its field up, and finds it; read whole, the key is not a `str`.
+    assert Expression("a").evaluate(value) == 1
+    error = raises("U1004", Expression("$keys($)").evaluate, value)
+    assert "keys must be str" in str(error)
+    with pytest.raises(TypeError):
+        Document(value)
+
+
 def test_host_functions_call_the_functions_they_receive():
     def safe(f):
         try:
@@ -885,6 +1026,11 @@ def test_host_functions_call_the_functions_they_receive():
     assert ev("$keep(function($x) { $x + 1 })", {"keep": keep}) == 2
     error = raises("U1005", kept[0], 1)
     assert error.token == "keep"
+    # Before it reads its arguments, which could not be converted.
+    cyclic = []
+    cyclic.append(cyclic)
+    for argument in ({1, 2}, cyclic, 10**400):
+        raises("U1005", kept[0], argument)
 
     # Called from another thread while the host function runs: U1005 too.
     def other_thread(f):

@@ -88,7 +88,7 @@ document is.
 | `dict` and its subclasses, with `str` keys | object, in the order of the keys |
 | `list`, `tuple` | array |
 | `str` and its subclasses | string |
-| `int`, `float` and their subclasses (an `IntEnum`, say) | number; NaN and the infinities become `null`, as in JSON; an `int` beyond 2<sup>53</sup> the nearest number, as in jsonata-js; a subclass is read by its value, without calling its own methods (`__float__`) |
+| `int`, `float` and their subclasses (an `IntEnum`, say) | number; NaN and the infinities become `null`, as in JSON; an `int` beyond 2<sup>53</sup> the nearest number, as in jsonata-js, and one beyond the largest `float` an invalid value, as `1e400` in JSON text; a subclass is read by its value, without calling its own methods (`__float__`) |
 | `bool` | boolean |
 | `None` | `null` |
 
@@ -99,8 +99,10 @@ form. Two consequences follow from reading the input as the expression goes:
   with `U1004`, with the message `json.dumps` would give, when the expression reads it. A path
   step reads one field of a dictionary, and an index (`items[0]`, `items[$i]`) the items of a
   list it picks; other operations (`*`, `$keys`, returning the dictionary) read the whole
-  dictionary or list, and a key that is not a `str` fails then. An expression that never
-  reaches the value succeeds (below).
+  dictionary or list, and a key that is not a `str` fails then. A path step looks its field up
+  in the dictionary, so it also finds a key that is not a `str` but equals one (its `__hash__`
+  and `__eq__` those of the `str`), which fails when the dictionary is read whole. An
+  expression that never reaches the value succeeds (below).
 - **The input must not change during the evaluation.** A [host function](#host-functions), or
   another thread, that modifies the input can change what the rest of the evaluation reads. In
   free-threaded Python, that gives a result mixing both states, or `U1004`, never a crash. Copy
@@ -188,10 +190,13 @@ like built-in functions:
   signature raises a `JlensError`.
 - **The number of positional parameters** before the first with a default value tells
   higher-order functions how many arguments to pass: `$map` passes the index only to functions
-  with two or more. A callable whose signature `inspect` cannot read counts as having none.
+  with two or more. A callable whose signature `inspect` cannot read counts as having none;
+  an exception that is not an `Exception`, such as `KeyboardInterrupt`, is raised.
 - **Any callable** works: a function, a lambda, a method, a class, or a built-in such as `len`.
-- **Asynchronous functions are not supported.** A coroutine function fails with `U1002`. Fetch
-  what the expression needs before evaluating it.
+- **Asynchronous functions are not supported.** A function that returns an awaitable, as
+  `inspect.isawaitable` tells by its type (a coroutine, a `Future`), fails with `U1002`; a
+  coroutine is closed first, so that Python does not warn that it was never awaited. Fetch what
+  the expression needs before evaluating it.
 - **Precedence:** a function in the bindings replaces a registered function of the same name,
   and both replace a built-in function.
 
@@ -206,6 +211,10 @@ object, with `position` and `token` attributes added when it has none:
 
 `evaluate_with_audit` reports it in its `error`, with its `code` attribute (or the name of its
 type) and its text. Inside `$eval`, it becomes the error of `$eval` (`D3121`).
+
+An exception that is not an `Exception`, such as `KeyboardInterrupt` or `SystemExit`, ends the
+evaluation: every method raises the first one, `evaluate_with_audit` too, even inside `$eval` or
+when a host function caught it, and no host function is called after it.
 
 ### Functions as arguments
 
@@ -227,7 +236,7 @@ arrives as a `jlens.Function`:
   raised. The host function can catch them, or let them through, which ends the evaluation with
   that error.
 - **It is valid until the host function returns.** Called later, or from another thread, it
-  raises a `JlensError` with code `U1005`.
+  raises a `JlensError` with code `U1005`, before it converts its arguments.
 
 ## Errors
 

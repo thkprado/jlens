@@ -40,12 +40,13 @@ pub enum Scalar<'v> {
 
 /// Reads a Python value as JSON's `null`, a boolean, a number or a string. Returns `None` for a
 /// `dict`, `list` or `tuple`, and the message `json.dumps` would give for anything else. Numbers
-/// that are not finite become `null`, and an `int` beyond 64 bits the nearest `float`.
-pub fn scalar<'v>(value: &'v Bound<'_, PyAny>) -> Result<Option<Scalar<'v>>, String> {
+/// that are not finite become `null`, and an `int` beyond 64 bits the nearest `float`; one beyond
+/// the largest `float` is an invalid value, as the number `1e400` of JSON text is.
+pub fn scalar<'v>(value: &'v Bound<'_, PyAny>) -> Result<Option<Scalar<'v>>, Invalid> {
     // The built-in types themselves first: each test compares the type, where the tests of
     // subclasses below call into Python for the type's flags.
     if let Ok(s) = value.cast_exact::<PyString>() {
-        return Ok(Some(Scalar::String(text(s)?)));
+        return Ok(Some(Scalar::String(text(s).map_err(Invalid::Type)?)));
     }
     if value.is_exact_instance_of::<PyInt>()
         && let Ok(n) = value.extract::<i64>()
@@ -65,32 +66,38 @@ pub fn scalar<'v>(value: &'v Bound<'_, PyAny>) -> Result<Option<Scalar<'v>>, Str
     } else if value.is_instance_of::<PyInt>() {
         match value.extract::<i64>() {
             Ok(n) => Scalar::Int(n),
-            Err(_) if value.is_exact_instance_of::<PyInt>() => {
-                float(value.extract::<f64>().map_err(|e| e.to_string())?)
-            }
+            Err(_) if value.is_exact_instance_of::<PyInt>() => float(
+                value
+                    .extract::<f64>()
+                    .map_err(|e| Invalid::Value(e.to_string()))?,
+            ),
             // `int.__float__` itself: `extract::<f64>` (`PyFloat_AsDouble`) would call the
             // `__float__` of a subclass, Python code while a level is read (`source.rs`).
             Err(_) => float(
                 PyInt::type_object(value.py())
                     .call_method1(intern!(value.py(), "__float__"), (value,))
                     .and_then(|n| n.extract::<f64>())
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| Invalid::Value(e.to_string()))?,
             ),
         }
     } else if value.is_instance_of::<PyFloat>() {
-        float(value.extract::<f64>().map_err(|e| e.to_string())?)
+        float(
+            value
+                .extract::<f64>()
+                .map_err(|e| Invalid::Type(e.to_string()))?,
+        )
     } else if let Ok(s) = value.cast::<PyString>() {
-        Scalar::String(text(s)?)
+        Scalar::String(text(s).map_err(Invalid::Type)?)
     } else if value.is_instance_of::<PyDict>()
         || value.is_instance_of::<PyList>()
         || value.is_instance_of::<PyTuple>()
     {
         return Ok(None);
     } else {
-        return Err(format!(
+        return Err(Invalid::Type(format!(
             "Object of type {} is not JSON serializable",
             type_name(value)
-        ));
+        )));
     }))
 }
 
@@ -164,16 +171,26 @@ pub fn to_json(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Json> {
     })
 }
 
-enum Invalid {
+/// Why a value has no JSON form: its type (a `TypeError`), or its value (a `ValueError`).
+pub enum Invalid {
     Type(String),
     Value(String),
+}
+
+impl From<Invalid> for String {
+    /// The message, for the input read one level at a time, where both stop with `U1004`.
+    fn from(invalid: Invalid) -> String {
+        match invalid {
+            Invalid::Type(message) | Invalid::Value(message) => message,
+        }
+    }
 }
 
 fn to_json_level<'py>(
     value: &Bound<'py, PyAny>,
     ancestors: &mut Vec<Bound<'py, PyAny>>,
 ) -> Result<Json, Invalid> {
-    match scalar(value).map_err(Invalid::Type)? {
+    match scalar(value)? {
         Some(Scalar::Null) => return Ok(Json::Null),
         Some(Scalar::Bool(b)) => return Ok(Json::Bool(b)),
         Some(Scalar::Int(n)) => return Ok(Json::from(n)),
@@ -316,7 +333,7 @@ pub fn bindings<'py>(
                 .map_err(|_| PyTypeError::new_err("the names of the bindings must be str"))?
                 .into_owned();
             if value.is_callable() {
-                let imp = function(&name, &value, None, host::arity(&value))?;
+                let imp = function(&name, &value, None, host::arity(&value)?)?;
                 out = out.function(name, imp);
             } else {
                 let json = to_json(&value, &format!("binding {name}"))?;

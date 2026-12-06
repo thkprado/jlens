@@ -6,7 +6,10 @@
 //!
 //! An exception raised by a Python function is kept in the evaluation's [`Host`], and the error
 //! that stops the evaluation refers to it (detail `hostException`), so that the evaluation can
-//! raise the original exception again.
+//! raise the original exception again. An exception that is not an `Exception`, such as
+//! `KeyboardInterrupt` or `SystemExit`, ends the evaluation: the first one is raised whatever
+//! became of the error it stood for (a host function that caught it, `$eval` that wrapped it),
+//! and no Python function is called after it.
 //!
 //! A JSONata function among the arguments reaches the Python function as a `jlens.Function`
 //! that calls it (ADR 0011). The handle jlens-core gives borrows the call, so a Python object
@@ -18,8 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use jlens_core::{Error, HostCall, HostFunction};
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use scoped_tls_hkt::scoped_thread_local;
 use serde_json::Value as Json;
 
@@ -38,6 +43,8 @@ pub struct Host {
 #[derive(Default)]
 struct State {
     exceptions: Vec<PyErr>,
+    /// The first kept exception that is not an `Exception`, and its error.
+    fatal: Option<Error>,
     /// The exceptions raised by `Function`s, and the errors they stand for, so that an
     /// exception let through keeps its error.
     failures: Vec<(Py<PyAny>, Error)>,
@@ -103,6 +110,13 @@ impl Host {
         Some(exception)
     }
 
+    /// The first exception that is not an `Exception` a Python function of this evaluation
+    /// raised, which the evaluation raises whatever its result.
+    pub fn fatal(&self, py: Python<'_>) -> Option<PyErr> {
+        let err = self.state().fatal.clone()?;
+        self.exception(py, &err)
+    }
+
     /// Keeps `err`, raised by a Python function, and returns an error that refers to it. Its code
     /// and message are those of the exception (its `code`, or the name of its type, and its
     /// text), for the audits that report errors instead of raising them. An exception that a
@@ -132,9 +146,14 @@ impl Host {
             let message = value.str().map(|s| s.to_string()).unwrap_or_default();
             Error::new(code).with("message", message)
         });
+        let fatal = !err.is_instance_of::<PyException>(py);
         let mut state = self.state();
         state.exceptions.push(err);
-        error.with(EXCEPTION, state.exceptions.len() - 1)
+        let error = error.with(EXCEPTION, state.exceptions.len() - 1);
+        if fatal && state.fatal.is_none() {
+            state.fatal = Some(error.clone());
+        }
+        error
     }
 
     /// The exception a `Function` raises for `err`: the exception a Python function raised, or a
@@ -173,8 +192,9 @@ pub fn function(
 
 /// The number of parameters of `function` that a call must give, as a JavaScript function's
 /// `length` counts them: the positional ones before the first with a default value. 0 when
-/// Python cannot tell.
-pub fn arity(function: &Bound<'_, PyAny>) -> usize {
+/// Python cannot tell (an `Exception`); an exception that is not one, such as
+/// `KeyboardInterrupt`, is raised.
+pub fn arity(function: &Bound<'_, PyAny>) -> PyResult<usize> {
     let count = || -> PyResult<usize> {
         let inspect = function.py().import("inspect")?;
         let empty = inspect.getattr("Parameter")?.getattr("empty")?;
@@ -194,7 +214,10 @@ pub fn arity(function: &Bound<'_, PyAny>) -> usize {
         }
         Ok(count)
     };
-    count().unwrap_or(0)
+    match count() {
+        Err(err) if !err.is_instance_of::<PyException>(function.py()) => Err(err),
+        result => Ok(result.unwrap_or(0)),
+    }
 }
 
 fn call(
@@ -205,6 +228,10 @@ fn call(
     args: &[Option<Json>],
     call: &HostCall<'_>,
 ) -> jlens_core::Result<Option<Json>> {
+    // After a `KeyboardInterrupt`, say, the evaluation only ends.
+    if let Some(fatal) = host.state().fatal.clone() {
+        return Err(fatal);
+    }
     let id = FRAMES.fetch_add(1, Ordering::Relaxed);
     let args = args
         .iter()
@@ -249,11 +276,7 @@ fn call(
         FRAME.set(&frame, run)
     };
     let result = result.map_err(|e| host.keep(py, e))?;
-    if result.hasattr("__await__").unwrap_or(false) {
-        // A coroutine that will never run: closed, so that Python does not warn about it.
-        if result.hasattr("close").unwrap_or(false) {
-            let _ = result.call_method0("close");
-        }
+    if awaitable(&result).map_err(|e| host.keep(py, e))? {
         return Err(Error::new("U1002").with("token", name));
     }
     if result.is_none() {
@@ -263,6 +286,45 @@ fn call(
     convert::to_json(&result, &format!("the result of ${name}"))
         .map(Some)
         .map_err(|e| host.keep(py, e))
+}
+
+/// Whether `result` is awaitable, as `inspect.isawaitable` tells by its type (an instance's
+/// `__await__` does not count). A coroutine, which will never run, is closed, so that Python does
+/// not warn about it; other awaitables are left as they are.
+fn awaitable(result: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static IS_AWAITABLE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static IS_COROUTINE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = result.py();
+    // JSON's own types, the common results, without calling Python.
+    if result.is_none()
+        || result.is_exact_instance_of::<PyDict>()
+        || result.is_exact_instance_of::<PyList>()
+        || result.is_exact_instance_of::<PyString>()
+        || result.is_exact_instance_of::<PyInt>()
+        || result.is_exact_instance_of::<PyFloat>()
+        || result.is_exact_instance_of::<PyBool>()
+    {
+        return Ok(false);
+    }
+    let inspect = |cell: &'static PyOnceLock<Py<PyAny>>, name: &str| {
+        cell.get_or_try_init(py, || {
+            Ok::<_, PyErr>(py.import("inspect")?.getattr(name)?.unbind())
+        })
+        .map(|f| f.bind(py).clone())
+    };
+    if !inspect(&IS_AWAITABLE, "isawaitable")?
+        .call1((result,))?
+        .is_truthy()?
+    {
+        return Ok(false);
+    }
+    if inspect(&IS_COROUTINE, "iscoroutine")?
+        .call1((result,))?
+        .is_truthy()?
+    {
+        result.call_method0("close")?;
+    }
+    Ok(true)
 }
 
 /// A JSONata function passed to a Python function, such as the lambda in `$retry(function()
@@ -275,6 +337,22 @@ pub struct Function {
     arity: usize,
     /// The host function it was passed to.
     name: String,
+}
+
+impl Function {
+    /// Whether the call it was passed to runs on this thread and still holds it.
+    fn live(&self) -> bool {
+        FRAME.is_set()
+            && FRAME.with(|mut frame| {
+                while frame.id != self.frame {
+                    match frame.parent {
+                        Some(parent) => frame = parent,
+                        None => return false,
+                    }
+                }
+                frame.call.function(self.index).is_some()
+            })
+    }
 }
 
 #[pymethods]
@@ -295,6 +373,14 @@ impl Function {
         py: Python<'py>,
         args: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let expired = || {
+            let err = Error::new("U1005").with("token", self.name.as_str());
+            convert::error(py, &err, "")
+        };
+        // Expired, it raises `U1005` before it reads its arguments.
+        if !self.live() {
+            return Err(expired());
+        }
         let args = args
             .iter()
             .enumerate()
@@ -318,10 +404,6 @@ impl Function {
                 })
             })
             .flatten();
-        let expired = || {
-            let err = Error::new("U1005").with("token", self.name.as_str());
-            convert::error(py, &err, "")
-        };
         match result.ok_or_else(expired)?? {
             Some(value) => to_py(py, &value),
             None => Ok(py.None().into_bound(py)),
