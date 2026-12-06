@@ -135,6 +135,15 @@ All notable changes are recorded here. The format follows
   `HostCall::input` gives `None` when a level of the input cannot be read from its source, not
   the JSON read before the failure, and the call fails with that level's error. The bindings
   for WebAssembly, Python and Java call through the same functions.
+- The WebAssembly package after an exception, and its offsets (0.39 #23). An exception thrown
+  while the error of a JSONata function given to a host function was built (a `RangeError`
+  near the stack's limit) left the host functions' registry borrowed, and every later
+  evaluation with a host function trapped. An item past the end of an array that a getter
+  shortened after its length was read is undefined, not `null`. `LanguageService`'s
+  `complete`, `hover` and `signatureHelp` throw a `TypeError` for an offset that is not a whole
+  number from 0, where `-1` was the end of the text and `2 ** 32` its start. A host function's
+  own exception is rethrown over an exception of the input kept from a read the evaluation
+  went past (`$distinct` hashing an item whose getter throws).
 
 ### Step counts
 

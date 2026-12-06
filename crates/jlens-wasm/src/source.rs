@@ -102,7 +102,9 @@ function checkCycle(v, up) {
 // and number; the strings and keys as one text (lengths in UTF-16 code units); and the nodes
 // of the nested arrays and objects. In an object, each value is followed by the length of its
 // key. An array or object of more than `n` values is returned as its JSON text instead (a
-// cycle back to an ancestor passes through it again, so JSON.stringify sees it).
+// cycle back to an ancestor passes through it again, so JSON.stringify sees it). An item past
+// the end of its array, which a getter may have shortened since its length was read, is
+// undefined, for the array to be read whole.
 export function jlensRead(node, kind, index, n) {
   const nums = [2];
   let text = "";
@@ -140,6 +142,7 @@ export function jlensRead(node, kind, index, n) {
   if (kind === 0) {
     put(node, "");
   } else if (kind === 2) {
+    if (n >= lengthOf(up.v)) return undefined;
     if (!put(up.v[n], String(n))) nums.push(1);
   } else if (Array.isArray(up.v)) {
     const items = up.v;
@@ -592,6 +595,11 @@ impl<'a> Sources<'a> for Nested {
         };
         let parts = read_js(&self.nodes, ITEM, index, item);
         let parts = keep(&self.shared, parts)?;
+        // Past the end of an array shortened since its length was read: read whole, the array
+        // has no such item.
+        if parts.is_undefined() {
+            return Ok(false);
+        }
         // The item is read as its array's plan says.
         write(parts, sink, &self.shared, self.plan(index).as_ref());
         Ok(true)

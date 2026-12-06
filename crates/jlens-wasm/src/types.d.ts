@@ -851,6 +851,9 @@ export class LanguageService {
    * With no options, functions and variables are still completed. Throws a `TypeError` for
    * options not in their form, and for a call in the form before 0.35, whose arguments were
    * positional: a schema in place of the options, or more than one argument.
+   *
+   * An `offset` is in UTF-16 code units, a whole number from 0; past the end of the text, it is
+   * the end. Any other offset (`-1`, `1.5`, `NaN`) throws a `TypeError`.
    */
   constructor(options?: ServiceOptions | null);
   /** Suggestions for the word at `offset`, and the range they replace. */

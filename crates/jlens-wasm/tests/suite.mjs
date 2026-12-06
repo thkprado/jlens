@@ -563,6 +563,42 @@ export const cases = [
     equal(new j.Expression("$add(1, 2)").evaluate(null, { add: (a, b) => a + b }), 3, "still usable");
   }],
 
+  ["an exception while an error is built leaves the package usable (0.39 #23)", (j) => {
+    // Building the error of a JSONata function given to a host function calls JavaScript's
+    // Error, which can throw: a RangeError near the stack's limit, here a replaced constructor.
+    // The registry of host functions stayed borrowed then, and every later evaluation with a
+    // host function trapped. (Probing the stack's limit itself also stops Rust code at points
+    // that cannot recover, such as the allocator's.)
+    const expr = new j.Expression("$h(function() { $error('x') })");
+    const h = (f) => {
+      const Original = globalThis.Error;
+      globalThis.Error = function () { throw new Original("no error now"); };
+      try { f(); } catch {} finally { globalThis.Error = Original; }
+      return 1;
+    };
+    equal(expr.evaluate(null, { h }), 1, "the failure caught");
+    equal(expr.evaluate(null, { h }), 1, "evaluated again");
+    equal(new j.Expression("$f(function($x) { $x * 2 })").evaluate(null, { f: (g) => g(21) }), 42, "a callback after");
+  }],
+
+  ["a host function's exception wins over a level's kept one (0.39 #23)", (j) => {
+    // $distinct reads the object to hash it, in case it is needed, and goes on without it
+    // when the getter throws.
+    const bad = { get x() { throw new Error("INPUT_ERR"); } };
+    const items = [bad, 1, 2, 3];
+    const failing = Object.assign(new Error("HOST_ERR"), { code: "U1004" });
+    const expr = new j.Expression("($d := $distinct(items); $h())");
+    throws(() => expr.evaluate({ items }, { h: () => { throw failing; } }), (e) => ok(e === failing, e.message));
+  }],
+
+  ["an item past the end of an array a getter shortened (0.39 #23)", (j) => {
+    // An array this long has its items read alone, after its length; reading the first one
+    // shortens it.
+    const items = Array.from({ length: 20 }, (_, i) => i);
+    Object.defineProperty(items, 0, { get() { items.length = 1; return 0; } });
+    equal(new j.Expression("[items[0], items[10]]").evaluate({ items }), [0], "undefined, not null");
+  }],
+
   ["asynchronous host functions fail with U1002", (j) => {
     throws(() => new j.Expression("$fetch()").evaluate(null, { fetch: async () => 1 }), (e) => {
       equal([e.name, e.code, e.token], ["JlensError", "U1002", "fetch"]);
@@ -1341,6 +1377,20 @@ export const cases = [
       throws(() => j.usesChanges(answer, uses), (e) => ok(e instanceof TypeError, `old ${JSON.stringify(answer)}`));
       throws(() => j.usesChanges(uses, answer), (e) => ok(e instanceof TypeError, `new ${JSON.stringify(answer)}`));
     }
+  }],
+
+  ["the language service's offsets are whole numbers from 0 (0.39 #23)", (j) => {
+    // As usize, -1 saturated to the end and 2 ** 32 wrapped to 0.
+    const service = new j.LanguageService({ functions: [{ name: "rate" }] });
+    const text = "$substring(name, ";
+    for (const offset of [-1, 1.5, NaN, Infinity, undefined]) {
+      for (const call of ["complete", "hover", "signatureHelp"]) {
+        throws(() => service[call](text, offset), (e) => ok(e instanceof TypeError, `${call}(${offset})`));
+      }
+    }
+    equal(service.signatureHelp(text, 2 ** 32).name, "$substring", "past the end is the end");
+    equal(service.signatureHelp(text, text.length).name, "$substring");
+    equal(service.complete("$ra", 0).range, { start: 0, end: 3 }, "0 is the start");
   }],
 
   ["function catalog", (j) => {

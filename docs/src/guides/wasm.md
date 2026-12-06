@@ -481,6 +481,9 @@ service.signatureHelp("$substring(name, ", 17);
 // { name: "$substring", signature: "<s-nn?:s>", params: ["$str", "$start", "$length"], activeParam: 1, ... }
 ```
 
+Offsets are UTF-16 code units, as JavaScript counts a string, and whole numbers from 0; an offset
+past the end of the text is its end. Any other offset (`-1`, `1.5`, `NaN`) throws a `TypeError`.
+
 The constructor takes one object of options, each optional:
 
 | Option | What it gives |

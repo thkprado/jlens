@@ -170,12 +170,7 @@ fn call(
     }
     let result = function.apply(&JsValue::UNDEFINED, &js_args);
     if !ends.is_empty() {
-        let expired = FRAMES.with(|frames| {
-            js_error(
-                &Error::new("U1005").with("token", name),
-                &frames.borrow()[frame].offsets,
-            )
-        });
+        let expired = js_error(&Error::new("U1005").with("token", name), &offsets(frame));
         for end in &ends {
             let _ = end.call1(&JsValue::UNDEFINED, &expired);
         }
@@ -204,16 +199,26 @@ fn callback(
         .collect::<Result<Vec<_>, _>>()?;
     match callable.call(&args) {
         Ok(result) => Ok(result.map_or(JsValue::UNDEFINED, |v| to_js(&v))),
-        Err(err) => Err(FRAMES.with(|frames| {
-            let frame = &mut frames.borrow_mut()[frame];
-            let thrown = match err.detail(EXCEPTION).and_then(|i| i.as_u64()) {
-                Some(i) => frame.exceptions[i as usize].clone(),
-                None => js_error(&err, &frame.offsets),
-            };
-            frame.failures.push((thrown.clone(), err));
-            thrown
-        })),
+        Err(err) => {
+            let kept = err.detail(EXCEPTION).and_then(|i| i.as_u64()).map(|i| {
+                FRAMES.with(|frames| frames.borrow()[frame].exceptions[i as usize].clone())
+            });
+            let thrown = kept.unwrap_or_else(|| js_error(&err, &offsets(frame)));
+            FRAMES.with(|frames| {
+                frames.borrow_mut()[frame]
+                    .failures
+                    .push((thrown.clone(), err))
+            });
+            Err(thrown)
+        }
     }
+}
+
+/// The offsets of the expression of `frame`, taken out of the registry: building an error calls
+/// JavaScript, which can throw (a `RangeError` near the stack's limit) through Rust, and a
+/// borrow held then would never end, failing every later evaluation.
+fn offsets(frame: usize) -> Rc<Offsets> {
+    FRAMES.with(|frames| frames.borrow()[frame].offsets.clone())
 }
 
 fn is_thenable(value: &JsValue) -> bool {

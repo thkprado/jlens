@@ -265,12 +265,13 @@ impl LanguageService {
 
     /// Suggestions for the word at `offset`, and the range they replace.
     #[wasm_bindgen(skip_typescript)]
-    pub fn complete(&self, text: &str, offset: usize) -> JsValue {
+    pub fn complete(&self, text: &str, offset: f64) -> Result<JsValue, JsValue> {
         let offsets = Offsets::new(text);
-        let mut out = serde_json::to_value(self.inner.complete(text, offsets.to_byte(offset)))
-            .expect("serializable");
+        let offset = offsets.to_byte(unit(offset)?);
+        let mut out =
+            serde_json::to_value(self.inner.complete(text, offset)).expect("serializable");
         convert_spans(&offsets, &mut out);
-        to_js(&out)
+        Ok(to_js(&out))
     }
 
     /// Syntax errors, and references to fields the schema does not have.
@@ -284,16 +285,14 @@ impl LanguageService {
 
     /// The type and description of what is under `offset`, if anything.
     #[wasm_bindgen(skip_typescript)]
-    pub fn hover(&self, text: &str, offset: usize) -> JsValue {
+    pub fn hover(&self, text: &str, offset: f64) -> Result<JsValue, JsValue> {
         let offsets = Offsets::new(text);
-        match self.inner.hover(text, offsets.to_byte(offset)) {
-            Some(hover) => {
-                let mut out = serde_json::to_value(hover).expect("serializable");
-                convert_spans(&offsets, &mut out);
-                to_js(&out)
-            }
-            None => JsValue::UNDEFINED,
-        }
+        let Some(hover) = self.inner.hover(text, offsets.to_byte(unit(offset)?)) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let mut out = serde_json::to_value(hover).expect("serializable");
+        convert_spans(&offsets, &mut out);
+        Ok(to_js(&out))
     }
 
     /// What the typing knows of the result of `text`: `{types, undefined, sequence}`, with
@@ -320,12 +319,23 @@ impl LanguageService {
 
     /// The parameters of the function call around `offset`, if any.
     #[wasm_bindgen(js_name = signatureHelp, skip_typescript)]
-    pub fn signature_help(&self, text: &str, offset: usize) -> JsValue {
-        let offsets = Offsets::new(text);
-        match self.inner.signature_help(text, offsets.to_byte(offset)) {
+    pub fn signature_help(&self, text: &str, offset: f64) -> Result<JsValue, JsValue> {
+        let offset = Offsets::new(text).to_byte(unit(offset)?);
+        Ok(match self.inner.signature_help(text, offset) {
             Some(help) => ser_to_js(&help),
             None => JsValue::UNDEFINED,
-        }
+        })
+    }
+}
+
+/// An offset in UTF-16 code units, a whole number from 0: a `TypeError` otherwise. One past
+/// the end of the text is the end, as when the caret is there.
+fn unit(offset: f64) -> Result<usize, JsValue> {
+    if offset >= 0.0 && offset.is_finite() && offset.fract() == 0.0 {
+        // Saturates: an offset past `usize` is past the end too.
+        Ok(offset as usize)
+    } else {
+        Err(type_error("offset must be a whole number from 0"))
     }
 }
 

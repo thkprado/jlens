@@ -154,10 +154,14 @@ impl Expression {
                 let source = source::JsSource::input(input, plan.clone());
                 self.inner
                     .evaluate_source_to(&source, &bindings, &options, write)
-                    .map_err(|e| {
-                        source
+                    // A host function's own exception first: a level read in case it was
+                    // needed (`$distinct` comparing items) may have kept one the evaluation
+                    // went past.
+                    .map_err(|e| match scope.exception(&e) {
+                        Some(exception) => locate(exception, &e),
+                        None => source
                             .exception(&e)
-                            .unwrap_or_else(|| self.error(&scope, &e))
+                            .unwrap_or_else(|| js_error(&e, &self.offsets)),
                     })?
             }
             None => self
