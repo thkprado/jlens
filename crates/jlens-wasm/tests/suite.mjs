@@ -668,6 +668,17 @@ export const cases = [
     equal(new j.Expression("$.[a, b]").evaluate(long)[0] + "", "�,�", "held fields");
   }],
 
+  ["a key with a lone surrogate reads alike, alone or whole (0.39 #24)", (j) => {
+    // The lookup of `"�"` alone missed `"\uD800"`, which a level read whole has as `"�"`.
+    const input = { "\uD800": 1, a: { "\uDC00": 2 } };
+    equal(new j.Expression("`�`").evaluate(input), 1, "alone");
+    equal(new j.Expression("[`�`, $keys($)]").evaluate(input), [1, "�", "a"], "then whole");
+    equal(new j.Expression("a.`�`").evaluate(input), 2, "nested");
+    // Read with a plan: the fields the expression reads are held with their object.
+    const long = Array.from({ length: 17 }, () => ({ "\uD800": 1, b: 2 }));
+    equal(new j.Expression("$.`�`").evaluate(long), Array(17).fill(1), "held");
+  }],
+
   ["a level read whole calls no toJSON a second time (0.38 #8)", (j) => {
     const items = Array.from({ length: 17 }, (_, i) => i);
     items.toJSON = () => undefined;

@@ -138,6 +138,25 @@ class ExpressionTest {
             assertEquals("a\uFFFD", lone.evaluate());
             assertEquals("\uFFFD", Expression.compile("$").evaluate(document));
         }
+        // 0.39 #24: a key with U+FFFD reads its object whole, as the keys with a lone surrogate
+        // are U+FFFD there; alone it missed "\uD800", or took the first of two such keys.
+        try (Expression alone = Expression.compile("`\uFFFD`");
+                Expression then = Expression.compile("[`\uFFFD`, $keys($)]");
+                Expression nested = Expression.compile("a.`\uFFFD`")) {
+            Map<String, Object> one = new LinkedHashMap<>();
+            one.put("\uD800", 1L);
+            one.put("a", Map.of("\uDC00", 2L));
+            assertEquals(1L, alone.evaluate(one));
+            assertEquals(List.of(1L, "\uFFFD", "a"), then.evaluate(one));
+            assertEquals(2L, nested.evaluate(one));
+            Map<String, Object> two = new LinkedHashMap<>();
+            two.put("\uD800", 1L);
+            two.put("\uDC00", 2L);
+            assertEquals(2L, alone.evaluate(two));
+            assertEquals(List.of(2L, "\uFFFD"), then.evaluate(two));
+            assertEquals(List.of(2L, 2L), Expression.compile("[`\uFFFD`, $.`\uFFFD`]")
+                    .evaluate(List.of(two)));
+        }
         // Json.quote writes U+FFFD, which Read.fromJson reads back: it refused its own toJson.
         String json = new Read.Fields(Map.of("\uD800", Read.WHOLE)).toJson();
         assertEquals("{\"\uFFFD\":true}", json);

@@ -595,6 +595,12 @@ impl<'a> Object<'a> {
                 Value::lazy(json, &pending.shared)
             }
             Origin::Json(_) => return Value::Undefined,
+            // A binding turns a lone surrogate of a key into U+FFFD when it reads the level
+            // whole, but would look a single field up by the key it is given, which holds
+            // U+FFFD and misses it: such a key reads the level whole.
+            Origin::Source(_) if key.contains('\u{FFFD}') => {
+                return self.borrow().get(key).cloned().unwrap_or_default();
+            }
             Origin::Source(sources) => {
                 let read = |sink: &mut Sink<'_, 'a>| sources.read_field(self.member, key, sink);
                 match pending.read_source_alone(read) {
@@ -1666,6 +1672,10 @@ pub trait Source<'a> {
     /// values. A scalar is not kept: the step reads it again. Implement it when one field costs
     /// less than the whole level, as a lookup in a hash map does. An error stops the
     /// evaluation as it does in [`Source::read`].
+    ///
+    /// It is never asked for a key holding U+FFFD: that key reads the level whole, since a
+    /// source that writes a key it cannot hold in UTF-8 (a lone surrogate) as U+FFFD would not
+    /// find it by the key it is given.
     fn read_field(&self, key: &str, sink: &mut Sink<'_, 'a>) -> std::result::Result<bool, String> {
         let _ = (key, sink);
         Ok(false)

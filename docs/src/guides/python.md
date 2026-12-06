@@ -111,7 +111,8 @@ form. Two consequences follow from reading the input as the expression goes:
 ```
 
 Evaluations never modify their input. A lone surrogate in a `str`, which UTF-8 cannot hold,
-becomes U+FFFD.
+becomes U+FFFD, in a key too: `` `�` `` reads the field `"\ud800"`, and of two keys that
+become the same, the last one's value is read.
 
 ### JSON text
 

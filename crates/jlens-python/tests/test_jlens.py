@@ -86,6 +86,12 @@ def test_input_values():
     assert Expression("$keys($)").evaluate({"\ud800\udc00": 1}) == "��"
     assert everything.evaluate_document(Document("\ud800\udc00")) == "��"
     assert everything.evaluate("\U00010000\udfff") == "\U00010000�"
+    # A key with U+FFFD reads its dict whole, where the key with a lone surrogate is U+FFFD: a
+    # lookup of "�" alone missed "\ud800" (0.39 #24).
+    surrogate = {"\ud800": 1, "a": {"\udc00": 2}}
+    assert Expression("`�`").evaluate(surrogate) == 1
+    assert Expression("[`�`, $keys($)]").evaluate(surrogate) == [1, "�", "a"]
+    assert Expression("a.`�`").evaluate(surrogate) == 2
     # Subclasses of str, int and float are read as their base type.
     class Text(str):
         pass

@@ -1123,6 +1123,50 @@ fn a_level_that_cannot_be_read_fails_the_evaluation() {
     assert_eq!(result.unwrap(), None);
 }
 
+/// 0.39 #24: a binding writes a key with a lone surrogate as U+FFFD when it reads its object
+/// whole, but its lookup of one field by a key with U+FFFD misses it (the key it holds is the
+/// surrogate). Such a key reads the level whole, so that a field reads as it does after the
+/// object was read whole; other keys are still looked up alone.
+#[test]
+fn a_key_with_a_replacement_character_reads_the_level_whole() {
+    struct Root;
+    struct Object;
+    impl<'a> Source<'a> for Root {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            sink.object(Object);
+            Ok(())
+        }
+    }
+    impl<'a> Source<'a> for Object {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            // Two keys that both became U+FFFD: the last one is the field's value.
+            for (key, value) in [("\u{FFFD}", 1.0), ("\u{FFFD}", 2.0), ("a", 3.0)] {
+                sink.key(key);
+                sink.number(value);
+            }
+            Ok(())
+        }
+        fn read_field(&self, key: &str, sink: &mut Sink<'_, 'a>) -> Result<bool, String> {
+            assert!(!key.contains('\u{FFFD}'), "asked for {key:?} alone");
+            if key == "a" {
+                sink.number(3.0);
+            }
+            Ok(true)
+        }
+    }
+    for (source, expected) in [
+        ("`\u{FFFD}`", json!(2)),
+        ("a", json!(3)),
+        ("[a, `\u{FFFD}`, a]", json!([3, 2, 3])),
+        ("[`x\u{FFFD}`, $keys($)]", json!(["\u{FFFD}", "a"])),
+        ("[`\u{FFFD}`, $keys($)[0]]", json!([2, "\u{FFFD}"])),
+    ] {
+        let expr = Expression::compile(source).unwrap();
+        let result = expr.evaluate_source(&Root, &Bindings::new(), &Options::default());
+        assert_eq!(result.unwrap(), Some(expected), "{source}");
+    }
+}
+
 /// Whether comparing `a` with `b`, as `Value::deep_eq` does, reaches a level that fails: an object
 /// with the field `fails`.
 fn comparing_fails(a: &serde_json::Value, b: &serde_json::Value) -> Result<bool, ()> {

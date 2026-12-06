@@ -34,7 +34,7 @@ its time zone or JavaScript's internals.
 
 | Topic | jsonata-js | jlens |
 |---|---|---|
-| String representation | UTF-16, may contain lone surrogates | UTF-8 (`String`). A lone surrogate written as `\uD800` becomes U+FFFD, and so does a digit of `$formatNumber` that would be one (a `zero-digit` just below U+D800) |
+| String representation | UTF-16, may contain lone surrogates | UTF-8 (`String`). A lone surrogate written as `\uD800` becomes U+FFFD, and so does a digit of `$formatNumber` that would be one (a `zero-digit` just below U+D800). So does one in the input of the WebAssembly, Python and Java packages, in a key too: `` `�` `` reads the field `"\uD800"`, which jsonata-js reads only by that key, and of two keys that become the same, the last one's value is read |
 | `\uXXXX` surrogate pairs | Two code units | Combined into one character, so `"𝄞"` is `𝄞` |
 | Error `position` | UTF-16 offset | The same UTF-16 offset, plus a byte `span` |
 
