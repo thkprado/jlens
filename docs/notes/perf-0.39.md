@@ -1,0 +1,44 @@
+# Performance notes: 0.39
+
+How the measurements of roadmap 0.39 were made: methods, traps and intermediate numbers that the
+[performance page](../src/architecture/performance.md) leaves out. The item numbers are those of
+the plan, in [the roadmap](../src/architecture/roadmap.md).
+
+## #12: `jlens-regress` counts a loop's stack growth, and caps the stack
+
+**What changed on the path.** A loop's iteration (`LoopAgain`) checks the depth of the backtrack
+stack against `MAX_BACKTRACK_STACK`, interrupt or not, and with an interrupt charges a step for
+each entry the stack grew by since the last iteration. The executor reads the stack's flag once
+per match. None of the engine benchmark's cases iterates a loop other than a loop of one
+character, so on them the work is the same as before: what moves is how the code is built.
+
+On the M1, `jlens-regress`'s engine benchmark built aligned with jlens's features
+(`--no-default-features --features std,prohibit-unsafe,index-positions`), each variant and mode
+in a target directory of its own, the median of three rounds alternated (`a b`, `b a`, `a b`);
+`a` is `308b734`, before #12. Script `~/workspaces/logs/m039-12.sh`, logs in
+`~/workspaces/logs/039-12*` (one directory per variant). Each variant against `a`:
+
+| Variant | Geomean, no interrupt | with one | Cases past ±5% |
+|---|---:|---:|---|
+| v1 `e74375d`: every failure charges the pushes since the last step | +0.4% | +1.5% | no interrupt: `lookbehind` +11.2%; with: `backreference, no match` +10.6%, `alternation of words` +6.3% |
+| v2 `76bdb58`: growth charged at each iteration only, from a local | +1.2% | +0.7% | no interrupt: `lookahead` +12.6%, `lookbehind` +9.4%; with: `backreference, no match` +9.6%, `captures` -10.0% |
+| v3: the depth a field of `Poll` (`usize`) | +17.4% | +0.5% | no interrupt: every literal and class case, `literal` +74%, `anchored, short text` 42 → 77 ns |
+| v4: as v3, `u32` beside the countdown | +17.5% | +1.1% | as v3; with: `lookahead` +8.9% |
+| v5: as v3, its save around a lookaround with an interrupt only | +17.6% | +0.6% | as v3 |
+| v6 `7e687ab`: the depth a field of `MatchAttempter` | +0.6% | +1.0% | no interrupt: `lookbehind` +9.2%; with: `lookahead` +7.7% |
+| v6 again, the final run | +0.9% | +0.4% | no interrupt: `lookbehind` +11.3% |
+
+Each round's numbers were steady (within 1% of each other), so the variants differ in how the
+compiler builds the backtracker, not in noise. A field added to `Poll` slowed every search
+without an interrupt by ~35 ns, whatever its size, though no code without an interrupt reads it.
+A local live across the attempt's loop cost the backtracking cases with an interrupt. The plain
+`lookbehind` stayed at +9 to +13% in every variant, whose only change on its path is the check
+per match (200 matches, 20 µs): left as a lead, likely placement.
+
+`cargo xtask ab 308b734 7e687ab --rounds 10` on the M1, `evaluate` mode: every case's median
+within -0.9% and +2.0%, `regex` -0.4% and `regex over a long text` +0.8%; with `--timeout
+60000`, within -1.7% and +0.6%, `regex` -1.4% and `regex over a long text` -1.7%.
+
+The step counts change only for loops whose stack grows: `$contains("aaaaaaaaaaaaaaaaaa!",
+/^(a+)+$/)` takes 1,604 steps, 772 before (v1 counted 2,372). `((()×10000)){1025}` over `""` with
+`max_steps(100)` now fails with `U1006` in a few ms; it ran 2 s and took 1.7 GiB before.

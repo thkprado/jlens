@@ -173,7 +173,8 @@ check. An iteration now counts a step for each entry the stack grew by since the
 Entries pushed and popped again between two iterations are not counted: each pop is a failure,
 itself a step, and between two steps the backtracker pushes at most what the pattern holds.
 Counting every push at each failure cost 6 to 11% on the engine benchmark's backtracking cases
-with an interrupt, the growth at each iteration nothing measurable. And the stack
+with an interrupt; the growth at each iteration costs within 1% of its geometric mean
+(`docs/notes/perf-0.39.md`). And the stack
 has a limit, `MAX_BACKTRACK_STACK`, a little under 2^23 entries, checked at each iteration, the
 only place where it grows past the size of the pattern. Past it a match fails whether or not it
 has an interrupt: the interruptible searches return `Interrupted` without asking it, which jlens
