@@ -536,8 +536,8 @@ fn keep_by_first_fields<'i, 'a>(
     let Some((fields, mut table)) = FirstFields::of(out, items.len()) else {
         return Ok(items);
     };
-    keep_by_table(out, items, &mut table, DISTINCT_BY_LIST, visits, |v| {
-        fields.of_item(v).map(|hash| (hash, 0))
+    keep_by_table(out, items, &mut table, DISTINCT_BY_LIST, visits, |v, _| {
+        Ok(fields.of_item(v))
     })
 }
 
@@ -554,15 +554,14 @@ fn keep_by_hash<'i, 'a>(
     let mut hasher = DeepHasher::new(all);
     let mut table = Kept::new(out.len(), items.len());
     for kept in out.iter() {
-        let Some(hash) = hasher.hash(kept) else {
+        let Some(hash) = hasher.hash(kept, visits)? else {
             return Ok(items);
         };
-        visits.add(1 + hasher.take_walked())?;
+        visits.visit()?;
         table.add(Some(hash));
     }
-    keep_by_table(out, items, &mut table, usize::MAX, visits, |v| {
-        let hash = hasher.hash(v)?;
-        Some((hash, hasher.take_walked()))
+    keep_by_table(out, items, &mut table, usize::MAX, visits, |v, visits| {
+        hasher.hash(v, visits)
     })
 }
 
@@ -572,9 +571,9 @@ fn keep_by_hash<'i, 'a>(
 /// 5 ns per item, 7% of what they take.
 ///
 /// `NaN` equals no value, so it is kept with no hash: each would otherwise be compared with
-/// every one kept before, as all have one hash (0.38 #5). `hash` gives an item's hash and the
-/// arrays' items and objects' fields it walked for it. Each item, each of those and each
-/// comparison is a visit: distinct items took none (0.38 #31).
+/// every one kept before, as all have one hash (0.38 #5). `hash` gives an item's hash, counting
+/// the arrays' items and objects' fields it walks for it as visits as it goes (0.39 #15). Each
+/// item, each of those and each comparison is a visit: distinct items took none (0.38 #31).
 #[inline(always)]
 fn keep_by_table<'i, 'a>(
     out: &mut Vec<Value<'a>>,
@@ -582,7 +581,7 @@ fn keep_by_table<'i, 'a>(
     table: &mut Kept,
     limit: usize,
     visits: &mut Visits<'_>,
-    mut hash: impl FnMut(&Value<'a>) -> Option<(u64, usize)>,
+    mut hash: impl FnMut(&Value<'a>, &mut Visits<'_>) -> Result<Option<u64>>,
 ) -> Result<&'i [Value<'a>]> {
     // The items are counted at once, outside the loop: one at a time cost `distinct items` 3%
     // against a `Document` on the M1.
@@ -595,12 +594,9 @@ fn keep_by_table<'i, 'a>(
             out.push(v.clone());
             continue;
         }
-        let Some((hash, walked)) = hash(v) else {
+        let Some(hash) = hash(v, visits)? else {
             return Ok(&items[i..]);
         };
-        if walked > 0 {
-            visits.add(walked)?;
-        }
         let mut compared = 0;
         let mut earlier = table.first(hash);
         let mut seen = false;
@@ -1216,8 +1212,9 @@ mod tests {
             prop_assert!(one.deep_eq(&other).unwrap());
             // With a budget, and past it from the first array, where hashes are remembered.
             for mut hasher in [DeepHasher::new(1), DeepHasher::new(0)] {
-                prop_assert_eq!(hasher.hash(&one), hasher.hash(&other));
-                prop_assert_eq!(hasher.hash(&one), hasher.hash(&other));
+                let mut hash = |v: &Value<'_>| hasher.hash(v, &mut Visits::unwatched()).unwrap();
+                prop_assert_eq!(hash(&one), hash(&other));
+                prop_assert_eq!(hash(&one), hash(&other));
             }
         }
     }
@@ -1242,14 +1239,37 @@ mod tests {
         assert_eq!(distinct_items(&items).unwrap().len(), 40);
     }
 
+    /// Within its budget, the hash walks every path of a value that holds one array many times,
+    /// counting each item as a visit as it goes: a limit stops it there, where it ran to the
+    /// end of its budget before (0.39 #15).
+    #[test]
+    fn a_walk_within_the_budget_stops_at_the_limits() {
+        struct Stop(std::cell::Cell<u64>);
+        impl crate::value::Poll for Stop {
+            fn poll(&self, steps: u64) -> Result<()> {
+                self.0.set(self.0.get() + steps);
+                Err(crate::error::Error::new("U1006"))
+            }
+        }
+        let shared = (0..60).fold(Value::Null, |value, _| {
+            Value::array(vec![value.clone(), value], 0)
+        });
+        let stop = Stop(std::cell::Cell::new(0));
+        let mut hasher = DeepHasher::new(usize::MAX);
+        let result = hasher.hash(&shared, &mut Visits::new(&stop));
+        assert_eq!(result.unwrap_err().code(), "U1006");
+        assert_eq!(stop.0.get(), 1);
+    }
+
     #[test]
     fn hashing_stops_at_the_nesting_limit() {
         let (fits, too_deep, cycle) = (deep(MAX_NESTING), deep(MAX_NESTING + 1), cycle());
         for budget in [1, 0] {
             let mut hasher = DeepHasher::new(budget);
-            assert!(hasher.hash(&fits).is_some());
-            assert!(hasher.hash(&too_deep).is_none());
-            assert!(hasher.hash(&cycle).is_none());
+            let mut hash = |v: &Value<'_>| hasher.hash(v, &mut Visits::unwatched()).unwrap();
+            assert!(hash(&fits).is_some());
+            assert!(hash(&too_deep).is_none());
+            assert!(hash(&cycle).is_none());
         }
     }
 
@@ -1258,9 +1278,10 @@ mod tests {
     fn a_remembered_array_counts_its_levels() {
         let inner = deep(MAX_NESTING);
         let mut hasher = DeepHasher::new(0);
-        assert!(hasher.hash(&inner).is_some());
-        assert!(hasher.hash(&inner).is_some());
-        assert!(hasher.hash(&Value::array(vec![inner], 0)).is_none());
+        let mut hash = |v: &Value<'_>| hasher.hash(v, &mut Visits::unwatched()).unwrap();
+        assert!(hash(&inner).is_some());
+        assert!(hash(&inner).is_some());
+        assert!(hash(&Value::array(vec![inner], 0)).is_none());
     }
 
     /// Whether comparing a value too deep fails depends on what it meets, as in the list.

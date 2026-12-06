@@ -355,7 +355,9 @@ impl<'de, 'a> Visitor<'de> for CutSeed<'_, '_, 'a> {
             return ValueSeed(self.0, self.2, PhantomData).visit_map(access);
         };
         let depth = deeper(self.2)?;
-        let mut map = Map::with_capacity(fields.len());
+        // The map grows with the fields it reads: a slot for each field of the `Read` took
+        // gigabytes for many fields over many small objects (0.39 #15).
+        let mut map = Map::new();
         while let Some(field) = access.next_key_seed(FieldSeed(&mut *self.0, fields))? {
             match field {
                 Some((key, read)) => {

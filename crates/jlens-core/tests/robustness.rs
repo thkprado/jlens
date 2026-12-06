@@ -3438,3 +3438,49 @@ fn sort_and_map_check_their_size_before_they_copy() {
     let code = code_under("$map($, function($x) { $x })", Some(&numbers), &options);
     assert_eq!(code.as_deref(), Some("U1006"));
 }
+
+/// Under a size limit of `usize::MAX`, a string of `isize::MAX` bytes made of shared halves fits,
+/// and `&` or a template string adding to it fails with `U1001` before any text is made: the
+/// limit stops at `isize::MAX`, and the lengths are added with a check (0.39 #15).
+#[test]
+fn joined_lengths_stop_at_isize_max() {
+    let options = Options::new().max_string_length(usize::MAX);
+    let all = "$f := function($s, $n) { $n = 0 ? $s : $f($s & $s & 'a', $n - 1) };                $t := $f('a', 62)";
+    for (tail, expected) in [
+        ("'fits'", None),
+        ("$t & 'a'", Some("U1001")),
+        ("'a' & $t", Some("U1001")),
+        ("«a{$t}»", Some("U1001")),
+    ] {
+        let source = format!("({all}; {tail})");
+        let code = code_under(&source, None, &options);
+        assert_eq!(code.as_deref(), expected, "{tail}");
+    }
+}
+
+/// An order-by's tied terms take slots for the items their comparisons reach, counted as
+/// visits: thousands of tied terms took 96 KB each at the first comparison, and a tie between the
+/// last items reaches each term at the end. Here 400 terms reach 4,000 items: 20,845 steps
+/// before, 22,408 with their slots (0.39 #15).
+#[test]
+fn tied_terms_of_an_order_by_count_their_slots() {
+    let terms = ", 0".repeat(400);
+    let source = format!("$count([1..4000]^($ < 3999 ? $ : 0{terms}))");
+    let code = code_under(&source, None, &Options::new().max_steps(21_000));
+    assert_eq!(code.as_deref(), Some("U1006"));
+    let code = code_under(&source, None, &Options::new().max_steps(23_000));
+    assert_eq!(code, None);
+}
+
+/// `parse_cut` gives an object room for the fields it reads, not for each field of the `Read`:
+/// 1,000 fields over 100,000 empty objects reserved gigabytes (0.39 #15).
+#[test]
+fn a_cut_object_takes_room_for_what_it_reads() {
+    let fields = (0..1_000).map(|i| (format!("f{i}"), Read::Whole)).collect();
+    let read = Read::Fields(fields);
+    let text = format!("[{}{{}}]", "{},".repeat(99_999));
+    let doc = Document::parse_cut(&text, &read).unwrap();
+    let count = Expression::compile("$count($)").unwrap();
+    let result = count.evaluate_document(&doc, &Bindings::new(), &Options::new());
+    assert_eq!(result.unwrap(), Some(json!(100_000)));
+}

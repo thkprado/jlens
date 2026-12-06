@@ -75,6 +75,16 @@ All notable changes are recorded here. The format follows
   long `$h`, 707 ms within 500 steps. `$sort` checks the size limit before it copies the array,
   and `$map` allocates room for no more results than the steps and the size limit allow. An
   audit captures the prefix of a joined string it keeps without making its text.
+- Memory and time stay within the limits in four more places. `$distinct` counts the items it
+  hashes as it walks them: a value holding one array along 2^25 paths took 852 ms under a limit
+  of 500 steps and 10 ms. An order-by's terms after the first take room for the items their
+  comparisons reach, where each took 96 KB at the first comparison (4,000 tied terms took
+  245 MiB in 100 ms), and that room counts as visits. `Document::parse_cut` gives an object room
+  for the fields it reads, not for every field of the `Read` (1,000 fields over 100,000 empty
+  objects reserved gigabytes). `&` and template strings add lengths with a check, and the size
+  limit stops at `isize::MAX`: under a `max_string_length` of `usize::MAX`, doubling a string
+  overflowed the sum of the lengths, and a template string made the text of a joined string
+  before it checked its length.
 
 ### Step counts
 
@@ -88,6 +98,9 @@ All notable changes are recorded here. The format follows
   `($x := [[1..3000], 0]; $y := [[1..3000], 0]; $x = $y)` takes 31, 25 before. A step that
   reads a short array, or a string shorter than 16 KiB, takes the steps it took, as 1,024
   visits make a step.
+- The slots an order-by's later terms take for the items their comparisons reach are visits
+  (0.39 #15): 400 terms tied over 4,000 items take 22,408 steps, 20,845 before. A sort with
+  few ties takes the steps it took, as 1,024 visits make a step.
 
 ## [0.38.0]
 

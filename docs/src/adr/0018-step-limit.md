@@ -121,6 +121,13 @@ timeout, a limit an application does not set changes nothing.
    once it has made a rope. An audit captures a rope's prefix without making its text, so
    that it moves no read and counts the same steps.
 
+   Since 0.39 #15 the hash of `$distinct` counts the items and fields it walks as it reaches
+   them, where it counted them once an item's hash was done: within the budget it walks a value
+   that holds one array many times along every path, and it ran to the end of that budget, a
+   second and more, before a limit could stop it. An order-by's later terms, which break ties,
+   take a slot for each item up to the last their comparisons reach, and the slots each adds
+   are visits: a tie between the last items reaches every term at the end.
+
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
    a size limit (`U1001`, which carries only a message) without reading the message, as it

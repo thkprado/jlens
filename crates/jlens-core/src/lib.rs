@@ -508,9 +508,12 @@ fn limits(options: &Options) -> eval::Limits {
         max_depth: options.max_depth.unwrap_or(eval::DEFAULT_MAX_DEPTH),
         timeout: options.timeout,
         max_steps: options.max_steps,
+        // No string is longer than `isize::MAX` bytes: a larger limit let `&` build a joined
+        // string whose text cannot be made (0.39 #15).
         max_string_length: options
             .max_string_length
-            .unwrap_or(eval::DEFAULT_MAX_STRING_LENGTH),
+            .unwrap_or(eval::DEFAULT_MAX_STRING_LENGTH)
+            .min(isize::MAX as usize),
         max_array_length: options
             .max_array_length
             .unwrap_or(eval::DEFAULT_MAX_ARRAY_LENGTH),
@@ -640,7 +643,8 @@ pub struct Options {
     /// Stops the evaluation with `U1003` once the token is cancelled, from any thread.
     pub cancel_token: Option<CancelToken>,
     /// Maximum length, in bytes of UTF-8, of a string that the evaluation builds (default
-    /// 268,435,456: 256 MiB). Exceeding it raises `U1001`.
+    /// 268,435,456: 256 MiB), at most `isize::MAX`, the longest string Rust allocates.
+    /// Exceeding it raises `U1001`.
     pub max_string_length: Option<usize>,
     /// Maximum number of items in an array or sequence that the evaluation builds (default
     /// 16,777,216). Exceeding it raises `U1001`.

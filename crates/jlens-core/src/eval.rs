@@ -409,8 +409,8 @@ pub(crate) const DEFAULT_MAX_DEPTH: usize = 50_000;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const DEFAULT_MAX_DEPTH: usize = 500;
 
-/// The keys of an order-by's term allocated when a comparison first reaches it, 96 KB: past
-/// them, they grow with the items the comparisons reach (0.38 #31).
+/// The keys of an order-by's first term allocated when a comparison first reaches it, 96 KB:
+/// past them, they grow with the items the comparisons reach (0.38 #31).
 const KEYS_AT_ONCE: usize = 4_096;
 
 /// How many steps a timeout lets pass between two reads of the clock (ADR 0018): reading it
@@ -1169,6 +1169,16 @@ impl<'a> Evaluator<'_, 'a> {
             return Err(value::string_too_long(limit));
         }
         Ok(())
+    }
+
+    /// Fails with `U1001` when two strings of `a` and `b` bytes, joined, would exceed the size
+    /// limit, a sum past `usize::MAX` too: a limit near it lets `&` double a string until the
+    /// sum overflows (0.39 #15).
+    pub(crate) fn check_joined(&self, a: usize, b: usize) -> Result<()> {
+        match a.checked_add(b) {
+            Some(len) => self.check_string(len),
+            None => Err(value::string_too_long(self.limits.max_string_length)),
+        }
     }
 
     /// The visits of a walk over values in this evaluation, which polls its limits.
@@ -2134,17 +2144,19 @@ impl<'a> Evaluator<'_, 'a> {
         }
         let mut out = String::new();
         for part in parts {
-            let value;
-            let piece = match part {
-                TemplatePart::Text(text) => text.as_str(),
-                TemplatePart::Expr { .. } => {
-                    value = self.template_part(part, input, env)?;
-                    &*value
+            let at = |e: Error| e.at(expr.span, expr.position);
+            match part {
+                TemplatePart::Text(text) => {
+                    self.check_joined(out.len(), text.len()).map_err(at)?;
+                    out.push_str(text);
                 }
-            };
-            self.check_string(out.len() + piece.len())
-                .map_err(|e| e.at(expr.span, expr.position))?;
-            out.push_str(piece);
+                TemplatePart::Expr { .. } => {
+                    let value = self.template_part(part, input, env)?;
+                    // Checked before the text is read, which makes a joined string's text.
+                    self.check_joined(out.len(), value.len()).map_err(at)?;
+                    out.push_str(&value);
+                }
+            }
         }
         Ok(Value::string(out))
     }
@@ -2324,7 +2336,7 @@ impl<'a> Evaluator<'_, 'a> {
                 };
                 let l = side(lhs)?;
                 let r = side(rhs)?;
-                self.check_string(l.len() + r.len()).map(|()| {
+                self.check_joined(l.len(), r.len()).map(|()| {
                     let text = Text::join(l, r);
                     if text.is_joined() && !self.ropes {
                         self.watch_ropes();
@@ -2615,13 +2627,17 @@ impl<'a> Evaluator<'_, 'a> {
                 let term_keys = &mut keys[t];
                 let reached = a.max(b) + 1;
                 if term_keys.len() < reached {
-                    // At least `KEYS_AT_ONCE` slots, then doubled, up to the items: at most
-                    // twice those reached past them. Growing a few hundred made `sort + map` 2%
-                    // slower on the M1.
-                    let len = reached
-                        .max(2 * term_keys.len())
-                        .max(KEYS_AT_ONCE)
-                        .min(items.len());
+                    // Doubled, up to the items: at most twice those reached. The first term
+                    // starts at `KEYS_AT_ONCE` slots: growing a few hundred made `sort + map` 2%
+                    // slower on the M1. A later term breaks ties only, so it starts at those
+                    // reached, and the slots it adds are visits: thousands of tied terms took
+                    // 96 KB each at the first comparison, and a tie between the last items
+                    // reaches a term at the end (0.39 #15).
+                    let least = if t == 0 { KEYS_AT_ONCE } else { 0 };
+                    let len = reached.max(2 * term_keys.len()).max(least).min(items.len());
+                    if t > 0 {
+                        self.visit(len - term_keys.len())?;
+                    }
                     term_keys.resize(len, None);
                 }
                 let mut key = |ev: &mut Self, i: usize| -> Result<Value<'a>> {

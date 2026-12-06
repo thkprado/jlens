@@ -2153,14 +2153,17 @@ pub(crate) fn too_deep() -> Error {
 /// [`Value::deep_eq_within`] passes over by comparing pointers, and a walk would take once per
 /// path. So past a budget that follows
 /// the number of items hashed, the hashes of arrays and objects are remembered by address.
+///
+/// The items and fields walked are visits, counted as the walk reaches them, so that a walk
+/// within the budget stops at the evaluation's limits too (0.39 #15).
 pub(crate) struct DeepHasher {
     state: foldhash::fast::RandomState,
     /// What the walk may still visit before it starts remembering.
     budget: usize,
     /// The hash and the levels of each array or object, by address, once the budget has run out.
     known: HashMap<usize, (u64, usize), foldhash::fast::RandomState>,
-    /// The items and fields walked since [`DeepHasher::take_walked`] was last called.
-    walked: usize,
+    /// The error that stopped the walk, a limit reached while counting its visits.
+    stopped: Option<Error>,
 }
 
 /// A value's hash, and how many levels of arrays and objects it holds.
@@ -2178,32 +2181,38 @@ impl DeepHasher {
             state: foldhash::fast::RandomState::default(),
             budget: items.saturating_mul(Self::BUDGET_PER_ITEM),
             known: HashMap::default(),
-            walked: 0,
+            stopped: None,
         }
-    }
-
-    /// The items and fields of arrays and objects walked since the last call, for the caller to
-    /// count as visits.
-    pub(crate) fn take_walked(&mut self) -> usize {
-        std::mem::take(&mut self.walked)
     }
 
     /// The hash of `value`, or `None` when it holds what comparing it may fail on or not, by what
     /// it is compared with: an array or object at [`MAX_NESTING`] levels or deeper, or a level of
-    /// a source that cannot be read, which stays unread.
-    pub(crate) fn hash(&mut self, value: &Value<'_>) -> Option<u64> {
-        Some(self.value(value, 0)?.0)
+    /// a source that cannot be read, which stays unread. The items of arrays and fields of
+    /// objects walked count in `visits`, whose limits stop the walk with their error.
+    pub(crate) fn hash(
+        &mut self,
+        value: &Value<'_>,
+        visits: &mut Visits<'_>,
+    ) -> Result<Option<u64>> {
+        match self.value(value, 0, visits) {
+            Some((hash, _)) => Ok(Some(hash)),
+            None => self.stopped.take().map_or(Ok(None), Err),
+        }
     }
 
-    fn value(&mut self, value: &Value<'_>, depth: usize) -> Hashed {
+    fn value(&mut self, value: &Value<'_>, depth: usize, visits: &mut Visits<'_>) -> Hashed {
         match value {
             Value::Array(a) => {
                 let address = Rc::as_ptr(a).cast::<()>().addr();
-                self.nested(address, depth, |this| this.array(a.try_items()?, depth))
+                self.nested(address, depth, |this| {
+                    this.array(a.try_items()?, depth, visits)
+                })
             }
             Value::Object(o) => {
                 let address = Rc::as_ptr(o).cast::<()>().addr();
-                self.nested(address, depth, |this| this.object(&*o.try_borrow()?, depth))
+                self.nested(address, depth, |this| {
+                    this.object(&*o.try_borrow()?, depth, visits)
+                })
             }
             _ => {
                 let mut hasher = self.state.build_hasher();
@@ -2235,29 +2244,41 @@ impl DeepHasher {
         Some(hashed)
     }
 
-    fn array(&mut self, items: &[Value<'_>], depth: usize) -> Hashed {
+    /// Counts `walked` items or fields as visits, keeping the error of a limit they reach.
+    #[inline]
+    fn walk(&mut self, walked: usize, visits: &mut Visits<'_>) -> Option<()> {
+        match visits.add(walked) {
+            Ok(()) => Some(()),
+            Err(e) => {
+                self.stopped = Some(e);
+                None
+            }
+        }
+    }
+
+    fn array(&mut self, items: &[Value<'_>], depth: usize, visits: &mut Visits<'_>) -> Hashed {
         self.budget = self.budget.saturating_sub(items.len() + 1);
-        self.walked += items.len();
+        self.walk(items.len(), visits)?;
         let mut hasher = self.state.build_hasher();
         hasher.write_u8(7);
         hasher.write_usize(items.len());
         let mut levels = 0;
         for item in items {
-            let (hash, below) = nest(depth + 1, || self.value(item, depth + 1))?;
+            let (hash, below) = nest(depth + 1, || self.value(item, depth + 1, visits))?;
             hasher.write_u64(hash);
             levels = levels.max(below);
         }
         Some((hasher.finish(), levels + 1))
     }
 
-    fn object(&mut self, map: &Map<'_>, depth: usize) -> Hashed {
+    fn object(&mut self, map: &Map<'_>, depth: usize, visits: &mut Visits<'_>) -> Hashed {
         self.budget = self.budget.saturating_sub(map.len() + 1);
-        self.walked += map.len();
+        self.walk(map.len(), visits)?;
         // Fields are added up, which leaves out their order.
         let mut fields = 0u64;
         let mut levels = 0;
         for (key, value) in map {
-            let (hash, below) = nest(depth + 1, || self.value(value, depth + 1))?;
+            let (hash, below) = nest(depth + 1, || self.value(value, depth + 1, visits))?;
             let mut hasher = self.state.build_hasher();
             hasher.write(key.as_bytes());
             hasher.write_u64(hash);
