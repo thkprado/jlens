@@ -70,9 +70,11 @@ impl HostFunction {
     }
 
     /// A function with a [signature](crate::signature) such as `<n-n?:n>`, which arguments are
-    /// checked against before each call, as for built-in functions (`T0410`, `T0412`). The
-    /// function then receives at least one argument per parameter in the signature (`None` for
-    /// a missing optional one), and the context value where a parameter has the `-` modifier.
+    /// checked against before each call, as for built-in functions (`T0410`, `T0412`), a call
+    /// through a partial application (`$f(?, 2)`) included. The function then receives at
+    /// least one argument per parameter in the signature (`None` for a missing optional one),
+    /// and the context value, as [`HostCall::input`] gives it, where a parameter has the `-`
+    /// modifier.
     /// The arity is the number of parameters in the signature.
     ///
     /// Fails with the signature's syntax error (`S0401`, `S0402`) if it is invalid.
@@ -168,11 +170,10 @@ impl HostFunction {
         // not given to the function.
         caller.read_failure()?;
         let undefined = Value::Undefined;
-        let input = match input {
-            _ if !self.reads_input => &undefined,
-            // The input array, wrapped so that it counts as a single context value.
-            Value::Array(a) if a.has(OUTER_WRAPPER) && a.len() == 1 => &a.items()[0],
-            v => v,
+        let input = if self.reads_input {
+            context(input)
+        } else {
+            &undefined
         };
         let call = HostCall {
             input,
@@ -184,6 +185,8 @@ impl HostFunction {
         if let Some(e) = call.too_large.take() {
             return Err(too_large(e));
         }
+        // Reading the context may have failed at a level of its source.
+        caller.read_failure()?;
         Ok(result?.as_ref().map_or(Value::Undefined, Value::from_json))
     }
 }
@@ -198,6 +201,16 @@ impl fmt::Debug for HostFunction {
             .field("arity", &self.arity)
             .field("reads_input", &self.reads_input)
             .finish_non_exhaustive()
+    }
+}
+
+/// The context value a host function sees, as [`HostCall::input`] and as the argument of a `-`
+/// parameter: the input array itself where the evaluation wrapped it so that it counts as a
+/// single context value. jsonata-js passes the wrapper (`compatibility.md`).
+pub(crate) fn context<'v, 'a>(input: &'v Value<'a>) -> &'v Value<'a> {
+    match input {
+        Value::Array(a) if a.has(OUTER_WRAPPER) && a.len() == 1 => &a.items()[0],
+        v => v,
     }
 }
 
@@ -231,13 +244,22 @@ impl HostCall<'_> {
     /// need it does not pay for converting it. A value larger than the size limit of a result
     /// (`Options::max_result_size`), or nested more than 1,000 levels deep, is `None`, and the
     /// evaluation then fails with `U1001`, whatever the function returns.
+    ///
+    /// It is also `None` when a level of the input could not be read from its source while it
+    /// was converted; the call then fails with that level's error, whatever the function
+    /// returns.
     pub fn input(&self) -> Option<JsonValue> {
-        self.input
+        let json = self
+            .input
             .to_json_polled(self.limit, self.caller)
             .unwrap_or_else(|e| {
                 self.too_large.set(Some(e));
                 None
-            })
+            })?;
+        // What was read before the failure is not the value: the function gets none, and the
+        // call fails with the failure's error when the function returns.
+        self.caller.read_failure().ok()?;
+        Some(json)
     }
 
     /// A handle to call argument `index` when it is a function, such as the lambda in

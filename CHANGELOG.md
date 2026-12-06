@@ -91,6 +91,14 @@ All notable changes are recorded here. The format follows
   past a time limit of 10 ms.
 - As in jsonata-js: `$toMillis` gives `null` for a day without a month (`'2020-25'`), which it
   read as a day of January.
+- Host functions get the arguments their signature promises. A partial application checks the
+  signature and completes the arguments as a call does (`T0410`, `T0412`), where jsonata-js
+  checks none: `$twice(?, 2)(123)` gave `<fx:x>` the number `123` in place of a function. A
+  parameter with `-` takes an input array itself, as `HostCall::input` gives it, not the
+  wrapper that makes it one context value (`[[1, 2]]` for `[1, 2]`, as jsonata-js passes it).
+  `HostCall::input` gives `None` when a level of the input cannot be read from its source, not
+  the JSON read before the failure, and the call fails with that level's error. The bindings
+  for WebAssembly, Python and Java call through the same functions.
 
 ### Step counts
 

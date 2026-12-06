@@ -145,6 +145,77 @@ fn signatures_check_and_complete_the_arguments() {
     );
 }
 
+/// A `-` parameter takes the context value as `HostCall::input` gives it: an input array is
+/// the array itself, not the wrapper that makes it one context value, which jsonata-js passes
+/// (`[[1, 2]]`, compatibility.md).
+#[test]
+fn a_context_parameter_takes_an_input_array_unwrapped() {
+    let b = Bindings::new()
+        .function(
+            "same",
+            HostFunction::with_signature("<x-:x>", |args, _| Ok(args[0].clone())).unwrap(),
+        )
+        .function(
+            "items",
+            HostFunction::with_signature("<a-:x>", |args, _| Ok(args[0].clone())).unwrap(),
+        );
+    assert_eq!(
+        eval("$same()", Some(json!([1, 2])), &b),
+        Some(json!([1, 2]))
+    );
+    assert_eq!(
+        eval("$items()", Some(json!([1, 2])), &b),
+        Some(json!([1, 2]))
+    );
+    assert_eq!(eval("$same()", Some(json!([[1]])), &b), Some(json!([[1]])));
+    assert_eq!(
+        eval("a.$same()", Some(json!({"a": [1, 2]})), &b),
+        Some(json!([1, 2]))
+    );
+}
+
+/// A partial application checks a host function's signature, as a call does, so the function
+/// gets what its signature promises; jsonata-js checks none (compatibility.md).
+#[test]
+fn a_partial_application_checks_the_signature() {
+    let twice = HostFunction::with_signature("<fx:x>", |args, call| {
+        let f = call
+            .function(0)
+            .expect("a function, as the signature requires");
+        let once = f.call(&[args[1].clone()])?;
+        f.call(&[once])
+    })
+    .unwrap();
+    let first = HostFunction::with_signature("<a<n>:n>", |args, _| {
+        Ok(args[0].as_ref().map(|a| a[0].clone()))
+    })
+    .unwrap();
+    let tax = HostFunction::with_signature("<n-n?:n>", |args, _| {
+        let rate = args[1].as_ref().and_then(Value::as_f64).unwrap_or(0.25);
+        Ok(Some(json!(number(args, 0) * rate)))
+    })
+    .unwrap();
+    let b = Bindings::new()
+        .function("twice", twice)
+        .function("first", first)
+        .function("tax", tax);
+    let err = eval_with("$twice(?, 2)(123)", None, &b).unwrap_err();
+    assert_eq!(err.code(), "T0410");
+    assert_eq!(
+        eval("$twice(?, 2)(function($n) { $n * 3 })", None, &b),
+        Some(json!(18))
+    );
+    // The signature completes the arguments too: a single value in an array.
+    assert_eq!(eval("$first(?)(7)", None, &b), Some(json!(7)));
+    assert_eq!(
+        eval_with("$first(?)(['x'])", None, &b).unwrap_err().code(),
+        "T0412"
+    );
+    // An argument left out is undefined, which an optional parameter takes.
+    assert_eq!(eval("$tax(?)(100)", None, &b), Some(json!(25)));
+    assert_eq!(eval("$tax(?, 0.5)(100)", None, &b), Some(json!(50)));
+}
+
 #[test]
 fn invalid_signatures_are_rejected() {
     let err = HostFunction::with_signature("<n<s>:n>", |_, _| Ok(None)).unwrap_err();

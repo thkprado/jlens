@@ -3213,7 +3213,10 @@ impl<'a> Evaluator<'_, 'a> {
             }
             Function::Host(host) => {
                 let args = match host.signature() {
-                    Some(sig) => sig.validate(args, input, &mut self.visits())?,
+                    // A `-` parameter takes the context as `HostCall::input` gives it.
+                    Some(sig) => {
+                        sig.validate(args, crate::host::context(input), &mut self.visits())?
+                    }
                     None => args,
                 };
                 let result = self.call_host(host, &args, input, env)?;
@@ -3244,8 +3247,10 @@ impl<'a> Evaluator<'_, 'a> {
                         value
                     })
                     .collect();
-                // Like jsonata-js, which wraps the function in a lambda: no signature check and
-                // no context value.
+                // Like jsonata-js, which wraps the function in a lambda: no context value, and no
+                // signature check for a built-in function. A host function is checked, unlike
+                // jsonata-js, as it relies on its signature for what it receives
+                // (compatibility.md).
                 let result = match &**target {
                     Function::Native(native) => (native.imp)(
                         self,
@@ -3256,7 +3261,15 @@ impl<'a> Evaluator<'_, 'a> {
                             unwrapped: as_is,
                         },
                     ),
-                    Function::Host(host) => self.call_host(host, &full, &Value::Undefined, env),
+                    Function::Host(host) => {
+                        let full = match host.signature() {
+                            Some(sig) => {
+                                sig.validate(full, &Value::Undefined, &mut self.visits())?
+                            }
+                            None => full,
+                        };
+                        self.call_host(host, &full, &Value::Undefined, env)
+                    }
                     _ => Err(Error::new("T1006")),
                 }?;
                 self.check_size(result)

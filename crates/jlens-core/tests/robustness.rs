@@ -3016,6 +3016,27 @@ fn items_picked_from_a_failed_level_give_its_error() {
     }
 }
 
+/// A host function asking for a context whose level fails to read gets `None`, not the JSON
+/// read before the failure (`[]` here), and the call fails with the level's error.
+#[test]
+fn a_host_function_gets_no_context_from_a_failed_level() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let bindings = Bindings::new().function(
+        "input",
+        HostFunction::new(0, move |_, call| {
+            let input = call.input();
+            record.lock().unwrap().push(input.clone());
+            Ok(input.or(Some(json!("none"))))
+        }),
+    );
+    let input = BrokenRoot(Rc::new(Broken));
+    let expr = Expression::compile("$input()").unwrap();
+    let result = expr.evaluate_source(&input, &bindings, &Options::new());
+    assert_eq!(result.unwrap_err().code(), "U1004");
+    assert_eq!(*seen.lock().unwrap(), vec![None]);
+}
+
 /// A host function that calls a function back and catches its error can go on calling: the
 /// error gave back no depth, so a false `D1011` came at the 197th call under `max_depth(200)`
 /// (0.38 #23).
