@@ -58,7 +58,9 @@ pub use changes::{Change, EnumChange, PathChanges, UseChanges, UsesChanges};
 pub use rename::{RenameEdit, Renamed, Unsure, UnsureReason};
 pub use uses::{ListedField, Use, Uses};
 
-pub use jsonschema::{LoadReport, OpenTuple, SchemaLoader, UnreadKeyword, UnresolvedRef};
+pub use jsonschema::{
+    LoadReport, OpenTuple, SchemaLoader, Simplified, UnreadKeyword, UnresolvedRef,
+};
 pub use service::{
     CompletionItem, CompletionKind, Completions, FunctionDecl, Hover, LanguageService, ResultCheck,
     ResultType, SignatureHelp, ValueCondition, ValueRequest, value_literal,

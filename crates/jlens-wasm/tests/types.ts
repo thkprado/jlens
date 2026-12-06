@@ -26,6 +26,7 @@ import init, {
   type UnresolvedRef,
   type UnreadKeyword,
   type OpenTuple,
+  type Simplified,
   type JsonType,
   type ResultCheck,
   type ResultType,
@@ -142,7 +143,9 @@ export async function check(): Promise<void> {
   const keyword: string | undefined = unread?.keyword;
   const openTuple: OpenTuple | undefined = report.openTuples?.[0];
   const tuplePlace: string | undefined = openTuple?.place;
-  console.log(required, usesOfLimit, typesBefore, valuesAdded, located, missingDocument, keyword, tuplePlace);
+  const simplified: Simplified | undefined = report.simplified?.[0];
+  const simplifiedPlace: string | undefined = simplified?.place;
+  console.log(required, usesOfLimit, typesBefore, valuesAdded, located, missingDocument, keyword, tuplePlace, simplifiedPlace);
   const options: ServiceOptions = { schema, resultType: ["number", "string"], contextPath: "items[]" };
   const expecting = new LanguageService(options);
   // @ts-expect-error: the arguments are not positional, as they were before 0.35

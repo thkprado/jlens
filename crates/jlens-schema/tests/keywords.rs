@@ -620,3 +620,105 @@ proptest! {
         types_hold(&party(), &party_samples(), (&PARTY_TOKENS[..5], false), &text)?;
     }
 }
+
+#[test]
+fn branches_of_all_of_hold_both() {
+    // The other fields of two branches: a field either requires is required.
+    let document = json!({"type": "object", "allOf": [
+        {"additionalProperties": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}}
+        }},
+        {"additionalProperties": {"type": "object", "properties": {"id": {"minLength": 1}}}}
+    ]});
+    let (service, _) = load(&document);
+    let schema = Schema::from_json_schema(&document).unwrap();
+    let other = schema.root.other_field("k").unwrap();
+    assert!(other.fields["id"].required);
+    assert_eq!(codes(&service, "k.id"), [] as [&str; 0]);
+
+    // An object that one closes to other fields is closed, whatever the branches opened.
+    let document = json!({
+        "anyOf": [
+            {"type": "object", "properties": {"a": {"type": "string"}}},
+            {"type": "object"}
+        ],
+        "unevaluatedProperties": false
+    });
+    let (service, _) = load(&document);
+    assert_eq!(codes(&service, "a"), [] as [&str; 0]);
+    assert_eq!(codes(&service, "typo"), ["W0201"]);
+
+    // The values both list, whatever the order of the branches, or of `enum` and `const`.
+    let status = json!({"type": "string", "enum": ["open", "closed"]});
+    let open = json!({"const": "open"});
+    for document in [
+        json!({"properties": {"status": {"allOf": [status, open]}}}),
+        json!({"properties": {"status": {"allOf": [open, status]}}}),
+        json!({"properties": {"status": {"type": "string", "enum": ["open", "closed"], "const": "open"}}}),
+        json!({"properties": {"status": {"allOf": [{"$ref": "#/$defs/status"}], "const": "open"}}, "$defs": {"status": status}}),
+    ] {
+        let (service, _) = load(&document);
+        assert_eq!(
+            codes(&service, "status = 'open'"),
+            [] as [&str; 0],
+            "{document}"
+        );
+        assert_eq!(
+            codes(&service, "status = 'closed'"),
+            ["W0206"],
+            "{document}"
+        );
+    }
+    // A number is listed by its value.
+    let document = json!({"properties": {"n": {"enum": [1, 2], "const": 1.0}}});
+    let schema = Schema::from_json_schema(&document).unwrap();
+    assert_eq!(
+        schema.shape_at("n").unwrap().enumeration,
+        Some(vec![json!(1)])
+    );
+    // A declared list beside an inferred one is declared.
+    let inferred = json!({"enum": ["a", "b"], "x-jlens-enum-inferred": true});
+    let document = json!({"properties": {"s": {"allOf": [inferred, {"enum": ["a", "b"]}]}}});
+    let (service, _) = load(&document);
+    assert_eq!(codes(&service, "s = 'c'"), ["W0206"]);
+}
+
+#[test]
+fn items_false_without_a_tuple_beside() {
+    // The positions of a branch, closed by `unevaluatedItems`, read as a closed tuple.
+    let pair = json!({"type": "array", "prefixItems": [{"type": "string"}, {"type": "number"}]});
+    let direct = json!({
+        "type": "array",
+        "prefixItems": [{"type": "string"}, {"type": "number"}],
+        "items": false
+    });
+    let through = json!({"allOf": [pair], "unevaluatedItems": false});
+    let (direct, _) = load(&direct);
+    let (through, _) = load(&through);
+    for service in [&direct, &through] {
+        assert_eq!(codes(service, "$[$ = true]"), ["W0210"]);
+        assert_eq!(codes(service, "$[$ = 'a']"), [] as [&str; 0]);
+    }
+    let schema = Schema::from_json_schema(&json!({"allOf": [pair], "unevaluatedItems": false}));
+    let schema = schema.unwrap();
+    assert_eq!(schema.root.max_items, Some(2));
+    let items = schema.root.items.as_deref().unwrap();
+    assert_eq!(items.types, [JsonType::Number, JsonType::String]);
+
+    // A branch that gives the items leaves none unevaluated.
+    let every = json!({"allOf": [{"type": "array", "items": {"type": "string"}}], "unevaluatedItems": false});
+    let schema = Schema::from_json_schema(&every).unwrap();
+    assert_eq!(schema.root.max_items, None);
+
+    // `items: false` alone, or beside the positions of a branch: an empty array.
+    for document in [
+        json!({"type": "array", "items": false}),
+        json!({"allOf": [pair], "items": false}),
+    ] {
+        let schema = Schema::from_json_schema(&document).unwrap();
+        assert_eq!(schema.root.max_items, Some(0), "{document}");
+        assert!(schema.root.types.contains(&JsonType::Array));
+    }
+}

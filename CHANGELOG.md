@@ -24,6 +24,10 @@ All notable changes are recorded here. The format follows
 - `jlens_core::drop_json` and `jlens_core::audit::drop_tree` drop a JSON value and an audit
   tree without recursion. `serde_json` and the compiler drop a level at a time, by recursion: a
   result 1,000 levels deep, dropped on a thread of 128 KiB, overflows its stack.
+- A schema's load report lists under `simplified` the schemas read less closely than they are
+  written (`LoadReport::simplified`, `Simplified`; `simplified` in the JSON form of every
+  package; Java `Schema.simplified()` and `Simplified`), and the CLI and the language server
+  name them in one warning: see Fixed.
 
 ### Changed
 
@@ -45,6 +49,20 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- The schema reader copies shapes within a budget in proportion to the schema. A closed tuple
+  repeats its positions as its items, a pattern beside a branch of `allOf` takes the branch's
+  other fields, and a tuple branch of `anyOf` takes another's items at each position; nested,
+  each copied the copies inside it: a closed tuple 19 levels deep (~1 KB) took 830 ms, 25
+  levels ran out of memory. Past the budget the copies are left out, which leaves their places
+  unknown, and the report lists the schema; the review's schemas now load in 20 to 35 ms.
+  `anyOf` and `oneOf` no longer copy the fields and items of their branches.
+- The schema reader reads `allOf` as both: the other fields of two branches are merged as both
+  (a field either requires is required), an object that `additionalProperties: false` or
+  `unevaluatedProperties: false` closes stays closed beside branches that opened it (`typo`
+  went unwarned), and an `enum` or a `const` keeps only the values the others list too, in
+  any order (`W0206` depended on the order of the branches). `items: false` with no
+  `prefixItems` beside it makes the array empty, and `unevaluatedItems: false` closes the
+  positions of a branch as a tuple; both were ignored.
 - The release workflow drafts the GitHub release only once every archive is built and, on a
   tag, the libraries are published: a build cancelled because no runner took it is no failure,
   and 0.38.0's first attempt drafted a release without that archive, before any library was

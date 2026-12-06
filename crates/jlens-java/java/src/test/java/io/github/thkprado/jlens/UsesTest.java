@@ -246,6 +246,11 @@ class UsesTest {
             openTuples.add(Map.of("place", tuple.place()));
         }
         if (!openTuples.isEmpty()) report.put("openTuples", openTuples);
+        List<Object> simplified = new ArrayList<>();
+        for (Simplified schemaRead : schema.simplified()) {
+            simplified.add(Map.of("place", schemaRead.place()));
+        }
+        if (!simplified.isEmpty()) report.put("simplified", simplified);
         return report;
     }
 

@@ -47,6 +47,7 @@ public final class Schema implements AutoCloseable {
     private final List<UnresolvedRef> unresolved;
     private final List<UnreadKeyword> unread;
     private final List<OpenTuple> openTuples;
+    private final List<Simplified> simplified;
     private volatile boolean closed;
 
     private Schema(long handle) {
@@ -57,6 +58,7 @@ public final class Schema implements AutoCloseable {
             this.unresolved = report(report, "unresolved", UnresolvedRef::of);
             this.unread = report(report, "unread", UnreadKeyword::of);
             this.openTuples = report(report, "openTuples", OpenTuple::of);
+            this.simplified = report(report, "simplified", Simplified::of);
         } catch (RuntimeException | Error e) {
             cleanable.clean();
             throw e;
@@ -169,6 +171,22 @@ public final class Schema implements AutoCloseable {
      */
     public List<OpenTuple> openTuples() {
         return openTuples;
+    }
+
+    /**
+     * The schemas that the load read less closely than they are written, in the order it
+     * finished them. Their shapes repeat a part of their own (the positions of a closed tuple as
+     * its items, the other fields of a branch of {@code allOf} beside each pattern), and the
+     * copies of those parts would pass the load's budget, which is in proportion to the
+     * schema: a schema of a few hundred bytes, nested, would otherwise copy millions. The copies
+     * are left out, and the places they stood for are unknown: nothing is warned there.
+     *
+     * <p>The list is read when the schema is made: it is there after the schema is closed.
+     *
+     * @return the schemas, which cannot be changed; empty when every one was read whole
+     */
+    public List<Simplified> simplified() {
+        return simplified;
     }
 
     /**

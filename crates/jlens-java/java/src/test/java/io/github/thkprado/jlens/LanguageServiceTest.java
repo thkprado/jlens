@@ -1,6 +1,7 @@
 package io.github.thkprado.jlens;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -260,6 +261,21 @@ class LanguageServiceTest {
             assertThrows(UnsupportedOperationException.class, () -> open.openTuples().clear());
         }
         assertThrows(NullPointerException.class, () -> new OpenTuple(null));
+
+        // A closed tuple nested 25 deep repeats its positions as its items at each level: past
+        // the load's budget, the copies are left out, and the schemas listed.
+        String nested = "{\"type\": \"string\"}";
+        for (int level = 0; level < 25; level++) {
+            nested = "{\"type\": \"array\", \"prefixItems\": [" + nested + "], \"items\": false}";
+        }
+        try (Schema deep = Schema.fromJson(nested)) {
+            assertFalse(deep.simplified().isEmpty());
+            assertThrows(UnsupportedOperationException.class, () -> deep.simplified().clear());
+        }
+        try (Schema shallow = Schema.fromJson(tuples)) {
+            assertEquals(List.of(), shallow.simplified());
+        }
+        assertThrows(NullPointerException.class, () -> new Simplified(null));
 
         JlensException notJson = assertThrows(JlensException.class,
                 () -> Schema.loader().document("a.json", "{\"type\": ").load("{}"));

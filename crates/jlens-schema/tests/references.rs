@@ -442,6 +442,60 @@ fn a_load_bounded_by_the_size_of_its_schema() {
     }
 }
 
+/// Three schemas whose shapes repeat a part at each level, without any `$ref`, `levels` deep:
+/// a closed tuple, whose items are its positions again; patterns beside the other fields of a
+/// branch of `allOf`, which they take as well; and a tuple that is one branch of `anyOf`, whose
+/// positions take the items of another.
+fn repeating(levels: usize) -> [Value; 3] {
+    let leaf = json!({"type": "string"});
+    let (mut tuple, mut patterns, mut either) = (leaf.clone(), leaf.clone(), leaf);
+    for _ in 0..levels {
+        tuple = json!({"type": "array", "prefixItems": [tuple], "items": false});
+        let object = json!({"type": "object"});
+        patterns = json!({
+            "type": "object",
+            "patternProperties": {"^a": object, "^b": object, "^c": object, "^d": object},
+            "allOf": [{"additionalProperties": patterns}]
+        });
+        let text = json!({"type": "string"});
+        either = json!({"anyOf": [
+            {"type": "array", "prefixItems": [text, text, text, text, text]},
+            {"type": "array", "items": either}
+        ]});
+    }
+    [tuple, patterns, either]
+}
+
+#[test]
+fn shapes_that_repeat_their_parts_within_the_budget() {
+    // A few levels are read whole.
+    let [tuple, patterns, either] = repeating(4);
+    for document in [&tuple, &patterns, &either] {
+        let (_, report) = SchemaLoader::new().load(document).unwrap();
+        assert!(report.simplified.is_empty(), "{document}: {report:?}");
+    }
+    let tuple = Schema::from_json_schema(&tuple).unwrap();
+    let service = LanguageService::new(Some(tuple));
+    assert_eq!(codes(&service, "$[0][0][0][0] = 'a'"), [] as [&str; 0]);
+    assert_eq!(codes(&service, "$[0][0][0][0] = 1"), ["W0210"]);
+
+    // Many levels load in a moment: past the load's budget, the copies a schema repeats are
+    // left out, which leaves their places unknown, and the report tells where.
+    // (31 levels are 62 deep, below the reader's 64.)
+    for levels in [25, 31] {
+        for document in repeating(levels) {
+            let started = std::time::Instant::now();
+            let (schema, report) = SchemaLoader::new().load(&document).unwrap();
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_millis() < 2_000, "{levels}: {elapsed:?}");
+            assert!(!report.simplified.is_empty(), "{levels}");
+            assert!(!report.is_empty());
+            // Written back, it reads again.
+            Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+        }
+    }
+}
+
 /// A target inside another, each read by one `$ref` alone, doubles as well.
 #[test]
 fn targets_inside_each_other() {

@@ -617,7 +617,8 @@ const report = schemaReport(order, sources);
 //                  document: "https://example.com/schemas/carrier.json" }] }
 // {} when every $ref was followed; `unread` lists the keywords not read, as
 // [{ place: "#/properties/code", keyword: "type" }] for a type that names no JSON type,
-// and `openTuples` the tuples that any item may follow, as [{ place: "#/properties/point" }]
+// and `openTuples` the tuples that any item may follow, as [{ place: "#/properties/point" }];
+// `simplified` the schemas whose repeated parts passed the load's budget, left out
 ```
 
 A `$ref` that is not followed does not fail the service: its place is unknown, and nothing is
@@ -627,6 +628,9 @@ service again. A keyword the load does not read leaves its place unknown too, an
 lists it (the [schema guide](schema.md#the-keywords-jlens-reads) lists the keywords). A tuple
 that says nothing of the items after it is read, and `openTuples` lists it: its items are
 checked only at a literal index inside it, which may be less than the schema's author meant.
+A schema whose nested parts repeat past the load's budget is read with those copies left out,
+and `simplified` lists it (the [schema guide](schema.md#the-keywords-jlens-reads) says which
+shapes).
 The documents serve the schemas of the variables too; `uri` is that of the
 input's schema alone. Both throw a `TypeError` for sources that are not in this form.
 

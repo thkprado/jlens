@@ -199,24 +199,44 @@ pub fn notes(what: &str, report: &LoadReport) -> Vec<String> {
         ));
     }
     // One line for them all: a schema may be full of tuples that are open on purpose.
-    if let Some(first) = report.open_tuples.first() {
-        /// The places one line names.
-        const NAMED: usize = 3;
-        let count = report.open_tuples.len();
-        let mut places = first.place.clone();
-        for tuple in report.open_tuples.iter().take(NAMED).skip(1) {
-            places.push_str(", ");
-            places.push_str(&tuple.place);
-        }
-        if count > NAMED {
-            places.push_str(&format!(" and {} more", count - NAMED));
-        }
+    let tuples: Vec<&str> = report
+        .open_tuples
+        .iter()
+        .map(|t| t.place.as_str())
+        .collect();
+    if let Some(places) = some_places(&tuples) {
         notes.push(format!(
-            "{what}: {count} tuple(s) say nothing of the items after them, at {places}: their \
-             items are checked only at a literal index inside the tuple"
+            "{what}: {} tuple(s) say nothing of the items after them, at {places}: their \
+             items are checked only at a literal index inside the tuple",
+            tuples.len()
+        ));
+    }
+    // One line too: the schemas under one that repeats its parts are many.
+    let simplified: Vec<&str> = report.simplified.iter().map(|s| s.place.as_str()).collect();
+    if let Some(places) = some_places(&simplified) {
+        notes.push(format!(
+            "{what}: {} schema(s) repeat their parts past the load's budget, at {places}: \
+             the copies are left out, and nothing is checked where they stood",
+            simplified.len()
         ));
     }
     notes
+}
+
+/// The first few of `places`, and how many more there are; `None` when there is none.
+fn some_places(places: &[&str]) -> Option<String> {
+    /// The places one line names.
+    const NAMED: usize = 3;
+    let (first, others) = places.split_first()?;
+    let mut text = (*first).to_owned();
+    for place in others.iter().take(NAMED - 1) {
+        text.push_str(", ");
+        text.push_str(place);
+    }
+    if places.len() > NAMED {
+        text.push_str(&format!(" and {} more", places.len() - NAMED));
+    }
+    Some(text)
 }
 
 impl Settings {
@@ -450,6 +470,23 @@ mod tests {
         assert!(
             many[0].contains("at #/properties/p0, #/properties/p1, #/properties/p2 and 2 more:"),
             "{many:?}"
+        );
+    }
+
+    #[test]
+    fn simplified_schemas_share_one_note() {
+        // A closed tuple nested 25 deep repeats its positions past the load's budget.
+        let mut nested = json!({"type": "string"});
+        for _ in 0..25 {
+            nested = json!({"type": "array", "prefixItems": [nested], "items": false});
+        }
+        let (_, report) = SchemaLoader::new().load(&nested).unwrap();
+        let notes = notes("schema s.json", &report);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("repeat their parts past the load's budget, at #/prefixItems/0"));
+        assert!(
+            notes[0].contains(" more: the copies are left out"),
+            "{notes:?}"
         );
     }
 

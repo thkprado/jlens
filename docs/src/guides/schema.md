@@ -93,8 +93,9 @@ document that is not a schema, or one nested more than 64 levels deep, fails to 
 
 Every package that reads a schema takes its documents and gives the report, in the same JSON
 form (`{"unresolved": [{"place", "reference", "uri", "document"}], "unread": [{"place",
-"keyword"}], "openTuples": [{"place"}]}`, `{}` when every `$ref` was followed, every keyword
-read and no tuple open; `unread` and `openTuples` are described
+"keyword"}], "openTuples": [{"place"}], "simplified": [{"place"}]}`, `{}` when every `$ref` was
+followed, every keyword read, no tuple open and every schema read whole; `unread`, `openTuples`
+and `simplified` are described
 [below](#the-keywords-jlens-reads)):
 
 | Where | The documents | The report |
@@ -223,6 +224,16 @@ and the CLI and the language server name them in one warning. `"items": false` a
 `prefixItems`, `"additionalItems": false` in draft-07, or `maxItems` closes the tuple; `true`
 in place of `false` says that it is open on purpose, and it is no longer listed. Nor is a tuple
 whose schema knows its items by a `$ref` or a branch of `allOf`.
+
+A few shapes repeat a part of their own: a closed tuple has its positions again as its items, a
+pattern beside a branch of `allOf` takes that branch's other fields too, and a tuple that is a
+branch of `anyOf` takes the items of another at each position. Nested, each repeats the copies
+inside it, so a schema of a few hundred bytes would copy millions of shapes. A load copies no
+more than its budget allows, which is in proportion to its documents, as for the targets of
+`$ref`s; past it, the copies are left out, and the places they stood for are unknown, so that
+nothing is warned there. The report lists the schemas read this way under `simplified`, each
+with its `place`, and the CLI and the language server name them in one warning. A schema that
+is not nested this way never comes near the budget.
 
 Left out, a narrowing keyword can still leave the typing less sure than the schema is: with
 `not: {"type": "null"}`, a field may still be `null` to it, and a field that `then` requires

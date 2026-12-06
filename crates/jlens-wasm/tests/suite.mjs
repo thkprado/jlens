@@ -1235,6 +1235,11 @@ export const cases = [
       openTuples: [{ place: "#/properties/point" }, { place: "#/properties/old" }],
     }, "open tuples");
     equal(codes(new j.LanguageService({ schema: tuples }), "[point[0] > 'a', point[1] > 'a']"), ["W0208"], "checked inside the tuple");
+    // A closed tuple nested 25 deep repeats its positions past the load's budget: the copies are left out, and told.
+    let nested = { type: "string" };
+    for (let level = 0; level < 25; level++) nested = { type: "array", prefixItems: [nested], items: false };
+    const simplified = j.schemaReport(nested).simplified;
+    ok(simplified.length > 0 && simplified.at(-1).place === "#", "simplified, the outer schema last");
     equal(j.schemaReport(person, null), {});
     equal(j.schemaReport(person, { uri: null, documents: null }), {});
     for (const bad of [[], 1, { url: "a" }, { uri: 1 }, { documents: [] }]) {

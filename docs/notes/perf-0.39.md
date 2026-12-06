@@ -168,3 +168,22 @@ drops of JSON values and audit trees without recursion; making `explain`'s text 
 in wasm32, where `grow` does nothing, saved 856 of them, not worth a path of its own. The growth is
 the plan's code, not a new dependency, and #21-#28 fix more of the same kind: the budget is now
 760 KiB, the headroom the raises of 0.34, 0.36 and 0.38 left.
+
+## #21: the schema reader within a budget
+
+The review's three schemas that repeat a part at each level now load in 20 to 33 ms on the
+Ryzen, release build (`shapes_that_repeat_their_parts_within_the_budget`, 25 and 31 levels),
+where a closed tuple 19 levels deep took 830 ms and 25 levels ran out of memory. A copy now
+walks its shape first, to count it against the budget, and `anyOf` no longer clones the fields
+and items of its branches, which `merge` then threw away. Loads of real schemas, before and
+after (best of 5 rounds, each 5 to 5,000 loads):
+
+| Schema | Size | Before | After |
+|---|---|---|---|
+| `fixtures/cli/order.schema.json` | 2.4 KB | 22.7 µs | 23.1 µs |
+| `lifecycle-diagnostics.schema.json`, bundled with VS Code 1.148 | 16 KB | 279 µs | 212 µs |
+| `session-events.schema.json`, the same (223 `anyOf`) | 1.2 MB | 24.7 ms | 17.6 ms |
+| `api.schema.json`, the same | 3.3 MB | 6.07 ms | 6.09 ms |
+
+The four write back to the same JSON Schema before and after, and none is reported. The gzipped
+`.wasm` is 740,544 bytes, 260 more than #20's.

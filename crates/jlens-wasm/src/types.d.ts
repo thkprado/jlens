@@ -408,6 +408,20 @@ export interface LoadReport {
    * read: the list tells where a schema may say less than its author meant.
    */
   openTuples?: OpenTuple[];
+  /**
+   * The schemas read less closely than they are written, in the order the load finished them;
+   * absent when every one was read whole. Their shapes repeat a part of their own (the positions
+   * of a closed tuple as its items, the other fields of a branch of `allOf` beside each
+   * pattern), and the copies of those parts would pass the load's budget, which is in
+   * proportion to the schema: they are left out, and nothing is warned where they stood.
+   */
+  simplified?: Simplified[];
+}
+
+/** A schema that a load read less closely than it is written. */
+export interface Simplified {
+  /** Where the schema is, as `UnresolvedRef.place` gives it. */
+  place: string;
 }
 
 /**

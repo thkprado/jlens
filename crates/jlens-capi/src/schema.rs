@@ -120,7 +120,9 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
 /// `unread` lists the keywords that were not read, each with `place` (the schema that has it)
 /// and `keyword` (`$dynamicRef`, `$recursiveRef`, or a `type` that names no JSON type); and
 /// whose `openTuples` lists the tuples that were read and say nothing of the items after them,
-/// each with `place`. `{}` when everything was read and no tuple is open.
+/// each with `place`; and whose `simplified` lists the schemas read less closely than they are
+/// written, as copies of their repeated parts passed the load's budget, each with `place`. `{}`
+/// when everything was read whole and no tuple is open.
 pub fn schema_report(schema: u64) -> u64 {
     reply(report_text(schema))
 }
