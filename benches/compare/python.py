@@ -196,6 +196,12 @@ def _normalize(value):
     return value
 
 
+def _same(a, b):
+    """Whether two normalized results are the same JSON: `==` alone takes `True` for `1` and
+    `False` for `0`, which JSON tells apart. The order of an object's keys does not count."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
 # --- speed -----------------------------------------------------------------------------------
 
 
@@ -256,7 +262,7 @@ def speed_child(name, max_steps=None):
             entry["result"] = _normalize(run())
             entry["evaluate"] = _measure(run)
             if document is not None:
-                assert _normalize(run_document()) == entry["result"]
+                assert _same(_normalize(run_document()), entry["result"])
                 entry["document"] = _measure(run_document)
         except Exception as error:  # noqa: BLE001 - reported in the table
             entry["error"] = f"{type(error).__name__}: {str(error)[:100]}"
@@ -315,7 +321,7 @@ def speed(pythons, max_steps=None):
             entry = runs[name]["cases"][case]
             if "error" in entry:
                 cells.append(f"fails: {entry['error']}")
-            elif reference and entry["result"] != expected:
+            elif reference and not _same(entry["result"], expected):
                 cells.append(f"differs: {json.dumps(entry['result'])[:60]}")
             else:
                 cells.append(_fmt(entry[key]))
@@ -328,7 +334,7 @@ def _ab_row(case, key, a, b):
     failed = next((entry["error"] for entry in entries if "error" in entry), None)
     if failed is not None:
         return f"fails: {failed}"
-    if any(entry["result"] != entries[0]["result"] for entry in entries):
+    if any(not _same(entry["result"], entries[0]["result"]) for entry in entries):
         return "differs"
     times_a, times_b = ([run["cases"][case][key] for run in runs] for runs in (a, b))
     median_a, median_b = statistics.median(times_a), statistics.median(times_b)

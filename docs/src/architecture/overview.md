@@ -21,11 +21,18 @@ input JSON ──► Value / Document ──────────────
 
 | Crate | Contents | Depends on |
 |---|---|---|
-| `jlens-core` | Lexer, parser, syntax tree, evaluator, function library, errors, audit subsystem | serde_json, indexmap, jlens-regress (a fork of regress), ryu-js |
-| `jlens-schema` | Structural metadata (`Schema`), inference, JSON Schema import and export, static typing of expressions, the language service | jlens-core |
-| `jlens-cli` | The `jlens` command: `eval`, `check`, `functions`, `schema`, `ast` | jlens-core, jlens-schema, clap |
+| `jlens-regress` | The regular expression engine: a fork of `regress` whose searches can be interrupted ([ADR 0009](../adr/0009-bounded-regex.md)) | hashbrown, memchr |
+| `jlens-core` | Lexer, parser, syntax tree, evaluator, function library, errors, audit subsystem | serde_json, indexmap, jlens-regress, ryu-js |
+| `jlens-schema` | Structural metadata (`Schema`), inference, JSON Schema import and export, static typing of expressions, the language service, the fields an expression uses | jlens-core |
+| `jlens-lsp` | The language server over `LanguageService` | jlens-core, jlens-schema, lsp-server |
+| `jlens-cli` | The `jlens` command: `eval`, `check`, `reads`, `test`, `functions`, `errors`, `schema`, `ast`, `lsp` | jlens-core, jlens-schema, jlens-lsp, clap |
 | `jlens-wasm` | WebAssembly bindings: `Expression`, `Document`, `LanguageService`, … with TypeScript declarations | jlens-core, jlens-schema, wasm-bindgen |
-| `xtask` | Repository automation: conformance, generated docs, doc checks, the Wasm package | jlens-core |
+| `jlens-python` | The Python package `jlens` | jlens-core, PyO3 |
+| `jlens-capi` | The C API under the Java package, not published | jlens-core, jlens-schema |
+| `xtask` | Repository automation: conformance, generated docs, doc checks, the differential tests, the Wasm package | jlens-core |
+
+The Java package, in `crates/jlens-java`, is a Maven project over `jlens-capi`, outside the Cargo
+workspace.
 
 The core crate has no dependency on the others. Everything a tool needs from the language is
 public there:

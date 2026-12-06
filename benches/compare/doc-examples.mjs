@@ -52,16 +52,21 @@ for (const page of pages.sort()) {
     const split = body.findIndex((l) => l.startsWith("=>"));
     const expression = body.slice(0, split).join("\n");
     const expected = body.slice(split).join("\n").slice(2).trim();
+    // A result, or the error thrown: its code, or its message when it has none (a JavaScript
+    // error such as a `TypeError`), which no documented result matches.
     let actual;
+    let error;
     try {
       actual = await jsonata(expression).evaluate(input, bindings);
     } catch (err) {
-      actual = { error: err.code };
+      error = err?.code ?? `no code: ${err?.message ?? err}`;
+      actual = { error };
     }
     let ok;
-    if (expected === "*") ok = !actual?.error;
+    if (expected === "*") ok = error === undefined;
+    else if (expected.startsWith("error ")) ok = error === expected.slice(6).trim();
+    else if (error !== undefined) ok = false;
     else if (expected === "undefined") ok = actual === undefined;
-    else if (expected.startsWith("error ")) ok = actual?.error === expected.slice(6).trim();
     else ok = JSON.stringify(actual) === JSON.stringify(JSON.parse(expected));
     checked++;
     if (!ok) {

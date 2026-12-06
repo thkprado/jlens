@@ -1,13 +1,17 @@
 # Schema inference and the language service
 
-The `jlens-schema` crate has four modules:
+The `jlens-schema` crate has these modules:
 
 | Module | Role |
 |---|---|
 | `shape.rs` | The `Shape` model, incremental inference, overrides |
 | `jsonschema.rs` | Conversion to and from JSON Schema 2020-12 |
+| `uri.rs` | URI references, as a JSON Schema's `$id` and `$ref` need them |
 | `typing.rs` | Static typing of expressions against shapes |
 | `service.rs` | Completion, diagnostics, hover and signature help |
+| `uses.rs` | What an expression uses of its schema |
+| `changes.rs` | What changed for an expression between two schemas |
+| `rename.rs` | Fields renamed in an expression |
 
 ## Inference
 

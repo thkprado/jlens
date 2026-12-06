@@ -6,7 +6,7 @@
 //! and writes its outcomes next to them; the divergences are written to
 //! `target/differential/divergences.json`.
 //!
-//! Twelve kinds of disagreement are not divergences, and are counted apart (see "Differential
+//! Thirteen kinds of disagreement are not divergences, and are counted apart (see "Differential
 //! testing" in `docs/src/architecture/conformance.md`): a JavaScript exception inside jsonata-js,
 //! which has no error code to compare; a case jsonata-js never finished; a result whose only
 //! difference is where JavaScript puts the integer keys of an object; a jsonata-js result
@@ -20,7 +20,8 @@
 //! wildcard that gives jsonata-js's internal flag `sequence` as a `true` item; an expression
 //! that may meet one of the jsonata-js quirks that jlens dropped; a number that overflows to
 //! infinity, where jlens fails and jsonata-js goes on, or that `$round` shifts to infinity and
-//! back to NaN, where jlens keeps it; and a large number whose digits jlens writes exactly.
+//! back to NaN, where jlens keeps it; a large number whose digits jlens writes exactly; and a
+//! time zone that is not a number, where jlens fails and jsonata-js writes "NaN".
 
 use std::fs;
 use std::process::Command;

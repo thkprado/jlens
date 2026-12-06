@@ -113,7 +113,7 @@ With Eglot (built into Emacs 29):
 
 ```elisp
 (define-derived-mode jsonata-mode prog-mode "JSONata")
-(add-to-list 'auto-mode-alist '("\.jsonata\'" . jsonata-mode))
+(add-to-list 'auto-mode-alist '("\\.jsonata\\'" . jsonata-mode))
 (with-eval-after-load 'eglot
   (add-to-list 'eglot-server-programs '(jsonata-mode "jlens" "lsp")))
 ```

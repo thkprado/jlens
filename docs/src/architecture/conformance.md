@@ -220,9 +220,11 @@ counts them apart:
   position (`#$j`) bound right after an order-by that follows a step binding `@`, `#` or an
   ancestor, which jsonata-js leaves unbound, or a left side of `??` or `?:` that binds a name it reads, which jsonata-js evaluates twice
   (`$count($x := [$x, 1]) ?: 0`).
-- **Overflow to infinity**: jlens failed with `D1001`, which it raises only where a number
+- **Number out of range**: jlens failed with `D1001`, which it raises only where a number
   overflows to infinity (`1 / 0`). jsonata-js passes the infinity on, to its result or to an
-  operator that fails later.
+  operator that fails later. Or `$round` to a precision whose shift overflows
+  (`$round(3, 1e3)`): jsonata-js gives NaN, which JSON writes as `null`, and jlens the number
+  unchanged.
 - **Exact digits of `$formatBase`**: from 2^53, in a radix that is not a power of two, where
   jsonata-js writes zeros for the digits below the number's precision.
 - **Time zone not a number**: jlens failed with `D3150`, where `$fromMillis` or `$now` is given a
