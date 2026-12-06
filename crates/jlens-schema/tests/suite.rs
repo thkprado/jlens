@@ -34,6 +34,10 @@ const EXPECTED: &[(&str, &str)] = &[
     // of `and`, false for that document, keeps it from running ("will not evaluate rhs (which
     // would error)", says the case).
     ("$type(data) = 'number' and data > 10", "W0208"),
+    // `$contains` fails on an array with `T0410` when it runs, as in jsonata-js; `and` and `or`
+    // keep it from running (the cases check that the right side is not evaluated).
+    ("false and $contains([''], '')", "W0205"),
+    ("true or $contains([''], '')", "W0205"),
 ];
 
 /// What the typing says of the result of `case` that its result contradicts, or `None`.

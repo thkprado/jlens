@@ -82,7 +82,9 @@ A type also tells a sequence from an array. `Ty::sequence` is the span of the op
 make the value several values gathered in an array: a step that runs over several items (after
 a step that gave arrays, but for one whose filters are all numbers, `items[0]`), a filter that
 may keep several, `$filter`, `$keys`. `Ty::form` tells whether the value is the shapes
-themselves or an array of them (an array constructor, `$sort`, `$append`, `$split`), or either.
+themselves or an array of them (an array constructor, `$sort` of the items of its argument,
+`$append` of the items of each, one level, `$split`), or either. `$filter` keeps the shapes of
+its argument, a sequence whose arrays it flattens one level, as a step's do.
 Paths read the items of both. A filter's result is the items of its value, one level down (not
 every level, as a step's context is). A literal index takes one item, and an index after it
 an item of that item (`rows[0][1]`); of a tuple it takes the item at its position
@@ -144,8 +146,12 @@ machinery as `$map(items, function($i){ $i.`.
   (`Ty::literal`), schema fields have theirs, and anything else is unknown. `Ty::symbols` turns
   a fully known type into signature symbols, keeping the items of arrays apart, and the
   signature is matched as jsonata-js matches it (greedy, with backtracking), except that an
-  argument whose type is unknown matches any parameter. A path may yield a single item of an
-  array, so an array also matches what its items match. When no match exists, `W0205` names the
+  argument whose type is unknown matches any parameter. A sequence of one value is that value,
+  so a sequence matches what its values match, the items of the arrays it flattens included; an
+  array is passed whole, even of one item, and matches only what takes an array (as jsonata-js,
+  `$uppercase(["a"])` fails with `T0410`). An array whose items the schema does not tell
+  (`{"type": "array"}`) is still an array: its items match any subtype (`Symbols::open`). When
+  no match exists, `W0205` names the
   argument jsonata-js would report in `T0410` or `T0412`. Undefined is left out: a field that is
   absent passes any signature, but one that is present cannot.
 - When variables are declared, the declarations are taken to be complete, and references to
@@ -164,7 +170,8 @@ machinery as `$map(items, function($i){ $i.`.
   `>`, `>=` and arithmetic) carry both sides' nodes and types. A side whose present types, an
   array's replaced by its items, include none the operator takes gets `W0207` (no order) or
   `W0209` (not a number), the operand of a negation `W0211`, and two orderable sides with no type in common get `W0208`. A type that
-  is not fully known, or holds arrays of arrays, is not checked. The suite test runs these over
+  is not fully known, holds arrays of arrays, or arrays whose items are not told, is not
+  checked. The suite test runs these over
   the official suite, which has one expected warning: a comparison guarded by `$type`, which
   the typing does not read.
 - An operand that may be several values gets `W0215`: its type is a sequence (`Ty::sequence`,

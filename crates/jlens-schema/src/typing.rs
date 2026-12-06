@@ -191,15 +191,6 @@ impl<'s> Ty<'s> {
         self
     }
 
-    /// The items a filter or `$filter` selects from this value, a sequence of them where `cause`
-    /// may select several.
-    fn selected(&self, cause: Option<Span>) -> Self {
-        let mut out = self.items();
-        out.undefined = self.undefined;
-        out.sequence = cause;
-        out
-    }
-
     /// The items of this value, one level down, as a filter reads them: those of an array, a
     /// value that is not an array as it is. [`Ty::elements`] goes down every level, as a path
     /// step does.
@@ -430,15 +421,25 @@ impl<'s> Ty<'s> {
             for &t in &shape.types {
                 add(&mut shapes.values, symbol(t));
                 if t == JsonType::Array {
-                    let (items, unknown) = members_of(shape.shape.items.as_deref()?, shape.defs);
+                    let Some(items) = shape.shape.items.as_deref() else {
+                        shapes.open = true;
+                        continue;
+                    };
+                    let (items, unknown) = members_of(items, shape.defs);
                     if unknown || items.iter().any(|i| i.types.is_empty()) {
-                        return None;
+                        shapes.open = true;
+                        continue;
                     }
                     for &i in items.iter().flat_map(|i| &i.types) {
                         add(&mut shapes.items, symbol(i));
                     }
                 }
             }
+        }
+        // Items not known are values not known where the value is an array of the shapes or a
+        // sequence of them, which gives their items as values.
+        if shapes.open && (self.form != Form::Value || self.sequence.is_some()) {
+            return None;
         }
         // An array of the shapes, or a sequence of their values, is an array whose items are
         // those values.
@@ -447,10 +448,12 @@ impl<'s> Ty<'s> {
             Form::Array => Symbols {
                 values: String::new(),
                 items: shapes.values.clone(),
+                open: false,
             },
             Form::Either => Symbols {
                 values: shapes.values.clone(),
                 items: shapes.values.clone(),
+                open: false,
             },
         };
         if self.form != Form::Value {
@@ -466,6 +469,8 @@ impl<'s> Ty<'s> {
             let values = shapes.values.chars().filter(|c| *c != 'a');
             for c in values.chain(shapes.items.chars()).collect::<Vec<_>>() {
                 add(&mut out.items, c);
+                // A sequence of one value is that value: an item of an array it flattened too.
+                add(&mut out.values, c);
             }
         }
         Some(out)
@@ -530,6 +535,9 @@ pub(crate) struct Symbols {
     pub values: String,
     /// The types of the items of its arrays.
     pub items: String,
+    /// An array whose items are not known (`{"type": "array"}`): `items` may lack some. Only a
+    /// value that is the shapes themselves, not an array or a sequence of them, has it.
+    pub open: bool,
 }
 
 /// Variables in scope, innermost last.
@@ -1255,11 +1263,16 @@ impl<'s> Walker<'s, '_> {
         };
         let first = || types.first().cloned().unwrap_or_else(Ty::unknown);
         let mut ty = match name {
-            // An array, even of one value: `$sort(5)` is `[5]`.
-            "sort" | "reverse" | "shuffle" => first().into_array(),
-            // The items kept, a sequence of them.
-            "filter" => first().selected(Some(span)),
-            "single" => first().selected(None),
+            // An array of the items, even of one value: `$sort(5)` is `[5]`.
+            "sort" | "reverse" | "shuffle" => first().items().into_array(),
+            // The items kept, a sequence of them: the shapes stay those of the argument, whose
+            // arrays the sequence flattens one level, as a path's do.
+            "filter" => {
+                let mut kept = first();
+                kept.sequence = Some(span);
+                kept
+            }
+            "single" => first().items(),
             "append" => {
                 // An array, undefined only where both arguments are; one argument alone, as it
                 // is, where the other is undefined.
@@ -1269,7 +1282,8 @@ impl<'s> Walker<'s, '_> {
                 let undefined = a.undefined.filter(|_| b.undefined.is_some());
                 let alone =
                     a.undefined.is_some() || b.undefined.is_some() || a.partial || b.partial;
-                let mut ty = a.elements().union(b.elements()).into_array();
+                // Each argument adds its items, one level: an array of arrays adds its arrays.
+                let mut ty = a.items().union(b.items()).into_array();
                 if alone {
                     ty.form = Form::Either;
                 }

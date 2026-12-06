@@ -257,11 +257,13 @@ fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
 }
 
 /// The items of a value that may have any of `shapes`; `None` when none is an array of known
-/// items.
+/// items. An array whose items are not known beside one whose items are makes them unknown.
 fn items_of<'a>(shapes: &[Sh<'a>]) -> Option<Place<'a>> {
     let mut found: Option<Place<'a>> = None;
+    let mut open = false;
     for shape in shapes {
         let Some(items) = shape.shape.items.as_deref() else {
+            open |= shape.types.contains(&JsonType::Array);
             continue;
         };
         let place = found.get_or_insert_with(|| Place {
@@ -280,6 +282,9 @@ fn items_of<'a>(shapes: &[Sh<'a>]) -> Option<Place<'a>> {
         {
             place.shapes = None;
         }
+    }
+    if open && let Some(place) = &mut found {
+        place.shapes = None;
     }
     found
 }
@@ -1078,5 +1083,28 @@ mod tests {
         assert!(schema.shape_at("[].a").is_some());
         assert_eq!(serde_json::from_value::<Uses>(json).unwrap(), uses);
         assert!(serde_json::from_value::<Uses>(json!({"inputs": {}})).is_err());
+    }
+
+    #[test]
+    fn an_array_of_unknown_items_beside_a_recursive_one_leaves_the_items_unknown() {
+        let schema = Schema::from_json_schema(&json!({
+            "type": "object",
+            "$defs": {"list": {"type": "array", "items": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}, "next": {"$ref": "#/$defs/list"}}
+            }}},
+            "properties": {
+                "arr": {"anyOf": [{"$ref": "#/$defs/list"}, {"type": "array"}]},
+                "known": {"$ref": "#/$defs/list"}
+            }
+        }))
+        .unwrap();
+        let service = LanguageService::new(Some(schema));
+        let input = &uses(&service, "arr.a")["input"];
+        assert_eq!(input["arr[]"], json!({"unknown": true}));
+        assert_eq!(input["arr[].a"], json!({"unknown": true, "whole": true}));
+        // The list alone keeps its items.
+        let input = &uses(&service, "known.a")["input"];
+        assert_eq!(input["known[]"], json!({"types": ["object"]}));
     }
 }

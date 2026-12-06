@@ -1046,10 +1046,11 @@ fn value_diagnostics(
 
 /// The types a present value of `ty` may have, as signature symbols: those of the value, an
 /// array replaced by its items, as a path yields them and a single item stands alone. `None`
-/// when the type is not fully known, or holds arrays of arrays, which a path flattens.
+/// when the type is not fully known, holds arrays of arrays, which a path flattens, or arrays
+/// whose items are not known.
 fn present_types(ty: &Ty<'_>) -> Option<(Symbols, String)> {
     let symbols = ty.symbols()?;
-    if symbols.items.contains('a') {
+    if symbols.open || symbols.items.contains('a') {
         return None;
     }
     let values = symbols.values.chars().filter(|c| *c != 'a');
@@ -1544,7 +1545,8 @@ impl LanguageService {
         for step in &self.context {
             match step {
                 Some(name) => {
-                    parents.push(cur.clone());
+                    // `%` is the item the step is evaluated against, as in a path.
+                    parents.push(cur.elements());
                     cur = cur.field(name, Span::default()).elements();
                 }
                 None => cur = cur.elements(),
@@ -1916,10 +1918,7 @@ impl LanguageService {
             .map(|(n, t)| (n.clone(), t.clone()));
         for (name, ty) in candidates {
             if name.starts_with(prefix) && !seen.contains(&name) && !name.is_empty() {
-                let detail = match ty.shapes.as_slice() {
-                    [shape] => Some(summary(shape.shape, shape.defs)),
-                    _ => None,
-                };
+                let detail = variable_summary(&ty);
                 items.push(CompletionItem {
                     label: format!("${name}"),
                     kind: CompletionKind::Variable,
@@ -2235,9 +2234,9 @@ impl LanguageService {
                         && !self.functions.iter().any(|f| f.name == name));
                 let contents = match self.function(name).filter(|_| !bound) {
                     Some(f) => format!("`${}{}`\n\n{}", f.name, f.signature, f.summary),
-                    None => match ty.shapes.as_slice() {
-                        [shape] => format!("`${name}`: {}", summary(shape.shape, shape.defs)),
-                        _ => format!("`${name}`"),
+                    None => match variable_summary(ty) {
+                        Some(summary) => format!("`${name}`: {summary}"),
+                        None => format!("`${name}`"),
                     },
                 };
                 consider(node.span, contents);
@@ -2355,14 +2354,17 @@ impl Piece<'_> {
         let Some(arg) = arg else {
             return true;
         };
-        // A path yields the items of an array, and a single item stands alone.
-        let mut values = arg.values.chars().chain(arg.items.chars());
+        // The values hold the items a sequence may give alone ([`Ty::symbols`]); an array is
+        // passed whole, never one of its items. A value that is not an array is the one item of
+        // the array a parameter wraps it in.
         let mut items = arg
             .items
             .chars()
             .chain(arg.values.chars().filter(|c| *c != 'a'));
-        values.any(|c| self.set.contains(c))
-            && self.items.is_none_or(|want| items.any(|c| c == want))
+        arg.values.chars().any(|c| self.set.contains(c))
+            && self
+                .items
+                .is_none_or(|want| arg.open || items.any(|c| c == want))
     }
 }
 
@@ -2396,6 +2398,23 @@ fn mismatch(signature: &Signature, args: &[(Span, Option<Symbols>)]) -> Option<u
     args.get(good_to).copied().flatten().map(|_| good_to)
 }
 
+/// The type of a variable, as hover and completion show it: its one shape, an array of it, or
+/// either; `None` when the type is not fully known or has several shapes.
+fn variable_summary(ty: &Ty<'_>) -> Option<String> {
+    let [shape] = ty.shapes.as_slice() else {
+        return None;
+    };
+    if ty.partial {
+        return None;
+    }
+    let one = summary(shape.shape, shape.defs);
+    Some(match ty.form {
+        Form::Value => one,
+        Form::Array => format!("array<{one}>"),
+        Form::Either => format!("{one} | array<{one}>"),
+    })
+}
+
 /// `a string`, `an array of numbers or strings`, `a number or null`...
 fn describe(symbols: &Symbols) -> String {
     let plural = |c| match c {
@@ -2415,6 +2434,7 @@ fn describe(symbols: &Symbols) -> String {
             'b' => "a boolean".to_owned(),
             'l' => "null".to_owned(),
             'o' => "an object".to_owned(),
+            _ if symbols.items.is_empty() => "an array".to_owned(),
             _ => {
                 let items: Vec<&str> = symbols.items.chars().map(plural).collect();
                 format!("an array of {}", items.join(" or "))

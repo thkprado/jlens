@@ -2246,3 +2246,119 @@ fn word_operators_as_names_quoted_names_and_brackets_left_over() {
     assert!(svc.signature_help(&text, text.len()).is_none());
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
+
+/// Arrays as the review of b683818 typed them (roadmap 0.39 #22): `prices` and `tags` arrays of
+/// numbers and strings, `grid` an array of arrays, `arr` an array of items not told, `rows` an
+/// array of objects with `tags`.
+fn arrays_service() -> LanguageService {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "required": ["prices", "tags", "grid", "arr", "rows"],
+        "properties": {
+            "prices": {"type": "array", "items": {"type": "number"}},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "grid": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+            "arr": {"type": "array"},
+            "rows": {"type": "array", "items": {
+                "type": "object",
+                "required": ["tags"],
+                "properties": {"tags": {"type": "array", "items": {"type": "string"}}}
+            }}
+        }
+    }))
+    .unwrap();
+    LanguageService::new(Some(schema))
+}
+
+#[test]
+fn arrays_are_typed_as_the_functions_give_them() {
+    use jlens_schema::JsonType::{Array, Number, String};
+    let svc = arrays_service();
+    // `$sort`, `$reverse` and `$shuffle` give an array of the items; `$append` adds the items of
+    // each argument, one level; `$filter` keeps items, which may be arrays.
+    for (text, types) in [
+        ("$sort(prices)[0]", vec![Number]),
+        ("$reverse(tags)[0]", vec![String]),
+        ("$shuffle(grid)[0]", vec![Array]),
+        ("$sort(prices)", vec![Array]),
+        ("$append(grid, grid)[0]", vec![Array]),
+        ("$append(prices, tags)[0]", vec![Number, String]),
+        ("$filter(grid, function($r) {true})[0]", vec![Array]),
+        ("$filter(prices, function($v) {$v > 1})[0]", vec![Number]),
+        ("$single(grid, function($r) {true})[0]", vec![Number]),
+    ] {
+        assert_eq!(svc.result_type(text).types, Some(types), "{text}");
+    }
+    for text in [
+        "$sort(prices)[0] + 1",
+        "$reverse(tags)[0] = 'a'",
+        "$filter(grid, function($r) {true})[0][0] + 1",
+        // A sequence of one value is that value: one of the tags.
+        "$uppercase(rows.tags)",
+        "$uppercase(tags[0])",
+    ] {
+        assert_eq!(
+            diagnostic_codes(&svc, text),
+            Vec::<std::string::String>::new(),
+            "{text}"
+        );
+    }
+    // An array where a scalar is expected fails when it runs (`T0410`, `T2001`), of one item
+    // too; an array whose items are not told is still an array.
+    for (text, codes) in [
+        ("$uppercase(tags)", &["W0205"][..]),
+        ("$length(tags)", &["W0205"]),
+        ("$abs(prices)", &["W0205"]),
+        ("$uppercase(arr)", &["W0205"]),
+        ("$uppercase($sort(tags))", &["W0205"]),
+        ("arr + 1", &["W0215"]),
+        ("arr = 'a'", &["W0215"]),
+        ("$append(grid, grid)[0] + 1", &["W0215"]),
+    ] {
+        assert_eq!(diagnostic_codes(&svc, text), codes, "{text}");
+    }
+}
+
+#[test]
+fn the_parent_of_a_context_path_is_an_item() {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "required": ["id", "items"],
+            "properties": {
+                "id": {"type": "integer"},
+                "items": {"type": "array", "items": {
+                    "type": "object",
+                    "required": ["price"],
+                    "properties": {"price": {"type": "number"}}
+                }}
+            }
+        }
+    }))
+    .unwrap();
+    let svc = LanguageService::new(Some(schema));
+    assert!(svc.diagnostics("items.(price > %.id)").is_empty());
+    let svc = svc.with_context_path("items[]");
+    assert!(svc.diagnostics("price > %.id").is_empty());
+}
+
+#[test]
+fn hover_and_completion_show_a_variable_that_holds_an_array() {
+    let svc = LanguageService::new(None);
+    for (text, at, shown) in [
+        ("($x := [1, 2]; $x)", 16, "`$x`: array<number>"),
+        ("($x := $split('a,b', ','); $x)", 28, "`$x`: array<string>"),
+        ("($x := 1; $x)", 11, "`$x`: number"),
+    ] {
+        assert_eq!(svc.hover(text, at).unwrap().contents, shown, "{text}");
+    }
+    let (text, at) = cursor("($xs := [1, 2]; $x|)");
+    let item = svc
+        .complete(&text, at)
+        .items
+        .into_iter()
+        .find(|i| i.label == "$xs")
+        .unwrap();
+    assert_eq!(item.detail.as_deref(), Some("array<number>"));
+}
