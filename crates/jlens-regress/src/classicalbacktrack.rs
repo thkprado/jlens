@@ -10,7 +10,7 @@ use crate::insn::StartPredicate;
 #[cfg(feature = "utf16")]
 use crate::insn::UnitStartPredicate;
 use crate::insn::{CompiledRegex, Insn, LoopBounds, LoopFields, unpack_char_set};
-use crate::interrupt::{Interrupt, NoInterrupt, Poll};
+use crate::interrupt::{Interrupt, MAX_BACKTRACK_STACK, NoInterrupt, Poll};
 use crate::matchers;
 use crate::matchers::CharProperties;
 use crate::position::PositionType;
@@ -785,6 +785,16 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         matched != negate
     }
 
+    /// jlens-regress: fails the match whose backtrack stack grew past `MAX_BACKTRACK_STACK`, as
+    /// an interrupt would, without asking it.
+    #[cold]
+    #[inline(never)]
+    fn stack_exceeded(&mut self) -> Option<Input::Position> {
+        self.poll.interrupted = true;
+        self.bts.truncate(1);
+        None
+    }
+
     /// Attempt to backtrack.
     /// \return true if we backtracked, false if we exhaust the backtrack stack.
     fn try_backtrack<Dir: Direction>(
@@ -975,6 +985,10 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         // TODO: we are inconsistent about passing Input by reference or value.
         let input = &inp;
         let re = self.re;
+        // jlens-regress: the depth of the backtrack stack at the last step. Only backtracking
+        // pops entries, so what the stack grew by since is what was pushed, and the next step
+        // counts a step for each entry.
+        let mut pushed_from = self.bts.len();
         // These are not really loops, they are just labels that we effectively 'goto'
         // to.
         #[allow(clippy::never_loop)]
@@ -1246,12 +1260,14 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             end_group,
                             negate,
                         );
+                        // A lookaround that outgrew its stack stops the match too, interrupt or
+                        // not (jlens-regress).
                         if I::ENABLED {
                             *countdown = self.poll.countdown;
-                            if self.poll.interrupted {
-                                self.bts.truncate(1);
-                                return None;
-                            }
+                        }
+                        if self.poll.interrupted {
+                            self.bts.truncate(1);
+                            return None;
                         }
                         if matched {
                             ip = continuation as IP;
@@ -1280,12 +1296,14 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                             end_group,
                             negate,
                         );
+                        // A lookaround that outgrew its stack stops the match too, interrupt or
+                        // not (jlens-regress).
                         if I::ENABLED {
                             *countdown = self.poll.countdown;
-                            if self.poll.interrupted {
-                                self.bts.truncate(1);
-                                return None;
-                            }
+                        }
+                        if self.poll.interrupted {
+                            self.bts.truncate(1);
+                            return None;
                         }
                         if matched {
                             ip = continuation as IP;
@@ -1314,9 +1332,18 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                     }
 
                     &Insn::LoopAgain { begin } => {
-                        if I::ENABLED && self.poll.tick(countdown) {
-                            self.bts.truncate(1);
-                            return None;
+                        // jlens-regress: only an iterating loop grows the stack past the size of
+                        // the pattern, so its depth is checked here, interrupt or not.
+                        let depth = self.bts.len();
+                        if depth > MAX_BACKTRACK_STACK {
+                            return self.stack_exceeded();
+                        }
+                        if I::ENABLED {
+                            if self.poll.charge(countdown, 1 + (depth - pushed_from)) {
+                                self.bts.truncate(1);
+                                return None;
+                            }
+                            pushed_from = depth;
                         }
                         let begin = begin as IP;
                         match self.run_loop(&re.loop_fields(begin), pos, begin, false) {
@@ -1379,11 +1406,15 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
 
             // This after the backtrack loop.
             // A break 'backtrack will jump here.
-            if I::ENABLED && self.poll.tick(countdown) {
+            let pushed = self.bts.len() - pushed_from;
+            if I::ENABLED && self.poll.charge(countdown, 1 + pushed) {
                 self.bts.truncate(1);
                 return None;
             }
             if self.try_backtrack(input, &mut ip, &mut pos, dir) {
+                if I::ENABLED {
+                    pushed_from = self.bts.len();
+                }
                 continue 'nextinsn;
             } else {
                 // We have exhausted the backtracking stack.
@@ -1545,7 +1576,8 @@ impl<Input: InputIndexer, I: Interrupt> BacktrackExecutor<'_, Input, I> {
                 }
                 return Some(self.successful_match(pos, end));
             }
-            if I::ENABLED && self.matcher.poll.interrupted {
+            // jlens-regress: the interrupt or the stack's limit stopped the match.
+            if self.matcher.poll.interrupted {
                 return None;
             }
             // Didn't find it at this position, try the next one.
@@ -1575,9 +1607,10 @@ impl<Input: InputIndexer, I: Interrupt> BacktrackExecutor<'_, Input, I> {
                 }
                 return Some(self.successful_match(pos, end));
             }
-            // jlens-regress: stop once the interrupt stopped the match, as upstream stops once
-            // the budget runs out: we don't know if this position may have matched.
-            if I::ENABLED && self.matcher.poll.interrupted {
+            // jlens-regress: stop once the interrupt or the stack's limit stopped the match, as
+            // upstream stops once the budget runs out: we don't know if this position may have
+            // matched.
+            if self.matcher.poll.interrupted {
                 return None;
             }
             // Didn't find it at this position, try the next one.

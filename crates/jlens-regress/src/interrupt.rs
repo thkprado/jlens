@@ -1,11 +1,14 @@
 //! Interruptible matches (jlens-regress; not in regress 0.12.0).
 //!
 //! The backtracker counts steps: every failure that sends it back to its backtrack stack, every
-//! iteration of a loop, and a step for each code unit that a loop whose body matches one
-//! character walks or a backreference compares. Every [`INTERRUPT_INTERVAL`] steps it asks an
-//! [`Interrupt`] whether to stop. Between two steps it does work bounded by the size of the pattern and the
-//! length of the text, so a match that would run for minutes stops shortly after its interrupt
-//! says so.
+//! iteration of a loop, a step for each entry pushed on that stack, and a step for each code unit
+//! that a loop whose body matches one character walks or a backreference compares. Every
+//! [`INTERRUPT_INTERVAL`] steps it asks an [`Interrupt`] whether to stop. Between two steps it
+//! does work bounded by the size of the pattern and the length of the text, so a match that
+//! would run for minutes stops shortly after its interrupt says so.
+//!
+//! The backtrack stack holds at most about [`MAX_BACKTRACK_STACK`] entries, whether the match
+//! has an interrupt or not.
 
 use core::fmt;
 
@@ -14,6 +17,20 @@ use core::fmt;
 /// A step costs tens of nanoseconds on the patterns that backtrack catastrophically, so the
 /// calls are well under a millisecond apart while their own cost stays negligible.
 pub const INTERRUPT_INTERVAL: u32 = 1024;
+
+/// The most entries the backtrack stack of a match holds: a match whose stack grows past it
+/// fails. The interruptible searches then return [`Interrupted`] without asking their
+/// interrupt, and the others find no match.
+///
+/// The stack grows past the size of the pattern only as a loop iterates, by what its body
+/// pushes: an alternative taken, the iteration itself, a capture group's bounds. Each iteration
+/// checks the depth, so a stack holds at most this many entries and those of one iteration.
+/// The limit is 2^19 entries under 2^23, so that the vector holding the stack, which doubles as
+/// it grows, stops at 2^23 entries: 128 MiB with entries of 16 bytes, 192 MiB with
+/// `index-positions`' 24. `^(a|b)*$` matches about 1.5 million characters within it.
+///
+/// jlens-regress only; regress 0.12.0 grows the stack until memory runs out.
+pub const MAX_BACKTRACK_STACK: usize = (1 << 23) - (1 << 19);
 
 /// Decides whether a match stops before it completes.
 ///
@@ -99,21 +116,12 @@ impl<I: Interrupt> Poll<I> {
         }
     }
 
-    /// Counts a step on `countdown`, an attempt's copy of the counter, and returns whether the
-    /// match stops. Callers test `I::ENABLED` first.
-    #[inline(always)]
-    pub(crate) fn tick(&mut self, countdown: &mut u32) -> bool {
-        *countdown -= 1;
-        *countdown == 0 && {
-            *countdown = INTERRUPT_INTERVAL;
-            self.check()
-        }
-    }
-
-    /// Counts `n` steps at once, for an instruction whose work grows with the text: a loop whose
-    /// body matches one character charges the code units it walked, and a backreference the
-    /// length of its group. The interrupt is asked once for each [`INTERRUPT_INTERVAL`] steps,
-    /// as the steps one at a time would. Callers test `I::ENABLED` first.
+    /// Counts `n` steps on `countdown`, an attempt's copy of the counter, and returns whether the
+    /// match stops. A failure or a loop's iteration charges one step and one for each entry
+    /// pushed on the backtrack stack since the last step; a loop whose body matches one
+    /// character, the code units it walked; a backreference, the length of its group. The
+    /// interrupt is asked once for each [`INTERRUPT_INTERVAL`] steps, as the steps one at a time
+    /// would. Callers test `I::ENABLED` first.
     #[inline(always)]
     pub(crate) fn charge(&mut self, countdown: &mut u32, n: usize) -> bool {
         if n < *countdown as usize {

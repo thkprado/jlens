@@ -627,6 +627,18 @@ fn evaluator_busy() -> Error {
     )
 }
 
+/// A regular expression's match failed when its backtrack stack grew past
+/// `regress::MAX_BACKTRACK_STACK` entries, with or without limits.
+fn regex_stack_exceeded() -> Error {
+    Error::new("U1001").with(
+        "message",
+        format!(
+            "A regular expression's match would exceed the limit of {} backtracking entries",
+            regress::MAX_BACKTRACK_STACK
+        ),
+    )
+}
+
 impl value::Poll for HostCaller<'_, '_, '_> {
     fn poll(&self, steps: u64) -> Result<()> {
         let ev = self.ev.try_borrow().map_err(|_| evaluator_busy())?;
@@ -1058,9 +1070,9 @@ impl<'a> Evaluator<'_, 'a> {
             && self.limits.max_steps.is_none()
             && self.tracer.is_none()
         {
-            return Ok(searcher
+            return searcher
                 .find_from(from, regress::NoInterrupt)
-                .unwrap_or(None));
+                .map_err(|regress::Interrupted| regex_stack_exceeded());
         }
         let mut stopped = None;
         let found = searcher.find_from(from, || {
@@ -1072,9 +1084,10 @@ impl<'a> Evaluator<'_, 'a> {
                 .err();
             stopped.is_some()
         });
+        // A search the closure did not stop outgrew its backtrack stack.
         match found {
             Ok(m) => Ok(m),
-            Err(regress::Interrupted) => Err(stopped.unwrap_or_else(|| Error::new("U1003"))),
+            Err(regress::Interrupted) => Err(stopped.unwrap_or_else(regex_stack_exceeded)),
         }
     }
 

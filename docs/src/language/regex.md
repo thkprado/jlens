@@ -28,6 +28,10 @@ run. When the evaluation has a timeout or a cancellation token, a match stops wi
 `U1003` like any other step ([ADR 0009](../adr/0009-bounded-regex.md)). Set a timeout when
 the expressions come from users.
 
+A match also remembers each place it may backtrack to, such as each iteration of `(a|b)*`. It
+holds about eight million of them at most, with or without a timeout, and fails with `U1001`
+past them: `/^(a|b)*$/` matches a million characters but not two million.
+
 ## Unicode text
 
 A pattern matches characters, in any script. Without a flag, it can name a letter outside ASCII

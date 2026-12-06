@@ -852,6 +852,26 @@ fn guardrails_stop_catastrophic_regexes() {
     canceller.join().unwrap();
 }
 
+#[test]
+fn a_regex_backtrack_stack_has_a_limit() {
+    // Each iteration pushes a few entries to backtrack: the stack would take gigabytes. It
+    // fails with or without limits, however few steps are left.
+    let expr = Expression::compile("$contains('', /(){100000000}/)").unwrap();
+    for options in [Options::new(), Options::new().max_steps(1_000_000_000)] {
+        let err = expr
+            .evaluate_with(None, &Bindings::new(), &options)
+            .unwrap_err();
+        assert_eq!(err.code(), "U1001");
+    }
+    // A step limit stops the iterations before.
+    let source = format!("$contains('', /({}){{1025}}/)", "()".repeat(10_000));
+    let err = Expression::compile(&source)
+        .unwrap()
+        .evaluate_with(None, &Bindings::new(), &Options::new().max_steps(100))
+        .unwrap_err();
+    assert_eq!(err.code(), "U1006");
+}
+
 /// `$eval` reports an error of its text as `D3121`, but a limit of the evaluation passes
 /// through, located at the call of `$eval` as `D3121` is.
 #[test]

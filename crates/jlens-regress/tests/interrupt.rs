@@ -1,6 +1,6 @@
 //! jlens-regress: matches that an interrupt stops.
 
-use regress::{INTERRUPT_INTERVAL, Interrupted, Regex};
+use regress::{INTERRUPT_INTERVAL, Interrupted, MAX_BACKTRACK_STACK, Regex};
 use std::cell::Cell;
 
 /// `n` a's followed by `!`: the patterns below backtrack catastrophically on it.
@@ -317,6 +317,68 @@ fn a_searcher_matches_after_an_interrupt() {
         .unwrap();
     assert_eq!(found.range(), 31..32);
     assert_eq!(found.captures, [None, Some(31..32)]);
+}
+
+/// `n` empty capture groups, each in a group of its own as in the review's case: `((()×n))`.
+fn groups(n: usize) -> String {
+    format!("({})", "()".repeat(n))
+}
+
+#[test]
+fn loop_bodies_count_what_they_push() {
+    // Each iteration sets the bounds of 1,001 groups, a few entries each on the backtrack
+    // stack, so the 30 iterations take well over 100 intervals of steps, not 30 steps.
+    let pattern = format!("{}{{30}}", groups(1000));
+    let (result, calls) = run(&pattern, "", u32::MAX);
+    assert_eq!(result.unwrap().unwrap().range(), 0..0);
+    assert!(calls >= 100, "{calls} calls");
+    let (result, calls) = run(&pattern, "", 2);
+    assert_eq!(result.unwrap_err(), Interrupted);
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn a_large_loop_body_stops_at_once() {
+    // The review's case: 1,025 iterations of 10,001 groups, ~40 million entries, asked the
+    // interrupt first after them all: 1.8 s in a debug build, 0.3 s optimized. It stops after
+    // the first iteration now, in a few milliseconds.
+    let pattern = format!("{}{{1025}}", groups(10_000));
+    let started = std::time::Instant::now();
+    let (result, calls) = run(&pattern, "", 1);
+    assert_eq!(result.unwrap_err(), Interrupted);
+    assert_eq!(calls, 1);
+    assert!(
+        started.elapsed().as_millis() < 1000,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn the_backtrack_stack_has_a_limit() {
+    // A few entries an iteration, a hundred million iterations: the stack passes
+    // MAX_BACKTRACK_STACK after a few million, interrupt or not.
+    for pattern in [r"(){100000000}", r"(?=(){100000000})", r"(?!(){100000000})"] {
+        let re = Regex::new(pattern).unwrap();
+        let calls = Cell::new(0);
+        let result = re.find_from_interruptible("", 0, || {
+            calls.set(calls.get() + 1);
+            false
+        });
+        assert_eq!(result.unwrap_err(), Interrupted, "{pattern}");
+        let steps = calls.get() as usize * INTERRUPT_INTERVAL as usize;
+        assert!(steps >= MAX_BACKTRACK_STACK, "{pattern}: {calls:?} calls");
+        // Without an interrupt, the search finds no match: the negative lookahead does not
+        // succeed.
+        assert!(re.find("").is_none(), "{pattern}");
+        let mut searcher = re.searcher("");
+        let result = searcher.find_from(0, regress::NoInterrupt);
+        assert_eq!(result.unwrap_err(), Interrupted, "{pattern}");
+    }
+    // A long match within the limit still matches.
+    let text = "ab".repeat(100_000);
+    let (result, _) = run(r"^(a|b)*$", &text, u32::MAX);
+    assert_eq!(result.unwrap().unwrap().range(), 0..text.len());
 }
 
 /// The interruptible searches of UTF-16 and UCS-2 text.

@@ -165,7 +165,9 @@ compile_error!(
 extern crate alloc;
 
 pub use crate::api::*;
-pub use crate::interrupt::{INTERRUPT_INTERVAL, Interrupt, Interrupted, NoInterrupt};
+pub use crate::interrupt::{
+    INTERRUPT_INTERVAL, Interrupt, Interrupted, MAX_BACKTRACK_STACK, NoInterrupt,
+};
 
 #[macro_use]
 mod util;

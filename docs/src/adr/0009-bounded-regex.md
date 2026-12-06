@@ -163,3 +163,16 @@ run untrusted expressions to set a timeout. With one set, a regex can no longer 
   pathological patterns. The rest of ADR 0002 stands.
 - Property tests generate patterns with nested quantifiers on inputs that cannot match, and
   check that each evaluation ends within its timeout with `D1012`.
+
+### Follow-up: what a loop's iteration pushes (0.39 #12)
+
+A step was a failure or a loop's iteration, whatever the iteration pushed on the backtrack stack.
+A loop around many capture groups pushes four entries for each group at each iteration, so
+`((()×10000)){1025}` over an empty text pushed 40 million entries, about 1 GiB, before the first
+check. A failure and an iteration now count a step for each entry pushed since the step before:
+only backtracking pops entries, so the stack's growth since then is what was pushed. And the stack
+has a limit, `MAX_BACKTRACK_STACK`, a little under 2^23 entries, checked at each iteration, the
+only place where it grows past the size of the pattern. Past it a match fails whether or not it
+has an interrupt: the interruptible searches return `Interrupted` without asking it, which jlens
+reports as `U1001`. Without the limit, `(){100000000}` took memory until it ran out unless a
+timeout or a step limit stopped it first.

@@ -50,6 +50,18 @@ All notable changes are recorded here. The format follows
   rejects a value past U+10FFFF, which corrupted a negated class in release. jlens builds the
   crate without `utf16` and with `prohibit-unsafe`, and parses patterns from `&str`, so neither
   reached it.
+- A regular expression whose loop pushes many entries on its backtrack stack at each iteration
+  stops within the limits: `jlens-regress` counted an iteration as one step whatever it pushed,
+  and `/((()×10000)){1025}/` over `""` took 2 s and 1.7 GiB before a step limit or a timeout
+  stopped it. The stack has a limit too, with or without limits set: a match that passes about
+  eight million entries fails with `U1001`, where `/(){100000000}/` took memory until it ran
+  out.
+
+### Step counts
+
+- A regular expression counts a step of the backtracker for each entry it pushes on its
+  backtrack stack (ADR 0009): `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 2,372 steps,
+  772 before.
 
 ## [0.38.0]
 
