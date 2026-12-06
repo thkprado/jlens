@@ -85,6 +85,12 @@ All notable changes are recorded here. The format follows
   limit stops at `isize::MAX`: under a `max_string_length` of `usize::MAX`, doubling a string
   overflowed the sum of the lengths, and a template string made the text of a joined string
   before it checked its length.
+- Date and integer pictures format in linear time: `$formatInteger` placed each grouping
+  separator in front of the digits by inserting it, and `$fromMillis` each separator of the
+  fractional seconds by prepending it, so a picture of 200,000 separators took 1.8 s and 0.5 s,
+  past a time limit of 10 ms.
+- As in jsonata-js: `$toMillis` gives `null` for a day without a month (`'2020-25'`), which it
+  read as a day of January.
 
 ### Step counts
 

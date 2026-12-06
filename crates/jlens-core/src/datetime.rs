@@ -580,19 +580,30 @@ fn group_digits(digits: &[char], format: &IntegerFormat) -> Vec<char> {
     }
     // jsonata-js inserts the separators from the leftmost, each where `position` characters
     // follow it. Those with more positions than digits pile up in front; the others end up with
-    // exactly `position` digits on their right.
-    let mut front = Vec::new();
+    // exactly `position` digits on their right. The front is built around a cursor at the place
+    // of the next insertion, `left` before it and `right` after it (reversed): as the positions
+    // fall from left to right, the cursor only moves right, so inserting each in place, which
+    // made a long picture quadratic, becomes linear.
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     let mut anchored = Vec::new();
     for sep in format.separators.iter().rev() {
         if sep.position > n {
-            let at = (n + front.len()).saturating_sub(sep.position);
-            front.insert(at, sep.character);
+            let at = (n + left.len() + right.len()).saturating_sub(sep.position);
+            while left.len() < at {
+                left.extend(right.pop());
+            }
+            while left.len() > at {
+                right.extend(left.pop());
+            }
+            right.push(sep.character);
         } else {
             anchored.push(sep);
         }
     }
-    let mut out = Vec::with_capacity(front.len() + n + anchored.len());
-    out.extend(front);
+    let mut out = Vec::with_capacity(left.len() + right.len() + n + anchored.len());
+    out.extend(left);
+    out.extend(right.into_iter().rev());
     let mut anchored = anchored.into_iter().peekable();
     for (i, &d) in digits.iter().enumerate() {
         while let Some(sep) = anchored.next_if(|s| s.position == n - i) {
@@ -1378,25 +1389,31 @@ fn format_fraction(ms: f64, m: &Marker) -> Result<String> {
     fraction.resize(fraction.len().max(min), b'0');
     fraction.truncate(max);
     let zero = format.zero_code;
-    let mut digits: Vec<String> = fraction
+    let mut digits = fraction
         .iter()
-        .map(|&d| {
-            char::from_u32(zero + u32::from(d - b'0'))
-                .unwrap_or('\u{FFFD}')
-                .to_string()
-        })
-        .collect();
-    // Each separator goes before the digit at its position, as jsonata-js prepends it (two
-    // separators in a row come out in reverse order there too).
-    let mut position = 0;
+        .map(|&d| char::from_u32(zero + u32::from(d - b'0')).unwrap_or('\u{FFFD}'));
+    // Each separator goes before the digit at its position, as jsonata-js prepends it, so the
+    // separators in a row come out in reverse order; those past the last digit are dropped. They
+    // are written in one pass: prepending each made a long picture quadratic.
+    let mut out = String::new();
+    let mut pending = Vec::new();
     for &c in &picture {
         if c == '#' || (zero..=zero + 9).contains(&(c as u32)) {
-            position += 1;
-        } else if let Some(d) = digits.get_mut(position) {
-            d.insert(0, c);
+            let Some(d) = digits.next() else {
+                return Ok(out);
+            };
+            out.extend(pending.drain(..).rev());
+            out.push(d);
+        } else {
+            pending.push(c);
         }
     }
-    Ok(digits.concat())
+    if let Some(d) = digits.next() {
+        out.extend(pending.drain(..).rev());
+        out.push(d);
+    }
+    out.extend(digits);
+    Ok(out)
 }
 
 /// The format of fractional seconds (§9.8.4.5), and the least and most digits they are written
@@ -1447,6 +1464,10 @@ fn parse_iso8601(s: &str) -> Option<f64> {
         |i: usize, default: f64| group(i).map_or(default, |g| g.parse::<f64>().unwrap_or(f64::NAN));
     let (year, month, day) = (int(1, 0.0), int(2, 1.0), int(3, 1.0));
     let (h, mi, sec) = (int(4, 0.0), int(5, 0.0), int(6, 0.0));
+    // The pattern takes `2020-25` as a day without a month, which `Date.parse` refuses.
+    if group(3).is_some() && group(2).is_none() {
+        return Some(f64::NAN);
+    }
     if !(1.0..=12.0).contains(&month) || !(1.0..=31.0).contains(&day) || h > 24.0 {
         return Some(f64::NAN);
     }
@@ -2136,6 +2157,13 @@ mod tests {
             "w,x,y,z,0",
             "#,##,##0",
             "0a00b000c",
+            // Separators with more positions than digits, piled up in front.
+            "aaa###0",
+            "a###b##c#0",
+            "ab##cd#0",
+            "a#b#c#d##0",
+            "abc#####de##f#0g0",
+            "a##########b#####c#d0",
         ];
         for picture in pictures {
             let format = analyse_integer_picture(picture).unwrap();
@@ -2147,6 +2175,47 @@ mod tests {
                     "{picture} on {len} digits"
                 );
             }
+        }
+    }
+
+    /// Long pictures, with their separators in front of the digits or between those of a
+    /// fraction, format in linear time: 200,000 of them took seconds (0.39 #16).
+    #[test]
+    fn long_pictures_take_linear_time() {
+        let started = std::time::Instant::now();
+        let picture = format!("{}{}0", "a".repeat(200_000), "#".repeat(200_000));
+        let out = format_integer(1.0, &picture, usize::MAX).unwrap();
+        assert_eq!(out, format!("{}1", "a".repeat(200_000)));
+        let picture = format!("{}{}0", "#a".repeat(100_000), "b".repeat(100_000));
+        let out = format_integer(1.0, &picture, usize::MAX).unwrap();
+        assert_eq!(out.len(), 200_001);
+        let picture = format!("[f{}0{}0]", ":".repeat(200_000), ";".repeat(200_000));
+        let out = from_millis(120.0, Some(&picture), None, usize::MAX).unwrap();
+        assert_eq!(
+            out,
+            format!("{}1{}2", ":".repeat(200_000), ";".repeat(200_000))
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// The separators of a fraction go before the digit at their position, those in a row in
+    /// reverse order, and those past the last digit are dropped; checked in jsonata-js 2.3.1.
+    #[test]
+    fn fraction_separators_go_before_their_digit() {
+        let cases = [
+            ("[f0]", 120.0, "12"),
+            ("[f0:;0]", 120.0, "1;:2"),
+            ("[f:::0;;;0]", 120.0, ":::1;;;2"),
+            ("[f0:0;0/]", 123.0, "1:2;3"),
+            ("[f0:0;0/0]", 123.0, "1:2;3/0"),
+            ("[f0:]", 123.0, "1"),
+        ];
+        for (picture, ms, want) in cases {
+            assert_eq!(
+                from_millis(ms, Some(picture), None, usize::MAX).unwrap(),
+                want,
+                "{picture}"
+            );
         }
     }
 

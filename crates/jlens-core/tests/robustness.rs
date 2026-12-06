@@ -1709,6 +1709,10 @@ fn fuzz_crashes_stay_fixed() {
         // So does NaN, which `$toMillis` gives for a date that does not exist. It used to be
         // written as the epoch.
         ("$toMillis('2024-13-01')", Ok(json!(null))),
+        // A day without a month, which the pattern takes and `Date.parse` refuses. It was read
+        // as a day of January.
+        ("$toMillis('2020-25')", Ok(json!(null))),
+        ("$toMillis('2020-25T10:00:00Z')", Ok(json!(null))),
         ("$fromMillis($toMillis('2024-13-01'))", Err("D1001")),
         (
             "$fromMillis($toMillis('2024-13-01'), '[H01]', '+0100')",
