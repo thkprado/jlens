@@ -23,23 +23,25 @@ For ad-hoc JSON queries, `jq` remains the usual tool. jlens is for JSONata that 
 somewhere else, such as a rules engine or a jsonata-js service. It checks those expressions,
 tests them and explains their results before they ship.
 
-## 0.39: what the Java adoption shows
+## 0.39: the outside review of `b683818`
 
-The applications in Java adopting jlens evaluate it with 0.37's features and 0.38's fixes. What
-they report then decides how a result is kept for later rules and which gaps the API's inventory
-lists. The items were 0.38's: #1 and #2 came from 0.36 through 0.37, #3 from 0.37's outside review
-and #4 from that of `285e0b7`. #5, `check` and `test` in a project's CI, needs no report, so it
-comes first, while the reports are awaited, and #6, small differences from jsonata-js found by
-0.38 #28's review, and #7, jsonata-js 2.3.1 as the reference, follow it for the same reason.
+The plan began as "what the Java adoption shows", with #1 to #4, which waited for the adoption's
+reports; they are now 0.40's. #5, `check` and `test` in a project's CI, needed no report, so it
+came first, while the reports were awaited, and #6, small differences from jsonata-js found by
+0.38 #28's review, and #7, jsonata-js 2.3.1 as the reference, followed it for the same reason.
 #8 to #28 are the fixes of the outside review of `b683818` (2026-12-05), each finding checked
 first, most reproduced; #29, the application's own limit on a regular expression's backtrack
 stack, follows #12 and runs after #13. Many are what `SECURITY.md` calls vulnerabilities (a limit ignored for
 hundreds of milliseconds, a panic, a stack overflow, memory out of proportion to the expression),
-so they do not wait for the reports either. If the reports have not come when the fixes are done,
-#1 to #4 move to the next plan and 0.39 is released with the fixes, as 0.38 did with its items
-that waited. The fixes ended with #28 (2026-12-06), so the habitual items follow: #30, the
-dependencies and the upstream watch, then #34, an outside review of what the fixes changed, then
-#31 and #32, the checks and measures, and #33, the release.
+so they did not wait for the reports either. The fixes ended with #28 (2026-12-06), so the
+habitual items follow: #30, the dependencies and the upstream watch, then #34, an outside review
+of what the fixes changed, then #31 and #32, the checks and measures, and #33, the release. The
+Java adoption's first report (2026-12-06) adds #35, invalid regular expressions in the language
+service's diagnostics, and #36, the Java guide on a document's native memory, which run after #30
+and before #34, so that the review sees them. What else it asks for adds API, and the items that
+waited still lack what they wait for (a result kept as a `Document` its use case, the API's
+inventory the API the adoption has yet to use), so they go to 0.40 rather than hold back the
+fixes, as 0.38's did.
 0.38 #18 leaves it a lead to measure first: against a `Document`, `group-by` and `max and min`
 take 4 to 5% more in WebAssembly than in 0.37.0, where native builds do not. 0.38 #19 leaves
 three on x86_64: the fixed cost of an evaluation, 20 to 50 ns more than 0.37.0 (`path` +10%
@@ -75,14 +77,12 @@ objects (+5.1%), to measure again before anything else.
 | 27 | The language server's files, workspace folders and binary; the CLI's flags | `jlens-lsp` reads a schema and `jlens.json` with `read_to_string`, without checking for a regular file or a size (`"schema": "/dev/zero"` or `CON` in an untrusted workspace hangs the server); it ignores `workspace/didChangeWorkspaceFolders`; the extension's `findServer` keeps quotes of a Windows `PATH` entry and takes a POSIX file that is not executable; `--audit-level` is silently ignored with `--ndjson` or `--filter`, and `--trace-log` runs with `--filter`, against the CLI guide. Done when files are checked and capped, folders followed, the search fixed, the flags and the guide agree; tests where the server and the CLI have them | done: a schema and `jlens.json` read only as regular files of at most 32 MiB (`MAX_FILE_BYTES`, the CLI's `check` too), workspace folders followed, the `PATH` search in `src/path-search.mts` with its own Node test, `--audit-level` refused with `--ndjson`/`--filter` or without `--explain`/`--audit` and `--trace-log` with `--filter` |
 | 28 | The tools' and the book's own errors | `doc-examples.mjs` passes an `=> *` example when jsonata-js throws an error without a code; `python.py` compares `True` and `1` as equal; the editors guide's Emacs snippet has a regex that never matches `.jsonata`; `conformance.md` and `differential.rs` disagree on the differential's kinds ("Twelve kinds"), `overview.md` lists 5 crates and `language-service.md` 4 modules of `jlens-schema` | done: `doc-examples.mjs` keeps a thrown error apart from a result, so an error without a code (a JavaScript exception) fails `=> *` and every documented result (still 251 examples agree, 9 skipped); `python.py` compares results as JSON text with sorted keys (`_same`), so `true` and `1` differ; the Emacs regex is `"\\.jsonata\\'"`; the differential counts thirteen kinds, which `differential.rs` now says (it left out the time zone), and the book's overflow kind is "Number out of range", with `$round`'s shift, as the command prints it; `overview.md` lists the nine crates and the Java package, `language-service.md` the eight modules |
 | 30 | The dependencies at their newest versions and the upstream watch, before the rest | The dependencies of step 1 of the release checklist, Dependabot's pull requests merged and the pins it does not see (TypeScript for the check of `types.d.ts`, `ovsx`); stacker (#155, #156 at `3b927ba`), `regress` after `b1f6521` (what it brings is ported one commit at a time into `jlens-regress` 0.35.4, still unpublished) and jsonata-js (npm after 2.3.1, main after v2.3.1, pull request #875, whose `monthNameCase.json` is vendored once it merges) checked; what they bring becomes an item of this plan or is recorded with the reason it waits | planned |
-| 34 | An outside review of what the fixes changed, before the measure | #5 to #29 changed about 3,000 lines outside the tests since `b683818`, the last commit reviewed from outside, many where limits, stacks and the bindings' edges meet (the Wasm registry's borrow and offsets, the C API's numbered evaluations, Python's fatal host exceptions, the audit's pending stack, `Shape`'s drop, the shape-copy budget), and none was reviewed from outside. Done when the review protocol has run over `git diff b683818..HEAD` after #30, each finding checked as for #8 to #28, and each one fixed in an item of this plan before #31 (so the measure sees the final code), or left in *Candidates of the outside reviews* or the next plan with its reason | planned |
+| 35 | Invalid regular expressions in the language service's diagnostics | The Java adoption's first report: `compile` and `LanguageService::diagnostics` accept a literal whose pattern is invalid (`/a{2,1}/`, `/(?i)a/`, `/\p{Foo}/u`), which fails with `S0302` only when an evaluation reaches it, as it always has (jsonata-js fails at parse); an application that validates rules when they are saved accepts them, and an editor shows nothing. Done when `diagnostics` reports `S0302` at the literal's span with the engine's reason, through a public check in `jlens-core` that the evaluation's compilation uses too (the same verdict and message, the flags' checks included), cached per pattern and flags, as the service runs at each keystroke; `compile` and evaluation unchanged, so the evaluation's path costs nothing; `regex.md` and `compatibility.md` say when an invalid pattern fails; tests in the service, and in the Java, Wasm and Python suites where they test `diagnostics`. Checking in `compile` too, as jsonata-js does, left as a candidate: it would cost compilation time only | planned |
+| 36 | A document's native memory, in the Java guide | The same report: under a container's limit, a document's conversion that cannot allocate aborts the process, where the copy of its text fails with `OutOfMemoryError`. Done when *What a document costs* says which allocations fail with an error and which end the process; that with the kernel's usual overcommit (Kubernetes sets `vm.overcommit_memory=1`) the cgroup's OOM killer ends the process first, so an application bounds what it converts before it does; how to measure jlens's native memory, and what process-wide counters and the JVM's native memory tracking cannot tell; and that a document evaluated from virtual threads is converted on each carrier, up to one per core by default; `doc-check` | planned |
+| 34 | An outside review of what the fixes changed, before the measure | #5 to #29 changed about 3,000 lines outside the tests since `b683818`, the last commit reviewed from outside, many where limits, stacks and the bindings' edges meet (the Wasm registry's borrow and offsets, the C API's numbered evaluations, Python's fatal host exceptions, the audit's pending stack, `Shape`'s drop, the shape-copy budget), and none was reviewed from outside. Done when the review protocol has run over `git diff b683818..HEAD` after #30, #35 and #36, each finding checked as for #8 to #28, and each one fixed in an item of this plan before #31 (so the measure sees the final code), or left in *Candidates of the outside reviews* or the next plan with its reason | planned |
 | 31 | The plan's code checked whole, and the release's measure | On the Ryzen, which need not be idle: the robustness properties with `PROPTEST_CASES=100000`, `cargo xtask differential` with 20,000 cases and the regex one (#11, #12, #13, #29), on the final code; the sizes of the JAR and of the gzipped `.wasm` against 0.38.0's (budget 760 KiB since #20), and the WebAssembly guide's table of sizes from the release's build. The fuzz workflow on the final code once the maintainer has pushed it (or its targets run in WSL until then). On the M1: the performance page's tables, the audit rows that #19 and #20 left to this measure among them, and `cargo xtask ab` against 0.38.0, with jsonata-js 2.3.1 as the control, which replaces 2.3.0's column (#7; the other engines only where their version changed); 0.38's leads measured again first: `group-by` and `max and min` against a `Document` in WebAssembly, `$distinct` over objects that differ early, and in Java `regex over a long text` and `transform` | planned |
 | 32 | The release's x86_64 check, on the Ryzen | The plan changed the evaluation (#14, #15, #17, #19) and the regex engine (#12, #29) measuring them on the M1 alone: `cargo xtask ab v0.38.0 HEAD` natively under Windows and `python.py ab` under WSL, with 0.38's x86_64 leads (an evaluation's fixed cost, 20 to 50 ns over 0.37.0), into `docs/notes/perf-0.39.md` | planned |
-| 33 | Release 0.39.0 | The release checklist, with `jlens-regress` 0.35.4 from #11 and #29 (`cargo xtask regress-version`), which the workflow publishes; the channels checked, crates.io's `jlens-regress` among them; #1 to #4 moved to the next plan unless the Java adoption's reports came; the status lines of the README and of the book's introduction brought up to date; the plan leaves the roadmap for a paragraph of the roadmap history | planned |
-| 1 | An evaluation's result kept as a `Document` | In the core, the C API and Java: a result used as the input or a variable of later evaluations with no conversion, such as an index of a record's items by key built once for many rules; measured against the index built by each rule | planned; waits for the adoption's reports |
-| 2 | ADR 0015 proposed: what 1.0 will promise | Item #1 of the deferred plan below, with no change to the API: the inventory of public items and contracts, each stable, hidden or `#[non_exhaustive]`, and the gaps adopters logged (host function context, offset conversion, a diagnostic's details as data, a quick fix as data, such as `W0215`'s rewrite, the fields of an AST node that a visual builder reads, typed in `types.d.ts` or said to be hidden); the errors of `jlens-schema`, a `String` today (`JsonSchema::load`, `Uses::from_json`, 0.37 #13's `rename`), or a type of their own; whether a page that only evaluates gets a WebAssembly module without the language service, from 0.37 #14's measure; the ADR left proposed for the maintainer | planned; waits for the adoption's reports |
-| 3 | Unknown evaluation options in Wasm | `{ timeot: 100 }` fails as in Rust, Python and Java, or the difference documented; decided with #2, as failing may break a caller | planned; with #2 |
-| 4 | `evaluate(null)` in Wasm | `null` as the input is JSON's null, as in jsonata-js, `evaluateJson("null")` and `new Document(null)`, not "no input" as wasm-bindgen reads an `Option` (the JS suite itself passes `null` for no input), or the difference documented; decided with #2, as the change may break a caller | planned; with #2 |
+| 33 | Release 0.39.0 | The release checklist, with `jlens-regress` 0.35.4 from #11 and #29 (`cargo xtask regress-version`), which the workflow publishes; the channels checked, crates.io's `jlens-regress` among them; 0.40's items kept on the roadmap; the status lines of the README and of the book's introduction brought up to date; the plan leaves the roadmap for a paragraph of the roadmap history | planned |
 
 Candidates of the outside reviews, not planned. From that of `62d38dc`: the Wasm package's lazy
 reading past 16 items (`jlensItems` reads a level whole when its first item is not an object, and
@@ -94,7 +94,7 @@ without the links of `CONTRIBUTING.md`, `SECURITY.md` and `CHANGELOG.md`;
 the CLI (`--ndjson` or `--filter` with `--no-input`, `check --config` without `--path`, `schema
 fields` and `schema rename`, the Dockerfile's `WORKDIR`); the web editor example; the gaps between
 bindings (`Document` variables in Python and Wasm, Python's `audit_spans_to_chars` and `number()`,
-the C API's order of checks), left to 0.39 #2's inventory. From that of `285e0b7`: a frame kept by `cyclic`
+the C API's order of checks), left to 0.40 #4's inventory. From that of `285e0b7`: a frame kept by `cyclic`
 without a closure (unmeasured), `audit::describe` and `snippet` (cosmetic), `unionReads` given
 arrays (serde reads a struct from one), `jar.yml`'s `set -eu` (a failed `apk add` fails the step
 anyway), and the release builds' container images by floating tag and `rustup` by `curl | sh`. From
@@ -125,8 +125,30 @@ same (see 0.38 #34's row in
 definitions that are not recursive (`d0.a` a `$ref` to `d1`, and so on) fails to load. From
 that of `b683818`: `maxDepth` in WebAssembly without a cap (the WebAssembly guide already says
 that past the default V8's stack may overflow and leave the instance unusable; a cap is a change
-of contract, for #2), and the walks over values without `stack::exhausted()` in wasm32, where
+of contract, for 0.40 #4), and the walks over values without `stack::exhausted()` in wasm32, where
 V8's stack runs out first, unless #20 takes them.
+
+## 0.40: what the Java adoption shows
+
+The applications in Java adopting jlens evaluate it with 0.39's fixes. What they report decides
+how a result is kept for later rules and which gaps the API's inventory lists. #3 to #6 were 0.39's
+#1 to #4, which waited for the reports: #3 and #4 came from 0.36 through 0.37, #5 from 0.37's
+outside review and #6 from that of `285e0b7`. #1 and #2 come from the adoption's first report
+(2026-12-06): nothing reports the native memory documents hold, which an application
+needs to size a budget of its own, and under a container's limit a conversion that cannot
+allocate ends the process. #1 needs no measurement, so it comes first; #2 waits for the
+adoption's measure of documents of up to 50 MB, and #3 and #4 for the use and the API the
+adoption has yet to reach (a result reused by many rules; audits, cut documents, host functions
+and the limits). The rest of the plan, its habitual items among them, is drafted when it starts.
+
+| # | Item | Done when | Status |
+|---|---|---|---|
+| 1 | The native memory of a `Document`, and of the process | In the core, the C API, Java and the other packages: the bytes a `Document` holds, its per-thread conversions included, and the process's current and peak native memory (mimalloc's counters, if they exist without `MI_STAT`, or the package's own count), at no cost on the evaluation's path; the Java guide's *What a document costs* shows how to size a budget with them; tests in each package | planned |
+| 2 | A limit on what a document's conversion allocates | An optional limit, counted by the conversion before it allocates and failing with `U1001`, as the copy of the text fails with `OutOfMemoryError` rather than ending the process; its default and its cost on the conversion's path measured, from the adoption's documents of up to 50 MB | planned; waits for the adoption's measure |
+| 3 | An evaluation's result kept as a `Document` | In the core, the C API and Java: a result used as the input or a variable of later evaluations with no conversion, such as an index of a record's items by key built once for many rules; measured against the index built by each rule | planned; waits for the adoption's reports |
+| 4 | ADR 0015 proposed: what 1.0 will promise | Item #1 of the deferred plan below, with no change to the API: the inventory of public items and contracts, each stable, hidden or `#[non_exhaustive]`, and the gaps adopters logged (host function context, offset conversion, a diagnostic's details as data, a quick fix as data, such as `W0215`'s rewrite, the fields of an AST node that a visual builder reads, typed in `types.d.ts` or said to be hidden); the errors of `jlens-schema`, a `String` today (`JsonSchema::load`, `Uses::from_json`, 0.37 #13's `rename`), or a type of their own; whether a page that only evaluates gets a WebAssembly module without the language service, from 0.37 #14's measure; the API #1 and #2 add, and 0.39 #35's check of a regular expression; the ADR left proposed for the maintainer | planned; waits for the adoption's reports |
+| 5 | Unknown evaluation options in Wasm | `{ timeot: 100 }` fails as in Rust, Python and Java, or the difference documented; decided with #4, as failing may break a caller | planned; with #4 |
+| 6 | `evaluate(null)` in Wasm | `null` as the input is JSON's null, as in jsonata-js, `evaluateJson("null")` and `new Document(null)`, not "no input" as wasm-bindgen reads an `Option` (the JS suite itself passes `null` for no input), or the difference documented; decided with #4, as the change may break a caller | planned; with #4 |
 
 ## Deferred: an API to keep, toward 1.0
 
@@ -139,11 +161,11 @@ application does, and what they lack comes back here as general features.
 
 **Deferred** until applications built on jlens have used it: what to keep stable is decided
 from what they needed, missed or worked around, not guessed beforehand. They have now, and #1
-starts as 0.39 #2; the rest waits for the ADR.
+starts as 0.40 #4; the rest waits for the ADR.
 
 | # | Deliverable | Definition of done | Status |
 |---|---|---|---|
-| 1 | ADR 0015, what 1.0 promises: what is stable, hidden or `#[non_exhaustive]`, below | The ADR accepted, with the list of changes that #2 to #4 make | proposed in 0.39 #2 |
+| 1 | ADR 0015, what 1.0 promises: what is stable, hidden or `#[non_exhaustive]`, below | The ADR accepted, with the list of changes that #2 to #4 make | proposed in 0.40 #4 |
 | 2 | `jlens-core` changes as ADR 0015 says, in one breaking batch | `cargo semver-checks` reports only the intended breaks; the changelog has a migration section; the crate guide's snippets updated | |
 | 3 | `jlens-schema` and `jlens-lsp` changes as ADR 0015 says | As #2 | |
 | 4 | The contracts outside Rust, as ADR 0015 says: the Wasm API, the Python package, the Java package, the JSON of audits and `jlens.json`; a test pins each, so that a change shows in review | Tests that fail on an unintended change of each contract | |
