@@ -199,6 +199,53 @@ little: the text the package copies into native memory becomes the document's, w
 copy. `fromJson(String)` encodes the text into a UTF-8 `byte[]` on the heap first; text already
 in UTF-8 bytes goes to `fromJson(byte[])` with no encoding.
 
+#### When native memory runs out
+
+Only some of jlens's allocations can fail with an exception:
+
+| Allocation | When it cannot be made |
+|---|---|
+| The UTF-8 `byte[]` of `fromJson(String)`, the copy of a reply into the heap, the Java objects `evaluate` returns | `OutOfMemoryError` from the heap, as for any Java object |
+| The native copy of a document's text, of an expression's or a schema's, or of any other buffer the package fills | `OutOfMemoryError` (`jlens: no buffer of … bytes`), and the JVM goes on |
+| A string, an array or a result past `maxStringLength`, `maxArrayLength` or `maxResultSize` ([Limits](#limits)) | `JlensException` `U1001`, checked before allocating |
+| Anything else jlens allocates: a document's conversion, on each thread, an evaluation's working memory, its reply | the process ends: `memory allocation of … bytes failed` on standard error, then `SIGABRT` (exit status 134 on Linux), with no exception and no `hs_err` file |
+
+When it does end, every evaluation in the JVM ends with it. On Linux, though, an allocation
+rarely fails at all: with the kernel's usual overcommit (`vm.overcommit_memory` 0, or 1, which
+Kubernetes's kubelet sets on its nodes) memory is promised first and taken page by page as it is
+written, so a container's memory limit is reached while a page is written, and the cgroup's OOM
+killer ends the process (`SIGKILL`, exit status 137) before any `malloc` fails. An allocation
+fails, and the process aborts, only under strict overcommit (`vm.overcommit_memory=2`) or a cap
+set on the allocator itself (mimalloc's `MIMALLOC_RESERVE_OS_MEMORY` with
+`MIMALLOC_DISALLOW_OS_ALLOC`, say). Either way the process ends, so an application bounds what
+it converts **before** it converts it:
+
+- **A budget** in the application: before `Document.fromJson`, reserve an estimate of the
+  document's native memory, a multiple of its text's size calibrated on the application's own
+  documents (the table above gives the order of that multiple, not a default), and release it
+  when the document is closed; add one conversion for each further thread that evaluates it.
+- **Cut documents** to the fields the expressions read ([The fields an expression
+  reads](#the-fields-an-expression-reads)), which divides the conversion.
+- **Bound the threads** that evaluate one large document: a pool of a few platform threads, not
+  one virtual thread per task ([Threads](#threads)).
+- **Leave room outside the heap**: a container's limit covers the Java heap, the JVM's own
+  memory and jlens's together.
+
+The container's limit stays the last barrier, and an estimate is not a hard bound.
+
+#### Measuring it
+
+jlens allocates through its own allocator, mimalloc, inside the native library, so the JVM sees
+none of it: not `-Xmx`, not `MaxDirectMemorySize`, and not the JVM's native memory tracking
+(`-XX:NativeMemoryTracking`), which counts the JVM's own allocations, not a library's. The
+process's counters see it (the resident size, `VmRSS` in `/proc/self/status`, PSS, a cgroup's
+`memory.current`), but mixed with the heap and everything else, and a freed page may stay
+counted a while, as the allocator keeps it for reuse before returning it. To calibrate a budget,
+measure apart: in a process that does nothing else, read the resident size, make and evaluate
+the application's documents as it would, on as many threads, and read it again, with the heap
+fixed in size (`-Xms` equal to `-Xmx`, touched with `-XX:+AlwaysPreTouch`) so that its growth
+does not count; repeat with the largest documents expected.
+
 ### Documents as variables
 
 An expression that reads more than one document, such as two versions of a record, or a record
@@ -265,6 +312,14 @@ A `Document` used by several threads is converted once more on each operating sy
 the first time that thread evaluates against it, and a thread keeps its conversion until the
 document is closed. After that, each thread drops its conversion at its next call into jlens: a
 carrier thread that never evaluates again keeps at most one conversion per document closed.
+
+Virtual threads share their carriers, so a document evaluated from many virtual threads is
+converted once per carrier that runs one of them: as many as the cores, by default
+(`jdk.virtualThreadScheduler.parallelism`), and more when the scheduler adds carriers in place
+of blocked ones, up to `jdk.virtualThreadScheduler.maxPoolSize` (256 by default). A large
+document evaluated from a virtual thread per task can thus cost a conversion per core: evaluate
+it from a bounded pool of platform threads instead, and its conversions are as many as the pool's
+threads.
 
 The evaluation grows its stack as it needs, so threads with a small stack (`-Xss`, or a
 platform thread's `stackSize`) work: an evaluation nested too deep stops with `D1011` or

@@ -187,6 +187,15 @@ All notable changes are recorded here. The format follows
   which in Java aborted the JVM. `explain`, `JsonlTracer` and `TracingTracer` write values the
   same way, and the input's hash reads it so.
 
+### Documentation
+
+- The Java guide says which of jlens's allocations fail with an exception (the copies of text
+  into native memory, the heap's, the size limits) and which end the process (a document's
+  conversion, an evaluation's working memory); that under a container's limit, with Linux's
+  usual overcommit, the OOM killer ends the process first; how to bound jlens's native memory
+  and measure it, which the JVM's native memory tracking does not see; and that a document
+  evaluated from virtual threads is converted once per carrier, up to one per core by default.
+
 ## [0.38.0]
 
 The outside reviews' fixes. Four outside reviews of the code found where input could still
