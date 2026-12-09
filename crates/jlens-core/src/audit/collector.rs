@@ -56,6 +56,20 @@ struct Frame {
     start: usize,
 }
 
+impl Frame {
+    /// Drops what the frame captured without recursion (see [`crate::drop_json`]), for a frame
+    /// that is not recorded: its values are as deep as [`super::CaptureLimits::max_depth`] lets them.
+    fn discard(self) {
+        let operands = self.operands.into_iter().flatten().flatten();
+        let rejected = self.filters.into_iter().flat_map(|filter| filter.rejected);
+        self.input
+            .into_iter()
+            .chain(operands)
+            .chain(rejected)
+            .for_each(crate::drop_json);
+    }
+}
+
 impl AuditCollector {
     /// A collector for an evaluation of `input` (used for the header's input hash).
     pub fn new(options: AuditOptions, input: Option<&JsonValue>) -> Self {
@@ -204,10 +218,11 @@ impl Tracer for AuditCollector {
     }
 
     fn exit(&mut self, node: &Node, outcome: Outcome<'_>) {
-        let Some(frame) = self.stack.pop() else {
+        let Some(mut frame) = self.stack.pop() else {
             return;
         };
         if frame.suppressed {
+            frame.discard();
             return;
         }
         let limits = self.options.limits;
@@ -268,18 +283,23 @@ impl Tracer for AuditCollector {
             // they are in `pending`, and its filters. A filter of a predicate the parent holds
             // already adds to it: the root of `[1..12000].([1][false])` gathered 9,501 of one
             // predicate beside a truncated tree (0.38 #31).
-            for filter in frame.filters {
+            for filter in std::mem::take(&mut frame.filters) {
                 match parent.filters.iter_mut().find(|f| f.node == filter.node) {
                     Some(held) => {
                         held.tested += filter.tested;
                         held.passed += filter.passed;
                         let room = limits.max_rejected.saturating_sub(held.rejected.len());
-                        held.rejected.extend(filter.rejected.into_iter().take(room));
+                        let mut rejected = filter.rejected.into_iter();
+                        held.rejected.extend(rejected.by_ref().take(room));
+                        rejected.for_each(crate::drop_json);
                     }
                     None => parent.filters.push(filter),
                 }
             }
             parent.below = parent.below.max(frame.below);
+            frame.discard();
+        } else {
+            frame.discard();
         }
     }
 

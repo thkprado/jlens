@@ -21,7 +21,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub struct Error(Box<ErrorInner>);
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrorInner {
     code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,6 +30,49 @@ struct ErrorInner {
     span: Option<Span>,
     #[serde(flatten)]
     details: Map<String, JsonValue>,
+}
+
+// A detail can be a value as deep as a result (`T2001` on an array 990 levels deep), which
+// `serde_json` would clone, compare and drop by recursion, overflowing a small stack, such as
+// a thread of 128 KiB (0.39 #39).
+impl Clone for ErrorInner {
+    fn clone(&self) -> Self {
+        ErrorInner {
+            code: self.code.clone(),
+            position: self.position,
+            span: self.span,
+            details: self
+                .details
+                .iter()
+                .map(|(k, v)| (k.clone(), crate::json::clone_json(v)))
+                .collect(),
+        }
+    }
+}
+
+impl PartialEq for ErrorInner {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.position == other.position
+            && self.span == other.span
+            && self.details.len() == other.details.len()
+            && self.details.iter().all(|(k, v)| {
+                other
+                    .details
+                    .get(k)
+                    .is_some_and(|w| crate::json::json_eq(v, w))
+            })
+    }
+}
+
+impl Drop for ErrorInner {
+    fn drop(&mut self) {
+        if self.details.values().any(|v| v.is_array() || v.is_object()) {
+            std::mem::take(&mut self.details)
+                .into_iter()
+                .for_each(|(_, v)| crate::drop_json(v));
+        }
+    }
 }
 
 impl Serialize for Error {

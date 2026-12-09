@@ -40,6 +40,7 @@ impl<W: Write> JsonlTracer<W> {
 
     fn write(&mut self, line: JsonValue) {
         if self.error.is_some() {
+            crate::drop_json(line);
             return;
         }
         if let Err(e) = super::deep::write_line(&mut self.out, line) {

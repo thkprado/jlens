@@ -1046,9 +1046,14 @@ impl<'a> Function<'a> {
                 &l.env
             }
             Function::Transform { env, .. } => env,
-            Function::Partial { args, .. } => {
+            Function::Partial { target, args } => {
                 let args = std::mem::take(args).into_iter().flatten();
                 pending.extend(args.filter(owned).map(Held::Value));
+                // The target, a transform, holds a frame that can hold the partial before it:
+                // `$f($n - 1, |$|{}|(?))` chains them by tail recursion (0.39 #39).
+                if Rc::strong_count(target) == 1 {
+                    pending.push(Held::Value(Value::Function(target.clone())));
+                }
                 return;
             }
             _ => return,
@@ -2074,7 +2079,9 @@ impl Inspect for Value<'_> {
     }
 
     fn capture(&self, limits: &crate::audit::CaptureLimits) -> Option<JsonValue> {
-        crate::audit::capture(self, limits, 0)
+        // The capture grows the stack every 16 levels from the 16th; the first ones need the
+        // red zone too, which a tracer called near the end of a small thread lacks (0.39 #39).
+        nest(0, || crate::audit::capture(self, limits, 0))
     }
 
     fn as_bool(&self) -> Option<bool> {

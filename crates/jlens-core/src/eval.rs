@@ -718,6 +718,55 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
     source: Option<Rc<Shared>>,
     finish: impl FnOnce(Output<'_, 'a>) -> Result<R>,
 ) -> Result<R> {
+    let stack_floor = crate::stack::floor();
+    if crate::stack::above(stack_floor) {
+        return evaluate_above(
+            ast,
+            patterns,
+            input,
+            variables,
+            bindings,
+            limits,
+            tracer,
+            source,
+            finish,
+            stack_floor,
+        );
+    }
+    // Called below the floor, as on a thread of 128 KiB, the evaluation runs on a grown stack,
+    // and so does what it does once its last node is left: writing the result, telling the
+    // tracer, and dropping the levels of the input it read, which drop a hundred by recursion
+    // before the rest go to a list (0.39 #39).
+    crate::stack::grow(move || {
+        evaluate_above(
+            ast,
+            patterns,
+            input,
+            variables,
+            bindings,
+            limits,
+            tracer,
+            source,
+            finish,
+            crate::stack::floor(),
+        )
+    })
+}
+
+/// [`evaluate`] on a stack above `stack_floor`, its floor.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_above<'t, 'a, 'v, R>(
+    ast: &'t Ast,
+    patterns: Option<&'t Patterns>,
+    input: Value<'a>,
+    variables: impl Iterator<Item = (&'v str, Value<'a>)>,
+    bindings: &crate::Bindings,
+    limits: Limits,
+    tracer: Option<&'t mut dyn Tracer>,
+    source: Option<Rc<Shared>>,
+    finish: impl FnOnce(Output<'_, 'a>) -> Result<R>,
+    stack_floor: usize,
+) -> Result<R> {
     if ast.has_errors() {
         return Err(Error::new("S0500").at(Default::default(), 0));
     }
@@ -750,7 +799,7 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
         copied: Cell::new(0),
         source,
         literals: Vec::new(),
-        stack_floor: crate::stack::floor(),
+        stack_floor,
     };
     let mut input = input;
     // The host functions are looked up on a miss: a variable, bound to a document or in

@@ -2930,10 +2930,15 @@ fn deep_chains_of_functions_and_audits_drop_cleanly() {
     let run = || {
         let closures = "$f := function($n, $g) { $n = 0 ? $g : $f($n - 1, function() { $g() }) }";
         let partials = "$p := function($n, $acc) { $n = 0 ? $acc : $p($n - 1, $pad(?, $acc)) }";
+        // A partial transform holds the frame of the call that made it, which binds the one
+        // before (0.39 #39).
+        let transforms = "$t := function($n, $acc) { $n = 0 ? $acc : $t($n - 1, |$|{}|(?)) }";
         let cases = [
             // The chain is the result, dropped by the caller.
             ("$f(100000, function() { 1 })", None),
             ("$p(100000, 'a')", None),
+            ("$t(100000, 1)", None),
+            ("$count([$t(100000, 1)])", Some(json!(1))),
             // The chain is dropped by the evaluation.
             ("$count([$f(100000, function() { 1 })])", Some(json!(1))),
             ("$count([$p(100000, 'a')])", Some(json!(1))),
@@ -2944,7 +2949,7 @@ fn deep_chains_of_functions_and_audits_drop_cleanly() {
             ),
         ];
         for (source, expected) in cases {
-            let source = format!("({closures}; {partials}; {source})");
+            let source = format!("({closures}; {partials}; {transforms}; {source})");
             let expr = Expression::compile(&source).unwrap();
             let result = expr.evaluate(None, &Bindings::new()).unwrap();
             if let Some(expected) = expected {
@@ -3021,6 +3026,102 @@ fn values_held_twice_drop_within_the_stack() {
     };
     std::thread::Builder::new()
         .stack_size(1 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// An error that carries a value 990 levels deep is cloned, compared and dropped, and the
+/// values an audit captures that deep but does not keep are dropped and written, on a thread of
+/// 128 KiB (0.39 #39): `serde_json` does each by recursion, a few frames per level.
+#[test]
+fn deep_details_drop_on_a_small_stack() {
+    use jlens_core::audit::{AuditLevel, CaptureLimits, JsonlTracer, drop_tree, explain};
+
+    fn deep() -> serde_json::Value {
+        // `json!([value])` would copy `value` by serializing it, by recursion.
+        let mut value = json!(1);
+        for _ in 0..990 {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        value
+    }
+    fn depth(mut value: &serde_json::Value) -> usize {
+        let mut depth = 0;
+        while let Some(first) = value.as_array().and_then(|items| items.first()) {
+            value = first;
+            depth += 1;
+        }
+        depth
+    }
+    /// A writer that fails every write, as a full disk would.
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let run = || {
+        let input = deep();
+        let limits = CaptureLimits {
+            max_depth: 1_000,
+            ..CaptureLimits::default()
+        };
+        // `T2001` carries the left operand.
+        let error = Expression::compile("$ - 1")
+            .unwrap()
+            .evaluate(Some(&input), &Bindings::new())
+            .unwrap_err();
+        assert_eq!(error.code(), "T2001");
+        assert_eq!(error.value().map(depth), Some(990));
+        let copy = error.clone();
+        assert_eq!(copy, error);
+        drop((copy, error));
+
+        // The item the filter rejects is written by `explain`; the comparison inside the
+        // predicate is not recorded, and its operands, the item among them, are dropped.
+        let audit = jlens_core::audit::AuditOptions {
+            level: AuditLevel::Decisions,
+            limits,
+        };
+        let input_array = serde_json::Value::Array(vec![input]);
+        let (result, tree) = Expression::compile("$[$ = 0]").unwrap().evaluate_audited(
+            Some(&input_array),
+            &Bindings::new(),
+            &Options::new(),
+            &audit,
+        );
+        assert_eq!(result.unwrap(), None);
+        let lines = explain(&tree).lines;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("rejected: [[[["))
+        );
+        drop_tree(tree);
+
+        // A tracer whose writer failed drops the lines it no longer writes.
+        let mut log = JsonlTracer::new(Full, limits);
+        let result = Expression::compile("$")
+            .unwrap()
+            .evaluate_traced(
+                Some(&input_array),
+                &Bindings::new(),
+                &Options::new(),
+                &mut log,
+            )
+            .unwrap();
+        assert!(log.error().is_some());
+        jlens_core::drop_json(result.unwrap());
+        jlens_core::drop_json(input_array);
+    };
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
         .spawn(run)
         .unwrap()
         .join()

@@ -178,7 +178,7 @@ fn filters(n: &AuditNode, depth: usize, out: &mut Vec<ExplanationLine>) {
             f.source, f.passed, f.tested
         ));
         if !f.rejected.is_empty() {
-            let sample: Vec<String> = f.rejected.iter().map(JsonValue::to_string).collect();
+            let sample: Vec<String> = f.rejected.iter().map(super::deep::text).collect();
             text.push_str(&format!("; rejected: {}", sample.join(", ")));
         }
         out.push(ExplanationLine {

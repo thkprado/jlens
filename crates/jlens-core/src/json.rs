@@ -59,6 +59,48 @@ pub fn drop_json(value: JsonValue) {
     }
 }
 
+/// Clones a JSON value as `Clone` does, growing the stack every 16 levels (see [`nest`]):
+/// `serde_json` clones by recursion, a few frames per level, which overflows a small stack on
+/// a value as deep as a result can be.
+pub(crate) fn clone_json(value: &JsonValue) -> JsonValue {
+    fn clone_at(value: &JsonValue, depth: usize) -> JsonValue {
+        match value {
+            JsonValue::Array(items) => nest(depth, || {
+                JsonValue::Array(items.iter().map(|v| clone_at(v, depth + 1)).collect())
+            }),
+            JsonValue::Object(fields) => nest(depth, || {
+                JsonValue::Object(
+                    fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), clone_at(v, depth + 1)))
+                        .collect(),
+                )
+            }),
+            scalar => scalar.clone(),
+        }
+    }
+    clone_at(value, 0)
+}
+
+/// Whether two JSON values are equal, as `==` says, growing the stack every 16 levels as
+/// [`clone_json`] does. Objects compare as sets of fields, whatever their order.
+pub(crate) fn json_eq(a: &JsonValue, b: &JsonValue) -> bool {
+    fn eq_at(a: &JsonValue, b: &JsonValue, depth: usize) -> bool {
+        match (a, b) {
+            (JsonValue::Array(a), JsonValue::Array(b)) => nest(depth, || {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| eq_at(a, b, depth + 1))
+            }),
+            (JsonValue::Object(a), JsonValue::Object(b)) => nest(depth, || {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, a)| b.get(k).is_some_and(|b| eq_at(a, b, depth + 1)))
+            }),
+            (a, b) => a == b,
+        }
+    }
+    eq_at(a, b, 0)
+}
+
 fn write(out: &mut String, value: &JsonValue, pretty: bool, depth: usize) {
     let newline = |out: &mut String, depth: usize| {
         if pretty {

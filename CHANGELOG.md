@@ -169,6 +169,16 @@ All notable changes are recorded here. The format follows
   `0`: pass `text.length` for the end. A host function's
   own exception is rethrown over an exception of the input kept from a read the evaluation
   went past (`$distinct` hashing an item whose getter throws).
+- Drops on a small stack in the core (0.39 #39). A chain of partial transforms built by tail
+  recursion (`$f($n - 1, |$|{}|(?))`, 100,000 deep) dropped by recursion and overflowed the
+  stack, the CLI's 64 MiB thread included: a partial application now hands its target to the
+  list its arguments go to. An `Error` clones and compares its details a level at a time and
+  drops them without recursion, so that a `T2001` that carries a value 990 levels deep no
+  longer overflows a thread of 128 KiB. An evaluation called with less of the stack left than
+  it keeps free, as on such a thread, runs on a grown stack, the result's conversion, the
+  tracer's `end` and the drop of the input's levels it read included. `explain` writes a
+  rejected item a level at a time, and `JsonlTracer` and the audit's collector drop the values
+  they no longer keep without recursion.
 
 ### Step counts
 
