@@ -2,11 +2,12 @@
 
 jlens vendors the language-neutral test suite of the reference implementation
 ([jsonata-js](https://github.com/jsonata-js/jsonata), MIT) in `tests/jsonata-suite/`, from
-its tag v2.3.1. The suite has 103 groups and 1,987 cases. The harness lives in
+its tag v2.3.2. The suite has 103 groups and 2,013 cases. The harness lives in
 `crates/jlens-core/tests/conformance.rs` and mirrors `test/run-test-suite.js`:
 
 - Each case is one test, named `<group>/<file>`, or `<group>/<file>#<index>` for files that hold
-  an array of cases.
+  an array of cases. A case that holds a lone UTF-16 surrogate, which a Rust string cannot hold,
+  fails to load; in a file of several cases the others load and run.
 - The input comes from `data`. If there is no `data`, the input is the named `dataset`;
   `"dataset": null` means *undefined* input.
 - `timelimit` and `depth` map to `Options::timeout` and `Options::max_depth`.
@@ -44,6 +45,7 @@ cargo xtask conformance --update-baseline  # also rewrites baseline.txt
 |---|---|
 | `function-string/case019`, `template-strings/case048` | `1/0` overflows to infinity, which JSON cannot hold: jlens fails with `D1001` at the division, where jsonata-js passes the infinity on and the cast to a string fails with `D3001`. |
 | `function-encodeUrl/case002`, `function-encodeUrlComponent/case002` | The data contains a lone UTF-16 surrogate (U+D800), which Rust's UTF-8 strings cannot represent. |
+| `function-pad/pad-characters#7`, `function-substring/characters#1` to `#3` | The expected result holds a lone UTF-16 surrogate, which Rust's UTF-8 strings cannot represent; jlens reads the expression's lone `\uD800` or `\uDC00` as U+FFFD. |
 | `boolean-expresssions/issue765#10` to `#13` | `1e308 * 10` overflows to infinity: jlens fails with `D1001` at the `*`, jsonata-js at the `and` or `or` that converts the infinity to a boolean. The code is the same, the token and position are not. |
 | `function-fromMillis/issue853#30` and `#31` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js writes each component as NaN. |
 | `function-fromMillis/outOfRange#0` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js writes its names, words, roman numerals and letters as empty strings. |
@@ -139,7 +141,7 @@ whose tail calls were marked without growing the stack. They are not tracked fur
 ## Differential testing
 
 The suite covers the cases its authors thought of. Differential testing covers others: it
-generates expressions and runs them in jlens and in jsonata-js 2.3.1, which must agree on the
+generates expressions and runs them in jlens and in jsonata-js 2.3.2, which must agree on the
 result or, when the expression fails, on the error code.
 
 ```sh

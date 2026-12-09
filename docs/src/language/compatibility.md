@@ -1,6 +1,6 @@
 # Compatibility with jsonata-js
 
-jlens targets the behaviour of jsonata-js **2.3.1**, as specified by its official test suite. It
+jlens targets the behaviour of jsonata-js **2.3.2**, as specified by its official test suite. It
 copies that behaviour, quirks included, unless copying would cost precision, correctness or
 performance: a result made inexact by JavaScript's rounding, a result that is wrong by the JSONata
 documentation or exposes a JavaScript internal, or a slower common path. This page records
@@ -22,6 +22,8 @@ gives, except for a `$clone` bound at the top level, below. jsonata-js 2.3.1 cha
 results: a group-by, a predicate or `[]` on a call in tail position of a lambda is applied
 (pull request #885), an order-by keeps the variables bound before it (#886), and `$spread`
 returns a function unchanged (#887). jlens gave those results already, the first since 0.38.
+jsonata-js 2.3.2 changed no result: `$pad`, `$length` and `$substring` use memory in proportion
+to their result (#892), as jlens's did.
 
 ## Differences
 
@@ -39,7 +41,8 @@ its time zone or JavaScript's internals.
 | Error `position` | UTF-16 offset | The same UTF-16 offset, plus a byte `span` |
 
 Two suite cases pass a lone surrogate to `$encodeUrl` / `$encodeUrlComponent` to provoke an
-error. jlens cannot represent that input, so it skips those two cases.
+error, and four expect one in the result of `$pad` or `$substring`. jlens cannot represent that
+input or that result, so it skips those six cases.
 
 ### Parsing
 

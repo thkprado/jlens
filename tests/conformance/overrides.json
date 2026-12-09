@@ -16,6 +16,22 @@
     "reason": "The case file contains a lone UTF-16 surrogate (U+D800). Rust strings are UTF-8 and cannot represent it, so neither the test data nor a jlens input can carry this value.",
     "skip": true
   },
+  "function-pad/pad-characters#7": {
+    "reason": "The expected result holds lone UTF-16 surrogates (U+D800). Rust strings are UTF-8 and cannot represent them: jlens reads the expression's `\\uD800` as U+FFFD and pads with that (see \"String representation\" in docs/src/language/compatibility.md).",
+    "skip": true
+  },
+  "function-substring/characters#1": {
+    "reason": "The expected result holds a lone UTF-16 surrogate (U+D800). Rust strings are UTF-8 and cannot represent it: jlens reads the expression's `\\uD800` as U+FFFD (see \"String representation\" in docs/src/language/compatibility.md).",
+    "skip": true
+  },
+  "function-substring/characters#2": {
+    "reason": "The expected result is a lone UTF-16 surrogate (U+D800). Rust strings are UTF-8 and cannot represent it: jlens reads the expression's `\\uD800\\uDC00` as one character and the last `\\uD800` as U+FFFD (see \"String representation\" in docs/src/language/compatibility.md).",
+    "skip": true
+  },
+  "function-substring/characters#3": {
+    "reason": "The expected result holds lone UTF-16 surrogates (U+DC00, U+D800). Rust strings are UTF-8 and cannot represent them: jlens reads the expression's lone `\\uDC00` and `\\uD800` as U+FFFD each (see \"String representation\" in docs/src/language/compatibility.md).",
+    "skip": true
+  },
   "boolean-expresssions/issue765#10": {
     "reason": "`1e308 * 10` overflows to infinity: jlens raises D1001 at the `*`, where jsonata-js passes Infinity on and raises D1001 at the `and` that converts it to a boolean (see \"A number that overflows to infinity\" in docs/src/language/compatibility.md). The code is the same; the token and the position are those of the operator that overflowed.",
     "alternateCode": "D1001"
