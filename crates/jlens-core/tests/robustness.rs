@@ -159,6 +159,8 @@ fn valid() -> impl Strategy<Value = String> {
                 .clone()
                 .prop_map(|v| format!("items#$i[[$i, $x[0]]].{v}")),
             inner.clone().prop_map(|v| format!("items@$o.{v}")),
+            // Tuples in parentheses filtered by `%`, whose `$x` is not the block's (0.39 #38).
+            (inner.clone(), inner.clone()).prop_map(|(p, v)| format!("((items@$x.a)[%.{p}]; {v})")),
             // Template strings, nested and as a path step (0.37 #8).
             (inner.clone(), inner.clone())
                 .prop_map(|(v, w)| format!(r"«a {{{v}}} \{{b\}} {{{w}}}»")),

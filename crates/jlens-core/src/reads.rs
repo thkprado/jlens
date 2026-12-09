@@ -468,6 +468,9 @@ struct Analysis<'n> {
     /// function with the context of the lambda's call, which a function reading its context
     /// reads (0.38 #30).
     tail: bool,
+    /// The node about to be analysed gives its tuples to the path or block that holds it, which
+    /// sees the variables it binds (0.39 #38).
+    gives_tuples: bool,
     /// See [`Variables::builtins`]. A field counts too: `name()` looks up a variable `name`.
     builtins: BTreeSet<&'static str>,
     /// How many nodes around the one being analysed, within its scope, may leave it out: all
@@ -620,6 +623,7 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
         escaped: false,
         context_functions: false,
         tail: false,
+        gives_tuples: false,
         builtins: BTreeSet::new(),
         conditional: 0,
         sites,
@@ -983,6 +987,16 @@ impl<'n> Analysis<'n> {
     }
 
     fn node(&mut self, node: &'n Node, context: &[Place], scope: usize) -> Places {
+        // A node that gives tuples, a path that binds `@`, `#` or `%` labels or a block around
+        // one, binds their variables in the path or block that holds it. Held by neither, as a
+        // block filtered by `%` (`(a@$x.b)[%.k]`), it has a scope of its own, which covers its
+        // predicate too (0.39 #38).
+        let gives_tuples = std::mem::take(&mut self.gives_tuples);
+        let scope = if node.attrs.tuple && !gives_tuples {
+            self.new_scope(scope)
+        } else {
+            scope
+        };
         let mut value = match &node.kind {
             NodeKind::Path { steps, .. } => self.path(node, steps, context, scope),
             NodeKind::Binary { lhs, rhs, .. } => {
@@ -1059,7 +1073,8 @@ impl<'n> Analysis<'n> {
             NodeKind::Block { exprs, frame } => {
                 let scope = if *frame { self.new_scope(scope) } else { scope };
                 let mut value = Vec::new();
-                for expr in exprs {
+                for (ii, expr) in exprs.iter().enumerate() {
+                    self.gives_tuples = node.attrs.tuple && ii + 1 == exprs.len();
                     value = self.eval(expr, context, scope);
                 }
                 value
@@ -1177,7 +1192,10 @@ impl<'n> Analysis<'n> {
                     }
                     context.clone()
                 }
-                _ => self.eval(step, &context, scope),
+                _ => {
+                    self.gives_tuples = step.attrs.tuple;
+                    self.eval(step, &context, scope)
+                }
             };
             if let Some(label) = &step.attrs.ancestor_label {
                 let seq = self.next_seq();
@@ -1956,6 +1974,53 @@ mod tests {
         }
         for source in ["($x := 1; $x)", "a ? ($x := 1; $x) : 2"] {
             assert_eq!(reads(source)["bindings"].get("x"), None, "{source}");
+        }
+    }
+
+    /// A path that binds `@` inside parentheses and is filtered by `%` gives its tuples to the
+    /// block's predicate alone: its variables are bound in a scope that covers the path and the
+    /// predicate, not in the enclosing block's (0.39 #38). The results are jsonata-js 2.3.2's.
+    #[test]
+    fn a_tuple_path_in_parentheses_binds_in_a_scope_of_its_own() {
+        let input = json!({
+            "other": {"secret": 42},
+            "root": {"a": {"id": 7, "k": 1}, "b": {"v": 3}, "k": 1}
+        });
+        let bindings = Bindings::new().var("x", json!({"secret": 5}));
+        let options = crate::Options::new();
+        for (source, expected) in [
+            (
+                "($x := other; root.($y := 1; (a@$x.b)[%.k]; $x.secret))",
+                json!(42),
+            ),
+            ("root.((a@$x.b)[%.k]; $x.secret)", json!(5)),
+            ("root.((a@$x.b)[%.k = $x.k].v)", json!(3)),
+            ("root.((a@$x.b)[%.k = $x.id - 6]; $x.secret)", json!(5)),
+            ("root.(($z := 1; a@$x.b)[%.k]; $x.secret)", json!(5)),
+            ("root.(($z := 1; a@$x.b)[%.k = $x.k].v)", json!(3)),
+            ("root.(((a@$x.b))[%.k = $x.k].v)", json!(3)),
+            // Given to a path, the tuples bring their variables to its next steps, but not
+            // those of a block's frame.
+            ("root.(a@$x.b)[%.k = 1].{'i': $x.id}", json!({"i": 7})),
+            ("root.((a@$x.b))[%.k = 1].[$x.id]", json!([7])),
+            ("root.(($z := 1; a@$x.b))[%.k = 1].[$x.id, $z]", json!([7])),
+            // `[%.k]` is `[1]`, a position.
+            ("root.(a@$x.b)[%.k].$x.id", JsonValue::Null),
+        ] {
+            let expected = (!expected.is_null()).then_some(expected);
+            let expr = Expression::compile(source).unwrap();
+            let reads = expr.reads();
+            let whole = expr.evaluate_with(Some(&input), &bindings, &options);
+            assert_eq!(whole.unwrap(), expected, "{source}");
+            let cut_input = reads.input().map(|read| read.cut(&input));
+            let mut cut_bindings = Bindings::new();
+            if let Some(read) = reads.binding("x") {
+                cut_bindings = cut_bindings.var("x", read.cut(&json!({"secret": 5})));
+            }
+            let cut = expr.evaluate_with(cut_input.as_ref(), &cut_bindings, &options);
+            assert_eq!(cut.unwrap(), expected, "{source} reads {reads:?}");
+            let document = expr.evaluate_document(&Document::new(&input), &bindings, &options);
+            assert_eq!(document.unwrap(), expected, "{source} against a document");
         }
     }
 

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 71fa420f950e095f9c637c0ae2a0f22aba96ce060216f2ab5e95fd738eb7c24e # shrinks to source = "($clone := 1; ((items@$x.a)[%.a]; $x) ~> |a|{'p': 1}|)"
+cc f48900b4434b16752723c447644565cb31262a573ee47bc2d2f4afcbe59929f1 # shrinks to source = "items.«{%.a}-{($clone := a; ((items@$x.a)[%.a]; (price ? $x : a)) ~> |a|{'p': a}|)}»"

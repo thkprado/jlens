@@ -99,6 +99,11 @@ All notable changes are recorded here. The format follows
   variable that may hold many places takes time in proportion to them (100 nested conditional
   assignments of 128 fields took ~270 ms), and `sites` lists a plain name that ends in a
   backquote (`` x.a` ``).
+- `reads` binds the variables of a path in parentheses filtered by `%` in a scope of its own,
+  which covers the path and its predicate: `($x := other; root.((a@$x.b)[%.k]; $x.secret))`
+  took the later `$x` for the path's, so it gave undefined on an input cut by its reads, and
+  `root.((a@$x.b)[%.k]; $x.secret)` left the binding `x` out, so `evaluate_document` dropped
+  it; jsonata-js gives the outer `$x.secret` in both.
 - `jlens-regress` 0.35.4: with the `utf16` feature, a backreference keeps surrogate pairs whole
   without `u` too, as the UTF-16 searches step over whole pairs in any mode: `(\uD800)a\1.*z`
   matched half a pair and then stepped back past the start of the text, a panic in a debug
