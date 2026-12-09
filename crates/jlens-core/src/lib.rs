@@ -143,6 +143,25 @@ pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
     }
 }
 
+/// Checks a regular expression literal, `/pattern/flags`, as an evaluation compiles it: the same
+/// verdict and the same `S0302` error, with the engine's reason, the checks of the flags
+/// included.
+///
+/// An expression whose literal has an invalid pattern still compiles: the error is raised when
+/// an evaluation reaches the literal. Tooling that checks an expression before it runs calls
+/// this for each [`NodeKind::Regex`] of its tree, as `jlens-schema`'s language service does.
+///
+/// ```
+/// assert!(jlens_core::check_regex("a{1,2}", "i").is_ok());
+/// let err = jlens_core::check_regex("a{2,1}", "").unwrap_err();
+/// assert_eq!(err.code(), "S0302");
+/// assert!(err.message().starts_with("Invalid regular expression: /a{2,1}/: "));
+/// assert_eq!(jlens_core::check_regex("a", "ii").unwrap_err().code(), "S0302");
+/// ```
+pub fn check_regex(pattern: &str, flags: &str) -> Result<()> {
+    regex::Pattern::new(pattern, flags).map(drop)
+}
+
 /// A compiled JSONata expression.
 ///
 /// Compile once with [`Expression::compile`] and evaluate many times. A compiled expression is

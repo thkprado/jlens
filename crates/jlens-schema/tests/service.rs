@@ -2362,3 +2362,52 @@ fn hover_and_completion_show_a_variable_that_holds_an_array() {
         .unwrap();
     assert_eq!(item.detail.as_deref(), Some("array<number>"));
 }
+
+#[test]
+fn diagnostics_report_invalid_regular_expressions_as_evaluation_does() {
+    let svc = LanguageService::new(None);
+    // Each invalid literal is reported at its span with the message the evaluation raises when
+    // it reaches the literal; the literal need not be reached.
+    let cases: &[(&str, &[&str])] = &[
+        ("$match('aa', /a{1,2}/i)", &[]),
+        ("$match('a', /\\p{L}/u) and $match('a', /[a--b]/v)", &[]),
+        ("$match('aa', /a{2,1}/)", &["/a{2,1}/"]),
+        ("$match('a', /(?i)a/)", &["/(?i)a/"]),
+        ("$match('a', /\\p{Foo}/u)", &["/\\p{Foo}/u"]),
+        ("$match('a', /a/ii)", &["/a/ii"]),
+        ("$match('a', /a/uv)", &["/a/uv"]),
+        // Where no evaluation of these texts reaches them.
+        ("false ? $match('a', /a{2,1}/)", &["/a{2,1}/"]),
+        ("function($s) { $replace($s, /[b-a]/, '') }", &["/[b-a]/"]),
+        ("«{$split('a', /a**/)}»", &["/a**/"]),
+        // Each occurrence, the same literal twice included.
+        (
+            "$match('a', /a**/) & $match('a', /a/) & $match('a', /a**/)",
+            &["/a**/", "/a**/"],
+        ),
+    ];
+    for (text, literals) in cases {
+        let got = svc.diagnostics(text);
+        let spans: Vec<&str> = got
+            .iter()
+            .map(|d| &text[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(spans, *literals, "{text}");
+        for d in &got {
+            assert_eq!(d.severity, jlens_core::Severity::Error, "{text}");
+            assert_eq!(d.code, "S0302", "{text}");
+            let literal = &text[d.span.start..d.span.end];
+            let err = jlens_core::Expression::compile(&format!("$match('a', {literal})"))
+                .unwrap()
+                .evaluate(None, &jlens_core::Bindings::new())
+                .unwrap_err();
+            assert_eq!((err.code(), err.message()), ("S0302", d.message.clone()));
+        }
+        // From the cache, and from a clone, which starts without one.
+        assert_eq!(svc.diagnostics(text), got, "{text}");
+        assert_eq!(svc.clone().diagnostics(text), got, "{text}");
+    }
+    // A syntax error elsewhere does not hide them.
+    let codes = diagnostic_codes(&svc, "$match('a', /a**/) +");
+    assert!(codes.contains(&"S0302".to_owned()), "{codes:?}");
+}

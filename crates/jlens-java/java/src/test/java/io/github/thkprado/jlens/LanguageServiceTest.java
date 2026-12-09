@@ -63,6 +63,23 @@ class LanguageServiceTest {
     }
 
     @Test
+    void anInvalidRegularExpressionIsAnError() {
+        try (LanguageService service = LanguageService.of(null)) {
+            // Reported at the literal, which an evaluation of this text never reaches.
+            String text = "\"é😀\" = \"\" and $match(\"a\", /a**/)";
+            List<Diagnostic> found = service.diagnostics(text);
+            assertEquals(List.of("S0302"), codes(found));
+            Diagnostic diagnostic = found.get(0);
+            assertEquals(Diagnostic.Severity.ERROR, diagnostic.severity());
+            assertEquals(new Span(27, 32), diagnostic.span());
+            assertEquals("/a**/", text.substring(diagnostic.span().start(), diagnostic.span().end()));
+            assertTrue(diagnostic.message().startsWith("Invalid regular expression: /a**/: "),
+                    diagnostic.message());
+            assertEquals(List.of(), service.diagnostics("$match(\"a\", /a{1,2}/i)"));
+        }
+    }
+
+    @Test
     void spansCountUtf16CodeUnits() {
         try (Schema schema = Schema.fromJson(ORDER.getBytes(StandardCharsets.UTF_8));
                 LanguageService service = LanguageService.of(schema)) {

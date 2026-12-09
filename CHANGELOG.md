@@ -8,6 +8,13 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- The language service's diagnostics report a regular expression literal whose pattern or
+  flags the engine refuses (`/a{2,1}/`, `/(?i)a/`, `/\p{Foo}/u`) as `S0302` at the literal, with
+  the message an evaluation raises when it reaches it; `jlens check`, the language server,
+  the Wasm and Java `LanguageService` and the C API report it alike, so that an application
+  that validates rules when they are saved refuses one. `jlens_core::check_regex` gives the
+  evaluation's verdict on a pattern and its flags. Compilation and evaluation are unchanged:
+  an expression that holds such a literal still compiles.
 - `jlens check` and `jlens test` in a project's CI, with no change to the CLI: the CLI guide
   holds a GitHub Actions workflow that installs a pinned release, verifies its attestation and
   runs both; the problem matcher `.github/matchers/jlens-check.json` turns each problem that

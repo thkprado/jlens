@@ -20,7 +20,12 @@ JavaScript. jsonata-js knows only `i` and `m`, and rejects an expression with `u
 The syntax and semantics are those of JavaScript regular expressions (ECMAScript). They include
 character classes, quantifiers (greedy and lazy), groups, backreferences, lookahead and
 lookbehind, and Unicode escapes. jlens uses the [regress](../adr/0002-regress.md) engine,
-which follows the ECMAScript specification. An invalid pattern fails with `S0302`.
+which follows the ECMAScript specification. An invalid pattern, like a flag given twice, fails
+with `S0302` when an evaluation reaches the literal: an expression that holds one compiles, and
+`false ? $match(s, /a{2,1}/) : 0` gives `0`, where jsonata-js refuses the expression when it
+parses it. The language service's diagnostics report such a literal at its place, with the same
+message, as `jlens check` and the editors do; `jlens_core::check_regex` gives the evaluation's
+verdict on a pattern and its flags.
 
 Like JavaScript's, the engine backtracks, so some patterns take exponential time on inputs they
 almost match: `/^(a+)+$/` on thirty `a` followed by `!` tries half a billion ways to split the

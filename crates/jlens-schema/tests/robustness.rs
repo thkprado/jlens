@@ -10,7 +10,7 @@ const TOKENS: &[&str] = &[
     "1", "'s'", "\"t\"", ".", "[", "]", "(", ")", "{", "}", ":", ",", ";", "=", "!=", "and", "in", "?",
     ":=", "~>", "&", "**", "^(", "@$v", "#$i", "function($v){", "$sum(", "$substring(",
     "$map(", "$rate(", "%", "%.", "login =", "name in", "or", "type =", "unitPrice in [", "$summ(", "$bad(", "/* c */", "/** @label \"x\" */", "\"", "'", "`", "é", "𝄞", " ", "\n",
-    "«", "»", "<<", ">>", "/", "/a,(b)/", "/i", "*", "\\", "\\{", "~> $replace(", "\u{a0}",
+    "«", "»", "<<", ">>", "/", "/a,(b)/", "/a{2,1}/", "/[é-a]/u", "/i", "*", "\\", "\\{", "~> $replace(", "\u{a0}",
 ];
 
 /// The types a JSON value has, as the typing names them.
@@ -88,6 +88,13 @@ proptest! {
             if d.code == "W0206" {
                 // The warning points at a literal.
                 prop_assert!(jlens_core::parse(&text[d.span.start..d.span.end]).is_ok(), "{d:?}");
+            }
+            if d.code == "S0302"
+                && let Ok(ast) = jlens_core::parse(&text[d.span.start..d.span.end])
+                && let jlens_core::NodeKind::Regex { pattern, flags } = &ast.root.kind
+            {
+                // A literal the engine refuses, as an evaluation would.
+                prop_assert!(jlens_core::check_regex(pattern, flags).is_err(), "{d:?}");
             }
         }
         // What the typing says of the result points into the text, and holds for the sample

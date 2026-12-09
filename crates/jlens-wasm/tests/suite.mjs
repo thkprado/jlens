@@ -1170,6 +1170,10 @@ export const cases = [
     const help = service.signatureHelp("$substring('abc', ", 18);
     equal([help.name, help.activeParam], ["$substring", 1]);
     equal(new j.LanguageService().diagnostics("a +").map((d) => d.code), ["S0207"]);
+    // A literal the regex engine refuses, which an evaluation of this text never reaches.
+    const regex = new j.LanguageService().diagnostics("'𝄞' = '' and $match('a', /a**/)");
+    equal(regex.map((d) => [d.code, d.severity, d.span]), [["S0302", "error", { start: 26, end: 31 }]]);
+    ok(regex[0].message.startsWith("Invalid regular expression: /a**/: "), regex[0].message);
   }],
 
   ["declared host functions in the language service", (j) => {

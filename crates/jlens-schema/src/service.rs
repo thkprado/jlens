@@ -12,6 +12,7 @@ use serde_json::Value as JsonValue;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 
 use crate::shape::{Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary};
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins};
@@ -479,6 +480,83 @@ pub struct LanguageService {
     /// The steps whose body an expression is (`None` for `[]` at the root): empty for the
     /// document.
     pub(crate) context: Vec<Option<String>>,
+    /// The verdicts on the regular expressions of the last text checked.
+    regexes: RegexVerdicts,
+}
+
+/// The verdicts of [`jlens_core::check_regex`] on the regular expression literals of the last
+/// text [`LanguageService::diagnostics`] checked, by pattern and flags: the error's message, or
+/// `None` for a valid literal. A text checked at each keystroke then compiles only the literals
+/// that changed, and the cache holds no more than one text's literals. A clone starts empty.
+#[derive(Default)]
+struct RegexVerdicts(Mutex<HashMap<(String, String), Option<String>>>);
+
+impl Clone for RegexVerdicts {
+    fn clone(&self) -> Self {
+        RegexVerdicts::default()
+    }
+}
+
+impl std::fmt::Debug for RegexVerdicts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegexVerdicts")
+    }
+}
+
+impl RegexVerdicts {
+    /// `S0302` for each literal of `ast` whose pattern or flags the engine refuses, at the
+    /// literal's span.
+    fn diagnostics(&self, ast: &Ast) -> Vec<Diagnostic> {
+        let mut literals = Vec::new();
+        regex_literals(&ast.root, &mut literals);
+        if literals.is_empty() {
+            return Vec::new();
+        }
+        // Taken out while the literals are checked, so that no lock is held while they compile;
+        // a text checked at the same time on another thread only misses the cache.
+        let mut last = std::mem::take(&mut *self.lock());
+        let mut verdicts = HashMap::with_capacity(literals.len());
+        let mut out = Vec::new();
+        for (node, pattern, flags) in literals {
+            let key = (pattern.to_owned(), flags.to_owned());
+            let verdict = match verdicts.get(&key) {
+                Some(verdict) => Option::clone(verdict),
+                None => {
+                    let verdict = last.remove(&key).unwrap_or_else(|| {
+                        jlens_core::check_regex(pattern, flags)
+                            .err()
+                            .map(|e| e.message())
+                    });
+                    verdicts.insert(key, verdict.clone());
+                    verdict
+                }
+            };
+            if let Some(message) = verdict {
+                out.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "S0302".to_owned(),
+                    message,
+                    span: node.span,
+                });
+            }
+        }
+        *self.lock() = verdicts;
+        out
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Option<String>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The regular expression literals of the tree under `node`, with their patterns and flags.
+fn regex_literals<'a>(node: &'a Node, out: &mut Vec<(&'a Node, &'a str, &'a str)>) {
+    jlens_core::stack::grow(|| {
+        if let NodeKind::Regex { pattern, flags } = &node.kind {
+            out.push((node, pattern, flags));
+        }
+        node.for_each_child(|child| regex_literals(child, out));
+    });
 }
 
 /// Lexical situation at an offset.
@@ -1390,6 +1468,7 @@ impl LanguageService {
             functions: Vec::new(),
             result: None,
             context: Vec::new(),
+            regexes: RegexVerdicts::default(),
         }
     }
 
@@ -1960,7 +2039,9 @@ impl LanguageService {
     /// Syntax errors, annotation warnings, references to fields the schema does not have,
     /// literals compared with a field outside its declared `enum` or `const`, calls of unknown
     /// functions, with the wrong number of arguments or with arguments of types the signature
-    /// does not accept, and, when variables are declared, references to variables that are not.
+    /// does not accept, when variables are declared, references to variables that are not, and
+    /// regular expression literals whose pattern or flags are invalid (`S0302`, which an
+    /// evaluation raises only when it reaches the literal).
     pub fn diagnostics(&self, text: &str) -> Vec<Diagnostic> {
         let ast = self.parse(text);
         let mut out = ast.diagnostics.clone();
@@ -2050,6 +2131,7 @@ impl LanguageService {
         }
         out.extend(self.call_diagnostics(&calls, &bound));
         out.extend(self.variable_diagnostics(&variables, &calls, &bound));
+        out.extend(self.regexes.diagnostics(&ast));
         out.sort_by_key(|d| d.span.start);
         out
     }
