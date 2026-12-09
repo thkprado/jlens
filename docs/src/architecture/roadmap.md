@@ -146,7 +146,10 @@ definitions that are not recursive (`d0.a` a `$ref` to `d1`, and so on) fails to
 that of `b683818`: `maxDepth` in WebAssembly without a cap (the WebAssembly guide already says
 that past the default V8's stack may overflow and leave the instance unusable; a cap is a change
 of contract, for 0.40 #4), and the walks over values without `stack::exhausted()` in wasm32, where
-V8's stack runs out first, unless #20 takes them. From that of `8e80a9a`: `jlens-regress`'s `Regex::expand_replacement` with a group number past the limit and `ByteBitmap`'s `Debug` (upstream's code, which jlens does not call, kept as upstream's), its `Matches` under the nightly `pattern` feature (past the fusing of #44), and a false `W0206` the review gives for an override with an `enum` and no `type`, which was not reproduced.
+V8's stack runs out first, unless #20 takes them. From that of `8e80a9a`: `jlens-regress`'s `Regex::expand_replacement` with a group number past the limit and `ByteBitmap`'s `Debug` (upstream's code, which jlens does not call, kept as upstream's), its `Matches` under the nightly `pattern` feature (past the fusing of #44), and a false `W0206` the review gives for an override with an `enum` and no `type`, which was not reproduced. Found in #38: a block with
+a frame of its own that gives its tuples to a path (`root.(($z := 1; a@$x.b))[%.k = 1].[$x.id]`)
+makes `reads` read the whole input and list the binding `x`, though the path's next steps read
+only `root.a.id` through `$x`; the result is right, the cut larger than it needs to be.
 
 ## 0.40: what the Java adoption shows
 
