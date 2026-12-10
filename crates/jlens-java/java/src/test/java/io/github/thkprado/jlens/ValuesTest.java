@@ -136,4 +136,48 @@ class ValuesTest {
         assertEquals(0L, value);
         assertEquals(990, depth);
     }
+
+    /** A list nested {@code depth} levels around {@code 0}. */
+    private static Object deepList(int depth) {
+        Object value = 0L;
+        for (int i = 0; i < depth; i++) {
+            value = List.of(value);
+        }
+        return value;
+    }
+
+    @Test
+    void deepValuesCrossOnASmallStack() throws Exception {
+        // The C API copied an error's value into its envelope and dropped both by recursion,
+        // and dropped `evaluateJson`'s result, a host function's arguments and result, and the
+        // bindings' variables the same way: each aborted the JVM on a small stack (0.39 #40).
+        String deep = "($f := function($n) { $n = 0 ? 0 : {\"a\": $f($n - 1)} }; $f(990))";
+        // Built here: the bindings are closed, and their variables dropped, on the small stack.
+        Bindings bindings = Bindings.builder()
+                .value("x", deepList(990))
+                .function("echo", "<af:x>", args -> {
+                    Object back = ((JsonataFunction) args.get(1)).call(args.get(0));
+                    return List.of(back);
+                })
+                .build();
+        AtomicReference<Object> outcome = new AtomicReference<>();
+        Thread thread = new Thread(null, () -> {
+            List<Object> seen = new ArrayList<>();
+            try (Expression failing = Expression.compile(deep + " - 1");
+                    Expression json = Expression.compile(deep);
+                    Expression echo = Expression.compile("$count($echo($x, function($v) { $v }))");
+                    bindings) {
+                seen.add(assertThrows(JlensException.class, failing::evaluate).code());
+                seen.add(failing.evaluateWithAudit(null).error().code());
+                seen.add(json.evaluateJson().length());
+                seen.add(echo.evaluate(null, bindings));
+                outcome.set(seen);
+            } catch (Throwable e) {
+                outcome.set(e);
+            }
+        }, "small stack", 128 << 10);
+        thread.start();
+        thread.join();
+        assertEquals(List.of("T2001", "T2001", 990 * 6 + 1, 1L), outcome.get());
+    }
 }

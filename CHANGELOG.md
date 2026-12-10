@@ -179,6 +179,16 @@ All notable changes are recorded here. The format follows
   tracer's `end` and the drop of the input's levels it read included. `explain` writes a
   rejected item a level at a time, and `JsonlTracer` and the audit's collector drop the values
   they no longer keep without recursion.
+- Drops on a small stack in the bindings (0.39 #40). The C API copied an error's value into its
+  envelope and dropped both by recursion, so `evaluate` and `evaluateWithAudit` aborted the JVM
+  on a thread of 128 KiB when a `T2001` carried a value 990 levels deep: the envelope is now
+  written from the error. `evaluateJson`'s result, a host function's arguments and result, a
+  function's arguments and result when a host function calls it, the variables of `Bindings`
+  (cloned and dropped a level at a time), a Python `Document` made from a value, the audit's
+  input on an early return, and what a conversion read before it failed are dropped without
+  recursion in the core, the C API, Python and WebAssembly. `Schema::to_json_schema` nests two
+  levels for each step of a path, up to 2,000: the CLI and WebAssembly drop it without
+  recursion, and its documentation says to.
 
 ### Step counts
 

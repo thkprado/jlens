@@ -38,8 +38,8 @@ use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 use convert::{
-    Registered, convert_audit_spans, convert_spans, error_json, from_js, js_error, ser_to_js,
-    to_js, type_error,
+    Owned, Registered, convert_audit_spans, convert_spans, error_json, from_js, js_error,
+    ser_to_js, to_js, type_error,
 };
 use host::Scope;
 use output::{JsBuilder, NoInput};
@@ -199,7 +199,12 @@ impl Expression {
             None => None,
         };
         let result = self.run(&scope, document.as_ref(), &bindings, &options)?;
-        Ok(result.map(|v| jlens_core::format_json(&v, false)))
+        Ok(result.map(|value| {
+            let text = jlens_core::format_json(&value, false);
+            // It nests up to 1,000 levels (0.39 #40).
+            jlens_core::drop_json(value);
+            text
+        }))
     }
 
     /// Evaluates the expression against a `Document` converted beforehand, which avoids
@@ -233,21 +238,22 @@ impl Expression {
         bindings: Option<JsValue>,
         options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        let input = match &input {
+        // Dropped without recursion on every way out (0.39 #40).
+        let input = Owned(match &input {
             Some(input) => from_js(input, "input")?,
             None => None,
-        };
+        });
         let scope = Scope::enter(&self.offsets);
         let bindings = self.bindings(&scope, bindings)?;
         let eval_options = convert::options(options.as_ref())?;
         let audit_options = audit_options(options.as_ref())?;
         let (result, tree) =
             self.inner
-                .evaluate_audited(input.as_ref(), &bindings, &eval_options, &audit_options);
+                .evaluate_audited(input.0.as_ref(), &bindings, &eval_options, &audit_options);
         let explanation = audit::explain(&tree);
         // The result, the input and the values the audit captures nest up to 1,000 levels,
         // which their recursive drops overflow the stack with (0.39 #20).
-        input.into_iter().for_each(jlens_core::drop_json);
+        drop(input);
         let mut out = serde_json::Map::new();
         match result {
             Ok(Some(value)) => {

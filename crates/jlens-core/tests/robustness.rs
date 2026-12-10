@@ -3128,6 +3128,64 @@ fn deep_details_drop_on_a_small_stack() {
         .unwrap();
 }
 
+/// A variable's value, and the arguments and results that cross a host function's boundary,
+/// nest up to 1,000 levels: the bindings clone and drop them, and the evaluation drops what
+/// it gives a host function and what it takes back, without recursion (0.39 #40).
+#[test]
+fn bindings_and_host_values_drop_on_a_small_stack() {
+    fn deep() -> serde_json::Value {
+        let mut value = json!(1);
+        for _ in 0..990 {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        value
+    }
+    fn depth(mut value: &serde_json::Value) -> usize {
+        let mut depth = 0;
+        while let Some(first) = value.as_array().and_then(|items| items.first()) {
+            value = first;
+            depth += 1;
+        }
+        depth
+    }
+
+    let run = || {
+        // Cloned, replaced by a value and by a function, and dropped.
+        let bindings = Bindings::new().var("x", deep()).var("y", deep());
+        let copy = bindings.clone();
+        assert_eq!(copy.get("x").map(depth), Some(990));
+        let replaced = copy
+            .var("x", 1)
+            .function("y", HostFunction::new(0, |_, _| Ok(None)));
+        assert_eq!(replaced.get("y"), None);
+        drop(replaced);
+
+        // A host function given a deep argument, returning a deep result, and calling a lambda
+        // with a deep argument for a deep result.
+        let echo = HostFunction::new(2, |args, call| {
+            assert_eq!(args[0].as_ref().map(depth), Some(990));
+            let lambda = call.function(1).expect("a function");
+            let back = lambda.call(&[Some(deep())])?.expect("a result");
+            assert_eq!(depth(&back), 990);
+            jlens_core::drop_json(back);
+            Ok(Some(deep()))
+        });
+        let bindings = bindings.function("echo", echo);
+        let result = Expression::compile("$count($echo($x, function($v) { $v }))")
+            .unwrap()
+            .evaluate(None, &bindings)
+            .unwrap();
+        assert_eq!(result, Some(json!(1)));
+        drop(bindings);
+    };
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// An array of a hundred items whose level fails to read.
 struct Broken;
 

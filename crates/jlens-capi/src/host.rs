@@ -37,14 +37,14 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jlens_core::{Bindings, Error, HostCall, HostFunction};
+use jlens_core::{Bindings, Error, HostCall, HostFunction, drop_json};
 use scoped_tls_hkt::scoped_thread_local;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api::{envelope, failure, handle_reply, invalid, reply, unknown};
 use crate::handles::Table;
-use crate::values::{Decoder, Encoder, FUNCTION, OBJECT, UNDEFINED};
+use crate::values::{Decoder, Encoder, FUNCTION, OBJECT, UNDEFINED, drop_arguments};
 use crate::{REPLY_ERROR, REPLY_UNDEFINED, REPLY_VALUES, buffers};
 
 /// The host's function that runs its host functions (see the [module](self) documentation).
@@ -103,12 +103,8 @@ fn make(
     let variables = match variables {
         0 => None,
         variables => Some(
-            buffers::with(variables, |bytes| {
-                let mut decoder = Decoder::new(bytes);
-                let value = decoder.value()?;
-                decoder.end().map(|()| value)
-            })
-            .ok_or_else(|| unknown("buffer", variables))?,
+            buffers::with(variables, |bytes| Decoder::new(bytes).last_value())
+                .ok_or_else(|| unknown("buffer", variables))?,
         ),
     };
     let mut bindings = Bindings::new();
@@ -118,7 +114,8 @@ fn make(
                 bindings = bindings.var(name, value);
             }
         }
-        Some(_) => {
+        Some(other) => {
+            drop_json(other);
             return Err(invalid(
                 "variables",
                 format!("not an object (tag {OBJECT})"),
@@ -285,12 +282,7 @@ fn read_reply(reply: u64, name: &str) -> jlens_core::Result<Option<Value>> {
     let bytes = buffers::take(reply).ok_or_else(|| invalid("gave no reply"))?;
     match bytes.split_first() {
         Some((&REPLY_UNDEFINED, [])) => Ok(None),
-        Some((&REPLY_VALUES, values)) => {
-            let mut decoder = Decoder::new(values);
-            let value = decoder.value()?;
-            decoder.end()?;
-            Ok(Some(value))
-        }
+        Some((&REPLY_VALUES, values)) => Decoder::new(values).last_value().map(Some),
         Some((&REPLY_ERROR, envelope)) => {
             let envelope: Value = serde_json::from_slice(envelope)
                 .map_err(|e| invalid(&format!("failed with an error not in its form: {e}")))?;
@@ -342,16 +334,24 @@ pub fn call(frame: u64, index: u32, arguments: u64) -> u64 {
 }
 
 fn call_in(frame: u64, index: u32, arguments: u64) -> Result<Vec<u8>, Vec<u8>> {
-    let args = match arguments {
+    let args = arguments_in(arguments)?;
+    let reply = call_with(frame, index, &args);
+    // Each nests up to 1,000 levels (0.39 #40).
+    drop_arguments(args);
+    reply
+}
+
+/// The arguments in buffer `arguments`, none for 0.
+fn arguments_in(arguments: u64) -> Result<Vec<Option<Value>>, Vec<u8>> {
+    Ok(match arguments {
         0 => Vec::new(),
-        arguments => buffers::with(arguments, |bytes| {
-            let mut decoder = Decoder::new(bytes);
-            let args = decoder.arguments()?;
-            decoder.end().map(|()| args)
-        })
-        .ok_or_else(|| unknown("buffer", arguments))?
-        .map_err(|e| failure(&e, ""))?,
-    };
+        arguments => buffers::with(arguments, |bytes| Decoder::new(bytes).last_arguments())
+            .ok_or_else(|| unknown("buffer", arguments))?
+            .map_err(|e| failure(&e, ""))?,
+    })
+}
+
+fn call_with(frame: u64, index: u32, args: &[Option<Value>]) -> Result<Vec<u8>, Vec<u8>> {
     let expired = || failure(&Error::new("U1005"), "");
     if !FRAME.is_set() {
         return Err(expired());
@@ -366,23 +366,21 @@ fn call_in(frame: u64, index: u32, arguments: u64) -> Result<Vec<u8>, Vec<u8>> {
             .ok_or_else(|| invalid("function", format!("argument {index} is not a function")))?;
         // The function runs in the evaluation of its frame, which the host calls it makes take
         // for their errors' offsets and failures, not one nested since.
-        match EVALUATION.set(&found.evaluation, || callable.call(&args)) {
+        match EVALUATION.set(&found.evaluation, || callable.call(args)) {
             Ok(None) => Ok(vec![REPLY_UNDEFINED]),
             Ok(Some(value)) => {
                 let mut encoder = Encoder::new(vec![REPLY_VALUES]);
                 encoder.json(&value);
+                drop_json(value);
                 Ok(encoder.out)
             }
             Err(error) => {
                 let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
-                let mut envelope = envelope(&error, found.evaluation.source);
-                envelope.insert("failure".into(), number.into());
+                let envelope = envelope(&error, found.evaluation.source, Some(number));
                 let of = found.evaluation.id;
                 FAILURES.with_borrow_mut(|failures| failures.push((number, error, of)));
                 let mut reply = vec![REPLY_ERROR];
-                reply.extend_from_slice(
-                    jlens_core::format_json(&Value::Object(envelope), false).as_bytes(),
-                );
+                reply.extend_from_slice(envelope.as_bytes());
                 Err(reply)
             }
         }

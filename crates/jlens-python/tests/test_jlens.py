@@ -285,6 +285,39 @@ def test_deep_results_are_audited_on_a_small_stack():
     assert depths == [(990, 990)] * 6
 
 
+def test_deep_values_cross_on_a_small_stack():
+    # A document, a variable, `evaluate_json`'s result, the audit's input on an early return,
+    # and a function's arguments and result nest up to 1,000 levels: each was dropped by
+    # recursion (0.39 #40). Built and freed on this thread, as in the test above.
+    deep = deep_list(990)
+    text = "[" * 990 + "1" + "]" * 990
+    seen, kept = [], []
+
+    def call(f, value):
+        back = f(value)
+        kept.append(back)
+        return [back]
+
+    def run():
+        document = Document(deep)
+        kept.append(Expression("$count($)").evaluate_document(document))
+        del document
+        seen.append(len(Expression("$").evaluate_json(text) or ""))
+        with pytest.raises(ValueError):
+            Expression("$").evaluate_with_audit(deep, level="nowhere")
+        echo = Expression("$count($call(function($v) { $v }, $x))")
+        seen.append(echo.evaluate(None, {"x": deep, "call": call}))
+
+    previous = threading.stack_size(256 << 10)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+    assert seen == [990 * 2 + 1, 1]
+
+
 def test_deep_values_fail_cleanly():
     deep = deep_list(100_000)
     for source in ["$", "$string($)", "$count(**)"]:

@@ -1,6 +1,6 @@
 //! Conversions at the JavaScript boundary: values, offsets and errors.
 
-use jlens_core::{Bindings, Offsets, Options, format_json};
+use jlens_core::{Bindings, Offsets, Options, drop_json, format_json};
 use serde::Serialize;
 use serde_json::Value;
 use wasm_bindgen::JsCast;
@@ -245,23 +245,55 @@ impl<'de> serde::de::Visitor<'de> for Deep {
         Ok(Value::Null)
     }
 
+    // What was read before an error is dropped without recursion (0.39 #40).
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let depth = self.deeper()?;
         let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(item) = seq.next_element_seed(Deep(depth))? {
-            items.push(item);
+        loop {
+            match seq.next_element_seed(Deep(depth)) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => return Ok(Value::Array(items)),
+                Err(e) => {
+                    drop_json(Value::Array(items));
+                    return Err(e);
+                }
+            }
         }
-        Ok(Value::Array(items))
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let depth = self.deeper()?;
         let mut fields = serde_json::Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let value = map.next_value_seed(Deep(depth))?;
-            fields.insert(key, value);
+        loop {
+            let field = map.next_key::<String>().and_then(|key| match key {
+                Some(key) => Ok(Some((key, map.next_value_seed(Deep(depth))?))),
+                None => Ok(None),
+            });
+            match field {
+                Ok(Some((key, value))) => {
+                    if let Some(replaced) = fields.insert(key, value) {
+                        drop_json(replaced);
+                    }
+                }
+                Ok(None) => return Ok(Value::Object(fields)),
+                Err(e) => {
+                    drop_json(Value::Object(fields));
+                    return Err(e);
+                }
+            }
         }
-        Ok(Value::Object(fields))
+    }
+}
+
+/// A JSON value, dropped without recursion: it nests up to 1,000 levels, more in a schema
+/// written by `to_json_schema` (0.39 #40).
+pub struct Owned(pub Option<Value>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            drop_json(value);
+        }
     }
 }
 
@@ -517,6 +549,15 @@ fn timestamp(text: &str) -> Option<i64> {
 
 /// The fields of a jlens error, as JSON, with offsets in UTF-16 code units.
 pub fn error_json(err: &jlens_core::Error, offsets: &Offsets) -> Value {
+    let mut map = error_fields(err, offsets);
+    if let Some(value) = err.value() {
+        map.insert("value".into(), value.clone());
+    }
+    Value::Object(map)
+}
+
+/// The fields of [`error_json`] but its `value`.
+fn error_fields(err: &jlens_core::Error, offsets: &Offsets) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
     map.insert("code".into(), err.code().into());
     map.insert("message".into(), err.message().into());
@@ -530,22 +571,19 @@ pub fn error_json(err: &jlens_core::Error, offsets: &Offsets) -> Value {
     if let Some(token) = err.token() {
         map.insert("token".into(), token.into());
     }
-    if let Some(value) = err.value() {
-        map.insert("value".into(), value.clone());
-    }
-    Value::Object(map)
+    map
 }
 
 /// A JS `Error` named `JlensError`, carrying the fields of [`error_json`].
 pub fn js_error(err: &jlens_core::Error, offsets: &Offsets) -> JsValue {
-    let fields = error_json(err, offsets);
     let error = js_sys::Error::new(&err.message());
     error.set_name("JlensError");
-    if let Value::Object(map) = &fields {
-        for (key, value) in map {
-            if key != "message" {
-                let _ = js_sys::Reflect::set(&error, &JsValue::from_str(key), &to_js(value));
-            }
+    // The value is written from the error, not copied: it nests up to 1,000 levels (0.39 #40).
+    let fields = error_fields(err, offsets);
+    let value = err.value().map(|value| ("value", value));
+    for (key, value) in fields.iter().map(|(k, v)| (k.as_str(), v)).chain(value) {
+        if key != "message" {
+            let _ = js_sys::Reflect::set(&error, &JsValue::from_str(key), &to_js(value));
         }
     }
     error.into()

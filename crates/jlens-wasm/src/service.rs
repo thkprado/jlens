@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
-use crate::convert::{convert_bounds, convert_spans, from_js, ser_to_js, to_js, type_error};
+use crate::convert::{Owned, convert_bounds, convert_spans, from_js, ser_to_js, to_js, type_error};
 use jlens_core::Offsets;
 
 /// Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
@@ -27,7 +27,9 @@ pub fn infer_schema(samples: JsValue, overrides: Option<JsValue>) -> Result<JsVa
             )));
         }
     }
-    Ok(to_js(&schema.to_json_schema()))
+    // Up to 2,000 levels for a path of 1,000 steps (0.39 #40).
+    let doc = Owned(Some(schema.to_json_schema()));
+    Ok(to_js(doc.0.as_ref().unwrap_or(&Value::Null)))
 }
 
 /// The paths of `overrides` that the samples lack, which `inferSchema` declares: each as
@@ -46,9 +48,14 @@ fn read_samples(
     samples: &JsValue,
     overrides: Option<&JsValue>,
 ) -> Result<(Schema, Option<BTreeMap<String, Override>>), JsValue> {
+    // Each sample nests up to 1,000 levels: dropped without recursion on every way out
+    // (0.39 #40).
     let samples = match from_js(samples, "samples")? {
-        Some(Value::Array(samples)) => samples,
-        _ => return Err(type_error("samples must be an array of documents")),
+        Some(samples @ Value::Array(_)) => Owned(Some(samples)),
+        other => {
+            drop(Owned(other));
+            return Err(type_error("samples must be an array of documents"));
+        }
     };
     let overrides = match overrides {
         Some(overrides) => from_js(overrides, "overrides")?,
@@ -59,7 +66,11 @@ fn read_samples(
             serde_json::from_value(o).map_err(|e| type_error(&format!("invalid overrides: {e}")))
         })
         .transpose()?;
-    Ok((Schema::infer(&samples), overrides))
+    let schema = match &samples.0 {
+        Some(Value::Array(samples)) => Schema::infer(samples),
+        _ => Schema::infer(&[]),
+    };
+    Ok((schema, overrides))
 }
 
 /// `value` as a JSONata literal, to insert in place of a value request's `range`: a string in

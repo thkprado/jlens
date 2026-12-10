@@ -251,7 +251,14 @@ impl Expression {
                 None => None,
             };
             self.run(document.as_ref(), &bindings, &options)
-                .map(|result| result.map(|v| jlens_core::format_json(&v, false)))
+                .map(|result| {
+                    result.map(|value| {
+                        let text = jlens_core::format_json(&value, false);
+                        // It nests up to 1,000 levels (0.39 #40).
+                        jlens_core::drop_json(value);
+                        text
+                    })
+                })
         });
         fatal(py, host.as_deref())?;
         result.map_err(|e| self.failure(py, e, host.as_deref()))
@@ -348,10 +355,11 @@ impl Expression {
         now: Option<&Bound<'py, PyAny>>,
         seed: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let input = match input.filter(|input| !input.is_none()) {
+        // Dropped without recursion on every way out (0.39 #40).
+        let input = convert::Owned(match input.filter(|input| !input.is_none()) {
             Some(input) => Some(convert::to_json(input, "the input")?),
             None => None,
-        };
+        });
         let audit_options = convert::audit_options(level, limits)?;
         let (bindings, host) = self.bindings(py, bindings)?;
         let options = convert::options(convert::OptionArgs {
@@ -367,12 +375,12 @@ impl Expression {
         })?;
         let (result, tree) =
             self.inner
-                .evaluate_audited(input.as_ref(), &bindings, &options, &audit_options);
+                .evaluate_audited(input.0.as_ref(), &bindings, &options, &audit_options);
         let explanation = audit::explain(&tree);
         let out = PyDict::new(py);
         // The result, the input and the values the audit captures nest up to 1,000 levels,
         // which their recursive drops overflow a small stack with (0.39 #20).
-        input.into_iter().for_each(jlens_core::drop_json);
+        drop(input);
         match result {
             Ok(value) => {
                 let value = match value {
@@ -537,6 +545,16 @@ enum Source {
     Json(Json),
     /// JSON text, parsed once when the document was made, and the `Read` that cuts it.
     Text(String, Option<Read>),
+}
+
+// A value nests up to 1,000 levels, which `serde_json`'s recursive drop overflows a small
+// stack with (0.39 #40).
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Source::Json(json) = self {
+            jlens_core::drop_json(std::mem::take(json));
+        }
+    }
 }
 
 impl Source {

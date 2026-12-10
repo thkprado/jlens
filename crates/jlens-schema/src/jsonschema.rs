@@ -38,6 +38,11 @@ const READ_EXTENSIONS: [&str; 6] = [
 impl Schema {
     /// Converts to a JSON Schema document.
     ///
+    /// The document nests two levels for each step of a path (`properties` and the field), up
+    /// to 2,000 for an override of 1,000 steps, which `serde_json`'s recursive drop overflows a
+    /// small stack with: drop it with [`jlens_core::drop_json`] on a thread of less than a
+    /// few hundred KiB.
+    ///
     /// ```
     /// use jlens_schema::Schema;
     /// use serde_json::json;

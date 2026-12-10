@@ -30,8 +30,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use foldhash::fast::RandomState;
-use jlens_core::Error;
 use jlens_core::output::{Builder, Member};
+use jlens_core::{Error, drop_json};
 use serde_json::{Map, Number, Value};
 
 use crate::source::{Host, INPUT};
@@ -285,9 +285,39 @@ impl<'b> Decoder<'b> {
         // Each argument takes a byte at least.
         let mut arguments = Vec::with_capacity(count.min(self.bytes.len()));
         for _ in 0..count {
-            arguments.push(self.argument()?);
+            match self.argument() {
+                Ok(argument) => arguments.push(argument),
+                Err(error) => {
+                    drop_arguments(arguments);
+                    return Err(error);
+                }
+            }
         }
         Ok(arguments)
+    }
+
+    /// The next value, which must be the last: the bytes must end after it.
+    pub fn last_value(&mut self) -> Result<Value, Error> {
+        let value = self.value()?;
+        match self.end() {
+            Ok(()) => Ok(value),
+            Err(error) => {
+                drop_json(value);
+                Err(error)
+            }
+        }
+    }
+
+    /// The arguments of a call, which must be the last values: the bytes must end after them.
+    pub fn last_arguments(&mut self) -> Result<Vec<Option<Value>>, Error> {
+        let arguments = self.arguments()?;
+        match self.end() {
+            Ok(()) => Ok(arguments),
+            Err(error) => {
+                drop_arguments(arguments);
+                Err(error)
+            }
+        }
     }
 
     fn nested(&mut self, depth: usize) -> Result<Value, Error> {
@@ -306,11 +336,19 @@ impl<'b> Decoder<'b> {
                 FLOAT => Number::from_f64(f64::from_le_bytes(self.take()?))
                     .map_or(Value::Null, Value::Number),
                 STRING => Value::String(self.text()?.to_owned()),
+                // What was decoded before an error is dropped without recursion, as it nests up
+                // to 1,000 levels (0.39 #40).
                 ARRAY => {
                     let count = self.u32()?;
                     let mut items = Vec::with_capacity(count.min(self.bytes.len()));
                     for _ in 0..count {
-                        items.push(self.nested(depth + 1)?);
+                        match self.nested(depth + 1) {
+                            Ok(item) => items.push(item),
+                            Err(error) => {
+                                drop_json(Value::Array(items));
+                                return Err(error);
+                            }
+                        }
                     }
                     Value::Array(items)
                 }
@@ -318,8 +356,23 @@ impl<'b> Decoder<'b> {
                     let count = self.u32()?;
                     let mut fields = Map::with_capacity(count.min(self.bytes.len()));
                     for _ in 0..count {
-                        let value = self.nested(depth + 1)?;
-                        fields.insert(self.key()?, value);
+                        match self.nested(depth + 1).and_then(|value| match self.key() {
+                            Ok(key) => Ok((key, value)),
+                            Err(error) => {
+                                drop_json(value);
+                                Err(error)
+                            }
+                        }) {
+                            Ok((key, value)) => {
+                                if let Some(replaced) = fields.insert(key, value) {
+                                    drop_json(replaced);
+                                }
+                            }
+                            Err(error) => {
+                                drop_json(Value::Object(fields));
+                                return Err(error);
+                            }
+                        }
                     }
                     Value::Object(fields)
                 }
@@ -373,4 +426,9 @@ fn malformed(message: &str) -> Error {
     Error::new("U2005")
         .with("token", "values")
         .with("message", message)
+}
+
+/// Drops a call's arguments without recursion: each nests up to 1,000 levels (0.39 #40).
+pub(crate) fn drop_arguments(arguments: Vec<Option<Value>>) {
+    arguments.into_iter().flatten().for_each(drop_json);
 }

@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use jlens_core::{Callable, Error, HostCall, HostFunction};
+use jlens_core::{Callable, Error, HostCall, HostFunction, drop_json};
 use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
@@ -192,13 +192,27 @@ fn callback(
     callable: &Callable<'_>,
     args: &js_sys::Array,
 ) -> Result<JsValue, JsValue> {
-    let args = args
-        .iter()
-        .enumerate()
-        .map(|(i, arg)| from_js(&arg, &format!("argument {} of the function", i + 1)))
-        .collect::<Result<Vec<_>, _>>()?;
-    match callable.call(&args) {
-        Ok(result) => Ok(result.map_or(JsValue::UNDEFINED, |v| to_js(&v))),
+    // Each argument, and the result, nests up to 1,000 levels: dropped without recursion
+    // (0.39 #40).
+    let drop_all = |args: Vec<Option<Value>>| args.into_iter().flatten().for_each(drop_json);
+    let mut converted = Vec::with_capacity(args.length() as usize);
+    for (i, arg) in args.iter().enumerate() {
+        match from_js(&arg, &format!("argument {} of the function", i + 1)) {
+            Ok(arg) => converted.push(arg),
+            Err(e) => {
+                drop_all(converted);
+                return Err(e);
+            }
+        }
+    }
+    let result = callable.call(&converted);
+    drop_all(converted);
+    match result {
+        Ok(result) => Ok(result.map_or(JsValue::UNDEFINED, |value| {
+            let js = to_js(&value);
+            drop_json(value);
+            js
+        })),
         Err(err) => {
             let kept = err.detail(EXCEPTION).and_then(|i| i.as_u64()).map(|i| {
                 FRAMES.with(|frames| frames.borrow()[frame].exceptions[i as usize].clone())

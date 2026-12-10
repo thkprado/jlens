@@ -552,12 +552,31 @@ fn limits(options: &Options) -> eval::Limits {
 ///
 /// A name holds either a value or a [`HostFunction`]: binding one replaces the other. Bindings
 /// take precedence over the built-in functions of the same name, as in jsonata-js.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Bindings {
     vars: IndexMap<String, JsonValue>,
     /// Shared with the root frame of each evaluation, which looks them up on a miss. `None`
     /// until the first function, so that empty bindings allocate nothing.
     functions: Option<Arc<IndexMap<String, HostFunction>>>,
+}
+
+// A variable nests up to 1,000 levels, which `serde_json`'s recursive clone and drop overflow a
+// small stack with (0.39 #40).
+impl Clone for Bindings {
+    fn clone(&self) -> Self {
+        Bindings {
+            vars: (self.vars.iter())
+                .map(|(name, value)| (name.clone(), json::clone_json(value)))
+                .collect(),
+            functions: self.functions.clone(),
+        }
+    }
+}
+
+impl Drop for Bindings {
+    fn drop(&mut self) {
+        self.vars.drain(..).for_each(|(_, value)| drop_json(value));
+    }
 }
 
 impl Bindings {
@@ -574,7 +593,9 @@ impl Bindings {
         {
             Arc::make_mut(functions).shift_remove(&name);
         }
-        self.vars.insert(name, value.into());
+        if let Some(replaced) = self.vars.insert(name, value.into()) {
+            drop_json(replaced);
+        }
         self
     }
 
@@ -582,7 +603,9 @@ impl Bindings {
     /// the leading `$`.
     pub fn function(mut self, name: impl Into<String>, function: HostFunction) -> Self {
         let name = name.into();
-        self.vars.shift_remove(&name);
+        if let Some(replaced) = self.vars.shift_remove(&name) {
+            drop_json(replaced);
+        }
         Arc::make_mut(self.functions.get_or_insert_default()).insert(name, function);
         self
     }

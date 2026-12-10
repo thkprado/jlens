@@ -606,7 +606,14 @@ fn evaluate_with(
             Input::None => expression.evaluate_with(None, bindings, options),
             Input::Source(source) => expression.evaluate_source(source, bindings, options),
         }
-        .map(|value| value.map(|value| json_reply(&value))),
+        .map(|value| {
+            value.map(|value| {
+                let reply = json_reply(&value);
+                // It nests up to 1,000 levels (0.39 #40).
+                jlens_core::drop_json(value);
+                reply
+            })
+        }),
         Format::Values => {
             let mut encoder = match &input {
                 Input::Source(source) => {
@@ -740,15 +747,15 @@ fn full() -> Vec<u8> {
 /// The reply of an error, its offsets converted to UTF-16 against `source`, the expression's.
 pub(crate) fn failure(error: &Error, source: &str) -> Vec<u8> {
     let mut reply = vec![REPLY_ERROR];
-    reply.extend_from_slice(
-        jlens_core::format_json(&Value::Object(envelope(error, source)), false).as_bytes(),
-    );
+    reply.extend_from_slice(envelope(error, source, None).as_bytes());
     reply
 }
 
-/// The envelope of an error, its offsets converted to UTF-16 against `source`. A host
-/// function's exception is named by its `hostException` ([`host`]).
-pub(crate) fn envelope(error: &Error, source: &str) -> Map<String, Value> {
+/// The envelope of an error as JSON text, its offsets converted to UTF-16 against `source`, with
+/// a `failure` when `failure` is given ([`host::call`]). A host function's exception is named by
+/// its `hostException` ([`host`]). The error's value is written from the error, not copied: it
+/// nests up to 1,000 levels, which a copy would be dropped by recursion with (0.39 #40).
+pub(crate) fn envelope(error: &Error, source: &str, failure: Option<u64>) -> String {
     let mut envelope = Map::new();
     envelope.insert("code".into(), error.code().into());
     envelope.insert("message".into(), error.message().into());
@@ -762,13 +769,25 @@ pub(crate) fn envelope(error: &Error, source: &str) -> Map<String, Value> {
     if let Some(token) = error.token() {
         envelope.insert("token".into(), token.into());
     }
-    if let Some(value) = error.value() {
-        envelope.insert("value".into(), value.clone());
+    if let Some(failure) = failure {
+        envelope.insert("failure".into(), failure.into());
     }
-    if let Some(exception) = error.detail("hostException") {
-        envelope.insert("hostException".into(), exception.clone());
+    // An object with a code and a message: its text ends with its closing brace.
+    let mut text = jlens_core::format_json(&Value::Object(envelope), false);
+    text.pop();
+    for (name, value) in [
+        ("value", error.value()),
+        ("hostException", error.detail("hostException")),
+    ] {
+        if let Some(value) = value {
+            text.push_str(",\"");
+            text.push_str(name);
+            text.push_str("\":");
+            text.push_str(&jlens_core::format_json(value, false));
+        }
     }
-    envelope
+    text.push('}');
+    text
 }
 
 /// The offset in UTF-16 code units of byte offset `byte` of `text`.

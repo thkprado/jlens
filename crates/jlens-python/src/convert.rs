@@ -157,6 +157,18 @@ fn type_name(value: &Bound<'_, PyAny>) -> String {
         .map_or_else(|_| "?".into(), |name| name.to_string())
 }
 
+/// A JSON value converted from Python, dropped without recursion: it nests up to 1,000 levels,
+/// which `serde_json`'s recursive drop overflows a small stack with (0.39 #40).
+pub struct Owned(pub Option<Json>);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            jlens_core::drop_json(value);
+        }
+    }
+}
+
 /// Converts a Python value whole, with the rules of the evaluation's input: a binding, or a
 /// `Document`.
 pub fn to_json(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Json> {
@@ -210,19 +222,39 @@ fn to_json_level<'py>(
     // nested value never waits while this one is held.
     let members = with_critical_section(value, || members(value));
     ancestors.push(value.clone());
+    // What was converted before a failure is dropped without recursion (0.39 #40).
     let result = jlens_core::stack::grow(|| -> Result<Json, Invalid> {
         Ok(match members.map_err(Invalid::Type)? {
-            Members::Items(items) => Json::Array(
-                items
-                    .iter()
-                    .map(|item| to_json_level(item, ancestors))
-                    .collect::<Result<_, _>>()?,
-            ),
+            Members::Items(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    match to_json_level(item, ancestors) {
+                        Ok(item) => out.push(item),
+                        Err(e) => {
+                            jlens_core::drop_json(Json::Array(out));
+                            return Err(e);
+                        }
+                    }
+                }
+                Json::Array(out)
+            }
             Members::Fields(fields) => {
                 let mut map = serde_json::Map::with_capacity(fields.len());
                 for (key, item) in &fields {
-                    let key = self::key(key).map_err(Invalid::Type)?.into_owned();
-                    map.insert(key, to_json_level(item, ancestors)?);
+                    let field = self::key(key)
+                        .map_err(Invalid::Type)
+                        .and_then(|key| Ok((key.into_owned(), to_json_level(item, ancestors)?)));
+                    match field {
+                        Ok((key, value)) => {
+                            if let Some(replaced) = map.insert(key, value) {
+                                jlens_core::drop_json(replaced);
+                            }
+                        }
+                        Err(e) => {
+                            jlens_core::drop_json(Json::Object(map));
+                            return Err(e);
+                        }
+                    }
                 }
                 Json::Object(map)
             }

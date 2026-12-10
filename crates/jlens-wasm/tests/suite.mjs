@@ -456,6 +456,20 @@ export const cases = [
         }
       }
     }
+    // So is such a value as `evaluateJson`'s result, an error's value, the audit's input on an
+    // early return, and a callback's argument and result (0.39 #40).
+    equal(deepResult.evaluateJson().length, 990 * 6 + 1, "evaluateJson");
+    throws(() => new j.Expression(`(${build}; $build(990, 1) - 1)`).evaluate(), (e) => {
+      let depth = 0;
+      for (let v = e.value; typeof v === "object"; v = v.a) depth++;
+      equal([e.code, depth], ["T2001", 990], "an error's value");
+    });
+    const deepInput = deepResult.evaluate();
+    throws(() => new j.Expression("$").evaluateWithAudit(deepInput, null, { level: "nowhere" }),
+      (e) => ok(e instanceof TypeError, "an audit's early return"));
+    const call = (f, v) => [f(v)];
+    equal(new j.Expression("$count($call(function($v) { $v }, $x))").evaluate(null, { x: deepInput, call }), 1,
+      "a callback");
     // Closures and partial applications chained by a tail-recursive function are dropped
     // without recursion, and an audit tree nests at most 250 levels (0.38 #14): 10,000 closures
     // overflowed the stack.

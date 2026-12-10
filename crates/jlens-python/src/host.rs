@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use jlens_core::{Error, HostCall, HostFunction};
+use jlens_core::{Error, HostCall, HostFunction, drop_json};
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -381,17 +381,23 @@ impl Function {
         if !self.live() {
             return Err(expired());
         }
-        let args = args
-            .iter()
-            .enumerate()
-            .map(|(i, arg)| {
-                if arg.is_none() || arg.is_callable() {
-                    Ok(None)
-                } else {
-                    convert::to_json(&arg, &format!("argument {} of the function", i + 1)).map(Some)
+        // Each argument, and the result, nests up to 1,000 levels: dropped without recursion
+        // (0.39 #40).
+        let drop_all = |args: Vec<Option<Json>>| args.into_iter().flatten().for_each(drop_json);
+        let mut converted = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            if arg.is_none() || arg.is_callable() {
+                converted.push(None);
+                continue;
+            }
+            match convert::to_json(&arg, &format!("argument {} of the function", i + 1)) {
+                Ok(arg) => converted.push(Some(arg)),
+                Err(e) => {
+                    drop_all(converted);
+                    return Err(e);
                 }
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+            }
+        }
         let result = FRAME
             .is_set()
             .then(|| {
@@ -400,12 +406,21 @@ impl Function {
                         frame = frame.parent?;
                     }
                     let callable = frame.call.function(self.index)?;
-                    Some(callable.call(&args).map_err(|e| frame.host.raise(py, e)))
+                    Some(
+                        callable
+                            .call(&converted)
+                            .map_err(|e| frame.host.raise(py, e)),
+                    )
                 })
             })
             .flatten();
+        drop_all(converted);
         match result.ok_or_else(expired)?? {
-            Some(value) => to_py(py, &value),
+            Some(value) => {
+                let converted = to_py(py, &value);
+                drop_json(value);
+                converted
+            }
             None => Ok(py.None().into_bound(py)),
         }
     }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::error::Result;
+use crate::json::drop_json;
 use crate::signature::Signature;
 use crate::value::{Inspect, OUTER_WRAPPER, Poll, TooLarge, Value, Visits};
 
@@ -161,14 +162,26 @@ impl HostFunction {
         };
         let mut budget = limit;
         let mut visits = Visits::new(caller);
-        let json = args
-            .iter()
-            .map(|arg| arg.to_json_spending(&mut budget, &mut visits, 0))
-            .collect::<std::result::Result<Vec<Option<JsonValue>>, _>>()
-            .map_err(too_large)?;
+        // The arguments and the result nest up to 1,000 levels, which `serde_json`'s recursive
+        // drop overflows a small stack with (0.39 #40).
+        let drop_all =
+            |json: Vec<Option<JsonValue>>| json.into_iter().flatten().for_each(drop_json);
+        let mut json = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg.to_json_spending(&mut budget, &mut visits, 0) {
+                Ok(arg) => json.push(arg),
+                Err(e) => {
+                    drop_all(json);
+                    return Err(too_large(e));
+                }
+            }
+        }
         // Converting the arguments reads them: a part of the input that could not be read is
         // not given to the function.
-        caller.read_failure()?;
+        if let Err(e) = caller.read_failure() {
+            drop_all(json);
+            return Err(e);
+        }
         let undefined = Value::Undefined;
         let input = if self.reads_input {
             context(input)
@@ -182,12 +195,20 @@ impl HostFunction {
             caller,
         };
         let result = (self.imp)(&json, &call);
+        drop_all(json);
+        let result = result.map(|result| {
+            result.map_or(Value::Undefined, |json| {
+                let value = Value::from_json(&json);
+                drop_json(json);
+                value
+            })
+        });
         if let Some(e) = call.too_large.take() {
             return Err(too_large(e));
         }
         // Reading the context may have failed at a level of its source.
         caller.read_failure()?;
-        Ok(result?.as_ref().map_or(Value::Undefined, Value::from_json))
+        result
     }
 }
 

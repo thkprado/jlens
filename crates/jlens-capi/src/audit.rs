@@ -14,7 +14,7 @@
 //! - `explanationText`: the explanation as text, as `jlens eval --explain` prints it.
 
 use jlens_core::audit::{self, AuditLevel, AuditNode, AuditOptions, CaptureLimits};
-use jlens_core::{Bindings, drop_json, format_json};
+use jlens_core::{Bindings, drop_json};
 use serde_json::{Map, Value};
 
 use crate::api::{
@@ -60,21 +60,29 @@ fn audited(
     let input = match input {
         0 => None,
         input => Some(
-            buffers::with(input, |bytes| {
-                let mut decoder = Decoder::new(bytes);
-                let value = decoder.value()?;
-                decoder.end().map(|()| value)
-            })
-            .ok_or_else(|| unknown("buffer", input))?,
+            buffers::with(input, |bytes| Decoder::new(bytes).last_value())
+                .ok_or_else(|| unknown("buffer", input))?,
         ),
     };
     let audit = match audit {
         0 => Ok(AuditOptions::default()),
-        audit => buffers::with(audit, |bytes| audit_options(bytes))
-            .ok_or_else(|| unknown("buffer", audit))?,
+        handle => match buffers::with(handle, |bytes| audit_options(bytes)) {
+            Some(audit) => audit,
+            None => {
+                // It nests up to 1,000 levels (0.39 #40).
+                input.into_iter().flatten().for_each(drop_json);
+                return Err(unknown("buffer", handle));
+            }
+        },
     };
     let input = input.transpose().map_err(|e| failure(&e, ""))?;
-    let audit = audit.map_err(|message| invalid("audit", message))?;
+    let audit = match audit {
+        Ok(audit) => audit,
+        Err(message) => {
+            input.into_iter().for_each(drop_json);
+            return Err(invalid("audit", message));
+        }
+    };
 
     let options = options.as_deref().unwrap_or(&DEFAULTS);
     let evaluate = |bindings: &Bindings| {
@@ -102,8 +110,10 @@ fn audited(
         }
         Ok(None) => {}
         Err(error) => {
-            let envelope = Value::Object(envelope(&error, &compiled.source));
-            out.insert("error".into(), format_json(&envelope, false).into());
+            out.insert(
+                "error".into(),
+                envelope(&error, &compiled.source, None).into(),
+            );
         }
     }
     out.insert(
