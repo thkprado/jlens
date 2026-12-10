@@ -338,6 +338,12 @@ fn eval_reproducible() {
         jlens(&["eval", "--no-input", "--now", "-1000", "$millis()"], None),
         "exit: 0\n--- stdout\n-1000\n--- stderr\n"
     );
+    // An integral number in any notation, as a case file's `now` (0.39 #51); not a fraction.
+    assert_eq!(
+        jlens(&["eval", "--no-input", "--now", "1e12", "$millis()"], None),
+        "exit: 0\n--- stdout\n1000000000000\n--- stderr\n"
+    );
+    assert!(jlens(&["eval", "--no-input", "--now", "1.5", "1"], None).starts_with("exit: 2\n"));
     // Within 8.64e15 ms of 1970, as a JavaScript date and in the packages (0.38 #33: an audit's
     // timestamp was "", and the run exited 0); in a test file too.
     for now in ["8640000000000001", "-8640000000000001"] {
@@ -642,7 +648,9 @@ fn test() {
     );
     let out = run("no-cases.json", true);
     assert!(
-        out.contains(r#""failed":1"#) && out.contains("S0207"),
+        out.contains(r#""failed":1"#)
+            && out.contains(r#""case":null,"expected":null,"actual":{"ok":false"#)
+            && out.contains("S0207"),
         "{out}"
     );
     assert!(run("now-exponent.json", false).starts_with("exit: 0\n"));

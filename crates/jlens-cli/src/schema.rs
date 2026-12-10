@@ -274,17 +274,13 @@ fn result(args: ResultArgs) -> Result<ExitCode> {
     let file = args.source.file.as_deref().or(args.path.as_deref());
     let service = crate::service_for(file, args.schema.as_ref(), args.config.as_ref())?;
     let service = args.expect.apply(service);
-    // Only a syntax error leaves no answer, as for `schema uses`; an invalid regular expression
-    // (`S0302`, raised when an evaluation reaches it) is printed beside the answer.
-    let compiles = Expression::compile(&source).is_ok();
-    for error in service
-        .diagnostics(&source)
-        .iter()
-        .filter(|d| d.severity == jlens_core::Severity::Error)
-    {
-        eprint!("{}", report::render(&source, &name, error));
-    }
-    if !compiles {
+    // Only a syntax error leaves no answer, as for `schema uses`: an invalid regular expression
+    // (`S0302`, raised when an evaluation reaches it) is `jlens check`'s to report.
+    if let Err(err) = Expression::compile(&source) {
+        eprint!(
+            "{}",
+            report::render(&source, &name, &Diagnostic::from(&err))
+        );
         return Ok(ExitCode::from(1));
     }
     let result = service.result_type(&source);

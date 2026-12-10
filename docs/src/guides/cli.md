@@ -102,7 +102,7 @@ $ jlens eval -f fixtures/shipping-rule.jsonata -i fixtures/online-store-order.js
 | `--max-array-length N` | Stop an evaluation that builds an array of more items (error `U1001`); the default is 16,777,216 |
 | `--max-result-size BYTES` | Stop an evaluation whose result is larger as compact JSON, counting a value each time it appears (error `U1001`); the default is 256 MiB |
 | `--max-backtrack-stack N` | Stop an evaluation whose regular expression's match would hold more entries in its backtrack stack, about five a character for `^(a\|b)*$` (error `U1001`); the default is 7,864,320 |
-| `--now TIME` | The time seen by `$now()` and `$millis()`: milliseconds since the epoch, or an ISO 8601 timestamp such as `2026-01-01T00:00:00Z`, within 8.64e15 ms of 1970, as a JavaScript date |
+| `--now TIME` | The time seen by `$now()` and `$millis()`: milliseconds since the epoch, an integral number in any notation (`1e12`), or an ISO 8601 timestamp such as `2026-01-01T00:00:00Z`, within 8.64e15 ms of 1970, as a JavaScript date |
 | `--seed N` | Seed `$random()` and `$shuffle()`: the same seed gives the same results |
 
 Results are printed the way JavaScript prints JSON, so they match jsonata-js output: `2^64` prints
@@ -378,10 +378,10 @@ exactly one expectation:
 | `"error": "CODE"` | the evaluation, or the compilation, fails with this error code. Messages are not compared |
 
 The file may also fix the clock with `now` (milliseconds, an integral number in any notation
-such as `1e12`, or an ISO 8601 timestamp, as `eval --now`) and the random numbers with `seed`.
+such as `1e12`, or an ISO 8601 timestamp, as in `eval --now`) and the random numbers with `seed`.
 Unknown keys are errors, so that a misspelt expectation does not pass unnoticed. A file with no
-cases still checks its expression: one that does not compile is a failure, with no case number
-and no `expected` in `--json`'s `failures`.
+cases still checks its expression: one that does not compile is a failure, whose `case` and
+`expected` are `null` in `--json`'s `failures`.
 
 `jlens test` takes several files, and glob patterns such as `tests/*.json`. It reports each
 failed case, with what was expected and what the expression gave, then a summary per file. Had
@@ -448,7 +448,7 @@ The [error reference](../language/errors.md) is generated from the same catalog.
 | `jlens schema infer SAMPLES… [--each] [--overrides FILE] [-o SCHEMA]` | Infer a JSON Schema from sample documents |
 | `jlens schema complete <EXPR> --schema SCHEMA [--cursor N] [--json]` | List completions at a cursor position, given in characters (default: the end) |
 | `jlens schema uses <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE]` | Print what an expression uses of its schema, as JSON: what the schema says of each field it reads. The schema, the variables and the host functions are found as `jlens check` finds them; a call to a declared host function reads its arguments alone. An expression with a syntax error has no answer: the error is printed and the exit code is 1 |
-| `jlens schema result <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE] [--result-type TYPES] [--context-path PATH]` | Print what the typing knows of the expression's result, as JSON: `types` (`null` where they are not known), and the spans, in byte offsets, of the operands that may make it `undefined` or a `sequence`; with an expected type, from `--result-type` or the configuration, `check`: `always`, `never`, `maybe` or `unknown`. An expression with a syntax error has no answer: the error is printed and the exit code is 1, as for `jlens check`. The `resultType` of the [WebAssembly](wasm.md#the-type-of-the-result-and-the-context) and [Java](java.md#the-type-of-the-result-and-the-context) packages answers with types that are not known instead |
+| `jlens schema result <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE] [--result-type TYPES] [--context-path PATH]` | Print what the typing knows of the expression's result, as JSON: `types` (`null` where they are not known), and the spans, in byte offsets, of the operands that may make it `undefined` or a `sequence`; with an expected type, from `--result-type` or the configuration, `check`: `always`, `never`, `maybe` or `unknown`. An expression with a syntax error has no answer: the error is printed and the exit code is 1, as for `jlens check`. An invalid regular expression (`S0302`) is not one: the answer comes with exit code 0, as for `schema uses`, and `jlens check` reports it. The `resultType` of the [WebAssembly](wasm.md#the-type-of-the-result-and-the-context) and [Java](java.md#the-type-of-the-result-and-the-context) packages answers with types that are not known instead |
 | `jlens schema changes OLD NEW [--json]` | Print what changed between two answers of `jlens schema uses` for one expression, that of the schema it was written against and that of a new version; `no change`, or `{}` with `--json`, when nothing did |
 
 All are described in the [schema guide](schema.md); `uses` and `changes` in

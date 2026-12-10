@@ -83,9 +83,11 @@ All notable changes are recorded here. The format follows
 - `jlens eval --filter` follows `$boolean` on an object of functions, which is true, and was
   judged by its JSON, `{}`. `eval` refuses `-c` and `-r` with `--explain` and `--audit`, and
   `ast` refuses `--recover` with `--tokens`, instead of ignoring them. `jlens schema result`
-  answers with exit code 0 beside an invalid regular expression (`S0302`), which it prints, as
-  `schema uses` does: only a syntax error leaves no answer. `jlens test` fails a file with no
-  cases whose expression does not compile, and takes a `now` written `1e12`.
+  answers with exit code 0 beside an invalid regular expression (`S0302`, which `jlens check`
+  reports), as `schema uses` does: only a syntax error leaves no answer. `jlens test` fails a
+  file with no cases whose expression does not compile (in `--json`, a failure whose `case` and
+  `expected` are `null`). `eval --now` and a case file's `now` take an integral number in any
+  notation, such as `1e12`.
 - The schema reader copies shapes within a budget in proportion to the schema. A closed tuple
   repeats its positions as its items, a pattern beside a branch of `allOf` takes the branch's
   other fields, and a tuple branch of `anyOf` takes another's items at each position; nested,

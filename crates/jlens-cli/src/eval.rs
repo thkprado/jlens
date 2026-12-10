@@ -62,8 +62,9 @@ pub struct EvalArgs {
     max_steps: Option<u64>,
     #[command(flatten)]
     caps: SizeCaps,
-    /// The time seen by $now() and $millis(): milliseconds since the epoch, or an ISO 8601
-    /// timestamp such as 2026-01-01T00:00:00Z, within 8.64e15 ms of 1970.
+    /// The time seen by $now() and $millis(): milliseconds since the epoch (an integer in any
+    /// notation, such as 1e12), or an ISO 8601 timestamp such as 2026-01-01T00:00:00Z, within
+    /// 8.64e15 ms of 1970.
     #[arg(long, value_name = "TIME", value_parser = parse_now, allow_negative_numbers = true)]
     now: Option<i64>,
     /// Seed for $random() and $shuffle(): the same seed gives the same results.
@@ -399,13 +400,17 @@ fn invalid_input(err: &serde_json::Error) -> jlens_core::Error {
     jlens_core::Error::new("U2001").with("message", err.to_string())
 }
 
-/// Parses `--now`: milliseconds since the epoch, or an ISO 8601 timestamp, within
-/// 8.64e15 ms of 1970 ([`now_within`]).
+/// Parses `--now`: milliseconds since the epoch, an integral number in any notation (`1e12`),
+/// or an ISO 8601 timestamp, within 8.64e15 ms of 1970 ([`now_within`]).
 pub fn parse_now(text: &str) -> std::result::Result<i64, String> {
     let expected = || "expected milliseconds or an ISO 8601 timestamp".to_owned();
-    let millis = match text.parse() {
-        Ok(millis) => millis,
-        Err(_) => {
+    let number = text
+        .parse()
+        .ok()
+        .or_else(|| text.parse().ok().and_then(integral_millis));
+    let millis = match number {
+        Some(millis) => millis,
+        None => {
             let expr = Expression::compile("$toMillis($t)").expect("a valid expression");
             match expr.evaluate(None, &Bindings::new().var("t", text)) {
                 Ok(Some(Value::Number(n))) => n.as_f64().map(|f| f as i64).ok_or_else(expected)?,
@@ -415,6 +420,12 @@ pub fn parse_now(text: &str) -> std::result::Result<i64, String> {
     };
     now_within(millis)
         .ok_or_else(|| "now must lie within 8.64e15 ms of 1970, as a JavaScript date".to_owned())
+}
+
+/// `number` as milliseconds when it is an integer, in whatever notation it was written (`1e12`,
+/// `1000.0`): the range is [`now_within`]'s to check, and a number past `i64` saturates.
+pub fn integral_millis(number: f64) -> Option<i64> {
+    (number.is_finite() && number.fract() == 0.0).then_some(number as i64)
 }
 
 /// `millis`, when it lies within 8.64e15 ms of 1970, as a JavaScript date and as the packages

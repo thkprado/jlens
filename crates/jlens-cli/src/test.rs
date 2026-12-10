@@ -133,14 +133,15 @@ pub fn run(args: TestArgs) -> Result<ExitCode> {
             eprintln!("  expected: {}", expected_text(expected));
             eprintln!("  actual:   {}", actual_text(&actual));
         }
-        // With no case to expect its error, an expression that does not compile fails the file.
+        // With no case to expect its error, an expression that does not compile fails the file;
+        // its failure keeps the fields of the others, `case` and `expected` null.
         if suite.cases.is_empty()
             && let Err(err) = &expr
         {
             file_failed += 1;
             if args.json {
                 failures.push(format!(
-                    r#"{{"file":{},"actual":{}}}"#,
+                    r#"{{"file":{},"case":null,"expected":null,"actual":{}}}"#,
                     json(&name),
                     output::error_envelope(err, &suite.source, None)
                 ));
@@ -194,11 +195,7 @@ fn load(path: PathBuf, args: &TestArgs) -> Result<Suite> {
         // An integral number in any notation: `1e12` and `1000.0` too.
         Some(Value::Number(n)) => n
             .as_i64()
-            .or_else(|| {
-                n.as_f64()
-                    .filter(|f| f.fract() == 0.0 && f.abs() <= 8.64e15)
-                    .map(|f| f as i64)
-            })
+            .or_else(|| n.as_f64().and_then(eval::integral_millis))
             .and_then(eval::now_within),
         Some(Value::String(s)) => eval::parse_now(s).ok(),
         Some(_) => None,
