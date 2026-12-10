@@ -785,12 +785,17 @@ pub(crate) fn nested_drop(drop: impl FnOnce(bool)) {
     DROPS.with(|drops| {
         let depth = drops.get();
         drops.set(depth + 1);
-        drop(
-            depth >= DROP_DEPTH
-                || (depth >= DROP_CHECK_DEPTH && !crate::stack::above(crate::stack::floor())),
-        );
+        drop(depth >= DROP_DEPTH || (depth >= DROP_CHECK_DEPTH && stack_short()));
         drops.set(depth);
     });
+}
+
+/// Whether the stack is below its floor, out of line: `nested_drop` is inlined into every drop
+/// of an array or object, and few go deep enough to ask.
+#[cold]
+#[inline(never)]
+fn stack_short() -> bool {
+    !crate::stack::above(crate::stack::floor())
 }
 
 /// What a walk over values polls: the evaluation's timeout, cancellation token, failed reads
