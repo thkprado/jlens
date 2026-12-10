@@ -115,7 +115,8 @@ class Expression:
         `"decisions"` (the default) the nodes that decide something, at `"full"` every node, at
         `"off"` none. The input is converted whole first. Evaluation errors are reported in the
         result's `error`, not raised; an exception of a host function is reported with its
-        `code` attribute (or the name of its type) and its text."""
+        `code` attribute (or the name of its type) and its text, and one that is not an
+        `Exception` is raised. The evaluation lets other Python threads run."""
 
     def reads(self, bindings: dict[str, Any] | None = None) -> Reads:
         """The fields of the input and of the bindings the expression reads: an input cut down

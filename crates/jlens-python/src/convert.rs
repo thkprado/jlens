@@ -453,7 +453,9 @@ fn now(value: &Bound<'_, PyAny>) -> PyResult<i64> {
         n
     } else if let Ok(text) = value.cast::<PyString>() {
         let expr = jlens_core::Expression::compile("$toMillis($t)").expect("a valid expression");
-        let bindings = Bindings::new().var("t", text.to_cow()?.as_ref());
+        // A lone surrogate, which no timestamp holds, is an invalid value.
+        let text = text.to_cow().map_err(|_| invalid())?;
+        let bindings = Bindings::new().var("t", text.as_ref());
         match expr.evaluate(None, &bindings) {
             Ok(Some(Json::Number(n))) => n.as_f64().ok_or_else(invalid)?,
             _ => return Err(invalid()),
@@ -560,9 +562,10 @@ pub fn audit_options(
     let limits =
         limits.map(|limits| with_critical_section(limits, || limits.iter().collect::<Vec<_>>()));
     for (name, value) in limits.into_iter().flatten() {
-        let name: String = name
-            .extract()
-            .map_err(|_| PyTypeError::new_err("the names of the limits must be str"))?;
+        // A lone surrogate becomes U+FFFD, as in the bindings' names: no limit has that name.
+        let name = key(&name)
+            .map_err(|_| PyTypeError::new_err("the names of the limits must be str"))?
+            .into_owned();
         if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
             return Err(PyTypeError::new_err(format!("limit {name} must be an int")));
         }

@@ -248,6 +248,17 @@ All notable changes are recorded here. The format follows
   it was swallowed and called again. A JSONata function given to a host function throws the
   exception of a level of the input, as `evaluate` does, not a `U1004`. A thrown `NaN` let
   through by a host function keeps the error of the call that threw it.
+- Python: the audit without the interpreter's lock, fatal exceptions, surrogates (0.39 #46).
+  `evaluate_with_audit` held the GIL throughout, so that other Python threads stopped while it
+  ran (one tick of a 1 ms loop in 129 ms, 66 beside `evaluate_json`): it now evaluates and
+  builds its audit detached, as `evaluate_json` and `evaluate_document` do. An exception that
+  is not an `Exception` (`KeyboardInterrupt`), raised by a host function and not caught, has
+  the `position` and `token` of the call in every method, where only `evaluate` gave them; one
+  raised by an exception's `code` or `__str__` was swallowed (the audit reported the exception
+  with an empty text), and one raised by the `__eq__` of a key of `evaluate`'s input became
+  `U1004`: both are now raised. A lone surrogate in `now` raises `ValueError`, not
+  `UnicodeEncodeError`, and in the name of a capture limit `ValueError` (an unknown limit),
+  not `TypeError`.
 
 ### Step counts
 

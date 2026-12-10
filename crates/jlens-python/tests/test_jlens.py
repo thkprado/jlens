@@ -644,24 +644,36 @@ def test_loaded_on_a_thread_that_ends():
 
 
 def test_evaluation_lets_other_threads_run():
-    # evaluate_json detaches from the interpreter: a Python thread makes progress meanwhile.
+    # evaluate_json, evaluate_document and evaluate_with_audit detach from the interpreter: a
+    # Python thread makes progress meanwhile.
     loop = Expression("($f := function($n){ $f($n + 1) }; $f(0))")
-    ticks = []
-    stop = threading.Event()
 
-    def tick():
-        while not stop.is_set():
-            ticks.append(1)
-            time.sleep(0.001)
+    def code(evaluate):
+        with pytest.raises(JlensError) as info:
+            evaluate(timeout=0.3)
+        return info.value.code
 
-    thread = threading.Thread(target=tick)
-    thread.start()
-    try:
-        raises("D1012", loop.evaluate_json, timeout=0.3)
-    finally:
-        stop.set()
-        thread.join()
-    assert len(ticks) > 5
+    for evaluate in (
+        lambda: code(loop.evaluate_json),
+        lambda: code(lambda **options: loop.evaluate_document(Document(None), **options)),
+        lambda: loop.evaluate_with_audit(level="off", timeout=0.3)["error"]["code"],
+    ):
+        ticks = []
+        stop = threading.Event()
+
+        def tick():
+            while not stop.is_set():
+                ticks.append(1)
+                time.sleep(0.001)
+
+        thread = threading.Thread(target=tick)
+        thread.start()
+        try:
+            assert evaluate() == "D1012"
+        finally:
+            stop.set()
+            thread.join()
+        assert len(ticks) > 5
 
 
 @pytest.mark.skipif(
@@ -941,6 +953,86 @@ def test_exceptions_that_are_not_exception_end_the_evaluation():
     # An `Exception` is still reported.
     audited = Expression("$f()").evaluate_with_audit(None, {"f": lambda: 1 / 0})
     assert audited["error"]["code"] == "ZeroDivisionError"
+
+
+def test_exceptions_that_are_not_exception_keep_their_location():
+    def stop():
+        raise KeyboardInterrupt
+
+    expression = Expression("1 + $stop()")
+    bindings = {"stop": stop}
+    for evaluate in (
+        lambda: expression.evaluate({"a": 1}, bindings),
+        lambda: expression.evaluate_json('{"a": 1}', bindings),
+        lambda: expression.evaluate_document(Document({"a": 1}), bindings),
+        lambda: expression.evaluate_with_audit({"a": 1}, bindings),
+    ):
+        with pytest.raises(KeyboardInterrupt) as info:
+            evaluate()
+        assert (info.value.position, info.value.token) == (10, "stop")
+
+
+def test_exceptions_that_are_not_exception_are_never_swallowed():
+    class Code(Exception):
+        @property
+        def code(self):
+            raise KeyboardInterrupt
+
+    class Text(Exception):
+        def __str__(self):
+            raise SystemExit(4)
+
+    def raiser(exception):
+        def f():
+            raise exception
+
+        return f
+
+    # Raised while an `Exception`'s code or text is read: raised in its place, not reported.
+    for exception, fatal in ((Code(), KeyboardInterrupt), (Text(), SystemExit)):
+        expression = Expression("$f()")
+        bindings = {"f": raiser(exception)}
+        for evaluate in (
+            lambda: expression.evaluate(None, bindings),
+            lambda: expression.evaluate_json(None, bindings),
+            lambda: expression.evaluate_with_audit(None, bindings),
+        ):
+            with pytest.raises(fatal):
+                evaluate()
+
+    # Raised by the `__eq__` of a key whose hash collides with a field's: raised, not `U1004`.
+    class Key:
+        def __init__(self, error):
+            self.error = error
+
+        def __hash__(self):
+            return hash("a")
+
+        def __eq__(self, other):
+            raise self.error
+
+    raises("U1004", Expression("a").evaluate, {Key(ValueError()): 1})
+    with pytest.raises(KeyboardInterrupt):
+        Expression("a").evaluate({Key(KeyboardInterrupt()): 1})
+    # Even when a host function catches the error it stood for, as a failed read ends the
+    # evaluation all the same.
+    def catch(f):
+        try:
+            return f()
+        except JlensError:
+            return "caught"
+
+    caught = Expression("$catch(function() { $$.a })")
+    raises("U1004", caught.evaluate, {Key(ValueError()): 1}, {"catch": catch})
+    with pytest.raises(KeyboardInterrupt):
+        caught.evaluate({Key(KeyboardInterrupt()): 1}, {"catch": catch})
+
+
+def test_a_lone_surrogate_in_an_option_is_an_invalid_value():
+    with pytest.raises(ValueError):
+        Expression("$now()").evaluate(now="\ud800")
+    with pytest.raises(ValueError):
+        Expression("1").evaluate_with_audit(limits={"\ud800": 1})
 
 
 def test_the_parameters_of_a_host_function_read_by_inspect():

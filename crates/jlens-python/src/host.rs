@@ -9,7 +9,8 @@
 //! raise the original exception again. An exception that is not an `Exception`, such as
 //! `KeyboardInterrupt` or `SystemExit`, ends the evaluation: the first one is raised whatever
 //! became of the error it stood for (a host function that caught it, `$eval` that wrapped it),
-//! and no Python function is called after it.
+//! and no Python function is called after it. None of its code runs, and one raised while an
+//! `Exception`'s code or text is read takes that exception's place.
 //!
 //! A JSONata function among the arguments reaches the Python function as a `jlens.Function`
 //! that calls it (ADR 0011). The handle jlens-core gives borrows the call, so a Python object
@@ -80,47 +81,36 @@ impl Host {
     }
 
     /// The exception that caused `err`, if a Python function of this evaluation raised it, with
-    /// the `position` and `token` of the call when it has none.
+    /// the `position` and `token` of the call when it has none ([`locate`]).
     pub fn exception(&self, py: Python<'_>, err: &Error) -> Option<PyErr> {
         let index = err.detail(EXCEPTION)?.as_u64()? as usize;
         let exception = self.state().exceptions.get(index)?.clone_ref(py);
-        let value = exception.value(py);
-        let fields = [
-            (
-                "position",
-                err.position()
-                    .map(|p| utf16_to_chars(&self.source, p).into_pyobject(py))
-                    .transpose()
-                    .ok()
-                    .flatten()
-                    .map(Bound::into_any),
-            ),
-            (
-                "token",
-                err.token().map(|t| PyString::new(py, &t).into_any()),
-            ),
-        ];
-        for (name, field) in fields {
-            if let Some(field) = field
-                && !value.hasattr(name).unwrap_or(true)
-            {
-                let _ = value.setattr(name, field);
-            }
-        }
-        Some(exception)
+        Some(locate(py, exception, err, &self.source))
     }
 
     /// The first exception that is not an `Exception` a Python function of this evaluation
-    /// raised, which the evaluation raises whatever its result.
-    pub fn fatal(&self, py: Python<'_>) -> Option<PyErr> {
-        let err = self.state().fatal.clone()?;
-        self.exception(py, &err)
+    /// raised, which the evaluation raises whatever its result. It is located by `err`, the
+    /// evaluation's error, when that error stands for it, as an uncaught one does: the error kept
+    /// when it was raised has no location yet.
+    pub fn fatal(&self, py: Python<'_>, err: Option<&Error>) -> Option<PyErr> {
+        let fatal = self.state().fatal.clone()?;
+        let located = err.filter(|err| err.detail(EXCEPTION) == fatal.detail(EXCEPTION));
+        self.exception(py, located.unwrap_or(&fatal))
+    }
+
+    /// Whether a Python function of this evaluation raised an exception that is not an
+    /// `Exception`; it needs no interpreter.
+    pub fn failed(&self) -> bool {
+        self.state().fatal.is_some()
     }
 
     /// Keeps `err`, raised by a Python function, and returns an error that refers to it. Its code
     /// and message are those of the exception (its `code`, or the name of its type, and its
     /// text), for the audits that report errors instead of raising them. An exception that a
-    /// `Function` raised keeps its error.
+    /// `Function` raised keeps its error. One that is not an `Exception` is never reported, so
+    /// none of its code runs: its code is the name of its type. An exception that is not an
+    /// `Exception`, raised while the code or the text of an `Exception` is read, is kept in its
+    /// place.
     fn keep(&self, py: Python<'_>, err: PyErr) -> Error {
         let value = err.value(py);
         let failure = self
@@ -135,18 +125,31 @@ impl Host {
         {
             return failure.clone();
         }
-        // Reading the exception runs Python code, which may call a `Function`: not under the lock.
-        let error = failure.unwrap_or_else(|| {
-            let code = value
-                .getattr("code")
-                .ok()
-                .and_then(|code| code.extract::<String>().ok())
-                .or_else(|| value.get_type().name().ok().map(|name| name.to_string()))
-                .unwrap_or_else(|| "Exception".into());
-            let message = value.str().map(|s| s.to_string()).unwrap_or_default();
-            Error::new(code).with("message", message)
-        });
         let fatal = !err.is_instance_of::<PyException>(py);
+        let type_name = || {
+            value
+                .get_type()
+                .name()
+                .map_or_else(|_| "Exception".into(), |name| name.to_string())
+        };
+        // Reading the exception runs Python code, which may call a `Function`: not under the lock.
+        let error = match failure {
+            Some(failure) => failure,
+            None if fatal => Error::new(type_name()),
+            None => {
+                let code = match value.getattr("code") {
+                    Ok(code) => code.extract::<String>().ok(),
+                    Err(e) if !e.is_instance_of::<PyException>(py) => return self.keep(py, e),
+                    Err(_) => None,
+                };
+                let message = match value.str() {
+                    Ok(message) => message.to_string(),
+                    Err(e) if !e.is_instance_of::<PyException>(py) => return self.keep(py, e),
+                    Err(_) => String::new(),
+                };
+                Error::new(code.unwrap_or_else(type_name)).with("message", message)
+            }
+        };
         let mut state = self.state();
         state.exceptions.push(err);
         let error = error.with(EXCEPTION, state.exceptions.len() - 1);
@@ -167,6 +170,41 @@ impl Host {
         self.state().failures.push((raised, err));
         exception
     }
+}
+
+/// `exception`, given the `position` and `token` of `err`, an error of the expression `source`,
+/// that it has not set itself. An exception that is not an `Exception`, raised while its
+/// attributes are read or set, is returned in its place.
+fn locate(py: Python<'_>, exception: PyErr, err: &Error, source: &str) -> PyErr {
+    let value = exception.value(py);
+    let fields = [
+        (
+            "position",
+            err.position()
+                .map(|p| utf16_to_chars(source, p).into_pyobject(py))
+                .transpose()
+                .ok()
+                .flatten()
+                .map(Bound::into_any),
+        ),
+        (
+            "token",
+            err.token().map(|t| PyString::new(py, &t).into_any()),
+        ),
+    ];
+    let fatal = |e: PyErr| (!e.is_instance_of::<PyException>(py)).then_some(e);
+    for (name, field) in fields {
+        let Some(field) = field else { continue };
+        let set = match value.hasattr(name) {
+            Ok(true) => Ok(()),
+            Ok(false) => value.setattr(name, field),
+            Err(e) => Err(e),
+        };
+        if let Some(fatal) = set.err().and_then(fatal) {
+            return fatal;
+        }
+    }
+    exception
 }
 
 /// A host function that calls `function`, bound as `$name`, with `arity` parameters unless it

@@ -26,7 +26,9 @@
 //! A path step looks its one field up in a `dict` not read whole yet (`read_field`), with the
 //! key's `str` taken from [`Keys`] when the expression names it, so that a lookup neither builds
 //! a `str` nor hashes it. That lookup can call the `__eq__` of a key that is not a `str`, whose
-//! hash collides with the key's; such a `dict` fails when it is read whole. An index into a
+//! hash collides with the key's; such a `dict` fails when it is read whole. An exception that
+//! `__eq__` raises stops the evaluation with `U1004`, and one that is not an `Exception`
+//! (`KeyboardInterrupt`) is raised instead ([`Reading`]). An index into a
 //! `list` or a `tuple` not read whole yet reads the items it picks (`length`, `read_item`).
 
 use std::cell::RefCell;
@@ -34,6 +36,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use jlens_core::input::{Sink, Source, Sources};
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
@@ -43,15 +46,48 @@ use crate::convert::{self, MAX_NESTING, Scalar};
 /// The fields an expression reads of its input, as interned `str`s, made once per expression.
 pub type Keys = HashMap<Box<str>, Py<PyString>, foldhash::fast::RandomState>;
 
-/// The input itself, the only value of its level, and the keys of the expression.
-pub struct PySource<'k, 'py>(pub Bound<'py, PyAny>, pub &'k Keys);
+/// The input itself, the only value of its level, and the evaluation's reading.
+pub struct PySource<'k, 'py>(pub Bound<'py, PyAny>, pub &'k Reading<'k>);
+
+/// What the reads of one evaluation's input share: the keys of the expression, and the first
+/// exception that is not an `Exception` a read raised, which the evaluation raises whatever its
+/// result, as it does a host function's.
+pub struct Reading<'k> {
+    keys: &'k Keys,
+    fatal: RefCell<Option<PyErr>>,
+}
+
+impl<'k> Reading<'k> {
+    /// The reading of an input by an expression whose keys are `keys`.
+    pub fn new(keys: &'k Keys) -> Self {
+        Reading {
+            keys,
+            fatal: RefCell::default(),
+        }
+    }
+
+    /// The first exception that is not an `Exception` a read raised, if any.
+    pub fn fatal(&self) -> Option<PyErr> {
+        self.fatal.take()
+    }
+
+    /// The message of `err`, raised by Python code a read ran, which stops the evaluation
+    /// with `U1004`; one that is not an `Exception` is kept, to be raised.
+    fn failed(&self, py: Python<'_>, err: PyErr) -> String {
+        let message = err.to_string();
+        if !err.is_instance_of::<PyException>(py) {
+            self.fatal.borrow_mut().get_or_insert(err);
+        }
+        message
+    }
+}
 
 /// A level that holds arrays or objects: its value, the chain of its ancestors, to detect cycles
 /// as `json.dumps` does, and its arrays and objects, the members the core reads.
 struct Level<'k, 'py> {
     /// The array or object; none for the level of the input.
     value: Option<Bound<'py, PyAny>>,
-    keys: &'k Keys,
+    reading: &'k Reading<'k>,
     /// The level whose member `value` is.
     up: Option<Rc<Level<'k, 'py>>>,
     /// How many arrays and objects hold the members, themselves included.
@@ -81,7 +117,12 @@ impl<'k, 'py> Level<'k, 'py> {
         this: Option<&'l Rc<Self>>,
     ) -> Result<Writer<'l, 'k, 'py>, String> {
         match self.depth <= MAX_NESTING {
-            true => Ok(Writer::new(self.keys, Some(member), this, self.depth + 1)),
+            true => Ok(Writer::new(
+                self.reading,
+                Some(member),
+                this,
+                self.depth + 1,
+            )),
             false => Err(format!("it is nested more than {MAX_NESTING} levels deep")),
         }
     }
@@ -102,7 +143,7 @@ impl Drop for Level<'_, '_> {
 
 /// Writes the values of a level being read, `value` (none for the input), a member of `up`.
 struct Writer<'l, 'k, 'py> {
-    keys: &'k Keys,
+    reading: &'k Reading<'k>,
     value: Option<&'l Bound<'py, PyAny>>,
     up: Option<&'l Rc<Level<'k, 'py>>>,
     /// The level of the arrays and objects written, made when the first one is met.
@@ -113,13 +154,13 @@ struct Writer<'l, 'k, 'py> {
 
 impl<'l, 'k, 'py> Writer<'l, 'k, 'py> {
     fn new(
-        keys: &'k Keys,
+        reading: &'k Reading<'k>,
         value: Option<&'l Bound<'py, PyAny>>,
         up: Option<&'l Rc<Level<'k, 'py>>>,
         depth: usize,
     ) -> Self {
         Writer {
-            keys,
+            reading,
             value,
             up,
             level: None,
@@ -154,7 +195,7 @@ impl<'l, 'k, 'py> Writer<'l, 'k, 'py> {
                     made = true;
                     Rc::new_cyclic(|this| Level {
                         value: self.value.cloned(),
-                        keys: self.keys,
+                        reading: self.reading,
                         up: self.up.cloned(),
                         depth: self.depth,
                         first: item.clone(),
@@ -244,11 +285,11 @@ where
             let Ok(dict) = member.cast::<PyDict>() else {
                 return Ok(false);
             };
-            let item = match self.keys.get(key) {
+            let item = match self.reading.keys.get(key) {
                 Some(key) => dict.get_item(key.bind(member.py())),
                 None => dict.get_item(key),
             };
-            if let Some(item) = item.map_err(|e| e.to_string())? {
+            if let Some(item) = item.map_err(|e| self.reading.failed(member.py(), e))? {
                 let this = self.this.upgrade();
                 self.writer(member, this.as_ref())?.put(sink, &item)?;
             }

@@ -184,19 +184,27 @@ impl Expression {
         })?;
         let mut builder = PyBuilder::new(py);
         let write = |out: jlens_core::output::Output<'_, '_>| out.write(&mut builder);
-        let written = match input.filter(|input| !input.is_none()) {
-            Some(input) => {
-                let source = PySource(input.clone(), self.keys(py));
+        let input = input.filter(|input| !input.is_none());
+        let reading = input.map(|_| source::Reading::new(self.keys(py)));
+        let written = match input.zip(reading.as_ref()) {
+            Some((input, reading)) => {
+                let source = PySource(input.clone(), reading);
                 self.inner
                     .evaluate_source_to(&source, &bindings, &options, write)
             }
             None => self
                 .inner
                 .evaluate_source_to(&NoInput, &bindings, &options, write),
+        };
+        let err = written.as_ref().err();
+        fatal(py, host.as_deref(), err)?;
+        // One a read of the input raised (a key's `__eq__`), which stopped it with `U1004`, an
+        // error without a location.
+        if let Some(fatal) = reading.and_then(|reading| reading.fatal()) {
+            return Err(fatal);
         }
-        .map_err(|e| self.error(py, &e, host.as_deref()));
-        fatal(py, host.as_deref())?;
-        builder.finish(written?)
+        let written = written.map_err(|e| self.error(py, &e, host.as_deref()))?;
+        builder.finish(written)
     }
 
     /// Like `evaluate`, with the input document and the result as JSON text: `None` for an
@@ -260,7 +268,7 @@ impl Expression {
                     })
                 })
         });
-        fatal(py, host.as_deref())?;
+        fatal(py, host.as_deref(), evaluation_error(&result))?;
         result.map_err(|e| self.failure(py, e, host.as_deref()))
     }
 
@@ -317,7 +325,7 @@ impl Expression {
                 })
                 .map_err(Failure::Evaluation)
         });
-        fatal(py, host.as_deref())?;
+        fatal(py, host.as_deref(), evaluation_error(&result))?;
         let result = result.map_err(|e| self.failure(py, e, host.as_deref()))?;
         match result {
             Written::Scalar(scalar) => {
@@ -332,7 +340,8 @@ impl Expression {
     /// Evaluates the expression and records how the result was reached, at `level` (`"off"`,
     /// `"decisions"`, the default, or `"full"`) within the capture `limits`. The input is
     /// converted whole first. Evaluation errors are not raised: they are reported in the result,
-    /// a `dict` with `result`, `error`, `audit`, `explanation` and `explanation_text`.
+    /// a `dict` with `result`, `error`, `audit`, `explanation` and `explanation_text`. The
+    /// evaluation lets other Python threads run.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (input=None, bindings=None, *, level=None, limits=None,
         timeout=None, max_depth=None, max_steps=None, max_string_length=None,
@@ -373,14 +382,35 @@ impl Expression {
             now,
             seed,
         })?;
-        let (result, tree) =
-            self.inner
-                .evaluate_audited(input.0.as_ref(), &bindings, &options, &audit_options);
-        let explanation = audit::explain(&tree);
+        let source = &*self.source;
+        // The evaluation, the audit's explanation and its JSON form run detached.
+        let (result, audit) = py.detach(|| {
+            let (result, tree) =
+                self.inner
+                    .evaluate_audited(input.0.as_ref(), &bindings, &options, &audit_options);
+            // The result, the input and the values the audit captures nest up to 1,000 levels,
+            // which their recursive drops overflow a small stack with (0.39 #20).
+            drop(input);
+            // Raised, not reported (0.39 #25): nothing is built.
+            if host.as_deref().is_some_and(Host::failed) {
+                audit::drop_tree(tree);
+                return (
+                    result.map(|value| value.map(jlens_core::drop_json).and(None)),
+                    None,
+                );
+            }
+            let explanation = audit::explain(&tree);
+            let json = serde_json::to_value(&tree);
+            audit::drop_tree(tree);
+            let json = json.map(|mut tree| {
+                convert::audit_spans_to_chars(source, &mut tree);
+                tree
+            });
+            let lines = serde_json::to_value(&explanation);
+            (result, Some((json, lines, explanation.to_string())))
+        });
+        fatal(py, host.as_deref(), result.as_ref().err())?;
         let out = PyDict::new(py);
-        // The result, the input and the values the audit captures nest up to 1,000 levels,
-        // which their recursive drops overflow a small stack with (0.39 #20).
-        drop(input);
         match result {
             Ok(value) => {
                 let value = match value {
@@ -399,18 +429,14 @@ impl Expression {
                 out.set_item("error", convert::error_dict(py, &err, &self.source)?)?;
             }
         }
-        let json = serde_json::to_value(&tree);
-        audit::drop_tree(tree);
-        let mut tree = json.map_err(json_error)?;
-        convert::audit_spans_to_chars(&self.source, &mut tree);
+        // Built unless a host function raised an exception that is not an `Exception`.
+        let (tree, lines, text) = audit.unwrap_or((Ok(Json::Null), Ok(Json::Null), String::new()));
+        let tree = tree.map_err(json_error)?;
         let converted = to_py(py, &tree);
         jlens_core::drop_json(tree);
         out.set_item("audit", converted?)?;
-        let lines = serde_json::to_value(&explanation).map_err(json_error)?;
-        out.set_item("explanation", to_py(py, &lines)?)?;
-        out.set_item("explanation_text", explanation.to_string())?;
-        // Raised, not reported: it asks the program to stop (0.39 #25).
-        fatal(py, host.as_deref())?;
+        out.set_item("explanation", to_py(py, &lines.map_err(json_error)?)?)?;
+        out.set_item("explanation_text", text)?;
         Ok(out)
     }
 
@@ -651,10 +677,19 @@ fn _jlens(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 /// Raises the exception that is not an `Exception` (`KeyboardInterrupt`, `SystemExit`) a host
-/// function raised during the evaluation, if any, whatever the evaluation gave.
-fn fatal(py: Python<'_>, host: Option<&Host>) -> PyResult<()> {
-    match host.and_then(|host| host.fatal(py)) {
+/// function raised during the evaluation, if any, whatever the evaluation gave, located by
+/// `err`, the evaluation's error, when that error stands for it.
+fn fatal(py: Python<'_>, host: Option<&Host>, err: Option<&jlens_core::Error>) -> PyResult<()> {
+    match host.and_then(|host| host.fatal(py, err)) {
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+/// The evaluation's error in `result`, if the evaluation failed.
+fn evaluation_error<T>(result: &Result<T, Failure>) -> Option<&jlens_core::Error> {
+    match result {
+        Err(Failure::Evaluation(err)) => Some(err),
+        _ => None,
     }
 }
