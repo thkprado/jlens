@@ -58,7 +58,8 @@ impl Keys {
 impl Pattern {
     /// Compiles `/pattern/flags`. Flags are `i`, `m`, and the extensions `u` and `v` (Unicode
     /// mode, and Unicode mode with set operations on classes); matching is always global, as in
-    /// jsonata-js. A flag given twice, or `u` with `v`, is a syntax error, as in JavaScript.
+    /// jsonata-js. Another flag, a flag given twice, or `u` with `v`, is a syntax error, as in
+    /// JavaScript.
     pub fn new(pattern: &str, flags: &str) -> Result<Pattern> {
         if let Some(message) = invalid_flags(flags) {
             return Err(Error::new("S0302")
@@ -148,14 +149,19 @@ impl std::fmt::Debug for Patterns {
     }
 }
 
-/// Why a regex literal's flags are invalid, if they are. The lexer only takes `i`, `m`, `u` and
-/// `v`; `regress` would take a repeated flag, and `u` with `v`, which JavaScript rejects.
+/// Why a regex literal's flags are invalid, if they are, checked by character. The lexer only
+/// takes `i`, `m`, `u` and `v`, but [`crate::check_regex`] is given any text; `regress` would
+/// take other flags (`g`, `s`, `y`), a repeated flag, and `u` with `v`, which JavaScript rejects.
 fn invalid_flags(flags: &str) -> Option<String> {
-    let bytes = flags.as_bytes();
-    if let Some(i) = (1..bytes.len()).find(|&i| bytes[..i].contains(&bytes[i])) {
-        return Some(format!("the flag '{}' is given twice", bytes[i] as char));
+    for (i, c) in flags.char_indices() {
+        if !matches!(c, 'i' | 'm' | 'u' | 'v') {
+            return Some(format!("'{c}' is not a flag of a regular expression"));
+        }
+        if flags[..i].contains(c) {
+            return Some(format!("the flag '{c}' is given twice"));
+        }
     }
-    (bytes.contains(&b'u') && bytes.contains(&b'v'))
+    (flags.contains('u') && flags.contains('v'))
         .then(|| "the flags 'u' and 'v' cannot be given together".to_owned())
 }
 
@@ -433,6 +439,18 @@ mod tests {
         assert!(patterns.get(&a, &b.root, "b", "").is_none());
         let found = patterns.get(&a, &a.root, "a", "").unwrap().unwrap();
         assert_eq!(found.source, "a");
+    }
+
+    #[test]
+    fn flags_are_checked_by_character() {
+        assert_eq!(invalid_flags("imu"), None);
+        for (flags, flag) in [("g", "'g'"), ("is", "'s'"), ("y", "'y'"), ("éé", "'é'")] {
+            let message = invalid_flags(flags).unwrap();
+            assert!(message.contains(flag), "{flags}: {message}");
+        }
+        assert!(invalid_flags("mim").unwrap().contains("'m'"));
+        assert!(invalid_flags("uv").is_some());
+        assert_eq!(crate::check_regex("a", "x").unwrap_err().code(), "S0302");
     }
 
     #[test]

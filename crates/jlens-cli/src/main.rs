@@ -183,7 +183,7 @@ struct AstArgs {
     #[command(flatten)]
     source: ExprSource,
     /// Print the token stream instead of the tree.
-    #[arg(long, conflicts_with = "raw")]
+    #[arg(long, conflicts_with_all = ["raw", "recover"])]
     tokens: bool,
     /// Print the raw parse tree, before post-processing.
     #[arg(long)]

@@ -157,6 +157,8 @@ pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
 /// assert_eq!(err.code(), "S0302");
 /// assert!(err.message().starts_with("Invalid regular expression: /a{2,1}/: "));
 /// assert_eq!(jlens_core::check_regex("a", "ii").unwrap_err().code(), "S0302");
+/// // Only JSONata's flags, `i`, `m`, `u` and `v`, as the lexer takes them.
+/// assert_eq!(jlens_core::check_regex("a", "g").unwrap_err().code(), "S0302");
 /// ```
 pub fn check_regex(pattern: &str, flags: &str) -> Result<()> {
     regex::Pattern::new(pattern, flags).map(drop)

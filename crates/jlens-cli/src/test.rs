@@ -133,6 +133,22 @@ pub fn run(args: TestArgs) -> Result<ExitCode> {
             eprintln!("  expected: {}", expected_text(expected));
             eprintln!("  actual:   {}", actual_text(&actual));
         }
+        // With no case to expect its error, an expression that does not compile fails the file.
+        if suite.cases.is_empty()
+            && let Err(err) = &expr
+        {
+            file_failed += 1;
+            if args.json {
+                failures.push(format!(
+                    r#"{{"file":{},"actual":{}}}"#,
+                    json(&name),
+                    output::error_envelope(err, &suite.source, None)
+                ));
+            } else {
+                eprintln!("FAIL {name}: the expression does not compile");
+                eprintln!("  actual:   error {}: {}", err.code(), err.message());
+            }
+        }
         passed += file_passed;
         failed += file_failed;
         if !args.json {
@@ -175,7 +191,15 @@ fn load(path: PathBuf, args: &TestArgs) -> Result<Suite> {
     options.seed = file.seed;
     options.now = match &file.now {
         None => None,
-        Some(Value::Number(n)) => n.as_i64().and_then(eval::now_within),
+        // An integral number in any notation: `1e12` and `1000.0` too.
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.fract() == 0.0 && f.abs() <= 8.64e15)
+                    .map(|f| f as i64)
+            })
+            .and_then(eval::now_within),
         Some(Value::String(s)) => eval::parse_now(s).ok(),
         Some(_) => None,
     };

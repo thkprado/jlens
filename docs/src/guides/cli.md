@@ -22,7 +22,7 @@ jlens schema uses     <EXPR> | -f FILE  [--schema SCHEMA] [--config FILE] [--pat
 jlens schema result   <EXPR> | -f FILE  [--schema SCHEMA] [--config FILE] [--path FILE]
                       [--result-type TYPES] [--context-path PATH]
 jlens schema changes  OLD NEW  [--json]
-jlens ast       <EXPR> | -f FILE  [--tokens | --raw] [--recover]
+jlens ast       <EXPR> | -f FILE  [--tokens | [--raw] [--recover]]
 ```
 
 Every command takes the expression either as an argument or from a file with `-f`. Prefer `-f`
@@ -182,8 +182,9 @@ $ jlens eval --ndjson --json -i fixtures/orders.ndjson '$sum(items.(unitPrice * 
 
 With `--filter`, `jlens` prints the input **documents** for which the expression is truthy,
 instead of the results. Truthiness follows `$boolean`: `false`, `0`, `""`, `null`, empty arrays,
-empty objects and undefined are false. Combined with `--ndjson`, this works like a `grep` for
-JSON:
+empty objects, functions and undefined are false, and an object is true when it has any
+field, even one that holds a function, which its JSON leaves out. Combined with `--ndjson`, this
+works like a `grep` for JSON:
 
 ```text
 $ jlens eval --ndjson --filter -i fixtures/orders.ndjson \
@@ -207,7 +208,8 @@ result: false
 ```
 
 These options apply to a single document; they cannot be combined with `--ndjson` or
-`--filter`. `--audit-level` needs `--explain` or `--audit`.
+`--filter`, nor with `-c` or `-r`, which shape a result. `--audit-level` needs `--explain` or
+`--audit`.
 
 ## `jlens check`
 
@@ -375,9 +377,11 @@ exactly one expectation:
 | `"undefined": true` | the result is undefined |
 | `"error": "CODE"` | the evaluation, or the compilation, fails with this error code. Messages are not compared |
 
-The file may also fix the clock with `now` (milliseconds or an ISO 8601 timestamp, as
-`eval --now`) and the random numbers with `seed`. Unknown keys are errors, so that a misspelt
-expectation does not pass unnoticed.
+The file may also fix the clock with `now` (milliseconds, an integral number in any notation
+such as `1e12`, or an ISO 8601 timestamp, as `eval --now`) and the random numbers with `seed`.
+Unknown keys are errors, so that a misspelt expectation does not pass unnoticed. A file with no
+cases still checks its expression: one that does not compile is a failure, with no case number
+and no `expected` in `--json`'s `failures`.
 
 `jlens test` takes several files, and glob patterns such as `tests/*.json`. It reports each
 failed case, with what was expected and what the expression gave, then a summary per file. Had
@@ -468,7 +472,7 @@ spans, stages and annotations. Flags show earlier stages of the pipeline:
 | (none) | Processed tree (`Ast`) |
 | `--raw` | Raw parse tree, before post-processing |
 | `--tokens` | Token stream, with spans |
-| `--recover` | Keep going after syntax errors; print the partial tree, with diagnostics on standard error |
+| `--recover` | Keep going after syntax errors; print the partial tree, with diagnostics on standard error; not with `--tokens` |
 
 `jlens ast` is mostly useful for understanding how an expression is read, for example which part
 an [annotation](../language/annotations.md) covers. The [parsing chapter](../architecture/parser.md)

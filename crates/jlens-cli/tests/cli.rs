@@ -170,6 +170,19 @@ fn eval_json() {
         &["eval", "--json", "--filter", "a > 1"],
         r#"{"a":1}"#
     );
+    // `--filter` follows `$boolean`: an object of functions is true, though its JSON is `{}`,
+    // and a function false (0.39 #51).
+    for (filter, kept) in [
+        ("{'f': function() { 1 }}", true),
+        ("function() { 1 }", false),
+        ("[function() { 1 }]", false),
+    ] {
+        for mode in [&["eval"][..], &["eval", "--ndjson"]] {
+            let args = [mode, &["-c", "--filter", filter]].concat();
+            let out = jlens(&args, Some("{\"a\":2}\n"));
+            assert_eq!(out.contains("{\"a\":2}"), kept, "{args:?}: {out}");
+        }
+    }
     snapshot!("eval_json_bad_input", &["eval", "--json", "x"], "{not json");
     snapshot!(
         "eval_json_conflict",
@@ -220,6 +233,12 @@ fn eval_explain_options_refuse_what_they_ignore() {
         &["eval", "--trace-log", log, "--audit-level", "full", "a"],
         &["eval", "--filter", "--trace-log", log, "a"],
         &["eval", "--ndjson", "--trace-log", log, "a"],
+        // `-c` and `-r` do not shape an audit or an explanation, nor `--recover` the tokens
+        // (0.39 #51).
+        &["eval", "-c", "--explain", "a"],
+        &["eval", "-r", "--audit", "json", "a"],
+        &["eval", "-c", "--audit", "text", "a"],
+        &["ast", "--tokens", "--recover", "a"],
     ] {
         assert_eq!(code(args), Some(2), "{args:?}");
     }
@@ -594,6 +613,40 @@ fn test() {
     )
     .unwrap();
     assert!(jlens(&["test", deep.to_str().unwrap()], None).starts_with("exit: 0\n"));
+    // With no case to expect its error, an expression that does not compile fails the file; a
+    // `now` is taken in any integral notation (0.39 #51).
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(dir.join("no-cases.json"), r#"{"expr": "a +", "cases": []}"#).unwrap();
+    std::fs::write(
+        dir.join("now-exponent.json"),
+        r#"{"expr": "$millis()", "now": 1e12, "cases": [{"result": 1000000000000}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("now-fraction.json"),
+        r#"{"expr": "$millis()", "now": 1.5, "cases": [{"result": 1}]}"#,
+    )
+    .unwrap();
+    let run = |file: &str, json: bool| {
+        let file = dir.join(file);
+        let mut args = vec!["test", file.to_str().unwrap()];
+        if json {
+            args.insert(1, "--json");
+        }
+        jlens(&args, None)
+    };
+    let out = run("no-cases.json", false);
+    assert!(
+        out.starts_with("exit: 1\n") && out.contains("S0207"),
+        "{out}"
+    );
+    let out = run("no-cases.json", true);
+    assert!(
+        out.contains(r#""failed":1"#) && out.contains("S0207"),
+        "{out}"
+    );
+    assert!(run("now-exponent.json", false).starts_with("exit: 0\n"));
+    assert!(run("now-fraction.json", false).starts_with("exit: 2\n"));
     snapshot!(
         "test_json",
         &["test", "--json", "fixtures/cli/test/discount.json"]
@@ -969,6 +1022,12 @@ fn result_type_and_context_path() {
     );
     snapshot!("schema_result_no_schema", &["schema", "result", "a.b"]);
     snapshot!("schema_result_syntax_error", &["schema", "result", "a +"]);
+    // An invalid regular expression is not a syntax error: the answer, exit code 0, as for
+    // `schema uses`.
+    snapshot!(
+        "schema_result_invalid_regex",
+        &["schema", "result", "$match(a, /a{2,1}/)"]
+    );
     snapshot!(
         "check_result_unknown_type",
         &["check", "--result-type", "bool", "a"]

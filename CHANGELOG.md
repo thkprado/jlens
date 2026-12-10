@@ -13,8 +13,9 @@ All notable changes are recorded here. The format follows
   the message an evaluation raises when it reaches it; `jlens check`, the language server,
   the Wasm and Java `LanguageService` and the C API report it alike, so that an application
   that validates rules when they are saved refuses one. `jlens_core::check_regex` gives the
-  evaluation's verdict on a pattern and its flags. Compilation and evaluation are unchanged:
-  an expression that holds such a literal still compiles.
+  evaluation's verdict on a pattern and its flags, checked by character as the lexer reads
+  them: only `i`, `m`, `u` and `v`, each once, and not `u` with `v`. Compilation and evaluation
+  are unchanged: an expression that holds such a literal still compiles.
 - `jlens check` and `jlens test` in a project's CI, with no change to the CLI: the CLI guide
   holds a GitHub Actions workflow that installs a pinned release, verifies its attestation and
   runs both; the problem matcher `.github/matchers/jlens-check.json` turns each problem that
@@ -38,6 +39,8 @@ All notable changes are recorded here. The format follows
 - `Sink::json_members_at` reads a level as JSON text counting its arrays and objects from the
   level's depth in the input, so that a source that stops at 1,000 levels stops there for a
   level it serializes too.
+- `Output::boolean` gives the `$boolean` of a result written with a builder, taken of the result
+  itself: an object whose fields hold only functions is true, though `write` leaves them out.
 
 ### Changed
 
@@ -77,6 +80,12 @@ All notable changes are recorded here. The format follows
 - `jlens eval` refuses `--audit-level` with `--ndjson` or `--filter`, or without `--explain` or
   `--audit`, and `--trace-log` with `--filter`, as the CLI guide says, instead of ignoring them
   or running anyway.
+- `jlens eval --filter` follows `$boolean` on an object of functions, which is true, and was
+  judged by its JSON, `{}`. `eval` refuses `-c` and `-r` with `--explain` and `--audit`, and
+  `ast` refuses `--recover` with `--tokens`, instead of ignoring them. `jlens schema result`
+  answers with exit code 0 beside an invalid regular expression (`S0302`), which it prints, as
+  `schema uses` does: only a syntax error leaves no answer. `jlens test` fails a file with no
+  cases whose expression does not compile, and takes a `now` written `1e12`.
 - The schema reader copies shapes within a budget in proportion to the schema. A closed tuple
   repeats its positions as its items, a pattern beside a branch of `allOf` takes the branch's
   other fields, and a tuple branch of `anyOf` takes another's items at each position; nested,

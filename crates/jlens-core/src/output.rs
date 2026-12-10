@@ -179,6 +179,28 @@ impl Output<'_, '_> {
         matches!(self.value, Value::Array(_) | Value::Object(_))
     }
 
+    /// The result's effective boolean value, as `$boolean` gives it: `None` when it is
+    /// undefined. It is taken of the result itself, functions included, which
+    /// [`write`](Output::write) leaves out: an object that holds only functions is true, and a
+    /// function false.
+    ///
+    /// ```
+    /// use jlens_core::{Bindings, Document, Expression, Options};
+    ///
+    /// let truth = |source: &str| {
+    ///     let expr = Expression::compile(source).unwrap();
+    ///     let (none, options) = (Document::undefined(), Options::default());
+    ///     expr.evaluate_document_to(&none, &Bindings::new(), &options, |out| out.boolean())
+    ///         .unwrap()
+    /// };
+    /// assert_eq!(truth("{'f': function() { 1 }}"), Some(true));
+    /// assert_eq!(truth("[function() { 1 }]"), Some(false));
+    /// assert_eq!(truth("$x"), None);
+    /// ```
+    pub fn boolean(&self) -> Result<Option<bool>> {
+        crate::functions::boolean(self.value, self.poll)
+    }
+
     /// Writes the result with `builder`: `None` when it is undefined. A result whose compact JSON
     /// text would be longer than the size limit of a result, or nested more than 1,000 levels
     /// deep, fails with `U1001`, and writing stops there. Writing reads what the evaluation left

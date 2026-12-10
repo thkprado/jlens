@@ -38,10 +38,10 @@ pub struct EvalArgs {
     #[arg(short, long, value_name = "FILE")]
     bindings: Option<PathBuf>,
     /// Print each result on a single line.
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "auditing")]
     compact: bool,
     /// Print strings without quotes.
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "auditing")]
     raw_output: bool,
     /// Print one JSON envelope per evaluation on stdout, errors included:
     /// {"ok":true,"result":…}, {"ok":true,"undefined":true} or {"ok":false,"error":{…}}.
@@ -225,6 +225,7 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
     } else {
         match &input {
             Some((text, name)) => match Document::parse_cut(text, &input_read(&expr)) {
+                Ok(doc) if args.filter => evaluate_truth(&expr, &doc, &bindings, &options),
                 Ok(doc) => expr.evaluate_document(&doc, &bindings, &options),
                 Err(e) => return invalid(e, name),
             },
@@ -267,6 +268,19 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
 }
 
 /// Evaluates the expression for each line of the input.
+/// What `--filter` asks of an evaluation: the `$boolean` of its result, taken of the result
+/// itself (an object of functions is true, though its JSON is `{}`), as a JSON boolean.
+fn evaluate_truth(
+    expr: &Expression,
+    doc: &Document,
+    bindings: &Bindings,
+    options: &Options,
+) -> jlens_core::Result<Option<Value>> {
+    expr.evaluate_document_to(doc, bindings, options, |out| {
+        Ok(out.boolean()?.map(Value::Bool))
+    })
+}
+
 fn ndjson(
     args: &EvalArgs,
     source: &str,
@@ -312,7 +326,12 @@ fn ndjson(
                 continue;
             }
         };
-        match expr.evaluate_document(&doc, bindings, options) {
+        let result = if args.filter {
+            evaluate_truth(expr, &doc, bindings, options)
+        } else {
+            expr.evaluate_document(&doc, bindings, options)
+        };
+        match result {
             Ok(value) if args.filter => {
                 if truthy(value.as_ref()) {
                     // The line was parsed without the fields the expression does not read.
