@@ -120,7 +120,11 @@ pub fn run(args: &[String]) -> Result<()> {
                 stop.map_or(String::new(), |code| format!(" stopped by {code}"))
             );
             if exponents.last().is_some_and(|e| *e > MARK) {
-                let mark = case["natural"].as_bool().map_or("", |_| " (natural)");
+                let mark = if case["natural"] == true {
+                    " (natural)"
+                } else {
+                    ""
+                };
                 marked.push(format!("{name}, {mode}: {}{mark}", list.join(" ")));
             }
         }

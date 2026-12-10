@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -89,7 +90,7 @@ public final class Compare {
             sb.append("{\"id\":").append(i)
                 .append(",\"name\":\"item ").append(i).append('"')
                 .append(",\"price\":").append(cents / 100).append('.')
-                .append(String.format("%02d", cents % 100))
+                .append(String.format(Locale.ROOT, "%02d", cents % 100))
                 .append(",\"tags\":[\"t").append(i % 7).append("\",\"t").append(i % 11).append("\"]")
                 .append(",\"stock\":{\"warehouse\":\"w").append(i % 5)
                 .append("\",\"qty\":").append(i % 13).append("}}");
@@ -188,12 +189,12 @@ public final class Compare {
 
     static String microseconds(double us) {
         if (exact) return String.format(Locale.ROOT, "%.4f", us);
-        return String.format(us < 100 ? "%,.2f" : "%,.0f", us);
+        return String.format(Locale.ROOT, us < 100 ? "%,.2f" : "%,.0f", us);
     }
 
     static String perSecond(double rate, double single) {
         if (exact) return String.format(Locale.ROOT, "%.0f", rate);
-        return String.format("%,.0f (%.1f×)", rate, rate / single);
+        return String.format(Locale.ROOT, "%,.0f (%.1f×)", rate, rate / single);
     }
 
     /** Whether two results are the same JSON, numbers compared by value (2 and 2.0). */
@@ -288,9 +289,13 @@ public final class Compare {
         }
     }
 
-    /** Evaluations per second over 3 s, after 2 s of warm-up, with {@code threads} workers. */
-    static double rate(Op op, int threads, boolean virtual) throws InterruptedException {
+    /**
+     * Evaluations per second over 3 s, after 2 s of warm-up, with {@code threads} workers. A
+     * worker's failure is thrown here, after every worker has stopped.
+     */
+    static double rate(Op op, int threads, boolean virtual) throws Exception {
         LongAdder done = new LongAdder();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
         long warmEnd = System.nanoTime() + 2_000_000_000L, end = warmEnd + 3_000_000_000L;
         Runnable work = () -> {
             try {
@@ -300,14 +305,17 @@ public final class Compare {
                     if (now >= end) break;
                     if (now >= warmEnd) done.increment();
                 }
-            } catch (Exception x) {
-                throw new RuntimeException(x);
+            } catch (Throwable x) {
+                failure.compareAndSet(null, x);
             }
         };
         List<Thread> workers = new ArrayList<>();
         for (int t = 0; t < threads; t++)
             workers.add(virtual ? Thread.ofVirtual().start(work) : Thread.ofPlatform().start(work));
         for (Thread w : workers) w.join();
+        Throwable x = failure.get();
+        if (x instanceof Exception e) throw e;
+        if (x instanceof Error e) throw e;
         return done.sum() / 3.0;
     }
 }

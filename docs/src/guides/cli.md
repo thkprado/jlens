@@ -4,7 +4,7 @@ The `jlens` binary evaluates, checks, explains and inspects JSONata expressions.
 
 ```text
 jlens eval      <EXPR> | -f FILE  [-i INPUT | --no-input] [--ndjson] [--filter]
-                [-b BINDINGS] [-c | -r | --json] [--timeout MS] [--max-depth N]
+                [-b BINDINGS] [-c] [-r | --json] [--timeout MS] [--max-depth N]
                 [--max-steps N] [--max-string-length BYTES] [--max-array-length N] [--max-result-size BYTES]
                 [--max-backtrack-stack N] [--now TIME] [--seed N]
                 [--explain | --audit json|text] [--audit-level decisions|full] [--trace-log FILE]
@@ -286,7 +286,8 @@ relative paths from the schema's file; nothing is read from the network, nor fro
 followed prints a `warning:` line on standard error and leaves its place unknown, so nothing
 is reported under it; the exit code does not change. So does a keyword the load does not read,
 such as `$dynamicRef`. One more `warning:` line names the tuples that say nothing of the items
-after them, whose items are checked only at a literal index inside the tuple. See
+after them, whose items are checked only at a literal index inside the tuple, and one the
+schemas that repeat their parts past the load's budget, whose copies are left out. See
 [A schema in several documents](schema.md#a-schema-in-several-documents) and
 [the keywords jlens reads](schema.md#the-keywords-jlens-reads).
 
@@ -446,7 +447,7 @@ The [error reference](../language/errors.md) is generated from the same catalog.
 | Command | Purpose |
 |---|---|
 | `jlens schema infer SAMPLES… [--each] [--overrides FILE] [-o SCHEMA]` | Infer a JSON Schema from sample documents |
-| `jlens schema complete <EXPR> --schema SCHEMA [--cursor N] [--json]` | List completions at a cursor position, given in characters (default: the end) |
+| `jlens schema complete <EXPR> [--schema SCHEMA] [--cursor N] [--json]` | List completions at a cursor position, given in characters (default: the end) |
 | `jlens schema uses <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE]` | Print what an expression uses of its schema, as JSON: what the schema says of each field it reads. The schema, the variables and the host functions are found as `jlens check` finds them; a call to a declared host function reads its arguments alone. An expression with a syntax error has no answer: the error is printed and the exit code is 1 |
 | `jlens schema result <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE] [--result-type TYPES] [--context-path PATH]` | Print what the typing knows of the expression's result, as JSON: `types` (`null` where they are not known), and the spans, in byte offsets, of the operands that may make it `undefined` or a `sequence`; with an expected type, from `--result-type` or the configuration, `check`: `always`, `never`, `maybe` or `unknown`. An expression with a syntax error has no answer: the error is printed and the exit code is 1, as for `jlens check`. An invalid regular expression (`S0302`) is not one: the answer comes with exit code 0, as for `schema uses`, and `jlens check` reports it. The `resultType` of the [WebAssembly](wasm.md#the-type-of-the-result-and-the-context) and [Java](java.md#the-type-of-the-result-and-the-context) packages answers with types that are not known instead |
 | `jlens schema changes OLD NEW [--json]` | Print what changed between two answers of `jlens schema uses` for one expression, that of the schema it was written against and that of a new version; `no change`, or `{}` with `--json`, when nothing did |

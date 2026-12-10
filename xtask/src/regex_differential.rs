@@ -239,7 +239,7 @@ pub fn run(args: &[String]) -> Result<()> {
             agreed += 1;
         } else if code_unit_case(case) {
             code_units += 1;
-        } else if v8_bug(case, &actual) {
+        } else if v8_bug(case, &actual, expected) {
             v8_bugs += 1;
         } else {
             divergences.push(json!({
@@ -408,11 +408,16 @@ fn surrogate_pair_escape(pattern: &str) -> bool {
 ///   (`/[\p{ASCII}]/iv` does not match `ſ`, though `/[a-z]/iv` does);
 /// - with the `v` and `i` flags, a string of `\q{...}`, which V8 folds for some characters only
 ///   (`/[\q{É}]/iv` matches `é`, `/[\q{σ}]/iv` does not match `Σ`).
-fn v8_bug(case: &Case, actual: &Value) -> bool {
+///
+/// The first is a pattern jlens-regress rejects and V8 accepts; the others are patterns both
+/// compile, whose matches differ.
+fn v8_bug(case: &Case, actual: &Value, expected: &Value) -> bool {
     let vi = case.flags.contains('v') && case.flags.contains('i');
-    (actual["error"] == true && repeated_name(&case.pattern))
-        || changes_case(&case.pattern)
-        || (vi && (case.pattern.contains("{ASCII}") || case.pattern.contains("\\q{")))
+    let both_compiled = actual["error"] != true && expected["error"] != true;
+    (actual["error"] == true && expected["error"] != true && repeated_name(&case.pattern))
+        || (both_compiled
+            && (changes_case(&case.pattern)
+                || (vi && (case.pattern.contains("{ASCII}") || case.pattern.contains("\\q{")))))
 }
 
 /// Whether two groups of `pattern` have the same name. The generator writes `a` escaped in
@@ -703,5 +708,33 @@ impl Generator<'_> {
             85..95 if self.sets => self.string_disjunction(),
             _ => self.literal(true),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_v8_bug_is_skipped_only_where_it_shows() {
+        let case = |pattern: &str, flags: &str| Case {
+            pattern: pattern.into(),
+            flags: flags.into(),
+            inputs: vec![],
+        };
+        let refused = json!({"error": true});
+        let matched = json!({"results": [{"matches": [], "split": false}]});
+        let other = json!({"results": [{"matches": [["a"]], "split": false}]});
+
+        // Patterns both compile whose matches differ.
+        assert!(v8_bug(&case("(?i:a)", ""), &matched, &other));
+        assert!(v8_bug(&case("[\\p{ASCII}]", "iv"), &matched, &other));
+        // A pattern only one of them refuses is no folding bug.
+        assert!(!v8_bug(&case("(?i:a)", ""), &refused, &other));
+        assert!(!v8_bug(&case("(?i:a)", ""), &matched, &refused));
+        assert!(!v8_bug(&case("[\\q{a}]", "iv"), &refused, &other));
+        // jlens-regress refuses two groups of a name that V8 accepts.
+        assert!(v8_bug(&case("(?<a>)(?=b|(?<a>))", ""), &refused, &other));
+        assert!(!v8_bug(&case("(?<a>)(?=b|(?<a>))", ""), &matched, &other));
     }
 }

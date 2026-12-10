@@ -303,6 +303,8 @@ def speed(pythons, max_steps=None):
             runs[name] = run
     reference = runs.get("jlens")
     order = [n for n in runs if n != "jlens"] + (["jlens"] if reference else [])
+    if not order:
+        sys.exit("no engine ran")
     print(", ".join(f"{n} {runs[n]['version']}" for n in order), f"on Python {runs[order[0]]['python']}")
     print(f"jlens with max_steps={max_steps}\n" if max_steps is not None else "")
     columns = []  # (name, key)
@@ -315,13 +317,15 @@ def speed(pythons, max_steps=None):
     print("|---|" + "---:|" * len(header))
     _, cases = _cases()
     for case, *_ in cases:
-        expected = reference["cases"][case].get("result") if reference else None
+        # The other engines are compared with jlens's result, when jlens gave one.
+        checked = reference is not None and "result" in reference["cases"][case]
+        expected = reference["cases"][case]["result"] if checked else None
         cells = []
         for name, key in columns:
             entry = runs[name]["cases"][case]
             if "error" in entry:
                 cells.append(f"fails: {entry['error']}")
-            elif reference and not _same(entry["result"], expected):
+            elif checked and not _same(entry["result"], expected):
                 cells.append(f"differs: {json.dumps(entry['result'])[:60]}")
             else:
                 cells.append(_fmt(entry[key]))

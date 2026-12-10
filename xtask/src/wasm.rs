@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
@@ -598,19 +598,28 @@ pub fn serve(dir: PathBuf) -> Result<u16> {
     Ok(port)
 }
 
+/// Whether `relative` names a file below the served folder, checked before anything is read:
+/// no `..`, no root, and on Windows no drive, share or device (`C:/`, a backslash, a colon).
+fn below(relative: &str) -> bool {
+    !relative.contains(['\\', ':'])
+        && Path::new(relative)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
 fn respond(mut stream: TcpStream, dir: &Path) -> Result<()> {
     let mut request = String::new();
     BufReader::new(&stream).read_line(&mut request)?;
     let path = request.split_whitespace().nth(1).unwrap_or("/");
     let path = path.split(['?', '#']).next().unwrap_or("/");
     let relative = path.trim_start_matches('/');
+    let safe = below(relative);
     let mut file = dir.join(relative);
-    if file.is_dir() {
+    if safe && file.is_dir() {
         file = file.join("index.html");
     }
-    let safe = !relative.split('/').any(|s| s == "..");
-    match fs::read(&file) {
-        Ok(body) if safe => {
+    match safe.then(|| fs::read(&file)) {
+        Some(Ok(body)) => {
             let content_type = match file.extension().and_then(|e| e.to_str()) {
                 Some("html") => "text/html; charset=utf-8",
                 Some("js" | "mjs") => "text/javascript; charset=utf-8",
@@ -657,5 +666,30 @@ pub fn serve_forever(site: bool) -> Result<()> {
     println!("press Ctrl+C to stop");
     loop {
         thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_names_below_the_folder_are_served() {
+        for served in ["", "index.html", "crates/jlens-wasm/pkg/jlens_wasm.js"] {
+            assert!(below(served), "{served}");
+        }
+        for refused in [
+            "..",
+            "a/../../b",
+            "./a",
+            "/etc/passwd",
+            "C:/Windows/win.ini",
+            "C:Windows",
+            "a\\..\\..\\b",
+            "//host/share/a",
+            "a/b:stream",
+        ] {
+            assert!(!below(refused), "{refused}");
+        }
     }
 }

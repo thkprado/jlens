@@ -532,7 +532,8 @@ written against a schema checks them again when a new version of the schema arri
   signature or with none. Names are given with or without `$`. `LanguageService.of(schema)` is
   a service of a schema alone, and `of(null)` checks the syntax and the built-in functions.
 - **`diagnostics(text)`** returns a list of `Diagnostic` records: `severity()` (`ERROR` for a
-  syntax error, `WARNING` for the rest), `code()`, `message()` and `span()`, in UTF-16 offsets
+  syntax error and for a regular expression the engine refuses, `S0302`; `WARNING` for the
+  rest), `code()`, `message()` and `span()`, in UTF-16 offsets
   as an error's. The codes and the messages are those of the other packages, the language
   server and `jlens check`; the [error reference](../language/errors.md) lists them. A text
   with a syntax error does not throw: its errors are in the list.

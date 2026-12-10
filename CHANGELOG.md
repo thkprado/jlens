@@ -330,6 +330,8 @@ All notable changes are recorded here. The format follows
   whatever their case on Windows; a path rooted on no drive (`\work`) has no `file:` URI on
   Windows; and completing `'it` no longer hides `"it's"` in VS Code, which filtered the item on
   a quote the text did not have.
+- `$substring` with an undefined start (`$substring('abc', $missing)`) gives `""`, as
+  jsonata-js 2.3.2 gives, where it gave the whole string, as jsonata-js did before 2.3.2.
 
 ### Step counts
 
@@ -360,6 +362,12 @@ All notable changes are recorded here. The format follows
 
 ### Documentation
 
+- The crate guide no longer says that the step limit leaves out a range, `$sort` and
+  `$string`, which count their values since 0.39 #14; the Java guide says that a diagnostic is
+  an `ERROR` for an invalid regular expression too; the audit guide lists the header's `steps`
+  and `level`; the schema guide lists Java's `simplified()` and the CLI's warning line for the
+  keywords simplified; the CLI guide's synopsis shows `-c` and `-r` with `--json`, and `--schema`
+  optional in `schema complete`.
 - The Java guide says which of jlens's allocations fail with an exception (the copies of text
   into native memory, the heap's, the size limits) and which end the process (a document's
   conversion, an evaluation's working memory); that under a container's limit, with Linux's

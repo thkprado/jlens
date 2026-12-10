@@ -66,8 +66,10 @@ evaluated is a step, and so is each function a built-in or a host function calls
 objects visits (`=`, `$string` or `**`, for example). The same expression, input and options take
 the same steps everywhere, natively and in WebAssembly, with or without a tracer, and fail with
 `U1006` once the budget is spent. The header of an [audit](#explaining-results) reports the
-steps an evaluation took (`steps`), to set a budget from. The limit does not bound the work
-inside one step, which the size limits bound: a range, `$sort` without a function, `$string`.
+steps an evaluation took (`steps`), to set a budget from. A range, `$sort` and `$string`
+count the values they build or visit in the same way. The limit does not bound the work inside one step, which
+the size limits bound: a string built within `max_string_length` (`$join`, `$pad`), a copy such
+as `$reverse`'s, reading the input; nor the work a host function does in its own code.
 For the same outcome on every platform, set `max_depth` too, since its default differs in
 WebAssembly. See [ADR 0018](../adr/0018-step-limit.md).
 

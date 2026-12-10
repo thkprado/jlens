@@ -22,8 +22,10 @@ gives, except for a `$clone` bound at the top level, below. jsonata-js 2.3.1 cha
 results: a group-by, a predicate or `[]` on a call in tail position of a lambda is applied
 (pull request #885), an order-by keeps the variables bound before it (#886), and `$spread`
 returns a function unchanged (#887). jlens gave those results already, the first since 0.38.
-jsonata-js 2.3.2 changed no result: `$pad`, `$length` and `$substring` use memory in proportion
-to their result (#892), as jlens's did.
+jsonata-js 2.3.2 changed one result: `$pad`, `$length` and `$substring` use memory in proportion
+to their result (#892), as jlens's did, and `$substring` with an undefined start
+(`$substring('abc', $missing)`) gives `""` where it gave the whole string; jlens gives `""`
+since 0.39.
 
 ## Differences
 

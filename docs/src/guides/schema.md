@@ -102,8 +102,8 @@ and `simplified` are described
 |---|---|---|
 | Rust | `SchemaLoader::document`, or `load_asking` with a function that gives them | `LoadReport` |
 | [WebAssembly](wasm.md#a-schema-in-several-documents) | `new LanguageService({ schema, sources: { uri, documents } })` | `schemaReport(schema, { uri, documents })` |
-| [Java](java.md#a-schema-in-several-documents) | `Schema.loader().document(uri, text).load(text)` | `schema.unresolved()`, `schema.missingDocuments()`, `schema.unread()`, `schema.openTuples()` |
-| CLI and language server | the files beside the schema's | a warning for each document not found and for each keyword not read, and one for the open tuples |
+| [Java](java.md#a-schema-in-several-documents) | `Schema.loader().document(uri, text).load(text)` | `schema.unresolved()`, `schema.missingDocuments()`, `schema.unread()`, `schema.openTuples()`, `schema.simplified()` |
+| CLI and language server | the files beside the schema's | a warning for each document not found and for each keyword not read, one for the open tuples and one for the schemas simplified |
 
 The CLI and the language server read a document from a file, and never from the network. The
 file is the one at the same relative path from the schema's file as between the two URIs:
@@ -117,8 +117,8 @@ most 64 MiB of documents. In a workspace the editor does not trust, the language
 no file outside the workspace folder ([editors guide](editors.md#configuration-jlensjson)). A variable's schema in `jlens.json` refers to
 files from the folder of `jlens.json`. For each document that was not found, each `$ref`
 to a place its document does not have, and each keyword not read, `jlens check`, `jlens schema
-uses`, `jlens schema result` and `jlens schema complete` print a `warning:` line on standard error, and one more that names the
-open tuples, and the language server shows a message for each line; the exit code does not change, and `--deny-warnings` counts the warnings of
+uses`, `jlens schema result` and `jlens schema complete` print a `warning:` line on standard error, one more that names the
+open tuples and one that names the schemas simplified, and the language server shows a message for each line; the exit code does not change, and `--deny-warnings` counts the warnings of
 expressions only. A file that is there and is not JSON fails the command, as a schema that
 is not JSON does.
 
@@ -433,6 +433,8 @@ Completion works on incomplete expressions too, such as `$count(items[` or
 
 `LanguageService::diagnostics` returns:
 - syntax errors, from the recovering parser;
+- `S0302` errors for a regular expression literal whose pattern or flags the engine refuses
+  (`/a{2,1}/`), at the literal;
 - [annotation](../language/annotations.md) warnings;
 - `W0201` warnings for field names the schema does not have, with a "did you mean" suggestion
   when a field name is close. Under the parent operator, `items.%.custmer`, the field is looked

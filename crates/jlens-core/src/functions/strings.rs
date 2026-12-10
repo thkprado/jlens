@@ -34,9 +34,10 @@ fn substring_range(s: &str, start: f64, length: Option<f64>) -> std::ops::Range<
     if length.is_some_and(|l| l <= 0.0 || l.is_nan()) {
         return 0..0;
     }
-    // A start of NaN is 0 to `slice`, but makes the end NaN.
+    // A start of NaN (an undefined argument) gives no character since jsonata-js 2.3.2 (#892),
+    // whose `sliceIndex` keeps it NaN where `slice` read it as 0.
     if start.is_nan() {
-        return if length.is_some() { 0..0 } else { 0..s.len() };
+        return 0..0;
     }
     // The text has at most as many characters as bytes, so that it has fewer than this start
     // asks to go back.
@@ -1243,12 +1244,16 @@ mod tests {
         assert_eq!(sub("hello", 1.7, Some(1.5)), "el");
         assert_eq!(sub("hello", -3.5, Some(2.0)), "l");
         assert_eq!(sub("hello", -5.5, Some(1.0)), "h");
+        // An undefined start, as jsonata-js 2.3.2 takes it.
+        assert_eq!(sub("hello", f64::NAN, None), "");
+        assert_eq!(sub("hello", f64::NAN, Some(2.0)), "");
         assert_eq!(sub("a𝄞b", -2.0, Some(1.0)), "𝄞");
         assert_eq!(utf16_substring("a𝄞b", 1, Some(3)), "𝄞");
     }
 
     /// `$substring` as it was before 0.27: every character collected into a list, and sliced as
-    /// `Array.prototype.slice` slices.
+    /// `Array.prototype.slice` slices, but for a start of NaN, which gives no character since
+    /// jsonata-js 2.3.2.
     fn substring_by_list(s: &str, start: f64, length: Option<f64>) -> String {
         let chars: Vec<char> = s.chars().collect();
         let len = chars.len() as f64;
@@ -1268,6 +1273,9 @@ mod tests {
             }
             chars[from as usize..to as usize].iter().collect()
         };
+        if start.is_nan() {
+            return String::new();
+        }
         let mut start = start;
         if len + start < 0.0 {
             start = 0.0;

@@ -223,15 +223,16 @@ counts them apart:
   ancestor, which jsonata-js leaves unbound, or a left side of `??` or `?:` that binds a name it reads, which jsonata-js evaluates twice
   (`$count($x := [$x, 1]) ?: 0`).
 - **Number out of range**: jlens failed with `D1001`, which it raises only where a number
-  overflows to infinity (`1 / 0`). jsonata-js passes the infinity on, to its result or to an
-  operator that fails later. Or `$round` to a precision whose shift overflows
+  overflows to infinity (`1 / 0`). jsonata-js passes the infinity on, to an operator that fails
+  later or to its result, where JSON writes `null` and a date is written with `NaN` or empty
+  names; a value of jsonata-js without any of them is a divergence. Or `$round` to a precision whose shift overflows
   (`$round(3, 1e3)`): jsonata-js gives NaN, which JSON writes as `null`, and jlens the number
   unchanged.
 - **Exact digits of `$formatBase`**: from 2^53, in a radix that is not a power of two, where
   jsonata-js writes zeros for the digits below the number's precision.
 - **Time zone not a number**: jlens failed with `D3150`, where `$fromMillis` or `$now` is given a
   time zone that does not start with a number, which jsonata-js reads as NaN and writes as "NaN"
-  in every component.
+  in every number and as an empty string in every name; any other value is a divergence.
 
 The `Differential` workflow runs 20,000 cases from a new seed every week, and on demand with a
 chosen number of cases and seed. When it fails, the cases and outcomes are attached to the run.
@@ -301,7 +302,8 @@ Four kinds of disagreement are counted apart:
   two groups of the same name that both take part in a match, which V8 accepts when one is in an
   alternative of a group the other is not in; a group that changes the `i` flag, around which
   V8 folds case wrongly in places; and, with the flags `v` and `i`, `\p{ASCII}` and the strings
-  of `\q{...}`, which V8 does not always fold.
+  of `\q{...}`, which V8 does not always fold. The first counts only where jlens-regress refuses
+  the pattern and V8 does not, the others only where both compile it.
 
 The `Differential` workflow runs 20,000 patterns from a new seed every week, next to the
 JSONata expressions. Its first runs found ten bugs in the engine, among them the case folding

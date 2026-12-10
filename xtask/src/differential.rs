@@ -185,7 +185,9 @@ pub fn run(args: &[String]) -> Result<()> {
             dropped += 1;
         } else if exact_base_digits(expr, &actual, expected) {
             exact += 1;
-        } else if actual["error"] == "D1001" || rounded_past_infinity(expr, &actual, expected) {
+        } else if overflowed_in_js(&actual, expected)
+            || rounded_past_infinity(expr, &actual, expected)
+        {
             // jlens raises D1001 where a number overflows to infinity (`1 / 0`), which
             // jsonata-js passes on: to its result, where JSON writes `null`, or to an operator
             // that raises D1001 or another error later. `$fromMillis` raises it for NaN (from
@@ -194,7 +196,7 @@ pub fn run(args: &[String]) -> Result<()> {
             // overflows (`$round(3, 1e3)`) gives NaN in jsonata-js, `null` in JSON, and the
             // number unchanged in jlens (compatibility.md).
             overflowed += 1;
-        } else if actual["error"] == "D3150" {
+        } else if timezone_nan(expr, &actual, expected) {
             // jlens raises D3150 where `$fromMillis` or `$now` is given a timezone that is not a
             // number, which jsonata-js reads as NaN and writes as "NaN" in every component.
             timezone += 1;
@@ -611,6 +613,44 @@ fn exact_base_digits(expr: &str, actual: &JsonValue, expected: &JsonValue) -> bo
             .bytes()
             .zip(js.bytes())
             .all(|(a, b)| a == b || b == b'0')
+}
+
+/// Whether jlens raised D1001 where jsonata-js shows what an infinity or a NaN leaves: an
+/// error of its own, or a value holding `null` (as JSON writes both) or a date it could not
+/// write (`nan_text`). jsonata-js giving a value where none of them shows is a divergence.
+fn overflowed_in_js(actual: &JsonValue, expected: &JsonValue) -> bool {
+    actual["error"] == "D1001"
+        && (expected["error"].is_string()
+            || expected
+                .get("value")
+                .is_some_and(|v| holds(v, &|v| v.is_null() || nan_text(v))))
+}
+
+/// Whether jlens raised D3150 for a timezone that is not a number, from an expression that calls
+/// `$fromMillis` or `$now`, where jsonata-js wrote the NaN date (`nan_text`).
+fn timezone_nan(expr: &str, actual: &JsonValue, expected: &JsonValue) -> bool {
+    actual["error"] == "D3150"
+        && (expr.contains("$fromMillis(") || expr.contains("$now("))
+        && expected.get("value").is_some_and(|v| holds(v, &nan_text))
+}
+
+/// Whether `value` is a string jsonata-js writes for a NaN or an infinity: with `NaN` or
+/// `Infinity` in it, the numbers of a NaN date, or without a letter or a digit, where a NaN
+/// date's names, words and roman numerals were written as empty strings (`"||||"`).
+fn nan_text(value: &JsonValue) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.contains("NaN") || s.contains("Infinity") || !s.chars().any(char::is_alphanumeric)
+    })
+}
+
+/// Whether `value`, or a value inside it (an item, a field's value), meets `test`.
+fn holds(value: &JsonValue, test: &dyn Fn(&JsonValue) -> bool) -> bool {
+    test(value)
+        || match value {
+            JsonValue::Array(items) => items.iter().any(|v| holds(v, test)),
+            JsonValue::Object(fields) => fields.values().any(|v| holds(v, test)),
+            _ => false,
+        }
 }
 
 /// Whether jsonata-js gave `null` where jlens gave a number, from an expression that calls
@@ -1094,6 +1134,39 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_jlens_raises_is_skipped_only_beside_what_jsonata_js_gives_for_it() {
+        let d1001 = json!({"error": "D1001"});
+        for js in [
+            json!({"error": "D3001"}),
+            json!({"value": null}),
+            json!({"value": [1, null]}),
+            json!({"value": {"a": "NaN-NaN"}}),
+            json!({"value": "||||"}),
+        ] {
+            assert!(overflowed_in_js(&d1001, &js), "{js}");
+        }
+        for js in [
+            json!({"value": 42}),
+            json!({"value": "a"}),
+            json!({"value": true}),
+        ] {
+            assert!(!overflowed_in_js(&d1001, &js), "{js}");
+        }
+        assert!(!overflowed_in_js(
+            &json!({"error": "D3150"}),
+            &json!({"value": null})
+        ));
+
+        let d3150 = json!({"error": "D3150"});
+        let expr = "$fromMillis(0.5, '[Dw]', 'abc')";
+        assert!(timezone_nan(expr, &d3150, &json!({"value": ""})));
+        assert!(timezone_nan(expr, &d3150, &json!({"value": "NaN-NaN"})));
+        assert!(!timezone_nan(expr, &d3150, &json!({"value": "one"})));
+        assert!(!timezone_nan(expr, &d3150, &json!({"error": "D3150"})));
+        assert!(!timezone_nan("$string(1)", &d3150, &json!({"value": ""})));
+    }
 
     #[test]
     fn a_name_counts_only_between_concurrent_items_of_one_frame() {

@@ -90,6 +90,9 @@ The header records:
 - FNV-1a hashes of the expression and of the input document, so you can tell later exactly
   what was evaluated;
 - the evaluation timestamp (the value of `$now()`) and its duration;
+- the steps the evaluation took (`steps`), the number to compare with a
+  [step limit](crate.md#guardrails);
+- the level it was recorded at (`level`);
 - the result, or the error.
 
 ### Levels
