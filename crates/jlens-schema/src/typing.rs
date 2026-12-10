@@ -43,6 +43,9 @@ pub(crate) struct Ty<'s> {
     pub sequence: Option<Span>,
     /// Whether the value is the shapes themselves or an array of them.
     pub form: Form,
+    /// Where [`Ty::form`] is an array of the shapes: whether that array may be empty, as one
+    /// built of values that may be undefined is (`[customer.address]`, `$sort(items)`).
+    pub empty: bool,
 }
 
 /// What a filter leaves for the filter after it to read, as the evaluation gives it: the one
@@ -171,6 +174,7 @@ impl<'s> Ty<'s> {
         self.partial |= other.partial;
         self.undefined = self.undefined.or(other.undefined);
         self.sequence = self.sequence.or(other.sequence);
+        self.empty |= other.empty;
         if self.form != other.form {
             self.form = Form::Either;
         }
@@ -183,12 +187,20 @@ impl<'s> Ty<'s> {
         self
     }
 
-    /// This type as an array of its values, as an array constructor or `$sort` gives it.
-    fn into_array(mut self) -> Self {
+    /// This type as an array of its values, as an array constructor or `$sort` gives it, an
+    /// array that may be empty where `empty` says so.
+    fn into_array(mut self, empty: bool) -> Self {
         self.form = Form::Array;
         self.sequence = None;
         self.undefined = None;
+        self.empty = empty;
         self
+    }
+
+    /// Whether this value may add no items to an array built of it: where it may be
+    /// undefined, may be anything, or may be an empty array.
+    fn may_add_nothing(&self) -> bool {
+        self.undefined.is_some() || self.partial || self.may_be_empty()
     }
 
     /// The items of this value, one level down, as a filter reads them: those of an array, a
@@ -271,6 +283,22 @@ impl<'s> Ty<'s> {
         self.partial || self.form != Form::Value || self.sequence.is_some() || self.has_arrays()
     }
 
+    /// Whether this value is always one array, where it is there: an array built as one, or
+    /// one value whose shapes are all arrays.
+    fn always_array(&self) -> bool {
+        !self.partial
+            && self.sequence.is_none()
+            && match self.form {
+                Form::Array => true,
+                Form::Either => false,
+                Form::Value => {
+                    !self.shapes.is_empty()
+                        && (self.shapes.iter())
+                            .all(|s| s.types.iter().all(|t| *t == JsonType::Array))
+                }
+            }
+    }
+
     /// Whether one of the shapes may be an array.
     fn has_arrays(&self) -> bool {
         self.shapes
@@ -278,11 +306,46 @@ impl<'s> Ty<'s> {
             .any(|s| s.types.contains(&JsonType::Array))
     }
 
-    /// Whether one of the shapes may be an empty array: one with no `minItems` of at least 1.
+    /// Whether this value may be an empty array: one built empty, or a shape of an array with
+    /// no `minItems` of at least 1.
     fn may_be_empty(&self) -> bool {
-        self.shapes
-            .iter()
-            .any(|s| s.types.contains(&JsonType::Array) && s.shape.min_items.is_none_or(|n| n == 0))
+        let shapes =
+            || (self.shapes.iter()).any(|s| s.types.contains(&JsonType::Array) && empty(s));
+        match self.form {
+            Form::Value => shapes(),
+            Form::Array => self.empty,
+            Form::Either => self.empty || shapes(),
+        }
+    }
+
+    /// Whether arrays inside this value, at any depth, may be empty: a field looked up over it
+    /// finds nothing in them (`[[]].x`), where a step that is not a lookup runs over the empty
+    /// array as one item (`[[]].$count($)` is 0).
+    fn may_hold_empty_arrays(&self) -> bool {
+        // `arrays` holds the arrays already entered: a recursive schema leads back to them.
+        fn inside(shape: &Sh<'_>, arrays: &mut Vec<*const Shape>) -> bool {
+            if !shape.types.contains(&JsonType::Array)
+                || arrays.contains(&(shape.shape as *const Shape))
+            {
+                return false;
+            }
+            if arrays.len() >= 32 {
+                return true;
+            }
+            let Some(items) = &shape.shape.items else {
+                return false;
+            };
+            arrays.push(shape.shape);
+            let (items, _) = members_of(items, shape.defs);
+            items.iter().any(|item| {
+                item.types.contains(&JsonType::Array) && (empty(item) || inside(item, arrays))
+            })
+        }
+        let mut arrays = Vec::new();
+        // An array built of the shapes has them as its items.
+        let items = self.form != Form::Value
+            && (self.shapes.iter()).any(|s| s.types.contains(&JsonType::Array) && empty(s));
+        items || self.shapes.iter().any(|s| inside(s, &mut arrays))
     }
 
     /// Whether `*` on this value may give nothing: an array may be empty, an item may not be an
@@ -657,13 +720,12 @@ impl<'s> Walker<'s, '_> {
                 //
                 // `several` is where the steps may start to run over several items: the step
                 // that gave arrays, or a sequence. A step that runs over several items gives a
-                // sequence, as does a filter that may keep several.
+                // sequence, as does a filter that may keep several. Over an array, a first step
+                // that looks fields up runs over its items; another, a block or a function
+                // (`(1 + 1).$string()`), is evaluated once, against the array.
                 let mut undefined = None;
                 let mut several = (ctx.has_arrays()
-                    && !matches!(
-                        steps.first().map(|s| &s.kind),
-                        Some(NodeKind::Variable { .. })
-                    ))
+                    && steps.first().is_some_and(Self::is_simple_step))
                 .then(|| steps.first().map_or(node.span, |s| s.span));
                 let mut sequence = None;
                 // A step before bound a variable (`@$v`): the steps after it are evaluated
@@ -682,14 +744,18 @@ impl<'s> Walker<'s, '_> {
                     // as a variable bound to an array constructor (`$p.($)`).
                     let arrays = !cons && (res.has_arrays() || res.form != Form::Value);
                     undefined = undefined.or(res.undefined);
-                    if !cons && res.may_be_empty() && (i < last || several.is_some()) {
+                    // A lookup after it finds nothing in the empty arrays it may hold.
+                    let lookup = steps.get(i + 1).is_some_and(|s| {
+                        matches!(
+                            s.kind,
+                            NodeKind::Name { .. } | NodeKind::Wildcard | NodeKind::Descendant
+                        )
+                    });
+                    let empty = res.may_be_empty() || (lookup && res.may_hold_empty_arrays());
+                    if !cons && empty && (i < last || several.is_some()) {
                         undefined = undefined.or(Some(step.span));
                     }
                     sequence = several.or(res.sequence);
-                    let index = Self::index_filter(step);
-                    if (arrays || cons) && !index {
-                        several = several.or(Some(step.span));
-                    }
                     several = several.or(res.sequence);
                     let mut elements = res.elements();
                     // What the filters keep. A literal index, `point[1]`, takes one item: of a
@@ -704,7 +770,11 @@ impl<'s> Walker<'s, '_> {
                     let mut held = Held::Value;
                     let mut literal_so_far = true;
                     let mut one_array = None;
-                    let holds_several = res.may_hold_several();
+                    // Whether the value the next filter reads may hold several items, and the
+                    // filter that may have kept several: a number takes one item, which holds
+                    // several where it is an array (`matrix[0][x > 0]`).
+                    let mut over_several = res.may_hold_several();
+                    let mut kept_several = None;
                     let stages = &step.attrs.stages;
                     // The step's position and focus are bound before its filters, which read
                     // them; a filter after a focus (`items@$v[...]`) is evaluated against the
@@ -735,8 +805,11 @@ impl<'s> Walker<'s, '_> {
                             };
                             let test = self.walk(expr, over, scope);
                             undefined = undefined.or(Some(*span));
-                            if !index && holds_several {
-                                sequence = sequence.or(Some(*span));
+                            let number = Self::number_filter(expr);
+                            if number {
+                                kept_several = None;
+                            } else if over_several {
+                                kept_several = Some(*span);
                             }
                             let literal =
                                 Self::literal_index(Some(stage)).filter(|_| literal_so_far);
@@ -762,10 +835,25 @@ impl<'s> Walker<'s, '_> {
                             if literal.is_some() {
                                 elements = item.elements();
                             }
+                            if number {
+                                over_several = item.may_hold_several();
+                            }
                             kept = Some(item);
                             let chained = matches!(stages.get(ss + 1), Some(Stage::Filter { .. }));
                             held = Held::after(expr, &test, *constant, chained);
                         }
+                    }
+                    // The next steps run over several items where this one gave arrays, or
+                    // its filters may have kept several items or an array.
+                    sequence = sequence.or(kept_several);
+                    let gives_several = match &kept {
+                        Some(kept) => {
+                            kept_several.is_some() || kept.has_arrays() || kept.form != Form::Value
+                        }
+                        None => arrays || cons,
+                    };
+                    if gives_several {
+                        several = several.or(Some(step.span));
                     }
                     // A filter gives the items it keeps.
                     let res = kept.unwrap_or(res);
@@ -798,7 +886,7 @@ impl<'s> Walker<'s, '_> {
                     // `[]` keeps the result an array, of one item too: the items of the
                     // sequence, or of the array the path gives. An empty one is undefined.
                     if *keep_singleton_array {
-                        result = result.items().into_array().or_undefined(undefined);
+                        result = result.items().into_array(false).or_undefined(undefined);
                     }
                 }
                 // A tuple stream (`@$v`, `#$i`) gives what its steps are evaluated against,
@@ -893,19 +981,27 @@ impl<'s> Walker<'s, '_> {
             }
             NodeKind::Array { items } => {
                 let mut ty = Ty::scalar();
+                let mut empty = true;
                 for item in items {
                     let item_ty = self.walk(item, ctx, scope);
                     // An item that is not an array constructor is appended: an array it gives
-                    // adds its items, as the evaluator's constructor does.
+                    // adds its items, as the evaluator's constructor does, and an undefined
+                    // value adds nothing.
                     ty = ty.union(match item.kind {
-                        NodeKind::Array { .. } => item_ty,
-                        _ => item_ty.items(),
+                        NodeKind::Array { .. } => {
+                            empty = false;
+                            item_ty
+                        }
+                        _ => {
+                            empty &= item_ty.may_add_nothing();
+                            item_ty.items()
+                        }
                     });
                 }
                 // An array is always there, empty where its items are undefined. An array of
                 // arrays has items the shapes do not tell.
                 let nested = ty.form != Form::Value;
-                ty.into_array().unknown_if(nested)
+                ty.into_array(empty).unknown_if(nested)
             }
             NodeKind::Object { pairs } => {
                 for (k, v) in pairs {
@@ -1031,7 +1127,6 @@ impl<'s> Walker<'s, '_> {
         };
         let mut ty = ty;
         let mut elements = ty.elements();
-        let index = Self::index_filter_of(&node.attrs.predicate);
         // Whether the filters so far were literal indexes, each of which takes one item of
         // one value: the next one takes an item of that item. A step read outside a path may
         // read the items of several arrays.
@@ -1059,7 +1154,8 @@ impl<'s> Walker<'s, '_> {
                         item
                     }
                     None => {
-                        let sequence = (!index && ty.may_hold_several()).then_some(*span);
+                        let sequence =
+                            (!Self::number_filter(expr) && ty.may_hold_several()).then_some(*span);
                         let mut kept = held.read(&ty);
                         kept.undefined = ty.undefined;
                         kept.sequence = sequence;
@@ -1076,7 +1172,7 @@ impl<'s> Walker<'s, '_> {
         // filter, the value is kept as it is unless it is a sequence, which it may not be.
         if node.attrs.keep_array && stages.iter().any(|s| matches!(s, Stage::Filter { .. })) {
             let undefined = ty.undefined;
-            ty = ty.items().into_array().or_undefined(undefined);
+            ty = ty.items().into_array(false).or_undefined(undefined);
         }
         if let Some(group) = &node.attrs.group {
             for (k, v) in &group.pairs {
@@ -1129,23 +1225,15 @@ impl<'s> Walker<'s, '_> {
         }
     }
 
-    /// Whether a filter of `step` is a number, `[0]` or `[-1]`: it keeps one item at most of
-    /// each array the step gives.
-    fn index_filter(step: &Node) -> bool {
-        Self::index_filter_of(&step.attrs.stages)
-    }
-
-    /// Whether one of the filters of `stages` is a number, which keeps one item at most: of the
-    /// items the filters before it kept, and the filters after it keep that one or none.
-    fn index_filter_of(stages: &[Stage]) -> bool {
-        let number = |e: &Node| match &e.kind {
+    /// Whether the filter `expr` is a number, `[0]` or `[-1]`, which keeps one item at most of
+    /// the value it reads: the filters after it read that item, which holds several where it is
+    /// an array (`matrix[0][x > 0]`), and keep it or none where it is not.
+    fn number_filter(expr: &Node) -> bool {
+        match &expr.kind {
             NodeKind::Number { .. } => true,
             NodeKind::Negate { expr } => matches!(expr.kind, NodeKind::Number { .. }),
             _ => false,
-        };
-        stages
-            .iter()
-            .any(|s| matches!(s, Stage::Filter { expr, .. } if number(expr)))
+        }
     }
 
     /// The position a filter takes when it is a literal index from the start, `[1]`: a whole
@@ -1239,11 +1327,17 @@ impl<'s> Walker<'s, '_> {
         let Some(name) = name.filter(|_| builtin) else {
             return Ty::unknown();
         };
-        // An argument left out is the context, where the signature allows it, which is there.
-        let args = |n: usize| types.iter().take(n).find_map(|t| t.undefined);
+        // An argument left out is the context, where the signature allows it, which is there:
+        // `name.$replace('a', note)` is `$replace(name, 'a', note)`, whose first two arguments
+        // are `name` and `'a'`.
+        let context = usize::from(takes_context(name, types.len()));
+        let args =
+            |n: usize| (types.iter().take(n.saturating_sub(context))).find_map(|t| t.undefined);
         // An argument not fully known may be undefined too, as may a context not fully known.
-        let unknown =
-            |n: usize| types.iter().take(n).any(|t| t.partial) || (types.len() < n && ctx.partial);
+        let unknown = |n: usize| {
+            (types.iter().take(n.saturating_sub(context))).any(|t| t.partial)
+                || (context == 1 && n > 0 && ctx.partial)
+        };
         let gives = gives_undefined(name).unwrap_or(GivesUndefined::Maybe);
         let unknown = match gives {
             GivesUndefined::For(n) => unknown(n),
@@ -1264,7 +1358,11 @@ impl<'s> Walker<'s, '_> {
         let first = || types.first().cloned().unwrap_or_else(Ty::unknown);
         let mut ty = match name {
             // An array of the items, even of one value: `$sort(5)` is `[5]`.
-            "sort" | "reverse" | "shuffle" => first().items().into_array(),
+            "sort" | "reverse" | "shuffle" => {
+                let first = first();
+                let empty = first.partial || first.may_be_empty();
+                first.items().into_array(empty)
+            }
             // The items kept, a sequence of them: the shapes stay those of the argument, whose
             // arrays the sequence flattens one level, as a path's do.
             "filter" => {
@@ -1280,17 +1378,22 @@ impl<'s> Walker<'s, '_> {
                 let a = it.next().unwrap_or_default();
                 let b = it.next().unwrap_or_default();
                 let undefined = a.undefined.filter(|_| b.undefined.is_some());
-                let alone =
-                    a.undefined.is_some() || b.undefined.is_some() || a.partial || b.partial;
+                // Where one argument may be undefined, the other is the result as it is: an
+                // array where it always is one (`$append(arr, opt)`).
+                let alone = |t: &Ty<'s>, other: &Ty<'s>| {
+                    (other.undefined.is_some() || other.partial) && !t.always_array()
+                };
+                let either = alone(&a, &b) || alone(&b, &a);
                 // Each argument adds its items, one level: an array of arrays adds its arrays.
-                let mut ty = a.items().union(b.items()).into_array();
-                if alone {
+                let empty = a.may_add_nothing() && b.may_add_nothing();
+                let mut ty = a.items().union(b.items()).into_array(empty);
+                if either {
                     ty.form = Form::Either;
                 }
                 ty.undefined = undefined;
                 return ty;
             }
-            "split" => Ty::literal(JsonType::String).into_array(),
+            "split" => Ty::literal(JsonType::String).into_array(true),
             // A sequence of the keys: one alone is a string.
             "keys" => {
                 let mut ty = Ty::literal(JsonType::String);
@@ -1320,6 +1423,27 @@ fn result_symbol(name: &str) -> Option<char> {
     let mut chars = result.chars();
     let c = chars.next()?;
     chars.next().is_none().then_some(c)
+}
+
+/// Whether `shape`, an array, may be empty: it has no `minItems` of at least 1.
+fn empty(shape: &Sh<'_>) -> bool {
+    shape.shape.min_items.is_none_or(|n| n == 0)
+}
+
+/// Whether a call of the built-in function `name` with `args` arguments passes the context
+/// value as the first, as jsonata-js does where the signature's first parameter is marked `-`
+/// and the arguments given are too few for the parameters after it that are not optional:
+/// `name.$replace('a', note)` and `$string()`, not `$replace(name, 'a', note)`.
+fn takes_context(name: &str, args: usize) -> bool {
+    let Some(f) = built_ins().iter().find(|f| f.name == name) else {
+        return false;
+    };
+    let Ok(signature) = jlens_core::signature::Signature::parse(&f.signature) else {
+        return false;
+    };
+    let mut params = signature.params.iter();
+    params.next().is_some_and(|p| p.context)
+        && args <= params.filter(|p| !p.pattern.ends_with('?')).count()
 }
 
 /// When a built-in function gives undefined, as jsonata-js does, short of an error.

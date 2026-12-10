@@ -2319,6 +2319,140 @@ fn arrays_are_typed_as_the_functions_give_them() {
     }
 }
 
+/// A matrix of points that is never empty, whose rows may be; a name, an optional note, an
+/// array of strings and an optional string; an optional customer whose address is optional;
+/// regions whose fields are kept definitions.
+fn indexes_service() -> LanguageService {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "required": ["matrix", "name", "arr", "items"],
+        "properties": {
+            "matrix": {"type": "array", "minItems": 1, "items": {"type": "array", "items": {
+                "type": "object", "required": ["x"], "properties": {"x": {"type": "number"}}
+            }}},
+            "name": {"type": "string"},
+            "note": {"type": "string"},
+            "arr": {"type": "array", "items": {"type": "string"}},
+            "opt": {"type": "string"},
+            "items": {"type": "array", "items": {
+                "type": "object", "required": ["price"], "properties": {"price": {"type": "number"}}
+            }},
+            "customer": {"type": "object", "properties": {"address": {
+                "type": "object", "required": ["city"], "properties": {"city": {"type": "string"}}
+            }}},
+            "regions": {"type": "object", "additionalProperties": {"$ref": "#/$defs/region"}}
+        },
+        "$defs": {"region": {
+            "type": "object",
+            "description": "A region",
+            "properties": {"sub": {"$ref": "#/$defs/region"}}
+        }}
+    }))
+    .unwrap();
+    LanguageService::new(Some(schema))
+}
+
+/// 0.39 #49: each case typed as it evaluates, checked in jsonata-js.
+#[test]
+fn indexes_and_built_arrays_are_typed_as_they_evaluate() {
+    use jlens_schema::JsonType::Array;
+    let svc = indexes_service();
+    let array = indexes_service().with_result_type([Array]);
+    let pairs = |found: &[(String, String)]| -> Vec<(String, String)> { found.to_vec() };
+    let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter()
+            .map(|(c, s)| (c.to_string(), s.to_string()))
+            .collect()
+    };
+    // A literal index picks a row, which is an array: its points are several values, and
+    // nothing where the row is empty (`[[]]`).
+    for (svc, text, expected) in [
+        (
+            &array,
+            "matrix[0].x",
+            &[("W0213", "matrix[0].x"), ("W0214", "matrix[0]")][..],
+        ),
+        (&svc, "matrix[0].x + 1", &[("W0215", "matrix[0].x")]),
+        (
+            &array,
+            "matrix[0][x > 0]",
+            &[("W0213", "matrix[0][x > 0]"), ("W0214", "[0]")],
+        ),
+        (
+            &array,
+            "($m := matrix; $m[0][x > 0])",
+            &[("W0213", "($m := matrix; $m[0][x > 0])"), ("W0214", "[0]")],
+        ),
+        // The context is the first argument: `note` is the third.
+        (&svc, "name.$replace('a', note) = 'b'", &[]),
+        // One array where the other may be undefined: still an array.
+        (&array, "$append(arr, opt)", &[]),
+        (&array, "$append(opt, arr)", &[]),
+    ] {
+        assert_eq!(pairs(&located(svc, text)), own(expected), "{text}");
+    }
+    let string = indexes_service().with_result_type([jlens_schema::JsonType::String]);
+    assert_eq!(located(&string, "name.$replace('a', note)"), []);
+    assert_eq!(located(&string, "name.$substringBefore(note)"), []);
+    assert_eq!(
+        located(&string, "$substringBefore(note, name)"),
+        [("W0214".to_owned(), "note".to_owned())]
+    );
+    // One value of a string or array may be either.
+    assert_eq!(
+        located(&array, "$append(opt, opt)"),
+        [
+            ("W0213".to_owned(), "$append(opt, opt)".to_owned()),
+            ("W0214".to_owned(), "opt".to_owned())
+        ]
+    );
+    // An array built of values that may be undefined, or from an array that may be empty, may
+    // be empty, and a path over it gives nothing; so does one over rows that may be empty.
+    for (text, cause) in [
+        ("$sort(items).price", "$sort(items)"),
+        ("($a := [customer.address]; $a.city)", "$a"),
+        ("matrix.x", "matrix"),
+    ] {
+        let at = svc.result_type(text).undefined.expect(text);
+        assert_eq!(&text[at.start..at.end], cause, "{text}");
+    }
+    for text in [
+        "($a := [name]; $a.$length($))",
+        "$sort(matrix).$count($)",
+        "[1, 2].($)",
+    ] {
+        assert_eq!(svc.result_type(text).undefined, None, "{text}");
+    }
+    // A block or a function that starts a path over an array is evaluated once, against it.
+    let schema = Schema::from_json_schema(&json!({
+        "type": "array",
+        "items": {"type": "object", "properties": {"b": {"type": "number"}}}
+    }))
+    .unwrap();
+    let rows = LanguageService::new(Some(schema));
+    assert_eq!(located(&rows, "(1 + 1).$string() = '2'"), []);
+    assert_eq!(located(&rows, "$string(1).$length($) = 1"), []);
+    assert_eq!(
+        located(&rows, "b.$string() = '1'"),
+        [("W0215".to_owned(), "b.$string()".to_owned())]
+    );
+    // `%`'s items are bound under labels no variable can have.
+    let (text, at) = cursor("items[%.price = 1 and $|]");
+    let labels: Vec<String> = svc
+        .complete(&text, at)
+        .items
+        .into_iter()
+        .map(|i| i.label)
+        .collect();
+    assert!(labels.iter().all(|l| !l.starts_with("$!")), "{labels:?}");
+    // A field an open object gives the shape of a kept definition.
+    let text = "regions.north";
+    assert_eq!(
+        svc.hover(text, 10).unwrap().contents,
+        "`north`: object\n\nA region"
+    );
+}
+
 #[test]
 fn the_parent_of_a_context_path_is_an_item() {
     let schema = Schema::from_json_schema(&json!({

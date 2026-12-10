@@ -1996,7 +1996,9 @@ impl LanguageService {
             .chain(externals.iter())
             .map(|(n, t)| (n.clone(), t.clone()));
         for (name, ty) in candidates {
-            if name.starts_with(prefix) && !seen.contains(&name) && !name.is_empty() {
+            // The items `%` refers to are bound under labels no variable can have (`!0`).
+            let slot = name.starts_with('!');
+            if name.starts_with(prefix) && !seen.contains(&name) && !name.is_empty() && !slot {
                 let detail = variable_summary(&ty);
                 items.push(CompletionItem {
                     label: format!("${name}"),
@@ -2286,7 +2288,10 @@ impl LanguageService {
                         .iter()
                         .find_map(|s| s.shape.other_field(name).map(|o| (o, s.defs)))
                     {
-                        Some((other, defs)) if !other.types.is_empty() => {
+                        // A definition kept by a `$ref` has its types there.
+                        Some((other, defs))
+                            if !other.types.is_empty() || !other.references.is_empty() =>
+                        {
                             let mut s = format!("`{name}`: {}", summary(other, defs));
                             if let Some(docs) = shape_docs(other, defs, None) {
                                 s.push_str("\n\n");

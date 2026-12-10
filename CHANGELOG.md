@@ -283,6 +283,21 @@ All notable changes are recorded here. The format follows
   its end (a false `W0201` and `W0215`); `type` beside `type` in `allOf`, or beside a `$ref`,
   was a union, not the types both give (a false `W0213`); `Schema::infer` read an `enum`
   differently beside `null` depending on the order, and counted `null`s as repeated values.
+- The type checker's false warnings on arrays and indexes (0.39 #49). A number filter that
+  picks an array (`matrix[0]`, an array of arrays) left its items one value: `matrix[0].x` was
+  typed a number (a false `W0212` for an array result) and `matrix[0].x + 1`, which fails with
+  `T2001`, went unwarned; a test after the index (`matrix[0][x > 0]`) was one value too. An
+  array built of values that may be undefined (`[customer.address]`), or by `$sort`,
+  `$reverse` or `$shuffle` of one that may be empty, was never empty, nor were rows that may be
+  empty inside a matrix that is not (`matrix.x`): each now makes a path over it undefined. A
+  built-in called with the context as its first argument read its arguments one place off
+  (`name.$replace('a', note)` warned `W0214` because of `note`, which jsonata-js does not
+  require); a block or a function that starts a path over an array root, which is evaluated
+  once against the array, was taken as one value per item (a false `W0215`); and
+  `$append(arr, opt)`, an array whether `opt` is there or not, could be a string (a false
+  `W0213`). Completion no longer offers the slots of `%` (`$!0`, which does not parse), and
+  hover on a field whose open object gives it a kept `$ref` shows the definition's type and
+  description.
 
 ### Step counts
 
