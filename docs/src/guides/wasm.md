@@ -225,7 +225,9 @@ Two consequences follow:
 - **Errors appear when their part is read.** A cycle, a `BigInt`, or a `toJSON` method that
   throws makes `JSON.stringify` throw. `evaluate` throws the same exception, but only when the
   expression reads the object or array that holds it: an expression that never reaches it
-  succeeds.
+  succeeds. A function given to a host function throws that exception too. An array or object
+  nested more than 1,000 levels deep fails with `U1004` when it is read, as in Python and the C
+  API.
 - **The input must not change during the evaluation.** A [host function](#host-functions) that
   modifies the input object can change what the rest of the evaluation reads. Copy the input
   first if a function must modify it.
@@ -284,8 +286,9 @@ expr.registerFunction("shipping", (weight, region) => weight * rates[region], "<
 - **An exception** thrown by the function is rethrown by `evaluate` as is. Its `position` and
   `token` are set to the call when it has none. `evaluateWithAudit` reports it with its `code`,
   or its `name`, and its `message`.
-- **Asynchronous functions are not supported.** A function that returns a promise fails with
-  `U1002`. Fetch what the expression needs before evaluating it.
+- **Asynchronous functions are not supported.** A function that returns a promise, or any
+  object or function with a `then` method, fails with `U1002`. Fetch what the expression needs
+  before evaluating it.
 - **Precedence:** a function in the bindings replaces a registered function of the same name,
   and both replace a built-in function.
 
@@ -764,6 +767,7 @@ throws its error, and a table that is not one of renames a `TypeError`.
 | Entries of a regular expression's backtrack stack (`maxBacktrackStack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in a value that is returned, compared or serialized | 1,000 levels | `U1001` |
+| Nesting of arrays and objects in the input `evaluate` reads | 1,000 levels | `U1004` |
 
 The size of the result counts a value each time it appears, as the JSON text does, and also
 limits the arguments passed to a host function. Wasm evaluations are synchronous, so there is

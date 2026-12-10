@@ -7,7 +7,9 @@
 //!
 //! An exception thrown by a JavaScript function is kept in the frame too, and the error that
 //! stops the evaluation refers to it (detail `hostException`), so that the evaluation can
-//! rethrow the original exception.
+//! rethrow the original exception. So is the first exception a level of the input throws
+//! (`source.rs`), which a function given to a JavaScript function throws too, as `evaluate`
+//! does.
 //!
 //! A JSONata function among the arguments reaches the JavaScript function as a JavaScript
 //! function that calls it (ADR 0011). It borrows the call, through a closure that wasm-bindgen
@@ -46,8 +48,11 @@ export function jlensCallable(inner, arity) {
 }
 "#)]
 extern "C" {
-    #[wasm_bindgen(js_name = jlensCallable)]
-    fn callable(inner: &JsValue, arity: u32) -> js_sys::Array;
+    // Caught, as every helper: an exception (a setter of `arity` on `Function.prototype`)
+    // thrown through Rust would skip the evaluation's destructors, leaving the registry and the
+    // expression borrowed for good.
+    #[wasm_bindgen(catch, js_name = jlensCallable)]
+    fn callable(inner: &JsValue, arity: u32) -> Result<js_sys::Array, JsValue>;
 }
 
 /// The closure behind the JavaScript function given for a JSONata function.
@@ -61,6 +66,8 @@ struct Frame {
     failures: Vec<(JsValue, Error)>,
     /// The offsets of the expression, for the errors those functions throw.
     offsets: Rc<Offsets>,
+    /// The first exception a level of the input threw.
+    input: Option<JsValue>,
 }
 
 thread_local! {
@@ -82,6 +89,7 @@ impl Scope {
                 exceptions: Vec::new(),
                 failures: Vec::new(),
                 offsets: offsets.clone(),
+                input: None,
             });
             Scope {
                 frame: frames.len() - 1,
@@ -129,6 +137,36 @@ impl Scope {
         let index = err.detail(EXCEPTION)?.as_u64()? as usize;
         FRAMES.with(|frames| frames.borrow()[self.frame].exceptions.get(index).cloned())
     }
+
+    /// The exception that stopped the evaluation, when `err` is the failure of a level of the
+    /// input.
+    pub fn input_exception(&self, err: &Error) -> Option<JsValue> {
+        input_exception(self.frame, err)
+    }
+
+    /// The scope's frame, which a [`JsSource`](crate::source::JsSource) keeps its exception in.
+    pub(crate) fn frame(&self) -> usize {
+        self.frame
+    }
+}
+
+/// Keeps `e`, an exception a level of the input of `frame`'s evaluation threw, when it is the
+/// first.
+pub(crate) fn keep_input_exception(frame: usize, e: JsValue) {
+    FRAMES.with(|frames| {
+        if let Some(frame) = frames.borrow_mut().get_mut(frame) {
+            frame.input.get_or_insert(e);
+        }
+    });
+}
+
+/// The exception that stopped the evaluation of `frame`, when `err` is the failure of a level of
+/// the input (`U1004`).
+fn input_exception(frame: usize, err: &Error) -> Option<JsValue> {
+    if err.code() != "U1004" {
+        return None;
+    }
+    FRAMES.with(|frames| frames.borrow().get(frame)?.input.clone())
 }
 
 impl Drop for Scope {
@@ -163,12 +201,22 @@ fn call(
         .map(|body| Closure::<Body<'_>>::borrow_aborting(body))
         .collect();
     let mut ends = Vec::with_capacity(closures.len());
+    let mut wrapped = Ok(());
     for ((i, callable), closure) in callables.iter().zip(&closures) {
-        let pair = self::callable(closure.as_js_value(), callable.arity() as u32);
-        js_args.set(*i, pair.get(0));
-        ends.push(js_sys::Function::from(pair.get(1)));
+        match self::callable(closure.as_js_value(), callable.arity() as u32) {
+            Ok(pair) => {
+                js_args.set(*i, pair.get(0));
+                ends.push(js_sys::Function::from(pair.get(1)));
+            }
+            Err(e) => {
+                wrapped = Err(e);
+                break;
+            }
+        }
     }
-    let result = function.apply(&JsValue::UNDEFINED, &js_args);
+    // The function is not called when a JSONata function among its arguments could not be
+    // wrapped: the exception is the call's.
+    let result = wrapped.and_then(|()| function.apply(&JsValue::UNDEFINED, &js_args));
     if !ends.is_empty() {
         let expired = js_error(&Error::new("U1005").with("token", name), &offsets(frame));
         for end in &ends {
@@ -177,7 +225,7 @@ fn call(
     }
     drop(closures);
     let result = result.map_err(|e| exception(frame, e))?;
-    if is_thenable(&result) {
+    if is_thenable(&result).map_err(|e| exception(frame, e))? {
         return Err(Error::new("U1002").with("token", name));
     }
     // A result that cannot be converted (a cycle, a BigInt) fails like a thrown exception.
@@ -214,10 +262,14 @@ fn callback(
             js
         })),
         Err(err) => {
+            // A JavaScript function's exception, or a level's of the input, as `evaluate`
+            // would rethrow it.
             let kept = err.detail(EXCEPTION).and_then(|i| i.as_u64()).map(|i| {
                 FRAMES.with(|frames| frames.borrow()[frame].exceptions[i as usize].clone())
             });
-            let thrown = kept.unwrap_or_else(|| js_error(&err, &offsets(frame)));
+            let thrown = kept
+                .or_else(|| input_exception(frame, &err))
+                .unwrap_or_else(|| js_error(&err, &offsets(frame)));
             FRAMES.with(|frames| {
                 frames.borrow_mut()[frame]
                     .failures
@@ -235,23 +287,27 @@ fn offsets(frame: usize) -> Rc<Offsets> {
     FRAMES.with(|frames| frames.borrow()[frame].offsets.clone())
 }
 
-fn is_thenable(value: &JsValue) -> bool {
-    value.is_object()
-        && js_sys::Reflect::get(value, &JsValue::from_str("then"))
-            .is_ok_and(|then| then.is_function())
+/// Whether `value` is a thenable, an object or function whose `then` is a function, as a
+/// promise resolves it. `then` is read once: the exception of its getter is returned.
+fn is_thenable(value: &JsValue) -> Result<bool, JsValue> {
+    if !(value.is_object() || value.is_function()) {
+        return Ok(false);
+    }
+    Ok(js_sys::Reflect::get(value, &JsValue::from_str("then"))?.is_function())
 }
 
 /// Keeps the exception in the frame and returns an error that refers to it. Its code and message
 /// are those of the exception (its `code`, or its `name`, and its `message`), for the audit
 /// results that report errors instead of throwing them. An exception that a function given to
-/// a JavaScript function threw keeps its error.
+/// a JavaScript function threw keeps its error: it is found by `Object.is`, as `===` never finds
+/// a `NaN`.
 fn exception(frame: usize, value: JsValue) -> Error {
     let failure = FRAMES.with(|frames| {
         let failures = &frames.borrow()[frame].failures;
         failures
             .iter()
             .rev()
-            .find(|(thrown, _)| *thrown == value)
+            .find(|(thrown, _)| js_sys::Object::is(thrown, &value))
             .map(|(_, err)| err.clone())
     });
     if let Some(err) = &failure

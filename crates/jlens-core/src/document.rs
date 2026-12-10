@@ -215,9 +215,19 @@ fn index(token: &str) -> Option<usize> {
 
 /// Parses JSON text into a value, sharing the keys of its objects through `keys`.
 pub(crate) fn parse_value<'a>(text: &str, keys: &mut Keys) -> serde_json::Result<Value<'a>> {
+    parse_value_at(text, keys, 0)
+}
+
+/// [`parse_value`] for a value nested in `depth` arrays and objects: its own arrays and objects
+/// count from there.
+pub(crate) fn parse_value_at<'a>(
+    text: &str,
+    keys: &mut Keys,
+    depth: usize,
+) -> serde_json::Result<Value<'a>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     deserializer.disable_recursion_limit();
-    let value = ValueSeed(keys, 0, PhantomData).deserialize(&mut deserializer)?;
+    let value = ValueSeed(keys, depth, PhantomData).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
 }

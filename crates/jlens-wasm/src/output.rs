@@ -62,8 +62,11 @@ function own(object, key, value) {
 }
 "#)]
 extern "C" {
-    #[wasm_bindgen(js_name = jlensBuild)]
-    fn build(ops: &[u32], nums: &[f64], text: &str) -> JsValue;
+    // Caught: an exception (a setter on `Object.prototype` for a key of the result) thrown
+    // through Rust would skip the evaluation's destructors, leaving the registry of host
+    // functions and the expression borrowed for good.
+    #[wasm_bindgen(catch, js_name = jlensBuild)]
+    fn build(ops: &[u32], nums: &[f64], text: &str) -> Result<JsValue, JsValue>;
 }
 
 const NULL: u32 = 0;
@@ -91,10 +94,11 @@ pub struct JsBuilder {
 
 impl JsBuilder {
     /// Builds the JavaScript value of what was written: `undefined` for an undefined result.
-    pub fn finish(self, written: Option<()>) -> JsValue {
+    /// An exception building it throws is returned.
+    pub fn finish(self, written: Option<()>) -> Result<JsValue, JsValue> {
         match written {
             Some(()) => build(&self.ops, &self.nums, &self.text),
-            None => JsValue::UNDEFINED,
+            None => Ok(JsValue::UNDEFINED),
         }
     }
 

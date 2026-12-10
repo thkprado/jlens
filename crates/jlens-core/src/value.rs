@@ -1887,9 +1887,20 @@ impl<'a> Sink<'_, 'a> {
     ///
     /// Use it for a level that is cheaper to serialize than to write value by value.
     pub fn json_members(&mut self, text: &str) -> std::result::Result<(), String> {
-        let value: Value<'a> =
-            crate::document::parse_value(text, &mut self.shared.keys.borrow_mut())
-                .map_err(|e| e.to_string())?;
+        self.json_members_at(text, 1)
+    }
+
+    /// [`Sink::json_members`] for the level of an array or object nested `depth` levels deep in
+    /// the input, the input itself at 1: the text fails when it holds an array or object
+    /// nested more than 1,000 levels deep in the input, so that a source that stops there
+    /// stops there for a level read whole too.
+    pub fn json_members_at(&mut self, text: &str, depth: usize) -> std::result::Result<(), String> {
+        let value: Value<'a> = crate::document::parse_value_at(
+            text,
+            &mut self.shared.keys.borrow_mut(),
+            depth.saturating_sub(1),
+        )
+        .map_err(|e| e.to_string())?;
         match (value, &mut self.level) {
             (Value::Array(array), Level::Items(items)) => match Rc::try_unwrap(array) {
                 Ok(mut array) => items.extend(std::mem::take(&mut array.items)),

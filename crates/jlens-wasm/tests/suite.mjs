@@ -629,6 +629,81 @@ export const cases = [
     });
   }],
 
+  ["the input's depth, helpers that throw, thenables (0.39 #45)", (j) => {
+    // The input is read 1,000 levels deep, through a path step, an index or a level read whole
+    // (20 fields), and no deeper: U1004, as the other bindings, without walking 100,000
+    // ancestors for each level (quadratic).
+    const objects = (levels, wide) => {
+      let v = 1;
+      for (let i = 0; i < levels; i++) {
+        const o = wide ? Object.fromEntries(Array.from({ length: 20 }, (_, k) => [`k${k}`, k])) : {};
+        o.a = v;
+        v = o;
+      }
+      return v;
+    };
+    const arrays = (levels) => {
+      let v = 1;
+      for (let i = 0; i < levels; i++) v = [v];
+      return v;
+    };
+    const byField = new j.Expression("($f := function($v, $n) { $exists($v.a) ? $f($v.a, $n + 1) : $n }; $f($, 0))");
+    const byIndex = new j.Expression("($f := function($v, $n) { $type($v) = 'array' ? $f($v[0], $n + 1) : $n }; $f($, 0))");
+    const whole = new j.Expression("($f := function($v, $n) { $type($v) = 'object' ? $f($lookup($v, 'a'), $n + 1) : $n }; $f($, 0))");
+    for (const [name, expr, make] of [
+      ["a path step", byField, (n) => objects(n, false)],
+      ["a path step, wide", byField, (n) => objects(n, true)],
+      ["an index", byIndex, arrays],
+      ["a level read whole", whole, (n) => objects(n, true)],
+    ]) {
+      equal(expr.evaluate(make(1000)), 1000, `${name}, 1,000 levels`);
+      throws(() => expr.evaluate(make(1001)), (e) => equal(e.code, "U1004", `${name}, 1,001 levels`));
+      throws(() => expr.evaluate(make(100000)), (e) => equal(e.code, "U1004", `${name}, 100,000 levels`));
+    }
+
+    // An exception building the result, or wrapping a JSONata function for a host function,
+    // is rethrown, and leaves the expression and the registry of host functions usable.
+    const setter = new Error("setter");
+    const result = new j.Expression("{'boom': 1}");
+    const callback = new j.Expression("$f(function($x) { $x * 2 })");
+    const f = (g) => g(21);
+    for (const [target, key, expr] of [[Object.prototype, "boom", result], [Function.prototype, "arity", callback]]) {
+      Object.defineProperty(target, key, { set() { throw setter; }, configurable: true });
+      try {
+        throws(() => expr.evaluate(null, { f }), (e) => ok(e === setter, `${key}: ${e.message}`));
+      } finally {
+        delete target[key];
+      }
+    }
+    equal(result.evaluate(), { boom: 1 }, "the result again");
+    equal(callback.evaluate(null, { f }), 42, "the callback again");
+
+    // A thenable function is U1002; the exception of a `then` getter propagates, read once.
+    const thenable = () => 1;
+    thenable.then = () => {};
+    throws(() => new j.Expression("$h()").evaluate(null, { h: () => thenable }), (e) => equal(e.code, "U1002"));
+    let reads = 0;
+    const then = new Error("then");
+    const getter = { get then() { reads++; throw then; } };
+    throws(() => new j.Expression("$h()").evaluate(null, { h: () => getter }), (e) => ok(e === then, e.message));
+    equal(reads, 1, "then read once");
+
+    // A JSONata function given to a host function throws a level's exception, as evaluate does.
+    const boom = new Error("boom");
+    let seen;
+    const rethrow = (g) => { try { return g(); } catch (e) { seen = e; throw e; } };
+    throws(() => new j.Expression("$f(function() { $$.bad })").evaluate({ get bad() { throw boom; } }, { f: rethrow }),
+      (e) => ok(e === boom, e.message));
+    ok(seen === boom, `the callback threw ${seen}`);
+
+    // A thrown NaN, let through by a host function, keeps the error of the call that threw it.
+    const audited = new j.Expression("$f(function() { $nan() })").evaluateWithAudit(null, {
+      f: (g) => g(),
+      nan: () => { throw NaN; },
+    });
+    equal(audited.error.token, "nan", "NaN found by Object.is");
+  }],
+
   ["host functions call the functions they receive", (j) => {
     const bindings = {
       apply: (f, ...args) => f(...args),
@@ -856,7 +931,8 @@ export const cases = [
     equal(expr.evaluate(null, { f }), 5);
     throws(() => expr.evaluate(null, { f }, { maxArrayLength: 10 }), (e) => equal(e.code, "U1001"));
     Object.defineProperty(f, "length", { value: NaN });
-    equal(expr.evaluate(null, { f }), undefined, "NaN is 0: no place for the argument");
+    // An arity of 0, whose partial application passes its argument all the same (0.39 #42).
+    equal(expr.evaluate(null, { f }), 5, "NaN is 0");
     expr.free();
   }],
 

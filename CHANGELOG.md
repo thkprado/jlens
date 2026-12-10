@@ -35,6 +35,9 @@ All notable changes are recorded here. The format follows
   written (`LoadReport::simplified`, `Simplified`; `simplified` in the JSON form of every
   package; Java `Schema.simplified()` and `Simplified`), and the CLI and the language server
   name them in one warning: see Fixed.
+- `Sink::json_members_at` reads a level as JSON text counting its arrays and objects from the
+  level's depth in the input, so that a source that stops at 1,000 levels stops there for a
+  level it serializes too.
 
 ### Changed
 
@@ -227,6 +230,20 @@ All notable changes are recorded here. The format follows
   whole; of two keys cut alike, the first stays. The `"…": "N more"` field of an object cut at
   `max_items` no longer replaces a field kept with the key `…` (as every key is at a
   `max_string` of 0): the count is left out.
+- WebAssembly: the input's depth, exceptions in the helpers, thenables (0.39 #45). `evaluate`
+  read its input at any depth, each level checking all its ancestors for a cycle (quadratic);
+  an array or object nested more than 1,000 levels deep now fails with `U1004` when it is
+  read, as in Python and the C API, through a path step, an index or a level read whole. A
+  level whose `JSON.stringify` throws a `RangeError` (out of stack, or past the longest
+  string) is read value by value. An exception while the result was built (a setter on
+  `Object.prototype` for one of its keys) or while a JSONata function was wrapped for a host
+  function (a setter of `arity`) unwound through Rust, leaving the expression and the host
+  functions' registry borrowed for good: it is now rethrown, and the package stays usable. A
+  host function's result that is a function with a `then` method fails with `U1002`, as a
+  promise does, and a `then` getter that throws is called once, its exception rethrown, where
+  it was swallowed and called again. A JSONata function given to a host function throws the
+  exception of a level of the input, as `evaluate` does, not a `U1004`. A thrown `NaN` let
+  through by a host function keeps the error of the call that threw it.
 
 ### Step counts
 

@@ -4,7 +4,14 @@
 //! it calls `toJSON`, unwraps boxed primitives, leaves out `undefined`, functions and symbols
 //! (or writes `null` for them in arrays), and writes `null` for numbers that are not finite. A
 //! cycle or a `BigInt` throws the `TypeError` that `JSON.stringify` throws, when the level that
-//! holds it is read. The evaluation then fails, and `evaluate` rethrows that exception.
+//! holds it is read. The evaluation then fails, and `evaluate` rethrows that exception. An array
+//! or object nested more than 1,000 levels deep is not read: its level fails with `U1004`, as in
+//! the other bindings, so that the chain of ancestors each level checks for a cycle stays short.
+//! A level read whole holds no value deeper ([`Sink::json_members_at`]).
+//!
+//! A level whose JSON text is refused (too deep, a lone surrogate, a `RangeError` of
+//! `JSON.stringify`) is read again value by value, and so are the levels below it, so that an
+//! input deeper than 1,000 levels is not serialized again at each of its levels.
 //!
 //! Writing values one by one costs more per value than `JSON.stringify` and a parse in Rust, so
 //! a level of more than [`WHOLE`] values is read whole, everything it holds included, through
@@ -29,12 +36,18 @@ use std::rc::{Rc, Weak};
 
 use jlens_core::input::{Sink, Source, Sources};
 use jlens_core::reads::Read;
+
+use crate::host::Scope;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(inline_js = r#"
 const CIRCULAR = "Converting circular structure to JSON";
 const BIGINT = "Do not know how to serialize a BigInt";
+// The deepest node whose values are read; the levels below it fail, as in the other bindings.
+const MAX_NESTING = 1000;
+// The `n` of a level read again value by value, its JSON text refused.
+const AGAIN = 0xffffffff;
 
 // The value JSON.stringify writes for `v`, the value of `key`: what `toJSON` returns, and a
 // boxed primitive unwrapped.
@@ -60,13 +73,24 @@ function end(s) {
   return c >= 0xd800 && c <= 0xdbff ? s.slice(0, -1) + "�" : s;
 }
 
-// The JSON text of a level of `length` values, the array or object `v`, or undefined when it is
-// read value by value: when it holds `n` values or fewer, when `v` has a `toJSON`, which
-// JSON.stringify would call a second time (`v` is what the first call returned), and when
-// JSON.stringify gives no text (a getter of `toJSON` that gives a function only then).
-function whole(v, length, n) {
-  if (length <= n || typeof v.toJSON === "function") return undefined;
-  const json = JSON.stringify(v);
+// The JSON text of a level of `length` values, the array or object of the node `up`, or
+// undefined when it is read value by value: when it holds `n` values or fewer, when it is
+// below a level whose text was refused (`flat`), when `v` has a `toJSON`, which JSON.stringify
+// would call a second time (`v` is what the first call returned), and when JSON.stringify gives
+// no text (a getter of `toJSON` that gives a function only then). Null when JSON.stringify
+// runs out of stack (a level nested deeper than it walks) or of string length (a text past the
+// engine's longest string): the level is read value by value, and the levels below it too.
+function whole(up, length, n) {
+  const v = up.v;
+  if (length <= n || up.flat || typeof v.toJSON === "function") return undefined;
+  let json;
+  try {
+    json = JSON.stringify(v);
+  } catch (e) {
+    // Firefox runs out of stack with an InternalError.
+    if (e instanceof RangeError || (e instanceof Error && e.name === "InternalError")) return null;
+    throw e;
+  }
   return typeof json === "string" ? json : undefined;
 }
 
@@ -94,9 +118,19 @@ function checkCycle(v, up) {
   }
 }
 
+// The node of the array or object `v` under the node `up` (null for the input's), `flat` when
+// it is not to be read as JSON text.
+function child(v, up, flat) {
+  return up === null ? { v, up, d: 1, flat: false } : { v, up, d: up.d + 1, flat };
+}
+
 // Reads values: with `kind` 0 the input itself (`node` is the value); with 1 the array or
 // object of the node `node[index]`, the nodes of a level; with 2 the item `n` of that array.
-// A node is {v, up}: an array or object and its parent's node, to detect cycles. Returns the
+// A node is {v, up, d, flat}: an array or object, its parent's node, to detect cycles, its
+// depth, the input's 1, and whether it is below a level read again value by value because its
+// JSON text was refused (nested too deep, or a lone surrogate): reading its levels as text
+// again could cost each level the whole depth below it. A node deeper than MAX_NESTING is not
+// read: null. Otherwise, returns the
 // numbers, starting with twice the number of values, plus 1 for the fields of an object (a
 // second leading number made this function half as slow again in V8), then each value's tag
 // and number; the strings and keys as one text (lengths in UTF-16 code units); and the nodes
@@ -110,6 +144,8 @@ export function jlensRead(node, kind, index, n) {
   let text = "";
   const nested = [];
   const up = kind === 0 ? null : node[index];
+  if (up !== null && up.d > MAX_NESTING) return null;
+  let flat = up !== null && (up.flat || (kind === 1 && n === AGAIN));
   const put = (v, key) => {
     v = unwrap(v, key);
     switch (typeof v) {
@@ -133,7 +169,7 @@ export function jlensRead(node, kind, index, n) {
         }
         checkCycle(v, up);
         nums.push(Array.isArray(v) ? 6 : 7);
-        nested.push({ v, up });
+        nested.push(child(v, up, flat));
         return true;
       default:
         return false;
@@ -147,8 +183,9 @@ export function jlensRead(node, kind, index, n) {
   } else if (Array.isArray(up.v)) {
     const items = up.v;
     const length = lengthOf(items);
-    const json = whole(items, length, n);
-    if (json !== undefined) return json;
+    const json = whole(up, length, n);
+    if (typeof json === "string") return json;
+    if (json === null) flat = true;
     nums[0] = length * 2;
     for (let i = 0; i < length; i++) {
       if (!put(items[i], String(i))) nums.push(1);
@@ -156,8 +193,9 @@ export function jlensRead(node, kind, index, n) {
   } else {
     const fields = up.v;
     const keys = Object.keys(fields);
-    const json = whole(fields, keys.length, n);
-    if (json !== undefined) return json;
+    const json = whole(up, keys.length, n);
+    if (typeof json === "string") return json;
+    if (json === null) flat = true;
     nums[0] = keys.length * 2 + 1;
     for (const key of keys) {
       if (put(fields[key], key)) {
@@ -174,9 +212,11 @@ export function jlensRead(node, kind, index, n) {
 // array of objects (its first item one) is not returned as JSON text: each object is tag 8,
 // its node, and the value of each key in turn, 0 for one JSON.stringify leaves out, 9 for one
 // that throws while it is read (a getter, a BigInt, a cycle), left to be read alone: a field
-// fails when the expression reads it, as in a level of `n` values.
+// fails when the expression reads it, as in a level of `n` values. Null for a node deeper than
+// MAX_NESTING.
 export function jlensItems(nodes, index, n, keys) {
   const up = nodes[index];
+  if (up.d > MAX_NESTING) return null;
   const items = up.v;
   const length = lengthOf(items);
   if (length <= n) return jlensRead(nodes, 1, index, n);
@@ -209,7 +249,7 @@ export function jlensItems(nodes, index, n, keys) {
         }
         checkCycle(v, parent);
         nums.push(Array.isArray(v) ? 6 : 7);
-        nested.push({ v, up: parent });
+        nested.push(child(v, parent, parent.flat));
         return true;
       default:
         return false;
@@ -222,7 +262,7 @@ export function jlensItems(nodes, index, n, keys) {
       continue;
     }
     checkCycle(v, up);
-    const item = { v, up };
+    const item = child(v, up, up.flat);
     nums.push(8);
     nested.push(item);
     for (const key of keys) {
@@ -241,9 +281,11 @@ export function jlensItems(nodes, index, n, keys) {
 // Reads the field `key` of the object of the node `nodes[index]`, as JSON.stringify sees it:
 // undefined when the object has no own enumerable field `key`, or when JSON.stringify leaves
 // its value out; a string, a boolean or null as itself; a number, or null when it is not
-// finite; an array or object as [6 or 7, its node], so that the node is member 1.
+// finite; an array or object as [6 or 7, its node], so that the node is member 1; [0] when the
+// object's node is deeper than MAX_NESTING.
 export function jlensField(nodes, index, key) {
   const up = nodes[index];
+  if (up.d > MAX_NESTING) return [0];
   const fields = up.v;
   if (!Object.prototype.propertyIsEnumerable.call(fields, key)) return undefined;
   const v = unwrap(fields[key], key);
@@ -258,15 +300,22 @@ export function jlensField(nodes, index, key) {
     case "object":
       if (v === null) return null;
       checkCycle(v, up);
-      return [Array.isArray(v) ? 6 : 7, { v, up }];
+      return [Array.isArray(v) ? 6 : 7, child(v, up, up.flat)];
     default:
       return undefined;
   }
 }
 
-// The length of the array of the node `nodes[index]`.
+// The length of the array of the node `nodes[index]`; -1 when the node is deeper than
+// MAX_NESTING, for the level to be read, and fail.
 export function jlensLength(nodes, index) {
-  return lengthOf(nodes[index].v);
+  const up = nodes[index];
+  return up.d > MAX_NESTING ? -1 : lengthOf(up.v);
+}
+
+// The depth of the node `nodes[index]`, for its level's JSON text to be read within MAX_NESTING.
+export function jlensDepth(nodes, index) {
+  return nodes[index].d;
 }
 "#)]
 extern "C" {
@@ -283,6 +332,8 @@ extern "C" {
     fn read_field_js(nodes: &JsValue, index: u32, key: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = jlensLength)]
     fn read_length(nodes: &JsValue, index: u32) -> Result<f64, JsValue>;
+    #[wasm_bindgen(catch, js_name = jlensDepth)]
+    fn read_depth(nodes: &JsValue, index: u32) -> Result<f64, JsValue>;
 }
 
 /// The kinds of reads of the helper: the input, a level, an item.
@@ -340,8 +391,9 @@ impl Plan {
 
 /// What the levels of one input share, so that a level costs one allocation.
 struct Shared {
-    /// The first exception a level throws, kept for `evaluate` to rethrow.
-    exception: RefCell<Option<JsValue>>,
+    /// The frame of the evaluation's host functions, which keeps the first exception a level
+    /// throws, for `evaluate` and the functions given to host functions to rethrow.
+    frame: usize,
     /// The members of the levels read with a plan, each level's in a run from its `base`.
     members: RefCell<Vec<Member>>,
     /// The values of the fields written with their objects, in the order of their plans.
@@ -360,10 +412,10 @@ thread_local! {
 const SPARE_MEMBERS: usize = 1 << 12;
 
 impl Shared {
-    fn new() -> Rc<Shared> {
+    fn new(frame: usize) -> Rc<Shared> {
         let (members, held, text) = SPARE.with_borrow_mut(std::mem::take);
         Rc::new(Shared {
-            exception: RefCell::default(),
+            frame,
             members: RefCell::new(members),
             held: RefCell::new(held),
             text: RefCell::new(text),
@@ -426,20 +478,14 @@ pub struct JsSource {
 }
 
 impl JsSource {
-    /// The input of an evaluation, of which the expression reads what `plan` says.
-    pub fn input(value: JsValue, plan: Option<Rc<Plan>>) -> JsSource {
+    /// The input of an evaluation, of which the expression reads what `plan` says. `scope`
+    /// keeps the exception a level throws ([`Scope::input_exception`]).
+    pub fn input(value: JsValue, plan: Option<Rc<Plan>>, scope: &Scope) -> JsSource {
         JsSource {
             value,
             plan,
-            shared: Shared::new(),
+            shared: Shared::new(scope.frame()),
         }
-    }
-
-    /// The exception that stopped the evaluation, when `err` is the failure of a level.
-    pub fn exception(&self, err: &jlens_core::Error) -> Option<JsValue> {
-        (err.code() == "U1004")
-            .then(|| self.shared.exception.borrow().clone())
-            .flatten()
     }
 }
 
@@ -447,8 +493,7 @@ impl<'a> Source<'a> for JsSource {
     fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
         let parts = read_js(&self.value, INPUT, 0, 0);
         let parts = keep(&self.shared, parts)?;
-        write(parts, sink, &self.shared, self.plan.as_ref());
-        Ok(())
+        write(parts, sink, &self.shared, self.plan.as_ref())
     }
 }
 
@@ -535,15 +580,17 @@ impl<'a> Sources<'a> for Nested {
         };
         let mut parts = keep(&self.shared, read(WHOLE))?;
         if let Some(text) = parts.as_string() {
-            if sink.json_members(&text).is_ok() {
+            // Within the 1,000 levels the helpers read, counted from the input; a depth not
+            // read (it cannot throw) refuses the text.
+            let depth = read_depth(&self.nodes, index).unwrap_or(f64::INFINITY) as usize;
+            if sink.json_members_at(&text, depth).is_ok() {
                 return Ok(());
             }
-            // Text that does not parse (a lone surrogate, or nesting deeper than serde_json
-            // reads): the level is read again, value by value.
+            // Text that does not parse (a lone surrogate, or nesting too deep): the level is
+            // read again, value by value, and the levels below it too (`AGAIN`).
             parts = keep(&self.shared, read(u32::MAX))?;
         }
-        write(parts, sink, &self.shared, plan.as_ref());
-        Ok(())
+        write(parts, sink, &self.shared, plan.as_ref())
     }
 
     fn read_field(&self, index: u32, key: &str, sink: &mut Sink<'_, 'a>) -> Result<bool, String> {
@@ -560,8 +607,13 @@ impl<'a> Sources<'a> for Nested {
         } else if value.is_null() {
             sink.null();
         } else if value.is_object() {
-            // [6 or 7, the node]: the node is member 1 of a level of its own.
-            let array = value.unchecked_ref::<js_sys::Array>().get(0).as_f64() == Some(6.0);
+            // [6 or 7, the node]: the node is member 1 of a level of its own; [0] when the
+            // object is too deep to be read.
+            let array = match value.unchecked_ref::<js_sys::Array>().get(0).as_f64() {
+                Some(6.0) => true,
+                Some(7.0) => false,
+                _ => return Err(TOO_DEEP.into()),
+            };
             let plan = self.plan(index).and_then(|plan| plan.field(key));
             let mut members = self.shared.members.borrow_mut();
             let base = (members.len() as u32).wrapping_sub(1);
@@ -601,7 +653,7 @@ impl<'a> Sources<'a> for Nested {
             return Ok(false);
         }
         // The item is read as its array's plan says.
-        write(parts, sink, &self.shared, self.plan(index).as_ref());
+        write(parts, sink, &self.shared, self.plan(index).as_ref())?;
         Ok(true)
     }
 }
@@ -612,18 +664,29 @@ impl<'a> Sources<'a> for Nested {
 fn keep(shared: &Shared, result: Result<JsValue, JsValue>) -> Result<JsValue, String> {
     result.map_err(|e| {
         let message = crate::convert::message(&e);
-        shared.exception.borrow_mut().get_or_insert(e);
+        crate::host::keep_input_exception(shared.frame, e);
         message
     })
 }
 
+/// The failure of a level nested more than 1,000 levels deep (`MAX_NESTING` in the helpers),
+/// which is not read, as in the other bindings: the chain of nodes the helpers walk to find a
+/// cycle stays short.
+const TOO_DEEP: &str = "an array or object is nested more than 1000 levels deep";
+
 /// Writes the values the helper returned, `parts`, to `sink`. `plan` is what the expression
 /// reads of the level: of each value when they are an array's items or the one value of an
 /// item or the input, of the object when they are its fields.
-fn write(parts: JsValue, sink: &mut Sink<'_, '_>, shared: &Rc<Shared>, plan: Option<&Rc<Plan>>) {
-    // The helpers return an array here; anything else would throw through Rust when indexed.
+fn write(
+    parts: JsValue,
+    sink: &mut Sink<'_, '_>,
+    shared: &Rc<Shared>,
+    plan: Option<&Rc<Plan>>,
+) -> Result<(), String> {
+    // The helpers return an array here, or null for a level too deep to be read; anything else
+    // would throw through Rust when indexed.
     let Ok(parts) = parts.dyn_into::<js_sys::Array>() else {
-        return;
+        return Err(TOO_DEEP.into());
     };
     let nums = parts
         .get(0)
@@ -684,6 +747,7 @@ fn write(parts: JsValue, sink: &mut Sink<'_, '_>, shared: &Rc<Shared>, plan: Opt
             }
         }
     }
+    Ok(())
 }
 
 /// Where a level's decoding is: the numbers and text left, and the next member's number.

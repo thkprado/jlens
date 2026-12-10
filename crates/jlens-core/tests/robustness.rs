@@ -1169,6 +1169,44 @@ fn a_key_with_a_replacement_character_reads_the_level_whole() {
     }
 }
 
+/// A level read whole as JSON text at a depth counts its arrays from there: it holds arrays up to
+/// 1,000 levels deep in the input, and no deeper (0.39 #45).
+#[test]
+fn a_level_read_as_json_text_counts_from_its_depth() {
+    #[derive(Clone, Copy)]
+    struct Root(usize, usize);
+    impl<'a> Source<'a> for Root {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            struct Level(Root);
+            impl<'a> Source<'a> for Level {
+                fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+                    // An array said to be `depth` levels deep, holding `inner` more arrays, the
+                    // deepest holding 1.
+                    let Root(depth, inner) = self.0;
+                    let text = format!("[{}1{}]", "[".repeat(inner), "]".repeat(inner));
+                    sink.json_members_at(&text, depth)
+                }
+            }
+            sink.array(Level(*self));
+            Ok(())
+        }
+    }
+    let expr = Expression::compile("$count($)").unwrap();
+    for (depth, inner, fits) in [
+        (1, 999, true),
+        (1, 1000, false),
+        (501, 499, true),
+        (501, 500, false),
+    ] {
+        let result =
+            expr.evaluate_source(&Root(depth, inner), &Bindings::new(), &Options::default());
+        match fits {
+            true => assert_eq!(result.unwrap(), Some(json!(1)), "{depth} + {inner}"),
+            false => assert_eq!(result.unwrap_err().code(), "U1004", "{depth} + {inner}"),
+        }
+    }
+}
+
 /// Whether comparing `a` with `b`, as `Value::deep_eq` does, reaches a level that fails: an object
 /// with the field `fails`.
 fn comparing_fails(a: &serde_json::Value, b: &serde_json::Value) -> Result<bool, ()> {

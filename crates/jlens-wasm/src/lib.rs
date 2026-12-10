@@ -151,7 +151,7 @@ impl Expression {
                 let plan = self
                     .input_plan
                     .get_or_init(|| source::Plan::new(self.input_read()));
-                let source = source::JsSource::input(input, plan.clone());
+                let source = source::JsSource::input(input, plan.clone(), &scope);
                 self.inner
                     .evaluate_source_to(&source, &bindings, &options, write)
                     // A host function's own exception first: a level read in case it was
@@ -159,8 +159,8 @@ impl Expression {
                     // went past.
                     .map_err(|e| match scope.exception(&e) {
                         Some(exception) => locate(exception, &e),
-                        None => source
-                            .exception(&e)
+                        None => scope
+                            .input_exception(&e)
                             .unwrap_or_else(|| js_error(&e, &self.offsets)),
                     })?
             }
@@ -169,7 +169,7 @@ impl Expression {
                 .evaluate_source_to(&NoInput, &bindings, &options, write)
                 .map_err(|e| self.error(&scope, &e))?,
         };
-        Ok(builder.finish(written))
+        builder.finish(written)
     }
 
     /// Like `evaluate`, with the input document and the result as JSON text. This avoids
@@ -226,7 +226,7 @@ impl Expression {
                 out.write(&mut builder)
             })
             .map_err(|e| self.error(&scope, &e))?;
-        Ok(builder.finish(written))
+        builder.finish(written)
     }
 
     /// Evaluates the expression and records how the result was reached. Never throws for
