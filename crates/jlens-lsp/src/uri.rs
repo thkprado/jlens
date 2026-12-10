@@ -3,29 +3,34 @@
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// The `file:` URI of an absolute path, as [`path_of`] reads it back: `None` for a relative
-/// path, one that is not Unicode, or a Windows path that is neither on a drive nor on a share.
+/// path, one that is not Unicode, or a Windows path that is neither on a drive nor on a share
+/// (`\work`, which names a folder of the current drive).
 /// Its `.` and `..` are resolved as in a URI, and a verbatim prefix (`\\?\C:\`, as
 /// `canonicalize` writes paths on Windows) is read as the drive or share it names.
 pub fn uri_of(path: &Path) -> Option<String> {
     let mut uri = String::from("file://");
     let mut rooted = false;
+    let mut prefixed = false;
     // Where each name of the path starts in `uri`, so that `..` removes the last one.
     let mut names: Vec<usize> = Vec::new();
     for component in path.components() {
         match component {
-            Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
-                    uri.push('/');
-                    uri.push(char::from(drive));
-                    uri.push(':');
+            Component::Prefix(prefix) => {
+                prefixed = true;
+                match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        uri.push('/');
+                        uri.push(char::from(drive));
+                        uri.push(':');
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        encode(server.to_str()?, &mut uri);
+                        uri.push('/');
+                        encode(share.to_str()?, &mut uri);
+                    }
+                    _ => return None,
                 }
-                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-                    encode(server.to_str()?, &mut uri);
-                    uri.push('/');
-                    encode(share.to_str()?, &mut uri);
-                }
-                _ => return None,
-            },
+            }
             Component::RootDir => rooted = true,
             Component::Normal(name) => {
                 names.push(uri.len());
@@ -40,7 +45,7 @@ pub fn uri_of(path: &Path) -> Option<String> {
             }
         }
     }
-    if !rooted {
+    if !rooted || (cfg!(windows) && !prefixed) {
         return None;
     }
     // A root, of the file system, a drive or a share, ends with its slash.
@@ -204,6 +209,8 @@ mod tests {
             uri_of(Path::new(r"\\server\share\x.json"))
         );
         assert_eq!(uri_of(Path::new(r"\\?\Volume{1}\x.json")), None);
+        // Rooted, but on no drive: the current drive's, which a URI cannot name.
+        assert_eq!(uri_of(Path::new(r"\work\x.json")), None);
     }
 
     #[cfg(windows)]

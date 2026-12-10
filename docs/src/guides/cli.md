@@ -254,7 +254,9 @@ patterns to a schema, the variables and the host functions the expressions are e
 calls of declared host functions are checked like those of built-in ones, and, once variables
 are declared, references to undeclared ones get `W0204`. By default, `check` reads the
 `jlens.json` of the current directory, if there is one; `--config` names another file, whose
-patterns and paths are relative to its folder.
+patterns and paths are relative to its folder. Either is read as the language server reads it,
+a regular file of at most 32 MiB, and so are the schemas it names, whose paths must be relative
+([Configuration](editors.md#configuration-jlensjson)).
 
 The configuration applies to files given with `-f`, by their path. An expression given as an
 argument matches no pattern, unless `--path` gives it the path of a file it would be saved as,
@@ -277,7 +279,8 @@ jlens check --schema order.schema.json --result-type number --context-path 'item
 schema cannot be, ends with exit code 2.
 
 A schema whose `$ref`s lead to other files is read with them, when they are at the same
-relative paths from the schema's file; nothing is read from the network. A `$ref` that is not
+relative paths from the schema's file; nothing is read from the network, nor from a file a
+`$ref` names by an absolute path, and one schema reads at most 64 MiB. A `$ref` that is not
 followed prints a `warning:` line on standard error and leaves its place unknown, so nothing
 is reported under it; the exit code does not change. So does a keyword the load does not read,
 such as `$dynamicRef`. One more `warning:` line names the tuples that say nothing of the items
@@ -450,7 +453,10 @@ All are described in the [schema guide](schema.md); `uses` and `changes` in
 ## `jlens lsp`
 
 Runs the language server on standard input and output. Editors start it; it is configured by
-the `jlens.json` of each workspace folder. See the [editors guide](editors.md).
+the `jlens.json` of each workspace folder. With `--untrusted`, for a workspace the editor does
+not trust, it reads schemas only from files inside the folder whose `jlens.json` names them. It
+ends when the client asks it to, with exit code 1 when `exit` comes before `shutdown`. See the
+[editors guide](editors.md).
 
 ## `jlens ast`
 

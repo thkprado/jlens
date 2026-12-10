@@ -63,7 +63,16 @@ enum Command {
     Ast(AstArgs),
     /// Run the language server (LSP) over standard input and output, for editors. It is
     /// configured by the `jlens.json` of each workspace folder.
-    Lsp,
+    Lsp(LspArgs),
+}
+
+/// The options of `jlens lsp`.
+#[derive(Args)]
+struct LspArgs {
+    /// Read schemas only from files inside the workspace folder whose configuration names them,
+    /// for a workspace the editor does not trust.
+    #[arg(long)]
+    untrusted: bool,
 }
 
 /// Where the expression comes from.
@@ -218,8 +227,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Errors(args) => errors::run(args),
         Command::Schema(cmd) => schema::run(cmd),
         Command::Ast(args) => ast(args),
-        Command::Lsp => {
-            jlens_lsp::run_stdio().map_err(|e| anyhow::anyhow!("language server: {e}"))?;
+        Command::Lsp(args) => {
+            let trust = match args.untrusted {
+                true => config::Trust::Untrusted,
+                false => config::Trust::Trusted,
+            };
+            match jlens_lsp::run_stdio_with(trust) {
+                // The protocol's exit code for an `exit` before `shutdown`.
+                Err(e) if e.is::<jlens_lsp::ExitBeforeShutdown>() => return Ok(ExitCode::from(1)),
+                result => result.map_err(|e| anyhow::anyhow!("language server: {e}"))?,
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -288,8 +305,8 @@ fn entries(config: Option<&PathBuf>, cwd: &Path) -> Result<Vec<config::Entry>> {
         Some(path) => {
             let root = absolute(cwd, path);
             let root = root.parent().unwrap_or(cwd);
-            config::parse(&read_json(path)?, root)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+            // As `jlens.json` is read: a regular file of a bounded size (0.39 #50).
+            config::load_file(path, root).map_err(anyhow::Error::msg)
         }
         None => config::load(cwd).map_err(anyhow::Error::msg),
     }

@@ -137,6 +137,20 @@ pub(crate) fn resolve(base: &str, reference: &str) -> String {
     out
 }
 
+/// Whether `uri` is a `file:` URI, whatever the case of its scheme.
+pub(crate) fn is_file(uri: &str) -> bool {
+    parse(uri)
+        .scheme
+        .is_some_and(|s| s.eq_ignore_ascii_case("file"))
+}
+
+/// Whether `reference` is a relative-path reference (`common.json`, `../shared/a.json#/x`):
+/// no scheme, no authority, and a path that does not start with a slash.
+pub(crate) fn is_relative_path(reference: &str) -> bool {
+    let parts = parse(reference);
+    parts.scheme.is_none() && parts.authority.is_none() && !parts.path.starts_with('/')
+}
+
 /// A URI without its fragment, and the fragment (empty when there is none).
 pub(crate) fn split_fragment(uri: &str) -> (&str, &str) {
     uri.split_once('#').unwrap_or((uri, ""))

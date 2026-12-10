@@ -93,14 +93,40 @@ impl Entry {
     /// The language service of these settings. Problems (a missing schema, an invalid variable
     /// schema) are returned alongside, and leave the corresponding part out.
     pub fn service(&self) -> Made {
-        self.settings.service(&self.root)
+        self.service_with(Trust::Trusted)
+    }
+
+    /// The language service of these settings, reading files as `trust` allows: when
+    /// [`Trust::Untrusted`], only those inside `root`.
+    pub fn service_with(&self, trust: Trust) -> Made {
+        self.settings.service_with(&self.root, trust)
     }
 
     /// Declares the variables, host functions, expected result type and context path of these
     /// settings to `service`, whatever its schema.
     pub fn declare(&self, service: LanguageService) -> Made {
-        self.settings.declare(service, &self.root)
+        self.declare_with(service, Trust::Trusted)
     }
+
+    /// Declares these settings to `service` as [`Entry::declare`] does, reading files as `trust`
+    /// allows.
+    pub fn declare_with(&self, service: LanguageService, trust: Trust) -> Made {
+        self.settings.declare_with(service, &self.root, trust)
+    }
+}
+
+/// Which files the schemas of a configuration may be read from. In both cases a path is
+/// relative: an absolute path, or one with a drive, a share or a device, is never read, nor
+/// is a file that a `$ref` names by an absolute path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Trust {
+    /// Wherever the configuration's relative paths lead, `..` included: the command line, a
+    /// workspace the editor trusts.
+    #[default]
+    Trusted,
+    /// Only files inside the configuration's folder, symbolic links resolved: a workspace the
+    /// editor does not trust (`jlens lsp --untrusted`).
+    Untrusted,
 }
 
 /// A language service made of some settings, with what was found on the way.
@@ -118,21 +144,42 @@ pub struct Made {
 
 /// Reads the JSON Schema in the file `path`. A `$ref` to another document is followed into the
 /// file at the same relative path from this one as between the two URIs (`common.json`,
-/// `../shared/common.json`), when there is one, and never anywhere else: nothing is fetched.
-/// The report names the `$ref`s that were not followed.
+/// `../shared/common.json`), when there is one, and never anywhere else: nothing is fetched, and
+/// a `$ref` written as an absolute path is not followed. The documents of one load hold at
+/// most [`MAX_LOAD_BYTES`]. The report names the `$ref`s that were not followed.
 pub fn load_schema(path: &Path) -> Result<(Schema, LoadReport), String> {
-    let document = read(path)?;
+    load_schema_within(path, None)
+}
+
+/// Reads the JSON Schema in the file `path` as [`load_schema`] does, and when `within` is a
+/// folder, only from files inside it, the schema's own included.
+fn load_schema_within(path: &Path, within: Option<&Path>) -> Result<(Schema, LoadReport), String> {
+    let mut reader = Reader::new(within)?;
+    let document = reader.read(path)?;
     let uri = uri_of(path).unwrap_or_default();
     let folder = path.parent().unwrap_or(Path::new(""));
     SchemaLoader::new()
-        .load_asking(&uri, &document, beside(folder))
+        .load_asking(&uri, &document, |_, relative| {
+            reader.beside(folder, relative)
+        })
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Reads the JSON Schema `document`, written in a file of `folder`, as [`load_schema`] reads
 /// one: its `$ref`s to files are relative to `folder`.
 pub fn load_schema_in(folder: &Path, document: &Value) -> Result<(Schema, LoadReport), String> {
-    SchemaLoader::new().load_asking(&folder_uri(folder), document, beside(folder))
+    load_schema_in_within(folder, document, None)
+}
+
+fn load_schema_in_within(
+    folder: &Path,
+    document: &Value,
+    within: Option<&Path>,
+) -> Result<(Schema, LoadReport), String> {
+    let mut reader = Reader::new(within)?;
+    SchemaLoader::new().load_asking(&folder_uri(folder), document, |_, relative| {
+        reader.beside(folder, relative)
+    })
 }
 
 /// The URI of `folder`, which ends with a slash, so that a reference is resolved inside it;
@@ -145,23 +192,123 @@ fn folder_uri(folder: &Path) -> String {
     }
 }
 
-/// Gives a load the documents that are files at their relative paths from `folder`.
-fn beside(folder: &Path) -> impl FnMut(&str, Option<&str>) -> Result<Option<Value>, String> + '_ {
-    move |_, relative| {
+/// The most bytes the documents of one load may hold in all, the schema's own included: 64 MiB.
+/// A load past it fails.
+pub const MAX_LOAD_BYTES: u64 = 64 << 20;
+
+/// Reads the documents of one load: the bytes left of [`MAX_LOAD_BYTES`], and the folder the
+/// files must be in, if any, as given and canonical.
+struct Reader {
+    left: u64,
+    within: Option<(PathBuf, PathBuf)>,
+}
+
+impl Reader {
+    fn new(within: Option<&Path>) -> Result<Reader, String> {
+        let within = match within {
+            Some(folder) => Some((
+                folder.to_owned(),
+                std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?,
+            )),
+            None => None,
+        };
+        Ok(Reader {
+            left: MAX_LOAD_BYTES,
+            within,
+        })
+    }
+
+    /// The document at `relative` from `folder`, a path a `$ref` leads to; `None` when it is
+    /// not a file, or not one this reader may read.
+    fn beside(&mut self, folder: &Path, relative: Option<&str>) -> Result<Option<Value>, String> {
         let Some(relative) = relative else {
             return Ok(None);
         };
-        let path = folder.join(relative);
-        if !path.is_file() {
+        if plain_relative(Path::new(relative)).is_err() {
             return Ok(None);
         }
-        read(&path).map(Some)
+        let path = folder.join(relative);
+        if !self.may_read(&path) || !path.is_file() {
+            return Ok(None);
+        }
+        self.read(&path).map(Some)
+    }
+
+    /// Whether `path` is inside the folder, before its symbolic links are resolved; then
+    /// [`Reader::read`] checks the file it names.
+    fn may_read(&self, path: &Path) -> bool {
+        self.within
+            .as_ref()
+            .is_none_or(|(within, _)| lexically_inside(path, within))
+    }
+
+    fn read(&mut self, path: &Path) -> Result<Value, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        if let Some((given, within)) = &self.within {
+            let inside = std::fs::canonicalize(path).map_err(|e| failed(&e))?;
+            if !lexically_inside(path, given) || !inside.starts_with(within) {
+                return Err(failed(&format!(
+                    "outside the folder {}, in a workspace that is not trusted",
+                    given.display()
+                )));
+            }
+        }
+        let text = read_text(path).map_err(|e| failed(&e))?;
+        let size = text.len() as u64;
+        if size > self.left {
+            return Err(failed(&format!(
+                "the documents of one schema hold more than {} MiB in all",
+                MAX_LOAD_BYTES >> 20
+            )));
+        }
+        self.left -= size;
+        serde_json::from_str(&text).map_err(|e| failed(&e))
     }
 }
 
-fn read(path: &Path) -> Result<Value, String> {
-    let text = read_text(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+/// Whether `path`, its `.` and `..` resolved by their names, is `folder` or inside it, both
+/// absolute; on Windows whatever the case of their ASCII letters, and a verbatim prefix
+/// (`\\?\C:\`) the same as the drive it names.
+fn lexically_inside(path: &Path, folder: &Path) -> bool {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    let plain = |p: &Path| uri_of(p).map(|u| if cfg!(windows) { u.to_lowercase() } else { u });
+    match (plain(&resolved), plain(folder)) {
+        (Some(file), Some(folder)) => {
+            let folder = folder.trim_end_matches('/');
+            file == folder || file.starts_with(&format!("{folder}/"))
+        }
+        _ => false,
+    }
+}
+
+/// Fails unless `path` is relative and plain: names, `.` and `..`, with no root, drive, share or
+/// device prefix (`/etc`, `C:x`, `\\server\share`, `\\.\pipe`), and on Windows no name
+/// holding a colon (another drive, or a file's stream).
+fn plain_relative(path: &Path) -> Result<(), String> {
+    use std::path::Component;
+    let plain = path.components().all(|c| match c {
+        Component::Normal(name) => !(cfg!(windows) && name.to_string_lossy().contains(':')),
+        Component::CurDir | Component::ParentDir => true,
+        Component::Prefix(_) | Component::RootDir => false,
+    });
+    match plain {
+        true => Ok(()),
+        false => Err(format!(
+            "{}: not read, as it is not a path relative to the folder of {FILE_NAME} \
+             (an absolute path, a drive, a share or a device)",
+            path.display()
+        )),
+    }
 }
 
 /// The most bytes a configuration or a schema file may hold: 32 MiB. A larger one is reported,
@@ -277,12 +424,22 @@ impl Settings {
     /// Problems (a missing schema, an invalid variable schema) are returned alongside, and leave
     /// the corresponding part out. The schema is read as [`load_schema`] reads it.
     pub fn service(&self, root: &Path) -> Made {
+        self.service_with(root, Trust::Trusted)
+    }
+
+    /// The language service of these settings as [`Settings::service`] makes it, reading files
+    /// as `trust` allows: when [`Trust::Untrusted`], only those inside `root`.
+    pub fn service_with(&self, root: &Path, trust: Trust) -> Made {
         let mut problems = Vec::new();
         let mut notes = Vec::new();
+        let within = (trust == Trust::Untrusted).then_some(root);
         let schema = self.schema.as_ref().and_then(|path| {
-            let path = root.join(path);
-            match load_schema(&path) {
-                Ok((schema, report)) => {
+            let loaded = plain_relative(path).and_then(|()| {
+                let path = root.join(path);
+                load_schema_within(&path, within).map(|loaded| (path, loaded))
+            });
+            match loaded {
+                Ok((path, (schema, report))) => {
                     notes = self::notes(&format!("schema {}", path.display()), &report);
                     Some(schema)
                 }
@@ -292,7 +449,7 @@ impl Settings {
                 }
             }
         });
-        let mut made = self.declare(LanguageService::new(schema), root);
+        let mut made = self.declare_with(LanguageService::new(schema), root, trust);
         problems.append(&mut made.problems);
         notes.append(&mut made.notes);
         Made {
@@ -306,14 +463,21 @@ impl Settings {
     /// settings to `service`, whatever its schema. A `$ref` to a file in a variable's schema is
     /// relative to `root`, the configuration's folder ([`load_schema_in`]). Problems (an invalid
     /// variable schema) are returned alongside.
-    pub fn declare(&self, mut service: LanguageService, root: &Path) -> Made {
+    pub fn declare(&self, service: LanguageService, root: &Path) -> Made {
+        self.declare_with(service, root, Trust::Trusted)
+    }
+
+    /// Declares these settings to `service` as [`Settings::declare`] does, reading files as
+    /// `trust` allows.
+    pub fn declare_with(&self, mut service: LanguageService, root: &Path, trust: Trust) -> Made {
+        let within = (trust == Trust::Untrusted).then_some(root);
         let mut problems = Vec::new();
         let mut notes = Vec::new();
         for (name, doc) in &self.variables {
             let name = name.trim_start_matches('$');
             service = match doc {
                 Value::Null => service.with_variable(name, None),
-                doc => match load_schema_in(root, doc) {
+                doc => match load_schema_in_within(root, doc, within) {
                     Ok((schema, report)) => {
                         notes.extend(self::notes(&format!("variable ${name}"), &report));
                         service.with_variable_schema(name, schema)
@@ -371,14 +535,19 @@ pub fn parse(value: &Value, root: &Path) -> Result<Vec<Entry>, String> {
 /// Reads `jlens.json` in `root`. A missing file is an empty configuration.
 pub fn load(root: &Path) -> Result<Vec<Entry>, String> {
     let path = root.join(FILE_NAME);
-    let text = match read_text(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let value: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse(&value, root).map_err(|e| format!("{}: {e}", path.display()))
+    match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        _ => load_file(&path, root),
+    }
+}
+
+/// Reads the configuration in the file `path`, whose paths are relative to `root`, as [`load`]
+/// reads `jlens.json`: only a regular file of at most [`MAX_FILE_BYTES`] is read.
+pub fn load_file(path: &Path, root: &Path) -> Result<Vec<Entry>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = read_text(path).map_err(|e| failed(&e))?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| failed(&e))?;
+    parse(&value, root).map_err(|e| failed(&e))
 }
 
 /// The first entry whose pattern matches `path`, with its index.
@@ -501,6 +670,62 @@ mod tests {
         let device = "CON";
         #[cfg(any(unix, windows))]
         assert!(load_schema(Path::new(device)).is_err());
+    }
+
+    /// Only plain relative paths are read, and a load reads a bounded total (0.39 #50).
+    #[test]
+    fn paths_are_plain_relative_and_a_load_is_bounded() {
+        for path in ["a.json", "./s/a.json", "../shared/a.json"] {
+            assert!(plain_relative(Path::new(path)).is_ok(), "{path}");
+        }
+        let mut refused = vec!["/etc/a.json"];
+        if cfg!(windows) {
+            refused.extend([
+                r"C:\a.json",
+                "C:a.json",
+                r"\\server\share\a.json",
+                r"\\.\pipe\p",
+                r"\\?\C:\a.json",
+                "a.json:stream",
+                "s/D:/a.json",
+            ]);
+        }
+        for path in refused {
+            assert!(plain_relative(Path::new(path)).is_err(), "{path}");
+        }
+
+        let root = std::env::temp_dir().join(format!("jlens-lsp-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        std::fs::write(root.join("work/a.json"), r#"{"type": "string"}"#).unwrap();
+        std::fs::write(root.join("b.json"), r#"{"type": "number"}"#).unwrap();
+        let mut reader = Reader::new(None).unwrap();
+        reader.left = 30;
+        assert!(reader.read(&root.join("work/a.json")).is_ok());
+        let err = reader.read(&root.join("b.json")).unwrap_err();
+        assert!(err.contains("more than 64 MiB in all"), "{err}");
+
+        let work = root.join("work");
+        let mut reader = Reader::new(Some(&work)).unwrap();
+        assert!(reader.beside(&work, Some("a.json")).unwrap().is_some());
+        assert_eq!(reader.beside(&work, Some("../b.json")).unwrap(), None);
+        assert_eq!(
+            reader
+                .beside(&work, Some("../work/a.json"))
+                .unwrap()
+                .map(|_| ()),
+            Some(())
+        );
+        let err = reader.read(&work.join("../b.json")).unwrap_err();
+        assert!(err.contains("outside the folder"), "{err}");
+        // A symbolic link inside the folder to a file outside it is not read.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("b.json"), work.join("link.json")).unwrap();
+            let err = reader.read(&work.join("link.json")).unwrap_err();
+            assert!(err.contains("outside the folder"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

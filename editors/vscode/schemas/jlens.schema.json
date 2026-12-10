@@ -15,7 +15,8 @@
     "properties": {
       "schema": {
         "type": "string",
-        "description": "A JSON Schema of the input documents, relative to the folder of jlens.json."
+        "description": "A JSON Schema of the input documents, at a path relative to the folder of jlens.json: an absolute path, or one with a drive or a share, is not read.",
+        "not": {"pattern": "^([/\\\\]|[A-Za-z]:)"}
       },
       "variables": {
         "type": "object",

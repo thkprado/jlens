@@ -42,11 +42,14 @@ expressions must give:
   `jlens.json`. `*` stays within a directory and `**` crosses directories. The first matching
   pattern applies; files that no pattern matches get completion and diagnostics without a
   schema.
-- **`schema`** is a JSON Schema of the input documents, relative to the folder of `jlens.json`.
+- **`schema`** is a JSON Schema of the input documents, at a path relative to the folder of
+  `jlens.json`; `..` may lead out of it. An absolute path, or one with a drive, a share or a
+  device (`C:\s.json`, `\\host\share\s.json`), is reported and not read.
   `jlens schema infer` creates one from sample documents; see the [schema guide](schema.md).
   Its `$ref`s to other files are followed when the files are at the same relative paths from
-  the schema's; nothing is read from the network, and a `$ref` that is not followed is shown
-  as a message and leaves its place unchecked
+  the schema's; nothing is read from the network, nor from a file a `$ref` names by an
+  absolute path (`/etc/common.json`) or on another drive, and a `$ref` that is not followed is
+  shown as a message and leaves its place unchecked
   ([A schema in several documents](schema.md#a-schema-in-several-documents)).
 - **`variables`** declares the variables the expressions are evaluated with, with a JSON Schema
   of each value, or `null` when the shape is unknown. Names can start with `$`. A `$ref` to a
@@ -66,9 +69,15 @@ All settings are optional. When `jlens.json` or a JSON file changes, the server 
 configuration and the schemas, and checks the open files again. It relies on the editor's file
 watching, or on the file being saved in the editor. A configuration that cannot be read is
 reported as a message, and its files are checked without settings. The server reads
-`jlens.json` and the schemas only from regular files of at most 32 MiB: a repository opened in
-the editor cannot make it read a device or a pipe. Workspace folders added or removed while the
-editor runs bring their `jlens.json` or take it away.
+`jlens.json` and the schemas only from regular files of at most 32 MiB, and the documents of
+one schema hold at most 64 MiB in all: a repository opened in the editor cannot make it read a
+device or a pipe. Workspace folders added or removed while the editor runs bring their
+`jlens.json` or take it away.
+
+For a workspace the editor does not trust, `jlens lsp --untrusted` reads schemas only from
+files inside the workspace folder whose configuration names them: a `schema` or a `$ref` that
+leads out of it through `..`, or through a symbolic link, is reported and not read. The VS Code
+extension passes it until the workspace is trusted.
 
 The client can also pass the same object as `initializationOptions`, relative to the first
 workspace folder. Its patterns come before those of `jlens.json`.
@@ -131,8 +140,10 @@ the `jsonata` language, in files ending in `.jsonata`. It looks for the server i
 
 When it finds none, it says so, and highlighting keeps working. `jlens.server.path` is read
 from user settings only, never from a workspace's: a repository cannot choose which program
-runs. The command **jlens: Restart Language Server** starts the server again, after an update
-of `jlens` for example, and changing the setting does too.
+runs. In a workspace that VS Code does not trust, the server runs with `--untrusted`, and
+reads no schema outside the workspace folders; the extension restarts it when the workspace is
+trusted. The command **jlens: Restart Language Server** starts the server again, after an
+update of `jlens` for example, and changing the setting does too.
 
 The **jlens** output channel shows the server's version and path, and its messages. The setting
 `jlens.trace.server` (`messages` or `verbose`) adds the protocol's messages to it.

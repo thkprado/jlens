@@ -27,12 +27,18 @@ mod server;
 mod text;
 mod uri;
 
-pub use server::{Error, run};
+pub use server::{Error, ExitBeforeShutdown, run, run_with};
 
 /// Runs the server over standard input and output, until the client asks it to exit.
 pub fn run_stdio() -> Result<(), Error> {
+    run_stdio_with(config::Trust::Trusted)
+}
+
+/// Runs the server over standard input and output as [`run_stdio`] does, reading the schemas
+/// as `trust` allows ([`run_with`]).
+pub fn run_stdio_with(trust: config::Trust) -> Result<(), Error> {
     let (connection, io_threads) = lsp_server::Connection::stdio();
-    run(&connection)?;
+    run_with(&connection, trust)?;
     drop(connection);
     io_threads.join()?;
     Ok(())

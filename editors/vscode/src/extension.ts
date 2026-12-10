@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { LanguageClient } from "vscode-languageclient/node";
 import { searchPath } from "./path-search.mjs";
+import { serverArgs } from "./server-args.mjs";
 
 const INSTALL_URL = "https://thkprado.github.io/jlens/getting-started/installation.html";
 const EXECUTABLE = process.platform === "win32" ? "jlens.exe" : "jlens";
@@ -30,6 +31,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         void restart(context);
       }
     }),
+    // Until then, the server reads schemas only inside the workspace folders.
+    vscode.workspace.onDidGrantWorkspaceTrust(() => restart(context)),
   );
   await restart(context);
 }
@@ -66,7 +69,7 @@ async function start(context: vscode.ExtensionContext): Promise<void> {
   const started = new LanguageClient(
     "jlens",
     "jlens",
-    { command: server.path, args: ["lsp"] },
+    { command: server.path, args: serverArgs(vscode.workspace.isTrusted) },
     {
       documentSelector: [
         { scheme: "file", language: "jsonata" },

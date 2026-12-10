@@ -38,7 +38,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "The setting jlens.server.path is read from user settings only, so that a workspace cannot choose which program runs.",
+      "description": "The setting jlens.server.path is read from user settings only, so that a workspace cannot choose which program runs, and the server reads schemas only from files inside the workspace folders until the workspace is trusted.",
       "restrictedConfigurations": [
         "jlens.server.path"
       ]
@@ -106,7 +106,7 @@
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node20 --minify",
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test test/grammar.test.mjs test/path-search.test.mjs",
+    "test": "node --experimental-strip-types --test test/grammar.test.mjs test/path-search.test.mjs test/server-args.test.mjs",
     "test:extension": "npm run build && node test/run-extension.mjs"
   },
   "devDependencies": {

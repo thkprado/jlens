@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::shape::{Definitions, Field, JsonType, OtherFields, Schema, Shape};
-use crate::uri::{percent_decode, relative, resolve, split_fragment};
+use crate::uri::{is_file, is_relative_path, percent_decode, relative, resolve, split_fragment};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -219,7 +219,9 @@ impl<'d> SchemaLoader<'d> {
     /// other (`common.json`, `../shared/common.json`), which is where a file kept beside the
     /// schema's is. It answers with the document, `None` for one it does not have, which the
     /// report then names, or an error, which fails the load. Each URI is asked for once, and no
-    /// more than 256 of them.
+    /// more than 256 of them. A `file:` document that only `$ref`s written as absolute paths
+    /// lead to (`/etc/common.json`, `file:///etc/common.json`) is asked for without a path:
+    /// such a `$ref` names a place of the file system, not one beside the schema.
     ///
     /// ```
     /// use jlens_schema::SchemaLoader;
@@ -273,7 +275,13 @@ impl<'d> SchemaLoader<'d> {
                     continue;
                 }
                 asked.push(missing.to_owned());
-                if let Some(document) = give(missing, relative(&base, missing).as_deref())? {
+                // A `file:` document that only absolute paths lead to is not beside the schema.
+                let beside = !is_file(missing)
+                    || report.unresolved.iter().any(|u| {
+                        u.document.as_deref() == Some(missing) && is_relative_path(&u.reference)
+                    });
+                let relative = beside.then(|| relative(&base, missing)).flatten();
+                if let Some(document) = give(missing, relative.as_deref())? {
                     given.push((missing.to_owned(), document));
                 }
             }

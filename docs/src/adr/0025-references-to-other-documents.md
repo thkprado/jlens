@@ -110,7 +110,11 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
   the document, and the schema's `$id` or else the URI of its file. So `common.json` beside the
   schema is found whether the schema has an `$id` on some host or none, and a document on
   another host, or with a query, is not read. `..` is allowed: the schemas are the user's own
-  files, and what is read is used only as a schema. A variable's schema, written in
+  files, and what is read is used only as a schema. (0.39 #50: an absolute path is not, in
+  `jlens.json`'s `schema` nor as a `$ref` to a `file:` document, nor a drive, a share or a
+  device, so that a repository cannot make the server open a network share; one schema reads
+  at most 64 MiB; and in a workspace the editor does not trust, `jlens lsp --untrusted` reads
+  nothing outside the workspace folder, symbolic links resolved.) A variable's schema, written in
   `jlens.json`, refers to files from that folder. `SchemaLoader::load_asking`, in
   `jlens-schema`, is the loop behind it: load, ask a function for the documents the report
   names, load again with those it gave, until none is new; each URI is asked for once and no

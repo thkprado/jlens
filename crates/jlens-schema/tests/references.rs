@@ -685,6 +685,53 @@ fn a_load_asks_for_the_documents_it_misses_and_for_theirs() {
     assert!(codes("a.b.gone.anything").is_empty());
 }
 
+/// A `$ref` written as an absolute path names a place of the file system, not a file beside
+/// the schema: its document is asked for without a path (roadmap 0.39 #50). Under an `https:`
+/// `$id`, the same `$ref` is a place beside the schema's URI.
+#[test]
+fn a_file_named_by_an_absolute_path_is_not_beside_the_schema() {
+    let main = json!({"properties": {
+        "a": {"$ref": "/etc/a.json"},
+        "b": {"$ref": "file:///etc/b.json"},
+        "c": {"$ref": "/etc/c.json"},
+        "c2": {"$ref": "../../etc/c.json"},
+        "d": {"$ref": "d.json"}
+    }});
+    let ask = |base: &str, schema: &serde_json::Value| {
+        let mut asked = Vec::new();
+        SchemaLoader::new()
+            .load_asking(base, schema, |uri, relative| {
+                asked.push((uri.to_owned(), relative.map(str::to_owned)));
+                Ok(None)
+            })
+            .unwrap();
+        asked.sort();
+        asked
+    };
+    let relative = |p: &str| Some(p.to_owned());
+    assert_eq!(
+        ask("file:///work/s/main.json", &main),
+        [
+            ("file:///etc/a.json".to_owned(), None),
+            ("file:///etc/b.json".to_owned(), None),
+            // A relative `$ref` leads there too.
+            (
+                "file:///etc/c.json".to_owned(),
+                relative("../../etc/c.json")
+            ),
+            ("file:///work/s/d.json".to_owned(), relative("d.json")),
+        ]
+    );
+    let under_id = json!({"$id": "https://example.com/s/main.json", "$ref": "/s/common.json"});
+    assert_eq!(
+        ask("file:///work/s/main.json", &under_id),
+        [(
+            "https://example.com/s/common.json".to_owned(),
+            relative("common.json")
+        )]
+    );
+}
+
 #[test]
 fn a_load_that_asks_fails_with_the_answer_s_error_and_stops_asking() {
     let main = json!({"$ref": "a.json"});

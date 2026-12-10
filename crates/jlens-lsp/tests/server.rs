@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use jlens_lsp::config::Trust;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
 
@@ -59,8 +60,18 @@ impl Client {
     /// Starts a server on this workspace folder and initializes it with these client
     /// capabilities and options.
     fn start(folder: Option<&Path>, capabilities: Value, options: Value) -> (Client, Value) {
+        Client::start_with(folder, capabilities, options, Trust::Trusted)
+    }
+
+    /// Starts a server as [`Client::start`] does, reading schemas as `trust` allows.
+    fn start_with(
+        folder: Option<&Path>,
+        capabilities: Value,
+        options: Value,
+        trust: Trust,
+    ) -> (Client, Value) {
         let (server, connection) = Connection::memory();
-        let handle = std::thread::spawn(move || jlens_lsp::run(&server));
+        let handle = std::thread::spawn(move || jlens_lsp::run_with(&server, trust));
         let mut client = Client {
             connection,
             server: Some(handle),
@@ -166,6 +177,15 @@ impl Client {
         .unwrap()
     }
 
+    /// The messages the server showed.
+    fn shown(&self) -> Vec<&str> {
+        self.notifications
+            .iter()
+            .filter(|n| n.method == "window/showMessage")
+            .map(|n| n.params["message"].as_str().unwrap())
+            .collect()
+    }
+
     fn shutdown(mut self) {
         self.request("shutdown", Value::Null).unwrap();
         self.notify("exit", Value::Null);
@@ -267,6 +287,8 @@ fn completion_of_enumerated_values() {
 
     let completion = client.at("textDocument/completion", &rule, 0, 20);
     assert_eq!(labels(&completion), ["\"closed\""]);
+    // The literal is not in this quote, but the filter text opens with it.
+    assert_eq!(completion[0]["filterText"], Value::Null);
     let item = &completion[0];
     assert_eq!(item["kind"], 20, "an enum member");
     // The whole literal is replaced, in UTF-16 units.
@@ -473,7 +495,12 @@ fn workspace_folders_are_followed() {
 #[test]
 fn a_device_is_not_read_as_a_schema() {
     let folder = Folder::new("device");
-    folder.write("jlens.json", r#"{"*.jsonata": {"schema": "/dev/zero"}}"#);
+    // An absolute path is refused (0.39 #50): this one climbs to the root.
+    let climb = "../".repeat(folder.0.components().count());
+    folder.write(
+        "jlens.json",
+        &format!(r#"{{"*.jsonata": {{"schema": "{climb}dev/zero"}}}}"#),
+    );
     let (mut client, _) = Client::start(Some(&folder.0), json!({}), Value::Null);
     let rule = folder.uri("rule.jsonata");
     client.open(&rule, "customer.Login");
@@ -677,5 +704,148 @@ fn a_folder_matches_its_files_whatever_their_case() {
     client.open(&rule, "customer.nme");
     let codes: Vec<String> = client.diagnostics(&rule).into_iter().map(|d| d.0).collect();
     assert_eq!(codes, ["W0201"]);
+    client.shutdown();
+}
+
+/// A string completed in `'` that holds a `'` is inserted in `"`: VS Code filters on the text
+/// it replaces, `'it`, so the filter text opens with `'` (0.39 #50).
+#[test]
+fn a_value_in_the_other_quote_is_filtered_on_the_quote_typed() {
+    let folder = Folder::new("other-quote");
+    folder.write(
+        "status.json",
+        r#"{"type": "object", "properties": {"status": {"enum": ["it's", "its"]}}}"#,
+    );
+    folder.write("jlens.json", r#"{"*.jsonata": {"schema": "status.json"}}"#);
+    let (mut client, _) = Client::start(Some(&folder.0), json!({}), Value::Null);
+    let rule = folder.uri("rule.jsonata");
+    client.open(&rule, "status = 'it");
+    client.diagnostics(&rule);
+    let completion = client.at("textDocument/completion", &rule, 0, 12);
+    assert_eq!(labels(&completion), ["\"it's\"", "'its'"]);
+    assert_eq!(completion[0]["filterText"], "'it's\"");
+    assert_eq!(completion[0]["textEdit"]["newText"], "\"it's\"");
+    assert_eq!(completion[1]["filterText"], Value::Null);
+    client.shutdown();
+}
+
+/// A configuration's paths are relative: an absolute schema path is reported and not read
+/// (0.39 #50).
+#[test]
+fn an_absolute_schema_path_is_not_read() {
+    let folder = Folder::new("absolute");
+    folder.write("order.json", &order_schema());
+    let absolute = folder.0.join("order.json");
+    let config = json!({"*.jsonata": {"schema": absolute}});
+    folder.write("jlens.json", &config.to_string());
+    let (mut client, _) = Client::start(Some(&folder.0), json!({}), Value::Null);
+    let rule = folder.uri("rule.jsonata");
+    client.open(&rule, "customer.Login");
+    assert!(client.diagnostics(&rule).is_empty(), "no schema");
+    let shown = client.shown();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(
+        shown[0].contains("not a path relative to the folder of jlens.json"),
+        "{shown:?}"
+    );
+    client.shutdown();
+}
+
+/// In a workspace the editor does not trust, nothing outside the folder is read: neither a
+/// schema in a parent folder nor a document a `$ref` leads to there (0.39 #50).
+#[test]
+fn an_untrusted_workspace_reads_nothing_outside_its_folder() {
+    let folder = Folder::new("untrusted");
+    folder.write(
+        "shared/common.json",
+        r#"{"$defs": {"person": {"type": "object", "properties": {"name": {"type": "string"}}}}}"#,
+    );
+    folder.write("shared/order.json", &order_schema());
+    folder.write(
+        "work/order.json",
+        r#"{"type": "object", "properties": {
+            "customer": {"$ref": "../shared/common.json#/$defs/person"},
+            "buyer": {"$ref": "common.json#/$defs/person"}}}"#,
+    );
+    folder.write(
+        "work/common.json",
+        r#"{"$defs": {"person": {"type": "object", "properties": {"name": {"type": "string"}}}}}"#,
+    );
+    folder.write(
+        "work/jlens.json",
+        r#"{"outside/*.jsonata": {"schema": "../shared/order.json"},
+            "*.jsonata": {"schema": "order.json"}}"#,
+    );
+    let work = folder.0.join("work");
+    for trust in [Trust::Trusted, Trust::Untrusted] {
+        let (mut client, _) = Client::start_with(Some(&work), json!({}), Value::Null, trust);
+        let rule = uri(&work.join("rule.jsonata"));
+        client.open(&rule, "customer.nme & buyer.nme");
+        let codes: Vec<String> = client.diagnostics(&rule).into_iter().map(|d| d.0).collect();
+        let outside = uri(&work.join("outside").join("rule.jsonata"));
+        client.open(&outside, "customer.Login");
+        let outside_codes: Vec<String> = (client.diagnostics(&outside).into_iter())
+            .map(|d| d.0)
+            .collect();
+        let shown: Vec<String> = client.shown().into_iter().map(str::to_owned).collect();
+        match trust {
+            Trust::Trusted => {
+                assert_eq!(codes, ["W0201", "W0201"]);
+                assert_eq!(outside_codes, ["W0201"]);
+                assert!(shown.is_empty(), "{shown:?}");
+            }
+            Trust::Untrusted => {
+                // `buyer` is beside the schema; `customer` leads outside: not followed.
+                assert_eq!(codes, ["W0201"]);
+                assert!(outside_codes.is_empty());
+                assert_eq!(shown.len(), 2, "{shown:?}");
+                assert!(shown.iter().any(|m| m.contains("common.json not followed")));
+                assert!(
+                    shown.iter().any(|m| m.contains("outside the folder")),
+                    "{shown:?}"
+                );
+            }
+        }
+        client.shutdown();
+    }
+}
+
+/// `exit` before `shutdown` ends the server with an error (0.39 #50).
+#[test]
+fn exit_before_shutdown_ends_the_server_with_an_error() {
+    let (mut client, _) = Client::start(None, json!({}), Value::Null);
+    client.notify("exit", Value::Null);
+    let error = client.server.take().unwrap().join().unwrap().unwrap_err();
+    assert!(error.is::<jlens_lsp::ExitBeforeShutdown>(), "{error}");
+}
+
+/// Windows folders added and removed in another case are the same folders (0.39 #50).
+#[cfg(windows)]
+#[test]
+fn workspace_folders_are_compared_whatever_their_case() {
+    let first = Folder::new("folders-case-first");
+    let second = Folder::new("Folders-Case-Second");
+    second.write("order.json", &order_schema());
+    second.write("jlens.json", r#"{"*.jsonata": {"schema": "order.json"}}"#);
+    let (mut client, _) = Client::start(Some(&first.0), json!({}), Value::Null);
+    let rule = second.uri("rule.jsonata");
+    client.open(&rule, "customer.Login");
+    client.diagnostics(&rule);
+    let lower = PathBuf::from(second.0.to_string_lossy().to_lowercase());
+    for added in [&second.0, &lower] {
+        let folder = json!([{"uri": uri(added), "name": "second"}]);
+        client.notify(
+            "workspace/didChangeWorkspaceFolders",
+            json!({"event": {"added": folder, "removed": []}}),
+        );
+        let codes: Vec<String> = client.diagnostics(&rule).into_iter().map(|d| d.0).collect();
+        assert_eq!(codes, ["W0201"]);
+    }
+    let folder = json!([{"uri": uri(&lower), "name": "second"}]);
+    client.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({"event": {"added": [], "removed": folder}}),
+    );
+    assert!(client.diagnostics(&rule).is_empty(), "the folder is gone");
     client.shutdown();
 }

@@ -3,14 +3,14 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jlens_schema::{CompletionKind, LanguageService};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders, DidCloseTextDocument,
-    DidOpenTextDocument, DidSaveTextDocument, LogMessage, Notification as _, PublishDiagnostics,
-    ShowMessage,
+    DidOpenTextDocument, DidSaveTextDocument, Exit, LogMessage, Notification as _,
+    PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
     Completion, HoverRequest, RegisterCapability, Request as _, SignatureHelpRequest,
@@ -30,11 +30,24 @@ use lsp_types::{
 };
 use serde_json::Value;
 
-use crate::config::{self, Entry};
+use crate::config::{self, Entry, Trust};
 use crate::text::{Encoding, LineIndex, apply_changes};
 
 /// The error type of the server.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The error [`run`] ends with when the client sends `exit` before `shutdown`; the protocol asks
+/// the server's process to exit with code 1 then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitBeforeShutdown;
+
+impl std::fmt::Display for ExitBeforeShutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client asked the server to exit before shutting it down")
+    }
+}
+
+impl std::error::Error for ExitBeforeShutdown {}
 
 struct Document {
     text: String,
@@ -62,6 +75,7 @@ struct Server<'c> {
     documents: HashMap<Uri, Document>,
     services: HashMap<Source, LanguageService>,
     next_request: i32,
+    trust: Trust,
 }
 
 /// Runs the server on `connection` until the client asks it to exit: answers `initialize`, then
@@ -70,7 +84,17 @@ struct Server<'c> {
 /// A request that panics is answered with an `InternalError`, and a notification that panics is
 /// logged: the server keeps running. The panic is printed to the standard error, which clients
 /// show in their log.
+///
+/// An `exit` notification before the `shutdown` request ends the server with
+/// [`ExitBeforeShutdown`].
 pub fn run(connection: &Connection) -> Result<(), Error> {
+    run_with(connection, Trust::Trusted)
+}
+
+/// Runs the server as [`run`] does, reading the schemas of the configurations as `trust`
+/// allows: when [`Trust::Untrusted`], only from files inside the workspace folder whose
+/// configuration names them, for a workspace the editor does not trust.
+pub fn run_with(connection: &Connection, trust: Trust) -> Result<(), Error> {
     let (id, params) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
     let encoding = negotiate_encoding(&params);
@@ -94,6 +118,7 @@ pub fn run(connection: &Connection) -> Result<(), Error> {
         documents: HashMap::new(),
         services: HashMap::new(),
         next_request: 0,
+        trust,
     };
     if let Some(options) = params
         .initialization_options
@@ -134,6 +159,9 @@ pub fn run(connection: &Connection) -> Result<(), Error> {
                 connection.sender.send(response.into())?;
             }
             Message::Notification(notification) => {
+                if notification.method == Exit::METHOD {
+                    return Err(ExitBeforeShutdown.into());
+                }
                 let method = notification.method.clone();
                 match catch_unwind(AssertUnwindSafe(|| server.notification(notification))) {
                     Ok(result) => result?,
@@ -232,6 +260,12 @@ fn path_of(uri: &Uri) -> Option<PathBuf> {
     crate::uri::path_of(uri.as_str())
 }
 
+/// Whether two folders are one: on Windows, whatever the case of their names.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    config::relative_to(a, b).is_some_and(|rest| rest.as_os_str().is_empty())
+        && config::relative_to(b, a).is_some()
+}
+
 impl Server<'_> {
     fn send_notification<N: lsp_types::notification::Notification>(
         &self,
@@ -310,8 +344,8 @@ impl Server<'_> {
         });
         if !self.services.contains_key(&source) {
             let made = match source {
-                Source::Init(i) => self.init[i].service(),
-                Source::Folder(f, i) => self.folders[f].1[i].service(),
+                Source::Init(i) => self.init[i].service_with(self.trust),
+                Source::Folder(f, i) => self.folders[f].1[i].service_with(self.trust),
                 Source::Default => config::Made {
                     service: LanguageService::new(None),
                     problems: Vec::new(),
@@ -458,9 +492,14 @@ impl Server<'_> {
                 let removed: Vec<PathBuf> = (params.event.removed.iter())
                     .filter_map(|f| path_of(&f.uri))
                     .collect();
-                self.folders.retain(|(root, _)| !removed.contains(root));
+                self.folders
+                    .retain(|(root, _)| !removed.iter().any(|r| same_folder(r, root)));
                 for path in params.event.added.iter().filter_map(|f| path_of(&f.uri)) {
-                    if !self.folders.iter().any(|(root, _)| *root == path) {
+                    if !self
+                        .folders
+                        .iter()
+                        .any(|(root, _)| same_folder(root, &path))
+                    {
                         self.folders.push((path, Vec::new()));
                     }
                 }
@@ -541,6 +580,11 @@ impl Server<'_> {
         let index = LineIndex::new(&text, encoding);
         let completions = service.complete(&text, index.offset(position));
         let range = index.range(completions.range);
+        // The quote the replaced text opens with, if any.
+        let opening = text[completions.range.start..]
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"'));
         let items = completions
             .items
             .into_iter()
@@ -548,7 +592,14 @@ impl Server<'_> {
             .map(|(rank, item)| CompletionItem {
                 // VS Code filters the items on the text of the range they replace, which may
                 // start with a backquote or a quote that the label has not.
-                filter_text: (item.insert_text != item.label).then(|| item.insert_text.clone()),
+                // A string completed in `'` may be inserted in `"` (`'it` gives `"it's"`): the
+                // filter text opens with the quote typed.
+                filter_text: match (opening, item.insert_text.chars().next()) {
+                    (Some(typed), Some(quote @ ('\'' | '"'))) if typed != quote => {
+                        Some(format!("{typed}{}", &item.insert_text[1..]))
+                    }
+                    _ => (item.insert_text != item.label).then(|| item.insert_text.clone()),
+                },
                 label: item.label,
                 kind: Some(match item.kind {
                     CompletionKind::Field => CompletionItemKind::FIELD,

@@ -564,6 +564,11 @@ fn check_config() {
         "check_config_missing",
         &["check", "--config", "missing.json", "a"]
     );
+    // Read as `jlens.json` is: a folder, a device or a pipe is refused (0.39 #50).
+    snapshot!(
+        "check_config_not_a_file",
+        &["check", "--config", "fixtures", "a"]
+    );
 }
 
 #[test]
@@ -733,9 +738,16 @@ fn reads() {
     );
 }
 
-/// `jlens lsp` speaks the protocol on standard input and output, and exits when asked to.
+/// `jlens lsp` speaks the protocol on standard input and output, and exits when asked to; also
+/// with `--untrusted` (0.39 #50).
 #[test]
 fn lsp_runs_a_language_server_session() {
+    for args in [&["lsp"][..], &["lsp", "--untrusted"]] {
+        lsp_session(args);
+    }
+}
+
+fn lsp_session(args: &[&str]) {
     let frame = |message: &str| format!("Content-Length: {}\r\n\r\n{message}", message.len());
     let session = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
@@ -748,7 +760,7 @@ fn lsp_runs_a_language_server_session() {
     .concat();
     let out = Command::cargo_bin("jlens")
         .unwrap()
-        .arg("lsp")
+        .args(args)
         .write_stdin(session)
         .output()
         .unwrap();
@@ -766,6 +778,26 @@ fn lsp_runs_a_language_server_session() {
         stdout.contains(r#""code":"S0203""#),
         "diagnostics: {stdout}"
     );
+}
+
+/// `exit` before `shutdown` ends `jlens lsp` with exit code 1, as the protocol asks (0.39 #50).
+#[test]
+fn lsp_exit_before_shutdown_exits_with_1() {
+    let frame = |message: &str| format!("Content-Length: {}\r\n\r\n{message}", message.len());
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"exit"}"#,
+    ]
+    .map(frame)
+    .concat();
+    let out = Command::cargo_bin("jlens")
+        .unwrap()
+        .arg("lsp")
+        .write_stdin(session)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
 }
 
 /// The standard output of a run that must succeed, with nothing on standard error.

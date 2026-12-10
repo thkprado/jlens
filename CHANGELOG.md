@@ -41,6 +41,12 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `jlens lsp --untrusted` reads schemas only from files inside the workspace folder whose
+  configuration names them, symbolic links resolved: `..` may still lead to a file in the
+  folder, not out of it. The VS Code extension passes it in a workspace that VS Code does not
+  trust, and restarts the server when the workspace is trusted. `jlens_lsp::run_with` and
+  `run_stdio_with` take the `jlens_lsp::config::Trust`, as do `Entry::service_with`,
+  `Entry::declare_with` and their `Settings` counterparts.
 - jlens follows jsonata-js 2.3.2, which gives the results jlens already gave for a group-by on
   a call in tail position of a lambda, an order-by after a step that binds a variable, and
   `$spread` of a function (2.3.1), and makes `$pad`, `$length` and `$substring` use memory in
@@ -298,6 +304,21 @@ All notable changes are recorded here. The format follows
   `W0213`). Completion no longer offers the slots of `%` (`$!0`, which does not parse), and
   hover on a field whose open object gives it a kept `$ref` shows the definition's type and
   description.
+- The language server's paths and protocol (0.39 #50). A `jlens.json`'s `schema` was joined to
+  its folder as given, so an absolute path or a Windows share (`\\host\share\s.json`) was
+  read, and on Windows the server opened an SMB connection: a `schema` must now be a relative
+  path, and one with a root, a drive, a share or a device is reported and not read (`jlens
+  check` too). A `$ref` written as an absolute path to a file (`/etc/common.json`,
+  `file:///etc/common.json`) is not followed (`SchemaLoader::load_asking` asks for its document
+  without a relative path), nor is one that leads to another drive. The documents one schema
+  reads hold at most 64 MiB in all (`jlens_lsp::config::MAX_LOAD_BYTES`), where 256 of 32 MiB
+  could be read. `jlens check --config FILE` reads `FILE` as `jlens.json` is read, a regular
+  file of at most 32 MiB. `exit` before `shutdown` now ends the server with exit code 1, as the
+  protocol asks, where it kept running (`jlens_lsp::run` returns
+  `jlens_lsp::ExitBeforeShutdown`); workspace folders added and removed are compared
+  whatever their case on Windows; a path rooted on no drive (`\work`) has no `file:` URI on
+  Windows; and completing `'it` no longer hides `"it's"` in VS Code, which filtered the item on
+  a quote the text did not have.
 
 ### Step counts
 
