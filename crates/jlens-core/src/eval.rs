@@ -2217,16 +2217,53 @@ impl<'a> Evaluator<'_, 'a> {
             }
             _ => {}
         }
-        // A long value is joined to the text before it as `&` joins it, without a copy, and the
-        // short parts since are copied into `out`: copied whole, a template that doubled a string
-        // 25 times made 1.5 s of copies within 300 steps (0.39 #41). What is copied, short
-        // values and the template's own text, is counted before the text is made.
-        let mut joined: Option<Text> = None;
+        // The parts are copied into one text until a long value, which is joined to it as `&`
+        // joins it, without a copy: copied whole, a template that doubled a string 25 times made
+        // 1.5 s of copies within 300 steps (0.39 #41). What is copied, short values and the
+        // template's own text, is counted before the text is made.
         let mut out = String::new();
-        let mut copied = 0;
-        for part in parts {
+        for (i, part) in parts.iter().enumerate() {
             let at = |e: Error| e.at(expr.span, expr.position);
-            let before = joined.as_ref().map_or(0, Text::len) + out.len();
+            match part {
+                TemplatePart::Text(text) => {
+                    self.check_joined(out.len(), text.len()).map_err(at)?;
+                    out.push_str(text);
+                }
+                TemplatePart::Expr { .. } => {
+                    let value = self.template_part(part, input, env)?;
+                    self.check_joined(out.len(), value.len()).map_err(at)?;
+                    if value.len() >= crate::text::JOIN_MIN {
+                        return self.template_joined(expr, out, value, &parts[i + 1..], input, env);
+                    }
+                    // Short, so never a joined string, whose text reading would make.
+                    out.push_str(&value);
+                }
+            }
+        }
+        self.visit_bytes(out.len())?;
+        Ok(Value::string(out))
+    }
+
+    /// The rest of a template string once a part's value is long: `out`, the text before, and
+    /// `value` joined, then the `rest` of the parts, each long value joined and the short parts
+    /// between copied (0.39 #41). Out of line, as `&`'s joining is out of the common path.
+    #[cold]
+    #[inline(never)]
+    fn template_joined(
+        &mut self,
+        expr: &Node,
+        out: String,
+        value: Text,
+        rest: &[TemplatePart],
+        input: &Value<'a>,
+        env: &Env<'a>,
+    ) -> Result<Value<'a>> {
+        let mut copied = out.len();
+        let mut joined = Text::join(Text::from(out), value);
+        let mut out = String::new();
+        for part in rest {
+            let at = |e: Error| e.at(expr.span, expr.position);
+            let before = joined.len() + out.len();
             match part {
                 TemplatePart::Text(text) => {
                     self.check_joined(before, text.len()).map_err(at)?;
@@ -2237,13 +2274,11 @@ impl<'a> Evaluator<'_, 'a> {
                     let value = self.template_part(part, input, env)?;
                     self.check_joined(before, value.len()).map_err(at)?;
                     if value.len() >= crate::text::JOIN_MIN {
-                        let mut text = joined.take().unwrap_or_default();
                         if !out.is_empty() {
-                            text = Text::join(text, Text::from(std::mem::take(&mut out)));
+                            joined = Text::join(joined, Text::from(std::mem::take(&mut out)));
                         }
-                        joined = Some(Text::join(text, value));
+                        joined = Text::join(joined, value);
                     } else {
-                        // Short, so never a joined string, whose text reading would make.
                         copied += value.len();
                         out.push_str(&value);
                     }
@@ -2251,9 +2286,6 @@ impl<'a> Evaluator<'_, 'a> {
             }
         }
         self.visit_bytes(copied)?;
-        let Some(mut joined) = joined else {
-            return Ok(Value::string(out));
-        };
         if !out.is_empty() {
             joined = Text::join(joined, Text::from(out));
         }
