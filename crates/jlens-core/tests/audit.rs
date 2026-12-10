@@ -125,6 +125,21 @@ fn capture_limits_bound_the_audit() {
     let tree = audit("o", &input, options);
     let output = tree.root.unwrap().output.unwrap();
     assert_eq!(output, json!({"short": 1, "abcdefghij…": 2}));
+    // The count of fields left out never takes the place of a field kept with the key `…`,
+    // which a `max_string` of 0 makes of every key.
+    let input = json!({"o": {"…": 1, "b": 2, "c": 3, "d": 4}});
+    let output = audit("o", &input, options).root.unwrap().output.unwrap();
+    assert_eq!(output, json!({"…": 1, "b": 2, "c": 3}));
+    let input = json!({"o": {"a": 1, "b": 2, "c": 3, "d": 4}});
+    let zero = AuditOptions {
+        limits: CaptureLimits {
+            max_string: 0,
+            ..options.limits
+        },
+        ..options
+    };
+    let output = audit("o", &input, zero).root.unwrap().output.unwrap();
+    assert_eq!(output, json!({"…": 1}));
 }
 
 /// The nodes reached from the root, and the items their filters tested.

@@ -576,7 +576,8 @@ mod deep {
 }
 
 /// Captures a value as JSON within `limits`. Truncated arrays end with a `"… N more"` string,
-/// truncated objects with a `"…": "N more"` field, and strings with `…`.
+/// truncated objects with a `"…": "N more"` field unless a field kept has the key `…`, and
+/// strings and keys with `…`.
 pub(crate) fn capture(v: &Value<'_>, limits: &CaptureLimits, depth: usize) -> Option<JsonValue> {
     Some(match v {
         Value::Undefined => return None,
@@ -618,10 +619,10 @@ pub(crate) fn capture(v: &Value<'_>, limits: &CaptureLimits, depth: usize) -> Op
                 }
             }
             if o.len() > limits.max_items {
-                map.insert(
-                    "…".into(),
-                    JsonValue::String(format!("{} more", o.len() - limits.max_items)),
-                );
+                // After the fields, never in place of one: a key `…`, or every key cut at a
+                // `max_string` of 0, took the place of the count and lost its value (0.39 #43).
+                map.entry("…")
+                    .or_insert_with(|| format!("{} more", o.len() - limits.max_items).into());
             }
             JsonValue::Object(map)
         }

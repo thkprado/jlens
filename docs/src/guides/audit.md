@@ -115,7 +115,7 @@ Audits of large documents stay bounded. `CaptureLimits` sets:
 
 | Limit | Default | Effect |
 |---|---|---|
-| `max_items` | 10 | Items (or object fields) kept per captured value; the rest becomes `"… N more"` |
+| `max_items` | 10 | Items (or object fields) kept per captured value; the rest becomes `"… N more"` (a field `"…": "N more"`, unless a field kept has the key `…`) |
 | `max_string` | 200 | Characters kept per string and per object key; longer ones end with `…` |
 | `max_depth` | 4 | Nesting depth kept in captured values |
 | `max_rejected` | 5 | Rejected items kept per filter |

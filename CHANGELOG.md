@@ -217,7 +217,9 @@ All notable changes are recorded here. The format follows
   of 256 bytes took 16.9 s audited in full, 14 ms unaudited, and take 130 ms. A joined string
   keeps the first characters an audit read from it, which the next one reads. Object keys in
   captured values are cut at `max_string` characters as strings are, where they were kept
-  whole; of two keys cut alike, the first stays.
+  whole; of two keys cut alike, the first stays. The `"…": "N more"` field of an object cut at
+  `max_items` no longer replaces a field kept with the key `…` (as every key is at a
+  `max_string` of 0): the count is left out.
 
 ### Step counts
 
