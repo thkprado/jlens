@@ -2447,9 +2447,9 @@ pub(crate) fn round15(n: f64) -> f64 {
 
 /// Compares strings like JavaScript's `<`, by UTF-16 code units.
 ///
-/// The bytes both start with are skipped first, compared a block at a time: those code units are
-/// equal. Unit by unit, two strings of 4 MiB that differ at the end took 5 ms to compare, and
-/// take 0.16 ms on the Ryzen; short strings take no longer (0.39 #41).
+/// The bytes both start with are skipped, a block at a time, and the first characters that
+/// differ decide. Unit by unit, two strings of 4 MiB that differ at the end took 5 ms to compare,
+/// and take 0.16 ms on the Ryzen; two short codes 7.3 ns, and 5.0 (0.39 #41).
 pub(crate) fn js_string_cmp(a: &str, b: &str) -> Ordering {
     let (x, y) = (a.as_bytes(), b.as_bytes());
     let shorter = x.len().min(y.len());
@@ -2460,11 +2460,29 @@ pub(crate) fn js_string_cmp(a: &str, b: &str) -> Ordering {
     while same < shorter && x[same] == y[same] {
         same += 1;
     }
-    // Back to the start of the character the strings differ in: before, both are the same text.
+    if same == shorter {
+        return x.len().cmp(&y.len());
+    }
+    if x[same] < 0x80 && y[same] < 0x80 {
+        return x[same].cmp(&y[same]);
+    }
+    // Back to the start of the characters that differ: both strings are the same text before.
     while !a.is_char_boundary(same) {
         same -= 1;
     }
-    a[same..].encode_utf16().cmp(b[same..].encode_utf16())
+    let first = |s: &str| s[same..].chars().next().map_or(0, utf16_order);
+    first(a).cmp(&first(b))
+}
+
+/// A character's place in the order of its first UTF-16 code unit: those from U+E000 to U+FFFF
+/// come after the characters past U+FFFF, whose first unit is a surrogate from U+D800.
+#[inline]
+fn utf16_order(c: char) -> u32 {
+    match c as u32 {
+        c @ ..0xD800 => c,
+        c @ 0x1_0000.. => c - 0x1_0000 + 0xD800,
+        c => c + 0x10_0000,
+    }
 }
 
 /// Writes `s` as a JSON string literal with `JSON.stringify` escaping.
@@ -2997,6 +3015,10 @@ mod tests {
             ("x\u{ff61}", "x\u{1f600}"),
             ("\u{1f600}", "\u{1f601}"),
             ("\u{7ff}", "\u{800}"),
+            ("\u{d7ff}", "\u{10000}"),
+            ("\u{e000}", "\u{10000}"),
+            ("\u{ffff}", "\u{10ffff}"),
+            ("\u{e9}a", "a\u{e9}"),
         ] {
             for prefix in ["", "q", long.as_str()] {
                 let (a, b) = (format!("{prefix}{a}"), format!("{prefix}{b}"));

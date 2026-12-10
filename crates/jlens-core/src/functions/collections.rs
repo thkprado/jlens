@@ -384,19 +384,17 @@ pub(super) fn sort<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
         // timeout of 20 ms in fewer visits than a step (0.39 #41).
         let mut visits = ev.visits();
         merge_sort(items.items().clone(), &mut |x, y| {
+            visits.visit()?;
             Ok(match (x, y) {
-                (Value::Number(x), Value::Number(y)) => {
-                    visits.visit()?;
-                    x > y
-                }
+                (Value::Number(x), Value::Number(y)) => x > y,
                 (Value::String(x), Value::String(y)) => {
-                    visits.add(1 + x.len().min(y.len()) / BYTES_PER_VISIT)?;
+                    let shorter = x.len().min(y.len());
+                    if shorter >= BYTES_PER_VISIT {
+                        visits.add(shorter / BYTES_PER_VISIT)?;
+                    }
                     value::js_string_cmp(x, y).is_gt()
                 }
-                _ => {
-                    visits.visit()?;
-                    false
-                }
+                _ => false,
             })
         })?
     } else {

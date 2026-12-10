@@ -2218,39 +2218,42 @@ impl<'a> Evaluator<'_, 'a> {
             _ => {}
         }
         // A long value is joined to the text before it as `&` joins it, without a copy, and the
-        // short parts since are copied into `out`, each byte counted: copied whole, a template
-        // that doubled a string 25 times made 1.5 s of copies within 300 steps (0.39 #41).
-        let mut joined = Text::default();
+        // short parts since are copied into `out`: copied whole, a template that doubled a string
+        // 25 times made 1.5 s of copies within 300 steps (0.39 #41). What is copied, short
+        // values and the template's own text, is counted before the text is made.
+        let mut joined: Option<Text> = None;
         let mut out = String::new();
+        let mut copied = 0;
         for part in parts {
             let at = |e: Error| e.at(expr.span, expr.position);
+            let before = joined.as_ref().map_or(0, Text::len) + out.len();
             match part {
                 TemplatePart::Text(text) => {
-                    self.check_joined(joined.len() + out.len(), text.len())
-                        .map_err(at)?;
-                    self.visit_bytes(text.len())?;
+                    self.check_joined(before, text.len()).map_err(at)?;
+                    copied += text.len();
                     out.push_str(text);
                 }
                 TemplatePart::Expr { .. } => {
                     let value = self.template_part(part, input, env)?;
-                    self.check_joined(joined.len() + out.len(), value.len())
-                        .map_err(at)?;
+                    self.check_joined(before, value.len()).map_err(at)?;
                     if value.len() >= crate::text::JOIN_MIN {
+                        let mut text = joined.take().unwrap_or_default();
                         if !out.is_empty() {
-                            joined = Text::join(joined, Text::from(std::mem::take(&mut out)));
+                            text = Text::join(text, Text::from(std::mem::take(&mut out)));
                         }
-                        joined = Text::join(joined, value);
+                        joined = Some(Text::join(text, value));
                     } else {
                         // Short, so never a joined string, whose text reading would make.
-                        self.visit_bytes(value.len())?;
+                        copied += value.len();
                         out.push_str(&value);
                     }
                 }
             }
         }
-        if joined.is_empty() {
+        self.visit_bytes(copied)?;
+        let Some(mut joined) = joined else {
             return Ok(Value::string(out));
-        }
+        };
         if !out.is_empty() {
             joined = Text::join(joined, Text::from(out));
         }
