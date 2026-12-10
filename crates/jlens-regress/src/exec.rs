@@ -50,7 +50,13 @@ impl<Producer: MatchProducer> Matches<Producer> {
 impl<Producer: MatchProducer> Iterator for Matches<Producer> {
     type Item = Match;
     fn next(&mut self) -> Option<Self::Item> {
-        let pos = self.position?;
+        // jlens-regress: taken, so that once a search finds nothing the next call returns
+        // `None` at once: a match sets the position it leaves, and the search was repeated
+        // (in debug, after the stack's limit, it panicked on the groups it left set).
+        let pos = self.position.take()?;
         self.mp.next_match(pos, &mut self.position)
     }
 }
+
+// jlens-regress: `next` returns `None` for good once it has.
+impl<Producer: MatchProducer> core::iter::FusedIterator for Matches<Producer> {}

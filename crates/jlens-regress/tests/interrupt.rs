@@ -406,6 +406,80 @@ fn a_searcher_sets_the_stack_limit() {
     assert_eq!(found.range(), 0..text.len());
 }
 
+#[test]
+fn nested_lookarounds_share_the_stack_limit() {
+    // Each loop alone stays under the limit over the text. Here the first walks it forwards,
+    // the lookbehind's back to the start, and the lookahead's forwards again, all three
+    // stacks live at once: together they pass the limit.
+    let text = "a".repeat(300);
+    let alone = Regex::new(r"(?:a|b)*c").unwrap();
+    let mut searcher = alone.searcher(&text).max_backtrack_stack(1000);
+    assert!(
+        searcher
+            .find_from(0, regress::NoInterrupt)
+            .unwrap()
+            .is_none()
+    );
+    let nested = Regex::new(r"(?:a|b)*(?<=(?=(?:a|b)*c)(?:a|b)*)").unwrap();
+    for interrupt in [false, true] {
+        let mut searcher = nested.searcher(&text).max_backtrack_stack(1000);
+        let result = if interrupt {
+            searcher.find_from(0, || false)
+        } else {
+            searcher.find_from(0, regress::NoInterrupt)
+        };
+        assert_eq!(result.unwrap_err(), Interrupted, "interrupt: {interrupt}");
+    }
+    // Within the limit, the lookarounds on the match's stack match as on stacks of their own.
+    let nested = Regex::new(r"^(?:a|b)*(?<=^(?=(a|b)*$)(?:a|b)*)(?<!(?=(b))a)$").unwrap();
+    let text = "ab".repeat(20);
+    let found = nested.find(&text).unwrap();
+    assert_eq!(found.range(), 0..40);
+    assert_eq!(found.group(1), Some(39..40));
+    assert_eq!(found.group(2), None);
+}
+
+#[test]
+fn a_lookaround_past_the_limit_stops_the_match_without_an_interrupt() {
+    // The negative lookahead passes the limit at once; the match after it backtracks
+    // exponentially over the a's, and took minutes when the lookaround's failure let it run.
+    let re = Regex::new(r"^(?!(?:a|b)*c)(?:a+)+!$").unwrap();
+    let text = format!("{}{}", "a".repeat(40), "b".repeat(50));
+    let start = std::time::Instant::now();
+    let mut searcher = re.searcher(&text).max_backtrack_stack(150);
+    assert_eq!(
+        searcher.find_from(0, regress::NoInterrupt).unwrap_err(),
+        Interrupted
+    );
+    // A negative lookbehind over the a's passes it after each split of them.
+    let re = Regex::new(r"^(?:a+)+(?<!c(?:a|b)*)!").unwrap();
+    let mut searcher = re.searcher(&text).max_backtrack_stack(60);
+    assert_eq!(
+        searcher.find_from(0, regress::NoInterrupt).unwrap_err(),
+        Interrupted
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn matches_end_for_good() {
+    // The loop passes the stack's limit with the group set: a second call searched again, and
+    // in debug panicked on the group.
+    let re = Regex::new(r"(a)(){100000000}").unwrap();
+    let mut matches = re.find_iter("a");
+    assert!(matches.next().is_none());
+    assert!(matches.next().is_none());
+    let mut matches = re.find_iter("a");
+    assert_eq!(matches.by_ref().count(), 0);
+    assert!(matches.next().is_none());
+    // A search that ends without a match ends too.
+    let re = Regex::new("b").unwrap();
+    let mut matches = re.find_iter("ab");
+    assert_eq!(matches.next().unwrap().range(), 1..2);
+    assert!(matches.next().is_none());
+    assert!(matches.next().is_none());
+}
+
 /// The interruptible searches of UTF-16 and UCS-2 text.
 #[cfg(feature = "utf16")]
 mod utf16 {

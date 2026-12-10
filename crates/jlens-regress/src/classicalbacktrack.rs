@@ -136,18 +136,16 @@ struct State<Position: PositionType> {
 }
 
 /// jlens-regress: storage the lookarounds reuse instead of allocating it each time: the groups
-/// they save, on a stack, and backtrack stacks that hold only `Exhausted`.
+/// they save, on a stack.
 #[derive(Debug)]
 struct Lookarounds<Input: InputIndexer> {
     saved_groups: Vec<GroupData<Input::Position>>,
-    spare_bts: Vec<Vec<BacktrackInsn<Input>>>,
 }
 
 impl<Input: InputIndexer> Default for Lookarounds<Input> {
     fn default() -> Self {
         Self {
             saved_groups: Vec::new(),
-            spare_bts: Vec::new(),
         }
     }
 }
@@ -169,6 +167,11 @@ pub(crate) struct MatchAttempter<'a, Input: InputIndexer, I: Interrupt = NoInter
     /// `MAX_BACKTRACK_STACK` unless a `Searcher` sets another. In memory, as only an iteration
     /// reads it.
     max_stack: usize,
+    /// jlens-regress: the length of the backtrack stack when it holds only the current attempt's
+    /// `Exhausted`: 1, or above the stack of the attempt a lookaround runs in. A lookaround runs
+    /// on the same stack, so the limit counts every entry live, and the stack's storage is
+    /// the only one.
+    bts_floor: usize,
     // jlens-regress: behind a pointer: as fields of their own, they changed the code of the
     // main loop, which searches without a lookaround run.
     lookarounds: Option<Box<Lookarounds<Input>>>,
@@ -197,6 +200,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             poll: Poll::new(interrupt),
             loop_depth: 1,
             max_stack: MAX_BACKTRACK_STACK,
+            bts_floor: 1,
             lookarounds: None,
         }
     }
@@ -733,37 +737,38 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                 return false;
             }
         }
-        // jlens-regress: the groups go on `saved_groups` and the lookaround runs on a spare
-        // backtrack stack, both reused by the next lookaround; nested ones take theirs above.
+        // jlens-regress: the groups go on `saved_groups`, reused by the next lookaround; nested
+        // ones save theirs above.
         let store = self.lookarounds.get_or_insert_with(Default::default);
         let base = store.saved_groups.len();
         store
             .saved_groups
             .extend_from_slice(self.s.groups.iat(range.clone()));
 
-        // Start with an "empty" backtrack stack.
-        let mut saved_bts = store
-            .spare_bts
-            .pop()
-            .unwrap_or_else(|| vec![BacktrackInsn::Exhausted]);
-        core::mem::swap(&mut self.bts, &mut saved_bts);
+        // Start with an "empty" backtrack stack. jlens-regress: the lookaround's is the top of
+        // ours, above an `Exhausted` of its own, so that the stack's limit counts the entries of
+        // every attempt live, and nested lookarounds hold no stack apart (upstream gives each
+        // a new one).
+        let sentinel = self.bts.len();
+        self.bts.push(BacktrackInsn::Exhausted);
+        let floor = core::mem::replace(&mut self.bts_floor, sentinel + 1);
 
         // Enter into the lookaround's instruction stream. jlens-regress: its loops count the
-        // growth of its own stack.
+        // growth of the stack above its floor.
         let loop_depth = self.loop_depth;
         let matched = self.try_at_pos(*input, ip, pos, Dir::new()).is_some();
         if I::ENABLED {
             self.loop_depth = loop_depth;
         }
 
-        // Put back our bts. The lookaround's holds only `Exhausted` again, as every attempt
-        // leaves it.
-        core::mem::swap(&mut self.bts, &mut saved_bts);
+        // Put back our bts. The lookaround's attempt left only its `Exhausted`, which goes, or,
+        // interrupted or past the stack's limit, nothing above the match's first entry.
+        self.bts_floor = floor;
+        self.bts.truncate(sentinel);
         let store = match self.lookarounds.as_deref_mut() {
             Some(store) => store,
             None => rs_unreachable!("The lookaround's storage was allocated above"),
         };
-        store.spare_bts.push(saved_bts);
 
         // If we are a positive lookahead that successfully matched, retain the
         // capture groups (but we need to set up backtracking). Otherwise restore
@@ -978,8 +983,9 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             return self.attempt(inp, ip, pos, dir, &mut 0);
         }
         let mut countdown = self.poll.countdown;
-        // Each attempt starts on a stack that holds only `Exhausted`.
-        self.loop_depth = 1;
+        // Each attempt starts on a stack that holds only `Exhausted` (above the floor of a
+        // lookaround's).
+        self.loop_depth = self.bts_floor;
         let result = self.attempt(inp, ip, pos, dir, &mut countdown);
         self.poll.countdown = countdown;
         result
@@ -996,7 +1002,7 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         countdown: &mut u32,
     ) -> Option<Input::Position> {
         debug_assert!(
-            self.bts.len() == 1,
+            self.bts.len() == self.bts_floor,
             "Should be only initial exhausted backtrack insn"
         );
         // TODO: we are inconsistent about passing Input by reference or value.
@@ -1275,10 +1281,12 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         );
                         if I::ENABLED {
                             *countdown = self.poll.countdown;
-                            if self.poll.interrupted {
-                                self.bts.truncate(1);
-                                return None;
-                            }
+                        }
+                        // jlens-regress: an interrupt, or the stack's limit, interrupt or not,
+                        // stopped the lookaround: the match stops too.
+                        if self.poll.interrupted {
+                            self.bts.truncate(1);
+                            return None;
                         }
                         if matched {
                             ip = continuation as IP;
@@ -1309,10 +1317,11 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         );
                         if I::ENABLED {
                             *countdown = self.poll.countdown;
-                            if self.poll.interrupted {
-                                self.bts.truncate(1);
-                                return None;
-                            }
+                        }
+                        // jlens-regress: as after a lookahead.
+                        if self.poll.interrupted {
+                            self.bts.truncate(1);
+                            return None;
                         }
                         if matched {
                             ip = continuation as IP;
@@ -1403,8 +1412,9 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                     }
 
                     Insn::Goal => {
-                        // Keep all but the initial give-up bts.
-                        self.bts.truncate(1);
+                        // Keep all but the initial give-up bts. jlens-regress: and those below a
+                        // lookaround's.
+                        self.bts.truncate(self.bts_floor);
                         return Some(pos);
                     }
 
@@ -1424,7 +1434,10 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                 continue 'nextinsn;
             } else {
                 // We have exhausted the backtracking stack.
-                debug_assert!(self.bts.len() == 1, "Should have exhausted backtrack stack");
+                debug_assert!(
+                    self.bts.len() == self.bts_floor,
+                    "Should have exhausted backtrack stack"
+                );
                 return None;
             }
         }
@@ -1472,6 +1485,7 @@ impl<'r, 't, I: Interrupt> BacktrackExecutor<'r, Utf8Input<'t>, I> {
                 poll: Poll::new(interrupt),
                 loop_depth: 1,
                 max_stack: MAX_BACKTRACK_STACK,
+                bts_floor: 1,
                 lookarounds: storage.lookarounds,
             },
         }

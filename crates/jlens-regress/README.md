@@ -99,8 +99,8 @@ build time, and `benches/engine.mjs` times the same in V8. How to run it so that
 numbers can be compared, and the numbers, are on jlens's
 [performance page](https://github.com/thkprado/jlens/blob/main/docs/src/architecture/performance.md#the-regular-expression-engine).
 
-A lookaround no longer allocates: the matcher keeps the backtracking stacks the lookarounds run
-on, and the groups they save, and reuses them from one lookaround to the next. On the
+A lookaround no longer allocates: it runs on the backtrack stack of the match it is in, and the
+matcher keeps the groups the lookarounds save, and reuses them from one lookaround to the next. On the
 benchmark, `\w+(?=,)` and `(?<=the )\w+` take about half the time they took in 0.12.0 on
 Windows, and 5 to 8 % less on Linux, whose allocator is faster.
 
@@ -241,6 +241,16 @@ Found by outside reviews of jlens (0.35.4):
   intervals. The optimizer's passes report what they change, so that another round unrolls a
   loop whose inner loop a pass removed; it runs only then, as a second round for every pattern
   made compiling 40% slower.
+- A lookaround runs on the backtrack stack of the match it is in, above an `Exhausted` of its
+  own, so the stack's limit counts the entries of every attempt live, and nested lookarounds
+  keep no stack apart: each ran on a stack of its own, checked against the limit alone and kept
+  at its largest in the searcher's storage, so up to 255 nested ones held as many times the
+  limit, and ten over 100,000 characters held 682 MiB where one held 165 MiB. A lookaround that
+  passes the limit stops the match without an interrupt too: the match went on, and a
+  catastrophic pattern after the lookaround backtracked for minutes before the search failed.
+- `Matches` (from `find_iter` and the like) is fused: after `None`, `next` returns `None` at
+  once, where it searched again from the same position, and in a debug build panicked on a
+  group the stack's limit had left set. `split` with the `pattern` feature called it twice.
 
 ## Ported from upstream
 

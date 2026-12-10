@@ -18,7 +18,8 @@ use core::fmt;
 /// calls are well under a millisecond apart while their own cost stays negligible.
 pub const INTERRUPT_INTERVAL: u32 = 1024;
 
-/// The most entries the backtrack stack of a match holds, unless a [`Searcher`](crate::Searcher)
+/// The most entries the backtrack stack of a match holds, its lookarounds' included (they run on
+/// the stack of the match they are in), unless a [`Searcher`](crate::Searcher)
 /// sets another limit ([`Searcher::max_backtrack_stack`](crate::Searcher::max_backtrack_stack)):
 /// a match whose stack grows past it fails. The interruptible searches then return [`Interrupted`] without asking their
 /// interrupt, and the others find no match.

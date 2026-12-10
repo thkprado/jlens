@@ -109,7 +109,7 @@ result is written.
 | Length of a built string | `Options::max_string_length` | `U1001` | 256 MiB (in bytes of UTF-8) |
 | Items of a built array | `Options::max_array_length` | `U1001` | 16,777,216 |
 | Size of the result, and of the arguments of a host function | `Options::max_result_size` | `U1001` | 256 MiB (in bytes of compact JSON) |
-| Entries of a regular expression's backtrack stack, checked at each iteration of a loop | `Options::max_backtrack_stack` | `U1001` | 7,864,320 (24 bytes each) |
+| Entries of a regular expression's backtrack stack, its lookarounds' included, checked at each iteration of a loop | `Options::max_backtrack_stack` | `U1001` | 7,864,320 (24 bytes each) |
 
 jsonata-js has no depth limit of its own; it stops when the JavaScript stack overflows. jlens
 needs limits so that it fails with an error instead of crashing the process.

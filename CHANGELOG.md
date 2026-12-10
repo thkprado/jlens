@@ -117,6 +117,13 @@ All notable changes are recorded here. The format follows
   stopped it. The stack has a limit too, with or without limits set: a match that passes about
   eight million entries fails with `U1001`, where `/(){100000000}/` took memory until it ran
   out.
+- The limit on a regular expression's backtrack stack counts its lookarounds' entries with the
+  match's: each lookaround ran on a stack of its own, checked against the limit alone and kept
+  at its largest for the next search of the text, so ten nested lookaheads over 100,000
+  characters held 682 MiB where one held 165 MiB. `jlens-regress` runs a lookaround on the
+  stack of the match it is in; without an interrupt, a lookaround past the limit stops the
+  match, which backtracked on, and `Matches` is fused: a second `next` after `None` searched
+  again, and in a debug build could panic.
 - The evaluator counts the work of its bulk operations as visits, a step for each 1,024, while
   it works (ADR 0018): the items an array constructor or a step copies from an array, the
   tuples a step makes and reads, the items of a group-by, the values of `*`, the index of an
