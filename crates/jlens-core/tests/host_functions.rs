@@ -258,6 +258,27 @@ fn a_partial_application_checks_the_signature() {
     assert_eq!(eval("$tax(?, 0.5)(100)", None, &b), Some(json!(50)));
 }
 
+/// A partial application of a host function keeps the arguments past its arity, as a call
+/// passes them: a `+` parameter takes several, and `$all(?, 2)(1)` gave the function `[1]`
+/// (0.39 #42).
+#[test]
+fn a_partial_application_keeps_every_argument() {
+    let all = HostFunction::with_signature("<n+:a>", |args, _| Ok(Some(json!(args)))).unwrap();
+    let loose = HostFunction::new(1, |args, _| Ok(Some(json!(args))));
+    let b = Bindings::new()
+        .function("all", all)
+        .function("loose", loose);
+    for (source, expected) in [
+        ("$all(?, 2)(1)", json!([1, 2])),
+        ("$all(1, ?)(2)", json!([1, 2])),
+        ("$all(1, ?, 3)(2)", json!([1, 2, 3])),
+        ("$all(?, ?, 3)(1, 2)", json!([1, 2, 3])),
+        ("$loose(?, 2)(1)", json!([1, 2])),
+    ] {
+        assert_eq!(eval(source, None, &b), Some(expected), "{source}");
+    }
+}
+
 #[test]
 fn invalid_signatures_are_rejected() {
     let err = HostFunction::with_signature("<n<s>:n>", |_, _| Ok(None)).unwrap_err();

@@ -1,6 +1,6 @@
 //! Higher-order, array, object and miscellaneous functions.
 
-use super::{Call, arg, boolean, hof_args, merge_sort, text};
+use super::{Call, arg, boolean, hof_args, items_of, merge_sort, text};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
@@ -41,6 +41,7 @@ pub(super) fn map<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'_
         let args = hof_args(&func, item.clone(), Value::Number(i as f64), arr.clone());
         let res = call(ev, &func, args, c)?;
         if !res.is_undefined() {
+            ev.check_array(out.len() + 1)?;
             out.push(res);
         }
     }
@@ -54,9 +55,11 @@ pub(super) fn filter<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
     }
     let func = arg(&a, 1);
     let mut out = Vec::new();
-    for (i, item) in arr.items_or_self().iter().enumerate() {
+    // The items are read where they are, not copied before the first call (0.39 #42).
+    for (i, item) in items_of(&arr).iter().enumerate() {
         let args = hof_args(&func, item.clone(), Value::Number(i as f64), arr.clone());
         if boolean(&call(ev, &func, args, c)?, ev)? == Some(true) {
+            ev.check_array(out.len() + 1)?;
             out.push(item.clone());
         }
     }
@@ -70,7 +73,7 @@ pub(super) fn single<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
     }
     let func = arg(&a, 1);
     let mut found: Option<Value<'a>> = None;
-    for (i, item) in arr.items_or_self().iter().enumerate() {
+    for (i, item) in items_of(&arr).iter().enumerate() {
         let positive = if func.is_undefined() {
             true
         } else {
@@ -102,7 +105,7 @@ pub(super) fn zip<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_
         ev.check_array(length)?;
     }
     let mut visits = Visits::new(&*ev);
-    let mut tuples = Vec::with_capacity(length);
+    let mut tuples = Vec::with_capacity(visits.room(length));
     for i in 0..length {
         visits.add(arrays.len())?;
         tuples.push(Value::array(
@@ -126,7 +129,7 @@ pub(super) fn reduce<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
     if arity < 2 {
         return Err(Error::new("D3050").with("index", 1));
     }
-    let items = sequence.items_or_self();
+    let items = items_of(&sequence);
     let init = arg(&a, 2);
     let (mut result, mut index) = if init.is_undefined() && !items.is_empty() {
         (items[0].clone(), 1)
@@ -151,7 +154,7 @@ pub(super) fn sift<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
     let obj = arg(&a, 0);
     let func = arg(&a, 1);
     let mut out = Map::default();
-    for (key, value) in entries(&obj) {
+    for (key, value) in entries(&obj, &mut ev.visits())? {
         let args = hof_args(
             &func,
             value.clone(),
@@ -169,14 +172,12 @@ pub(super) fn sift<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
     })
 }
 
-fn entries<'a>(v: &Value<'a>) -> Vec<(Rc<str>, Value<'a>)> {
+/// The fields of an object, copied for the calls of a function that may build values, each a
+/// visit counted as it is copied (0.39 #42).
+fn entries<'a>(v: &Value<'a>, visits: &mut Visits<'_>) -> Result<Vec<(Rc<str>, Value<'a>)>> {
     match v {
-        Value::Object(o) => o
-            .borrow()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        _ => Vec::new(),
+        Value::Object(o) => visits.collect(o.borrow().iter().map(|(k, v)| (k.clone(), v.clone()))),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -268,9 +269,11 @@ fn spread_value<'a>(v: &Value<'a>, max: usize, visits: &mut Visits<'_>) -> R<'a>
                         if items.len() + o.borrow().len() > max {
                             return Err(too_long());
                         }
+                        // Each field built into an object is a visit too, counted before
+                        // (0.39 #42).
+                        visits.add(o.borrow().len())?;
                         items.extend(field_objects(o));
-                        // Each field built into an object is a visit too.
-                        return visits.add(o.borrow().len());
+                        return Ok(());
                     }
                     Value::Undefined => {}
                     other => {
@@ -320,10 +323,11 @@ pub(super) fn merge<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<
     for item in arr.items_or_self() {
         visits.visit()?;
         if let Value::Object(o) = &item {
-            visits.add(o.borrow().len())?;
-        }
-        for (k, v) in entries(&item) {
-            out.insert(k, v);
+            let o = o.borrow();
+            visits.add(o.len())?;
+            for (k, v) in o.iter() {
+                out.insert(k.clone(), v.clone());
+            }
         }
     }
     Ok(Value::object(out))
@@ -333,10 +337,11 @@ pub(super) fn each<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
     let obj = arg(&a, 0);
     let func = arg(&a, 1);
     let mut out = Vec::new();
-    for (key, value) in entries(&obj) {
+    for (key, value) in entries(&obj, &mut ev.visits())? {
         let args = hof_args(&func, value, Value::string(key.clone()), obj.clone());
         let res = call(ev, &func, args, c)?;
         if !res.is_undefined() {
+            ev.check_array(out.len() + 1)?;
             out.push(res);
         }
     }
@@ -351,13 +356,12 @@ pub(super) fn reverse<'a>(
     let arr = arg(&a, 0);
     match &arr {
         Value::Undefined => Ok(Value::Undefined),
-        // The items are read, and counted, before the copy is allocated (0.38 #31).
+        // The items are read, and counted, before the copy is allocated (0.38 #31), each a
+        // visit as it is copied (0.39 #42).
         Value::Array(items) if items.items().len() > 1 => {
             ev.check_array(items.items().len())?;
-            Ok(Value::array(
-                items.items().iter().rev().cloned().collect(),
-                0,
-            ))
+            let reversed = ev.visits().collect(items.items().iter().rev().cloned())?;
+            Ok(Value::array(reversed, 0))
         }
         _ => Ok(arr),
     }
@@ -374,7 +378,11 @@ pub(super) fn sort<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
     // The result's size is checked before the items are copied (0.39 #14).
     ev.check_array(items.items().len())?;
     let comparator = arg(&a, 1);
+    // The copy the sort takes counts a visit for each item as it is made, before the first
+    // comparison, and so does the scan for the items' types (0.39 #42).
+    let copy = ev.visits().collect(items.items().iter().cloned())?;
     let sorted = if comparator.is_undefined() {
+        ev.visits().add(items.items().len())?;
         let numbers = arr.is_array_of_numbers()?;
         if !numbers && !arr.is_array_of_strings() {
             return Err(Error::new("D3070").with("index", 1));
@@ -383,7 +391,7 @@ pub(super) fn sort<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
         // strings it may read, counted before: thirty joined strings of 4 MiB took 25 s past a
         // timeout of 20 ms in fewer visits than a step (0.39 #41).
         let mut visits = ev.visits();
-        merge_sort(items.items().clone(), &mut |x, y| {
+        merge_sort(copy, &mut |x, y| {
             visits.visit()?;
             Ok(match (x, y) {
                 (Value::Number(x), Value::Number(y)) => x > y,
@@ -398,7 +406,7 @@ pub(super) fn sort<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
             })
         })?
     } else {
-        merge_sort(items.items().clone(), &mut |x, y| {
+        merge_sort(copy, &mut |x, y| {
             let res = call(ev, &comparator, vec![x.clone(), y.clone()], c)?;
             Ok(js_truthy(&res))
         })?
@@ -431,8 +439,11 @@ pub(super) fn shuffle<'a>(
     }
     ev.check_array(items.items().len())?;
     // The 'inside-out' variant of the Fisher-Yates shuffle, as in jsonata-js.
-    let mut result: Vec<Value<'a>> = Vec::with_capacity(items.items().len());
+    // Each item is a visit, counted as it is placed, in room for no more than the steps left
+    // can visit (0.39 #42).
+    let mut result: Vec<Value<'a>> = Vec::with_capacity(ev.room(items.items().len()));
     for (i, item) in items.items().iter().enumerate() {
+        ev.visit(1)?;
         let j = (ev.random() * (i + 1) as f64).floor() as usize;
         if j == i {
             result.push(item.clone());

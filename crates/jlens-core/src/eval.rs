@@ -516,6 +516,12 @@ impl value::Poll for Evaluator<'_, '_> {
         self.timeout()?;
         self.watch()
     }
+
+    fn room(&self) -> usize {
+        self.steps_left()
+            .saturating_mul(Visits::PER_STEP as usize)
+            .saturating_add(self.visits_left.get() as usize)
+    }
 }
 
 impl Drop for Evaluator<'_, '_> {
@@ -658,6 +664,12 @@ impl value::Poll for HostCaller<'_, '_, '_> {
     fn poll(&self, steps: u64) -> Result<()> {
         let ev = self.ev.try_borrow().map_err(|_| evaluator_busy())?;
         value::Poll::poll(&**ev, steps)
+    }
+
+    fn room(&self) -> usize {
+        self.ev
+            .try_borrow()
+            .map_or(usize::MAX, |ev| value::Poll::room(&**ev))
     }
 }
 
@@ -1266,12 +1278,19 @@ impl<'a> Evaluator<'_, 'a> {
     /// so that a long copy reads the clock while it runs, not only before (0.39 #14).
     #[inline]
     fn extend_counted(&self, out: &mut Vec<Value<'a>>, items: &[Value<'a>]) -> Result<()> {
-        out.reserve(items.len());
+        out.reserve(self.room(items.len()));
         for chunk in items.chunks(Visits::PER_STEP as usize) {
             self.visit(chunk.len())?;
             out.extend_from_slice(chunk);
         }
         Ok(())
+    }
+
+    /// The room for `len` items a loop visits one each, no more than the steps left can pay
+    /// for: a copy reserved room for all its items before it counted the first (0.39 #42).
+    #[inline]
+    pub(crate) fn room(&self, len: usize) -> usize {
+        len.min(value::Poll::room(self))
     }
 
     #[cold]
@@ -1678,7 +1697,7 @@ impl<'a> Evaluator<'_, 'a> {
             } else {
                 // Each tuple read is a visit (0.39 #14).
                 let tuples = bindings.as_array().map_or(&[][..], |a| a.items());
-                let mut items = Vec::with_capacity(tuples.len());
+                let mut items = Vec::with_capacity(self.room(tuples.len()));
                 for tuple in tuples {
                     self.visit(1)?;
                     items.push(tuple_get(tuple, "@"));
@@ -1863,7 +1882,7 @@ impl<'a> Evaluator<'_, 'a> {
                     let sorted = self.sort(step, terms, input, env)?;
                     // Each tuple made is a visit (0.39 #14).
                     let items = sorted.items_or_self();
-                    let mut tuples = Vec::with_capacity(items.len());
+                    let mut tuples = Vec::with_capacity(self.room(items.len()));
                     for (ss, item) in items.into_iter().enumerate() {
                         self.visit(1)?;
                         let mut tuple = Map::default();
@@ -1893,7 +1912,7 @@ impl<'a> Evaluator<'_, 'a> {
             Some(b) => std::slice::from_ref(b),
             None => {
                 let items = input.as_array().map_or(&[][..], |a| a.items());
-                made.reserve(items.len());
+                made.reserve(self.room(items.len()));
                 for item in items {
                     self.visit(1)?;
                     let mut t = Map::default();
@@ -2062,13 +2081,17 @@ impl<'a> Evaluator<'_, 'a> {
             } else {
                 same_position = false;
             }
+            // Several values are a visit each, counted before they are read: 100,000 numbers
+            // for each of a hundred items took 461 ms under a step limit of 500 (0.38 #31), and
+            // the scan for numbers took none (0.39 #42). One is the predicate's step.
+            if let Value::Array(a) = &res
+                && a.items().len() > 1
+            {
+                self.visit(a.items().len())?;
+            }
             if res.is_array_of_numbers()? {
-                let numbers = res.items_or_self();
-                // Several numbers are a visit each: 100,000 for each of a hundred items took
-                // 461 ms under a step limit of 500 (0.38 #31). One is the predicate's step.
-                if numbers.len() > 1 {
-                    self.visit(numbers.len())?;
-                }
+                // Read where they are, not copied.
+                let numbers = res.as_array().map_or(&[][..], |a| a.items());
                 // A position given many times selects its item as many times
                 // (`[0..9][($i := $; [1..20].$i)]` is 200 items), so the results can pass the
                 // size limit with no array of the size built: they are counted then. One
@@ -2129,15 +2152,20 @@ impl<'a> Evaluator<'_, 'a> {
         if position {
             res = Value::array(vec![res], 0);
         }
+        // The numbers each item would read, as `filter_items` counts them: those of the first
+        // before they are scanned (0.39 #42). Counted without `items_or_self`, which copies
+        // them: `items[$i]` took 7% more (0.38 #31).
+        let numbers = res.as_array().map_or(1, |a| a.items().len());
+        if numbers > 1 {
+            self.visit(numbers)?;
+        }
         if res.is_array_of_numbers()? {
-            // The numbers each item would read, as `filter_items` counts them. Counted without
-            // `items_or_self`, which copies them: `items[$i]` took 7% more (0.38 #31).
-            let numbers = res.as_array().map_or(1, |a| a.items().len());
             if numbers > 1 {
-                self.visit(numbers.saturating_mul(len))?;
+                self.visit(numbers.saturating_mul(len - 1))?;
             }
             let mut indexes: Vec<usize> = res
-                .items_or_self()
+                .as_array()
+                .map_or(&[][..], |a| a.items())
                 .iter()
                 .filter_map(|n| item_index(n.as_number().unwrap_or(f64::NAN), len))
                 .collect();
@@ -3602,6 +3630,10 @@ impl<'a> Evaluator<'_, 'a> {
                     // or a match's `next`, takes the first argument.
                     Function::Native(native) => native.params.len().max(1),
                     Function::RegexNext { .. } => 1,
+                    // A host function receives every argument of a call, those past its arity
+                    // too (a `+` parameter takes several), so a partial application keeps them
+                    // all: `$f(?, 2)(1)` gave a host of arity 1 `[1]` (0.39 #42).
+                    Function::Host(_) => f.arity().max(evaluated.len()),
                     _ => f.arity(),
                 };
                 // A place for each parameter: a host's arity is whatever it declares.
@@ -3699,6 +3731,9 @@ impl<'a> Evaluator<'_, 'a> {
                 let Value::Object(update) = &update else {
                     return Err(err_at("T2011", &def.update).with_value("value", &update));
                 };
+                // Each field merged is a visit, counted before the fields are copied: 500 merges
+                // of 20,000 fields took 10 million insertions under 50,000 steps (0.39 #42).
+                self.visit(update.borrow().len())?;
                 let entries: Vec<(Rc<str>, Value<'a>)> = update
                     .borrow()
                     .iter()
@@ -3731,7 +3766,13 @@ impl<'a> Evaluator<'_, 'a> {
                 if deletions.is_undefined() {
                     continue;
                 }
-                let list = deletions.items_or_self();
+                // The keys are read where they are, each a visit, counted before they are
+                // checked.
+                let list = match &deletions {
+                    Value::Array(a) => a.items().as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                self.visit(list.len())?;
                 if !list.iter().all(|d| matches!(d, Value::String(_))) {
                     return Err(err_at("T2012", delete).with_value("value", &deletions));
                 }
@@ -3739,14 +3780,14 @@ impl<'a> Evaluator<'_, 'a> {
                     let mut target = target.borrow_mut();
                     // Each field removed by its own shift took the fields times the keys, with
                     // no visit (0.38 #31): several keys are removed in one pass, each key and
-                    // field a visit.
-                    self.visit(list.len())?;
-                    match &list[..] {
+                    // field a visit. One key's shift moves the fields after it, so each field
+                    // is a visit too: forty removals from 50,000 fields took none (0.39 #42).
+                    self.visit(target.len())?;
+                    match list {
                         [Value::String(key)] => {
                             target.shift_remove(key.as_ref());
                         }
                         _ => {
-                            self.visit(target.len())?;
                             let keys: std::collections::HashSet<&str, foldhash::fast::RandomState> =
                                 list.iter().filter_map(Value::as_str).collect();
                             target.retain(|k, _| !keys.contains(k.as_ref()));
@@ -4126,7 +4167,7 @@ fn reduce_tuple_stream<'a>(
         .collect()
 }
 
-/// Joins values as successive `functions::append` calls would, without copying the sequence
+/// Joins values as successive `$append` calls would, without copying the sequence
 /// at each step: undefined values are skipped, a single value is kept as it is, and arrays are
 /// flattened one level, into at most `max` items, each a visit. An array's items are read
 /// before they are counted, and the count stops at `max`, which a sum could wrap past on a

@@ -136,19 +136,21 @@ use strings as s;
 
 natives! {
     // Aggregation
-    "sum" "<a<n>:n>" ["array"] 1 Aggregation "Sum of an array of numbers" => |_, a, _| sum(&arg(&a, 0));
+    "sum" "<a<n>:n>" ["array"] 1 Aggregation "Sum of an array of numbers" => |ev, a, _| sum(&arg(&a, 0), &mut ev.visits());
     "count" "<a:n>" ["array"] 1 Aggregation "Number of items in an array" => |_, a, _| Ok(match arg(&a, 0) {
         Value::Undefined => Value::Number(0.0),
         Value::Array(arr) => Value::Number(arr.len() as f64),
         _ => Value::Number(1.0),
     });
-    "max" "<a<n>:n>" ["array"] 1 Aggregation "Largest number in an array" => |_, a, _| extreme(&arg(&a, 0), js_max);
-    "min" "<a<n>:n>" ["array"] 1 Aggregation "Smallest number in an array" => |_, a, _| extreme(&arg(&a, 0), js_min);
-    "average" "<a<n>:n>" ["array"] 1 Aggregation "Mean of an array of numbers" => |_, a, _| {
+    "max" "<a<n>:n>" ["array"] 1 Aggregation "Largest number in an array" => |ev, a, _| extreme(&arg(&a, 0), js_max, &mut ev.visits());
+    "min" "<a<n>:n>" ["array"] 1 Aggregation "Smallest number in an array" => |ev, a, _| extreme(&arg(&a, 0), js_min, &mut ev.visits());
+    "average" "<a<n>:n>" ["array"] 1 Aggregation "Mean of an array of numbers" => |ev, a, _| {
         let items = arg(&a, 0);
         let Some(arr) = items.as_array().filter(|a| !a.items().is_empty()) else {
             return Ok(Value::Undefined);
         };
+        // Each item is a visit, as `$sum` counts them.
+        ev.visits().add(arr.items().len())?;
         let numbers = || arr.items().iter().filter_map(Value::as_number);
         mean(numbers().sum(), arr.len(), numbers)
     };
@@ -177,9 +179,13 @@ natives! {
         None => Ok(Value::Undefined),
         Some(v) => crate::datetime::format_integer(v, &text(&a, 1).unwrap_or_default(), ev.max_string_length()).map(Value::string),
     };
-    "parseInteger" "<s-s:n>" ["value", "picture"] 2 Numeric "Parses an integer written according to an XPath picture string" => |_, a, _| match text(&a, 0) {
+    "parseInteger" "<s-s:n>" ["value", "picture"] 2 Numeric "Parses an integer written according to an XPath picture string" => |ev, a, _| match text(&a, 0) {
         None => Ok(Value::Undefined),
-        Some(v) => crate::datetime::parse_integer(&v, &text(&a, 1).unwrap_or_default()).and_then(value::finite),
+        // The text is read whole, its bytes counted before (0.39 #42).
+        Some(v) => {
+            ev.visit_bytes(v.len())?;
+            crate::datetime::parse_integer(&v, &text(&a, 1).unwrap_or_default()).and_then(value::finite)
+        }
     };
 
     // Numeric
@@ -221,7 +227,7 @@ natives! {
     "each" "<o-f:a>" ["obj", "func"] 2 Object "Applies a function to each key/value pair of an object" => c::each;
 
     // Array
-    "append" "<xx:a>" ["arg1", "arg2"] 2 Array "Concatenates two values into an array" => |ev, a, _| append_within(arg(&a, 0), arg(&a, 1), ev.max_array_length());
+    "append" "<xx:a>" ["arg1", "arg2"] 2 Array "Concatenates two values into an array" => |ev, a, _| append_within(arg(&a, 0), arg(&a, 1), ev.max_array_length(), &mut ev.visits());
     "reverse" "<a:a>" ["arr"] 1 Array "Reverses an array" => c::reverse;
     "sort" "<af?:a>" ["arr", "comparator"] 2 Array "Sorts an array, optionally with a comparator function" => c::sort;
     "shuffle" "<a:a>" ["arr"] 1 Array "Shuffles an array into a random order" => c::shuffle;
@@ -350,9 +356,10 @@ pub(crate) fn lookup<'a>(
                         if items.len() > max - out.len() {
                             return Err(crate::eval::array_too_long(max));
                         }
-                        // Each item appended is a visit too.
+                        // Each item appended is a visit too, counted before (0.39 #42).
+                        visits.add(items.len())?;
                         out.extend(items.iter().cloned());
-                        return visits.add(items.len());
+                        return Ok(());
                     }
                     other => {
                         if out.len() >= max {
@@ -378,34 +385,39 @@ pub(crate) fn field<'a>(input: &Value<'a>, key: &str) -> Value<'a> {
     }
 }
 
-/// `$append`, failing with `U1001` before it allocates a result of more than `max` items: it was
-/// counted once built (0.38 #31).
-fn append_within<'a>(a: Value<'a>, b: Value<'a>, max: usize) -> Result<Value<'a>> {
-    let len = |v: &Value<'a>| match v {
-        Value::Undefined => 0,
-        Value::Array(arr) => arr.items().len(),
-        _ => 1,
-    };
-    if !a.is_undefined() && !b.is_undefined() && len(&a).saturating_add(len(&b)) > max {
-        return Err(crate::eval::array_too_long(max));
-    }
-    Ok(append(a, b))
-}
-
-/// `$append`: concatenates, treating non-arrays as single items. The result is a plain array.
-pub(crate) fn append<'a>(a: Value<'a>, b: Value<'a>) -> Value<'a> {
+/// `$append`: concatenates, treating non-arrays as single items, into a plain array. Fails
+/// with `U1001` before it allocates a result of more than `max` items: it was
+/// counted once built (0.38 #31). Each item copied is a visit, counted as it is copied: forty
+/// copies of 100,000 items took none (0.39 #42).
+fn append_within<'a>(
+    a: Value<'a>,
+    b: Value<'a>,
+    max: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Value<'a>> {
     if a.is_undefined() {
-        return b;
+        return Ok(b);
     }
     if b.is_undefined() {
-        return a;
+        return Ok(a);
     }
-    let mut items = a.items_or_self();
-    match &b {
-        Value::Array(arr) => items.extend(arr.items().iter().cloned()),
-        other => items.push(other.clone()),
+    let (first, second) = (items_of(&a), items_of(&b));
+    if first.len().saturating_add(second.len()) > max {
+        return Err(crate::eval::array_too_long(max));
     }
-    Value::array(items, 0)
+    let mut joined = Vec::with_capacity(visits.room(first.len() + second.len()));
+    visits.extend(&mut joined, first.iter().cloned())?;
+    visits.extend(&mut joined, second.iter().cloned())?;
+    Ok(Value::array(joined, 0))
+}
+
+/// The items of an array, or the value as the one item of a sequence, read where they are: a
+/// copy of a million items came before the first step a function took over them (0.39 #42).
+pub(crate) fn items_of<'v, 'a>(v: &'v Value<'a>) -> &'v [Value<'a>] {
+    match v {
+        Value::Array(a) => a.items(),
+        other => std::slice::from_ref(other),
+    }
 }
 
 /// `$string`: `None` for undefined.
@@ -426,10 +438,13 @@ pub(crate) fn to_string<'a>(
     }))
 }
 
-fn sum<'a>(items: &Value<'a>) -> Result<Value<'a>> {
+/// `$sum`, each item a visit: a partial application (`$sum(?)`) reaches it with no signature
+/// check, which counts them otherwise (0.39 #42).
+fn sum<'a>(items: &Value<'a>, visits: &mut Visits<'_>) -> Result<Value<'a>> {
     let Value::Array(a) = items else {
         return Ok(Value::Undefined);
     };
+    visits.add(a.items().len())?;
     value::finite(a.items().iter().filter_map(Value::as_number).sum())
 }
 
@@ -472,15 +487,23 @@ pub(crate) fn js_min(a: f64, b: f64) -> f64 {
     }
 }
 
-fn extreme<'a>(items: &Value<'a>, pick: fn(f64, f64) -> f64) -> Result<Value<'a>> {
+/// `$max` or `$min`, each item a visit, as [`sum`] counts them.
+fn extreme<'a>(
+    items: &Value<'a>,
+    pick: fn(f64, f64) -> f64,
+    visits: &mut Visits<'_>,
+) -> Result<Value<'a>> {
     match items {
-        Value::Array(a) if !a.items().is_empty() => Ok(Value::Number(
-            a.items()
-                .iter()
-                .filter_map(Value::as_number)
-                .reduce(pick)
-                .unwrap_or(f64::NAN),
-        )),
+        Value::Array(a) if !a.items().is_empty() => {
+            visits.add(a.items().len())?;
+            Ok(Value::Number(
+                a.items()
+                    .iter()
+                    .filter_map(Value::as_number)
+                    .reduce(pick)
+                    .unwrap_or(f64::NAN),
+            ))
+        }
         _ => Ok(Value::Undefined),
     }
 }

@@ -189,6 +189,29 @@ All notable changes are recorded here. The format follows
   recursion in the core, the C API, Python and WebAssembly. `Schema::to_json_schema` nests two
   levels for each step of a path, up to 2,000: the CLI and WebAssembly drop it without
   recursion, and its documentation says to.
+- Text within the limits (0.39 #41). The text a built-in function reads or copies counts a
+  visit for each 16 bytes, before the work: a template string joined its parts into a flat
+  string (1.5 s past a limit of 10 ms and 300 steps), `$join` made every joined string before
+  it checked the length, `$sort` and `$distinct` counted a comparison or a hash of a long
+  string as one visit, the joined strings of a result and of a host function's arguments were
+  made after the last count, and `$eval` parsed its text with no visit. A template string now
+  joins a long value as `&` does, without a copy, and the count of joined text read is the
+  evaluation's own: one a host function ran charged the evaluation calling it (a false
+  `U1006`). Comparing two strings skips the prefix they share a block at a time (two strings of
+  4 MiB: 5 ms to 0.16 ms).
+- Bulk work within the limits (0.39 #42). A transform's update counts each field it merges,
+  and a removal each field it shifts: 500 merges of 20,000 fields ran under 50,000 steps.
+  `$reverse`, `$shuffle` and `$append` count the items they copy, `$sum`, `$max`, `$min` and
+  `$average` those they read (a partial application such as `$sum(?)` skips the signature
+  check that counted them), `$parseInteger(…, 'w')` the bytes of its text, and `$pad` those it
+  writes; a signature counts its parameters and arguments. `$filter`, `$single`, `$reduce`,
+  `$sift`, `$each`, `$merge` and `$sort` no longer copy their input before the first count,
+  and the copies of arrays and of `$clone` take room for no more items than the steps left can
+  visit. `$parseInteger(…, 'w')` stops at the first word that is no number: a million spaces
+  took 1.7 s. An array whose source answered an item by reading its level whole takes the
+  other items it picks from that level, where it asked the source for each again.
+  A partial application of a host function passes every argument, those past its arity
+  included: `$f(?, 2)(1)` gave a function of arity 1 only `[1]` (`compatibility.md`).
 
 ### Step counts
 
@@ -211,6 +234,11 @@ All notable changes are recorded here. The format follows
   Auditing a result 990 levels deep on a thread of 128 KiB overflowed its stack at every level,
   which in Java aborted the JVM. `explain`, `JsonlTracer` and `TracingTracer` write values the
   same way, and the input's hash reads it so.
+- The fields a transform merges and shifts, the items `$reverse`, `$shuffle`, `$append`, the
+  aggregates, `$sift` and `$each` copy or read, the bytes of `$pad` and of
+  `$parseInteger(…, 'w')`, and an array a predicate gives, before it is scanned for numbers,
+  are visits (0.39 #42): `$count([1..2000].{'a': $, 'b': 1, 'c': 2} ~> |$|{'d': 1}, 'a'|)` takes
+  22,032 steps, 22,022 before. A call over fewer than 1,024 items takes the steps it took.
 
 ### Documentation
 

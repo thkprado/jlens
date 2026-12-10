@@ -291,12 +291,18 @@ pub(super) fn pad<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_
         .and_then(|b| b.checked_add(rest + s.len()))
         .unwrap_or(usize::MAX);
     ev.check_string(bytes)?;
-    let padding: String = fill.chars().cycle().take(pad_length).collect();
-    Ok(Value::string(if width > 0.0 {
-        format!("{s}{padding}")
-    } else {
-        format!("{padding}{s}")
-    }))
+    // The bytes written are visits, counted before, and written once: the padding was built,
+    // then copied with the text, uncounted (0.39 #42).
+    ev.visit_bytes(bytes)?;
+    let mut out = String::with_capacity(bytes);
+    if width > 0.0 {
+        s.push_to(&mut out);
+    }
+    out.extend(fill.chars().cycle().take(pad_length));
+    if width <= 0.0 {
+        s.push_to(&mut out);
+    }
+    Ok(Value::string(out))
 }
 
 /// Applies a matcher (a regex or a user function) to a string, checking the structure it

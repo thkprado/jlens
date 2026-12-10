@@ -194,20 +194,22 @@ fn words_to_number(text: &str) -> f64 {
     static SPLITTER: LazyLock<regress::Regex> =
         LazyLock::new(|| regress::Regex::new(r",\s|\sand\s|[\s\\-]").expect("valid regex"));
     let splitter = &*SPLITTER;
-    let mut parts = Vec::new();
+    // The words are read as they are found, not collected first, and the first that is no
+    // number makes the whole NaN, as it would at the end: a million spaces took 1.7 s
+    // (0.39 #42).
     let mut last = 0;
-    for m in splitter.find_iter(text) {
-        parts.push(&text[last..m.range.start]);
-        last = m.range.end;
-    }
-    parts.push(&text[last..]);
+    let ends = splitter
+        .find_iter(text)
+        .map(|m| m.range)
+        .chain(std::iter::once(text.len()..text.len()));
     let mut segs = vec![0.0];
-    for part in parts {
-        let value = table
-            .iter()
-            .find(|(k, _)| k == part)
-            .map_or(f64::NAN, |(_, v)| *v);
-        if value < 100.0 || value.is_nan() {
+    for range in ends {
+        let part = &text[last..range.start];
+        last = range.end;
+        let Some(value) = table.iter().find(|(k, _)| k == part).map(|(_, v)| *v) else {
+            return f64::NAN;
+        };
+        if value < 100.0 {
             let mut top = segs.pop().unwrap_or(0.0);
             if top >= 1000.0 {
                 segs.push(top);

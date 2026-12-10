@@ -440,6 +440,9 @@ impl Signature {
         visits: &mut Visits<'_>,
         host: bool,
     ) -> Result<Vec<Value<'a>>> {
+        // Each parameter and argument is a visit, counted before they are read: the greedy
+        // match took a signature of 10,000 parameters a hundred times with none (0.39 #42).
+        visits.add(self.params.len() + args.len())?;
         let symbols: Vec<char> = args.iter().map(Value::signature_symbol).collect();
         let pieces: Vec<(&str, Repeat)> = self.params.iter().map(Param::piece).collect();
         let matched = match_arguments_within(

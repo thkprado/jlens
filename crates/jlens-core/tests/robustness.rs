@@ -3703,6 +3703,107 @@ fn the_core_counts_its_work_sixth_pass() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Bulk work of the transform and the built-ins that ran past the limits, uncounted, now counts
+/// against them (0.39 #42): the fields a transform merges and those one removal shifts, the
+/// copies of `$reverse`, `$shuffle` and `$append`, `$sum` and its kin through a partial
+/// application, `$parseInteger`'s words, `$pad`'s padding and a long signature. Each case
+/// succeeded under the limit it fails under here, and succeeds under the larger one.
+#[test]
+fn the_core_counts_its_work_seventh_pass() {
+    let numbers = json!((0..100_000).collect::<Vec<u32>>());
+    let wide = |n: usize| {
+        let fields: serde_json::Map<String, serde_json::Value> =
+            (0..n).map(|i| (format!("k{i}"), json!(1))).collect();
+        serde_json::Value::Object(fields)
+    };
+    let merged = json!({"big": wide(20_000)});
+    let removed = wide(50_000);
+    let params = "n?".repeat(10_000);
+    let signature = format!("($f := function() <{params}> {{ 1 }}; $count([1..100].$f()))");
+    let cases: Vec<(&str, Option<&serde_json::Value>, u64)> = vec![
+        (
+            "($count([1..50].{'a': 1} ~> | $ | $$.big |))",
+            Some(&merged),
+            500,
+        ),
+        (
+            "($i := 0; $ ~> | ($c := $; [1..40].$c) | {}, ('k' & ($i := $i + 1)) |; 1)",
+            Some(&removed),
+            600,
+        ),
+        ("$sum([1..20].$count($reverse($$)))", Some(&numbers), 300),
+        ("$sum([1..20].$count($shuffle($$)))", Some(&numbers), 300),
+        ("$sum([1..20].$count($append($$, $$)))", Some(&numbers), 300),
+        ("($s := $sum(?); $sum([1..20].$s($$)))", Some(&numbers), 300),
+        ("($m := $max(?); $sum([1..20].$m($$)))", Some(&numbers), 300),
+        (
+            "($a := $average(?); $sum([1..20].$a($$)))",
+            Some(&numbers),
+            300,
+        ),
+        (
+            "($s := $pad('', 100000, ' '); $count([1..20].$parseInteger($s, 'w')))",
+            None,
+            150,
+        ),
+        ("$count([1..10].$pad('', 400000, 'a'))", None, 100),
+        (&signature, None, 500),
+    ];
+    let mut wrong = Vec::new();
+    for (source, input, steps) in &cases {
+        let under = code_under(source, *input, &Options::new().max_steps(*steps));
+        let over = code_under(source, *input, &Options::new().max_steps(100 * steps));
+        if under.as_deref() != Some("U1006") || over.is_some() {
+            wrong.push(format!("{source:.80}: {under:?}, {over:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+thread_local! {
+    /// The items a [`Numbers`] source was asked for alone.
+    static ITEMS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The input: an array of a thousand numbers, which answers an item asked alone by reading
+/// itself whole.
+struct NumbersInput;
+struct Numbers;
+
+impl<'a> Source<'a> for NumbersInput {
+    fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+        sink.array(Numbers);
+        Ok(())
+    }
+}
+
+impl<'a> Source<'a> for Numbers {
+    fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+        (0..1_000).for_each(|i| sink.number(f64::from(i)));
+        Ok(())
+    }
+
+    fn length(&self) -> Option<usize> {
+        Some(1_000)
+    }
+
+    fn read_item(&self, _: usize, _: &mut Sink<'_, 'a>) -> Result<bool, String> {
+        ITEMS_ASKED.with(|asked| asked.set(asked.get() + 1));
+        Ok(false)
+    }
+}
+
+/// An array whose source answered an item by reading it whole takes the other items it picks
+/// from what it read: each was asked of the source again (0.39 #42).
+#[test]
+fn picked_items_come_from_a_level_read_whole() {
+    ITEMS_ASKED.with(|asked| asked.set(0));
+    let expr = Expression::compile("$[[0..19]]").unwrap();
+    let result = expr.evaluate_source(&NumbersInput, &Bindings::new(), &Options::new());
+    assert_eq!(result.unwrap(), Some(json!((0..20).collect::<Vec<u32>>())));
+    assert_eq!(ITEMS_ASKED.with(std::cell::Cell::get), 1);
+}
+
 /// `$join` checks the length before it reads a joined string, and a template string joins a
 /// long value as `&` does, without a copy: with strings of 32 MiB, `$join` made 2.5 GiB of text
 /// before it failed with `U1001`, and the templates copied as much within 2,000 steps (0.39 #41).

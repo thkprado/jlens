@@ -327,6 +327,11 @@ impl<'a> LazyItems<'a> {
     #[cold]
     #[inline(never)]
     fn read_item(&self, index: usize, most: usize) -> Value<'a> {
+        // A source may have answered an earlier item by reading the level whole: its items are
+        // then the array's, asked of the source no more, and kept the same (0.39 #42).
+        if let Some(items) = self.items.get() {
+            return items.get(index).cloned().unwrap_or_default();
+        }
         let pending = &self.pending;
         {
             let alone = self.alone.borrow();
@@ -784,6 +789,12 @@ pub(crate) fn nested_drop(drop: impl FnOnce(bool)) {
 pub(crate) trait Poll {
     /// Fails as the evaluation's next step would, after spending `steps`.
     fn poll(&self, steps: u64) -> Result<()>;
+
+    /// The visits the steps left can pay for, as a bound on the room a walk allocates before
+    /// it visits what fills it (0.39 #42).
+    fn room(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// The poll of a walk outside an evaluation, or of one that walks nothing: never fails.
@@ -841,6 +852,45 @@ impl<'p> Visits<'p> {
             }
             _ => self.polled(visits),
         }
+    }
+
+    /// The room for `len` items or fields a walk visits one each, no more than its steps
+    /// left can pay for: an array of millions reserved under a limit of a few steps took
+    /// hundreds of megabytes before the first visit failed (0.39 #42).
+    #[inline]
+    pub(crate) fn room(&self, len: usize) -> usize {
+        match self.poll {
+            Some(poll) if len > self.left as usize => {
+                len.min(poll.room().saturating_add(self.left as usize))
+            }
+            _ => len,
+        }
+    }
+
+    /// Collects `items`, each a visit, counted a chunk at a time as they are copied, so that a
+    /// long copy reads the clock while it runs, into room for no more than the steps left can
+    /// pay for (0.39 #42).
+    pub(crate) fn collect<T>(&mut self, items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
+        let mut out = Vec::with_capacity(self.room(items.len()));
+        self.extend(&mut out, items)?;
+        Ok(out)
+    }
+
+    /// Appends `items` to `out` as [`Visits::collect`] does, in the room `out` has or makes.
+    pub(crate) fn extend<T>(
+        &mut self,
+        out: &mut Vec<T>,
+        items: impl ExactSizeIterator<Item = T>,
+    ) -> Result<()> {
+        let mut items = items;
+        let mut left = items.len();
+        while left > 0 {
+            let chunk = left.min(Visits::PER_STEP as usize);
+            self.add(chunk)?;
+            out.extend(items.by_ref().take(chunk));
+            left -= chunk;
+        }
+        Ok(())
     }
 
     #[cold]
@@ -2668,10 +2718,13 @@ struct Copier<'v, 'p> {
 impl Copier<'_, '_> {
     /// The room to reserve for `len` items or fields: no more than the text left before the
     /// limit can hold, at least two bytes each, so that a large array or object of a value too
-    /// long reserves no more than the limit allows (0.38 #5).
+    /// long reserves no more than the limit allows (0.38 #5), and no more than the steps left
+    /// can visit (0.39 #42).
     #[inline]
     fn room(&self, len: usize) -> usize {
-        len.min(self.limit.saturating_sub(self.len) / 2 + 1)
+        self.visits
+            .room(len)
+            .min(self.limit.saturating_sub(self.len) / 2 + 1)
     }
 
     /// Adds `bytes` of text, which `stringify` checks only after a whole value.
