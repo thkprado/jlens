@@ -669,8 +669,8 @@ impl<'a> Object<'a> {
 // Arrays and objects nested deeper than the native stack allows (built by a tail-recursive
 // function, or read from a `Source`) must be dropped too. The drops of those that hold arrays
 // or objects of their own count how deep they are nested in one another, and past
-// `DROP_DEPTH` levels, the arrays and objects inside are dropped without recursion. The others,
-// most of them, drop as usual.
+// `DROP_DEPTH` levels, or past `DROP_CHECK_DEPTH` with the stack short, the arrays and objects
+// inside are dropped without recursion. The others, most of them, drop as usual.
 impl Drop for Array<'_> {
     fn drop(&mut self) {
         let lazy = match self.lazy.as_deref_mut() {
@@ -769,17 +769,26 @@ pub(crate) fn owned(v: &Value<'_>) -> bool {
 /// How deep drops nest before the values inside are released from a list instead.
 const DROP_DEPTH: usize = 100;
 
+/// How deep drops nest before each level also looks at the stack left, and releases the values
+/// inside from a list when it is short. A level takes about 2.5 KB of stack in a debug build
+/// under Linux: a hundred overflowed a thread of 256 KiB (0.39 #40). Shallower drops, most of
+/// them, never look.
+const DROP_CHECK_DEPTH: usize = 8;
+
 thread_local! {
     static DROPS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Runs `drop`, a level deeper in the drops of arrays and objects; it is told whether that is
-/// past [`DROP_DEPTH`].
+/// past [`DROP_DEPTH`], or past [`DROP_CHECK_DEPTH`] with the stack short.
 pub(crate) fn nested_drop(drop: impl FnOnce(bool)) {
     DROPS.with(|drops| {
         let depth = drops.get();
         drops.set(depth + 1);
-        drop(depth >= DROP_DEPTH);
+        drop(
+            depth >= DROP_DEPTH
+                || (depth >= DROP_CHECK_DEPTH && !crate::stack::above(crate::stack::floor())),
+        );
         drops.set(depth);
     });
 }

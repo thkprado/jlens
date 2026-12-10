@@ -198,7 +198,11 @@ All notable changes are recorded here. The format follows
   input on an early return, and what a conversion read before it failed are dropped without
   recursion in the core, the C API, Python and WebAssembly. `Schema::to_json_schema` nests two
   levels for each step of a path, up to 2,000: the CLI and WebAssembly drop it without
-  recursion, and its documentation says to.
+  recursion, and its documentation says to. The drops of nested arrays and objects recursed a
+  hundred levels before going on without recursion, about 2.5 KB of stack a level in a debug
+  build under Linux: a document 990 levels deep, dropped on a thread of 256 KiB, overflowed it
+  (Python's `evaluate_json` in CI). Past eight levels, they now go on without recursion as soon
+  as the stack left is short.
 - Text within the limits (0.39 #41). The text a built-in function reads or copies counts a
   visit for each 16 bytes, before the work: a template string joined its parts into a flat
   string (1.5 s past a limit of 10 ms and 300 steps), `$join` made every joined string before

@@ -3224,6 +3224,45 @@ fn bindings_and_host_values_drop_on_a_small_stack() {
         .unwrap();
 }
 
+/// A document nests up to 1,000 levels, and so does a value an evaluation builds: their drops
+/// recurse a hundred levels, which overflowed a thread of 256 KiB in debug builds under Linux
+/// (about 2.5 KB a level), unless the stack left was short; past a few levels, they look at the
+/// stack left too (0.39 #40).
+#[test]
+fn deep_documents_drop_on_a_small_stack() {
+    let run = || {
+        let arrays = format!("{}1{}", "[".repeat(990), "]".repeat(990));
+        let objects = format!("{}1{}", r#"{"a":"#.repeat(990), "}".repeat(990));
+        let mixed = format!("{}1{}", r#"[{"a":"#.repeat(495), "}]".repeat(495));
+        for text in [&arrays, &objects, &mixed] {
+            let document = Document::parse(text).unwrap();
+            // Its levels, read through `parse_cut`, as the Python package reads them.
+            let cut = Document::parse_cut(text, &Read::Whole).unwrap();
+            let result = Expression::compile("$count([$])")
+                .unwrap()
+                .evaluate_document(&document, &Bindings::new(), &Options::new())
+                .unwrap();
+            assert_eq!(result, Some(json!(1)));
+            drop((document, cut));
+        }
+        // An array built by the evaluation, 990 levels deep, dropped in it.
+        let result = Expression::compile(
+            "($wrap := function($v, $n) { $n = 0 ? $v : $wrap([$v], $n - 1) }; \
+             $count([$wrap(1, 990)]))",
+        )
+        .unwrap()
+        .evaluate(None, &Bindings::new())
+        .unwrap();
+        assert_eq!(result, Some(json!(1)));
+    };
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// An array of a hundred items whose level fails to read.
 struct Broken;
 
