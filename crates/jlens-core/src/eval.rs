@@ -436,9 +436,8 @@ pub(crate) const DEFAULT_MAX_ARRAY_LENGTH: usize = 1 << 24;
 /// nested in itself a few times can stand for far more text than the memory it uses.
 pub(crate) const DEFAULT_MAX_RESULT_SIZE: usize = 1 << 28;
 
-/// The bytes a rope's read copies for each visit it counts (0.39 #14), about as long as a visit
-/// of an item takes.
-const ROPE_BYTES_PER_VISIT: u64 = 16;
+/// The bytes a rope's read copies for each visit it counts (0.39 #14).
+const ROPE_BYTES_PER_VISIT: u64 = crate::text::BYTES_PER_VISIT as u64;
 
 /// The state of one evaluation.
 pub(crate) struct Evaluator<'t, 'a> {
@@ -767,6 +766,8 @@ fn evaluate_above<'t, 'a, 'v, R>(
     finish: impl FnOnce(Output<'_, 'a>) -> Result<R>,
     stack_floor: usize,
 ) -> Result<R> {
+    // Dropped last, after the result is written.
+    let _copied = crate::text::CopiedRestored::new();
     if ast.has_errors() {
         return Err(Error::new("S0500").at(Default::default(), 0));
     }
@@ -1252,6 +1253,13 @@ impl<'a> Evaluator<'_, 'a> {
             }
             _ => self.visit_polled(visits),
         }
+    }
+
+    /// Counts the visits of reading or copying `bytes` of strings, one for each
+    /// [`crate::text::BYTES_PER_VISIT`] (0.39 #41).
+    #[inline]
+    pub(crate) fn visit_bytes(&self, bytes: usize) -> Result<()> {
+        self.visit(bytes / crate::text::BYTES_PER_VISIT)
     }
 
     /// Appends `items` to `out`, each item a visit, counted a chunk at a time as they are copied,
@@ -2209,23 +2217,47 @@ impl<'a> Evaluator<'_, 'a> {
             }
             _ => {}
         }
+        // A long value is joined to the text before it as `&` joins it, without a copy, and the
+        // short parts since are copied into `out`, each byte counted: copied whole, a template
+        // that doubled a string 25 times made 1.5 s of copies within 300 steps (0.39 #41).
+        let mut joined = Text::default();
         let mut out = String::new();
         for part in parts {
             let at = |e: Error| e.at(expr.span, expr.position);
             match part {
                 TemplatePart::Text(text) => {
-                    self.check_joined(out.len(), text.len()).map_err(at)?;
+                    self.check_joined(joined.len() + out.len(), text.len())
+                        .map_err(at)?;
+                    self.visit_bytes(text.len())?;
                     out.push_str(text);
                 }
                 TemplatePart::Expr { .. } => {
                     let value = self.template_part(part, input, env)?;
-                    // Checked before the text is read, which makes a joined string's text.
-                    self.check_joined(out.len(), value.len()).map_err(at)?;
-                    out.push_str(&value);
+                    self.check_joined(joined.len() + out.len(), value.len())
+                        .map_err(at)?;
+                    if value.len() >= crate::text::JOIN_MIN {
+                        if !out.is_empty() {
+                            joined = Text::join(joined, Text::from(std::mem::take(&mut out)));
+                        }
+                        joined = Text::join(joined, value);
+                    } else {
+                        // Short, so never a joined string, whose text reading would make.
+                        self.visit_bytes(value.len())?;
+                        out.push_str(&value);
+                    }
                 }
             }
         }
-        Ok(Value::string(out))
+        if joined.is_empty() {
+            return Ok(Value::string(out));
+        }
+        if !out.is_empty() {
+            joined = Text::join(joined, Text::from(out));
+        }
+        if joined.is_joined() && !self.ropes {
+            self.watch_ropes();
+        }
+        Ok(Value::String(joined))
     }
 
     /// The value of a template's embedded expression, cast to a string.

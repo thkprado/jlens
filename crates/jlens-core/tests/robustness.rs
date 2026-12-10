@@ -3675,6 +3675,85 @@ fn sort_and_map_check_their_size_before_they_copy() {
     assert_eq!(code.as_deref(), Some("U1006"));
 }
 
+/// Text read or copied past the limits, uncounted, now counts against them (0.39 #41): the
+/// strings `$join` copies, those `$sort` compares and `$distinct` hashes, the joined strings of
+/// a result made as it is written, and the text `$eval` parses. Each case succeeded under the
+/// limit it fails under here, and succeeds under the larger one.
+#[test]
+fn the_core_counts_its_work_sixth_pass() {
+    // `$h` is a rope of 1 MiB, or of 4 MiB in `$H`, made by templates as `&` makes it.
+    let ropes = "$d := function($s, $n) { $n = 0 ? $s : $d(«{$s}{$s}», $n - 1) }; \
+                 $h := $d('a', 20); $H := $d('a', 22)";
+    let with = |tail: &str| format!("({ropes}; {tail})");
+    let cases: Vec<(String, u64)> = vec![
+        (with("$count([$join([1..20].($h & $string($)))])"), 400),
+        (with("$count($sort([1..30].($h & $string($))))"), 400),
+        (with("$count($distinct([1..30].($h & $string($))))"), 400),
+        (with("[$H & '1', $H & '2', $H & '3', $H & '4']"), 400),
+        ("$eval('/*' & $pad('', 50000) & '*/ 1')".to_owned(), 40),
+    ];
+    let mut wrong = Vec::new();
+    for (source, steps) in &cases {
+        let under = code_under(source, None, &Options::new().max_steps(*steps));
+        let over = code_under(source, None, &Options::new().max_steps(100 * steps));
+        if under.as_deref() != Some("U1006") || over.is_some() {
+            wrong.push(format!("{source:.120}: {under:?}, {over:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `$join` checks the length before it reads a joined string, and a template string joins a
+/// long value as `&` does, without a copy: with strings of 32 MiB, `$join` made 2.5 GiB of text
+/// before it failed with `U1001`, and the templates copied as much within 2,000 steps (0.39 #41).
+#[test]
+fn join_and_templates_read_nothing_they_need_not() {
+    let doubled = "$d := function($s, $n) { $n = 0 ? $s : $d(«{$s}{$s}», $n - 1) }; \
+                   $h := $d('a', 25)";
+    let options = Options::new().max_steps(2000);
+    let started = std::time::Instant::now();
+    let source = format!("({doubled}; $join([1..80].($h & $string($))))");
+    assert_eq!(
+        code_under(&source, None, &options).as_deref(),
+        Some("U1001")
+    );
+    let source = format!("({doubled}; $count([1..20].«{{$h}}{{$h}}{{$h}}{{$h}}»))");
+    let result =
+        Expression::compile(&source)
+            .unwrap()
+            .evaluate_with(None, &Bindings::new(), &options);
+    assert_eq!(result.unwrap(), Some(json!(20)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// A template string joining long values gives the text `&` gives, and the short parts around
+/// them in order.
+#[test]
+fn templates_join_long_values_in_order() {
+    let source = "($a := $pad('', 300, 'a'); $b := $pad('', 500, 'b'); \
+                  [«x{$a}y{$b}{$a}z», «{$a}», «{$a}{1}», «{'w'}{$b}»] = \
+                  ['x' & $a & 'y' & $b & $a & 'z', $a, $a & '1', 'w' & $b])";
+    let result = Expression::compile(source)
+        .unwrap()
+        .evaluate(None, &Bindings::new());
+    assert_eq!(result.unwrap(), Some(json!(true)));
+}
+
+/// An evaluation that a host function runs counts its own reads of joined strings, which the
+/// evaluation calling the function counted again at its next step: a false `U1006` (0.39 #41).
+#[test]
+fn a_nested_evaluation_keeps_its_reads() {
+    let nested = HostFunction::new(0, |_, _| {
+        let inner = Expression::compile("($x := $pad('a', 2000000) & 'b'; $length($x))").unwrap();
+        inner.evaluate(None, &Bindings::new())
+    });
+    let bindings = Bindings::new().function("nested", nested);
+    let outer =
+        Expression::compile("($s := $pad('a', 300) & 'b'; $nested(); $nested(); 1)").unwrap();
+    let result = outer.evaluate_with(None, &bindings, &Options::new().max_steps(100));
+    assert_eq!(result.unwrap(), Some(json!(1)));
+}
+
 /// Under a size limit of `usize::MAX`, a string of `isize::MAX` bytes made of shared halves fits,
 /// and `&` or a template string adding to it fails with `U1001` before any text is made: the
 /// limit stops at `isize::MAX`, and the lengths are added with a check (0.39 #15).

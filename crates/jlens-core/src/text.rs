@@ -13,8 +13,12 @@ use std::ops::Deref;
 use std::rc::Rc;
 
 /// Below this length, `&` copies both sides into one text, as a node would cost more than the
-/// copy it saves.
-const JOIN_MIN: usize = 256;
+/// copy it saves. A joined string is never shorter.
+pub(crate) const JOIN_MIN: usize = 256;
+
+/// The bytes of a string read or copied that an evaluation counts as one visit (0.39 #14, #41),
+/// about as long as a visit of an item takes.
+pub(crate) const BYTES_PER_VISIT: usize = 16;
 
 thread_local! {
     /// The bytes copied on this thread by the joined strings read, since it started, wrapping.
@@ -141,6 +145,24 @@ impl Text {
         matches!(self, Text::Joined(_))
     }
 
+    /// Whether the string is two joined by `&` whose text is not made yet, which reading it
+    /// copies.
+    pub(crate) fn is_unmade(&self) -> bool {
+        matches!(self, Text::Joined(j) if j.text.get().is_none())
+    }
+
+    /// Appends the text to `out` without making the text of a rope, whose parts are copied
+    /// where they are: a copy, where making it and then appending it took two (0.39 #41).
+    pub(crate) fn push_to(&self, out: &mut String) {
+        match self {
+            Text::Flat(s) => out.push_str(s),
+            Text::Joined(j) => match j.text.get() {
+                Some(text) => out.push_str(text),
+                None => j.push_parts(out),
+            },
+        }
+    }
+
     /// Whether both are the same text in memory.
     pub(crate) fn ptr_eq(&self, other: &Text) -> bool {
         match (self, other) {
@@ -173,6 +195,16 @@ impl Joined {
             return text;
         }
         let mut out = String::with_capacity(self.len);
+        self.push_parts(&mut out);
+        // The parts are no longer needed: a loop that reads each string it grows would
+        // otherwise keep every one of them.
+        drop(self.parts.borrow_mut().take());
+        COPIED.with(|copied| copied.set(copied.get().wrapping_add(self.len as u64)));
+        self.text.get_or_init(|| out.into())
+    }
+
+    /// Appends the text of both parts to `out`, reading the text of those made.
+    fn push_parts(&self, out: &mut String) {
         // Joined strings nest as deep as the loop that made them ran, so the walk keeps its own
         // stack, right side below the left.
         let mut stack: Vec<Text> = Vec::new();
@@ -193,11 +225,24 @@ impl Joined {
                 }
             }
         }
-        // The parts are no longer needed: a loop that reads each string it grows would
-        // otherwise keep every one of them.
-        drop(self.parts.borrow_mut().take());
-        COPIED.with(|copied| copied.set(copied.get().wrapping_add(self.len as u64)));
-        self.text.get_or_init(|| out.into())
+    }
+}
+
+/// Puts back the count of bytes copied on this thread when dropped: an evaluation that a host
+/// function runs counts its own reads, which the evaluation that called the function would
+/// otherwise count again at its next step (0.39 #41).
+pub(crate) struct CopiedRestored(u64);
+
+impl CopiedRestored {
+    /// Keeps the count as it is now.
+    pub(crate) fn new() -> CopiedRestored {
+        CopiedRestored(copied())
+    }
+}
+
+impl Drop for CopiedRestored {
+    fn drop(&mut self) {
+        COPIED.with(|copied| copied.set(self.0));
     }
 }
 

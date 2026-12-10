@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
+use crate::text::BYTES_PER_VISIT;
 use crate::value::{self, DeepHasher, Map, SEQUENCE, Value, Visits, write_scalar};
 
 type R<'a> = Result<Value<'a>>;
@@ -378,14 +379,24 @@ pub(super) fn sort<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
         if !numbers && !arr.is_array_of_strings() {
             return Err(Error::new("D3070").with("index", 1));
         }
-        // Each comparison is a visit, as in a walk over values.
+        // Each comparison is a visit, as in a walk over values, and so are the bytes of two
+        // strings it may read, counted before: thirty joined strings of 4 MiB took 25 s past a
+        // timeout of 20 ms in fewer visits than a step (0.39 #41).
         let mut visits = ev.visits();
         merge_sort(items.items().clone(), &mut |x, y| {
-            visits.visit()?;
             Ok(match (x, y) {
-                (Value::Number(x), Value::Number(y)) => x > y,
-                (Value::String(x), Value::String(y)) => value::js_string_cmp(x, y).is_gt(),
-                _ => false,
+                (Value::Number(x), Value::Number(y)) => {
+                    visits.visit()?;
+                    x > y
+                }
+                (Value::String(x), Value::String(y)) => {
+                    visits.add(1 + x.len().min(y.len()) / BYTES_PER_VISIT)?;
+                    value::js_string_cmp(x, y).is_gt()
+                }
+                _ => {
+                    visits.visit()?;
+                    false
+                }
             })
         })?
     } else {
@@ -501,13 +512,26 @@ fn keep_by_list<'i, 'a>(
 /// 0.31 ms here.
 ///
 /// Each item kept a value is compared with is a visit: one for the value alone made the list
-/// quadratic in the items for a linear count (0.38 #31).
+/// quadratic in the items for a linear count (0.38 #31). So are the bytes of two strings of one
+/// length, which comparing reads (0.39 #41).
 #[inline]
 fn is_kept<'a>(kept: &[Value<'a>], v: &Value<'a>, visits: &mut Visits<'_>) -> Result<bool> {
     visits.add(kept.len() + 1)?;
     match v {
         Value::Number(x) => Ok(kept.iter().any(|k| matches!(k, Value::Number(y) if y == x))),
-        Value::String(x) => Ok(kept.iter().any(|k| matches!(k, Value::String(y) if y == x))),
+        Value::String(x) => {
+            for k in kept {
+                if let Value::String(y) = k
+                    && y.len() == x.len()
+                {
+                    visits.add(x.len() / BYTES_PER_VISIT)?;
+                    if y == x {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
         Value::Array(_) | Value::Object(_) => {
             for k in kept {
                 if v.deep_eq_walk(k, visits)? {
@@ -987,6 +1011,10 @@ pub(super) fn eval<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
         ),
         focus => focus,
     };
+    // Parsing makes a node for every few bytes, each costing more than a visit, which the parser
+    // never polls: each byte is a visit, counted before (five million characters took 931 ms
+    // past a timeout of 10 ms, 0.39 #41).
+    ev.visit(source.len())?;
     let mut ast =
         crate::parse(&source).map_err(|e| Error::new("D3120").with("value", e.message()))?;
     // The text may call `$eval` under a name bound outside it. Its nodes are not the

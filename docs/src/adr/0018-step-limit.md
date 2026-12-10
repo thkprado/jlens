@@ -128,6 +128,15 @@ timeout, a limit an application does not set changes nothing.
    take a slot for each item up to the last their comparisons reach, and the slots each adds
    are visits: a tie between the last items reaches every term at the end.
 
+   Since 0.39 #41 the text a built-in reads or copies counts too, a visit for each 16 bytes,
+   before the work: the parts `$join` copies, checked by their lengths before any is read; the
+   bytes `$sort` may compare of two strings, those `$distinct` hashes or compares of two of one
+   length; the short parts of a template string, which joins a long value as `&` does, without
+   a copy; the ropes a result or a host function's arguments make as they are written; and the
+   text `$eval` parses, a visit for each byte, as the parser polls nothing. An evaluation that a
+   host function runs puts the thread's count back when it ends, so the evaluation that called
+   the function does not count that one's reads.
+
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
    a size limit (`U1001`, which carries only a message) without reading the message, as it

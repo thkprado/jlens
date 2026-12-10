@@ -785,25 +785,42 @@ pub(super) fn join<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'
         return Ok(Value::Undefined);
     }
     let separator = text(&a, 1).unwrap_or_default();
-    let items = strs.items_or_self();
-    let parts: Vec<&str> = items
+    let items = match &strs {
+        Value::Array(items) => items.items().as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let part_len = |v: &Value<'a>| match v {
+        Value::String(s) => s.len(),
+        _ => 0,
+    };
+    // Checked by the lengths, before any text is read or copied: reading made the text of each
+    // joined string first, 80 of 4 MiB in 173 ms past a timeout of 50 ms (0.39 #41). The parts
+    // may share one long string many times, so many that the sum overflows a 32-bit `usize`
+    // (wasm32), which is then too long as well.
+    let len = items
         .iter()
-        .map(|v| v.as_str().unwrap_or_default())
-        .collect();
-    // Checked before joining: the parts may share one long string many times, so many that
-    // the sum overflows a 32-bit `usize` (wasm32), which is then too long as well.
-    let len = parts
-        .iter()
-        .try_fold(0usize, |sum, p| sum.checked_add(p.len()))
+        .try_fold(0usize, |sum, v| sum.checked_add(part_len(v)))
         .and_then(|sum| {
             separator
                 .len()
-                .checked_mul(parts.len().saturating_sub(1))
+                .checked_mul(items.len().saturating_sub(1))
                 .and_then(|seps| sum.checked_add(seps))
         })
         .unwrap_or(usize::MAX);
     ev.check_string(len)?;
-    Ok(Value::string(parts.join(&separator)))
+    // Each part is a visit, and so are the bytes copied, counted before the copy.
+    ev.visit(items.len())?;
+    ev.visit_bytes(len)?;
+    let mut out = String::with_capacity(len);
+    for (i, v) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(&separator);
+        }
+        if let Value::String(s) = v {
+            s.push_to(&mut out);
+        }
+    }
+    Ok(Value::string(out))
 }
 
 // ---------------------------------------------------------------------------------------------

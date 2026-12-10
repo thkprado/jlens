@@ -24,6 +24,7 @@ use crate::host::HostFunction;
 use crate::output::Builder;
 use crate::reads::Read as Needed;
 use crate::regex::{Offset, Regex};
+use crate::text::BYTES_PER_VISIT;
 pub(crate) use crate::text::Text;
 
 /// The fields of an object, in insertion order. Keys are shared: the objects of a converted
@@ -1323,6 +1324,11 @@ impl<'a> Value<'a> {
                 equal.add(pair);
                 Ok(true)
             }
+            // Strings of one length are compared by their bytes, at a visit each few (0.39 #41).
+            (Value::String(a), Value::String(b)) if a.len() == b.len() => {
+                equal.visits.add(a.len() / BYTES_PER_VISIT)?;
+                Ok(a == b)
+            }
             _ => Ok(self.strict_eq(other)),
         }
     }
@@ -1594,6 +1600,14 @@ impl<'a> Value<'a> {
             }
             Value::String(s) => {
                 charge(budget, s.len() + 2)?;
+                // Writing a joined string makes its text, a copy counted before it, as a step
+                // counts those an evaluation reads: written after the last step, four of 8 MiB
+                // went out within 200 steps (0.39 #41).
+                if s.is_unmade() {
+                    visits
+                        .add(s.len() / BYTES_PER_VISIT)
+                        .map_err(TooLarge::Limit)?;
+                }
                 builder.string(s)
             }
             Value::Array(a) => {
@@ -2232,6 +2246,10 @@ impl DeepHasher {
                 })
             }
             _ => {
+                // A string's bytes are read, at a visit each few (0.39 #41).
+                if let Value::String(s) = value {
+                    self.walk(s.len() / BYTES_PER_VISIT, visits)?;
+                }
                 let mut hasher = self.state.build_hasher();
                 write_scalar(&mut hasher, value, usize::MAX);
                 Some((hasher.finish(), 0))
@@ -2428,8 +2446,25 @@ pub(crate) fn round15(n: f64) -> f64 {
 }
 
 /// Compares strings like JavaScript's `<`, by UTF-16 code units.
+///
+/// The bytes both start with are skipped first, compared a block at a time: those code units are
+/// equal. Unit by unit, two strings of 4 MiB that differ at the end took 5 ms to compare, and
+/// take 0.16 ms on the Ryzen; short strings take no longer (0.39 #41).
 pub(crate) fn js_string_cmp(a: &str, b: &str) -> Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let shorter = x.len().min(y.len());
+    let mut same = 0;
+    while same + 64 <= shorter && x[same..same + 64] == y[same..same + 64] {
+        same += 64;
+    }
+    while same < shorter && x[same] == y[same] {
+        same += 1;
+    }
+    // Back to the start of the character the strings differ in: before, both are the same text.
+    while !a.is_char_boundary(same) {
+        same -= 1;
+    }
+    a[same..].encode_utf16().cmp(b[same..].encode_utf16())
 }
 
 /// Writes `s` as a JSON string literal with `JSON.stringify` escaping.
@@ -2947,6 +2982,30 @@ mod tests {
         assert!(a.deep_eq(&b).unwrap());
         assert!(!a.strict_eq(&b));
         assert_eq!(js_string_cmp("a", "b"), Ordering::Less);
+    }
+
+    /// Strings compare as their UTF-16 code units after any prefix they share, a long one
+    /// skipped by blocks, and the characters they differ in sharing their first bytes.
+    #[test]
+    fn strings_compare_by_code_units_after_their_prefix() {
+        let long = "ab".repeat(100);
+        for (a, b) in [
+            ("a", "b"),
+            ("", "a"),
+            ("ab", "abc"),
+            ("\u{e9}", "\u{ea}"),
+            ("x\u{ff61}", "x\u{1f600}"),
+            ("\u{1f600}", "\u{1f601}"),
+            ("\u{7ff}", "\u{800}"),
+        ] {
+            for prefix in ["", "q", long.as_str()] {
+                let (a, b) = (format!("{prefix}{a}"), format!("{prefix}{b}"));
+                let units = a.encode_utf16().cmp(b.encode_utf16());
+                assert_eq!(js_string_cmp(&a, &b), units, "{a:?} {b:?}");
+                assert_eq!(js_string_cmp(&b, &a), units.reverse(), "{a:?} {b:?}");
+                assert_eq!(js_string_cmp(&a, &a), Ordering::Equal);
+            }
+        }
     }
 
     /// Fields compared in pairs while the keys agree, then looked up: the order of the keys
