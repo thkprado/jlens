@@ -573,19 +573,23 @@ fn bindings_not_in_their_form_fail_cleanly() {
     assert_eq!(jlens_buffer_free(functions), 1);
     let unknown = reply(jlens_bindings_new(u64::MAX, 0, Some(function), 0));
     assert_eq!(code(unknown), (json!("U2002"), json!("buffer")));
-    // A variable nested too deep to keep.
-    let mut deep = Vec::new();
-    for _ in 0..1_001 {
-        deep.extend_from_slice(&[ARRAY, 1, 0, 0, 0]);
+    // A variable nested too deep to keep; the object around the variables is no level of theirs,
+    // so one of 1,000 levels is kept, as an input of 1,000 levels is (0.39 #47).
+    for (levels, kept) in [(1_000, true), (1_001, false)] {
+        let mut object = vec![OBJECT_TAG, 1, 0, 0, 0];
+        for _ in 0..levels {
+            object.extend_from_slice(&[ARRAY, 1, 0, 0, 0]);
+        }
+        object.push(0);
+        object.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, b'x']);
+        let variables = buffer(&object);
+        match (reply(jlens_bindings_new(0, variables, None, 0)), kept) {
+            (Reply::Handle(bindings), true) => assert_eq!(jlens_bindings_free(bindings), 1),
+            (made, false) => assert_eq!(code(made).0, json!("U1001"), "{levels} levels"),
+            (made, true) => panic!("{levels} levels: {made:?}"),
+        }
+        assert_eq!(jlens_buffer_free(variables), 1);
     }
-    deep.push(0);
-    let mut object = vec![OBJECT_TAG, 1, 0, 0, 0];
-    object.extend(deep);
-    object.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, b'x']);
-    let variables = buffer(&object);
-    let too_deep = reply(jlens_bindings_new(0, variables, None, 0));
-    assert_eq!(code(too_deep).0, json!("U1001"));
-    assert_eq!(jlens_buffer_free(variables), 1);
 }
 
 const OBJECT_TAG: u8 = jlens_capi::values::OBJECT;

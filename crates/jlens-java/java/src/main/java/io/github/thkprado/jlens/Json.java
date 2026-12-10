@@ -8,7 +8,10 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 
 /**
  * The JSON the package reads and writes itself: error envelopes, reads, options, diagnostics
@@ -79,6 +82,21 @@ final class Json {
         }
     }
 
+    /**
+     * An unmodifiable copy of {@code map}, sorted by key, for the compact constructor of a
+     * record (0.39 #47): a {@code null} map, key or value fails here, not later.
+     *
+     * @throws NullPointerException naming {@code what}
+     */
+    static <V> SortedMap<String, V> sorted(Map<String, V> map, String what) {
+        Objects.requireNonNull(map, what);
+        TreeMap<String, V> copy = new TreeMap<>();
+        map.forEach((key, value) -> copy.put(
+                Objects.requireNonNull(key, () -> "a key of " + what),
+                Objects.requireNonNull(value, () -> "the value of " + key + " in " + what)));
+        return Collections.unmodifiableSortedMap(copy);
+    }
+
     /** {@code value}, which must be an object, as a map; {@code what} names it in the failure. */
     @SuppressWarnings("unchecked")
     static Map<String, Object> object(Object value, String what) {
@@ -119,7 +137,8 @@ final class Json {
      * NaN}, and a value that holds itself has no text (0.39 #26).
      *
      * @throws IllegalArgumentException for a number that is not finite or not of those types, a
-     *     map or a list that holds itself, or a value that is not JSON
+     *     map key that is not a {@code String} ({@code null} included), a map or a list that holds
+     *     itself, or a value that is not JSON
      */
     static String write(Object value) {
         StringBuilder out = new StringBuilder();
@@ -152,9 +171,12 @@ final class Json {
                     left.add(new Close(map, '}'));
                     List<Map.Entry<?, ?>> members = new ArrayList<>(map.entrySet());
                     for (int i = members.size() - 1; i >= 0; i--) {
+                        if (!(members.get(i).getKey() instanceof String key)) {
+                            throw new IllegalArgumentException(
+                                    "not a JSON value: a map key is not a String: " + members.get(i).getKey());
+                        }
                         left.add(members.get(i).getValue());
-                        left.add(new Text((i > 0 ? "," : "")
-                                + quote(String.valueOf(members.get(i).getKey())) + ":"));
+                        left.add(new Text((i > 0 ? "," : "") + quote(key) + ":"));
                     }
                 }
                 case List<?> list -> {

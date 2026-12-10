@@ -265,6 +265,24 @@ impl<'b> Decoder<'b> {
         self.nested(0)
     }
 
+    /// The fields of an object that must be the last value, each read as a value of its own, at
+    /// level 0, as the object only wraps them (the variables of bindings, 0.39 #47); `None`
+    /// when the next value is not an object, with nothing read.
+    pub fn last_fields(&mut self) -> Result<Option<Map<String, Value>>, Error> {
+        if self.bytes.first() != Some(&OBJECT) {
+            return Ok(None);
+        }
+        self.bytes = &self.bytes[1..];
+        let fields = self.fields(0)?;
+        match self.end() {
+            Ok(()) => Ok(Some(fields)),
+            Err(error) => {
+                drop_json(Value::Object(fields));
+                Err(error)
+            }
+        }
+    }
+
     /// The next value, `None` for [`UNDEFINED`].
     pub fn argument(&mut self) -> Result<Option<Value>, Error> {
         match self.bytes.first() {
@@ -352,33 +370,36 @@ impl<'b> Decoder<'b> {
                     }
                     Value::Array(items)
                 }
-                OBJECT => {
-                    let count = self.u32()?;
-                    let mut fields = Map::with_capacity(count.min(self.bytes.len()));
-                    for _ in 0..count {
-                        match self.nested(depth + 1).and_then(|value| match self.key() {
-                            Ok(key) => Ok((key, value)),
-                            Err(error) => {
-                                drop_json(value);
-                                Err(error)
-                            }
-                        }) {
-                            Ok((key, value)) => {
-                                if let Some(replaced) = fields.insert(key, value) {
-                                    drop_json(replaced);
-                                }
-                            }
-                            Err(error) => {
-                                drop_json(Value::Object(fields));
-                                return Err(error);
-                            }
-                        }
-                    }
-                    Value::Object(fields)
-                }
+                OBJECT => Value::Object(self.fields(depth + 1)?),
                 tag => return Err(malformed(&format!("a value of unknown tag {tag}"))),
             })
         })
+    }
+
+    /// An object's count and fields, after its tag; each field's value at `depth`.
+    fn fields(&mut self, depth: usize) -> Result<Map<String, Value>, Error> {
+        let count = self.u32()?;
+        let mut fields = Map::with_capacity(count.min(self.bytes.len()));
+        for _ in 0..count {
+            match self.nested(depth).and_then(|value| match self.key() {
+                Ok(key) => Ok((key, value)),
+                Err(error) => {
+                    drop_json(value);
+                    Err(error)
+                }
+            }) {
+                Ok((key, value)) => {
+                    if let Some(replaced) = fields.insert(key, value) {
+                        drop_json(replaced);
+                    }
+                }
+                Err(error) => {
+                    drop_json(Value::Object(fields));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(fields)
     }
 
     fn key(&mut self) -> Result<String, Error> {

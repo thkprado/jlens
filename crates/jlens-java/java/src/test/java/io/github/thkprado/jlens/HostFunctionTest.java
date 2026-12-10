@@ -113,6 +113,32 @@ class HostFunctionTest {
             at = inner;
         }
         assertEquals("U1001", assertThrows(JlensException.class, () -> Bindings.of(Map.of("deep", deep))).code());
+        // Roadmap 0.39 #47: the object around the variables counted as a level, so a variable
+        // of 1,000 levels failed, where an audit takes that input.
+        try (Expression count = Expression.compile("$count($)")) {
+            for (int levels : new int[] {1_000, 1_001}) {
+                List<Object> value = new ArrayList<>();
+                List<Object> inner = value;
+                for (int i = 1; i < levels; i++) {
+                    List<Object> next = new ArrayList<>();
+                    inner.add(next);
+                    inner = next;
+                }
+                inner.add(1);
+                if (levels == 1_000) {
+                    assertNull(count.evaluateWithAudit(value).error());
+                    try (Bindings kept = Bindings.of(Map.of("deep", value))) {
+                        assertEquals(1L, evaluate("$count($deep)", kept));
+                    }
+                } else {
+                    // An input too deep is refused before the evaluation, not audited.
+                    assertEquals("U1001", assertThrows(JlensException.class,
+                            () -> count.evaluateWithAudit(value)).code());
+                    assertEquals("U1001", assertThrows(JlensException.class,
+                            () -> Bindings.of(Map.of("deep", value))).code());
+                }
+            }
+        }
         Bindings closed = Bindings.of(Map.of("x", 1));
         closed.close();
         closed.close();

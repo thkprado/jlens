@@ -1,11 +1,13 @@
 package io.github.thkprado.jlens;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -161,6 +163,28 @@ class ExpressionTest {
         String json = new Read.Fields(Map.of("\uD800", Read.WHOLE)).toJson();
         assertEquals("{\"\uFFFD\":true}", json);
         assertEquals(new Read.Fields(Map.of("\uFFFD", Read.WHOLE)), Read.fromJson(json));
+        // Roadmap 0.39 #47: reads were compared by that text, so these three were one.
+        List<Read> reads = List.of(new Read.Fields(Map.of("\uD800", Read.WHOLE)),
+                new Read.Fields(Map.of("\uDC00", Read.WHOLE)),
+                new Read.Fields(Map.of("\uFFFD", Read.WHOLE)));
+        for (int i = 0; i < reads.size(); i++) {
+            for (int j = 0; j < reads.size(); j++) {
+                assertEquals(i == j, reads.get(i).equals(reads.get(j)), i + " and " + j);
+            }
+        }
+        assertNotEquals(new Read.Fields(Map.of("a", Read.WHOLE)),
+                new Read.Fields(Map.of("a", new Read.Fields(Map.of()))));
+        assertNotEquals(new Read.Fields(Map.of("a", Read.WHOLE)),
+                new Read.Fields(Map.of("a", Read.WHOLE, "b", Read.WHOLE)));
+        // And their constructors took nulls that failed later.
+        Map<String, Read> nullRead = new HashMap<>();
+        nullRead.put("a", null);
+        Map<String, Read> nullName = new HashMap<>();
+        nullName.put(null, Read.WHOLE);
+        for (Map<String, Read> fields : java.util.Arrays.asList(nullRead, nullName, null)) {
+            assertThrows(NullPointerException.class, () -> new Read.Fields(fields));
+            assertThrows(NullPointerException.class, () -> new Reads(null, fields, false));
+        }
         // Native.utf8 looks for '?' eight bytes at a time: a mark at every place of a text of up
         // to 20 chars, beside a lone surrogate, a '?', a pair or an accent.
         for (int length = 1; length <= 20; length++) {

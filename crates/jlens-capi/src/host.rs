@@ -103,19 +103,19 @@ fn make(
     let variables = match variables {
         0 => None,
         variables => Some(
-            buffers::with(variables, |bytes| Decoder::new(bytes).last_value())
+            // The wrapping object is no level of the variables (0.39 #47).
+            buffers::with(variables, |bytes| Decoder::new(bytes).last_fields())
                 .ok_or_else(|| unknown("buffer", variables))?,
         ),
     };
     let mut bindings = Bindings::new();
     match variables.transpose().map_err(|e| failure(&e, ""))? {
-        Some(Value::Object(fields)) => {
+        Some(Some(fields)) => {
             for (name, value) in fields {
                 bindings = bindings.var(name, value);
             }
         }
-        Some(other) => {
-            drop_json(other);
+        Some(None) => {
             return Err(invalid(
                 "variables",
                 format!("not an object (tag {OBJECT})"),

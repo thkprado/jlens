@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -382,6 +383,42 @@ class UsesTest {
         // A list met twice, not inside itself, is written twice.
         assertEquals("{\"input\":{\"a\":{\"enum\":[[1],[1]]}},\"bindings\":{}}",
                 uses(List.of(shared, shared)).toJson());
+        // Roadmap 0.39 #47: a null key, or one that is not a String, was written as its
+        // toString, so two maps could give one text.
+        Map<Object, Object> nullKey = new HashMap<>();
+        nullKey.put(null, 1);
+        for (Map<?, ?> odd : List.of(nullKey, Map.of(1, 2), Map.of('a', 1))) {
+            IllegalArgumentException refused =
+                    assertThrows(IllegalArgumentException.class, () -> uses(List.of(odd)).toJson());
+            assertTrue(refused.getMessage().contains("not a String"), refused.getMessage());
+        }
+    }
+
+    @Test
+    void recordsRefuseNullsWhenMade() {
+        // Roadmap 0.39 #47: the compact constructors took nulls that failed later.
+        Map<String, Use> nullPath = new HashMap<>();
+        nullPath.put(null, null);
+        Map<String, Use> nullUse = new HashMap<>();
+        nullUse.put("a", null);
+        for (Map<String, Use> paths : List.of(nullPath, nullUse)) {
+            assertThrows(NullPointerException.class, () -> new Uses(paths, Map.of(), false));
+            assertThrows(NullPointerException.class, () -> new Uses(null, Map.of("x", paths), false));
+            assertThrows(NullPointerException.class,
+                    () -> new UsesChanges.PathChanges(paths, Map.of(), Map.of()));
+            assertThrows(NullPointerException.class,
+                    () -> new UsesChanges.PathChanges(Map.of(), paths, Map.of()));
+        }
+        assertThrows(NullPointerException.class, () -> new Uses(null, null, false));
+        assertThrows(NullPointerException.class,
+                () -> new UsesChanges.PathChanges(Map.of(), Map.of(), null));
+        UsesChanges.PathChanges none = new UsesChanges.PathChanges(Map.of(), Map.of(), Map.of());
+        assertThrows(NullPointerException.class, () -> new UsesChanges(null, Map.of(), null));
+        Map<String, UsesChanges.PathChanges> nullChange = new HashMap<>();
+        nullChange.put("x", null);
+        assertThrows(NullPointerException.class, () -> new UsesChanges(none, nullChange, null));
+        assertTrue(new UsesChanges(none, Map.of(), null).isEmpty());
+        assertEquals(new Uses(null, Map.of(), false), new Uses(null, Map.of(), false));
     }
 
     /** An answer whose one path has {@code enumeration}. */

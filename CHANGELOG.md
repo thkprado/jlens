@@ -259,6 +259,16 @@ All notable changes are recorded here. The format follows
   `U1004`: both are now raised. A lone surrogate in `now` raises `ValueError`, not
   `UnicodeEncodeError`, and in the name of a capture limit `ValueError` (an unknown limit),
   not `TypeError`.
+- Java: map keys, the variables' depth, reads compared, nulls (0.39 #47). A map key that is
+  `null` or not a `String`, in the JSON a record writes (an enumeration of `Uses`), was
+  written as its `toString`, so that two maps could give one text: it now throws
+  `IllegalArgumentException`, as the values of an evaluation do. The object around the
+  variables of `Bindings` counted as one of their levels, so that a variable nested exactly
+  1,000 levels deep failed with `U1001`, where `evaluateWithAudit` takes that input. Two
+  `Read.Fields` were compared by their JSON text, in which a lone surrogate becomes U+FFFD, so
+  that reads of different fields were equal: they are now compared field by field. The
+  constructors of `Read.Fields`, `Reads`, `Uses`, `UsesChanges` and `PathChanges` throw
+  `NullPointerException` for a `null` map, key or value, which failed later.
 
 ### Step counts
 

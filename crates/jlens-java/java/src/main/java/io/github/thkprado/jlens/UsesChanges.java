@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.Function;
 
@@ -31,9 +32,15 @@ import java.util.function.Function;
  */
 public record UsesChanges(
         PathChanges input, Map<String, PathChanges> bindings, Change<Boolean> everyBinding) {
-    /** Copies {@code bindings}, sorted by name. */
+    /**
+     * Copies {@code bindings}, sorted by name.
+     *
+     * @throws NullPointerException when {@code input}, {@code bindings}, or a name or change
+     *     in it, is {@code null}
+     */
     public UsesChanges {
-        bindings = Collections.unmodifiableSortedMap(new TreeMap<>(bindings));
+        Objects.requireNonNull(input, "input");
+        bindings = Json.sorted(bindings, "bindings");
     }
 
     /**
@@ -48,11 +55,15 @@ public record UsesChanges(
      */
     public record PathChanges(
             Map<String, Use> added, Map<String, Use> removed, Map<String, UseChanges> changed) {
-        /** Copies the maps, sorted by path. */
+        /**
+         * Copies the maps, sorted by path.
+         *
+         * @throws NullPointerException when a map, or a path or what it maps to, is {@code null}
+         */
         public PathChanges {
-            added = Collections.unmodifiableSortedMap(new TreeMap<>(added));
-            removed = Collections.unmodifiableSortedMap(new TreeMap<>(removed));
-            changed = Collections.unmodifiableSortedMap(new TreeMap<>(changed));
+            added = Json.sorted(added, "added");
+            removed = Json.sorted(removed, "removed");
+            changed = Json.sorted(changed, "changed");
         }
 
         /** {@return whether nothing changed} */

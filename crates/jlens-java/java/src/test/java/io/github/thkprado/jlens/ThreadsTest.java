@@ -133,6 +133,8 @@ class ThreadsTest {
                         Json.members("{\"e\":" + array + "}").keySet());
                 Read read = Read.fromJson(object);
                 assertEquals(object, read.toJson());
+                // Compared field by field (0.39 #47), down to the last level.
+                assertFalse(read.equals(Read.fromJson("{\"a\":".repeat(depth) + "{}" + "}".repeat(depth))));
                 // The analysis of an expression stops short of such depths; reads made by hand.
                 Reads reads = Reads.fromJson("{\"input\":" + object + ",\"bindings\":{\"b\":" + object + "}}");
                 Reads again = Reads.fromJson(reads.toJson());

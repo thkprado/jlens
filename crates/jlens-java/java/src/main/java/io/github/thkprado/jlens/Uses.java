@@ -34,12 +34,16 @@ import java.util.TreeMap;
  */
 public record Uses(
         Map<String, Use> input, Map<String, Map<String, Use>> bindings, boolean everyBinding) {
-    /** Copies the maps, sorted by path and by name. */
+    /**
+     * Copies the maps, sorted by path and by name.
+     *
+     * @throws NullPointerException when {@code bindings}, or a name, path or use in a map, is
+     *     {@code null}
+     */
     public Uses {
-        if (input != null) input = Collections.unmodifiableSortedMap(new TreeMap<>(input));
-        TreeMap<String, Map<String, Use>> copy = new TreeMap<>();
-        bindings.forEach((name, paths) ->
-                copy.put(name, Collections.unmodifiableSortedMap(new TreeMap<>(paths))));
+        if (input != null) input = Json.sorted(input, "input");
+        TreeMap<String, Map<String, Use>> copy = new TreeMap<>(Json.sorted(bindings, "bindings"));
+        copy.replaceAll((name, paths) -> Json.sorted(paths, "the paths of " + name));
         bindings = Collections.unmodifiableSortedMap(copy);
     }
 

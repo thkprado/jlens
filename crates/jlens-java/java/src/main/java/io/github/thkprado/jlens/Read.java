@@ -27,19 +27,55 @@ public sealed interface Read permits Read.Whole, Read.Fields {
      * @param fields the fields read, by name
      */
     record Fields(Map<String, Read> fields) implements Read {
-        /** Copies {@code fields}, sorted by name. */
+        /**
+         * Copies {@code fields}, sorted by name.
+         *
+         * @throws NullPointerException when {@code fields}, a name or a read is {@code null}
+         */
         public Fields {
-            fields = java.util.Collections.unmodifiableSortedMap(new TreeMap<>(fields));
+            fields = Json.sorted(fields, "fields");
         }
 
-        /** Equal to {@code other} when it reads the same fields, at every depth. */
+        /**
+         * Equal to {@code other} when it reads the same fields, at every depth: names compared as
+         * they are, lone surrogates included (0.39 #47).
+         */
         @Override
         public boolean equals(Object other) {
-            return other instanceof Fields fields && toJson().equals(fields.toJson());
+            if (!(other instanceof Fields that)) return false;
+            // The pairs of field maps left to compare, without recursion.
+            List<Map<String, Read>> left = new ArrayList<>(List.of(fields, that.fields));
+            while (!left.isEmpty()) {
+                Map<String, Read> b = left.removeLast();
+                Map<String, Read> a = left.removeLast();
+                if (a == b) continue;
+                if (a.size() != b.size()) return false;
+                // Both are sorted by name the same way.
+                Iterator<Map.Entry<String, Read>> bs = b.entrySet().iterator();
+                for (Map.Entry<String, Read> fa : a.entrySet()) {
+                    Map.Entry<String, Read> fb = bs.next();
+                    if (!fa.getKey().equals(fb.getKey())) return false;
+                    switch (fa.getValue()) {
+                        case Whole _ -> {
+                            if (!(fb.getValue() instanceof Whole)) return false;
+                        }
+                        case Fields(Map<String, Read> ours) -> {
+                            if (!(fb.getValue() instanceof Fields(Map<String, Read> theirs))) {
+                                return false;
+                            }
+                            left.add(ours);
+                            left.add(theirs);
+                        }
+                    }
+                }
+            }
+            return true;
         }
 
+        /** {@return a hash of the fields read, at every depth} */
         @Override
         public int hashCode() {
+            // Equal reads have one JSON form; two with one form are rarely both in a set.
             return toJson().hashCode();
         }
 

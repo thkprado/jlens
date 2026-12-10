@@ -1,7 +1,6 @@
 package io.github.thkprado.jlens;
 
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.TreeMap;
@@ -15,9 +14,13 @@ import java.util.TreeMap;
  * @param everyBinding whether it may read any binding whole, as {@code $eval} can
  */
 public record Reads(Read input, Map<String, Read> bindings, boolean everyBinding) {
-    /** Copies {@code bindings}, sorted by name. */
+    /**
+     * Copies {@code bindings}, sorted by name.
+     *
+     * @throws NullPointerException when {@code bindings}, a name or a read in it is {@code null}
+     */
     public Reads {
-        bindings = Collections.unmodifiableSortedMap(new TreeMap<>(bindings));
+        bindings = Json.sorted(bindings, "bindings");
     }
 
     /**
