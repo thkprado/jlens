@@ -50,13 +50,14 @@ All notable changes are recorded here. The format follows
   trust, and restarts the server when the workspace is trusted. `jlens_lsp::run_with` and
   `run_stdio_with` take the `jlens_lsp::config::Trust`, as do `Entry::service_with`,
   `Entry::declare_with` and their `Settings` counterparts.
-- jlens follows jsonata-js 2.3.2, which gives the results jlens already gave for a group-by on
+- jlens follows jsonata-js 2.3.3, which gives the results jlens already gave for a group-by on
   a call in tail position of a lambda, an order-by after a step that binds a variable, and
-  `$spread` of a function (2.3.1), and makes `$pad`, `$length` and `$substring` use memory in
-  proportion to their result (2.3.2), as jlens's did. The differential tests run against it, and
-  two rows of `compatibility.md` are gone. The suite comes from 2.3.2: jlens passes 2,007 of its
-  2,013 cases, and skips the four new ones whose result holds a lone surrogate, as it skipped
-  two before.
+  `$spread` of a function (2.3.1), makes `$pad`, `$length` and `$substring` use memory in
+  proportion to their result (2.3.2), and matches a call's arguments to a signature without
+  backtracking (2.3.3), as jlens's did. The differential tests run against it, and two rows of
+  `compatibility.md` are gone. The suite comes from 2.3.3: jlens passes 2,014 of its 2,020
+  cases, the seven new cases of signatures' quantifiers among them, and skips the four new ones
+  whose result holds a lone surrogate, as it skipped two before.
 - The warnings that quote the expression (`W0206`, `W0210`, `W0214` and `W0215`) quote a source
   written over several lines by its first line and `…`, so that `check` prints each message on
   one line and the problem matcher annotates it.

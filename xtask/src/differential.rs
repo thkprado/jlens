@@ -1,4 +1,4 @@
-//! `cargo xtask differential`: generated expressions run in jlens and in jsonata-js 2.3.2,
+//! `cargo xtask differential`: generated expressions run in jlens and in jsonata-js 2.3.3,
 //! which must agree on the result or on the error code.
 //!
 //! The generator is seeded, so a run is reproduced by its seed. The cases go to

@@ -1,6 +1,6 @@
 # Compatibility with jsonata-js
 
-jlens targets the behaviour of jsonata-js **2.3.2**, as specified by its official test suite. It
+jlens targets the behaviour of jsonata-js **2.3.3**, as specified by its official test suite. It
 copies that behaviour, quirks included, unless copying would cost precision, correctness or
 performance: a result made inexact by JavaScript's rounding, a result that is wrong by the JSONata
 documentation or exposes a JavaScript internal, or a slower common path. This page records
@@ -25,7 +25,9 @@ returns a function unchanged (#887). jlens gave those results already, the first
 jsonata-js 2.3.2 changed one result: `$pad`, `$length` and `$substring` use memory in proportion
 to their result (#892), as jlens's did, and `$substring` with an undefined start
 (`$substring('abc', $missing)`) gives `""` where it gave the whole string; jlens gives `""`
-since 0.39.
+since 0.39. jsonata-js 2.3.3 changed no result: it matches a call's arguments to the
+parameters of a signature without backtracking (#898, advisory GHSA-rh36-2cjc-63v9), as jlens has
+done since 0.38, in time in proportion to the parameters times the arguments.
 
 ## Differences
 

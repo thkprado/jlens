@@ -1057,6 +1057,13 @@ function-signatures/case037
 function-signatures/case038
 function-signatures/case039
 function-signatures/case040
+function-signatures/quantifiers#0
+function-signatures/quantifiers#1
+function-signatures/quantifiers#2
+function-signatures/quantifiers#3
+function-signatures/quantifiers#4
+function-signatures/quantifiers#5
+function-signatures/quantifiers#6
 function-sort/case000
 function-sort/case001
 function-sort/case002

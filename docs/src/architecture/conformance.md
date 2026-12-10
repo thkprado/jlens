@@ -2,7 +2,7 @@
 
 jlens vendors the language-neutral test suite of the reference implementation
 ([jsonata-js](https://github.com/jsonata-js/jsonata), MIT) in `tests/jsonata-suite/`, from
-its tag v2.3.2. The suite has 103 groups and 2,013 cases. The harness lives in
+its tag v2.3.3. The suite has 103 groups and 2,020 cases. The harness lives in
 `crates/jlens-core/tests/conformance.rs` and mirrors `test/run-test-suite.js`:
 
 - Each case is one test, named `<group>/<file>`, or `<group>/<file>#<index>` for files that hold
@@ -141,7 +141,7 @@ whose tail calls were marked without growing the stack. They are not tracked fur
 ## Differential testing
 
 The suite covers the cases its authors thought of. Differential testing covers others: it
-generates expressions and runs them in jlens and in jsonata-js 2.3.2, which must agree on the
+generates expressions and runs them in jlens and in jsonata-js 2.3.3, which must agree on the
 result or, when the expression fails, on the error code.
 
 ```sh
