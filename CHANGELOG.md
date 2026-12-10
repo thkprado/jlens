@@ -212,6 +212,12 @@ All notable changes are recorded here. The format follows
   other items it picks from that level, where it asked the source for each again.
   A partial application of a host function passes every argument, those past its arity
   included: `$f(?, 2)(1)` gave a function of arity 1 only `[1]` (`compatibility.md`).
+- Audits of long strings in linear time (0.39 #43). An audit capturing a string that a loop
+  appends to read its first characters down every string the loop made before: 32,000 blocks
+  of 256 bytes took 16.9 s audited in full, 14 ms unaudited, and take 130 ms. A joined string
+  keeps the first characters an audit read from it, which the next one reads. Object keys in
+  captured values are cut at `max_string` characters as strings are, where they were kept
+  whole; of two keys cut alike, the first stays.
 
 ### Step counts
 

@@ -11,7 +11,7 @@ package io.github.thkprado.jlens;
  *
  * @param maxItems the items kept of an array, and the fields of an object, in captured values
  *     (10 by default)
- * @param maxString the characters kept of a string in captured values (200 by default)
+ * @param maxString the characters kept of a string or an object's key in captured values (200 by default)
  * @param maxDepth the nesting depth kept in captured values (4 by default)
  * @param maxRejected the rejected items kept as samples per filter (5 by default)
  * @param maxNodes the nodes recorded in the tree, the root included; past them, a node is

@@ -12,7 +12,7 @@ class CaptureLimits(TypedDict, total=False):
     max_items: int
     """Items kept from an array (and fields from an object) in captured values. Default 10."""
     max_string: int
-    """Characters kept from a string in captured values. Default 200."""
+    """Characters kept from a string, and from an object's key, in captured values. Default 200."""
     max_depth: int
     """Nesting depth kept in captured values. Default 4."""
     max_rejected: int

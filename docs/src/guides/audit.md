@@ -116,7 +116,7 @@ Audits of large documents stay bounded. `CaptureLimits` sets:
 | Limit | Default | Effect |
 |---|---|---|
 | `max_items` | 10 | Items (or object fields) kept per captured value; the rest becomes `"… N more"` |
-| `max_string` | 200 | Characters kept per string; longer strings end with `…` |
+| `max_string` | 200 | Characters kept per string and per object key; longer ones end with `…` |
 | `max_depth` | 4 | Nesting depth kept in captured values |
 | `max_rejected` | 5 | Rejected items kept per filter |
 | `max_nodes` | 10,000 | Recorded nodes, the root included; past it, a node is dropped, its recorded descendants and filters going to its parent, and `truncated` is set. A cut tree holds `node_count` nodes, all reached from the root |

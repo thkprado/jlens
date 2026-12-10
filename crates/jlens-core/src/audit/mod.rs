@@ -205,7 +205,7 @@ pub const MAX_TREE_DEPTH: usize = 250;
 pub struct CaptureLimits {
     /// Items kept from an array (and fields from an object) in captured values.
     pub max_items: usize,
-    /// Characters kept from a string in captured values.
+    /// Characters kept from a string, and from an object's key, in captured values.
     pub max_string: usize,
     /// Nesting depth kept in captured values.
     pub max_depth: usize,
@@ -613,7 +613,8 @@ pub(crate) fn capture(v: &Value<'_>, limits: &CaptureLimits, depth: usize) -> Op
             let mut map = serde_json::Map::new();
             for (k, v) in o.iter().take(limits.max_items) {
                 if let Some(j) = nest(depth + 1, || capture(v, limits, depth + 1)) {
-                    map.insert(k.to_string(), j);
+                    // A key is cut as a string is (0.39 #43); of two cut alike, the first stays.
+                    map.entry(cut(k, limits.max_string)).or_insert(j);
                 }
             }
             if o.len() > limits.max_items {
@@ -626,6 +627,14 @@ pub(crate) fn capture(v: &Value<'_>, limits: &CaptureLimits, depth: usize) -> Op
         }
         other => other.to_json()?,
     })
+}
+
+/// The first `max` characters of `s`, followed by `…` when more follow.
+fn cut(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s.to_owned(),
+    }
 }
 
 /// FNV-1a, 64 bits, as 16 hexadecimal digits.

@@ -114,7 +114,7 @@ export type AuditLevel = "off" | "decisions" | "full";
 export interface CaptureLimits {
   /** Items kept from an array (and fields from an object) in captured values. Default 10. */
   maxItems: number;
-  /** Characters kept from a string in captured values. Default 200. */
+  /** Characters kept from a string, and from an object's key, in captured values. Default 200. */
   maxString: number;
   /** Nesting depth kept in captured values. Default 4. */
   maxDepth: number;

@@ -50,6 +50,20 @@ pub(crate) struct Joined {
     parts: RefCell<Option<(Text, Text)>>,
     /// The text, once read.
     text: OnceCell<Rc<str>>,
+    /// The first characters, once an audit has captured them: the next string a loop appends
+    /// to holds this one on its left, and reading its prefix walked down every string the loop
+    /// made before, which made an audit of the loop quadratic (0.39 #43).
+    head: OnceCell<Box<Head>>,
+}
+
+/// The first characters of a string joined by `&`, as [`Text::prefix`] read them.
+struct Head {
+    /// The characters asked for.
+    max: usize,
+    /// The first `max` characters, or the whole text when it is shorter.
+    text: Rc<str>,
+    /// Whether more characters follow.
+    more: bool,
 }
 
 impl Text {
@@ -110,16 +124,39 @@ impl Text {
     /// The first `max` characters, and whether more follow, read without making the text of a
     /// rope: an audit's capture keeps only a prefix, and making the text would count a read
     /// that the evaluation without the audit may never make (0.39 #14).
+    ///
+    /// The ropes it walks down to the first characters keep them, so that a loop that appends
+    /// to a string, whose next string holds this one on its left, is audited in linear time
+    /// (0.39 #43). A prefix costs what it keeps and the nodes on the way to it, those down to
+    /// the first characters only the first time.
     pub(crate) fn prefix(&self, max: usize) -> (String, bool) {
         let mut out = String::new();
         let mut taken = 0;
         let mut stack = vec![self.clone()];
-        while let Some(part) = stack.pop() {
-            let text: &str = match &part {
-                Text::Flat(s) => s,
-                Text::Joined(j) => match j.text.get() {
-                    Some(text) => text,
-                    None => {
+        // The ropes entered before any character was taken: they begin with the prefix too.
+        let mut first: Vec<Rc<Joined>> = Vec::new();
+        // The prefix kept by the first of them that kept one, when it is the whole prefix: those
+        // entered share it rather than each keeping a copy.
+        let mut kept: Option<Rc<str>> = None;
+        let more = 'walk: loop {
+            let Some(part) = stack.pop() else {
+                break false;
+            };
+            let (text, cut): (&str, bool) = match &part {
+                Text::Flat(s) => (s, false),
+                Text::Joined(j) => match (j.text.get(), j.head(max)) {
+                    (Some(text), _) => (text, false),
+                    // Exactly `max` characters when more follow, all of which are taken.
+                    (None, Some(head)) => {
+                        if head.more && out.is_empty() {
+                            kept = Some(head.text.clone());
+                        }
+                        (&head.text, head.more)
+                    }
+                    (None, None) => {
+                        if out.is_empty() {
+                            first.push(j.clone());
+                        }
                         if let Some((left, right)) = &*j.parts.borrow() {
                             stack.push(right.clone());
                             stack.push(left.clone());
@@ -131,13 +168,27 @@ impl Text {
             for (at, _) in text.char_indices() {
                 if taken == max {
                     out.push_str(&text[..at]);
-                    return (out, true);
+                    break 'walk true;
                 }
                 taken += 1;
             }
             out.push_str(text);
+            if cut {
+                break true;
+            }
+        };
+        if !first.is_empty() {
+            let text = kept.unwrap_or_else(|| out.as_str().into());
+            // One that ended before the prefix did holds less than it: it is read again.
+            for j in first.into_iter().filter(|j| j.len >= out.len()) {
+                let _ = j.head.set(Box::new(Head {
+                    max,
+                    text: text.clone(),
+                    more: j.len > out.len(),
+                }));
+            }
         }
-        (out, false)
+        (out, more)
     }
 
     /// Whether the string is two joined by `&`, whose text is made when it is read.
@@ -186,7 +237,16 @@ impl Joined {
             len,
             parts: RefCell::new(Some((left, right))),
             text: OnceCell::new(),
+            head: OnceCell::new(),
         }))
+    }
+
+    /// The first `max` characters kept for this string, if an audit asked for that many.
+    fn head(&self, max: usize) -> Option<&Head> {
+        self.head
+            .get()
+            .map(|head| &**head)
+            .filter(|head| head.max == max)
     }
 
     #[inline(never)]
@@ -511,6 +571,82 @@ mod tests {
         assert_eq!(copied() - before, model.len() as u64);
         // Once made, the text is read as it is.
         assert_eq!(joined.prefix(2), ("éé".to_owned(), true));
+    }
+
+    /// The first characters of a string that a loop appends to are read once (0.39 #43).
+    #[test]
+    fn a_prefix_is_kept_by_the_ropes_it_starts() {
+        let pieces = ["a", "é", "b", "😀", "c", "d"].map(|c| c.repeat(JOIN_MIN));
+        let all = pieces.iter().map(|p| p.chars().count()).sum::<usize>();
+        let maxes = [
+            0,
+            1,
+            JOIN_MIN - 1,
+            JOIN_MIN,
+            JOIN_MIN + 1,
+            3 * JOIN_MIN,
+            all - 1,
+            all,
+            all + 1,
+        ];
+        for max in maxes {
+            let mut model = String::new();
+            let mut text = Text::default();
+            for piece in &pieces {
+                model.push_str(piece);
+                text = Text::join(text, Text::from(piece.as_str()));
+                let chars = model.chars().count();
+                let expected = (model.chars().take(max).collect::<String>(), max < chars);
+                // The second time from what the first kept.
+                assert_eq!(text.prefix(max), expected, "{max} {chars}");
+                assert_eq!(text.prefix(max), expected, "{max} {chars}");
+            }
+            // Each string on the left side keeps the prefix it begins with, and those that hold
+            // more than it share one copy.
+            let mut node = text.clone();
+            let mut shared: Option<Rc<str>> = None;
+            while let Text::Joined(j) = node {
+                let head = j.head(max).expect("a head");
+                if head.more {
+                    assert!(shared.as_ref().is_none_or(|s| Rc::ptr_eq(s, &head.text)));
+                    shared = Some(head.text.clone());
+                }
+                node = j.parts.borrow().as_ref().unwrap().0.clone();
+            }
+            assert!(text.is_unmade());
+        }
+        // Read for the first time, a rope keeps the prefix where its left side begins with all
+        // of it; one that ends before it does not.
+        let text = pieces.iter().fold(Text::default(), |text, piece| {
+            Text::join(text, Text::from(piece.as_str()))
+        });
+        let max = 3 * JOIN_MIN;
+        let expected: String = pieces[..3].concat();
+        assert_eq!(text.prefix(max), (expected.clone(), true));
+        let mut lefts = Vec::new();
+        let mut node = text.clone();
+        while let Text::Joined(j) = node {
+            node = j.parts.borrow().as_ref().unwrap().0.clone();
+            lefts.push(j);
+        }
+        let heads: Vec<_> = lefts
+            .iter()
+            .map(|j| j.head(max).map(|h| (h.text.len(), h.more)))
+            .collect();
+        let len = expected.len();
+        assert_eq!(
+            heads,
+            [
+                Some((len, true)),
+                Some((len, true)),
+                Some((len, true)),
+                Some((len, false)),
+                None
+            ]
+        );
+        assert_eq!(text.prefix(max), (expected, true));
+        // A head kept for another `max` is not read for this one.
+        assert_eq!(text.prefix(1), ("a".to_owned(), true));
     }
 
     #[test]
