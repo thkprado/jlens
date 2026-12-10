@@ -269,6 +269,20 @@ All notable changes are recorded here. The format follows
   that reads of different fields were equal: they are now compared field by field. The
   constructors of `Read.Fields`, `Reads`, `Uses`, `UsesChanges` and `PathChanges` throw
   `NullPointerException` for a `null` map, key or value, which failed later.
+- The schema reader: what a copy weighs, and five wrong readings (0.39 #48). The budget of a
+  load counted values, not what they hold: a schema of 200 KiB whose leaf held 100 KiB of
+  `description` and as much in an `x-` keyword, copied 2¹¹ times by a DAG of `$ref`s or by
+  nested closed tuples, took ~900 MiB to 1.8 GiB (in the language server too). A value now
+  weighs its text as well, 256 bytes as one value, in the documents' size and in each copy:
+  such a schema keeps its targets as definitions, or leaves the copies out, and loads in a
+  moment. `patternProperties: {}` closed the object (a false `W0201`); a field that one branch
+  of `anyOf` declares took no shape from another's `additionalProperties`, patterns or open
+  object (a false `W0210`); `then` with a `$ref`, beside a schema with no type, kept it to the
+  definition (a false `W0201`); `allOf` of `prefixItems` and `items` dropped `items` at the
+  positions, and `anyOf` of closed tuples of different lengths gave the short one's items past
+  its end (a false `W0201` and `W0215`); `type` beside `type` in `allOf`, or beside a `$ref`,
+  was a union, not the types both give (a false `W0213`); `Schema::infer` read an `enum`
+  differently beside `null` depending on the order, and counted `null`s as repeated values.
 
 ### Step counts
 

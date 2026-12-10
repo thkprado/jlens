@@ -178,6 +178,9 @@ pub struct Shape {
     pub(crate) objects: u64,
     #[serde(skip)]
     pub(crate) strings: u64,
+    /// Scalar values seen other than `null`, which an inferred enumeration is read from.
+    #[serde(skip)]
+    pub(crate) scalars: u64,
     /// Distinct scalar values seen, `None` once there are too many.
     #[serde(skip)]
     pub(crate) distinct: Option<Vec<JsonValue>>,
@@ -279,6 +282,7 @@ impl Clone for Shape {
             count: self.count,
             objects: self.objects,
             strings: self.strings,
+            scalars: self.scalars,
             distinct: self.distinct.clone(),
             common_format: self.common_format,
         })
@@ -1157,7 +1161,12 @@ impl Shape {
             ty,
             JsonType::String | JsonType::Integer | JsonType::Number | JsonType::Boolean
         ) {
-            if self.count == 1 {
+            // The first scalar starts the list, unless an object or an array came before it;
+            // `null`s neither start it nor count as repeated values.
+            self.scalars += 1;
+            let containers =
+                (self.types.iter()).any(|t| matches!(t, JsonType::Object | JsonType::Array));
+            if self.scalars == 1 && !containers {
                 self.distinct = Some(Vec::new());
             }
             if let Some(distinct) = &mut self.distinct {
@@ -1178,7 +1187,7 @@ impl Shape {
         self.enumeration = self
             .distinct
             .as_ref()
-            .filter(|d| d.len() >= 2 && (d.len() as u64) < self.count)
+            .filter(|d| d.len() >= 2 && (d.len() as u64) < self.scalars)
             .cloned();
         self.enumeration_inferred = self.enumeration.is_some();
     }

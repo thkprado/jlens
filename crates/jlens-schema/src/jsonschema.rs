@@ -783,6 +783,80 @@ fn on_a_cycle(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
 const LEAST_BUDGET: u64 = 100_000;
 /// How many times the size of its documents, in JSON values, a schema may be read from.
 const BUDGET_FACTOR: u64 = 16;
+/// The bytes of text that weigh as much as one value in the load's budget, about what a shape
+/// takes of its own: a copy keeps the text it is given (a `description`, an `enum`, an
+/// extension's value), so a schema whose few values hold long texts copies them within the
+/// budget too, not as one value each.
+const TEXT_PER_VALUE: u64 = 256;
+
+/// The weight in the load's budget of `value`, kept as written by a shape (`enum`, `const`,
+/// `examples`, an extension's value): one for each value, and one for each [`TEXT_PER_VALUE`]
+/// bytes of its text, names included. Iterative, as the value may be deep.
+fn value_weight(value: &JsonValue) -> u64 {
+    let (mut values, mut bytes) = (0_u64, 0_u64);
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        values += 1;
+        match value {
+            JsonValue::String(text) => bytes += text.len() as u64,
+            JsonValue::Array(items) => pending.extend(items),
+            JsonValue::Object(map) => {
+                for (name, value) in map {
+                    bytes += name.len() as u64;
+                    pending.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    values + bytes / TEXT_PER_VALUE
+}
+
+/// The weight in the load's budget of what a shape keeps of schema `map` besides its own value
+/// and its subschemas: its texts (`description`, `title`, `format`...), the names of its fields
+/// and patterns, and the values it keeps as written ([`value_weight`]).
+fn kept_weight(map: &Map<String, JsonValue>) -> u64 {
+    let (mut values, mut bytes) = (0_u64, 0_u64);
+    for (key, value) in map {
+        match value {
+            JsonValue::String(text) => bytes += text.len() as u64,
+            JsonValue::Object(names)
+                if matches!(key.as_str(), "properties" | "patternProperties") =>
+            {
+                bytes += names.keys().map(|name| name.len() as u64).sum::<u64>();
+            }
+            _ if matches!(key.as_str(), "enum" | "const" | "examples") || key.starts_with("x-") => {
+                values += value_weight(value);
+            }
+            _ => {}
+        }
+    }
+    values + bytes / TEXT_PER_VALUE
+}
+
+/// The weight in the load's budget of what `shape` keeps itself, its shapes inside left out:
+/// one, and the weight of its texts and of the values it keeps as written.
+fn shape_weight(shape: &Shape) -> u64 {
+    let texts = [
+        &shape.description,
+        &shape.label,
+        &shape.format,
+        &shape.domain,
+    ];
+    let names = shape.fields.keys().chain(&shape.references);
+    let patterns = (shape.other_fields.iter()).flat_map(|o| o.patterns.iter().map(|(p, _)| p));
+    let mut bytes: u64 = (texts.into_iter().flatten().chain(names).chain(patterns))
+        .map(|text| text.len() as u64)
+        .sum();
+    let mut values = 1_u64;
+    let kept = shape.enumeration.iter().flatten().chain(&shape.examples);
+    values += kept.map(value_weight).sum::<u64>();
+    for (name, value) in &shape.extensions {
+        bytes += name.len() as u64;
+        values += value_weight(value);
+    }
+    values + bytes / TEXT_PER_VALUE
+}
 
 /// The shapes a load may still copy where a shape repeats a part of its own: the positions of
 /// a closed tuple as its items ([`tuple_items`]), the other fields of one schema beside each
@@ -791,7 +865,7 @@ const BUDGET_FACTOR: u64 = 16;
 /// a few hundred bytes would copy millions. Past the budget, a copy is left out, and the place
 /// it stood for is unknown.
 struct Copies {
-    /// The shapes left to copy.
+    /// The weight left to copy ([`shapes_within`]).
     left: u64,
     /// Whether a copy was left out since the schema being read began.
     cut: bool,
@@ -813,7 +887,11 @@ impl Copies {
     /// A copy of `shape`, or a shape of which nothing is known past the budget, which then
     /// leaves out every copy after it: one shape too large to copy is walked once.
     fn copy(&mut self, shape: &Shape) -> Shape {
-        match shapes_within(shape, self.left) {
+        // Once nothing is left, no shape is weighed again.
+        let within = (self.left > 0)
+            .then(|| shapes_within(shape, self.left))
+            .flatten();
+        match within {
             Some(count) => {
                 self.left -= count;
                 shape.clone()
@@ -827,12 +905,13 @@ impl Copies {
     }
 }
 
-/// The number of shapes in `shape`, itself included, while it is no more than `limit`.
+/// The weight of `shape` in the load's budget, the shapes inside included, while it is no more
+/// than `limit`: one for each shape, and the weight of what each keeps ([`shape_weight`]).
 fn shapes_within(shape: &Shape, limit: u64) -> Option<u64> {
     let mut count = 0_u64;
     let mut pending = vec![shape];
     while let Some(shape) = pending.pop() {
-        count += 1;
+        count = count.saturating_add(shape_weight(shape));
         if count > limit {
             return None;
         }
@@ -852,7 +931,8 @@ fn shapes_within(shape: &Shape, limit: u64) -> Option<u64> {
 /// values, those that read more than their share of it.
 ///
 /// `edges` has, for each target, the target of each `$ref` under it, once for each time it is
-/// written; `own` has the number of values under it; `root` is the document, read once.
+/// written; `own` has the number of values under it, each with the weight of the text it keeps
+/// ([`kept_weight`]); `root` is the document, read once.
 /// Answers with the number of values each target reads, and those of the whole load.
 fn kept_as_definitions(
     edges: &[Vec<usize>],
@@ -907,7 +987,8 @@ struct Index<'d> {
     places: HashMap<String, &'d JsonValue>,
     /// Each schema with a `$ref`, the base it is resolved against, and its text.
     references: Vec<(&'d JsonValue, String, &'d str)>,
-    /// The number of JSON values.
+    /// The number of JSON values, with the weight of what the shapes keep of them as written
+    /// ([`kept_weight`]).
     values: u64,
 }
 
@@ -924,6 +1005,7 @@ impl<'d> Index<'d> {
             self.values += 1;
             match node {
                 JsonValue::Object(map) if schema => {
+                    self.values = self.values.saturating_add(kept_weight(map));
                     let text = |key: &str| map.get(key).and_then(JsonValue::as_str);
                     match text("$id").map(|id| (id, id.strip_prefix('#'))) {
                         // Until draft-07, an anchor was an `$id` that is a fragment alone.
@@ -1093,6 +1175,7 @@ impl<'d> Importer<'d> {
                 let JsonValue::Object(map) = node else {
                     continue;
                 };
+                values = values.saturating_add(kept_weight(map));
                 if let Some(Target::Found(target)) = references.get(&address(node))
                     && only_refers(node)
                 {
@@ -1433,15 +1516,19 @@ impl<'d> Importer<'d> {
                 required.extend(every.unwrap_or_default());
             }
         }
+        // Beside the types of a `$ref` or of the branches, a value has both (`both_types`).
+        let mut own = Shape::default();
         match map.get("type") {
-            Some(JsonValue::String(t)) => add_type(&mut shape, t),
+            Some(JsonValue::String(t)) => add_type(&mut own, t),
             Some(JsonValue::Array(ts)) => {
                 for t in ts.iter().filter_map(JsonValue::as_str) {
-                    add_type(&mut shape, t);
+                    add_type(&mut own, t);
                 }
             }
             _ => {}
         }
+        let types = std::mem::take(&mut own.types);
+        both_types(&mut shape, types);
         let own: Vec<&str> = map
             .get("required")
             .and_then(JsonValue::as_array)
@@ -1478,7 +1565,9 @@ impl<'d> Importer<'d> {
             add_type(&mut shape, "object");
         }
         required.extend(own.into_iter().map(str::to_owned));
-        let patterns = map.get("patternProperties").and_then(JsonValue::as_object);
+        // No pattern says nothing of the other fields: the object stays as open as it was.
+        let patterns = (map.get("patternProperties").and_then(JsonValue::as_object))
+            .filter(|patterns| !patterns.is_empty());
         // `unevaluatedProperties` also sees the fields of the branches, which the shape has
         // merged by now.
         let additional = map
@@ -1661,8 +1750,13 @@ impl<'d> Importer<'d> {
         });
         let Some(tuple) = tuple else {
             if let Some(items @ JsonValue::Object(_)) = map.get("items") {
-                // What a `$ref` or a branch says of the items holds too.
+                // What a `$ref` or a branch says of the items holds too, and these items hold
+                // at the positions it gives.
                 let mut own = self.import(items, depth + 1)?;
+                for position in &mut shape.prefix_items {
+                    let copy = self.shape_copies.copy(&own);
+                    merge_all(position, copy, &mut self.shape_copies);
+                }
                 if let Some(before) = shape.items.take() {
                     merge_all(&mut own, *before, &mut self.shape_copies);
                 }
@@ -1725,14 +1819,23 @@ impl<'d> Importer<'d> {
             // Any item may follow the first ones: what they are is not known.
             _ => None,
         };
+        // What a `$ref` or a branch gives holds beside the tuple: its items at the positions past
+        // its own, and the items here at its positions past these; the items have both shapes.
+        let mut own = Shape::default();
         if let Some(rest) = rest {
-            shape.items = Some(Box::new(tuple_items(
-                &positions,
-                rest,
-                &mut self.shape_copies,
-            )));
+            let items = tuple_items(&positions, rest, &mut self.shape_copies);
+            own.items = Some(Box::new(items));
+        }
+        own.prefix_items = positions;
+        items_at_positions(shape, &mut own, &mut self.shape_copies);
+        if let Some(mut items) = own.items.take() {
+            if let Some(before) = shape.items.take() {
+                merge_all(&mut items, *before, &mut self.shape_copies);
+            }
+            shape.items = Some(items);
         }
         // The positions of a `$ref` or of a branch hold beside these: a position has both.
+        let positions = std::mem::take(&mut own.prefix_items);
         let before = std::mem::replace(&mut shape.prefix_items, positions);
         merge_positions(
             &mut shape.prefix_items,
@@ -1792,6 +1895,9 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut 
     // conditions add make an object of its own beside them, which the value may be too (see
     // `shape::members`), as `allOf: [{"$ref": …}]` with `then` gives it.
     let refers = shape.types.is_empty() && !shape.references.is_empty();
+    // A shape that may be anything stays so: the definitions a condition refers to, beside no
+    // type, would stand for them alone (see `shape::members`), as in `either_inner`.
+    let anything = shape.types.is_empty() && shape.references.is_empty();
     // An object whose fields were not known stays one whose fields are not known.
     let open = !refers && shape.fields.is_empty() && shape.other_fields.is_none();
     // The shapes of a field the conditions add, one or another, as those of `then` and `else`.
@@ -1823,7 +1929,7 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut 
             None => items.extend(take(&mut condition.prefix_items)),
         }
         for name in take(&mut condition.references) {
-            if !shape.references.contains(&name) {
+            if !anything && !shape.references.contains(&name) {
                 shape.references.push(name);
             }
         }
@@ -1855,6 +1961,38 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut 
     if refers && (!shape.fields.is_empty() || shape.other_fields.is_some()) {
         add_type(shape, "object");
     }
+}
+
+/// Adds to `shape` the types `types` of a schema that holds beside it, as `type` beside a `$ref`
+/// or a branch of `allOf` does: a value has the types both give, an integer being a number. Where
+/// one gives none, or `shape` refers to definitions (whose types are theirs), or where the two
+/// have none in common, they are added as they were before the intersection was read, as a
+/// schema that no value has says nothing a warning could use.
+fn both_types(shape: &mut Shape, types: Vec<JsonType>) {
+    use JsonType::{Integer, Number};
+    if !shape.types.is_empty() && !types.is_empty() && shape.references.is_empty() {
+        let mut common: Vec<JsonType> = Vec::new();
+        for t in &shape.types {
+            let kept = match t {
+                _ if types.contains(t) => Some(*t),
+                Number if types.contains(&Integer) => Some(Integer),
+                Integer if types.contains(&Number) => Some(Integer),
+                _ => None,
+            };
+            common.extend(kept.filter(|k| !common.contains(k)));
+        }
+        if !common.is_empty() {
+            common.sort();
+            shape.types = common;
+            return;
+        }
+    }
+    for t in types {
+        if !shape.types.contains(&t) {
+            shape.types.push(t);
+        }
+    }
+    shape.types.sort();
 }
 
 fn add_type(shape: &mut Shape, name: &str) {
@@ -1924,6 +2062,25 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     // The items of the branches that are arrays; `None` where one of them does not say.
     let mut items: Option<Vec<Shape>> = Some(Vec::new());
     let positions = positions_of_either(&mut branches, copies);
+    // A field one branch lists may be one of another's other fields, or any field of a branch
+    // that may be anything: that branch gives it a shape too, by a copy. One that lists it, or
+    // that is no object, gives none.
+    let mut given: IndexMap<String, Vec<Shape>> = IndexMap::new();
+    let names: IndexSet<&String> = branches.iter().flat_map(|b| b.fields.keys()).collect();
+    for branch in &branches {
+        let anything =
+            branch.types.is_empty() && branch.references.is_empty() && branch.enumeration.is_none();
+        for name in names
+            .iter()
+            .filter(|n| !branch.fields.contains_key(n.as_str()))
+        {
+            let shape = match anything {
+                true => Some(Shape::default()),
+                false => branch.other_field(name).map(|s| copies.copy(s)),
+            };
+            given.entry((*name).clone()).or_default().extend(shape);
+        }
+    }
     let mut out = Shape::default();
     for mut branch in branches {
         if branch.types.is_empty() {
@@ -1974,8 +2131,9 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
         merge(&mut out, branch, copies);
     }
     // `merge` read the other fields; the fields and items are read as alternatives.
-    for (name, (shapes, required)) in fields {
+    for (name, (mut shapes, required)) in fields {
         let required = required && shapes.len() == count;
+        shapes.extend(given.swap_remove(&name).unwrap_or_default());
         if let Some(field) = out.fields.get_mut(&name) {
             field.shape = either(shapes, copies);
             if field.required && !required {
@@ -2002,7 +2160,8 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
 /// The positions of an array that has the shape of one of `branches` or another
 /// ([`Shape::prefix_items`]), of those that may be arrays: each position that every one of them
 /// gives, by its tuple or else by a copy of the shape of all its items, up to the first that
-/// one of them does not give. The positions given are taken from the branches.
+/// one of them does not give; one whose tuple is closed before a position has no item there,
+/// and gives nothing. The positions given are taken from the branches.
 fn positions_of_either(branches: &mut [Shape], copies: &mut Copies) -> Vec<Shape> {
     // A branch that gives no type may be an array too, of which nothing is known.
     let mut arrays: Vec<&mut Shape> = (branches.iter_mut())
@@ -2011,12 +2170,18 @@ fn positions_of_either(branches: &mut [Shape], copies: &mut Copies) -> Vec<Shape
     let length = arrays.iter().map(|a| a.prefix_items.len()).max();
     let mut out = Vec::new();
     for index in 0..length.unwrap_or(0) {
-        let given = |a: &&mut Shape| index < a.prefix_items.len() || a.items.is_some();
-        if !arrays.iter().all(given) {
+        // An array that has no item there, as its tuple is closed before it, gives nothing.
+        let reaches = |a: &Shape| a.max_items.is_none_or(|m| (index as u64) < m);
+        let given = |a: &Shape| index < a.prefix_items.len() || a.items.is_some();
+        let mut reaching: Vec<&mut Shape> = (arrays.iter_mut())
+            .filter(|a| reaches(a))
+            .map(|a| &mut **a)
+            .collect();
+        if reaching.is_empty() || !reaching.iter().all(|a| given(a)) {
             break;
         }
-        let mut alternatives = Vec::with_capacity(arrays.len());
-        for array in &mut arrays {
+        let mut alternatives = Vec::with_capacity(reaching.len());
+        for array in &mut reaching {
             alternatives.push(match array.prefix_items.get_mut(index) {
                 Some(position) => std::mem::take(position),
                 None => (array.items.as_deref()).map_or_else(Shape::default, |i| copies.copy(i)),
@@ -2050,6 +2215,24 @@ fn merge_positions(
         match positions.get_mut(index) {
             Some(existing) => merge_as(existing, position, holds, copies),
             None => positions.push(position),
+        }
+    }
+}
+
+/// Where two shapes of an array both hold, the items of each hold at the positions the other
+/// gives past its own ([`Shape::prefix_items`]): `allOf` of a tuple and of `items` has a first
+/// item of both. Each position takes a copy of the other's items, within the load's budget,
+/// before the positions merge.
+fn items_at_positions(shape: &mut Shape, other: &mut Shape, copies: &mut Copies) {
+    let (mine, theirs) = (shape.prefix_items.len(), other.prefix_items.len());
+    if let Some(items) = other.items.as_deref() {
+        for position in shape.prefix_items.iter_mut().skip(theirs) {
+            merge_all(position, copies.copy(items), copies);
+        }
+    }
+    if let Some(items) = shape.items.as_deref() {
+        for position in other.prefix_items.iter_mut().skip(mine) {
+            merge_all(position, copies.copy(items), copies);
         }
     }
 }
@@ -2152,12 +2335,17 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
     let null_alone = |s: &Shape| s.enumeration.is_none() && s.types == [JsonType::Null];
     let (my_null, their_null) = (null_alone(shape), null_alone(&other));
     let (i_refer, they_refer) = (shape_only_refers(shape), shape_only_refers(&other));
-    for t in take(&mut other.types) {
-        if !shape.types.contains(&t) {
-            shape.types.push(t);
+    match holds {
+        Holds::Both if other.references.is_empty() => both_types(shape, take(&mut other.types)),
+        _ => {
+            for t in take(&mut other.types) {
+                if !shape.types.contains(&t) {
+                    shape.types.push(t);
+                }
+            }
+            shape.types.sort();
         }
     }
-    shape.types.sort();
     for name in take(&mut other.references) {
         if !shape.references.contains(&name) {
             shape.references.push(name);
@@ -2179,6 +2367,9 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
                 shape.fields.insert(name, field);
             }
         }
+    }
+    if holds == Holds::Both {
+        items_at_positions(shape, &mut other, copies);
     }
     match (&mut shape.items, other.items.take()) {
         (Some(a), Some(b)) => merge_as(a, *b, holds, copies),
@@ -2372,6 +2563,7 @@ impl Shape {
             count: 0,
             objects: 0,
             strings: 0,
+            scalars: 0,
             distinct: None,
             common_format: None,
         };

@@ -51,6 +51,9 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
    share, the budget divided by the number of `$ref`s, is kept once as a definition, as a
    recursive one is; the load then reads no more than the documents' values plus the budget.
    Failing the load instead was dropped: the schema is valid, and a definition serves it.
+   Since 0.39 #48 a value weighs the text a shape keeps of it as well (its `description`, its
+   `enum`, an extension's value), 256 bytes as one value, in the documents' size and in each
+   copy: a schema of few values with long texts, copied often, took gigabytes.
 
 ## Consequences
 

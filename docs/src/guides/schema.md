@@ -181,7 +181,9 @@ How some are read:
   that refers to a definition, but for one with `const` or `enum`, whose type is that of its
   values; a `type` beside the `anyOf` still holds. The other fields of the branches
   (`additionalProperties`, `patternProperties`) are read the same way: a branch that says
-  nothing of them leaves them unknown.
+  nothing of them leaves them unknown. A field that one branch declares may be another's other
+  field: with `anyOf` of an object whose `a` is a number and one whose
+  `additionalProperties` are strings, `a` is either.
   `oneOf` is read as `anyOf`: that only one branch matches only narrows.
 - **`then` and `else`**, read only beside `if`, and the schemas of **`dependentSchemas`** and
   of draft-07's **`dependencies`** hold for some of the values only. The fields they declare,
@@ -189,8 +191,8 @@ How some are read:
   are: a field that `then` makes a string and `else` a number is either, one that each gives a
   `const` has both values, and a field under it that only one of them requires is not
   required. Beside a reference kept as a definition (`allOf: [{"$ref": …}]` with `then`), they
-  make an object of their own that the value may be too. What else they say only narrows, and
-  is left out.
+  make an object of their own that the value may be too; beside a schema that may be any value,
+  their references leave it so. What else they say only narrows, and is left out.
 - **A tuple**, `prefixItems` or draft-07's `items` as an array, has items of one position or
   another, or of the rest (`items` after `prefixItems`, `additionalItems`,
   `unevaluatedItems`), as a step over the array takes them all, read as the branches of
@@ -201,12 +203,19 @@ How some are read:
   follow or not: with `point` a tuple of two numbers, `point[1]` is a number and `point[1] >
   "a"` gets `W0208`, and after `entry[1].` completion offers the fields of the second item.
   An index from the end, one past the tuple or a computed one (`point[-1]`, `point[2]`,
-  `point[$i]`) has the type of every item. An [override](#2-describe-the-fields) at `point[]`
+  `point[$i]`) has the type of every item. Beside a tuple that holds too (a branch of `allOf`,
+  a `$ref`), the `items` of another hold at its positions; of tuples in `anyOf`, one closed
+  before a position has no item there. An [override](#2-describe-the-fields) at `point[]`
   sets each position as well.
 - **`enum` and `const`** with no `type` give the types of their values, as every value is one
   of them: `{"enum": ["open", "closed"]}` is a string, and `{"enum": [1, "a", null]}` a
   number, a string or `null`. A `type`, or one that a `$ref` or a branch of `allOf` gives,
   holds as written.
+- **`type`** beside the types of a `$ref` or of the branches of `allOf` or `anyOf` keeps those
+  both give, an integer being a number: `allOf` of `["string", "null"]` and `"string"` is a
+  string. Types with none in common are read as either, as a schema no value matches says
+  nothing a warning could use.
+- **`patternProperties: {}`** says nothing: the object is read as it is without it.
 - **`nullable: true`** adds `null` to the types a schema gives, or to those of the definition
   its `$ref` leads to, and to its `enum`.
 
@@ -230,7 +239,7 @@ pattern beside a branch of `allOf` takes that branch's other fields too, and a t
 branch of `anyOf` takes the items of another at each position. Nested, each repeats the copies
 inside it, so a schema of a few hundred bytes would copy millions of shapes. A load copies no
 more than its budget allows, which is in proportion to its documents, as for the targets of
-`$ref`s; past it, the copies are left out, and the places they stood for are unknown, so that
+`$ref`s, and counts the text each copy keeps (a long `description`, a large `enum`); past it, the copies are left out, and the places they stood for are unknown, so that
 nothing is warned there. The report lists the schemas read this way under `simplified`, each
 with its `place`, and the CLI and the language server name them in one warning. A schema that
 is not nested this way never comes near the budget.

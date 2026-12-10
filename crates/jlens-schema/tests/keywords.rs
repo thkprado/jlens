@@ -722,3 +722,132 @@ fn items_false_without_a_tuple_beside() {
         assert!(schema.root.types.contains(&JsonType::Array));
     }
 }
+
+/// Five readings the review of `8e80a9a` found wrong (0.39 #48), each read as JSON Schema
+/// holds it.
+#[test]
+fn readings_the_review_found() {
+    // No pattern says nothing of the other fields, alone or beside a branch's.
+    let (service, _) = load(&json!({"type": "object", "patternProperties": {}}));
+    assert_eq!(codes(&service, "foo"), [] as [&str; 0]);
+    let document = json!({
+        "type": "object",
+        "patternProperties": {},
+        "allOf": [{"additionalProperties": {"type": "number"}}]
+    });
+    let (service, _) = load(&document);
+    assert_eq!(codes(&service, "foo + 1"), [] as [&str; 0]);
+    assert_eq!(codes(&service, "foo = 'a'"), ["W0210"]);
+
+    // A field one branch lists may be another's other field, or any field of an open object.
+    let number = json!({"type": "object", "properties": {"a": {"type": "number"}}});
+    for other in [
+        json!({"type": "object", "additionalProperties": {"type": "string"}}),
+        json!({"type": "object", "patternProperties": {"^a$": {"type": "string"}}}),
+        json!({"type": "object"}),
+        json!({}),
+    ] {
+        let document = json!({"anyOf": [number, other]});
+        let (service, _) = load(&document);
+        assert_eq!(
+            codes(&service, "a = 'hello'"),
+            [] as [&str; 0],
+            "{document}"
+        );
+    }
+    // A branch that closes its object, or that is no object, gives the field nothing.
+    for other in [
+        json!({"type": "object", "properties": {"b": {"type": "string"}}, "additionalProperties": false}),
+        json!({"type": "string"}),
+    ] {
+        let document = json!({"anyOf": [number, other]});
+        let (service, _) = load(&document);
+        assert_eq!(codes(&service, "a = 'hello'"), ["W0210"], "{document}");
+    }
+
+    // A condition's `$ref` beside a schema that may be anything leaves it so.
+    let document = json!({
+        "$defs": {"node": {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "next": {"$ref": "#/$defs/node"}}
+        }},
+        "if": {"properties": {"kind": {"const": "node"}}},
+        "then": {"$ref": "#/$defs/node"}
+    });
+    let (service, _) = load(&document);
+    assert_eq!(codes(&service, "other"), [] as [&str; 0]);
+
+    // `allOf` of a tuple and of `items`: the first item has both; and beside a `$ref`.
+    let tuple = json!({"type": "array", "prefixItems": [
+        {"type": "object", "properties": {"a": {"type": "number"}}}
+    ]});
+    let items = json!({"type": "array", "items": {
+        "type": "object", "properties": {"b": {"type": "string"}}
+    }});
+    for document in [
+        json!({"allOf": [tuple, items]}),
+        json!({"allOf": [items, tuple]}),
+        json!({"allOf": [tuple], "items": items["items"]}),
+        json!({"allOf": [items], "prefixItems": tuple["prefixItems"]}),
+    ] {
+        let (service, _) = load(&document);
+        assert_eq!(codes(&service, "$[0].b"), [] as [&str; 0], "{document}");
+        assert_eq!(codes(&service, "$[0].a"), [] as [&str; 0], "{document}");
+        assert_eq!(codes(&service, "$[0].c"), ["W0201"], "{document}");
+    }
+    // `anyOf` of closed tuples of different lengths: the short one has no item past its end.
+    let document = json!({"anyOf": [
+        {"type": "array", "prefixItems": [{"type": "string"}, {"type": "number"}], "items": false},
+        {"type": "array", "prefixItems": [{"type": "array", "items": {"type": "string"}}], "items": false}
+    ]});
+    let (service, _) = load(&document);
+    assert_eq!(codes(&service, "$[1] + 1"), [] as [&str; 0]);
+    let schema = Schema::from_json_schema(&document).unwrap();
+    assert_eq!(schema.root.prefix_items[1].types, [JsonType::Number]);
+
+    // `type` beside `type` under `allOf`, or beside a `$ref`: the types both give.
+    for x in [
+        json!({"allOf": [{"type": ["string", "null"]}, {"type": "string"}]}),
+        json!({"$ref": "#/$defs/maybe", "type": "string"}),
+        json!({"anyOf": [{"type": "string"}, {"type": "null"}], "type": "string"}),
+    ] {
+        let document = json!({
+            "type": "object",
+            "required": ["x"],
+            "properties": {"x": x},
+            "$defs": {"maybe": {"type": ["string", "null"]}}
+        });
+        let schema = Schema::from_json_schema(&document).unwrap();
+        assert_eq!(
+            types(&schema, "x"),
+            Some(vec![JsonType::String]),
+            "{document}"
+        );
+        let service = LanguageService::new(Some(schema)).with_result_type([JsonType::String]);
+        assert_eq!(codes(&service, "x"), [] as [&str; 0], "{document}");
+    }
+    // An integer is a number; types with none in common are read as before, as either.
+    let document = json!({"allOf": [{"type": "number"}, {"type": ["integer", "string"]}]});
+    let schema = Schema::from_json_schema(&document).unwrap();
+    assert_eq!(schema.root.types, [JsonType::Integer]);
+    let document = json!({"allOf": [{"type": "number"}, {"type": "string"}]});
+    let schema = Schema::from_json_schema(&document).unwrap();
+    assert_eq!(schema.root.types, [JsonType::Number, JsonType::String]);
+
+    // An inferred enumeration does not depend on where the `null`s are, nor counts them.
+    let infer = |values: &[Value]| Schema::infer(values).root.enumeration.clone();
+    let listed = Some(vec![json!("a"), json!("b")]);
+    assert_eq!(
+        infer(&[json!(null), json!("a"), json!("b"), json!("a")]),
+        listed
+    );
+    assert_eq!(
+        infer(&[json!("a"), json!("b"), json!("a"), json!(null)]),
+        listed
+    );
+    assert_eq!(infer(&[json!("a"), json!("b"), json!(null)]), None);
+    assert_eq!(
+        infer(&[json!({}), json!("a"), json!("a"), json!("b")]),
+        None
+    );
+}

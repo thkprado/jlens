@@ -496,6 +496,39 @@ fn shapes_that_repeat_their_parts_within_the_budget() {
     }
 }
 
+/// A copy weighs the text it keeps, not one value: a leaf with 200 KiB of `description` and of
+/// an extension's value, repeated 2¹¹ times by a DAG of `$ref`s or by nested closed tuples,
+/// would take gigabytes (0.39 #48).
+#[test]
+fn copies_weigh_their_text() {
+    let long = "x".repeat(100 * 1024);
+    let leaf = json!({"type": "string", "description": long, "x-blob": long});
+    let mut definitions = serde_json::Map::new();
+    for level in 0..11 {
+        let next = format!("#/$defs/d{}", level + 1);
+        definitions.insert(
+            format!("d{level}"),
+            json!({"type": "object", "properties": {"a": {"$ref": next}, "b": {"$ref": next}}}),
+        );
+    }
+    definitions.insert("d11".into(), leaf.clone());
+    let dag = json!({"$ref": "#/$defs/d0", "$defs": definitions});
+    let mut tuple = leaf;
+    for _ in 0..11 {
+        tuple = json!({"type": "array", "prefixItems": [tuple], "items": false});
+    }
+    for document in [dag, tuple] {
+        let started = std::time::Instant::now();
+        let (schema, report) = SchemaLoader::new().load(&document).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_millis() < 2_000, "{elapsed:?}");
+        // What the shapes hold stays of the order of the schema's own text.
+        let written = serde_json::to_string(&schema.to_json_schema()).unwrap();
+        assert!(written.len() < 64 * 1024 * 1024, "{}", written.len());
+        assert!(!schema.definitions.is_empty() || !report.simplified.is_empty());
+    }
+}
+
 /// A target inside another, each read by one `$ref` alone, doubles as well.
 #[test]
 fn targets_inside_each_other() {
