@@ -6,6 +6,21 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.39.0]
+
+The outside review of `b683818`, and the review of its fixes. Each finding was checked first
+and fixed with a test that failed before: limits that the work of bulk operations, text,
+regular expressions and audits ran past, now counted where the work is done; drops of deep
+values and partial applications without recursion, on small stacks too; host functions given
+the arguments their signature promises; the WebAssembly, Python and Java packages and the C API
+after an exception and under hostile values; the JSON Schema reader within a budget, and the
+type checker without false warnings. The application sets the limit on a regular expression's
+backtrack stack, the language service reports an invalid regular expression, `jlens check` and
+`jlens test` run in a project's CI with a problem matcher and a pre-commit hook, and the
+language server reads only the workspace's files when it is not trusted. jlens follows
+jsonata-js 2.3.3 and two fixes of its main branch after it, whose suite it passes but for six
+documented differences. `jlens-regress` 0.35.4.
+
 ### Added
 
 - The language service's diagnostics report a regular expression literal whose pattern or
@@ -2786,7 +2801,8 @@ The first release.
   crates, WebAssembly, auditing and schemas, plus the architecture, performance and decision
   records.
 
-[Unreleased]: https://github.com/thkprado/jlens/compare/v0.38.0...HEAD
+[Unreleased]: https://github.com/thkprado/jlens/compare/v0.39.0...HEAD
+[0.39.0]: https://github.com/thkprado/jlens/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/thkprado/jlens/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/thkprado/jlens/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/thkprado/jlens/compare/v0.35.0...v0.36.0

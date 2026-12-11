@@ -2,7 +2,7 @@
   "name": "jlens",
   "displayName": "jlens — JSONata",
   "description": "JSONata for VS Code: highlighting, and diagnostics, completion and hovers from the jlens language server",
-  "version": "0.38.0",
+  "version": "0.39.0",
   "publisher": "thkprado",
   "license": "MIT",
   "private": true,
@@ -123,6 +123,6 @@
   },
   "overrides": {
     "@azure/msal-node": "^7.1.1",
-    "minimatch": "11.0.10"
+    "minimatch": "11.0.12"
   }
 }

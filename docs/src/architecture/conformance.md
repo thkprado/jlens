@@ -2,7 +2,9 @@
 
 jlens vendors the language-neutral test suite of the reference implementation
 ([jsonata-js](https://github.com/jsonata-js/jsonata), MIT) in `tests/jsonata-suite/`, from
-its tag v2.3.3. The suite has 103 groups and 2,020 cases. The harness lives in
+commit `2767401` of its main branch: the suite of its tag v2.3.3 and the cases of the two fixes
+made after it, which jlens gives ([compatibility](../language/compatibility.md)). The suite has
+103 groups and 2,028 cases. The harness lives in
 `crates/jlens-core/tests/conformance.rs` and mirrors `test/run-test-suite.js`:
 
 - Each case is one test, named `<group>/<file>`, or `<group>/<file>#<index>` for files that hold

@@ -2,7 +2,9 @@
 
 How the measurements of roadmap 0.39 were made: methods, traps and intermediate numbers that the
 [performance page](../src/architecture/performance.md) leaves out. The item numbers are those of
-the plan, in [the roadmap](../src/architecture/roadmap.md).
+the plan, whose table the tag keeps in
+[the roadmap](https://github.com/thkprado/jlens/blob/v0.39.0/docs/src/architecture/roadmap.md#039-the-outside-review-of-b683818);
+[the roadmap's history](../src/architecture/roadmap-history.md#039) sums it up.
 
 ## #12: `jlens-regress` counts a loop's stack growth, and caps the stack
 

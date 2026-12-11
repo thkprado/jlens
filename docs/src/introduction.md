@@ -32,7 +32,7 @@ What sets jlens apart from other JSONata implementations:
   on every change, and against jsonata-js itself with generated expressions every week; see
   [Conformance testing](architecture/conformance.md).
 
-> **Status:** jlens 0.38 implements all of JSONata 2.3 (1,985 of the 1,987 test cases of
-> jsonata-js 2.3.1, template strings included; the other two are documented differences), host
+> **Status:** jlens 0.39 implements all of JSONata 2.3 (2,022 of the 2,028 test cases of
+> jsonata-js 2.3.3, template strings included; the other six are documented differences), host
 > functions, evaluation audits, schema-driven editor support with a language server, a command
 > line for scripts and agents that checks and tests expressions, and the browser package. See the [roadmap](architecture/roadmap.md).

@@ -519,3 +519,35 @@ WebAssembly leaves 0.39 a lead (`group-by` 5% slower against a `Document`), and 
 three more. How it was measured is in
 [`docs/notes/perf-0.38.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.38.md).
 ([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0380))
+
+## 0.39
+
+*The outside review of `b683818`.* The plan began as what the Java adoption shows, but the items
+that wait for its reports moved to 0.40 (a result kept as a `Document`, ADR 0015, the memory a
+document holds and a limit on its conversion), as they still lacked what they wait for. It took
+instead `check` and `test` in a project's CI (a workflow in the CLI guide, a problem matcher and
+a pre-commit hook, with no change to the CLI), what the adoption's first report asked (invalid
+regular expressions in the language service's diagnostics, the Java guide on a document's native
+memory), and the fixes of an outside review of `b683818` and of a second review of those fixes,
+at `8e80a9a`, which found 58 problems and none false, each checked before it was listed and each
+fix a test that failed first. The work of bulk operations, text, transforms, order-by slots,
+regular expressions and audits counts against the timeout, the step limit and the size limits
+where it is done; partial applications, deep values, audit trees and shapes drop without
+recursion on small stacks; host functions get the arguments their signature promises; the
+application sets the limit on a regular expression's backtrack stack (`jlens-regress` 0.35.4,
+which also refuses a pattern V8 refuses); the WebAssembly, Python and Java packages and the C API
+hold up after an exception and under hostile values; the JSON Schema reader copies shapes within
+a budget and reads `allOf`, `anyOf` and tuples as they are written; the type checker drops its
+false warnings on arrays and indexes; and the language server reads only the workspace's files
+when it is not trusted. jsonata-js released 2.3.1, 2.3.2 and 2.3.3 during the plan, each an
+advisory jlens did not share, and each became the reference; on the release's day its main
+branch merged two fixes, one jlens had taken in 0.36, the other taken by #54, whose suite jlens
+passes but for six documented differences. The release's measure found three regressions of the
+plan's own fixes and fixed them (a check of each field read for U+FFFD, cut objects grown from
+empty, flat arrays dropped from a list); after them every native benchmark is within 2.5% of
+0.38.0, WebAssembly's `evaluate` up to 5% slower, Java within 5% and Python a twentieth of a
+microsecond more per call with Python values. The x86_64 check found nothing to change and left
+two leads: the Windows build's cost on short evaluations and the placement of the plain Linux
+wheel. How it was measured is in
+[`docs/notes/perf-0.39.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.39.md).
+([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0390))

@@ -12,7 +12,7 @@ UTF-16 code units, the unit of a `String`.
 <dependency>
   <groupId>io.github.thkprado</groupId>
   <artifactId>jlens</artifactId>
-  <version>0.38.0</version>
+  <version>0.39.0</version>
 </dependency>
 ```
 

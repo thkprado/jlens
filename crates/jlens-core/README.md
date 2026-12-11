@@ -5,7 +5,8 @@ core of [jlens](https://github.com/thkprado/jlens). Try expressions in the
 [web editor](https://thkprado.github.io/jlens/editor/), which runs jlens in your browser.
 
 - **Complete JSONata 2.3.** Every operator, template strings (`«...»`) and every built-in
-  function. It passes 2,014 of the 2,020 cases of the official test suite of jsonata-js 2.3.3;
+  function. It passes 2,022 of the 2,028 cases of the official test suite of jsonata-js 2.3.3
+  and its main branch's two fixes after it;
   the other six are documented.
 - **Explainable.** `evaluate_audited` records which comparisons passed or failed, which items
   filters rejected and which values were bound. Labels in ordinary comments
