@@ -365,9 +365,12 @@ impl<'de, 'a> Visitor<'de> for CutSeed<'_, '_, 'a> {
             return ValueSeed(self.0, self.2, PhantomData).visit_map(access);
         };
         let depth = deeper(self.2)?;
-        // The map grows with the fields it reads: a slot for each field of the `Read` took
-        // gigabytes for many fields over many small objects (0.39 #15).
-        let mut map = Map::new();
+        // Room for the fields of the `Read`, up to eight; past them the map grows with the fields
+        // it reads: a slot for each field of the `Read` took gigabytes for many fields over many
+        // small objects (0.39 #15). An empty map grows to three slots at its first field, which
+        // made a cut document of 100,000 objects of one field 40% slower to drop, and the
+        // evaluation over it 30% slower (0.39 #31).
+        let mut map = Map::with_capacity(fields.len().min(8));
         while let Some(field) = access.next_key_seed(FieldSeed(&mut *self.0, fields))? {
             match field {
                 Some((key, read)) => {
