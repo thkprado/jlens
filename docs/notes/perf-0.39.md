@@ -319,3 +319,94 @@ bytes, 737.9 KiB gzipped (714.0 KiB for 0.38.0, +3.3%), 542.2 KiB with brotli at
 760 KiB budget. The WebAssembly guide's tables have these numbers. The JAR of the seven targets,
 from CI's artifact of `5cc6e67` (run 48672673211): 12,674,826 bytes against 12,342,972 for 0.38.0
 on Maven Central (+2.7%).
+
+## #32: the release's x86_64 check, on the Ryzen
+
+The plan changed the evaluation (#14, #15, #17, #19, #39 to #42) and the regex engine (#11 to
+#13, #29, #44) measuring them on the M1 alone, so on 2026-12-11 the Ryzen 7 3700X, left idle,
+compared `e4dc525` with 0.38.0: natively under Windows (`cargo xtask ab v0.38.0 HEAD`, 10 rounds,
+twice in each mode, then twice built aligned in each mode, Rust 1.100.1), natively under Linux in
+WSL (four cases, twice plain and twice aligned) and in Python under Linux (Python 3.14.8,
+`python.py ab`, five rounds: twice, the second with 400 bytes added to the environment, then
+once with both wheels built aligned). WSL's Rust was 1.99.0 until the last two items below, which
+use 1.100.1.
+
+- **Natively under Windows**, plain: with `evaluate` every case within −3.9 and +2.1% in its
+  medians (`transform` −3.9 and −3.5%). With a `Document`, faster: `names over items` −6.0 and
+  −6.6%, `transform` −4.1 and −4.9%, `filter + aggregate` −3.7 and −4.8%, the shipping rule −2.9
+  and −3.2%; slower: `path` +4.5 and +3.3% (245 → 253 to 256 ns), the index into 10,000 items +2.0
+  and +2.4%. From a `Source`: `max and min` +4.9 and +4.4% (fastest +3.8 and +4.0%); `path`,
+  `group-by`, `regex` and the index in a variable move 9 to 24% in their medians, in opposite
+  directions in the two runs (a slow stretch of one process; fastest within ±3.4%).
+- **Built aligned**: `max and min` −4.1 and −4.7% with a `Document`, +2.5 and +2.8% from a
+  `Source`, level with `evaluate`; `regex over a long text` −0.5 to −3.0% in every mode;
+  `filter + aggregate` −7.6% with a `Document`. What stays: `path` against a `Document` +6.8 and
+  +6.0% (234 → 248 and 250 ns), the index into 10,000 items +3.6 and +2.2%; with `evaluate` and
+  from a `Source` both within ±2.4% by their fastest rounds.
+- **The bisect**, aligned, `document`, 10 rounds, v0.38.0 against eighteen commits of the plan:
+
+  | Commit | `path` | index into 10,000 |
+  |---|---:|---:|
+  | `a217f5d` (#7) | +0.8% | +2.2% |
+  | `c80a60a` (#14) | +3.4% | −1.1% |
+  | `de9c17b` (#15) | +5.1% | +0.4% |
+  | `1dbb116` (#17) | −0.4% | +0.5% |
+  | `e49ee7f` (#17) | +4.3% | −0.4% |
+  | `33e5efa` (#18) | +3.8% | +0.8% |
+  | `7adb471` (#19) | +3.4% | −0.7% |
+  | `e0d58e2` (#20) | +3.0% | −0.4% |
+  | `af2b9ab` (#24) | +4.7% | +0.7% |
+  | `4f508d7` (#39) | +6.0% | +4.6% |
+  | `cd304fe` (#40) | +6.8% | +2.5% |
+  | `fefa9c1` (#41) | +8.1% | +0.0% |
+  | `48f5d4d` (#41) | +6.4% | +1.6% |
+  | `028c2f0` (#42) | +8.1% | +4.5% |
+  | `05c9b03` (#40) | +7.6% | +0.3% |
+  | `7f8aff4` (#40) | +6.4% | +3.7% |
+  | `a19f9da` (#51) | +8.2% | +2.6% |
+  | `a16f58c` (#31) | +6.4% | +5.2% |
+
+  `path`'s 14 ns are steps of 2 to 5 ns: #14's counts of bulk work, #15, #39's drops on a small
+  stack, #41's and #42's limits; `1dbb116` reads level between two steps, so part of each is still
+  the layout. Natively under Linux `path` is level (below): a cost of the Windows build only,
+  like 0.38's 20 to 50 ns over 0.37.0, on the shortest evaluations.
+- **Natively under Linux**, `document`, 10 rounds: `path` +1.2% in both plain runs (166 → 168
+  ns), −1.8 and −1.2% aligned; the index into 10,000 items +1.4 to +1.9% plain, +0.5 and +1.4%
+  aligned; `max and min` −1.2 to −2.5%; `regex over a long text` +7.1 and +7.6% plain (157 → 168
+  µs), +6.0% aligned in both (146 → 155 µs).
+- **In Python**, with Rust 1.99.0: `recursion` −4.7 to −5.9% in both plain runs. Marked in both:
+  `regex over a long text` +13.0 to +13.6% in each mode (156 → 177 µs, spreads under 0.5%);
+  `path` against a `Document` +4.0 and +6.4% (0.50 → 0.53 µs) and the index into 10,000 items
+  +4.2 and +5.0%; with Python values `max and min` +9.7 and +5.4%, `filter + aggregate` +4.1 and
+  +4.7%, the shipping rule +5.4 and +4.4%. Built aligned: with Python values `max and min` +0.5%,
+  `filter + aggregate` −0.4%, the shipping rule +0.5%, but against a `Document` `max and min`
+  +15.0% and the shipping rule +8.1%; `regex over a long text` +12.0 and +11.5%; the fixed costs
+  stay (`path` +4.8% against a `Document`, the index into 10,000 items +3.8 and +4.8%), #31's
+  +0.05 µs a call.
+- **The version-only control**: HEAD with its version text changed to 0.39.0 (`cargo update -w`),
+  what the release builds. Natively under Linux, twice: against HEAD `regex over a long text`
+  −3.5 and −2.8%, `max and min` +4.4 and +6.0%; against 0.38.0 the regex case +3.2% in both. Its
+  wheel in Python: `recursion` level (+0.9 and −0.1%) where HEAD read −5%, `max and min` with
+  Python values +12.8%, `regex over a long text` +9.9 and +9.5%.
+- **The regex case alone in Python** (`evaluate_document`, samples of 200 evaluations, the best of
+  nine, one process per wheel, alternated three or four times; each build steady to 1 µs):
+  v0.38.0 156 to 158 µs; #11 `308b734` 167, #12 `7e687ab` 162 to 164, #13 `fd105ed` 147 to 148,
+  #29 `f8769ca` 155 to 157, #14 `c80a60a` 149 to 150, #42 `028c2f0` 167 to 168, #43 `b491a49` 169
+  to 171, #44 `ddb349d` 162 to 164, HEAD 177 to 178, the control 172. The plan's builds spread
+  over 147 to 178 µs, two of them faster than 0.38.0, and the steps disagree with the native
+  bisect under Linux (aligned, against v0.38.0: `e74375d` −8.1%, `fd105ed` +8.0%, `c80a60a`
+  +10.1%, `fefa9c1` −0.6%, `028c2f0` −3.4%, `ddb349d` +5.8%, `a19f9da` −5.5%): the case follows
+  its code's place in the build, as 0.30 found it bimodal in Linux LTO libraries.
+- **With Rust 1.100.1** in WSL, the compiler of the release, v0.38.0 and the control rebuilt:
+  the regex case alone 171 to 173 µs for v0.38.0, 165 to 167 µs for 0.39.0 (−2%); `python.py ab`
+  −1.6 and −2.2%. With Python values most cases +3 to +8% (`max and min` +8.5%, `names over items`
+  +8.1%, `recursion` +6.0%), on v0.38.0's spreads of up to 10%; against a `Document` within ±3%
+  but `recursion` +5.4%, `number formatting` +4.3% and the index into 10,000 items +5.1%.
+
+Nothing goes to the performance page, and nothing calls for a change before the release. The
+cases that move in Python follow the build: the aligned wheels have the Python values level, the
+control and Rust 1.100.1 turn `regex over a long text` from +13% to −2%, and the M1 has every
+case within ±3% but the fixed costs (#31). Two leads for 0.40: the Windows build's cost on the
+shortest evaluations against a `Document` (14 ns over 0.38.0 after 20 to 50 over 0.37.0), and why
+the plain x86_64 Linux wheel is so sensitive to placement with Python values (+3 to +8% in every
+plain run, level aligned). Logs and scripts: Ryzen WSL `~/jlens-0.39-32-logs/`.
