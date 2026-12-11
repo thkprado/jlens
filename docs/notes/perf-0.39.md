@@ -187,3 +187,135 @@ after (best of 5 rounds, each 5 to 5,000 loads):
 
 The four write back to the same JSON Schema before and after, and none is reported. The gzipped
 `.wasm` is 740,544 bytes, 260 more than #20's.
+
+## #31: the release measured
+
+Measured on 2026-12-10 and 11 on the M1 against v0.38.0, in three passes: at `5cc6e67`, which
+found two regressions; at `6b79794`, with the first fixed; at `a16f58c`, with the second fixed,
+for what it touches (JSON text in WebAssembly and Java, the native table). Thermal pressure
+nominal at each step; Rust 1.100.1, Node.js 24.23.0, OpenJDK 25.0.5.1, Python 3.14.10. New
+versions since 0.38: jsonata-js 2.3.3, the control, which replaces 2.3.0 (#7, #37, #53), and
+`jsonatapy` 2.3.2; jsonata2js 0.1.2, `jsonata2py` 0.1.3, jsonata-python 0.7.2 (run once as a
+control), jsonata-java 0.9.11 and jsonata-jvm-compiler 1.0.7 have not changed and were not run
+again but where noted. Scripts and logs: M1 `~/workspaces/logs/039-31/` (`m039-31.sh`, its steps
+named in its header; `m039-31b.sh` for the aligned runs), with the passes in `fix/`, `fix2/` and
+`fix3/`.
+
+**#24's check of a key's text.** The first pass found reads from a `Source` slower: `cargo xtask
+ab v0.38.0 HEAD --mode source` `names over items` +33.9% and `max and min` +23.1%, `path` +6.9%;
+Java over its own objects `max and min` +32.7%, `names over items` +25.8% and the other cases that
+read the items +6 to 12%; WebAssembly `evaluate` +5 to 13%. Bisected on the Ryzen (`--mode source
+--rounds 5`) to #24's `af2b9ab`: against its parent, `names over items` +12.2%, `max and min`
++27.0%. `Object::read_field` asked `key.contains('\u{FFFD}')` at every field read, a search for a
+three-byte character that the compiler does not reduce to a byte search, about 40 ns a read. A
+test of the byte `0xEF`, which every encoded U+FFFD starts with, first: against `5cc6e67`
+`names over items` -9.8%, `max and min` -14.2%; `ab v0.38.0 <fixed> --mode source` on the Ryzen,
+every case within ±3.5% (`cfb0184`).
+
+**`drop_json`.** #20 made `drop_json` drop every array and object from a list, which the results
+of WebAssembly's `evaluateJson` and the bindings go through: the object constructor's 200 records
+of three fields took 18% more to drop than with serde_json's drop (a native probe on the Ryzen).
+An array or object that holds none drops as before, a level deep: +3% (`6b79794`). The probe also
+showed #39 and #40's cost on the drop of a `Document`: parsing and dropping a cut input of 10,000
+items, interleaved, 2.74 ms for v0.38.0 and 2.80 ms at `6b79794` (+2%); a batch drop of kept
+documents of 10,000 items, 1.14 → 1.50 ms (Windows heap, noisy), the price of drops that never
+overflow a small stack.
+
+**#15's map of a cut object.** The second pass found Java's `$sum(items.price)` from the JSON
+text of 100,000 items +13.8% (23.2 → 26.4 ms), marked. A native probe on the Ryzen (the spike's
+document, `parse_cut` then `evaluate_document` then the drop, timed apart): v0.38.0 37.0, 3.4 and
+7.2 ms, `6b79794` 40.6, 4.5 and 10.5 ms; `items[0].name`, whose cut keeps the names, 10.4 → 14.0 ms
+to drop. Bisected over nine commits of the plan to #15's `de9c17b`, which let a cut object's map
+grow from empty, so that its first field reserves three slots, not one: every object of the
+document larger, and slower to walk and to free. Room for the fields of the `Read`, up to eight,
+keeps #15's bound (1,000 fields over 100,000 empty objects) and gives 38.0, 3.4 and 7.2 ms back
+(`a16f58c`). On the M1 after it, Java's case -0.5%, and WebAssembly's `evaluateJson`, which was
++3.4% on `path` and +4.1% on the indexes, within -1.4 to +2.6%.
+
+**The comparisons**, on `6b79794` but where noted:
+
+- **Natively**, `cargo xtask ab v0.38.0 HEAD`, 10 rounds, twice in each mode: `evaluate` -2.3 to
+  +4.1% (`path` +4.1 and +3.7%, `recursion` +3.6 and +3.7%, `max and min` +3.6 and +3.5%),
+  `document` -3.7 to +3.7% (`recursion` +3.3% in both, `max and min` +3.6 and +3.7%), `source`
+  -1.5 to +6.7% (`shipping rule` +6.1 and +6.7%, `recursion` +4.4 and +3.5%); `regex over a long
+  text` -1.3 to -3.7% in every mode. Built aligned (`m039-31b.sh`, the plain programs moved
+  aside), once in each mode: every case within ±2.5% (`shipping rule` +0.4% with `source`,
+  `recursion` -1.4% and -1.0%, `regex over a long text` -2.2 to -3.0%), but `names over items`
+  with `source`, -11.7% on a spread of build A's rounds and -0.6% by the fastest. The plain
+  build's 3 to 7% is its layout.
+- **criterion's own cases**, run alone at `a16f58c`, each build after the other, twice
+  (`m039-31t.sh`): `evaluate_document/path` 106.6 and 113.1 ns for v0.38.0, 109.1 and 107.4 ns
+  for HEAD, where the table's three copies read 116 ns; `evaluate/recursion` 233.0 and 233.2 µs
+  against 241.2 and 240.9 µs (+3.4%, the layout of the aligned `ab`'s -1.4%); `max and min`
+  against a `Document` 12.52 against 12.89 and 12.85 µs (+2.8%).
+- **Python**, `python.py ab`, two comparisons of five rounds: with Python values `path` +9.7 and
+  +10.4%, the index into 10,000 items +7.9 and +7.8%, the index in a variable +3.9 and +5.3%,
+  marked; every other case within ±3% (`transform` -2.3%, `regex over a long text` -2.4 and
+  -3.7%). Against a `Document`, `transform` -4.1% and `regex over a long text` -3.3 and -3.7%,
+  every other case within ±3%. The fixed cost on the Ryzen, wheels of v0.38.0 and HEAD built with
+  `maturin build --release` and `timeit` of `customer.name` (best of seven), alternated: 840 and
+  841 ns against 875 and 876 ns; HEAD without #46's two checks after the evaluation (the host's
+  fatal exception, the reading's), 853 and 867 ns. Half of the 0.05 µs is those checks, the rest
+  the layout or the eleventh keyword argument; left as it is.
+- **The environment's size.** Three runs of the table and two of jlens alone gave `regex` with
+  Python values 69 to 71 µs, where `ab` gave 58.3 → 58.6 µs and eight runs of the same command by
+  hand 58 to 60 µs. The difference was the variable `L`, exported by the script's caller: with it,
+  70.6 µs, without it, 59.9 µs, and with a longer value 59.2 µs; v0.38.0's build gave 60.4 and
+  59.2 µs with the two values. The environment's size moves the initial stack, and one case of
+  one build with it (a known trap of measurement, Mytkowicz et al., 2009). The table's runs were
+  made again without the variable.
+- **WebAssembly**, `compare.mjs --pkg --engines jsonata-js`, four processes of each build
+  alternated: `evaluate` `names over items` +4.3% and `max and min` +4.2% (+5.0 and +4.2% on
+  `a16f58c`), `filter + aggregate` +2.5%, `shipping rule` +2.4%; against a `Document` every case
+  within ±3% (0.38's leads: `group-by` -2.4%, 57.1 → 55.7 µs, `max and min` +0.2%), but the
+  index into 10,000 items, 0.95 → 1.00 µs, the table's resolution. `evaluateJson`, at
+  `a16f58c`, -1.4 to +2.6%. jsonata-js 2.3.3, the control, within ±1.9% (`6b79794`) and ±3.5%
+  (`a16f58c`). Natively `source` is level built aligned, so the 4% of `evaluate` is the module's
+  own layout or the JavaScript helpers; not looked into further.
+- **Java**, `cargo xtask java-compare ab`, five rounds, once: the cases every one within ±5%
+  (`shipping rule` from JSON text +4.3%), Java objects within ±2.8%; 0.38's leads, `regex over
+  a long text` over Java objects -2.4% and `transform` -2.8%. The documents at `a16f58c`: marked,
+  `items[price > 98].id` against a `Document` of 1,000 items +5.6% (40.7 → 43.0 µs; +3.7% on
+  `6b79794`), which a native probe on the Ryzen gives 2% faster (77.1 → 75.5 µs); every other
+  case within ±5%. The threads -0.3 to -0.8%.
+- **`$distinct`** over objects that differ early, 0.38's lead: `distinct items` +2.4 to +2.7%
+  plain, +0.6% (`evaluate`) and +0.7% (`document`) aligned.
+
+**The tables**, at `a16f58c` but Python's (`6b79794`, the same wheel code). Natively,
+`bench-table`, three copies within 2.6% (`regex`), `path` against a `Document` 116 ns in each,
+where 0.38's table read 102 ns: run alone, level (above), so the table takes 0.11 µs. The audit
+rows #19 and #20 left to the release: `decisions` 773 → 440 µs (13× → 7.4× without a tracer),
+as #19 measured, a node not recorded no longer making its snippet; `full` 3.72 → 3.71 ms. Python: three runs of jlens and
+`jsonatapy`, one of jsonata-python, within 3.7% of its 0.38 column; `jsonatapy` 2.3.2 within
+3.3% of 2.3.0 but `regex over a long text` (94 → 117 µs) and the index in a variable converted
+once (422 → 471 µs); `python.py limits` gives 2.3.0's answers. Java: two JVMs, the faster of
+each time, jlens up to 9% apart but the times under a microsecond; jsonata-java within 9% of its
+0.38 column (the index into 10,000 items 138 → 150 µs, `max and min` 67 → 72 µs, `sort + map`
+447 → 414 µs), kept as its version has not changed. WebAssembly: jsonata-js 2.3.3 within 3.5% of
+2.3.0's column but `regex over a long text`, 343 → 278 µs. The regular expression engine,
+aligned, three runs without an interrupt and two with: the medians within 2% of 0.38's table but
+`literal` (5.0 → 4.8 µs), `lookahead` (411 → 390 µs) and `lookbehind` (149 → 136 µs); compiling
+the e-mail pattern 7.4 → 8.6 µs, `\p{L}+` 3.2 → 2.9 µs; the interrupt 3.1% over the 17 cases,
+where it was 3.2%.
+
+**The checks**, on the Ryzen, on `cfb0184` (the fixes found by them): the robustness properties
+with `PROPTEST_CASES=100000` (99 in four crates: core 81, C API 10, language server 1, schema 7)
+and the schema's `recursive`, `references` and `keywords`, all pass, but three schema cases, two
+fixed (a union with a branch that accepts anything left a shape with fields and no type; a
+definition no reference reached was kept) and one left for 0.40 #8 (the definitions of a
+schema's cycles change on a second reading; an ignored test holds it). `cargo xtask differential
+--cases 20000`: one difference (seed 1796945429926874600), `$fromMillis` over items with a timezone that is
+not a number, D3150 at the first item in jlens, where jsonata-js writes the NaN date and fails
+with T0411 on a later item; `timezone_nan` in `differential.rs` takes it, then no difference with that seed and with 1796945701857695900.
+`regex-differential --cases 20000`: one difference (seed 1796945477373299700), `[\k<z>...]` in a
+pattern with named groups, which V8 refuses; `jlens-regress` 0.35.4 refuses `\k` in a class too,
+then no difference with that seed and with 1796945753813213800. The fuzz workflow on `5cc6e67`
+(run 48672994304), every target green.
+
+**The sizes**, on `cfb0184`. The module, built on the Ryzen with `cargo xtask wasm`: 1,981,895
+bytes, 737.9 KiB gzipped (714.0 KiB for 0.38.0, +3.3%), 542.2 KiB with brotli at quality 11,
+624.6 KiB at quality 5; `jlens.global.js` 1,059.9 KiB gzipped, 749.2 KiB with brotli; `jlens.js`
+9.2 KiB gzipped; the npm package unpacks to 4.8 MB. `cargo xtask wasm` prints 740 KiB, under the
+760 KiB budget. The WebAssembly guide's tables have these numbers. The JAR of the seven targets,
+from CI's artifact of `5cc6e67` (run 48672673211): 12,674,826 bytes against 12,342,972 for 0.38.0
+on Maven Central (+2.7%).
