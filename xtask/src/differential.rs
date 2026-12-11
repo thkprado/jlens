@@ -198,7 +198,8 @@ pub fn run(args: &[String]) -> Result<()> {
             overflowed += 1;
         } else if timezone_nan(expr, &actual, expected) {
             // jlens raises D3150 where `$fromMillis` or `$now` is given a timezone that is not a
-            // number, which jsonata-js reads as NaN and writes as "NaN" in every component.
+            // number, which jsonata-js reads as NaN and writes as "NaN" in every component, or
+            // goes past to an error of its own.
             timezone += 1;
         } else {
             divergences.push(json!({
@@ -627,11 +628,14 @@ fn overflowed_in_js(actual: &JsonValue, expected: &JsonValue) -> bool {
 }
 
 /// Whether jlens raised D3150 for a timezone that is not a number, from an expression that calls
-/// `$fromMillis` or `$now`, where jsonata-js wrote the NaN date (`nan_text`).
+/// `$fromMillis` or `$now`, where jsonata-js wrote the NaN date (`nan_text`), or went on to raise
+/// an error of its own later, as `overflowed_in_js` takes for D1001: `$x.($fromMillis('', 'x'))`
+/// over `[1, 'two']` is D3150 at `1` in jlens, T0411 at `'two'` in jsonata-js.
 fn timezone_nan(expr: &str, actual: &JsonValue, expected: &JsonValue) -> bool {
     actual["error"] == "D3150"
         && (expr.contains("$fromMillis(") || expr.contains("$now("))
-        && expected.get("value").is_some_and(|v| holds(v, &nan_text))
+        && (expected["error"].is_string()
+            || expected.get("value").is_some_and(|v| holds(v, &nan_text)))
 }
 
 /// Whether `value` is a string jsonata-js writes for a NaN or an infinity: with `NaN` or
@@ -1164,7 +1168,7 @@ mod tests {
         assert!(timezone_nan(expr, &d3150, &json!({"value": ""})));
         assert!(timezone_nan(expr, &d3150, &json!({"value": "NaN-NaN"})));
         assert!(!timezone_nan(expr, &d3150, &json!({"value": "one"})));
-        assert!(!timezone_nan(expr, &d3150, &json!({"error": "D3150"})));
+        assert!(timezone_nan(expr, &d3150, &json!({"error": "T0411"})));
         assert!(!timezone_nan("$string(1)", &d3150, &json!({"value": ""})));
     }
 

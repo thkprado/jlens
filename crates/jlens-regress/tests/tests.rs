@@ -1624,6 +1624,14 @@ fn run_regexp_named_groups_unicode_malformed_tc(tc: TestConfig) {
     test_parse_fails_flags(r#"\k<a>\1"#, "u");
     test_parse_fails_flags(r#"\1(b)\k<a>"#, "u");
 
+    // jlens-regress: in a class, `\k` is `k` only where the pattern has no named group, before
+    // or after the class (SourceCharacterIdentityEscape[+NamedCaptureGroups]), as V8 reads it.
+    tc.compile(r#"[\k]"#).test_succeeds("k");
+    tc.compile(r#"[\k<a>]"#).test_succeeds("<");
+    test_parse_fails(r#"[\k](?<a>)"#);
+    test_parse_fails(r#"(?<a>)[\k<a>]"#);
+    test_parse_fails(r#"[\k<z>??[C-bi]*?(?<b>)"#);
+
     // From 262 test/language/literals/regexp/named-groups/invalid-duplicate-groupspecifier.js
     test_parse_fails(r#"(?<a>a)(?<a>a)"#);
 

@@ -197,6 +197,7 @@ impl<'d> SchemaLoader<'d> {
             let shape = importer.import(target, 0)?;
             importer.definitions.insert(name, shape);
         }
+        drop_unreferenced(&root, &mut importer.definitions);
         let samples = document
             .get("x-jlens-samples")
             .and_then(JsonValue::as_u64)
@@ -463,6 +464,38 @@ fn only_refers(node: &JsonValue) -> bool {
             map.get("$ref").is_some_and(JsonValue::is_string) && !beside_reference(map)
         }
         _ => false,
+    }
+}
+
+/// Drops the definitions that neither `root` nor a definition kept refers to. The load makes a
+/// definition at a `$ref` that leads back to itself, and a branch that may be anything beside
+/// it can leave that `$ref` out of the union (`either`): the definition, written back, would not
+/// be read again (0.39 #31). The walk keeps its own stack of shapes.
+fn drop_unreferenced(root: &Shape, definitions: &mut Definitions) {
+    if definitions.is_empty() {
+        return;
+    }
+    let mut reached: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&Shape> = vec![root];
+    while let Some(shape) = pending.pop() {
+        for name in &shape.references {
+            if let Some((name, definition)) = definitions.get_key_value(name.as_str())
+                && reached.insert(name.as_str())
+            {
+                pending.push(definition);
+            }
+        }
+        pending.extend(shape.fields.values().map(|f| &f.shape));
+        pending.extend(shape.items.as_deref());
+        pending.extend(&shape.prefix_items);
+        if let Some(other) = &shape.other_fields {
+            pending.extend(other.patterns.iter().map(|(_, p)| p));
+            pending.extend(other.rest.as_deref());
+        }
+    }
+    if reached.len() < definitions.len() {
+        let reached: HashSet<String> = reached.into_iter().map(str::to_owned).collect();
+        definitions.retain(|name, _| reached.contains(name));
     }
 }
 
@@ -2015,10 +2048,10 @@ fn add_type(shape: &mut Shape, name: &str) {
 /// The shape of a value of one of `branches` (`anyOf`, `oneOf`): it has the types of any
 /// branch, a field required only where every branch requires it, the field and the items of
 /// each branch read the same way, and the values of the enumerations only where every branch
-/// has one. A branch that gives no type leaves the type unknown, but for one that lists its
-/// values (`const`, `enum`), whose types are theirs, and one that only refers to definitions,
-/// which adds them, as shapes the value may have besides those of the other branches
-/// ([`Shape::references`]).
+/// has one. A branch that gives no type leaves the value unknown, its fields and items too, but
+/// for one that lists its values (`const`, `enum`), whose types are theirs, and one that only
+/// refers to definitions, which adds them, as shapes the value may have besides those of the
+/// other branches ([`Shape::references`]).
 fn either(branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     jlens_core::stack::grow(|| either_inner(branches, copies))
 }
@@ -2070,22 +2103,20 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     // The items of the branches that are arrays; `None` where one of them does not say.
     let mut items: Option<Vec<Shape>> = Some(Vec::new());
     let positions = positions_of_either(&mut branches, copies);
-    // A field one branch lists may be one of another's other fields, or any field of a branch
-    // that may be anything: that branch gives it a shape too, by a copy. One that lists it, or
-    // that is no object, gives none.
+    // A field one branch lists may be one of another's other fields: that branch gives it a
+    // shape too, by a copy. One that lists it, or that is no object, gives none; one that may be
+    // anything leaves the whole value unknown, below.
     let mut given: IndexMap<String, Vec<Shape>> = IndexMap::new();
     let names: IndexSet<&String> = branches.iter().flat_map(|b| b.fields.keys()).collect();
     for branch in &branches {
-        let anything =
-            branch.types.is_empty() && branch.references.is_empty() && branch.enumeration.is_none();
+        if branch.types.is_empty() && branch.references.is_empty() && branch.enumeration.is_none() {
+            continue;
+        }
         for name in names
             .iter()
             .filter(|n| !branch.fields.contains_key(n.as_str()))
         {
-            let shape = match anything {
-                true => Some(Shape::default()),
-                false => branch.other_field(name).map(|s| copies.copy(s)),
-            };
+            let shape = branch.other_field(name).map(|s| copies.copy(s));
             given.entry((*name).clone()).or_default().extend(shape);
         }
     }
@@ -2157,10 +2188,16 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
         out.enumeration_inferred = values_inferred;
     }
     // A branch that may be anything leaves the value open: the references of another, beside
-    // `null` say, would stand for their definitions alone (see `shape::members`).
+    // `null` say, would stand for their definitions alone (see `shape::members`), and the fields
+    // and items of others for an object or an array, which `properties` and `items` say when
+    // written back (0.39 #31: a field kept without a type read back as an object).
     if unknown {
         out.types.clear();
         out.references.clear();
+        out.fields.clear();
+        out.other_fields = None;
+        out.items = None;
+        out.prefix_items.clear();
     }
     out
 }
@@ -2691,6 +2728,27 @@ mod tests {
             types(json!({"anyOf": [{"type": "string"}, false]})),
             [JsonType::String]
         );
+        // The fields and items of the other branches are unknown too: kept with no type, they
+        // were written back as `properties` and `items`, read as an object and an array
+        // (0.39 #31, the property `a_schema_of_references_never_hangs`).
+        let fields = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let items = json!({"type": "array", "items": {"type": "string"}});
+        for doc in [
+            json!({"anyOf": [{}, fields]}),
+            json!({"anyOf": [{"minLength": 1}, items]}),
+            json!({"properties": {"z": {"anyOf": [{}, fields]}}}),
+        ] {
+            let schema = Schema::from_json_schema(&doc).unwrap();
+            let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+            assert_eq!(again, schema, "{doc}");
+        }
+        let root_of = |doc: JsonValue| Schema::from_json_schema(&doc).unwrap().root;
+        let shape = root_of(json!({"anyOf": [{}, fields, items]}));
+        assert!(shape.types.is_empty() && shape.fields.is_empty() && shape.items.is_none());
+        // A `type` beside them still holds, and the object stays open.
+        let shape = root_of(json!({"type": "object", "anyOf": [{}, fields]}));
+        assert_eq!(shape.types, [JsonType::Object]);
+        assert!(shape.fields.is_empty());
 
         // Enumerations: the values of every branch, where each lists them.
         let at = |doc: JsonValue| Schema::from_json_schema(&doc).unwrap().root;
@@ -2885,6 +2943,20 @@ mod tests {
         assert_eq!(schema.definitions.len(), 1);
         let name = schema.shape_at("a.b.name").unwrap();
         assert_eq!(name.types, [JsonType::String]);
+
+        // A recursive target that a branch which may be anything leaves out of the union is
+        // no definition: nothing refers to it, and written back it would not be read again.
+        let doc = json!({
+            "type": "object",
+            "properties": {"r": {"anyOf": [{}, {"$ref": "#/$defs/c"}]}},
+            "$defs": {"c": {"type": "object", "properties": {"z": {"$ref": "#/$defs/c"}}}}
+        });
+        let schema = Schema::from_json_schema(&doc).unwrap();
+        assert!(schema.definitions.is_empty());
+        assert_eq!(
+            Schema::from_json_schema(&schema.to_json_schema()).unwrap(),
+            schema
+        );
 
         // Branches: an object of either may have a field either may have.
         let schema = Schema::from_json_schema(&json!({"anyOf": [

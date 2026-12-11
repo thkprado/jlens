@@ -181,7 +181,8 @@ How some are read:
   result that needs it gets `W0214`. A field that several branches declare has the types of
   any of them, and an `enum` or a `const` lists the values of every branch, where each lists
   them (a branch of `null` alone lists `null`). A branch that gives no type, such as `{}` or
-  `{"minLength": 1}`, leaves the type unknown, as any value may match it, even beside a branch
+  `{"minLength": 1}`, leaves the value unknown, its type and the fields and items the other
+  branches declare, as any value may match it, even beside a branch
   that refers to a definition, but for one with `const` or `enum`, whose type is that of its
   values; a `type` beside the `anyOf` still holds. The other fields of the branches
   (`additionalProperties`, `patternProperties`) are read the same way: a branch that says

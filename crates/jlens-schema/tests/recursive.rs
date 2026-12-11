@@ -400,6 +400,41 @@ proptest! {
     }
 }
 
+/// A case of `a_schema_of_references_never_hangs` (0.39 #31): written back, the schema reads as
+/// other definitions the second time (`a`, `b`, `c` and `#`, then `b` and `#`), the same shapes
+/// copied in their places; the third reading is the second's. Roadmap 0.40 #8.
+#[test]
+#[ignore = "roadmap 0.40 #8: the definitions of a cycle change when read back"]
+fn the_definitions_of_cycles_kept_when_read_back() {
+    let doc = json!({
+        "type": "object",
+        "properties": {
+            "p": {"$ref": "#/$defs/b"},
+            "q": {"$ref": "#/$defs/a"},
+            "r": {"$ref": "#", "description": "d", "type": "object"}
+        },
+        "$defs": {
+            "a": {"type": "object", "properties": {
+                "x": {"$ref": "#/$defs/b", "description": "d", "type": "object"},
+                "y": {"anyOf": [{"$ref": "#/$defs/c"}, {"type": "null"}]}
+            }},
+            "b": {"type": "array", "items": {"$ref": "#/$defs/a/properties/x"}},
+            "c": {
+                "oneOf": [
+                    {"allOf": [{"$ref": "#/properties/p/items"}], "if": {"required": ["own"]},
+                     "then": {"properties": {"own": {"type": "string"}}}},
+                    {"$ref": "#/$defs/b"}
+                ],
+                "properties": {"z": {"$ref": "#/$defs/a"}}
+            }
+        }
+    });
+    let schema = Schema::from_json_schema(&doc).unwrap();
+    let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+    let twice = Schema::from_json_schema(&again.to_json_schema()).unwrap();
+    assert_eq!(twice, again);
+}
+
 /// The three cases of the review of `13dfd9c` (roadmap 0.38 #15).
 #[test]
 fn unknown_fields_unions_and_untyped_branches_of_recursive_schemas() {

@@ -1853,6 +1853,9 @@ where
             // CharacterEscape :: IdentityEscape :: [+UnicodeMode] /
             '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
             | '/' => Ok(c),
+            // jlens-regress: SourceCharacterIdentityEscape[+NamedCaptureGroups] is not `k`: in a
+            // pattern with named groups, `[\k]` is an error, as `\k` outside a class is.
+            'k' if !self.named_group_indices.is_empty() => error("Invalid character escape"),
             // CharacterEscape :: IdentityEscape :: SourceCharacterIdentityEscape
             _ if !self.flags.unicode => Ok(c),
             _ => error("Invalid character escape"),

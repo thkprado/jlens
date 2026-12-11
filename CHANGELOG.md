@@ -333,6 +333,15 @@ All notable changes are recorded here. The format follows
   a quote the text did not have.
 - `$substring` with an undefined start (`$substring('abc', $missing)`) gives `""`, as
   jsonata-js 2.3.2 gives, where it gave the whole string, as jsonata-js did before 2.3.2.
+- `jlens-regress` 0.35.4 refuses `\k` in a class of a pattern with named groups
+  (`/[\k<a>](?<a>x)/`), as JavaScript does without `u` (`S0302`); it read it as `k`. Found by
+  the release's regex differential (0.39 #31).
+- The schema reader, found by the release's property tests (0.39 #31): a branch of `anyOf` or
+  `oneOf` that may be anything (`{}`) leaves the value unknown with the fields and items of
+  the other branches, which it kept without a type, so that the schema written back read them
+  as an object or an array; and a definition that the load made for a recursive `$ref`, and
+  that such a union then left without a reference, is no longer kept, as it was written back
+  and not read again.
 
 ### Step counts
 
