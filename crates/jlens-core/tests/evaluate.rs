@@ -1075,8 +1075,9 @@ fn a_group_by_followed_by_a_step_is_evaluated_for_each_item_as_jsonata_js_2_3_do
     }
 }
 
-/// `$toMillis` reads month and day names, and `am` and `pm`, in any case, as jsonata-js's open
-/// pull request #875 does (its cases; 2.3.0 fails with `D3136`), and roman numerals too.
+/// `$toMillis` reads month and day names, and `am` and `pm`, in any case, as jsonata-js's pull
+/// request #875 does (merged after 2.3.3, which fails with `D3136`; its cases are the suite's
+/// `monthNameCase.json`), and roman numerals too.
 /// A name it does not know is missing, so the picture lacks a part, where jlens before 0.36 read
 /// January or ignored the word.
 #[test]

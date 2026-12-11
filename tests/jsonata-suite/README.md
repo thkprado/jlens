@@ -1,7 +1,8 @@
 # Vendored JSONata test suite
 
 Pinned copy of `test/test-suite` from [jsonata-js](https://github.com/jsonata-js/jsonata)
-at tag **v2.3.3** (`b0e8c8b`), distributed under the MIT license (see `LICENSE` in this directory). Do not edit
+at commit **`2767401`** of its main branch, after v2.3.3 (the fixes jlens takes from it are in
+`docs/src/language/compatibility.md`), distributed under the MIT license (see `LICENSE` in this directory). Do not edit
 these files by hand; record deviations in `../conformance/overrides.json` instead. The only
 edit is the one `update-suite` applies (`SUITE_EDITS` in `xtask/src/main.rs`), which renames a
 company in the sample data. Update with `cargo xtask update-suite <path>`.

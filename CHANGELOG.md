@@ -55,9 +55,11 @@ All notable changes are recorded here. The format follows
   `$spread` of a function (2.3.1), makes `$pad`, `$length` and `$substring` use memory in
   proportion to their result (2.3.2), and matches a call's arguments to a signature without
   backtracking (2.3.3), as jlens's did. The differential tests run against it, and two rows of
-  `compatibility.md` are gone. The suite comes from 2.3.3: jlens passes 2,014 of its 2,020
-  cases, the seven new cases of signatures' quantifiers among them, and skips the four new ones
-  whose result holds a lone surrogate, as it skipped two before.
+  `compatibility.md` are gone. The suite comes from jsonata-js's main branch after 2.3.3
+  (`2767401`), which merged pull request #875 (names read in any case by `$toMillis`, as jlens
+  has read them since 0.36) and #896 (below): jlens passes 2,022 of its 2,028 cases, the seven
+  new cases of signatures' quantifiers and the eight of #875 and #896 among them, and skips the
+  four new ones whose result holds a lone surrogate, as it skipped two before.
 - The warnings that quote the expression (`W0206`, `W0210`, `W0214` and `W0215`) quote a source
   written over several lines by its first line and `…`, so that `check` prints each message on
   one line and the problem matcher annotates it.
@@ -72,6 +74,9 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- `$formatNumber` keeps the fractional digit of an exponent picture with optional integer digits
+  and no decimal separator: `$formatNumber(42, '#e0')` is "0.4e2", as `'#.e0'` gives, where it
+  was "0.e2", jsonata-js 2.3.3's result, which its pull request #896 fixed after the release.
 - The language server reads `jlens.json` and the schemas only from regular files of at most
   32 MiB (`jlens_lsp::config::MAX_FILE_BYTES`; `jlens check` reads them alike): a `schema`
   naming `/dev/zero` or `CON` in an untrusted workspace no longer hangs it or fills its memory.

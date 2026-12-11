@@ -618,6 +618,9 @@ function-formatNumber/issue865#2
 function-formatNumber/issue865#3
 function-formatNumber/issue865#4
 function-formatNumber/issue865#5
+function-formatNumber/issue891#0
+function-formatNumber/issue891#1
+function-formatNumber/issue891#2
 function-fromMillis/case000
 function-fromMillis/case001
 function-fromMillis/case002
@@ -1211,6 +1214,11 @@ function-tomillis/issue852#6
 function-tomillis/issue852#7
 function-tomillis/issue852#8
 function-tomillis/issue852#9
+function-tomillis/monthNameCase#0
+function-tomillis/monthNameCase#1
+function-tomillis/monthNameCase#2
+function-tomillis/monthNameCase#3
+function-tomillis/monthNameCase#4
 function-tomillis/parseDateTime#0
 function-tomillis/parseDateTime#1
 function-tomillis/parseDateTime#10

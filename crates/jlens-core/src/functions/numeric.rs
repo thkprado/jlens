@@ -969,7 +969,9 @@ fn format_picture(picture: &Picture, value: f64) -> String {
         .map(move |(done, &pos)| (pos + decimal_pos + 1).min(len + done));
     insert_all(&mut s, p.grouping, at);
     decimal_pos = index_of(&s, p.decimal, 0).unwrap_or(s.len());
-    if !pic.picture.contains(&p.decimal) || decimal_pos + 1 == s.len() {
+    // Only a separator with no digit after it: an exponent picture with no separator, such as
+    // `#e0`, still has a fractional digit (jsonata-js #896, after 2.3.3).
+    if decimal_pos + 1 == s.len() {
         s.pop();
     }
     let mut out = String::with_capacity(pic.prefix.len() + s.len() + pic.suffix.len() + 8);
