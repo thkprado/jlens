@@ -37,10 +37,16 @@ pub fn drop_json(value: JsonValue) {
         Items(std::vec::IntoIter<JsonValue>),
         Fields(serde_json::map::IntoIter),
     }
+    // An array or object that holds none drops as usual, a level deep: most do, such as the
+    // records of a result, which went through `pending` one at a time (+18% on 200 records of
+    // three fields, 0.39 #31).
+    let flat = |v: &JsonValue| !matches!(v, JsonValue::Array(_) | JsonValue::Object(_));
     let mut pending = Vec::new();
     let mut next = Some(value);
     loop {
         match next.take() {
+            Some(JsonValue::Array(items)) if items.iter().all(flat) => drop(items),
+            Some(JsonValue::Object(fields)) if fields.values().all(flat) => drop(fields),
             Some(JsonValue::Array(items)) => pending.push(Members::Items(items.into_iter())),
             Some(JsonValue::Object(fields)) => pending.push(Members::Fields(fields.into_iter())),
             // A scalar, dropped here.
