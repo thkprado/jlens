@@ -64,6 +64,12 @@ All notable changes are recorded here. The format follows
   beside a `p` that is a `$ref` read as `p`'s items once `p`'s target was copied in its place
   (0.40 #17). Such a text is written under `$defs` now, where nothing is; any other keeps its
   text.
+- A path whose step of no known type, an unbound variable or one declared without a shape,
+  is followed by a step that does not read it, as the root `$$` does (`$v.$$`), was typed as
+  never undefined, though the variable may give nothing and the steps after it are then not
+  evaluated (0.40 #18). The result type now says it may be undefined there, which gives
+  `W0214` under a declared result type; a path whose result is itself of no known type
+  (`$v.x`) gives no warning, as before.
 - `evaluateWithAudit` in Java names in its Javadoc the `JlensException` with `U1001` it throws
   for an input nested more than 1,000 levels deep, refused before the evaluation (0.40 #10).
 

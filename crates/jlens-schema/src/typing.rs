@@ -731,6 +731,11 @@ impl<'s> Walker<'s, '_> {
                 // A step before bound a variable (`@$v`): the steps after it are evaluated
                 // against the items of the step before it.
                 let mut bound = false;
+                // A step before the last that may be anything may give nothing, and the steps
+                // after it are then not evaluated: where the result is known all the same, as
+                // a step that does not read its context gives it (`$v.$$`), it may be
+                // undefined there.
+                let mut unknown_before = None;
                 let last = steps.len().saturating_sub(1);
                 for (i, step) in steps.iter().enumerate() {
                     // A step that a parent operator (`%`) refers to binds the item it is
@@ -739,6 +744,9 @@ impl<'s> Walker<'s, '_> {
                         scope.push((label.clone(), cur.elements()));
                     }
                     let res = self.step(step, &cur, scope);
+                    if i < last && res.partial {
+                        unknown_before = unknown_before.or(Some(step.span));
+                    }
                     let cons = i == 0 && step.attrs.cons_array;
                     // An array the step may give: a shape of one, or a value built as one, such
                     // as a variable bound to an array constructor (`$p.($)`).
@@ -881,6 +889,9 @@ impl<'s> Walker<'s, '_> {
                     }
                     result = Ty::unknown();
                 } else {
+                    if !result.partial {
+                        undefined = undefined.or(unknown_before);
+                    }
                     result.undefined = undefined;
                     result.sequence = sequence;
                     // `[]` keeps the result an array, of one item too: the items of the
@@ -1671,6 +1682,11 @@ mod tests {
             ("($x := note; $x)", "note"),
             ("()", "()"),
             ("customer.(email)", "email"),
+            // A step of no known type may give nothing, and a step after it that does not read
+            // its context is then not evaluated.
+            ("$unbound.$$", "$unbound"),
+            ("$unbound.$$.id", "$unbound"),
+            ("$unbound.($$.id)", "$unbound"),
             // The parent is the item, and what is under it may be missing.
             ("customer.%.note", "note"),
             ("customer.address.%.name", "address"),

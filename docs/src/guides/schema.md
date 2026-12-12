@@ -579,7 +579,10 @@ where an operand is, and these may be undefined:
   (`$sum` of nothing is undefined). An array with `minItems` of at least 1 is never empty, and
   inference gives `minItems: 1` to an array no sample had empty;
 - a function that may give nothing, such as `$lookup`, `$max` of an empty array or `$keys` of
-  an object without fields, and a condition without `else`.
+  an object without fields, and a condition without `else`;
+- a step of no known type, such as a variable declared without a shape, followed by a step
+  that does not read it: `$v.$$.total > 100` is undefined where `$v` gives nothing, and points
+  at `$v`.
 
 A path over several items gives a **sequence**: one value alone, or several in an array.
 `lines.price` is a number for an order of one line and an array for an order of two, so a

@@ -639,7 +639,6 @@ proptest! {
 /// after it that does not read its context, the root `$$`, types the path as an object that is
 /// always there, which evaluates to nothing. Roadmap 0.40 #18.
 #[test]
-#[ignore = "roadmap 0.40 #18: a step after one of no known type"]
 fn a_step_after_one_of_no_known_type_may_give_nothing() {
     let sample = json!({"customer": {"name": "X"}});
     let schema = Schema::infer(std::slice::from_ref(&sample));

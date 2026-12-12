@@ -1782,6 +1782,17 @@ fn diagnostics_compare_the_result_with_the_expected_type() {
         assert_eq!(found, expected, "{text}");
     }
 
+    // A variable declared without a shape may be anything: what is read from it is not known,
+    // and gives no warning, but a step after it that does not read it, the root `$$`, is known,
+    // and undefined where the variable gives nothing.
+    let unknown = boolean.clone().with_variable("v", None);
+    assert_eq!(located(&unknown, "$v.x"), []);
+    assert_eq!(located(&unknown, "$v.x > 100"), []);
+    assert_eq!(
+        located(&unknown, "$v.$$.total > 100"),
+        [("W0214".to_owned(), "$v".to_owned())]
+    );
+
     let number = order_service().with_result_type([Number]);
     assert_eq!(located(&number, "$sum(lines.price)"), []);
     // An integer is a number; several prices, gathered by the step over `lines`, an array.
