@@ -200,6 +200,26 @@ fn a_service_outlives_the_schemas_it_was_made_from() {
 }
 
 #[test]
+fn a_declared_name_loses_one_dollar_at_most() {
+    let customer = schema(&json!({
+        "type": "object",
+        "properties": {"name": {"type": "string"}}
+    }));
+    // `$$x` is the variable `$x`, written `$$x` in the expression: not `x`.
+    let declarations = json!({
+        "variables": {"x": customer, "$$x": null},
+        "functions": [{"name": "$$f", "signature": "<n:n>"}]
+    });
+    let service = handle(service(0, Some(&declarations)));
+    assert_eq!(jlens_schema_free(customer), 1);
+    assert_eq!(codes(&diagnostics(service, "$x.nme")), ["W0201"]);
+    assert!(diagnostics(service, "$$x.anything & $$f(1)").is_empty());
+    assert_eq!(codes(&diagnostics(service, "$f(1)")), ["W0202"]);
+    assert_eq!(codes(&diagnostics(service, "$$f(\"a\")")), ["W0205"]);
+    assert_eq!(jlens_service_free(service), 1);
+}
+
+#[test]
 fn declared_functions_are_known_with_their_signatures() {
     let declarations = json!({"functions": [
         {"name": "$discount", "signature": "<n:n>", "params": ["total"], "summary": "The discount."},

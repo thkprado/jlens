@@ -8,6 +8,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class OptionsTest {
@@ -99,6 +105,41 @@ class OptionsTest {
             }
         }
         assertEquals(made + 2_000, Options.made(), "each constant made once");
+    }
+
+    @Test
+    void concurrentMissesLetGoOnlyWhatIsPastTheCount() throws Exception {
+        // Misses that all kept their objects before any counted them each let one go, down to
+        // fewer than the 64 kept (0.40 #10). The misses are held after keeping and after
+        // counting, so that each counts all of them.
+        Options.forget();
+        for (long ms = 0; ms < 60; ms++) {
+            evaluate("1", Options.builder().now(Instant.ofEpochMilli(10_000 + ms)).build());
+        }
+        assertEquals(60, Options.kept());
+        int threads = 8;
+        CyclicBarrier counted = new CyclicBarrier(threads);
+        Options.hold = () -> {
+            try {
+                counted.await(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        List<Callable<String>> misses = new ArrayList<>();
+        for (long ms = 0; ms < threads; ms++) {
+            Options options = Options.builder().now(Instant.ofEpochMilli(20_000 + ms)).build();
+            misses.add(() -> evaluate("$millis()", options));
+        }
+        try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+            List<Future<String>> results = pool.invokeAll(misses);
+            for (int i = 0; i < threads; i++) {
+                assertEquals(Long.toString(20_000 + i), results.get(i).get());
+            }
+        } finally {
+            Options.hold = null;
+        }
+        assertEquals(64, Options.kept());
     }
 
     @Test

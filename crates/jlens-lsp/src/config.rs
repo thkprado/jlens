@@ -474,7 +474,7 @@ impl Settings {
         let mut problems = Vec::new();
         let mut notes = Vec::new();
         for (name, doc) in &self.variables {
-            let name = name.trim_start_matches('$');
+            let name = name.strip_prefix('$').unwrap_or(name);
             service = match doc {
                 Value::Null => service.with_variable(name, None),
                 doc => match load_schema_in_within(root, doc, within) {
@@ -491,7 +491,9 @@ impl Settings {
         }
         for decl in &self.functions {
             let mut decl = decl.clone();
-            decl.name = decl.name.trim_start_matches('$').to_owned();
+            if decl.name.starts_with('$') {
+                decl.name.remove(0);
+            }
             service = service.with_function(decl);
         }
         if !self.result_type.is_empty() {
@@ -780,8 +782,8 @@ mod tests {
         let entries = parse(
             &json!({"*": {
                 "schema": "missing.json",
-                "variables": {"$limit": {"type": "number"}, "bad": 7, "any": null},
-                "functions": [{"name": "$rate", "summary": "A rate"}]
+                "variables": {"$limit": {"type": "number"}, "bad": 7, "any": null, "$$x": null},
+                "functions": [{"name": "$rate", "summary": "A rate"}, {"name": "$$f"}]
             }}),
             Path::new("/work"),
         )
@@ -799,7 +801,8 @@ mod tests {
             .into_iter()
             .map(|i| i.label)
             .collect();
-        for expected in ["$limit", "$bad", "$any", "$rate"] {
+        // A name loses one `$` at most: `$$x` is the variable `$x` (0.40 #10).
+        for expected in ["$limit", "$bad", "$any", "$rate", "$$x", "$$f"] {
             assert!(
                 labels.iter().any(|l| l == expected),
                 "{expected} in {labels:?}"

@@ -170,8 +170,33 @@ public record Options(
             made.cleanable.clean();
             return raced;
         }
-        if (NATIVE.size() > KEPT) letOneGo(made);
+        Runnable held = hold;
+        if (held != null) held.run();
+        if (NATIVE.size() > KEPT) {
+            if (held != null) held.run();
+            letGo(made);
+        }
         return made;
+    }
+
+    /**
+     * Run by a miss, for the tests, between keeping its object and counting those kept, and
+     * again before letting others go: the tests hold concurrent misses at both; {@code null}
+     * otherwise.
+     */
+    static volatile Runnable hold;
+
+    /** The number of native objects of options kept, for the tests. */
+    static int kept() {
+        return NATIVE.size();
+    }
+
+    /** Lets every kept object go, for the tests; evaluations running keep theirs. */
+    static void forget() {
+        synchronized (HAND) {
+            NATIVE.clear();
+            hand = null;
+        }
     }
 
     /**
@@ -185,25 +210,37 @@ public record Options(
     private static final Object HAND = new Object();
 
     /**
-     * Removes one kept object not used since the hand last passed it, other than {@code made},
-     * clearing the mark of those used meanwhile: each gets a second chance, a turn of the hand
-     * after the last.
+     * Lets kept objects go while more than {@link #KEPT} are kept, counted under the lock:
+     * misses running at once each found the count past it after all had kept their own, and
+     * each let one go, down to fewer than {@link #KEPT} (0.40 #10).
      */
-    private static void letOneGo(Kept made) {
+    private static void letGo(Kept made) {
         synchronized (HAND) {
-            for (int step = 0, steps = 2 * NATIVE.size() + 2; step < steps; step++) {
-                if (hand == null || !hand.hasNext()) hand = NATIVE.entrySet().iterator();
-                if (!hand.hasNext()) return;
-                Map.Entry<Options, Kept> entry = hand.next();
-                Kept kept = entry.getValue();
-                if (kept == made) continue;
-                if (kept.used) {
-                    kept.used = false;
-                } else if (NATIVE.remove(entry.getKey(), kept)) {
-                    return;
-                }
+            while (NATIVE.size() > KEPT && letOneGo(made)) {
+                // One let go each turn.
             }
         }
+    }
+
+    /**
+     * Removes one kept object not used since the hand last passed it, other than {@code made},
+     * clearing the mark of those used meanwhile: each gets a second chance, a turn of the hand
+     * after the last. Returns whether one was removed. Called with {@link #HAND} held.
+     */
+    private static boolean letOneGo(Kept made) {
+        for (int step = 0, steps = 2 * NATIVE.size() + 2; step < steps; step++) {
+            if (hand == null || !hand.hasNext()) hand = NATIVE.entrySet().iterator();
+            if (!hand.hasNext()) return false;
+            Map.Entry<Options, Kept> entry = hand.next();
+            Kept kept = entry.getValue();
+            if (kept == made) continue;
+            if (kept.used) {
+                kept.used = false;
+            } else if (NATIVE.remove(entry.getKey(), kept)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private long make() {

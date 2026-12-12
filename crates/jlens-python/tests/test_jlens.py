@@ -832,6 +832,10 @@ def test_register_function():
     assert expr.evaluate({"price": 8}, {"tax": lambda *a: 1}) == 2
     expr.register_function("tax", lambda *a: 3)
     assert expr.evaluate({"price": 8}) == 6
+    # A name loses one `$` at most: `$$f` is `$f`, not `f` (0.40 #10).
+    dollars = Expression("$$f(1)")
+    dollars.register_function("$$f", lambda a: a + 1)
+    assert dollars.evaluate() == 2
     with pytest.raises(JlensError) as info:
         expr.register_function("f", lambda: 1, "<n<s>:n>")
     assert info.value.code.startswith("S04")

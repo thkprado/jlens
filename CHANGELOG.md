@@ -42,6 +42,21 @@ All notable changes are recorded here. The format follows
   serialized (`Expression.ast()` in WebAssembly), and so did comparing or serializing a schema
   whose shapes nest 1,000 deep, which overrides can make, and cloning the tree of an audit
   250 levels deep. Each now grows the stack at every level, as the walks over values do.
+- A declared name loses one `$` at most, as the bindings' names do (0.40 #10): the C API's
+  and WebAssembly's language services, `jlens.json`'s variables and functions, and
+  `register_function` in Python and `registerFunction` in WebAssembly took off every leading
+  `$` (and `jlens functions` of the name it looks up), so `$$x`, the variable `$x` that an
+  expression writes `$$x`, was declared as `x`, and replaced it; Java's `LanguageService` took
+  off one, then the C API another.
+- In Java, concurrent evaluations with options not seen before could let go of more of the
+  native objects kept for options than were past the 64 kept, which were then made again
+  (0.40 #10).
+- In Java, writing a value nested deep looked for a cycle through every level around each one,
+  `O(depth²)`: a list 300,000 levels deep with a cycle at its bottom took seconds before
+  `IllegalArgumentException` (0.40 #10). Past 32 levels a set of the open maps and lists finds
+  it in constant time per level.
+- `evaluateWithAudit` in Java names in its Javadoc the `JlensException` with `U1001` it throws
+  for an input nested more than 1,000 levels deep, refused before the evaluation (0.40 #10).
 
 ### Changed
 

@@ -40,7 +40,7 @@ fn call(f: &FunctionInfo) -> String {
 pub fn run(args: FunctionsArgs) -> Result<ExitCode> {
     let catalog = function_catalog();
     if let Some(name) = &args.name {
-        let name = name.trim_start_matches('$');
+        let name = name.strip_prefix('$').unwrap_or(name);
         let Some(f) = catalog.iter().find(|f| f.name == name) else {
             bail!("there is no built-in function ${name}; run `jlens functions` for the list");
         };

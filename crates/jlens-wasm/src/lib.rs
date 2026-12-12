@@ -107,7 +107,7 @@ impl Expression {
             jlens_core::signature::Signature::parse(signature)
                 .map_err(|e| js_error(&e, &Offsets::new(signature)))?;
         }
-        let name = name.trim_start_matches('$').to_owned();
+        let name = name.strip_prefix('$').unwrap_or(name).to_owned();
         // Copied when an evaluation holds the list; no JavaScript runs while it is borrowed.
         let mut registered = self.registered.borrow_mut();
         let registered = Rc::make_mut(&mut registered);

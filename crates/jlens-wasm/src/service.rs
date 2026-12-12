@@ -233,7 +233,7 @@ impl LanguageService {
             None | Some(Value::Null) => {}
             Some(Value::Object(map)) => {
                 for (name, doc) in map {
-                    let name = name.trim_start_matches('$').to_owned();
+                    let name = name.strip_prefix('$').unwrap_or(&name).to_owned();
                     inner = match doc {
                         Value::Null => inner.with_variable(name, None),
                         doc => {
@@ -252,7 +252,9 @@ impl LanguageService {
                 let list: Vec<FunctionDecl> = serde_json::from_value(list)
                     .map_err(|e| type_error(&format!("invalid function declaration: {e}")))?;
                 for mut decl in list {
-                    decl.name = decl.name.trim_start_matches('$').to_owned();
+                    if decl.name.starts_with('$') {
+                        decl.name.remove(0);
+                    }
                     inner = inner.with_function(decl);
                 }
             }

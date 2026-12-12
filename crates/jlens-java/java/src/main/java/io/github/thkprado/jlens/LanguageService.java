@@ -421,13 +421,14 @@ public final class LanguageService implements AutoCloseable {
             if (!variables.isEmpty()) {
                 StringJoiner json = new StringJoiner(",", "\"variables\":{", "}");
                 // A handle is an unsigned number, which a `long` may hold as a negative one.
-                variables.forEach((name, value) -> json.add(Json.quote(name) + ":"
+                // Each name with its `$`, which the C API takes off, one at most: `$$x` is `$x`.
+                variables.forEach((name, value) -> json.add(Json.quote("$" + name) + ":"
                         + (value == null ? "null" : Long.toUnsignedString(value.live()))));
                 members.add(json.toString());
             }
             if (!functions.isEmpty()) {
                 StringJoiner json = new StringJoiner(",", "\"functions\":[", "]");
-                functions.forEach((name, signature) -> json.add("{\"name\":" + Json.quote(name)
+                functions.forEach((name, signature) -> json.add("{\"name\":" + Json.quote("$" + name)
                         + (signature == null ? "" : ",\"signature\":" + Json.quote(signature))
                         + "}"));
                 members.add(json.toString());

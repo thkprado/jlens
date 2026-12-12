@@ -7,6 +7,7 @@ import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +45,14 @@ final class Writer {
     private int[] counts = new int[8];
     private String[] pending = new String[8];
     private int depth;
+    /**
+     * The open maps and lists, past {@link #SCAN} of them: a cycle is then found in constant
+     * time per level, where looking through the stack took {@code O(depth²)} (0.40 #10).
+     */
+    private IdentityHashMap<Object, Boolean> open;
+
+    /** The depth to which a cycle is looked for in the stack, with no set. */
+    private static final int SCAN = 32;
 
     private Writer(String what) {
         this.what = what;
@@ -117,6 +126,7 @@ final class Writer {
                     break;
                 }
                 I32.set(out, countAt[top], counts[top]);
+                if (open != null) open.remove(containers[top]);
                 containers[top] = null;
                 iterators[top] = null;
                 depth--;
@@ -173,8 +183,17 @@ final class Writer {
     }
 
     private void push(Object container, Iterator<?> iterator, byte tag) {
-        for (int up = 0; up < depth; up++) {
-            if (containers[up] == container) throw fail("Circular reference detected");
+        if (open == null) {
+            for (int up = 0; up < depth; up++) {
+                if (containers[up] == container) throw fail("Circular reference detected");
+            }
+            if (depth == SCAN) {
+                open = new IdentityHashMap<>();
+                for (int up = 0; up < depth; up++) open.put(containers[up], Boolean.TRUE);
+                open.put(container, Boolean.TRUE);
+            }
+        } else if (open.put(container, Boolean.TRUE) != null) {
+            throw fail("Circular reference detected");
         }
         if (depth == containers.length) {
             int size = depth * 2;

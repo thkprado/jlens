@@ -213,7 +213,7 @@ fn service_text(schema: u64, declarations: u64) -> Result<Vec<u8>, Vec<u8>> {
         return handle_reply(SERVICES.insert(service));
     };
     for (name, value) in declarations.variables.unwrap_or_default() {
-        let name = name.trim_start_matches('$');
+        let name = name.strip_prefix('$').unwrap_or(&name);
         service = match &value {
             Value::Null => service.with_variable(name, None),
             value => {
@@ -231,7 +231,9 @@ fn service_text(schema: u64, declarations: u64) -> Result<Vec<u8>, Vec<u8>> {
         };
     }
     for mut function in declarations.functions.unwrap_or_default() {
-        function.name = function.name.trim_start_matches('$').to_owned();
+        if function.name.starts_with('$') {
+            function.name.remove(0);
+        }
         service = service.with_function(function);
     }
     match declarations.result_type {

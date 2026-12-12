@@ -486,7 +486,8 @@ full parse rejects, passes there.
 It takes Java objects, with `Bindings`, `Options` and `AuditOptions`: a level (`OFF`,
 `DECISIONS`, the default, or `FULL`) and the `CaptureLimits` (`maxItems`, `maxString`,
 `maxDepth`, `maxRejected`, `maxNodes` and `maxSource`). The input is converted whole first, so a
-`Document` is refused. The result is an `AuditResult` record:
+`Document` is refused, and an input nested more than 1,000 levels deep throws a
+`JlensException` with `U1001` before the evaluation, which no audit records. The result is an `AuditResult` record:
 
 - `result()` and `error()`, a `JlensException` or `null`;
 - `audit()`, the `AuditTree`: its `header()` (the level, the result, when it ran and for how
@@ -549,7 +550,8 @@ written against a schema checks them again when a new version of the schema arri
   `schema` for a JSON Schema that jlens refuses.
 - **The builder** takes the schema of the input, the variables the expressions are evaluated
   with, each with the schema of its value or with none, and the host functions, each with its
-  signature or with none. Names are given with or without `$`. `LanguageService.of(schema)` is
+  signature or with none. Names are given with or without `$`, and lose one at most: `$$x`
+  declares the variable `$x`, which an expression writes `$$x`. `LanguageService.of(schema)` is
   a service of a schema alone, and `of(null)` checks the syntax and the built-in functions.
 - **`diagnostics(text)`** returns a list of `Diagnostic` records: `severity()` (`ERROR` for a
   syntax error and for a regular expression the engine refuses, `S0302`; `WARNING` for the

@@ -613,6 +613,8 @@ public final class Expression implements AutoCloseable {
      * @throws IllegalArgumentException when the input holds an object {@link #evaluate(Object)}
      *     does not read, a key that is not a string, or a map or list inside itself, or is a
      *     {@link Document}
+     * @throws JlensException with the code {@code U1001} when the input is nested more than 1,000
+     *     levels deep: it is refused before the evaluation, so no audit records it
      */
     public AuditResult evaluateWithAudit(Object input) {
         return evaluateWithAudit(input, Bindings.NONE, Options.DEFAULTS, AuditOptions.DEFAULTS);
@@ -627,6 +629,8 @@ public final class Expression implements AutoCloseable {
      * @return the result, its audit and its explanation
      * @throws IllegalArgumentException when the input cannot be written, as for {@link
      *     #evaluateWithAudit(Object)}
+     * @throws JlensException with the code {@code U1001} when the input is too deep, as for
+     *     {@link #evaluateWithAudit(Object)}
      */
     public AuditResult evaluateWithAudit(Object input, AuditOptions audit) {
         return evaluateWithAudit(input, Bindings.NONE, Options.DEFAULTS, audit);
@@ -641,6 +645,8 @@ public final class Expression implements AutoCloseable {
      * @return the result, its audit and its explanation
      * @throws IllegalArgumentException when the input cannot be written, as for {@link
      *     #evaluateWithAudit(Object)}
+     * @throws JlensException with the code {@code U1001} when the input is too deep, as for
+     *     {@link #evaluateWithAudit(Object)}
      */
     public AuditResult evaluateWithAudit(Object input, Bindings bindings) {
         return evaluateWithAudit(input, bindings, Options.DEFAULTS, AuditOptions.DEFAULTS);
@@ -656,6 +662,8 @@ public final class Expression implements AutoCloseable {
      * @return the result, its audit and its explanation
      * @throws IllegalArgumentException when the input cannot be written, as for {@link
      *     #evaluateWithAudit(Object)}
+     * @throws JlensException with the code {@code U1001} when the input is too deep, as for
+     *     {@link #evaluateWithAudit(Object)}
      */
     public AuditResult evaluateWithAudit(Object input, Bindings bindings, AuditOptions audit) {
         return evaluateWithAudit(input, bindings, Options.DEFAULTS, audit);
@@ -674,6 +682,8 @@ public final class Expression implements AutoCloseable {
      * @return the result, its audit and its explanation
      * @throws IllegalArgumentException when the input cannot be written, as for {@link
      *     #evaluateWithAudit(Object)}
+     * @throws JlensException with the code {@code U1001} when the input is too deep, as for
+     *     {@link #evaluateWithAudit(Object)}
      */
     public AuditResult evaluateWithAudit(Object input, Bindings bindings, Options options,
             AuditOptions audit) {

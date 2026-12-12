@@ -172,6 +172,22 @@ class LanguageServiceTest {
     }
 
     @Test
+    void aNameLosesOneDollarAtMost() {
+        // `$$x` is the variable `$x`, written `$$x` in the expression: not `x`.
+        try (Schema customer = Schema.fromJson(CUSTOMER);
+                LanguageService service = LanguageService.builder()
+                        .variable("x", customer)
+                        .variable("$$x")
+                        .function("$$f", "<n:n>")
+                        .build()) {
+            assertEquals(List.of("W0201"), codes(service.diagnostics("$x.nme")));
+            assertEquals(List.of(), service.diagnostics("$$x.anything & $$f(1)"));
+            assertEquals(List.of("W0202"), codes(service.diagnostics("$f(1)")));
+            assertEquals(List.of("W0205"), codes(service.diagnostics("$$f(\"a\")")));
+        }
+    }
+
+    @Test
     void namesAreWrittenAsJson() {
         try (Schema customer = Schema.fromJson(CUSTOMER);
                 LanguageService service = LanguageService.builder()

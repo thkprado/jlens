@@ -121,7 +121,7 @@ impl Expression {
                 .len(),
             None => host::arity(implementation)?,
         };
-        let name = name.trim_start_matches('$').to_owned();
+        let name = name.strip_prefix('$').unwrap_or(name).to_owned();
         let mut registered = self.registered.write().unwrap_or_else(|e| e.into_inner());
         // The function replaced is dropped after the lock: its `__del__` may evaluate the
         // expression.

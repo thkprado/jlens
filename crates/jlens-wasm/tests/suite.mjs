@@ -553,6 +553,10 @@ export const cases = [
     equal(expr.evaluate({ price: 8 }, { tax: () => 1 }), 2, "bindings first");
     expr.registerFunction("tax", () => 3);
     equal(expr.evaluate({ price: 8 }), 6, "replaced");
+    // A name loses one `$` at most: `$$f` is `$f`, not `f` (0.40 #10).
+    const dollars = new j.Expression("$$f(1)");
+    dollars.registerFunction("$$f", (a) => a + 1);
+    equal(dollars.evaluate(), 2, "$$f");
     throws(() => expr.registerFunction("f", () => 1, "<n<s>:n>"), (e) => {
       equal(e.name, "JlensError");
       ok(e.code.startsWith("S04"), e.code);
@@ -1477,6 +1481,10 @@ export const cases = [
       equal(codes(new j.LanguageService(...none), "b + $sum(1)"), [], `no options: ${JSON.stringify(none)}`);
     }
     equal(codes(new j.LanguageService({ schema }), "b"), ["W0201"]);
+    // A name loses one `$` at most: `$$x` is the variable `$x`, not `x` (0.40 #10).
+    const dollars = new j.LanguageService({ variables: { x: schema, $$x: null }, functions: [{ name: "$$f" }] });
+    equal(codes(dollars, "$x.b & $$x.b & $$f()"), ["W0201"]);
+    equal(codes(dollars, "$f()"), ["W0202"]);
     // Before 0.35 the arguments were positional, the first of them the schema: an object too,
     // which is not taken for the options, and neither is a call with more than one argument.
     const refused = (args, what) => throws(() => new j.LanguageService(...args), (e) => {

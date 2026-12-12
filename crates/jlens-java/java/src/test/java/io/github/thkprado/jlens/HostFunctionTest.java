@@ -6,8 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -145,6 +147,36 @@ class HostFunctionTest {
         assertThrows(IllegalStateException.class, () -> evaluate("$x", closed));
         Bindings.NONE.close();
         assertEquals(1L, evaluate("1", Bindings.NONE));
+    }
+
+    @Test
+    void aCycleIsFoundInConstantTimePerLevel() {
+        // Each level looked through those around it for itself, O(depth²): seconds for a cycle
+        // 300,000 levels down (0.40 #10).
+        List<Object> root = new ArrayList<>();
+        List<Object> at = root;
+        for (int i = 0; i < 300_000; i++) {
+            List<Object> inner = new ArrayList<>();
+            at.add(inner);
+            at = inner;
+        }
+        at.add(root);
+        IllegalArgumentException cycle = assertTimeout(Duration.ofSeconds(1),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> Bindings.of(Map.of("deep", root))));
+        assertTrue(cycle.getMessage().contains("Circular reference detected"), cycle.getMessage());
+        // A map or list met twice, not inside itself, is no cycle.
+        List<Object> shared = List.of(1);
+        List<Object> twice = new ArrayList<>();
+        at = twice;
+        for (int i = 0; i < 40; i++) {
+            List<Object> inner = new ArrayList<>(List.of(shared));
+            at.add(inner);
+            at = inner;
+        }
+        try (Bindings kept = Bindings.of(Map.of("twice", twice))) {
+            assertEquals(true, evaluate("$exists($twice)", kept));
+        }
     }
 
     @Test
