@@ -112,16 +112,37 @@ where reading the level whole gives the one the binding writes last; carrying th
 expression's names would change every caller of `Object::get`.
 
 **Timed**, with #13's other change (the evaluation's entry, above): `python.py ab`, five rounds,
-HEAD's wheel against the working tree's. Plain, with Python values: `max and min` +9.0% (59.8 →
-65.2 µs), the shipping rule +4.8%, `names over items` +3.7%, marked, for a build that runs fewer
-instructions; against a `Document` `max and min` −4.5%, marked, the rest within ±1.7%. Both
-wheels built aligned (`-align-all-functions=6`, `-align-all-nofallthru-blocks=5`): every case
-within ±1.9%, `max and min` with Python values −1.8% (63.9 → 62.8 µs). Natively under Windows
-(`cargo xtask ab HEAD . --mode source`, 10 rounds): `max and min` +0.5%, every case within
-±2.5% but `recursion` −3.6%.
+the wheels of 18148a9 and 93eb68a, each built from a `git archive` in a target directory of its
+own. Plain: every case within ±2.7% with Python values (`max and min` +0.5%, 64.3 → 64.6 µs);
+against a `Document` `path` −3.7%, marked, `max and min` −3.1%, the rest within ±3%. Built
+aligned (`-align-all-functions=6`, `-align-all-nofallthru-blocks=5`): `max and min` −4.1% with
+Python values (63.1 → 60.5 µs), every other case within ±2.7% but `regex over a long text`
+−10% in both modes (161 → 145 µs), the bimodal case of 0.30, which the change does not reach.
+Natively under Windows (`cargo xtask ab HEAD . --mode source`, 10 rounds): `max and min` +0.5%,
+every case within ±2.5% but `recursion` −3.6%.
 
-So the case has two speeds, and the build picks one: `max and min` with Python values takes about
-60 µs (plain HEAD, plain v0.38.0) or 63 to 65 µs (the plain working tree, both aligned builds),
-whatever the instructions. That is the sensitivity 0.39 saw; WSL has no `perf` to tell which part
-of the processor the slow builds wait on, and no change of the code chooses the speed. Left: a
-release's plain wheel may land on either.
+A first timing in the session had read +9% plain and level aligned: its wheels shared one target
+directory, and cargo, which hashes a path source relative to its workspace, took a `git archive`
+(files dated at their commit) for unchanged and kept the last build's library. Its "HEAD" was the
+variant without the test, and both of its aligned wheels the same library. Hash the installed
+`.so` of every wheel compared.
+
+**Why the plain wheel is sensitive.** `perf` in WSL reads the Zen 2 counters (`cycles`,
+`instructions`, and raw events: `r02AA` ops dispatched from the op cache, `r01AA` from the
+decoders), counted per call of `max and min` as 20,000 calls less none, three runs:
+
+| wheel | instructions | cycles | ops from the op cache | from the decoders | µs |
+|---|---|---|---|---|---|
+| 18148a9 plain | 713,807 | 265,729 | 434,066 | 218,228 | 63.4–63.8 |
+| 93eb68a plain | 694,806 | 270,122 | 236,626 | 412,038 | 64.6–64.8 |
+| 18148a9 aligned | 713,802 | 265,413 | 380,735 | 274,292 | 63.1–63.2 |
+| 93eb68a aligned | 694,805 | 253,371 | 528,451 | 113,158 | 60.6–61.2 |
+
+19,000 fewer instructions a call in both layouts; the time follows the share the op cache
+delivers, from 36% to 82% of the ops. Sampled on `r01AA`, the decoded ops spread over the same
+functions in the same proportions in a fast and a slow build, Python's own included: no one
+function is placed badly; the code that runs at every item (about 180 lines of 64 bytes, 270
+entries of the op cache's 512) fits it or not by how its lines fall in the cache's sets, which
+any change to the library moves. That is the placement 0.39 saw, now told: a front-end limit,
+not work. Left: a release's plain wheel may land on either side; only a layout chosen from a
+profile (PGO) would choose it.
