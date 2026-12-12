@@ -170,6 +170,10 @@ public record Options(
             made.cleanable.clean();
             return raced;
         }
+        // `OptionsTest.concurrentMissesLetGoOnlyWhatIsPastTheCount` holds its misses at both
+        // calls of `hold`: after keeping, so that all are kept before any counts, and after
+        // counting, so that all count before any lets go. Moving or removing either leaves the
+        // test to chance, where it may pass with the bug it guards against (0.40 #10).
         Runnable held = hold;
         if (held != null) held.run();
         if (NATIVE.size() > KEPT) {
