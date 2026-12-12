@@ -44,7 +44,11 @@ Three ways to hold a recursive schema were weighed:
    load's budget keeps the targets copied most as definitions.)
 3. **The names** are those of `#/$defs/…`, and the text of the `$ref` otherwise.
    `Schema::to_json_schema` writes the definitions under `$defs` and the references as `$ref`
-   (one) or `anyOf` (several), and what it writes reads back as the same schema.
+   (one) or `anyOf` (several), and what it writes reads back as the same schema. (But for a
+   cycle of `$ref`s that the shapes lose, found in 0.40: the branches of an `anyOf` merged
+   leave the field that closed the cycle unknown, so its targets, kept as definitions, refer to
+   each other no more; written back, they are on no cycle, and the next reading copies them in
+   their places. The shapes mean the same, read through the definitions.)
 4. **Who reads a shape follows its references,** with the schema's definitions at hand:
    `Schema::shape_at`, the overrides, the typing (completion, hover, the diagnostics) and what
    an expression uses. They go as deep as the path or the expression goes. A walk over
