@@ -25,20 +25,20 @@ export const samples = [
     // (a value outside it is warned about), the open domain of customer logins (completed from
     // domains.js), and an internal code that completion should not offer.
     overrides: {
-      number: { label: "Order number" },
+      number: { title: "Order number" },
       "customer.login": {
-        label: "Customer login",
+        title: "Customer login",
         description: "The login of the customer who placed the order.",
-        domain: "customers",
+        "x-jlens-domain": "customers",
       },
-      "customer.name": { label: "Customer name" },
-      "items[].code": { hidden: true },
+      "customer.name": { title: "Customer name" },
+      "items[].code": { "x-jlens-hidden": true },
       "items[].type": {
-        label: "Product type",
+        title: "Product type",
         enum: ["apparel", "electronic", "grocery", "home"],
       },
-      "items[].unitPrice": { label: "Unit price", description: "The price of one unit, before tax." },
-      "items[].tax": { label: "Tax", description: "The tax on the whole line." },
+      "items[].unitPrice": { title: "Unit price", description: "The price of one unit, before tax." },
+      "items[].tax": { title: "Tax", description: "The tax on the whole line." },
     },
     expression: `(
   $total       := $sum(items.(unitPrice * quantity));
@@ -82,18 +82,18 @@ export const samples = [
     // Five open domains: values only the application can fetch, which domains.js stands in for.
     // The subgroups depend on the group.
     overrides: {
-      "customer.login": { label: "Customer login", domain: "customers" },
+      "customer.login": { title: "Customer login", "x-jlens-domain": "customers" },
       "shipTo.country": {
-        label: "Destination country",
+        title: "Destination country",
         description: "An ISO 3166-1 alpha-2 code.",
-        domain: "countries",
+        "x-jlens-domain": "countries",
       },
-      "items[].sku": { label: "Product", domain: "products" },
-      "items[].categories[].group": { label: "Category group", domain: "groups" },
+      "items[].sku": { title: "Product", "x-jlens-domain": "products" },
+      "items[].categories[].group": { title: "Category group", "x-jlens-domain": "groups" },
       "items[].categories[].subgroup": {
-        label: "Category subgroup",
+        title: "Category subgroup",
         description: "One of the subgroups of the category's group.",
-        domain: "subgroups",
+        "x-jlens-domain": "subgroups",
       },
     },
     expression: `/* customer.login, shipTo.country and items[].sku have an open domain (see the Schema

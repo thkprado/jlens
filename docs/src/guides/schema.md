@@ -136,7 +136,7 @@ tools ignore. jlens writes them and reads them back, so they can also be written
 | `x-jlens-enum-inferred` | The `enum` lists the values seen in the samples, not every value allowed: completion offers them, but a value outside them is not warned about |
 | `x-jlens-min-items-inferred` | The `minItems` comes from the samples: no array seen there was empty |
 | `x-jlens-domain` | An [open domain](#open-domains): an identifier naming a list of values only the application can fetch |
-| `x-jlens-hidden` | `true` hides the field from completion, like `hidden` in the overrides (below); it is still known, so it is not reported as unknown, and hover shows it. On a definition that a `$ref` leads to, it hides each field that refers to it |
+| `x-jlens-hidden` | `true` hides the field from completion, in the schema as in the overrides (below); it is still known, so it is not reported as unknown, and hover shows it. On a definition that a `$ref` leads to, it hides each field that refers to it |
 | `x-jlens-samples` | At the root: the number of sample documents the schema was inferred from. For information only: nothing depends on it |
 
 A field's `label` is written as the standard `title`, and its `description` as `description`.
@@ -257,7 +257,9 @@ may still be absent.
 
 Samples tell jlens what fields exist, but not what they mean. Overrides add that information.
 An overrides file maps paths to settings; `[]` steps into array items. A path takes at most
-1,000 steps, its fields and its `[]` together, as deep as a value nests:
+1,000 steps, its fields and its `[]` together, as deep as a value nests. The settings of a path
+are a fragment of JSON Schema, with the keywords of the schema jlens writes, so that an override
+and the schema written from it say the same:
 
 ```json
 {
@@ -265,22 +267,28 @@ An overrides file maps paths to settings; `[]` steps into array items. A path ta
     "description": "Product category used for catalog classification",
     "enum": ["apparel", "electronic", "toy"]
   },
-  "items[].tax": { "label": "Import tax" },
+  "items[].tax": { "title": "Import tax" },
   "customer.login": { "description": "Login chosen at sign-up" },
-  "internalRevision": { "hidden": true }
+  "internalRevision": { "x-jlens-hidden": true },
+  "number": { "x-acme-id": 17 }
 }
 ```
 
 | Setting | Effect |
 |---|---|
 | `description` | Shown in completion and hover |
-| `label` | A display name, shown in bold |
+| `title` | A display name, shown in bold |
 | `enum` | The allowed values |
-| `domain` | An open domain: values the application provides (see [Open domains](#open-domains)) |
+| `x-jlens-domain` | An open domain: values the application provides (see [Open domains](#open-domains)) |
 | `examples` | Example values |
 | `format` | A format name |
 | `type` | Replaces the inferred types: one name such as `"integer"`, or a list such as `["string", "null"]`, as in JSON Schema. The names are JSON Schema's: `null`, `boolean`, `integer` (a number without a fraction), `number`, `string`, `array` and `object` |
-| `hidden` | Never suggested by completion |
+| `x-jlens-hidden` | Never suggested by completion |
+| `x-` keywords outside `x-jlens-` | An application's own, such as a stable key for a field (`x-acme-id`): written into the schema as given, replacing the keyword of the same name, and read by nothing else |
+
+Any other key is an error: a misspelt one, the other `x-jlens-` keywords (which jlens writes
+itself), and the names overrides took before 0.40, `label`, `hidden` and `domain`, whose error
+names the keyword that replaced them.
 
 ```text
 $ jlens schema infer samples/*.json --overrides overrides.json -o order.schema.json
@@ -399,10 +407,10 @@ listed are left out.
 An `enum` is a closed list, written with the schema. Some fields take their values from a list
 only the application can fetch, often a large one, such as customers or products. Such a field
 names its *domain*, an identifier only the application understands: `x-jlens-domain` in the
-JSON Schema, or `domain` in the overrides:
+JSON Schema and in the overrides:
 
 ```json
-{ "customer.login": { "domain": "customers" } }
+{ "customer.login": { "x-jlens-domain": "customers" } }
 ```
 
 At the positions where values are completed, the completions then carry, beside their items, a

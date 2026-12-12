@@ -442,14 +442,19 @@ catalog of built-in functions. Spans are UTF-16 offsets throughout.
 ### Schemas
 
 `inferSchema(samples, overrides?)` infers a JSON Schema 2020-12 from sample documents. The
-[schema guide](schema.md) describes what it records and the `overrides` format:
+[schema guide](schema.md) describes what it records and the `overrides` format, a fragment of
+JSON Schema for each path:
 
 ```js
 const schema = inferSchema([doc1, doc2], {
   "items[].type": { description: "Product category", enum: ["apparel", "electronic", "toy"] },
-  "items[].internalCode": { hidden: true },
+  "items[].internalCode": { "x-jlens-hidden": true },
 });
 ```
+
+An override with another key throws a `TypeError`, and one with the names of before 0.40
+(`label`, `hidden`, `domain`) names the keyword that replaced them (`title`, `x-jlens-hidden`,
+`x-jlens-domain`).
 
 The result is an ordinary JSON Schema object. Store it, edit it by hand, or pass it to
 `LanguageService`.
@@ -520,12 +525,12 @@ not plain identifiers come quoted with backquotes. `kind` is `field`, `variable`
 quotes included, and only values are suggested; open the list after `=` and on a quote to
 offer them while typing. `documentation` and hover `contents` are Markdown.
 
-A field with an [open domain](schema.md#open-domains) (`x-jlens-domain`, or `domain` in the
-overrides) takes values only the application can fetch. Where its values are completed,
+A field with an [open domain](schema.md#open-domains) (`x-jlens-domain`, in the schema or
+the overrides) takes values only the application can fetch. Where its values are completed,
 `complete` also returns a `valueRequest`; fetch the values, then write each with `valueLiteral`:
 
 ```js
-const schema = inferSchema([order], { "customer.login": { domain: "customers" } });
+const schema = inferSchema([order], { "customer.login": { "x-jlens-domain": "customers" } });
 const service = new LanguageService({ schema });
 const text = "customer.login = 'al";
 const { range, items, valueRequest } = service.complete(text, text.length);
@@ -841,8 +846,8 @@ complete page with no build step, published with this book as the
 - a JSONata editor (CodeMirror 6) with completion, diagnostics, hover and signature help, driven
   by a schema inferred from the input document;
 - a panel of schema overrides, passed to `inferSchema` with the input document, so that the
-  structure still follows the document and the overrides add labels, descriptions, hidden fields
-  and domains; the "Free shipping" example has some;
+  structure still follows the document and the overrides add titles, descriptions, hidden fields
+  and domains, and a shared link made before 0.40 opens with its overrides' keys renamed; the "Free shipping" example has some;
 - live evaluation, in a Web Worker (`worker.js`), so that a slow expression never blocks
   typing;
 - the explanation and an audit tree viewer; clicking a node selects its source;

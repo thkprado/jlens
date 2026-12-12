@@ -1162,6 +1162,25 @@ export const cases = [
       ok(e.message.includes("colour"), e.message);
     });
     throws(() => j.inferSchema(order), (e) => ok(e instanceof TypeError, "not an array"));
+    // An override is a fragment of JSON Schema (0.40 #16): the schema written says what it says,
+    // an application's own `x-` keywords among them; the names of before 0.40 are refused with
+    // the keyword that replaced them, and the `x-jlens-` keywords an override does not take.
+    const named = j.inferSchema([order], {
+      "items[].type": { title: "Category", "x-jlens-domain": "categories", "x-acme-id": 17 },
+      "number": { "x-jlens-hidden": true },
+    });
+    const category = named.properties.items.items.properties.type;
+    equal([category.title, category["x-jlens-domain"], category["x-acme-id"]],
+      ["Category", "categories", 17], "JSON Schema's keywords");
+    equal(named.properties.number["x-jlens-hidden"], true, "hidden");
+    for (const [old, now] of [["label", "title"], ["hidden", "x-jlens-hidden"], ["domain", "x-jlens-domain"]]) {
+      throws(() => j.inferSchema([order], { number: { [old]: "x" } }), (e) => {
+        ok(e instanceof TypeError && e.message.includes(`\`${now}\``), e.message);
+      });
+    }
+    throws(() => j.inferSchema([order], { number: { "x-jlens-hiden": true } }), (e) => {
+      ok(e instanceof TypeError && e.message.includes("x-jlens-hiden"), e.message);
+    });
     // A path takes at most 1,000 steps: each is a shape inside the one before, and a longer
     // one built shapes deeper than the stack walked (a RangeError; 0.39 #20).
     const deepPath = (steps) => "a.".repeat(steps - 1) + "a";
@@ -1177,10 +1196,10 @@ export const cases = [
 
   ["missingOverridePaths", (j) => {
     const missing = j.missingOverridePaths([order], {
-      "custmer.login": { domain: "customers" },
+      "custmer.login": { "x-jlens-domain": "customers" },
       "customer.country": { type: ["string"] },
       "items.type": { enum: ["apparel"] },
-      "items[].code": { label: "Code" },
+      "items[].code": { title: "Code" },
     });
     equal(missing, [
       { path: "custmer.login", suggestion: "customer.login" },
@@ -1221,7 +1240,7 @@ export const cases = [
 
   ["open domains: the value request and valueLiteral", (j) => {
     const service = new j.LanguageService({
-      schema: j.inferSchema([order], { "customer.country": { domain: "countries" } }),
+      schema: j.inferSchema([order], { "customer.country": { "x-jlens-domain": "countries" } }),
     });
     // The request's range is in UTF-16 units, as every range is.
     let text = "'𝄞' = 'x' or customer.country = 'Br";
@@ -1257,7 +1276,7 @@ export const cases = [
     throws(() => j.valueLiteral("a", "`"), (e) => ok(e instanceof TypeError, "bad quote"));
     throws(() => j.valueLiteral(undefined), (e) => ok(e instanceof TypeError, "no JSON form"));
     // The domain survives the JSON Schema the editor keeps.
-    const schema = j.inferSchema([order], { "customer.country": { domain: "countries" } });
+    const schema = j.inferSchema([order], { "customer.country": { "x-jlens-domain": "countries" } });
     equal(schema.properties.customer.properties.country["x-jlens-domain"], "countries", "x-jlens-domain");
   }],
 

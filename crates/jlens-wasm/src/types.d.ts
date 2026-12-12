@@ -466,22 +466,33 @@ export interface UnresolvedRef {
 
 export type JsonType = "null" | "boolean" | "integer" | "number" | "string" | "array" | "object";
 
-/** Settings applied to the value at one path of an inferred schema. */
+/**
+ * Settings applied to the value at one path of an inferred schema: a fragment of JSON Schema,
+ * with the keywords of the schema `inferSchema` writes. Any other key throws a `TypeError`: the
+ * names of before 0.40 (`label`, `hidden`, `domain`) with the keyword that replaced them, and
+ * the `x-jlens-` keywords other than these two.
+ */
 export interface SchemaOverride {
   description?: string;
-  label?: string;
+  /** A short display name. */
+  title?: string;
   /** Hide from completion. */
-  hidden?: boolean;
+  "x-jlens-hidden"?: boolean;
   enum?: unknown[];
   /**
-   * An open domain: an identifier the application fetches the values of (in JSON Schema,
-   * `x-jlens-domain`). Completion returns a `valueRequest` for it.
+   * An open domain: an identifier the application fetches the values of. Completion returns a
+   * `valueRequest` for it.
    */
-  domain?: string;
+  "x-jlens-domain"?: string;
   format?: string;
   /** Replaces the inferred types: one name, or a list for a union, as in JSON Schema. */
   type?: JsonType | JsonType[];
   examples?: unknown[];
+  /**
+   * An application's own keywords, outside `x-jlens-` (`x-acme-id`): each replaces the keyword
+   * of the same name at the path, and the schema written carries it.
+   */
+  [keyword: `x-${string}`]: unknown;
 }
 
 /** `value`: a value of the `enum` or `const` of the left-hand side of `=`, `!=` or `in`. */
@@ -989,7 +1000,7 @@ export function usesChanges(old: Uses, current: Uses): UsesChanges;
 
 /**
  * Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
- * `overrides` adds descriptions, labels, allowed values and hidden fields by path, such as
+ * `overrides` adds titles, descriptions, allowed values and hidden fields by path, such as
  * `"items[].type"`.
  * Paths missing from the samples are declared; a malformed path or override throws a `TypeError`.
  */

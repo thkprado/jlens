@@ -15,8 +15,8 @@ fn service() -> LanguageService {
     let mut schema = Schema::infer(&[doc]);
     let overrides: std::collections::BTreeMap<String, Override> = serde_json::from_value(json!({
         "items[].type": {"description": "Product category", "enum": ["apparel", "electronic", "toy"]},
-        "items[].tax": {"label": "Import tax"},
-        "number": {"hidden": true}
+        "items[].tax": {"title": "Import tax"},
+        "number": {"x-jlens-hidden": true}
     }))
     .unwrap();
     assert!(schema.apply_overrides(&overrides).is_empty());
@@ -709,7 +709,7 @@ fn open_domains_request_their_values_from_the_application() {
     // An override declares a domain on an inferred schema, and literals keep the request's quote.
     let mut schema = Schema::infer(&[json!({"status": "open"}), json!({"status": "closed"})]);
     let overrides: std::collections::BTreeMap<String, Override> =
-        serde_json::from_value(json!({"status": {"domain": "statuses"}})).unwrap();
+        serde_json::from_value(json!({"status": {"x-jlens-domain": "statuses"}})).unwrap();
     assert!(schema.apply_overrides(&overrides).is_empty());
     let svc = LanguageService::new(Some(schema));
     let request = svc.complete("status = 'op", 12).value_request.unwrap();

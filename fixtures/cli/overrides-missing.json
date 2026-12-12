@@ -1,5 +1,5 @@
 {
-  "custmer.login": { "label": "Login" },
+  "custmer.login": { "title": "Login" },
   "items.type": { "enum": ["apparel", "electronic", "toy"] },
   "customer.vip": { "description": "Declared on purpose" }
 }

@@ -24,10 +24,28 @@ test("addresses made before the schema overrides open with none", async () => {
   const fragment = await encodeShare(old);
   assert.equal(fragment, await encodeShare({ ...old, overrides: {} }));
   assert.deepEqual(await decodeShare(fragment), { ...old, overrides: {} });
-  const overrides = { a: { label: "A", domain: "letters" }, "b[].c": { hidden: true } };
+  const overrides = { a: { title: "A", "x-jlens-domain": "letters" }, "b[].c": { "x-jlens-hidden": true } };
   assert.deepEqual(await decodeShare(await encodeShare({ ...old, overrides })), {
     ...old,
     overrides,
+  });
+});
+
+test("addresses made before 0.40 open with the overrides' keys of JSON Schema", async () => {
+  const old = { expression: "a", input: { a: 1 }, bindings: {} };
+  const overrides = {
+    a: { label: "A", domain: "letters", description: "kept" },
+    "b[].c": { hidden: true },
+    // A key already written the new way wins.
+    d: { label: "old", title: "new" },
+  };
+  assert.deepEqual(await decodeShare(await encodeShare({ ...old, overrides })), {
+    ...old,
+    overrides: {
+      a: { title: "A", "x-jlens-domain": "letters", description: "kept" },
+      "b[].c": { "x-jlens-hidden": true },
+      d: { label: "old", title: "new" },
+    },
   });
 });
 
@@ -36,7 +54,7 @@ test("text outside ASCII and every kind of JSON value survive the round trip", a
     expression: '"Olá, " & name & " ✓ 😀" /* ç */',
     input: { name: "Zoë", n: [0, -1.5, 1e300], ok: true, none: null, nested: { "": [{}] } },
     bindings: { emoji: "😀", list: [] },
-    overrides: { name: { label: "Nome", description: "Zoë ✓" } },
+    overrides: { name: { title: "Nome", description: "Zoë ✓" } },
   };
   assert.deepEqual(await decodeShare(await encodeShare(state)), state);
 });

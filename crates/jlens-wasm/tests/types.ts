@@ -120,8 +120,12 @@ export async function check(): Promise<void> {
   const conditions: ValueCondition[] = request?.conditions ?? [];
   const several: boolean | undefined = request?.inArray;
   const listed: unknown[] = request?.listed ?? [];
-  const domain: JsonSchema = inferSchema([{ a: "x" }], { a: { domain: "codes", type: "string" } });
-  const missing: MissingOverridePath[] = missingOverridePaths([{ a: 1 }], { b: { label: "B" } });
+  const domain: JsonSchema = inferSchema([{ a: "x" }], {
+    a: { "x-jlens-domain": "codes", type: "string", title: "A", "x-jlens-hidden": false, "x-acme-id": 7 },
+  });
+  // @ts-expect-error: the names of before 0.40 are refused
+  inferSchema([{ a: "x" }], { a: { label: "A" } });
+  const missing: MissingOverridePath[] = missingOverridePaths([{ a: 1 }], { b: { title: "B" } });
   const meant: string | undefined = missing[0]?.suggestion;
   const hover = service.hover("a", 0)?.contents;
   const uses: Uses = service.uses(new Expression("a = $limit").reads());

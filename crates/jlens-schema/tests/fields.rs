@@ -121,9 +121,9 @@ fn each_field_with_what_completion_and_hover_tell() {
 fn overrides_are_in_and_hidden_fields_are_out() {
     let mut schema = Schema::from_json_schema(&order()).unwrap();
     let overrides: BTreeMap<String, Override> = serde_json::from_value(json!({
-        "id": {"label": "Order number"},
-        "code": {"hidden": true},
-        "audit": {"hidden": false},
+        "id": {"title": "Order number"},
+        "code": {"x-jlens-hidden": true},
+        "audit": {"x-jlens-hidden": false},
         "items[].sku": {"type": "string", "enum": ["a", "b"]}
     }))
     .unwrap();
@@ -136,6 +136,82 @@ fn overrides_are_in_and_hidden_fields_are_out() {
     assert_eq!(sku.enumeration, Some(vec![json!("a"), json!("b")]));
     assert!(sku.closed);
     assert_eq!(fields["items"].type_summary, "array<object>");
+}
+
+/// Roadmap 0.40 #16: an override is a fragment of JSON Schema, so the schema written from it
+/// says what it says, with the same keywords, an application's own `x-` keywords among them.
+#[test]
+fn an_override_says_what_the_schema_written_says() {
+    let mut schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "x-attribute-id": "A17", "x-kept": 1},
+            "code": {"type": "string"}
+        }
+    }))
+    .unwrap();
+    let written = json!({
+        "title": "Status",
+        "description": "Where the order is",
+        "enum": ["open", "closed"],
+        "format": "word",
+        "examples": ["open"],
+        "x-jlens-domain": "statuses",
+        "x-attribute-id": "B2",
+        "x-acme": {"order": [1]}
+    });
+    let overrides: BTreeMap<String, Override> = serde_json::from_value(json!({
+        "status": written,
+        "code": {"x-jlens-hidden": true}
+    }))
+    .unwrap();
+    assert!(schema.apply_overrides(&overrides).is_empty());
+    let doc = schema.to_json_schema();
+    let status = &doc["properties"]["status"];
+    for (keyword, value) in written.as_object().unwrap() {
+        assert_eq!(&status[keyword], value, "{keyword}");
+    }
+    // The override replaces the keyword it names and keeps the others.
+    assert_eq!(status["x-kept"], 1);
+    assert_eq!(doc["properties"]["code"]["x-jlens-hidden"], true);
+    // Read back, the schema written is the same.
+    let again = Schema::from_json_schema(&doc).unwrap().to_json_schema();
+    assert_eq!(again["properties"], doc["properties"]);
+}
+
+/// The names of before 0.40 are refused with the keyword that replaced them, and the
+/// `x-jlens-` keywords an override does not take, so that a misspelt one is not kept silently.
+#[test]
+fn an_override_refuses_the_old_names_and_jlens_marks() {
+    let error = |o: serde_json::Value| {
+        serde_json::from_value::<Override>(o)
+            .unwrap_err()
+            .to_string()
+    };
+    for (old, new) in [
+        ("label", "title"),
+        ("hidden", "x-jlens-hidden"),
+        ("domain", "x-jlens-domain"),
+    ] {
+        let message = error(json!({old: true}));
+        assert!(message.contains(&format!("`{new}`")), "{message}");
+    }
+    for mark in [
+        "x-jlens-hiden",
+        "x-jlens-presence",
+        "x-jlens-enum-inferred",
+        "x-jlens-min-items-inferred",
+        "x-jlens-samples",
+    ] {
+        let message = error(json!({mark: 1}));
+        assert!(message.contains(mark), "{message}");
+    }
+    assert!(error(json!({"titel": "x"})).contains("`title`"));
+    assert!(error(json!({"title": 1})).contains("`title`"));
+    assert!(error(json!({"type": "text"})).contains("`type`"));
+    // `null` leaves a keyword unset, as before.
+    let o: Override = serde_json::from_value(json!({"title": null, "type": null})).unwrap();
+    assert_eq!(o, Override::default());
 }
 
 #[test]

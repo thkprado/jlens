@@ -740,6 +740,17 @@ fn schema() {
             "fixtures/cli/overrides-missing.json"
         ]
     );
+    // The names of before 0.40 are refused with the keyword that replaced them.
+    snapshot!(
+        "schema_infer_old_override",
+        &[
+            "schema",
+            "infer",
+            ORDER,
+            "--overrides",
+            "fixtures/cli/overrides-old.json"
+        ]
+    );
     snapshot!(
         "schema_infer_each",
         &["schema", "infer", "--each", "fixtures/cli/samples.json"]

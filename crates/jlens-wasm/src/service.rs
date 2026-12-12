@@ -11,7 +11,7 @@ use crate::convert::{Owned, convert_bounds, convert_spans, from_js, ser_to_js, t
 use jlens_core::Offsets;
 
 /// Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
-/// `overrides` adds descriptions, labels, allowed values and hidden fields by path, such as
+/// `overrides` adds titles, descriptions, allowed values and hidden fields by path, such as
 /// `"items[].type"`.
 /// Paths missing from the samples are declared; a malformed path or override throws a `TypeError`.
 #[wasm_bindgen(js_name = inferSchema, skip_typescript)]

@@ -1,7 +1,7 @@
 // Open domains: values only the application can fetch, such as the customers of a store. A
-// field declares one with `x-jlens-domain` in its JSON Schema, or `domain` in the schema
-// overrides; completion then returns a value request, and the editor asks `domainValues` for the
-// values that match what is typed. This stand-in answers from a fixed list after a short delay,
+// field declares one with `x-jlens-domain` in its JSON Schema or in the schema overrides;
+// completion then returns a value request, and the editor asks `domainValues` for the values
+// that match what is typed. This stand-in answers from a fixed list after a short delay,
 // as a server would.
 //
 // A domain may depend on another value: the subgroups of a group. The request carries its

@@ -802,7 +802,7 @@ impl Schema {
     /// let mut schema = Schema::infer(&[json!({"items": [{"type": "a"}]})]);
     /// let overrides: std::collections::BTreeMap<String, Override> = serde_json::from_value(json!({
     ///     "items[].type": {"description": "Product category", "enum": ["a", "b", "c"]},
-    ///     "items[].internalCode": {"hidden": true}
+    ///     "items[].internalCode": {"x-jlens-hidden": true}
     /// })).unwrap();
     /// assert!(schema.apply_overrides(&overrides).is_empty());
     /// let ty = schema.shape_at("items[].type").unwrap();
@@ -842,7 +842,7 @@ impl Schema {
     ///
     /// let schema = Schema::infer(&[json!({"customer": {"login": "ann"}, "items": [{"type": "a"}]})]);
     /// let overrides: std::collections::BTreeMap<String, Override> = serde_json::from_value(json!({
-    ///     "custmer.login": {"domain": "customers"},
+    ///     "custmer.login": {"x-jlens-domain": "customers"},
     ///     "items.type": {"enum": ["a", "b"]},
     ///     "customer.vip": {"description": "Declared on purpose"}
     /// })).unwrap();
@@ -933,35 +933,121 @@ pub struct MissingPath {
     pub suggestion: Option<String>,
 }
 
-/// Settings applied to the shape at one path (see [`Schema::apply_overrides`]).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Settings applied to the shape at one path (see [`Schema::apply_overrides`]): a fragment of
+/// JSON Schema, with the keywords of the schema [`Schema::to_json_schema`] writes, so that an
+/// override and the schema written from it say the same.
+///
+/// Its keys are `title`, `description`, `type`, `enum`, `format`, `examples`, `x-jlens-hidden`
+/// and `x-jlens-domain`, and an application's own `x-` keywords outside `x-jlens-`
+/// ([`Override::extensions`]). Any other key is refused: the names of before 0.40 (`label`,
+/// `hidden`, `domain`) with an error that names the keyword that replaced them, and the other
+/// `x-jlens-` keywords, which are jlens's (the marks inference writes among them).
+///
+/// ```
+/// use jlens_schema::Override;
+/// use serde_json::json;
+///
+/// let o: Override = serde_json::from_value(json!({
+///     "title": "Status", "x-jlens-hidden": true, "x-acme-id": 17
+/// })).unwrap();
+/// assert_eq!((o.title.as_deref(), o.hidden), (Some("Status"), Some(true)));
+/// assert_eq!(o.extensions["x-acme-id"], 17);
+/// let old = serde_json::from_value::<Override>(json!({"label": "Status"})).unwrap_err();
+/// assert!(old.to_string().contains("`title`"));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Override {
-    /// What the value means.
+    /// What the value means: `description`.
     pub description: Option<String>,
-    /// A short display name.
-    pub label: Option<String>,
-    /// Hide from completion.
+    /// A short display name: `title`, which the shape keeps as [`Shape::label`].
+    pub title: Option<String>,
+    /// Hide from completion: `x-jlens-hidden`.
+    #[serde(rename = "x-jlens-hidden")]
     pub hidden: Option<bool>,
-    /// The allowed values.
+    /// The allowed values: `enum`.
     #[serde(rename = "enum")]
     pub enumeration: Option<Vec<JsonValue>>,
     /// An open domain, named by an identifier the application understands (see
-    /// [`Shape::domain`]).
+    /// [`Shape::domain`]): `x-jlens-domain`.
+    #[serde(rename = "x-jlens-domain")]
     pub domain: Option<String>,
-    /// The string format.
+    /// The string format: `format`.
     pub format: Option<String>,
     /// The types, replacing the inferred ones. As in JSON Schema, `type` is one type name or a
     /// list of them; it is written as one name when there is only one, as the export does.
-    #[serde(
-        rename = "type",
-        default,
-        deserialize_with = "one_or_more_types",
-        serialize_with = "types_as_json_schema"
-    )]
+    #[serde(rename = "type", serialize_with = "types_as_json_schema")]
     pub types: Option<Vec<JsonType>>,
-    /// Example values.
+    /// Example values: `examples`.
     pub examples: Option<Vec<JsonValue>>,
+    /// An application's own keywords, whose names begin with `x-` but not with `x-jlens-`
+    /// (`x-acme-id`), as written: each replaces the keyword of the same name in
+    /// [`Shape::extensions`], which the schema written carries.
+    #[serde(flatten)]
+    pub extensions: IndexMap<String, JsonValue>,
+}
+
+/// The keys an override reads, for the error on any other.
+const OVERRIDE_KEYS: &[&str] = &[
+    "title",
+    "description",
+    "type",
+    "enum",
+    "format",
+    "examples",
+    "x-jlens-hidden",
+    "x-jlens-domain",
+];
+
+impl<'de> Deserialize<'de> for Override {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        fn read<T: serde::de::DeserializeOwned, E: Error>(
+            key: &str,
+            value: JsonValue,
+        ) -> Result<T, E> {
+            serde_json::from_value(value).map_err(|e| E::custom(format_args!("`{key}`: {e}")))
+        }
+        let members = serde_json::Map::<String, JsonValue>::deserialize(deserializer)?;
+        let mut o = Override::default();
+        for (key, value) in members {
+            match key.as_str() {
+                "title" => o.title = read(&key, value)?,
+                "description" => o.description = read(&key, value)?,
+                "enum" => o.enumeration = read(&key, value)?,
+                "format" => o.format = read(&key, value)?,
+                "examples" => o.examples = read(&key, value)?,
+                "x-jlens-hidden" => o.hidden = read(&key, value)?,
+                "x-jlens-domain" => o.domain = read(&key, value)?,
+                "type" if value.is_null() => o.types = None,
+                "type" => {
+                    o.types = one_or_more_types(value)
+                        .map_err(|e| D::Error::custom(format_args!("`type`: {e}")))?;
+                }
+                "label" | "hidden" | "domain" => {
+                    let new = match key.as_str() {
+                        "label" => "title",
+                        "hidden" => "x-jlens-hidden",
+                        _ => "x-jlens-domain",
+                    };
+                    return Err(D::Error::custom(format_args!(
+                        "unknown key `{key}`: since 0.40 an override writes it `{new}`, \
+                         as JSON Schema does"
+                    )));
+                }
+                _ if key.starts_with("x-jlens-") => {
+                    return Err(D::Error::custom(format_args!(
+                        "unknown key `{key}`: an override takes no `x-jlens-` keyword but \
+                         `x-jlens-hidden` and `x-jlens-domain`"
+                    )));
+                }
+                _ if key.starts_with("x-") => {
+                    o.extensions.insert(key, value);
+                }
+                _ => return Err(D::Error::unknown_field(&key, OVERRIDE_KEYS)),
+            }
+        }
+        Ok(o)
+    }
 }
 
 impl Override {
@@ -970,8 +1056,11 @@ impl Override {
         if let Some(d) = &self.description {
             shape.description = Some(d.clone());
         }
-        if let Some(l) = &self.label {
-            shape.label = Some(l.clone());
+        if let Some(t) = &self.title {
+            shape.label = Some(t.clone());
+        }
+        for (keyword, value) in &self.extensions {
+            shape.extensions.insert(keyword.clone(), value.clone());
         }
         if let Some(h) = self.hidden {
             shape.hidden = h;

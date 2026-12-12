@@ -21,6 +21,33 @@ All notable changes are recorded here. The format follows
   when it asks the operating system for memory; `nativeMemory()` in WebAssembly gives the size
   of the module's memory. The Java guide's *What a document costs* shows how to size a budget
   with them.
+- An override takes an application's own keywords, whose names begin with `x-` but not with
+  `x-jlens-` (`x-acme-id`): each replaces the keyword of the same name at its path, kept in
+  `Shape::extensions` as a loaded schema keeps it, so the schema written carries it
+  (`Override::extensions` in Rust; 0.40 #16).
+
+### Changed
+
+- An override is a fragment of JSON Schema, with the keywords of the schema it writes, so that
+  an override and the schema written from it say the same (0.40 #16): a display name is
+  `title`, where it was `label`, and `hidden` and `domain` are `x-jlens-hidden` and
+  `x-jlens-domain`; `description`, `type`, `enum`, `format` and `examples` keep their names.
+  The old names are removed with no alias, before the first adoption writes its overrides; an
+  override with one fails with a message that names the new keyword, and so does any other
+  `x-jlens-` keyword, such as a misspelt `x-jlens-hiden` or the marks inference writes
+  (`x-jlens-presence`). The schema written is unchanged. In Rust, `Override::label` is
+  `Override::title`. See the migration notes below.
+
+### Migration from 0.39
+
+| Where | 0.39 | 0.40 |
+|---|---|---|
+| An override (`jlens schema infer --overrides`, WebAssembly's `inferSchema` and `missingOverridePaths`, Rust's `Schema::apply_overrides`) | `"label"`, `"hidden"`, `"domain"` | `"title"`, `"x-jlens-hidden"`, `"x-jlens-domain"` |
+| Rust, `jlens_schema::Override` | the field `label` | `title` (`hidden` and `domain` keep their names) |
+| WebAssembly, `SchemaOverride` | `label`, `hidden`, `domain` | `title`, `"x-jlens-hidden"`, `"x-jlens-domain"` |
+
+The web editor example opens a shared address made before 0.40 with its overrides' keys
+renamed.
 
 ## [0.39.0]
 

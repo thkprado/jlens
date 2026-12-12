@@ -57,15 +57,16 @@ proptest! {
         });
         let mut schema = Schema::infer(std::slice::from_ref(&sample));
         // An enumeration with values that need escaping, or cannot take single quotes, one of
-        // scalars, whose values outside it are warned about, and an open domain.
+        // scalars, whose values outside it are warned about, an open domain, and an
+        // application's own keyword.
         let overrides: std::collections::BTreeMap<String, Override> = serde_json::from_value(
             json!({
                 "items[].type": {
                     "enum": ["a", "it's", "say \"é\"", 1, null, {"k": [1]}],
-                    "domain": "types"
+                    "x-jlens-domain": "types"
                 },
                 "login": {"enum": ["s", "é𝄞", 1, true]},
-                "customer.name": {"domain": "people"}
+                "customer.name": {"x-jlens-domain": "people", "x-acme": {"k": [1]}}
             }),
         )
         .unwrap();
@@ -466,7 +467,7 @@ proptest! {
             .map(|(path, hidden, label)| {
                 let o = Override {
                     hidden: Some(hidden),
-                    label: label.then(|| "L".to_owned()),
+                    title: label.then(|| "L".to_owned()),
                     ..Override::default()
                 };
                 (path, o)

@@ -1,0 +1,8 @@
+---
+source: crates/jlens-cli/tests/cli.rs
+expression: "jlens(&[\"schema\", \"infer\", ORDER, \"--overrides\",\n\"fixtures/cli/overrides-old.json\"], None)"
+---
+exit: 2
+--- stdout
+--- stderr
+error: reading overrides from fixtures/cli/overrides-old.json: unknown key `hidden`: since 0.40 an override writes it `x-jlens-hidden`, as JSON Schema does

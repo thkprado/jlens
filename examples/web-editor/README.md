@@ -46,11 +46,11 @@ new field, as a misspelt path also does: `missingOverridePaths` lists them, and 
 each as a warning, with the path it most likely meant.
 
 The "Free shipping" example uses each kind:
-- `label` and `description`, shown by hover and completion;
-- `hidden` on `items[].code`, which completion no longer offers;
+- `title` and `description`, shown by hover and completion;
+- `x-jlens-hidden` on `items[].code`, which completion no longer offers;
 - a closed domain, `enum` on `items[].type`: `items[type = |]` completes its values, and
   `items[type = 'electonic']` is warned about (`W0206`);
-- an open domain, `domain: "customers"` on `customer.login`: `customer.login = '|` asks
+- an open domain, `"x-jlens-domain": "customers"` on `customer.login`: `customer.login = '|` asks
   `domains.js` for the logins.
 
 The "Open domains" example is about open domains alone: three fields (`customer.login`,
@@ -67,7 +67,10 @@ A shared address holds its state in the fragment, which browsers never send to t
 `#s=` followed by the JSON text `{"expression": ..., "input": ..., "bindings": ...,
 "overrides": ...}`, compressed with `deflate-raw` (`CompressionStream`) and written in base64url
 without padding. `overrides` is left out when empty, and an address without it, such as one made
-before the overrides existed, opens with none. `share.js` encodes and decodes it;
+before the overrides existed, opens with none. An address made before 0.40 opens with its
+overrides' keys renamed as JSON Schema writes them (`label` as `title`, `hidden` and `domain` as
+`x-jlens-hidden` and `x-jlens-domain`), which `inferSchema` now requires. `share.js` encodes and
+decodes it;
 `share.test.mjs` tests the round trip in Node.js (`cargo xtask wasm-test --example` runs it, and
 loads the editor from a shared address with overrides).
 
