@@ -853,7 +853,7 @@ fn evaluate_above<'t, 'a, 'v, R>(
             });
         }
     }
-    let result = ev.eval(&ast.root, &input, &env).and_then(|v| {
+    let mut result = ev.eval(&ast.root, &input, &env).and_then(|v| {
         // A level that could not be read fails the evaluation before its result is written.
         ev.read_failure()?;
         // Ropes read after the last step are counted too, so that an audit, which reads none
@@ -870,11 +870,12 @@ fn evaluate_above<'t, 'a, 'v, R>(
         let out = finish(output)?;
         Ok((v, out))
     });
-    // A level of the input that could not be read fails the evaluation, whatever it gave.
-    let result = match ev.read_failure() {
-        Err(e) => Err(e),
-        Ok(()) => result,
-    };
+    // A level of the input that could not be read fails the evaluation, whatever it gave. The
+    // result is replaced only then: moved through a `match` at every evaluation, it cost a
+    // dozen instructions (0.40 #13).
+    if let Err(e) = ev.read_failure() {
+        result = Err(e);
+    }
     let steps = ev.steps_taken();
     let limit = ev.limits.max_result_size;
     if let Some(t) = ev.tracer.as_deref_mut() {
@@ -890,8 +891,12 @@ fn evaluate_above<'t, 'a, 'v, R>(
     // every evaluation, a list allocated and walked (+2% for `$sum(items.quantity)` against a
     // `Document`, 0.38 #21). Held by nothing else, it drops its bindings here, each of them
     // counting its own depth as a value does. Telling such functions apart in the frame's drop
-    // instead cost `recursion` 2%.
-    if let Some(root) = Rc::get_mut(&mut env) {
+    // instead cost `recursion` 2%. A frame that binds nothing is left to its drop: the drop of
+    // `Vars` is a call of two dozen instructions even for `Empty`, and made twice it was a
+    // fifth of what 0.38 and 0.39 added to an evaluation of `1` (0.40 #13).
+    if let Some(root) = Rc::get_mut(&mut env)
+        && !matches!(root.vars.get_mut(), Vars::Empty)
+    {
         drop(std::mem::replace(root.vars.get_mut(), Vars::Empty));
     }
     Ok(out)

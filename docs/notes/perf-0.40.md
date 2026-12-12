@@ -37,3 +37,91 @@ array's items grown by doubling, the table of keys) committed for reuse. A first
 text's capacity reserved gave 1.20 for the whole document, the conversion reusing what the text's
 growth had freed: a difference of commits is only a measure in a process that has freed little
 before it.
+
+## #13: the leads 0.39's measure left
+
+### The Windows build's cost on the shortest evaluations
+
+On the Ryzen, left idle (2026-12-12), Windows, Rust 1.100.1.
+
+**Not the allocator.** A probe of `evaluate_document` on `orders-200.json` (a counting global
+allocator, the median of 15 samples of 200,000 evaluations), built against 0.37.0, 0.38.0,
+0.39.0 and HEAD (`18148a9`): the same allocations in each, two for `customer.name` (its string,
+11 bytes, and the root frame, 112) and one for `1`. The times, with the counting allocator: `1`
+135–138, 147–152, 164 and 162–166 ns; `customer.name` 230, 250, 256–266 and 255 ns. The cost is
+the evaluation's fixed part, and `1` shows it best. Five commits between 0.38.0 and 0.39.0 read
+152, 163, 156 and 164 ns for `1`: steps, with the layout moving them.
+
+**Work, not placement.** The same probe built under Linux in WSL and run under callgrind
+(valgrind 3.28 from Homebrew), 20,000 evaluations less none: `1` 902 instructions an evaluation
+in 0.37.0, 1,075 at HEAD (+173); `customer.name` 1,391 and 1,585 (+194). Under Linux the time
+of `path` reads level all the same (0.39 #32); the same instructions cost more under Windows,
+whose convention for calls moves more through memory.
+
+**Where.** Per function, then per instruction (`--dump-instr=yes`, `addr2line`), for `1`:
+`evaluate_above`, a call of its own since 0.39 #39 runs the evaluation on a grown stack when
+called below the floor, about 60 for its prologue, epilogue and ten arguments; the result,
+`Result<(Value, R)>`, moved through a `match` and a `?`, about 40; the root frame's bindings
+dropped twice since 0.38 #21 (`mem::replace`, then the frame's drop), the drop of `Vars` a call
+of 23 instructions even for `Empty`, 37; #39's check in the frame's drop, 11. The evaluator's
+fields (52) and the root frame (54) cost what they did.
+
+**The variants**, `1` on Windows with the probe:
+
+| Variant | Instructions (`1`) | Time (`1`) | Taken |
+|---|---:|---:|---|
+| HEAD | 1,075 | 162–170 ns | |
+| `evaluate_above` inlined (`inline(always)`), both its callers | — | 153–164 ns | no: the probe 22 KB larger (3,015,168 → 3,037,696 bytes) for one instantiation, of which each package makes several |
+| one caller: the grown stack calls the entry again | 1,073 | 160–162 ns | no: the call moves to the entry |
+| the root's bindings replaced only when it binds something, the result only on a read failure | 1,027 | 152–158 ns | yes |
+
+The third, `cargo xtask ab HEAD .`, 10 rounds: with `document` twice, `path` +1.2% and −1.6%
+(fastest −0.8% and −0.4%), with `evaluate` −1.6%; `regex over a long text` +0.3%, +5.3% and
++4.3%, every other case within ±3.3% (`tuples` +3.3% then +0.1%). Built aligned (the HEAD program
+moved aside), `document`: `path` −5.1% (254 → 241 ns), `regex over a long text` −6.0%, `names
+over items` −1.1%; the regex case follows the plain build's layout, as before. `customer.name`
+1,537 instructions under Linux.
+
+**Left.** 125 of the 173 instructions stay: the entry's call is the price of #39 (writing the
+result and dropping what the evaluation read on a grown stack), and inlining it twice the price
+in size above; the rest is what 0.38 and 0.39 check at each evaluation. About 10 ns of an
+evaluation of a quarter of a microsecond under Windows, nothing measurable under Linux.
+
+### The plain x86_64 Linux wheel with Python values
+
+0.39 #32 found the plain wheel 3 to 8% slower than 0.38.0's with Python values in every run, and
+level built aligned. Counted under callgrind in WSL (Python 3.14.8, wheels of v0.38.0 and v0.39.0
+built with `maturin build --release`, `PYTHONHASHSEED=0`, 2,000 calls of `evaluate` on
+`orders-200.json` less none): `customer.name` 5,207 → 5,550 instructions a call in the library
+(+343), `max and min` 527,843 → 560,638 (+32,795, +6.2%; +4.8% of the whole call). So it is work
+as well as placement: the aligned builds hid it, the M1 too.
+
+Per function, for `max and min`: `Object::read_field` 45,238 → 76,073, the rest the features of
+0.39 (`guardrails`' counts +1,614, the signatures' `array_arg` +1,487, the binding's reading of a
+field +1,202). `read_field` asks whether a key holds U+FFFD, for a key a binding would have
+written otherwise (0.39 #24); #31 put the search for its first byte, `0xEF`, before that of the
+character, and that search goes byte by byte through every key at every field read from a
+source: 77 instructions a read, for the 400 reads of the case. `str::is_ascii` first, which
+reads a word at a time, and the search only for a key that is not ASCII: 541,626 (+30 a read);
+without any test, 529,790. Kept: a key that holds U+FFFD is never ASCII, so the result is the
+same.
+
+What would make the test free changes more than its cost: asking only after the source misses
+the key would read, from an object that holds both U+FFFD and a lone surrogate as keys, the first
+where reading the level whole gives the one the binding writes last; carrying the answer from the
+expression's names would change every caller of `Object::get`.
+
+**Timed**, with #13's other change (the evaluation's entry, above): `python.py ab`, five rounds,
+HEAD's wheel against the working tree's. Plain, with Python values: `max and min` +9.0% (59.8 →
+65.2 µs), the shipping rule +4.8%, `names over items` +3.7%, marked, for a build that runs fewer
+instructions; against a `Document` `max and min` −4.5%, marked, the rest within ±1.7%. Both
+wheels built aligned (`-align-all-functions=6`, `-align-all-nofallthru-blocks=5`): every case
+within ±1.9%, `max and min` with Python values −1.8% (63.9 → 62.8 µs). Natively under Windows
+(`cargo xtask ab HEAD . --mode source`, 10 rounds): `max and min` +0.5%, every case within
+±2.5% but `recursion` −3.6%.
+
+So the case has two speeds, and the build picks one: `max and min` with Python values takes about
+60 µs (plain HEAD, plain v0.38.0) or 63 to 65 µs (the plain working tree, both aligned builds),
+whatever the instructions. That is the sensitivity 0.39 saw; WSL has no `perf` to tell which part
+of the processor the slow builds wait on, and no change of the code chooses the speed. Left: a
+release's plain wheel may land on either.

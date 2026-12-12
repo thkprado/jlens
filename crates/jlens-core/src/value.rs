@@ -603,10 +603,12 @@ impl<'a> Object<'a> {
             Origin::Json(_) => return Value::Undefined,
             // A binding turns a lone surrogate of a key into U+FFFD when it reads the level
             // whole, but would look a single field up by the key it is given, which holds
-            // U+FFFD and misses it: such a key reads the level whole. The search for its first
-            // byte first: `contains` of a character of three bytes cost every field read from a
-            // source 12 to 27% (0.39 #31).
-            Origin::Source(_) if key.as_bytes().contains(&0xEF) && key.contains('\u{FFFD}') => {
+            // U+FFFD and misses it: such a key reads the level whole. Only a key that is not
+            // ASCII is searched, which `is_ascii` tells a word at a time: `contains` of a
+            // character of three bytes cost every field read from a source 12 to 27% (0.39 #31),
+            // and the search for its first byte, byte by byte, still 5% of a Python call that
+            // reads 400 fields (0.40 #13).
+            Origin::Source(_) if !key.is_ascii() && key.contains('\u{FFFD}') => {
                 return self.borrow().get(key).cloned().unwrap_or_default();
             }
             Origin::Source(sources) => {

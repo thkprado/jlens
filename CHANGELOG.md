@@ -90,6 +90,11 @@ All notable changes are recorded here. The format follows
   with `std::mem::take` or `std::mem::replace` (`NodeKind::Placeholder` for its kind). Its JSON
   form is unchanged.
 
+- Each evaluation runs about 50 fewer instructions on its way in and out (0.40 #13): about 5%
+  of `customer.name` against a `Document` under Windows, where 0.38 and 0.39 had made that
+  fixed part of an evaluation larger. A field read from a source (Python values, JavaScript
+  and Java objects) runs about 50 fewer: a key is searched for U+FFFD only when it is not ASCII.
+
 ### Migration from 0.39
 
 | Where | 0.39 | 0.40 |
