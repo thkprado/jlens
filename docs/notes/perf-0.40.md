@@ -146,3 +146,75 @@ entries of the op cache's 512) fits it or not by how its lines fall in the cache
 any change to the library moves. That is the placement 0.39 saw, now told: a front-end limit,
 not work. Left: a release's plain wheel may land on either side; only a layout chosen from a
 profile (PGO) would choose it.
+
+### The M1's leads
+
+On the M1 (2026-12-12), thermal pressure nominal at each step; Rust 1.100.1, Node.js 24.23.0,
+OpenJDK 25.0.5.1, Python 3.14.10. Three builds of each package, from clones of v0.38.0 (the
+leads' reference), v0.39.0 and `20b939f` (HEAD, with the x86_64 part's two changes). Scripts and
+logs: M1 `~/workspaces/logs/040-13/` (`m040-13.sh`, `var.sh` for the variants, `probe.sh` for the
+native probe, `sample.sh`).
+
+**WebAssembly's `evaluate`: work, fixed by the x86_64 part.** `compare.mjs --pkg --engines
+jsonata-js`, four processes of each build, in turn (a different order each round). v0.39.0
+reproduces the lead against v0.38.0: `names over items` 29.0 → 30.4 µs (+4.8%), `max and min`
+67.2 → 70.0 µs (+4.2%). HEAD reads 29.6 and 68.1 µs: −2.6% and −2.8% against v0.39.0, +2.1% and
++1.3% against v0.38.0, where every other case of `evaluate` reads −2.0 to +2.9% (the index cases
+by a tenth of a microsecond, the table's resolution). `evaluate` reads the JavaScript input
+through a source, as Python's does, and the source's field reads ran 0.39 #31's search of every
+key for U+FFFD's first byte; `is_ascii` first (above) took it back. `evaluateJson` and
+`evaluateDocument` within ±2% of both but `transform` against a `Document`, −3.5% against
+v0.38.0, and jsonata-js 2.3.3, the control, within −1.8 to +2.8%.
+
+**Python's fixed cost: the end of `evaluate`, out of line.** `timeit` of a call with Python
+values on `orders-200.json`, best of seven repeats of 200,000, four rounds in turn: `1` 220–225
+ns for v0.38.0, 253–257 for v0.39.0 and 253–258 for HEAD; `customer.name` 429–433, 466–476 and
+463–471. On the M1 the cost is +32 ns, where 0.39 #31 saw +35 ns on the Ryzen. It is not the
+core's: a native probe (`evaluate_document` and `evaluate_with`, median of 15 samples of 200,000)
+reads `1` against a `Document` 60–61 ns in v0.38.0 and in HEAD (67 in v0.39.0, which the x86_64
+part's entry took back). Nor more work: under callgrind in WSL the whole call of `1` runs 2,231
+instructions for v0.38.0, 2,496 for v0.39.0 and 2,096 for HEAD.
+
+`sample` on the M1, a loop of `1` for six seconds per build, about 4,380 samples each: the
+binding's `evaluate`, with what is inlined in it, 273 samples for v0.38.0 (about 14 ns a call)
+and 575 for HEAD (33 ns); the core's entry level (404, and 139 + 278 for HEAD, whose entry is
+`evaluate_above`); `bindings` 532 and 574. On x86 the same function runs only 46 instructions
+more (248 → 294). What 0.39 #46 put there: after every evaluation, a call to `fatal` with the
+result's error, if any (an exception that is not an `Exception`, which a host function kept),
+and a take of the reading's `RefCell` (one a key's `__eq__` raised). Variants of HEAD, each its
+own wheel, timed in turn with HEAD and v0.38.0:
+
+| Variant | `1` | `customer.name` |
+|---|---:|---:|
+| HEAD | 252–254 ns | 461–472 ns |
+| without the two checks (not correct: a measure of their cost) | 235–239 ns | 441–450 ns |
+| the checks only when the evaluation failed, a host function was bound or a read kept an exception | 241–243 ns | 449–457 ns |
+| the same, the checks and the error's conversion in a function of their own, `#[cold]` | 240–245 ns | 452–463 ns |
+| v0.38.0 | 220–225 ns | 424–436 ns |
+
+The last is kept: every result as before, the checks run where they can find something, and the
+common path no longer carries their code. Sampled again, the binding's `evaluate` reads 282
+samples, v0.38.0's share. Under callgrind 2,062 instructions a call (−35). `python.py ab`, five
+rounds, HEAD against it: with Python values `path` −2.6% (556 → 541 ns), the index cases −1.8
+and −1.9%, every other case within ±1% but `distinct items` +2.8%; against a `Document`,
+`names over items` +4.4%, marked (1.94 → 2.03 µs), every other case within ±1.4%. The
+`Document` path does not run the changed function (`evaluate_document` is a method of its own):
+the wheel's layout moved, as any change to the library moves it.
+
+**Left**, about 15 ns of the 32: the drop of the source's `Level` (55 → 144 samples, the same
+code as v0.38.0's), the core's entry (#39's price, as under Windows), the options' closure
+(117 → 142, an eleventh keyword argument, `max_backtrack_stack`), and the frame's drop (57 → 96).
+None is a check that could move: spread over the call, as the fixed cost of the features 0.39
+added.
+
+**Java's `items[price > 98].id` against a `Document`: placement.** `cargo xtask java-compare ab`,
+part `documents`, five rounds, the JARs of v0.38.0 and HEAD: marked again, 40.7 → 42.9 µs
+(+5.4%), `$sum(items.price)` +3.5%, every other case within ±3.6%. Natively the case is faster:
+the probe above on the harness's document of 1,000 items, `evaluate_document`, 42.0 µs for
+v0.38.0, 42.1 for v0.39.0 and 40.9 for HEAD (−2.8%), three rounds alike. The Java package's
+`evaluate(Document)` uses the default options, so the C API runs the same work. Both JARs built
+again aligned (`-align-all-functions=6`, `-align-all-nofallthru-blocks=5`, a target directory of
+their own): 42.1 → 41.1 µs (−2.2%), `$sum(items.price)` −1.5%, every case within ±3.3% but `$`
+over 100,000 items, +9.1% on spreads of 18% and 10% (+3.6% plain), the cost of building the
+whole document in Java, which no change of the plan touched. The plain +5.4% is the layout of the
+C API's library; left.

@@ -201,14 +201,14 @@ impl Expression {
                 .inner
                 .evaluate_source_to(&NoInput, &bindings, &options, write),
         };
-        let err = written.as_ref().err();
-        fatal(py, host.as_deref(), err)?;
-        // One a read of the input raised (a key's `__eq__`), which stopped it with `U1004`, an
-        // error without a location.
-        if let Some(fatal) = reading.and_then(|reading| reading.fatal()) {
-            return Err(fatal);
-        }
-        let written = written.map_err(|e| self.error(py, &e, host.as_deref()))?;
+        let written = match written {
+            Ok(written)
+                if host.is_none() && !reading.as_ref().is_some_and(source::Reading::has_fatal) =>
+            {
+                written
+            }
+            written => self.settle(py, written, host.as_deref(), reading.as_ref())?,
+        };
         builder.finish(written)
     }
 
@@ -522,6 +522,26 @@ impl Expression {
             None => self.inner.evaluate_with(None, bindings, options),
         }
         .map_err(Failure::Evaluation)
+    }
+
+    /// The end of an evaluation that failed, bound host functions or kept a read's exception:
+    /// the exception to raise, or the result. Out of line, so that the common path stays short.
+    #[cold]
+    #[inline(never)]
+    fn settle<T>(
+        &self,
+        py: Python<'_>,
+        written: Result<T, jlens_core::Error>,
+        host: Option<&Host>,
+        reading: Option<&source::Reading<'_>>,
+    ) -> PyResult<T> {
+        fatal(py, host, written.as_ref().err())?;
+        // One a read of the input raised (a key's `__eq__`), which stopped it with `U1004`, an
+        // error without a location.
+        if let Some(fatal) = reading.and_then(source::Reading::fatal) {
+            return Err(fatal);
+        }
+        written.map_err(|e| self.error(py, &e, host))
     }
 
     /// The exception for an evaluation error: a `JlensError`, or the exception a Python

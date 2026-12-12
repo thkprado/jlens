@@ -71,6 +71,11 @@ impl<'k> Reading<'k> {
         self.fatal.take()
     }
 
+    /// Whether a read kept an exception that is not an `Exception`.
+    pub fn has_fatal(&self) -> bool {
+        self.fatal.borrow().is_some()
+    }
+
     /// The message of `err`, raised by Python code a read ran, which stops the evaluation
     /// with `U1004`; one that is not an `Exception` is kept, to be raised.
     fn failed(&self, py: Python<'_>, err: PyErr) -> String {

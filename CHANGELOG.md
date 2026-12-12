@@ -94,6 +94,9 @@ All notable changes are recorded here. The format follows
   of `customer.name` against a `Document` under Windows, where 0.38 and 0.39 had made that
   fixed part of an evaluation larger. A field read from a source (Python values, JavaScript
   and Java objects) runs about 50 fewer: a key is searched for U+FFFD only when it is not ASCII.
+  WebAssembly's `evaluate` is back to 0.38's speed. Python's `evaluate` with Python values
+  checks for a fatal exception only when the evaluation failed, bound a host function or met
+  one in a read: about 12 ns less a call on Apple M1.
 
 ### Migration from 0.39
 
