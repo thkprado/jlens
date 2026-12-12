@@ -142,6 +142,20 @@ times, convert the document once:
 Building a `Document` converts the whole value at once, with the rules above, and raises a
 `ValueError` or a `TypeError` for what it cannot convert. Evaluations never modify a document.
 
+A document holds memory outside Python's objects, which `sys.getsizeof` and `tracemalloc` do not
+see: its source (the JSON text, or the JSON a Python value was converted to) and its conversion
+on each thread that keeps one ([Threads](#threads)). `memory_size()` gives those bytes, as asked
+of the allocator, which rounds them up; the first call counts the conversion, walking this
+thread's in about a quarter of the time the conversion took, and later calls read the count.
+`jlens.native_memory()` gives what the package holds in all, now and at its peak: the memory its
+allocator, mimalloc, has committed, which costs the evaluations nothing to count. An application
+that keeps many documents sizes a budget with them, as the [Java guide](java.md#measuring-it)
+shows.
+
+```python
+{{#include ../../../crates/jlens-python/tests/guide/document.py:memory}}
+```
+
 ## Threads
 
 `Expression` and `Document` objects can be shared between threads. `evaluate_json`,

@@ -52,8 +52,12 @@ scoped-tls-hkt = "0.1.5"
 lsp-server = "0.10"
 lsp-types = "0.97"
 url = "2"
-# The global allocator of the CLI only; the library leaves the choice to applications.
+# The global allocator of the CLI and of the packages; the library leaves the choice to
+# applications.
 mimalloc = "0.1.52"
+# mimalloc's own functions, for the counters of its memory (0.40 #1): the one `mimalloc` builds,
+# which `links` keeps single.
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

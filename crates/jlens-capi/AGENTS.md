@@ -20,10 +20,13 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
   its input's schema and an expression with fields renamed (a JSON table in a buffer) are
   replied as JSON text; two answers of what an expression uses are
   compared from two buffers, with no handle (`src/schema.rs`, ADR 0023); completion, hover and signature help do not cross.
-- mimalloc is its allocator.
+- mimalloc is its allocator. `jlens_native_memory` reads its counters; a document's bytes are
+  its text and a conversion per thread, counted once (`src/documents.rs`, 0.40 #1).
 
 ## Rules
 
-- **`unsafe_code` is `deny` here**, the one crate where it is not `forbid`: it is allowed only on
-  `src/exports.rs` for `#[unsafe(no_mangle)]`, which `tests/no_unsafe.rs` checks.
+- **`unsafe_code` is `deny` here**, as in the Python package: it is allowed only on
+  `src/exports.rs` for `#[unsafe(no_mangle)]`, and on `src/allocator.rs` for its one call to
+  mimalloc's `mi_process_info` (0.40 #1), which `tests/no_unsafe.rs` checks, in this crate and in
+  `jlens-python`.
 - **Every export catches panics**: a panic in `extern "C"` aborts the JVM.

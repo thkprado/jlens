@@ -272,6 +272,19 @@ impl<V> Map<V> {
         self.entries.reserve(additional);
     }
 
+    /// The bytes the map allocates for its entries and its index, as asked of the allocator: not
+    /// what its keys and values hold, nor the allocator's rounding.
+    pub(crate) fn allocated(&self) -> usize {
+        let entries = self.entries.capacity() * size_of::<(Rc<str>, V)>();
+        let index = self.index.as_ref().map_or(0, |index| {
+            // hashbrown's table: a power of two of buckets, at most 7 of 8 full past 8, each a
+            // position and a control byte, and a group of control bytes more.
+            let buckets = (index.table.capacity() * 8).div_ceil(7).next_power_of_two();
+            size_of::<Index>() + buckets * (size_of::<usize>() + 1) + 16
+        });
+        entries + index
+    }
+
     /// The fields, in order.
     #[inline]
     pub(crate) fn iter(&self) -> Iter<'_, V> {

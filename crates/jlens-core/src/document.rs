@@ -183,6 +183,27 @@ impl Document {
         Some(Document { value })
     }
 
+    /// The bytes the document holds on the heap: its arrays, objects, keys and strings, as
+    /// asked of the allocator, which rounds each allocation up to a size of its own. An
+    /// application that keeps many documents sizes a budget of its memory with it.
+    ///
+    /// A part shared with another document, as [`pointer`](Document::pointer) shares it, counts
+    /// for each a share, so that the sizes of all the documents add up to what they hold
+    /// together; a key that several objects use counts once. It walks the whole document, so
+    /// it takes about as long as reading it whole.
+    ///
+    /// ```
+    /// use jlens_core::Document;
+    ///
+    /// let doc = Document::parse(r#"{"items": [{"price": 2}, {"price": 3}]}"#).unwrap();
+    /// let items = doc.pointer("/items").unwrap();
+    /// assert!(doc.memory_size() > 0);
+    /// assert!(items.memory_size() < doc.memory_size());
+    /// ```
+    pub fn memory_size(&self) -> usize {
+        self.value.memory_size()
+    }
+
     /// The document as JSON.
     pub fn to_json(&self) -> JsonValue {
         self.value.to_json().unwrap_or(JsonValue::Null)
@@ -450,4 +471,75 @@ fn deeper<E: serde::de::Error>(depth: usize) -> Result<usize, E> {
         ));
     }
     Ok(depth + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size(text: &str) -> usize {
+        Document::parse(text).unwrap().memory_size()
+    }
+
+    #[test]
+    fn a_number_or_a_literal_holds_nothing() {
+        for text in ["1", "null", "true", "-2.5e10"] {
+            assert_eq!(size(text), 0, "{text}");
+        }
+        assert_eq!(Document::undefined().memory_size(), 0);
+    }
+
+    #[test]
+    fn a_string_holds_its_bytes_and_its_counts() {
+        let word = size(r#""abcdefgh""#);
+        assert_eq!(word, 2 * size_of::<usize>() + 8);
+        assert_eq!(size(r#""abcdefghabcdefgh""#), word + 8);
+    }
+
+    #[test]
+    fn a_key_several_objects_use_counts_once() {
+        let key = "k".repeat(100);
+        let one = size(&format!(r#"[{{"{key}": 1}}]"#));
+        let two = size(&format!(r#"[{{"{key}": 1}}, {{"{key}": 2}}]"#));
+        let other = size(&format!(
+            r#"[{{"{key}": 1}}, {{"{}": 2}}]"#,
+            "j".repeat(100)
+        ));
+        assert!(two > one);
+        // A key of its own: its 100 bytes after its counts.
+        let key = (2 * size_of::<usize>() + 100).next_multiple_of(size_of::<usize>());
+        assert_eq!(other - two, key);
+    }
+
+    #[test]
+    fn the_parts_a_pointer_shares_add_up_to_the_whole() {
+        let doc =
+            Document::parse(r#"{"items": [{"price": 2, "name": "pen"}, {"price": 3}], "n": 1}"#)
+                .unwrap();
+        let whole = doc.memory_size();
+        let items = doc.pointer("/items").unwrap();
+        let first = doc.pointer("/items/0/name").unwrap();
+        let shares = doc.memory_size() + items.memory_size() + first.memory_size();
+        assert!(shares.abs_diff(whole) <= 2, "{shares} {whole}");
+        assert!(items.memory_size() < doc.memory_size());
+        drop((items, first));
+        assert_eq!(doc.memory_size(), whole);
+    }
+
+    #[test]
+    fn a_document_converted_or_parsed_holds_as_much() {
+        let text = r#"{"a": [1, "two", {"b": null}], "c": {"d": "e"}}"#;
+        let parsed = Document::parse(text).unwrap();
+        let converted = Document::new(&serde_json::from_str(text).unwrap());
+        assert!(parsed.memory_size() > 0);
+        // Vectors may be given room differently, never more than twice.
+        let (p, c) = (parsed.memory_size(), converted.memory_size());
+        assert!(p.max(c) < 2 * p.min(c), "{p} {c}");
+    }
+
+    #[test]
+    fn a_document_nested_as_deep_as_allowed_is_walked() {
+        let text = format!("{}{}", "[".repeat(MAX_NESTING), "]".repeat(MAX_NESTING));
+        assert!(size(&text) > MAX_NESTING * size_of::<Value<'_>>());
+    }
 }

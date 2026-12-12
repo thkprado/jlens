@@ -816,6 +816,16 @@ stacks. The [evaluator chapter](../architecture/evaluator.md#guardrails) has the
 frees them through `FinalizationRegistry`. Call `free()`, or use `using`, to release them
 promptly in loops.
 
+A document's `memorySize()` gives the bytes it holds there, as asked of the allocator, which
+rounds them up; it walks the document, in about a quarter of the time its conversion took.
+`nativeMemory()` gives the size of the module's WebAssembly memory, which holds everything the
+package allocates and grows as it needs, never shrinking: its `current` and `peak` are the same.
+
+```js
+const held = doc.memorySize();
+const { current } = nativeMemory();
+```
+
 ## TypeScript
 
 The package ships `jlens.d.ts`. Every argument and result is typed: `AuditResult`, `AuditTree`,

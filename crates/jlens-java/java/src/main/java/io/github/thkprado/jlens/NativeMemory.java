@@ -1,0 +1,34 @@
+package io.github.thkprado.jlens;
+
+/**
+ * The native memory jlens holds in the process: what its allocator, mimalloc, has committed
+ * from the operating system. The JVM does not see it: not the heap's limit ({@code -Xmx}), not
+ * {@code MaxDirectMemorySize}, not its native memory tracking. A container's memory limit and the
+ * process's resident size count it.
+ *
+ * {@snippet :
+ * NativeMemory memory = NativeMemory.read();
+ * long held = memory.current();
+ * }
+ *
+ * <p>Memory that jlens has freed and the allocator keeps for its next allocations still counts.
+ * On Windows the commit is the operating system's own; on Linux and macOS it is the allocator's
+ * count of the memory it has made writable, which the kernel backs page by page as it is
+ * written, so the resident size may be less. Reading it costs no evaluation anything: the
+ * allocator counts when it asks the operating system for memory, not at each allocation.
+ *
+ * @param current the bytes held now
+ * @param peak the most bytes held since the library was loaded
+ */
+public record NativeMemory(long current, long peak) {
+    /**
+     * Reads the allocator's counters.
+     *
+     * @return the native memory held now, and at most
+     */
+    public static NativeMemory read() {
+        long current = Native.nativeMemory();
+        // Read after: the peak only grows, so it is never below the current.
+        return new NativeMemory(current, Native.nativeMemoryPeak());
+    }
+}

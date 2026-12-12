@@ -74,6 +74,9 @@ final class Native {
     private static final MethodHandle OPTIONS_FREE = function("jlens_options_free", U32, U64);
     private static final MethodHandle DOCUMENT_TAKE = function("jlens_document_take", U64, U64, U64);
     private static final MethodHandle DOCUMENT_FREE = function("jlens_document_free", U32, U64);
+    private static final MethodHandle DOCUMENT_MEMORY = function("jlens_document_memory", U64, U64);
+    private static final MethodHandle NATIVE_MEMORY = function("jlens_native_memory", U64);
+    private static final MethodHandle NATIVE_MEMORY_PEAK = function("jlens_native_memory_peak", U64);
     private static final MethodHandle BINDINGS_NEW =
             function("jlens_bindings_new", U64, U64, U64, ValueLayout.ADDRESS, U64);
     private static final MethodHandle BINDINGS_FREE = function("jlens_bindings_free", U32, U64);
@@ -206,6 +209,33 @@ final class Native {
     static void documentFree(long document) {
         try {
             int _ = (int) DOCUMENT_FREE.invokeExact(document);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    /** The bytes a document holds in native memory: 0 for an unknown or freed handle. */
+    static long documentMemory(long document) {
+        try {
+            return (long) DOCUMENT_MEMORY.invokeExact(document);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    /** The native memory the library's allocator holds now, in bytes. */
+    static long nativeMemory() {
+        try {
+            return (long) NATIVE_MEMORY.invokeExact();
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    /** The most native memory the library's allocator has held, in bytes. */
+    static long nativeMemoryPeak() {
+        try {
+            return (long) NATIVE_MEMORY_PEAK.invokeExact();
         } catch (Throwable e) {
             throw failed(e);
         }

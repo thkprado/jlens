@@ -150,6 +150,15 @@ class Document:
         checked as JSON syntax only, and the document serves the expressions it comes from as
         the whole one would."""
 
+    def memory_size(self) -> int:
+        """The bytes the document holds in memory, outside Python's objects: its source (its
+        JSON text, or the JSON a Python value was converted to), and its conversion on each
+        thread that keeps one, this one included, which converts it first if it has not, as an
+        evaluation would. The first call counts what a conversion holds by walking this
+        thread's, in about a quarter of the time the conversion took; later calls read the
+        count. The bytes are those asked of the allocator, which rounds each allocation up, so
+        `native_memory()` grows by somewhat more."""
+
 @final
 class Function:
     """A JSONata function passed to a host function, such as the lambda in
@@ -164,6 +173,10 @@ class Function:
     def __call__(self, *args: Any) -> Any:
         """Applies the function. Raises a `JlensError`, or the exception a host function
         raised, when it fails."""
+
+def native_memory() -> tuple[int, int]:
+    """The native memory the package holds, in bytes: what its allocator has committed now, and
+    at most since the package was loaded. `jlens.native_memory()` names them."""
 
 def union_reads(reads: list[Reads] | tuple[Reads, ...]) -> Reads:
     """What any of several expressions reads: an input cut down to the union gives each of them

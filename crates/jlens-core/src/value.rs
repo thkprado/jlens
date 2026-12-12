@@ -2245,6 +2245,68 @@ pub(crate) fn nest<R>(depth: usize, step: impl FnOnce() -> R) -> R {
     }
 }
 
+impl Value<'_> {
+    /// The bytes the value holds on the heap, as [`crate::Document::memory_size`] counts them.
+    pub(crate) fn memory_size(&self) -> usize {
+        let mut held = 0.0;
+        self.hold(1.0, 0, &mut held);
+        held.round() as usize
+    }
+
+    /// Adds to `held` the bytes the value holds on the heap, times `share`: the part of the
+    /// allocations that hold it which counts as the walk's. An allocation behind an `Rc` counts
+    /// for each of its holders a share, so that the shares of all its holders add up to it.
+    fn hold(&self, share: f64, depth: usize, held: &mut f64) {
+        /// The bytes of the allocation of an `Rc` of `bytes`: the counts first.
+        fn rc(bytes: usize) -> f64 {
+            (2 * size_of::<usize>() + bytes).next_multiple_of(size_of::<usize>()) as f64
+        }
+        fn of<T: ?Sized>(share: f64, rc: &Rc<T>) -> f64 {
+            share / Rc::strong_count(rc) as f64
+        }
+        let items = |items: &[Value<'_>], share: f64, held: &mut f64| {
+            for item in items {
+                nest(depth + 1, || item.hold(share, depth + 1, held));
+            }
+        };
+        match self {
+            Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(Text::Flat(text)) => *held += of(share, text) * rc(text.len()),
+            // Its text, once read, or its parts: as long as the text either way.
+            Value::String(text @ Text::Joined(joined)) => {
+                let bytes = rc(size_of::<crate::text::Joined>()) + text.len() as f64;
+                *held += of(share, joined) * bytes;
+            }
+            Value::Array(array) => {
+                let share = of(share, array);
+                let vec =
+                    |items: &Vec<Value<'_>>| (items.capacity() * size_of::<Value<'_>>()) as f64;
+                *held += share * (rc(size_of::<Array<'_>>()) + vec(&array.items));
+                items(&array.items, share, held);
+                if let Some(lazy) = &array.lazy {
+                    *held += share * size_of::<LazyItems<'_>>() as f64;
+                    if let Some(read) = lazy.items.get() {
+                        *held += share * vec(read);
+                        items(read, share, held);
+                    }
+                }
+            }
+            Value::Object(object) => {
+                let share = of(share, object);
+                let map = object.map.borrow();
+                *held += share * (rc(size_of::<Object<'_>>()) + map.allocated() as f64);
+                for (key, value) in map.iter() {
+                    *held += of(share, key) * rc(key.len());
+                    nest(depth + 1, || value.hold(share, depth + 1, held));
+                }
+            }
+            Value::Function(function) => {
+                *held += of(share, function) * rc(size_of::<Function<'_>>())
+            }
+        }
+    }
+}
+
 /// The error of a value nested more than [`MAX_NESTING`] levels deep.
 pub(crate) fn too_deep() -> Error {
     Error::new("U1001").with(

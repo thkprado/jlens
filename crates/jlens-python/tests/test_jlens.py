@@ -588,6 +588,42 @@ def test_document_scalars():
     assert Expression("customer.name").evaluate_document(document, max_result_size=13) == "Acme Stores"
 
 
+def test_document_memory_size():
+    text = json.dumps(ORDER)
+    document = Document.from_json(text)
+    held = document.memory_size()
+    conversion = held - len(text.encode())
+    assert conversion > len(text)
+    assert document.memory_size() == held
+    expr = Expression("$sum(items.price)")
+    cut = Document.from_json(text, expr.reads()["input"])
+    assert cut.memory_size() < held
+    # A Python value is kept as JSON, which holds more than its text.
+    assert Document(ORDER).memory_size() > held
+    # A thread that evaluates it keeps a conversion of its own while it lives.
+    evaluated, finish = threading.Event(), threading.Event()
+
+    def other():
+        assert expr.evaluate_document(document) == 12.5
+        evaluated.set()
+        finish.wait()
+
+    thread = threading.Thread(target=other)
+    thread.start()
+    evaluated.wait()
+    assert document.memory_size() == held + conversion
+    finish.set()
+    thread.join()
+
+
+def test_native_memory():
+    document = Document({"items": [{"id": i, "name": f"item {i}"} for i in range(20_000)]})
+    memory = jlens.native_memory()
+    assert isinstance(memory, jlens.NativeMemory)
+    assert memory.current >= document.memory_size()
+    assert memory.peak >= memory.current
+
+
 def test_documents_are_released():
     expr = Expression("$count(items)")
     for _ in range(100):

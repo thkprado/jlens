@@ -2,6 +2,7 @@ package io.github.thkprado.jlens;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.lang.ref.Reference;
 import java.lang.ref.Cleaner;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -28,6 +29,8 @@ import java.util.Map;
  * <p>A document holds native memory: close it when done. One never closed is freed once it
  * becomes unreachable, by a {@link Cleaner}. Once it is closed, each thread drops its conversion
  * at its next call into jlens; a thread that never calls jlens again keeps it until it exits.
+ * {@link #memorySize()} says how much it holds, and {@link NativeMemory} how much the library
+ * holds in all.
  */
 public final class Document implements AutoCloseable {
     private static final VarHandle I32 =
@@ -130,6 +133,30 @@ public final class Document implements AutoCloseable {
         }
         I32.set(list, 0, count);
         return Arrays.copyOf(list, at);
+    }
+
+    /**
+     * The bytes the document holds in native memory: its text, and its conversion on each OS
+     * thread that keeps one. The conversion is the same on every thread. The first call counts
+     * it, walking the calling thread's conversion, which takes about a quarter of the time the
+     * conversion did, and converts the document on this thread first if it has not been, as an
+     * evaluation would; later calls only read the count.
+     *
+     * <p>The bytes are those jlens asks its allocator for, which rounds each allocation up and
+     * keeps freed memory for reuse, so {@link NativeMemory} grows by somewhat more.
+     *
+     * @return the bytes the document holds
+     * @throws IllegalStateException when the document was closed
+     */
+    public long memorySize() {
+        long document = live();
+        try {
+            long bytes = Native.documentMemory(document);
+            if (bytes == 0) throw new IllegalStateException("jlens: the document was closed");
+            return bytes;
+        } finally {
+            Reference.reachabilityFence(this);
+        }
     }
 
     /** Frees the native document. Closing it again does nothing. */

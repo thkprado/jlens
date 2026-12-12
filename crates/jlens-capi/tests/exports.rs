@@ -668,6 +668,57 @@ fn threads_share_the_documents_of_variables() {
 }
 
 #[test]
+fn a_document_holds_its_text_and_a_conversion_per_thread() {
+    let text = r#"{"items": [{"price": 2, "name": "pen"}, {"price": 3, "name": "book"}]}"#;
+    let whole = document(text, None);
+    let held = jlens_document_memory(whole) as usize;
+    let conversion = held - text.len();
+    assert!(conversion > text.len(), "{held}");
+    let cut = document(text, Some(r#"{"items": {"price": true}}"#));
+    let cut_held = jlens_document_memory(cut) as usize;
+    assert!(cut_held - text.len() < conversion, "{cut_held} {held}");
+    // Another thread that evaluates it keeps a conversion while it lives.
+    let expression = compile("$sum(items.price)");
+    let (evaluated, finish) = (
+        std::sync::mpsc::channel::<()>(),
+        std::sync::mpsc::channel::<()>(),
+    );
+    let (done, wait) = (evaluated.0, finish.1);
+    let other = std::thread::spawn(move || {
+        assert_eq!(on_document(expression, whole, 0), Reply::Json("5".into()));
+        done.send(()).unwrap();
+        wait.recv().unwrap();
+    });
+    evaluated.1.recv().unwrap();
+    assert_eq!(jlens_document_memory(whole) as usize, held + conversion);
+    finish.0.send(()).unwrap();
+    other.join().unwrap();
+    assert_eq!(jlens_document_memory(whole) as usize, held);
+    // A thread that asks converts it, as an evaluation would.
+    let asked = std::thread::spawn(move || jlens_document_memory(whole) as usize);
+    assert_eq!(asked.join().unwrap(), held + conversion);
+    assert_eq!(jlens_document_free(whole), 1);
+    assert_eq!(jlens_document_memory(whole), 0);
+    assert_eq!(jlens_document_free(cut), 1);
+    assert_eq!(jlens_expression_free(expression), 1);
+}
+
+#[test]
+fn the_allocators_memory_holds_a_live_document() {
+    let mut text = String::from("[");
+    for i in 0..20_000 {
+        text.push_str(&format!(r#"{{"id": {i}, "name": "item {i}"}},"#));
+    }
+    text.push_str("{}]");
+    let made = document(&text, None);
+    let held = jlens_document_memory(made);
+    let current = jlens_native_memory();
+    assert!(current >= held, "{current} {held}");
+    assert!(jlens_native_memory_peak() >= current);
+    assert_eq!(jlens_document_free(made), 1);
+}
+
+#[test]
 fn a_document_that_is_not_json_or_not_utf8_fails_with_u2001() {
     let error = with_buffer("{\"a\": ", |text| jlens_document_new(text, 0));
     assert_eq!(code(&error), "U2001");

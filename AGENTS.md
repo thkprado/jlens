@@ -78,8 +78,11 @@ cargo xtask java                                  # after touching jlens-java, j
   - The Wasm package converts every offset to UTF-16, in both directions (`convert.rs`).
 - **No tracer, no cost.** Keep tracing hooks off the untraced hot path in `eval.rs`; see
   ADR 0004.
-- **`unsafe` is forbidden** (workspace lint `unsafe_code = "forbid"`). `missing_docs` warns, which
-  CI turns into an error: document every public item.
+- **`unsafe` is forbidden** (workspace lint `unsafe_code = "forbid"`), but for two exceptions
+  the maintainer decided, which `jlens-capi`'s `tests/no_unsafe.rs` checks: the C API's
+  `#[unsafe(no_mangle)]`, and the one call that reads mimalloc's counters in the C API's and the
+  Python package's `allocator` modules (ADR 0021). `missing_docs` warns, which CI turns into an
+  error: document every public item.
 - **Documentation is part of the change.**
   - JSONata examples in the book are `jsonata-example` blocks, which `doc-check` runs. Their
     format is documented in `xtask/src/docs.rs`.

@@ -228,3 +228,14 @@ three alternated runs), every case takes the same time as with 3.3.2 within 1%, 
 test, every target can move back to one version.
 The Java package's library has the same fault and takes the same allocators; the measurements
 are in [ADR 0021](0021-java-package.md#the-allocator-outside-windows-025-11).
+
+## Amendment: the allocator's counters (0.40 #1)
+
+The crate no longer keeps `unsafe_code = "forbid"`: it declares the workspace's lints itself
+with `unsafe_code = "deny"`, and its `allocator` module alone allows it, for the one call that
+reads mimalloc's counters of committed memory, as the C API's does
+([ADR 0021](0021-java-package.md#amendment-the-allocators-counters-040-1), decided by the
+maintainer on 2026-12-11). The C API's `tests/no_unsafe.rs` checks this crate's files, which
+`cargo test` does not build. `jlens.native_memory()` returns them, and `Document.memory_size()`
+the bytes a document holds: its source, and its conversion on each thread that keeps one,
+counted once by walking the caller's.

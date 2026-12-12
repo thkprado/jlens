@@ -6,6 +6,22 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The memory a document holds, and what jlens holds in all, for an application that sizes a
+  budget of its own (0.40 #1). `Document::memory_size` in Rust, `memory_size()` in Python,
+  `memorySize()` in Java and WebAssembly, and `jlens_document_memory` in the C API give the
+  bytes a document holds: in Rust and WebAssembly its values, and in the C API, Java and
+  Python its text (or the JSON a Python value became) and its conversion on each thread that
+  keeps one. The first call walks the calling thread's conversion, about a quarter of the time
+  the conversion took, and the others read its count, so making and evaluating a document
+  cost nothing more. `NativeMemory.read()` in Java, `jlens.native_memory()` in Python and
+  `jlens_native_memory` and `jlens_native_memory_peak` in the C API give the memory the
+  library's allocator, mimalloc, has committed, now and at its peak, from counters it keeps
+  when it asks the operating system for memory; `nativeMemory()` in WebAssembly gives the size
+  of the module's memory. The Java guide's *What a document costs* shows how to size a budget
+  with them.
+
 ## [0.39.0]
 
 The outside review of `b683818`, and the review of its fixes. Each finding was checked first

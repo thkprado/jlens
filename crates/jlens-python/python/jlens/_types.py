@@ -1,9 +1,23 @@
 """The types of the values `Expression.evaluate_with_audit` takes and returns, and of those
 `Expression.reads` returns."""
 
-from typing import Any, Dict, Literal, TypedDict, Union
+from typing import Any, Dict, Literal, NamedTuple, TypedDict, Union
 
-__all__ = ["AuditResult", "CaptureLimits", "ErrorInfo", "Read", "Reads"]
+__all__ = ["AuditResult", "CaptureLimits", "ErrorInfo", "NativeMemory", "Read", "Reads"]
+
+
+class NativeMemory(NamedTuple):
+    """The native memory the package holds, as `jlens.native_memory()` reads it: what its
+    allocator, mimalloc, has committed from the operating system. Python's own objects are not
+    in it: they keep the interpreter's allocator. Memory the package freed and the allocator
+    keeps for reuse still counts. On Windows the commit is the operating system's own; on Linux
+    and macOS it is the allocator's count of the memory it made writable, which the kernel backs
+    page by page as it is written."""
+
+    current: int
+    """The bytes held now."""
+    peak: int
+    """The most bytes held since the package was loaded."""
 
 
 class CaptureLimits(TypedDict, total=False):

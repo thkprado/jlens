@@ -25,6 +25,8 @@ jlens-core.workspace = true
 foldhash.workspace = true
 serde_json.workspace = true
 pyo3.workspace = true
+# mimalloc's counters of its memory (`src/allocator.rs`); its version is the one `mimalloc` builds.
+libmimalloc-sys.workspace = true
 scoped-tls-hkt.workspace = true
 
 # Its thread-local state through the dynamic model: a module loaded at run time cannot count on
@@ -38,5 +40,12 @@ mimalloc = { workspace = true, features = ["local_dynamic_tls", "v2"] }
 [build-dependencies]
 pyo3-build-config.workspace = true
 
-[lints]
-workspace = true
+# The workspace's lints, with `unsafe_code` at `deny` instead of `forbid`, so that the allocator
+# module alone can allow it for the one call that reads mimalloc's counters (0.40 #1). `forbid`
+# cannot be lowered by an inner `allow`. `jlens-capi`'s `tests/no_unsafe.rs` checks this crate too.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

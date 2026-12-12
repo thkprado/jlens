@@ -237,6 +237,12 @@ pub fn document_free(document: u64) -> u32 {
     u32::from(live)
 }
 
+/// The bytes a document holds in native memory, as `documents::memory` counts them: 0 for an
+/// unknown or freed handle.
+pub fn document_memory(document: u64) -> u64 {
+    documents::memory(document).map_or(0, |bytes| bytes as u64)
+}
+
 /// How an evaluation gives its result.
 enum Format {
     /// As JSON text.

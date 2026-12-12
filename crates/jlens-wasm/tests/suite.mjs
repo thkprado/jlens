@@ -101,6 +101,20 @@ export const cases = [
     doc.free();
   }],
 
+  ["a document's memory and the module's", (j) => {
+    const text = '{"items": [{"price": 2, "name": "pen"}, {"price": 3, "name": "book"}]}';
+    const whole = j.Document.fromJson(text);
+    const cut = j.Document.fromJson(text, { items: { price: true } });
+    ok(whole.memorySize() > text.length, `whole ${whole.memorySize()}`);
+    ok(cut.memorySize() < whole.memorySize(), `cut ${cut.memorySize()}`);
+    equal(new j.Document(JSON.parse(text)).memorySize() > 0, true, "converted");
+    const memory = j.nativeMemory();
+    ok(memory.current >= whole.memorySize() && memory.current % 65536 === 0, `current ${memory.current}`);
+    equal(memory.peak, memory.current, "a WebAssembly memory never shrinks");
+    whole.free();
+    cut.free();
+  }],
+
   ["evaluateJson", (j) => {
     const expr = new j.Expression("items[0].{'code': code, 'total': unitPrice * quantity}");
     equal(expr.evaluateJson(JSON.stringify(order)), '{"code":"1","total":20000}');

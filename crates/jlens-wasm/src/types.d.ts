@@ -837,9 +837,29 @@ export class Document {
    * where a value is expected (the input of `evaluate`, a binding) reads as its contents.
    */
   toJSON(): unknown;
+  /**
+   * The bytes the document holds in the module's memory: its arrays, objects, keys and strings,
+   * as asked of the allocator. It walks the document, in about a quarter of the time its
+   * conversion took. A document holds no text beside them.
+   */
+  memorySize(): number;
   free(): void;
   [Symbol.dispose](): void;
 }
+
+/** The module's memory, as `nativeMemory()` reads it. */
+export interface NativeMemory {
+  /** The bytes of the module's WebAssembly memory now. */
+  current: number;
+  /** The most bytes it has held: the same, as a WebAssembly memory never shrinks. */
+  peak: number;
+}
+
+/**
+ * The module's memory: its WebAssembly memory, which holds everything the package allocates,
+ * documents included, and grows as they need, never shrinking.
+ */
+export function nativeMemory(): NativeMemory;
 
 /**
  * Completion, diagnostics, hover and signature help for expressions over documents described by

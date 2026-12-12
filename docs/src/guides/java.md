@@ -222,8 +222,9 @@ it converts **before** it converts it:
 
 - **A budget** in the application: before `Document.fromJson`, reserve an estimate of the
   document's native memory, a multiple of its text's size calibrated on the application's own
-  documents (the table above gives the order of that multiple, not a default), and release it
-  when the document is closed; add one conversion for each further thread that evaluates it.
+  documents with `memorySize()` ([Measuring it](#measuring-it); the table above gives the order
+  of that multiple, not a default), and release it when the document is closed; add one
+  conversion for each further thread that evaluates it.
 - **Cut documents** to the fields the expressions read ([The fields an expression
   reads](#the-fields-an-expression-reads)), which divides the conversion.
 - **Bound the threads** that evaluate one large document: a pool of a few platform threads, not
@@ -238,13 +239,32 @@ The container's limit stays the last barrier, and an estimate is not a hard boun
 jlens allocates through its own allocator, mimalloc, inside the native library, so the JVM sees
 none of it: not `-Xmx`, not `MaxDirectMemorySize`, and not the JVM's native memory tracking
 (`-XX:NativeMemoryTracking`), which counts the JVM's own allocations, not a library's. The
-process's counters see it (the resident size, `VmRSS` in `/proc/self/status`, PSS, a cgroup's
-`memory.current`), but mixed with the heap and everything else, and a freed page may stay
-counted a while, as the allocator keeps it for reuse before returning it. To calibrate a budget,
-measure apart: in a process that does nothing else, read the resident size, make and evaluate
-the application's documents as it would, on as many threads, and read it again, with the heap
-fixed in size (`-Xms` equal to `-Xmx`, touched with `-XX:+AlwaysPreTouch`) so that its growth
-does not count; repeat with the largest documents expected.
+process's counters see it (the resident size, a cgroup's `memory.current`), but mixed with the
+heap and everything else. Two counters of jlens's own tell it apart:
+
+- **`Document.memorySize()`**, the bytes a document holds: its text, and its conversion on each
+  operating system thread that keeps one. The conversion is the same on every thread, so the
+  first call counts it, walking the calling thread's conversion (converting the document on
+  that thread first if it has not been, as an evaluation would), in about a quarter of the time
+  the conversion took; later calls read the count. The bytes are those jlens asks for: the
+  allocator rounds each allocation up and keeps memory it was given back for the next ones.
+- **`NativeMemory.read()`**, what jlens holds in all, documents, evaluations and everything else:
+  the memory mimalloc has committed from the operating system, now (`current`) and at most since
+  the library was loaded (`peak`). The allocator counts when it asks the operating system for
+  memory, not at each allocation, so reading it costs the evaluations nothing. Memory it keeps
+  for reuse still counts. On Windows the commit is the operating system's own; on Linux and
+  macOS it is mimalloc's count of the memory it made writable, which the kernel backs page by
+  page as it is written, so the resident size may be less.
+
+On a document like the table's (80,000 items of the same eight fields, 19.7 MB of text, whole),
+`memorySize()` counted 5.4 times the text and the commit grew by 6.3 times (Windows): the
+allocator's share, about a fifth more, is the margin a budget adds to the count. A budget
+calibrated once on documents like the application's, checked against `NativeMemory` under the
+application's own load:
+
+```java
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:document_memory}}
+```
 
 ### Documents as variables
 

@@ -19,13 +19,13 @@ earlier one instead.
 | [0011](0011-host-callbacks.md) | Host functions call the functions they receive, through a handle that borrows the call | Accepted |
 | [0012](0012-npm-distribution.md) | The CLI on npm: a launcher package and one package per platform | Accepted |
 | [0013](0013-vscode-extension.md) | The VS Code extension: one package per platform with the release binary | Accepted |
-| [0014](0014-python-package.md) | The Python package: PyO3 bindings that mirror the WebAssembly package | Accepted |
+| [0014](0014-python-package.md) | The Python package: PyO3 bindings that mirror the WebAssembly package | Accepted; amended to read the allocator's counters (0.40) |
 | [0016](0016-fields-read.md) | The fields an expression reads: an abstract evaluation that gives an upper bound, and its union | Accepted |
 | [0017](0017-result-builder.md) | Results written straight into another representation, through a builder the core walks | Accepted |
 | [0018](0018-step-limit.md) | A deterministic step limit: each evaluated node and callback is a step, fast paths charge what they skip, `U1006` | Accepted |
 | [0019](0019-documents-from-rust-values.md) | Documents serialized straight from Rust values, as `serde_json::to_value` and `Document::new` would build them | Accepted |
 | [0020](0020-own-regress-fork.md) | `jlens-regress` is jlens's own fork of `regress`: upstream fixes ported, not rebased | Accepted |
-| [0021](0021-java-package.md) | The Java package: a C API called through Panama, for Java 25 | Accepted; amended to ship before the API work, on what the `Sink` allocates, and to write maps with what the expression reads (0.26) |
+| [0021](0021-java-package.md) | The Java package: a C API called through Panama, for Java 25 | Accepted; amended to ship before the API work, on what the `Sink` allocates, and to write maps with what the expression reads (0.26), and to read the allocator's counters (0.40) |
 | [0022](0022-small-map.md) | Objects keep their fields in a vector, with an index past 8 fields | Accepted |
 | [0023](0023-schema-through-the-c-api.md) | The schema and the language service through the C API and in the Java package: a schema and a service by handle, diagnostics as JSON text; no completion, hover or signature help | Accepted |
 | [0024](0024-recursive-schemas.md) | A recursive schema keeps its `$ref`s as references by name to definitions of the schema, followed where the shapes are read; other `$ref`s are copied in place as before | Accepted; amended by 0025: a target copied too often is kept as a definition too |

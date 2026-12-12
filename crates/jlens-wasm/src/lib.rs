@@ -414,6 +414,28 @@ impl Document {
     pub fn to_json(&self) -> JsValue {
         to_js(&self.inner.to_json())
     }
+
+    /// The bytes the document holds in the module's memory, as the core's
+    /// `Document::memory_size` counts them.
+    #[wasm_bindgen(js_name = memorySize, skip_typescript)]
+    pub fn memory_size(&self) -> f64 {
+        self.inner.memory_size() as f64
+    }
+}
+
+/// The module's memory, in bytes: its WebAssembly memory, which holds everything the package
+/// allocates and never shrinks, so that its size now is also the most it has held.
+#[wasm_bindgen(js_name = nativeMemory, skip_typescript)]
+pub fn native_memory() -> JsValue {
+    #[cfg(target_arch = "wasm32")]
+    let bytes = core::arch::wasm32::memory_size::<0>() as f64 * 65_536.0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = 0.0;
+    let memory = js_sys::Object::new();
+    for key in ["current", "peak"] {
+        let _ = js_sys::Reflect::set(&memory, &JsValue::from_str(key), &JsValue::from_f64(bytes));
+    }
+    memory.into()
 }
 
 /// Reads `level` and `limits` from the options of `evaluateWithAudit` (an object, checked by

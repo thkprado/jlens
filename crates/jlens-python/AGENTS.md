@@ -10,6 +10,9 @@ Guidance for working in the Python package. The repository-wide rules are in the
 - `src/host.rs` calls Python functions as host functions.
 - `python/jlens/` holds the package, the stubs (`_jlens.pyi`), the audit types (`_types.py`)
   and `py.typed`.
+- `src/allocator.rs` is the crate's one exception to `unsafe_code = "deny"`, a call that reads
+  mimalloc's counters (ADR 0014, amendment of 0.40 #1); `jlens-capi`'s `tests/no_unsafe.rs`
+  checks this crate's files, as `cargo test` does not build it.
 - `tests/` holds the pytest suite; `tests/guide/` holds the scripts the Python guide
   (`docs/src/guides/python.md`) includes, which `test_guide.py` runs.
 

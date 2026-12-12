@@ -93,11 +93,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// The crate's other exception, for the one call that reads mimalloc's counters (0.40 #1).
+#[allow(unsafe_code)]
+pub mod allocator;
 pub mod api;
 pub mod audit;
 pub mod buffers;
 pub mod documents;
-// The crate's one exception to `unsafe_code = "deny"`, for `#[unsafe(no_mangle)]` (ADR 0021).
+// The crate's first exception to `unsafe_code = "deny"`, for `#[unsafe(no_mangle)]` (ADR 0021).
 #[allow(unsafe_code)]
 pub mod exports;
 pub mod handles;

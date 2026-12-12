@@ -49,6 +49,14 @@ export! {
     jlens_document_take(text: u64, read: u64) -> u64 = crate::api::document_take, crate::api::panicked;
     /// Frees a document: 1 when it was live, 0 for an unknown or freed handle.
     jlens_document_free(document: u64) -> u32 = crate::api::document_free, crate::zero;
+    /// The bytes a document holds in native memory: its text, and its conversion on each thread
+    /// that keeps one, the calling thread included, which converts it if it has not (0 for an
+    /// unknown or freed handle).
+    jlens_document_memory(document: u64) -> u64 = crate::api::document_memory, crate::zero;
+    /// The native memory the library's allocator holds now, in bytes.
+    jlens_native_memory() -> u64 = crate::allocator::current, crate::zero;
+    /// The most native memory the library's allocator has held since it was loaded, in bytes.
+    jlens_native_memory_peak() -> u64 = crate::allocator::peak, crate::zero;
     /// Makes bindings of the host functions in buffer `functions` (JSON text, 0 for none), run
     /// by `function` given `context`, and of the variables in buffer `variables` (values, 0 for
     /// none), as the `host` module describes: a reply with their handle or the error.

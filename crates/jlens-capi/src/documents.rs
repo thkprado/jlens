@@ -7,6 +7,10 @@
 //! ([`guarded`](crate::guarded)): a thread that never calls one again keeps it until it exits,
 //! but keeps no other thread from dropping theirs, nor the text from being freed (0.37 #4).
 //!
+//! What a document holds (`memory`) is its text and a conversion for each thread that keeps
+//! one. The conversions are the same on every thread, so a document keeps the size of one, which
+//! the first call that asks for it counts, and the number of threads that hold one.
+//!
 //! An evaluation takes documents as variables too ([`crate::api::evaluate_document_with`]), in
 //! a buffer that lists them, its numbers little-endian:
 //!
@@ -19,6 +23,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use jlens_core::Document;
 use jlens_core::reads::Read;
@@ -30,11 +36,20 @@ pub(crate) struct Text {
     text: String,
     /// The fields the conversion keeps; `None` keeps them all.
     read: Option<Read>,
+    /// The bytes a conversion holds, counted the first time they are asked for.
+    size: OnceLock<usize>,
+    /// The number of threads that hold a conversion.
+    threads: Arc<AtomicUsize>,
 }
 
 impl Text {
     pub(crate) fn new(text: String, read: Option<Read>) -> Self {
-        Text { text, read }
+        Text {
+            text,
+            read,
+            size: OnceLock::new(),
+            threads: Arc::default(),
+        }
     }
 
     fn convert(&self) -> serde_json::Result<Document> {
@@ -48,11 +63,35 @@ impl Text {
 /// The live documents.
 pub(crate) static DOCUMENTS: Table<Text> = Table::new();
 
+/// A conversion this thread keeps, counted among its document's threads while it is kept.
+struct Kept {
+    handle: u64,
+    document: Rc<Document>,
+    threads: Arc<AtomicUsize>,
+}
+
+impl Kept {
+    fn new(handle: u64, document: Rc<Document>, text: &Text) -> Self {
+        text.threads.fetch_add(1, Ordering::Relaxed);
+        Kept {
+            handle,
+            document,
+            threads: text.threads.clone(),
+        }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.threads.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     /// The documents this thread has converted, by handle. A thread holds no document's text
     /// between its calls: a freed document's text is dropped once no conversion of it runs,
     /// whichever thread found it last.
-    static CONVERTED: RefCell<Vec<(u64, Rc<Document>)>> = const { RefCell::new(Vec::new()) };
+    static CONVERTED: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
     /// [`Table::removed`] of [`DOCUMENTS`] as this thread last swept.
     static SWEPT: Cell<u64> = const { Cell::new(0) };
 }
@@ -61,10 +100,15 @@ thread_local! {
 /// conversion for this thread; `None` when the table is full.
 pub(crate) fn insert(text: Text) -> serde_json::Result<Option<u64>> {
     let document = Rc::new(text.convert()?);
+    // Counted before the text moves into the table; dropped, and uncounted, if it is full.
+    let mut kept = Kept::new(0, document, &text);
     let Some(handle) = DOCUMENTS.insert(text) else {
         return Ok(None);
     };
-    CONVERTED.with_borrow_mut(|cache| cache.push((handle, document)));
+    CONVERTED.with_borrow_mut(|cache| {
+        kept.handle = handle;
+        cache.push(kept);
+    });
     Ok(Some(handle))
 }
 
@@ -77,8 +121,8 @@ pub(crate) fn converted(handle: u64) -> Result<Rc<Document>, NotNamed> {
     let kept = CONVERTED.with_borrow(|cache| {
         cache
             .iter()
-            .find(|&&(kept, _)| kept == handle)
-            .map(|(_, document)| document.clone())
+            .find(|kept| kept.handle == handle)
+            .map(|kept| kept.document.clone())
     });
     if let Some(document) = kept {
         return Ok(document);
@@ -89,9 +133,22 @@ pub(crate) fn converted(handle: u64) -> Result<Rc<Document>, NotNamed> {
         text.convert()
             .map_err(|e| NotNamed::NotJson(e.to_string()))?,
     );
+    let kept = Kept::new(handle, document.clone(), &text);
     drop(text);
-    CONVERTED.with_borrow_mut(|cache| cache.push((handle, document.clone())));
+    CONVERTED.with_borrow_mut(|cache| cache.push(kept));
     Ok(document)
+}
+
+/// The bytes the document of `handle` holds in memory: its text, and a conversion for each
+/// thread that keeps one, this one included, which converts it if it has not. The first call
+/// counts what a conversion holds, walking this thread's; the others read it. `None` for a
+/// handle that names no live document.
+pub(crate) fn memory(handle: u64) -> Option<usize> {
+    let document = converted(handle).ok()?;
+    let text = DOCUMENTS.get(handle)?;
+    let size = *text.size.get_or_init(|| document.memory_size());
+    let threads = text.threads.load(Ordering::Relaxed);
+    Some(text.text.capacity() + size * threads)
 }
 
 /// The documents an evaluation binds to variables: their names, one after another, and this
@@ -180,7 +237,7 @@ pub(crate) fn sweep_if_freed() {
     let removed = DOCUMENTS.removed();
     if SWEPT.get() != removed {
         SWEPT.set(removed);
-        CONVERTED.with_borrow_mut(|cache| cache.retain(|&(handle, _)| DOCUMENTS.is_live(handle)));
+        CONVERTED.with_borrow_mut(|cache| cache.retain(|kept| DOCUMENTS.is_live(kept.handle)));
     }
 }
 

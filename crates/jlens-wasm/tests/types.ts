@@ -41,6 +41,8 @@ import init, {
   functions,
   inferSchema,
   missingOverridePaths,
+  nativeMemory,
+  type NativeMemory,
   parseRecover,
   unionReads,
   usesChanges,
@@ -77,6 +79,9 @@ export async function check(): Promise<void> {
   const r4: unknown = expr.evaluateDocument(new Document({ items: [] }), { limit: 1 });
   const r5: unknown = expr.evaluateDocument(doc);
   const contents: unknown = doc.toJSON();
+  const held: number = doc.memorySize();
+  const memory: NativeMemory = nativeMemory();
+  const peak: number = memory.peak;
   doc.free();
   const add: HostFunction = (a: number, b: number) => a + b;
   const r6: unknown = expr.evaluate({}, { add, rate: 0.5 });

@@ -560,6 +560,7 @@ proptest! {
             let doc = Document::new(&input);
             let part = doc.pointer(pointer).unwrap();
             let x = Document::new(&variable_x());
+            let held = doc.memory_size() + part.memory_size();
             let bindings = functions()
                 .var("x", variable_x())
                 .var("o", input.pointer(pointer).unwrap().clone());
@@ -575,6 +576,7 @@ proptest! {
             }
             prop_assert_eq!(doc.to_json(), Document::new(&input).to_json());
             prop_assert_eq!(x.to_json(), Document::new(&variable_x()).to_json());
+            prop_assert_eq!(doc.memory_size() + part.memory_size(), held);
         }
     }
 

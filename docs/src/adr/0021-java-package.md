@@ -1372,3 +1372,53 @@ variables since 0.21 (`evaluate_document_with`), with none of it.
   ([`perf-0.35.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.35.md)).
 - The robustness properties of the C API call the export with lists in their form, of
   documents live and freed, and with any bytes as the list.
+
+## Amendment: the allocator's counters (0.40 #1)
+
+### Context
+
+The adoption's first report (2026-12-06) asked what native memory documents hold, to size a
+budget of its own: jlens allocates through mimalloc inside the library, which the JVM does not
+see, and the process's counters mix it with the heap. mimalloc counts the memory it commits
+from the operating system whether or not it is built with statistics (`MI_STAT`), an atomic
+addition at each commit and decommit, never at an allocation, and `mi_process_info` reads the
+current count and the peak. It is a C function: the call takes an `unsafe` block, which neither
+the exports module's exception nor the workspace's lint allows.
+
+### Decision
+
+Decided by the maintainer (2026-12-11):
+
+1. **A second exception, for one call.** The C API's `allocator` module carries
+   `#[allow(unsafe_code)]` for one `unsafe` block, which calls `mi_process_info` with null for
+   every counter but the commit's two, each a local `usize`. `tests/no_unsafe.rs` checks that
+   `unsafe` appears only there and in `#[unsafe(no_mangle)]`, that the block calls one function,
+   mimalloc's, and that the two modules alone allow the lint. `libmimalloc-sys` becomes a direct
+   dependency, with its `extended` functions; its `links` keeps the library the one `mimalloc`
+   builds.
+2. **The same in the Python package**, whose library has mimalloc too (ADR 0014): its lints
+   lower `unsafe_code` to `deny` and its `allocator` module alone allows it, for the same call.
+   Its Rust is not built by `cargo test`, so the C API's `tests/no_unsafe.rs` scans its files
+   as well.
+3. **A document's bytes without the allocator.** `Document::memory_size` in the core walks the
+   document and adds what each allocation asked for, a part shared with another document
+   counted as a share. The C API keeps a document's text and a conversion for each thread
+   (0.25 #3), the same on every thread, so it counts one conversion once, on the first call that
+   asks, by walking the caller's, and counts the threads that keep one as they convert it and
+   drop it. The walk is not made when a document is made: on 16 MB of text it takes 20 ms, a
+   quarter of the parse.
+4. **No count at each allocation.** An allocator of the library's own around mimalloc, which
+   would count each allocation, costs an atomic operation on the evaluation's path and an
+   `unsafe impl GlobalAlloc`; mimalloc's counters cost neither.
+
+### Consequences
+
+- `jlens_document_memory`, `jlens_native_memory` and `jlens_native_memory_peak` in the C API,
+  `Document.memorySize()` and `NativeMemory` in Java. On 19.7 MB of text, 80,000 items of eight
+  fields, a whole document counted 5.4 times the text and the commit grew by 6.3: the allocator's
+  rounding and the parse's leftovers, about a fifth more, which a budget adds as its margin
+  (`docs/notes/perf-0.40.md`).
+- The commit is the operating system's on Windows, and mimalloc's count of the memory it made
+  writable elsewhere, which the kernel may not have backed yet: the guide says so.
+- Each conversion a thread keeps holds a reference to its document's count of threads, 8 bytes
+  more, and adds and subtracts once when it is made and dropped.

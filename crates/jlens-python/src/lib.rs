@@ -16,6 +16,10 @@
 //! Errors raise `jlens.JlensError`, whose offsets count code points, the unit of Python's `str`.
 //! The type stubs are in `python/jlens/_jlens.pyi`.
 
+// The crate's one exception to `unsafe_code = "deny"`, for the one call that reads mimalloc's
+// counters (0.40 #1).
+#[allow(unsafe_code)]
+mod allocator;
 mod convert;
 mod host;
 mod output;
@@ -23,6 +27,7 @@ mod source;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use jlens_core::reads::Read;
@@ -306,11 +311,11 @@ impl Expression {
             now,
             seed,
         })?;
-        let source = &document.get().source;
+        let document = document.get();
         // An array or object is written attached again, once the evaluation has succeeded; any
         // other result once the evaluation has returned, which spares attaching twice.
         let result = py.detach(|| {
-            let document = converted(source)
+            let document = converted(document)
                 .map_err(|e| Failure::Input(format!("the document is not valid JSON: {e}")))?;
             self.inner
                 .evaluate_document_to(&document, &bindings, &options, |out| {
@@ -563,6 +568,21 @@ impl Expression {
 #[pyclass(frozen, module = "jlens")]
 pub struct Document {
     source: Arc<Source>,
+    /// The bytes a conversion holds, the same on every thread: counted the first time they are
+    /// asked for.
+    size: OnceLock<usize>,
+    /// The number of threads that keep a conversion.
+    threads: Arc<AtomicUsize>,
+}
+
+impl Document {
+    fn of(source: Source) -> Self {
+        Document {
+            source: Arc::new(source),
+            size: OnceLock::new(),
+            threads: Arc::default(),
+        }
+    }
 }
 
 /// What a `Document` is made of, which each thread converts.
@@ -591,6 +611,44 @@ impl Source {
             Source::Text(text, Some(read)) => jlens_core::Document::parse_cut(text, read),
         }
     }
+
+    /// The bytes the source holds: its text, or its JSON, counted as `json_memory_size` does.
+    fn memory_size(&self) -> usize {
+        match self {
+            Source::Json(json) => json_memory_size(json),
+            Source::Text(text, _) => text.capacity(),
+        }
+    }
+}
+
+/// The bytes a JSON value holds on the heap, walked with a stack of its own: its strings' and
+/// arrays' capacities, and an object's entries and their index by its number of fields, as
+/// `serde_json` does not tell their capacity.
+fn json_memory_size(json: &Json) -> usize {
+    // An entry of `indexmap`: the key's hash, the key and the value; and in its index, a
+    // position and a control byte for each of 8 buckets per 7 fields.
+    const ENTRY: usize = size_of::<u64>() + size_of::<String>() + size_of::<Json>();
+    const INDEX: usize = size_of::<usize>() + 1;
+    let mut bytes = 0;
+    let mut pending = vec![json];
+    while let Some(value) = pending.pop() {
+        match value {
+            Json::String(text) => bytes += text.capacity(),
+            Json::Array(items) => {
+                bytes += items.capacity() * size_of::<Json>();
+                pending.extend(items);
+            }
+            Json::Object(fields) => {
+                bytes += fields.len() * ENTRY + (fields.len() * 8).div_ceil(7) * INDEX;
+                for (key, value) in fields {
+                    bytes += key.capacity();
+                    pending.push(value);
+                }
+            }
+            Json::Null | Json::Bool(_) | Json::Number(_) => {}
+        }
+    }
+    bytes
 }
 
 #[pymethods]
@@ -598,9 +656,10 @@ impl Document {
     /// Converts a Python value, with the rules of `evaluate`'s input.
     #[new]
     fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(Document {
-            source: Arc::new(Source::Json(convert::to_json(value, "the document")?)),
-        })
+        Ok(Document::of(Source::Json(convert::to_json(
+            value,
+            "the document",
+        )?)))
     }
 
     /// Parses JSON text. With `read` (the `"input"` of `reads()` or of `union_reads()`), the
@@ -615,35 +674,75 @@ impl Document {
             ),
             None => None,
         };
-        let source = Arc::new(Source::Text(text.to_owned(), read));
+        let document = Document::of(Source::Text(text.to_owned(), read));
         // Parsed now, to raise on invalid JSON; this thread keeps the conversion.
-        py.detach(|| converted(&source).map(drop))
+        py.detach(|| converted(&document).map(drop))
             .map_err(|e| PyValueError::new_err(format!("the document is not valid JSON: {e}")))?;
-        Ok(Document { source })
+        Ok(document)
+    }
+
+    /// The bytes the document holds in memory: its source (its JSON text, or the JSON a Python
+    /// value was converted to), and its conversion on each thread that keeps one, this one
+    /// included, which converts it first if it has not, as an evaluation would. The first call
+    /// counts what a conversion holds by walking this thread's; later calls read the count.
+    fn memory_size(&self, py: Python<'_>) -> PyResult<usize> {
+        py.detach(|| {
+            let document = converted(self).map_err(|e| {
+                PyValueError::new_err(format!("the document is not valid JSON: {e}"))
+            })?;
+            let size = *self.size.get_or_init(|| document.memory_size());
+            let threads = self.threads.load(Ordering::Relaxed);
+            Ok(self.source.memory_size() + size * threads)
+        })
+    }
+}
+
+/// A conversion this thread keeps, counted among its document's threads while it is kept.
+struct Kept {
+    source: Weak<Source>,
+    document: Rc<jlens_core::Document>,
+    threads: Arc<AtomicUsize>,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.threads.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 thread_local! {
     /// The documents this thread has converted, each with a weak reference to its source.
-    static CONVERTED: RefCell<Vec<(Weak<Source>, Rc<jlens_core::Document>)>> =
-        const { RefCell::new(Vec::new()) };
+    static CONVERTED: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
 }
 
-/// This thread's conversion of `source`, made on its first use. Conversions whose documents
+/// This thread's conversion of `document`, made on its first use. Conversions whose documents
 /// are gone are dropped first.
-fn converted(source: &Arc<Source>) -> serde_json::Result<Rc<jlens_core::Document>> {
+fn converted(document: &Document) -> serde_json::Result<Rc<jlens_core::Document>> {
+    let source = &document.source;
     CONVERTED.with_borrow_mut(|cache| {
-        cache.retain(|(weak, _)| weak.strong_count() > 0);
-        if let Some((_, document)) = cache
+        cache.retain(|kept| kept.source.strong_count() > 0);
+        if let Some(kept) = cache
             .iter()
-            .find(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(source)))
+            .find(|kept| std::ptr::eq(kept.source.as_ptr(), Arc::as_ptr(source)))
         {
-            return Ok(document.clone());
+            return Ok(kept.document.clone());
         }
-        let document = Rc::new(source.convert()?);
-        cache.push((Arc::downgrade(source), document.clone()));
-        Ok(document)
+        let converted = Rc::new(source.convert()?);
+        document.threads.fetch_add(1, Ordering::Relaxed);
+        cache.push(Kept {
+            source: Arc::downgrade(source),
+            document: converted.clone(),
+            threads: document.threads.clone(),
+        });
+        Ok(converted)
     })
+}
+
+/// The native memory the package holds: what its allocator has committed now, and at most
+/// since the package was loaded, in bytes.
+#[pyfunction]
+fn native_memory() -> (usize, usize) {
+    allocator::native_memory()
 }
 
 /// What any of several expressions reads: the union of their `reads()`. Raises a `TypeError`
@@ -672,6 +771,7 @@ fn _jlens(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Document>()?;
     m.add_class::<Function>()?;
     m.add_function(wrap_pyfunction!(union_reads, m)?)?;
+    m.add_function(wrap_pyfunction!(native_memory, m)?)?;
     m.add("JlensError", m.py().get_type::<JlensError>())?;
     Ok(())
 }

@@ -3,6 +3,7 @@ package io.github.thkprado.jlens;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -10,6 +11,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -47,6 +49,43 @@ class DocumentTest {
                 assertEquals("3", other.evaluateJson(document));
             }
         }
+    }
+
+    @Test
+    void holdsItsTextAndAConversionPerThread() throws Exception {
+        byte[] text = TEXT.getBytes(StandardCharsets.UTF_8);
+        Document closed;
+        try (Document document = Document.fromJson(text);
+                Expression total = Expression.compile("$sum(items.price)")) {
+            closed = document;
+            long held = document.memorySize();
+            long conversion = held - text.length;
+            assertTrue(conversion > text.length, "held " + held);
+            assertEquals(held, document.memorySize());
+            try (Document cut = Document.fromJson(text, total.reads().input())) {
+                assertTrue(cut.memorySize() < held, "cut " + cut.memorySize());
+            }
+            // A platform thread that evaluates it keeps a conversion of its own while it lives.
+            CountDownLatch evaluated = new CountDownLatch(1);
+            CountDownLatch finish = new CountDownLatch(1);
+            Thread other = Thread.ofPlatform().start(() -> {
+                assertEquals("5", total.evaluateJson(document));
+                evaluated.countDown();
+                try {
+                    finish.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            evaluated.await();
+            assertEquals(held + conversion, document.memorySize());
+            finish.countDown();
+            other.join();
+            NativeMemory memory = NativeMemory.read();
+            assertTrue(memory.current() >= held, "current " + memory.current());
+            assertTrue(memory.peak() >= memory.current(), "peak " + memory.peak());
+        }
+        assertThrows(IllegalStateException.class, closed::memorySize);
     }
 
     @Test

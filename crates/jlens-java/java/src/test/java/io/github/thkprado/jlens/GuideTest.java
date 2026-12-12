@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -18,6 +19,8 @@ import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -126,6 +129,36 @@ class GuideTest {
             assertEquals(true, gold.evaluate(order));
         }
         // ANCHOR_END: document
+    }
+
+    @Test
+    void documentMemory() {
+        byte[] sampleText = "{\"items\": [{\"sku\": \"a\", \"price\": 2}]}"
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] text = sampleText;
+        // ANCHOR: document_memory
+        // Once, on documents like the application's: native bytes per byte of text.
+        double perByte;
+        try (Document sample = Document.fromJson(sampleText)) {
+            perByte = (double) sample.memorySize() / sampleText.length;
+        }
+        // The budget, in KiB: 512 MiB of native memory for the documents.
+        Semaphore budget = new Semaphore(512 * 1024);
+
+        // Before each conversion, reserve its estimate; release it when the document is closed.
+        int kib = (int) Math.ceil(perByte * text.length / 1024);
+        if (!budget.tryAcquire(kib)) throw new RejectedExecutionException("over the budget");
+        try (Document document = Document.fromJson(text)) {
+            // ... evaluate the rules against it ...
+            assertTrue(document.memorySize() <= kib * 1024L);
+        } finally {
+            budget.release(kib);
+        }
+
+        // What the library holds in all, documents and evaluations, to check the estimates.
+        NativeMemory memory = NativeMemory.read();
+        // ANCHOR_END: document_memory
+        assertTrue(memory.peak() >= memory.current());
     }
 
     @Test
