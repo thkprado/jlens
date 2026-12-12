@@ -57,7 +57,9 @@ Three ways to hold a recursive schema were weighed:
    nearest to that value, first in the order of the paths.
 5. **A reference that leads nowhere is unknown.** A name the schema does not define, or
    references that only lead to each other, leave their place without a shape: nothing is
-   completed and nothing is warned under it.
+   completed and nothing is warned under it. Written back, a name that leads nowhere keeps its
+   text, unless the text leads somewhere in the document written, whose places are not those
+   of the document read: it is then written as a name under `$defs`, where nothing is (0.40).
 6. **A variable is declared with its schema** (`LanguageService::with_variable_schema`), as its
    definitions are read with it. `with_variable`, which takes a shape alone, stays: the
    references of such a shape are unknown.

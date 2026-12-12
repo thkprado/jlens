@@ -14,6 +14,7 @@
 //! | `x-jlens-domain` | An open domain: an identifier the application fetches the values of |
 //! | `x-jlens-samples` | (root) Number of sample documents inferred from |
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use indexmap::{IndexMap, IndexSet};
@@ -53,7 +54,23 @@ impl Schema {
     /// assert_eq!(Schema::from_json_schema(&doc).unwrap().root, schema.root.without_state());
     /// ```
     pub fn to_json_schema(&self) -> JsonValue {
-        let mut doc = export(&self.root, &self.definitions);
+        let first = Written::new(&self.definitions, HashSet::new());
+        let doc = self.write(&first);
+        // A `$ref` that leads nowhere may lead somewhere in the document written, whose places
+        // are not the read one's: written again, under `$defs`, where nothing is.
+        let moved: HashSet<&str> = (first.nowhere.into_inner().into_iter())
+            .filter(|name| leads_somewhere(&doc, name))
+            .collect();
+        if moved.is_empty() {
+            return doc;
+        }
+        jlens_core::drop_json(doc);
+        self.write(&Written::new(&self.definitions, moved))
+    }
+
+    /// The document [`Schema::to_json_schema`] writes, its references written as `to` says.
+    fn write<'a>(&'a self, to: &Written<'a>) -> JsonValue {
+        let mut doc = export(&self.root, to);
         if let JsonValue::Object(map) = &mut doc {
             let mut out = Map::new();
             out.insert("$schema".into(), DIALECT.into());
@@ -62,7 +79,7 @@ impl Schema {
                 let definitions: Map<String, JsonValue> = self
                     .definitions
                     .iter()
-                    .map(|(name, shape)| (name.clone(), export(shape, &self.definitions)))
+                    .map(|(name, shape)| (name.clone(), export(shape, to)))
                     .collect();
                 out.insert("$defs".into(), definitions.into());
             }
@@ -502,11 +519,43 @@ fn drop_unreferenced(root: &Shape, definitions: &mut Definitions) {
 /// Where [`Schema::to_json_schema`] writes the definitions.
 const DEFINITIONS: &str = "#/$defs/";
 
+/// How the export writes references: the definitions, and the `$ref`s that lead nowhere.
+struct Written<'a> {
+    definitions: &'a Definitions,
+    /// The names of `$ref`s that lead nowhere whose text leads somewhere in the document
+    /// written: written under `$defs`, where the schema defines nothing of that name.
+    moved: HashSet<&'a str>,
+    /// The names met of `$ref`s that lead nowhere in this document, a fragment alone.
+    nowhere: RefCell<IndexSet<&'a str>>,
+}
+
+impl<'a> Written<'a> {
+    fn new(definitions: &'a Definitions, moved: HashSet<&'a str>) -> Self {
+        Written {
+            definitions,
+            moved,
+            nowhere: RefCell::default(),
+        }
+    }
+}
+
+/// Whether `name`, a `$ref` in the document `doc`, leads to a place of it: a JSON Pointer in
+/// a fragment, as `doc` writes no `$id` or `$anchor`.
+fn leads_somewhere(doc: &JsonValue, name: &str) -> bool {
+    (name.strip_prefix('#'))
+        .and_then(percent_decode)
+        .is_some_and(|pointer| pointer.starts_with('/') && doc.pointer(&pointer).is_some())
+}
+
 /// The `$ref` to the definition `name`, as a JSON Pointer in a fragment, where `%` begins an
 /// escape. A name the schema does not define is that of a `$ref` the load did not follow: the
-/// URI it resolved to, written back as it is.
-fn reference_to(name: &str, definitions: &Definitions) -> String {
-    if !definitions.contains_key(name) {
+/// URI it resolved to, written back as it is, unless it leads somewhere in the document written
+/// ([`Written::moved`]): it is then written as a definition's, which the schema does not have.
+fn reference_to<'a>(name: &'a str, to: &Written<'a>) -> String {
+    if !to.definitions.contains_key(name) && !to.moved.contains(name) {
+        if name.starts_with('#') {
+            to.nowhere.borrow_mut().insert(name);
+        }
         return name.to_owned();
     }
     let pointer = name.replace('~', "~0").replace('/', "~1");
@@ -523,15 +572,15 @@ const ANNOTATIONS: [&str; 5] = [
     "x-jlens-hidden",
 ];
 
-fn export(shape: &Shape, definitions: &Definitions) -> JsonValue {
-    jlens_core::stack::grow(|| export_inner(shape, definitions))
+fn export<'a>(shape: &'a Shape, to: &Written<'a>) -> JsonValue {
+    jlens_core::stack::grow(|| export_inner(shape, to))
 }
 
-fn export_inner(shape: &Shape, definitions: &Definitions) -> JsonValue {
+fn export_inner<'a>(shape: &'a Shape, to: &Written<'a>) -> JsonValue {
     let mut out = Map::new();
     let references = || {
         (shape.references.iter())
-            .map(|name| json!({"$ref": reference_to(name, definitions)}))
+            .map(|name| json!({"$ref": reference_to(name, to)}))
             .collect::<Vec<JsonValue>>()
     };
     // A shape with types of its own has them or those of its definitions: written last, as
@@ -540,7 +589,7 @@ fn export_inner(shape: &Shape, definitions: &Definitions) -> JsonValue {
         _ if !shape.types.is_empty() => {}
         [] => {}
         [name] => {
-            out.insert("$ref".into(), reference_to(name, definitions).into());
+            out.insert("$ref".into(), reference_to(name, to).into());
         }
         _ => {
             out.insert("anyOf".into(), references().into());
@@ -593,7 +642,7 @@ fn export_inner(shape: &Shape, definitions: &Definitions) -> JsonValue {
         let mut props = Map::new();
         let mut required = Vec::new();
         for (name, field) in &shape.fields {
-            let mut p = export(&field.shape, definitions);
+            let mut p = export(&field.shape, to);
             if field.required {
                 required.push(JsonValue::from(name.clone()));
             } else if let JsonValue::Object(m) = &mut p
@@ -613,7 +662,7 @@ fn export_inner(shape: &Shape, definitions: &Definitions) -> JsonValue {
             let patterns: Map<String, JsonValue> = other
                 .patterns
                 .iter()
-                .map(|(pattern, p)| (pattern.clone(), export(p, definitions)))
+                .map(|(pattern, p)| (pattern.clone(), export(p, to)))
                 .collect();
             out.insert("patternProperties".into(), patterns.into());
         }
@@ -627,15 +676,14 @@ fn export_inner(shape: &Shape, definitions: &Definitions) -> JsonValue {
                 out.insert("additionalProperties".into(), true.into());
             }
             Some(rest) => {
-                out.insert("additionalProperties".into(), export(rest, definitions));
+                out.insert("additionalProperties".into(), export(rest, to));
             }
         }
     }
     let mut max_items = shape.max_items;
     if !shape.prefix_items.is_empty() {
-        let positions: Vec<JsonValue> = (shape.prefix_items.iter())
-            .map(|p| export(p, definitions))
-            .collect();
+        let positions: Vec<JsonValue> =
+            (shape.prefix_items.iter()).map(|p| export(p, to)).collect();
         out.insert("prefixItems".into(), positions.into());
     }
     let length = shape.prefix_items.len() as u64;
@@ -650,7 +698,7 @@ fn export_inner(shape: &Shape, definitions: &Definitions) -> JsonValue {
             max_items = max_items.filter(|n| *n < length);
         }
         Some(items) => {
-            out.insert("items".into(), export(items, definitions));
+            out.insert("items".into(), export(items, to));
         }
         None => {}
     }

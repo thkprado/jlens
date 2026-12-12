@@ -468,12 +468,13 @@ fn same_meaning(a: &Schema, b: &Schema) -> bool {
     meaning(a, &[&a.root], depth) == meaning(b, &[&b.root], depth)
 }
 
-/// A case of `a_schema_of_references_never_hangs` (0.39 #31): written back, the schema reads as
+/// A case of `a_schema_of_references_never_hangs` (0.39 #31): written back, the schema read as
 /// other definitions the second time (`a`, `b`, `c` and `#`, then `b` and `#`), the same shapes
-/// copied in their places. The definitions kept are the targets of a cycle of `$ref`s, but the
-/// branches of `c` merged leave its field `z` unknown, so the shapes of `a` and `c` no longer
-/// refer to each other: written back, they are not on a cycle, and the next reading copies
-/// them. Roadmap 0.40 #8.
+/// copied in their places (roadmap 0.40 #8). `#/properties/p/items` leads to nothing, `p`
+/// being a `$ref`, so the branches of `c` merged left its field `z` unknown; written back as
+/// its text, it led to `p`'s copy, so `a` and `c` were no longer on a cycle, and the next
+/// reading copied them. Written under `$defs` (0.40 #17), it leads to nothing still, and the
+/// schema reads back the same.
 #[test]
 fn the_definitions_of_cycles_kept_when_read_back() {
     let doc = json!({
@@ -504,12 +505,11 @@ fn the_definitions_of_cycles_kept_when_read_back() {
     let twice = Schema::from_json_schema(&again.to_json_schema()).unwrap();
     let names = |schema: &Schema| schema.definitions.keys().cloned().collect::<Vec<_>>();
     assert_eq!(names(&again), ["b", "a", "#", "c"]);
-    assert_eq!(names(&twice), ["b", "#"]);
-    assert!(same_meaning(&twice, &again));
-    // The meaning tells the shapes apart: `y` without `c`'s description, say.
+    assert_eq!(twice, again);
+    // The meaning tells the shapes apart: `a.x` without its description, say.
     let mut other = twice.clone();
-    let q = &mut other.root.fields["q"].shape;
-    q.fields["y"].shape.description = None;
+    let x = &mut other.definitions["a"].fields["x"].shape;
+    assert!(x.description.take().is_some());
     assert!(!same_meaning(&other, &again));
 }
 
@@ -552,11 +552,11 @@ fn a_field_of_one_branch_beside_an_open_one_read_back() {
     assert!(same_meaning(&twice, &again));
 }
 
-/// Hover reads a field from the first shape that lists it, where the typing adds those open to
-/// it: in [`open_branch`] read back once, `q.y.own` is a string to hover and may be anything to
-/// the diagnostics; read back twice, `own` is unknown to both. Roadmap 0.40 #17.
+/// Hover reads a field from every shape that gives it, as the typing does: in [`open_branch`]
+/// read back once, `q.y.own` is a string or a field `c` is open to, so it may be anything, as
+/// it is read back twice, once `c`'s copy merges both. Hover read it from the first shape that
+/// listed it, a string, until roadmap 0.40 #17.
 #[test]
-#[ignore = "roadmap 0.40 #17: hover reads a field from the first shape that lists it"]
 fn hover_reads_a_field_as_the_typing_does() {
     let schema = Schema::from_json_schema(&open_branch()).unwrap();
     let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
@@ -565,18 +565,22 @@ fn hover_reads_a_field_as_the_typing_does() {
         let service = LanguageService::new(Some(schema.clone()));
         service.hover("q.y.own", 5).map(|h| h.contents)
     };
+    assert_eq!(hover(&again).as_deref(), Some("`own`: unknown"));
     assert_eq!(hover(&again), hover(&twice));
 }
 
-/// A `$ref` that leads to nothing is written back as its text, which may lead somewhere in the
-/// document written: `#/properties/p/items` does once `p`'s target is copied in its place.
-/// Roadmap 0.40 #17.
+/// A `$ref` that leads to nothing is written back as its text, unless the text leads somewhere
+/// in the document written: `#/properties/p/items` does once `p`'s target is copied in its
+/// place, so it is written under `$defs`, where nothing is. Roadmap 0.40 #17.
 #[test]
-#[ignore = "roadmap 0.40 #17: a `$ref` to nothing may lead somewhere once written back"]
 fn a_reference_to_nothing_written_back() {
     let doc = json!({
         "type": "object",
-        "properties": {"p": {"$ref": "#/$defs/b"}, "s": {"$ref": "#/properties/p/items"}},
+        "properties": {
+            "p": {"$ref": "#/$defs/b"},
+            "s": {"$ref": "#/properties/p/items"},
+            "t": {"$ref": "#/definitions/b"}
+        },
         "$defs": {"b": {"type": "array", "items": {"type": "string"}}}
     });
     let schema = Schema::from_json_schema(&doc).unwrap();
@@ -584,8 +588,19 @@ fn a_reference_to_nothing_written_back() {
         schema.shape_at("s").unwrap().references,
         ["#/properties/p/items"]
     );
-    let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+    let written = schema.to_json_schema();
+    assert_eq!(
+        written["properties"]["s"],
+        json!({"$ref": "#/$defs/#~1properties~1p~1items"})
+    );
+    // A text that leads nowhere in the document written stays.
+    assert_eq!(
+        written["properties"]["t"],
+        json!({"$ref": "#/definitions/b"})
+    );
+    let again = Schema::from_json_schema(&written).unwrap();
     assert!(same_meaning(&again, &schema));
+    assert_eq!(again.to_json_schema(), written);
 }
 
 /// The three cases of the review of `13dfd9c` (roadmap 0.38 #15).

@@ -14,7 +14,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
-use crate::shape::{Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary};
+use crate::shape::{
+    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary, summary_of,
+};
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins};
 
 /// The identifier substituted for the word under the cursor before parsing.
@@ -2267,44 +2269,38 @@ impl LanguageService {
                 node, name, ctx, ..
             } => {
                 let span = name_span(node);
-                let field = ctx
-                    .fields()
-                    .into_iter()
-                    .find(|(n, ..)| *n == name)
-                    .map(|(_, f, defs)| (f, defs));
-                let contents = match field {
-                    Some((f, defs)) => {
-                        let mut s = format!("`{name}`: {}", summary(&f.shape, defs));
-                        if let Some(docs) = shape_docs(&f.shape, defs, Some(f)) {
+                // The shapes that give the field, as the typing reads it ([`Ty::field`]): those
+                // that list it, and those open to it, with the shape they give it.
+                let elements = ctx.elements();
+                let given: Vec<(&Shape, &Definitions, Option<&Field>)> = (elements.shapes.iter())
+                    .filter_map(|s| match s.shape.fields.get(name) {
+                        Some(f) => Some((&f.shape, s.defs, Some(f))),
+                        None => (s.shape.other_field(name)).map(|other| (other, s.defs, None)),
+                    })
+                    .collect();
+                // The documentation of the first that lists it, or of the first.
+                let first = given.iter().find(|g| g.2.is_some()).or(given.first());
+                let contents = match first {
+                    None if ctx.is_known_objects() => format!("`{name}`: not in the schema"),
+                    None => format!("`{name}`"),
+                    // A field an open object may have, of no shape the schema gives.
+                    Some((other, _, None))
+                        if given.len() == 1
+                            && other.types.is_empty()
+                            && other.references.is_empty() =>
+                    {
+                        format!("`{name}`")
+                    }
+                    Some(&(shape, defs, field)) => {
+                        let shapes: Vec<(&Shape, &Definitions)> =
+                            given.iter().map(|&(s, d, _)| (s, d)).collect();
+                        let mut s = format!("`{name}`: {}", summary_of(&shapes));
+                        if let Some(docs) = shape_docs(shape, defs, field) {
                             s.push_str("\n\n");
                             s.push_str(&docs);
                         }
                         s
                     }
-                    // A field an open object may have, with the shape it gives it.
-                    None => match ctx
-                        .elements()
-                        .shapes
-                        .iter()
-                        .find_map(|s| s.shape.other_field(name).map(|o| (o, s.defs)))
-                    {
-                        // A definition kept by a `$ref` has its types there.
-                        Some((other, defs))
-                            if !other.types.is_empty() || !other.references.is_empty() =>
-                        {
-                            let mut s = format!("`{name}`: {}", summary(other, defs));
-                            if let Some(docs) = shape_docs(other, defs, None) {
-                                s.push_str("\n\n");
-                                s.push_str(&docs);
-                            }
-                            s
-                        }
-                        Some(_) => format!("`{name}`"),
-                        None if ctx.is_known_objects() => {
-                            format!("`{name}`: not in the schema")
-                        }
-                        None => format!("`{name}`"),
-                    },
                 };
                 consider(span, contents);
             }

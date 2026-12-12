@@ -55,6 +55,15 @@ All notable changes are recorded here. The format follows
   `O(depth²)`: a list 300,000 levels deep with a cycle at its bottom took seconds before
   `IllegalArgumentException` (0.40 #10). Past 32 levels a set of the open maps and lists finds
   it in constant time per level.
+- Hover gives a field the types the typing gives it (0.40 #17): of every shape that lists it
+  and of those open to it, where it took the first shape that listed it, so a field that the
+  diagnostics read as anything, of one branch of an `anyOf` beside an object open to other
+  fields, hovered as that branch's type.
+- A `$ref` that leads nowhere, written back by `Schema::to_json_schema` as its text, could lead
+  somewhere in the document written, whose places are not the read one's: `#/properties/p/items`
+  beside a `p` that is a `$ref` read as `p`'s items once `p`'s target was copied in its place
+  (0.40 #17). Such a text is written under `$defs` now, where nothing is; any other keeps its
+  text.
 - `evaluateWithAudit` in Java names in its Javadoc the `JlensException` with `U1001` it throws
   for an input nested more than 1,000 levels deep, refused before the evaluation (0.40 #10).
 

@@ -633,3 +633,22 @@ proptest! {
         }
     }
 }
+
+/// A case of `the_language_service_never_panics`: a step of no known type, an unbound variable
+/// (`$$$` is the variable `$$`) or one declared without a shape, may give nothing, but a step
+/// after it that does not read its context, the root `$$`, types the path as an object that is
+/// always there, which evaluates to nothing. Roadmap 0.40 #18.
+#[test]
+#[ignore = "roadmap 0.40 #18: a step after one of no known type"]
+fn a_step_after_one_of_no_known_type_may_give_nothing() {
+    let sample = json!({"customer": {"name": "X"}});
+    let schema = Schema::infer(std::slice::from_ref(&sample));
+    let service = LanguageService::new(Some(schema)).with_variable("v", None);
+    for text in ["$$$.$$", "$x.$$", "$v.$$"] {
+        let result = service.result_type(text);
+        assert!(
+            result.types.is_none() || result.undefined.is_some(),
+            "{text}: {result:?}"
+        );
+    }
+}

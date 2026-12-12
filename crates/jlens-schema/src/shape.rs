@@ -535,6 +535,12 @@ pub(crate) fn members_of<'s>(shape: &'s Shape, defs: &'s Definitions) -> (Vec<Sh
 /// A short type description of `shape` read through its references, as
 /// [`Shape::type_summary`] gives for a shape without them.
 pub(crate) fn summary(shape: &Shape, defs: &Definitions) -> String {
+    summary_of(&[(shape, defs)])
+}
+
+/// The [`summary`] of a value that has one of `shapes`: `unknown` when one of them says
+/// nothing of its type.
+pub(crate) fn summary_of(shapes: &[(&Shape, &Definitions)]) -> String {
     fn parts(shape: &Shape, defs: &Definitions, depth: usize, out: &mut Vec<String>) -> bool {
         let mut null = false;
         for member in members_of(shape, defs).0 {
@@ -567,8 +573,23 @@ pub(crate) fn summary(shape: &Shape, defs: &Definitions) -> String {
         }
         null
     }
+    // The shapes' types in order, `null` last; unknown if one of them gives none.
     let mut out = Vec::new();
-    if parts(shape, defs, 0, &mut out) {
+    let mut null = false;
+    for &(shape, defs) in shapes {
+        let mut one = Vec::new();
+        let one_null = parts(shape, defs, 0, &mut one);
+        if one.is_empty() && !one_null {
+            return "unknown".to_owned();
+        }
+        null |= one_null;
+        for part in one {
+            if !out.contains(&part) {
+                out.push(part);
+            }
+        }
+    }
+    if null {
         out.push("null".to_owned());
     }
     if out.is_empty() {
