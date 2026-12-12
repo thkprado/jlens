@@ -35,6 +35,13 @@ All notable changes are recorded here. The format follows
   and a Python host function's exception whose attributes raise again; and the walks of a
   syntax tree (`Node::walk`), as deep as the parser's 1,000 levels, on a small thread's stack.
   Each now grows the stack where it would have overflowed it.
+- Recursions the compiler writes, found by the same check, which now reads the drops and the
+  derived impls of the types that hold themselves (0.40 #9): on a thread of 128 KiB, an
+  expression nested as deep as the parser allows (1,000 levels) overflowed the stack when it
+  was compiled or dropped (from 500 levels), when its syntax tree was cloned (from 100) or
+  serialized (`Expression.ast()` in WebAssembly), and so did comparing or serializing a schema
+  whose shapes nest 1,000 deep, which overrides can make, and cloning the tree of an audit
+  250 levels deep. Each now grows the stack at every level, as the walks over values do.
 
 ### Changed
 
@@ -48,6 +55,11 @@ All notable changes are recorded here. The format follows
   (`x-jlens-presence`). The schema written is unchanged. In Rust, `Override::label` is
   `Override::title`. See the migration notes below.
 
+- In Rust, `jlens_core::ast::Node` implements `Drop`, so that a syntax tree drops without
+  overflowing a small stack (0.40 #9): a field can no longer be moved out of a node; take it
+  with `std::mem::take` or `std::mem::replace` (`NodeKind::Placeholder` for its kind). Its JSON
+  form is unchanged.
+
 ### Migration from 0.39
 
 | Where | 0.39 | 0.40 |
@@ -55,6 +67,7 @@ All notable changes are recorded here. The format follows
 | An override (`jlens schema infer --overrides`, WebAssembly's `inferSchema` and `missingOverridePaths`, Rust's `Schema::apply_overrides`) | `"label"`, `"hidden"`, `"domain"` | `"title"`, `"x-jlens-hidden"`, `"x-jlens-domain"` |
 | Rust, `jlens_schema::Override` | the field `label` | `title` (`hidden` and `domain` keep their names) |
 | WebAssembly, `SchemaOverride` | `label`, `hidden`, `domain` | `title`, `"x-jlens-hidden"`, `"x-jlens-domain"` |
+| Rust, a field moved out of a `jlens_core::ast::Node` (`let kind = node.kind`) | allowed | taken: `std::mem::replace(&mut node.kind, NodeKind::Placeholder)` |
 
 The web editor example opens a shared address made before 0.40 with its overrides' keys
 renamed.

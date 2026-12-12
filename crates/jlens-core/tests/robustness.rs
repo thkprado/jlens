@@ -3265,6 +3265,62 @@ fn deep_documents_drop_on_a_small_stack() {
         .unwrap();
 }
 
+/// Expressions as deep as the parser allows compile, and their syntax trees clone and drop, on a
+/// small stack: the drops and clones of a tree's nodes, raw and processed, were the compiler's,
+/// by recursion, which held about 500 levels (0.40 #9, found by `cargo xtask stack-check`).
+#[test]
+fn deep_syntax_trees_compile_clone_and_drop_on_a_small_stack() {
+    let sources = [
+        format!("{}1{}", "[".repeat(999), "]".repeat(999)),
+        format!("{}1{}", "(".repeat(999), ")".repeat(999)),
+        // A call counts two levels: the call and its arguments.
+        format!("{}1{}", "$f(".repeat(499), ")".repeat(499)),
+        format!("{}1{}", "{'a': ".repeat(999), "}".repeat(999)),
+        format!("a{}", ".b".repeat(998)),
+    ];
+    for source in sources {
+        let compiled = Expression::compile(&source).unwrap();
+        let run = move || {
+            let again = Expression::compile(&source).unwrap();
+            let json = serde_json::to_string(compiled.ast()).unwrap();
+            drop((compiled.ast().clone(), json, again));
+            drop(compiled);
+        };
+        std::thread::Builder::new()
+            .stack_size(128 << 10)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+/// An audit tree as deep as it nests (`MAX_TREE_DEPTH`) clones on a small stack, and drops there
+/// through `drop_tree` (0.40 #9): its derived clone recursed, as its drop does.
+#[test]
+fn deep_audit_trees_clone_on_a_small_stack() {
+    let source = "($f := function($n) { $n ? $f($n - 1) + 1 : 0 }; $f(1000))";
+    let expr = Expression::compile(source).unwrap();
+    let (result, tree) = expr.evaluate_audited(
+        None,
+        &Bindings::new(),
+        &Options::new(),
+        &AuditOptions::full(),
+    );
+    assert_eq!(result.unwrap(), Some(json!(1000)));
+    assert!(tree.truncated);
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(move || {
+            let copy = tree.clone();
+            jlens_core::audit::drop_tree(copy);
+            jlens_core::audit::drop_tree(tree);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// An array of a hundred items whose level fails to read.
 struct Broken;
 

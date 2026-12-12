@@ -308,7 +308,10 @@ impl Expression {
     pub fn ast(&self) -> JsValue {
         let mut tree = serde_json::to_value(&self.inner.ast().root).expect("serializable");
         convert_spans(&self.offsets, &mut tree);
-        to_js(&tree)
+        let js = to_js(&tree);
+        // As deep as the expression, which the parser caps at 1,000 levels.
+        jlens_core::drop_json(tree);
+        js
     }
 }
 

@@ -70,10 +70,15 @@ cargo xtask java                                  # after touching jlens-java, j
     exhausted}`. `cargo xtask stack-check` (CI) fails on a cycle of calls in `crates/` that no
     function of it guards (calling `grow`, `exhausted` or `above`, or a helper such as
     `value::nest`), unless `xtask/stack-check.txt` lists it with why it is bounded or false. It
-    matches calls by name and by the types it can tell, so it does not see calls through
-    closures or function pointers held in values, trait objects it cannot type, macros whose
-    arguments are not expressions, a standard-library method name (`len`, `clone`) on a value
-    of unknown type, derived impls (`Drop`, `Debug`, `Serialize`) or test code: review those.
+    also fails on the drop of a type that holds itself and on its derived `Clone`, `PartialEq`,
+    `Hash` or `Serialize`, when no manual impl guards them; in the crates built for wasm32, on a
+    cycle only `grow` guards (it does nothing there: `exhausted` or `above` stops it); and in
+    the bindings, on a `serde_json::Value` cloned, `drop`ped or made by `to_value` without
+    `drop_json`. It matches calls and types by name and by the types it can tell, so it does
+    not see calls through closures or function pointers held in values, trait objects it cannot
+    type, macros whose arguments are not expressions, a standard-library method name (`len`,
+    `clone`) on a value of unknown type, a derived `Debug`, a `serde_json::Value` dropped where
+    it goes out of scope, or test code: review those.
   - The parser caps nesting at 1,000 levels.
   - New features need cases in the property tests (`crates/*/tests/robustness.rs`). Run them
     longer with `PROPTEST_CASES=100000`.

@@ -2998,6 +2998,75 @@ impl std::fmt::Debug for Value<'_> {
 mod tests {
     use super::*;
 
+    /// What [`Function::take_held`] must move to the list, for each variant, when the function
+    /// holds it alone: what can hold another function, which a drop by recursion would follow
+    /// through a chain of them (0.39 #39, where a partial's target was left to it). A variant
+    /// added to `Function` fails to compile here until it says what it holds.
+    fn held(f: &Function<'_>) -> usize {
+        match f {
+            // Its input and its frame.
+            Function::Lambda(_) => 2,
+            // Its target and the arguments supplied.
+            Function::Partial { args, .. } => 1 + args.iter().flatten().count(),
+            // Its frame.
+            Function::Transform { .. } => 1,
+            // Nothing that can hold a function.
+            Function::Native(_)
+            | Function::Host(_)
+            | Function::Regex(_)
+            | Function::RegexNext { .. } => 0,
+        }
+    }
+
+    #[test]
+    fn each_function_releases_what_it_holds() {
+        use crate::ast::NodeKind;
+        use crate::eval::Frame;
+
+        let ast = crate::parse("[function($x) { $x }, |$|{}|]").unwrap();
+        let (lambda, transform) = match &ast.root.kind {
+            NodeKind::Array { items, .. } => match (&items[0].kind, &items[1].kind) {
+                (NodeKind::Lambda(l), NodeKind::Transform(t)) => (l.clone(), t.clone()),
+                kinds => panic!("{kinds:?}"),
+            },
+            kind => panic!("{kind:?}"),
+        };
+        let owned = || Value::from_json(&serde_json::json!([1]));
+        let transform = || Function::Transform {
+            def: transform.clone(),
+            env: Frame::new(None),
+            span: Span::default(),
+            position: 0,
+        };
+        let functions = [
+            Function::Lambda(Lambda {
+                def: lambda,
+                params: None,
+                validate: true,
+                input: owned(),
+                env: Frame::new(None),
+            }),
+            Function::Partial {
+                target: Rc::new(transform()),
+                args: vec![Some(owned()), None, Some(Value::Number(1.0))],
+            },
+            transform(),
+        ];
+        for mut f in functions {
+            // The number of a partial is no holder, and is dropped where it is.
+            let expected = match &f {
+                Function::Partial { .. } => held(&f) - 1,
+                _ => held(&f),
+            };
+            let mut pending = Vec::new();
+            f.take_held(&mut pending);
+            assert_eq!(pending.len(), expected, "arity {}", f.arity());
+            // What it held is the list's alone once the function is gone.
+            drop(f);
+            assert!(pending.iter().all(Held::owned));
+        }
+    }
+
     fn stringify<'a>(value: &Value<'a>, pretty: bool, limit: usize) -> Result<String> {
         super::stringify(value, pretty, limit, &mut Visits::unwatched())
     }

@@ -338,10 +338,15 @@ fn override_paths_take_at_most_1000_steps() {
                 .is_empty()
         );
     }
-    // The chain of 1,000 shapes drops on a small stack.
+    // The chain of 1,000 shapes compares, serializes and drops on a small stack (0.40 #9).
+    let copy = schema.clone();
     std::thread::Builder::new()
         .stack_size(128 << 10)
-        .spawn(move || drop(schema))
+        .spawn(move || {
+            assert!(schema == copy);
+            assert!(serde_json::to_string(&schema).unwrap().contains("deep"));
+            drop((schema, copy));
+        })
         .unwrap()
         .join()
         .unwrap();

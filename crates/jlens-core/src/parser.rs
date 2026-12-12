@@ -21,8 +21,33 @@ use crate::signature::Signature;
 /// (whose binding power is 30) or looser operators.
 const ANNOTATION_BP: u8 = 30;
 
+// The drop of a raw node drops the nodes it holds by recursion, as deep as the tree: each but a
+// leaf drops its kind on a stack `grow` makes room on, as `Node`'s drop does.
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let leaf = matches!(
+            self.kind,
+            RawKind::Name { .. }
+                | RawKind::Variable { .. }
+                | RawKind::String { .. }
+                | RawKind::Number { .. }
+                | RawKind::Value { .. }
+                | RawKind::Regex { .. }
+                | RawKind::Wildcard
+                | RawKind::Descendant
+                | RawKind::Parent
+                | RawKind::Placeholder
+                | RawKind::End
+        );
+        if !leaf {
+            let kind = std::mem::replace(&mut self.kind, RawKind::Placeholder);
+            crate::stack::grow(|| drop(kind));
+        }
+    }
+}
+
 /// A node of the raw parse tree.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct Raw {
     #[serde(flatten)]
     pub kind: RawKind,
@@ -36,7 +61,7 @@ pub(crate) struct Raw {
     pub annotation: Option<Box<Annotation>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum RawKind {
     Name {
@@ -121,7 +146,7 @@ pub(crate) enum RawKind {
 }
 
 /// A part of a template string.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub(crate) enum RawPart {
     /// Literal text.

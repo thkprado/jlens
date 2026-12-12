@@ -338,7 +338,7 @@ pub enum OutcomeKind {
 }
 
 /// One evaluation of one node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditNode {
     /// The syntax-tree node (`Node::id`).
@@ -403,6 +403,55 @@ pub struct AuditNode {
         serialize_with = "deep::nodes"
     )]
     pub children: Vec<AuditNode>,
+}
+
+// The clone of a node follows the nodes it holds by recursion, [`MAX_TREE_DEPTH`] levels deep:
+// deeper than a small thread's stack holds (a thread of 128 KiB overflowed, 0.40 #9). Each node
+// clones its children on a stack `grow` makes room on. Its drop is the compiler's, which
+// [`drop_tree`] avoids, so that a node's fields can still be moved out of it.
+impl Clone for AuditNode {
+    fn clone(&self) -> Self {
+        let AuditNode {
+            node,
+            kind,
+            op,
+            span,
+            source,
+            label,
+            message,
+            check_id,
+            input,
+            output,
+            outcome,
+            error,
+            operands,
+            short_circuited,
+            branch,
+            binding,
+            filters,
+            children,
+        } = self;
+        crate::stack::grow(|| AuditNode {
+            node: *node,
+            kind: kind.clone(),
+            op: op.clone(),
+            span: *span,
+            source: source.clone(),
+            label: label.clone(),
+            message: message.clone(),
+            check_id: check_id.clone(),
+            input: input.clone(),
+            output: output.clone(),
+            outcome: *outcome,
+            error: error.clone(),
+            operands: operands.clone(),
+            short_circuited: *short_circuited,
+            branch: *branch,
+            binding: binding.clone(),
+            filters: filters.clone(),
+            children: children.clone(),
+        })
+    }
 }
 
 impl AuditNode {

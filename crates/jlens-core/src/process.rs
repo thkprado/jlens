@@ -132,15 +132,15 @@ impl<'a> Processor<'a> {
         crate::stack::grow(|| self.process_inner(raw))
     }
 
-    fn process_inner(&mut self, raw: Raw) -> Result<Node> {
+    fn process_inner(&mut self, mut raw: Raw) -> Result<Node> {
+        let kind = std::mem::replace(&mut raw.kind, RawKind::Placeholder);
+        let mut annotation = raw.annotation.take();
         let Raw {
-            kind,
             span,
             pos,
             keep_array,
-            annotation,
+            ..
         } = raw;
-        let mut annotation = annotation;
 
         let mut result = match kind {
             RawKind::Binary { op, lhs, rhs } => match op {
@@ -302,10 +302,12 @@ impl<'a> Processor<'a> {
             } => {
                 let params = params
                     .into_iter()
-                    .map(|p| match p.kind {
-                        RawKind::Variable { value } => value,
-                        _ => String::new(),
-                    })
+                    .map(
+                        |mut p| match std::mem::replace(&mut p.kind, RawKind::Placeholder) {
+                            RawKind::Variable { value } => value,
+                            _ => String::new(),
+                        },
+                    )
                     .collect();
                 let body = self.process(*body)?;
                 Node::new(
@@ -536,8 +538,8 @@ impl<'a> Processor<'a> {
         }
         let mut rest = self.process(rhs)?;
         let steps = result.steps_mut().expect("path");
-        match rest.kind {
-            NodeKind::Path { steps: more, .. } => steps.extend(more),
+        match &mut rest.kind {
+            NodeKind::Path { steps: more, .. } => steps.append(more),
             _ => {
                 if !rest.attrs.predicate.is_empty() {
                     rest.attrs.stages = std::mem::take(&mut rest.attrs.predicate);

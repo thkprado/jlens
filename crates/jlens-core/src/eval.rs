@@ -296,7 +296,7 @@ impl Drop for Frame<'_> {
 }
 
 impl<'a> Frame<'a> {
-    fn new(parent: Option<&Env<'a>>) -> Env<'a> {
+    pub(crate) fn new(parent: Option<&Env<'a>>) -> Env<'a> {
         Rc::new(Frame {
             vars: RefCell::new(Vars::Empty),
             parent: parent.cloned(),

@@ -86,22 +86,34 @@ impl JsonType {
 }
 
 /// The structure of the values found at one place in the documents.
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shape {
     /// The types seen. `Integer` is dropped as soon as a non-integral number is seen.
     pub types: Vec<JsonType>,
     /// Fields of the objects, in first-seen order.
-    #[serde(skip_serializing_if = "IndexMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "IndexMap::is_empty",
+        default,
+        serialize_with = "grown"
+    )]
     pub fields: IndexMap<String, Field>,
     /// The shape of array items.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        serialize_with = "grown"
+    )]
     pub items: Option<Box<Shape>>,
     /// The shapes of the first items of an array, each by its position: a tuple, as a JSON
     /// Schema's `prefixItems` declares it (or `items` as an array until draft-07). A literal
     /// index inside it, `point[1]`, has the shape of its position; `items` is the shape of
     /// every item, these included, and is `None` where any item may follow them.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        serialize_with = "grown"
+    )]
     pub prefix_items: Vec<Shape>,
     /// Smallest number seen.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -163,7 +175,11 @@ pub struct Shape {
     /// `patternProperties` and `additionalProperties` declare them. `None` is an object with
     /// the fields of `fields` alone, whose other fields are warned about (`W0201`), or, when
     /// `fields` is empty, an object whose fields are not known at all: any field may be there.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        serialize_with = "grown"
+    )]
     pub other_fields: Option<Box<OtherFields>>,
     /// The keywords of a JSON Schema whose names begin with `x-` and that jlens does not read
     /// (all but the `x-jlens-*` of [`Schema::to_json_schema`]), as written: an application's
@@ -287,6 +303,76 @@ impl Clone for Shape {
             common_format: self.common_format,
         })
     }
+}
+
+/// A derived comparison or serialization would follow the shapes inside with no check of the
+/// stack, as a derived clone would: a chain of 1,000 shapes, which overrides can make, overflowed
+/// a thread of 128 KiB (0.40 #9). Each shape is compared, and the fields that hold shapes are
+/// serialized (`grown`), through [`jlens_core::stack::grow`].
+impl PartialEq for Shape {
+    fn eq(&self, other: &Self) -> bool {
+        let Shape {
+            types,
+            fields,
+            items,
+            prefix_items,
+            minimum,
+            maximum,
+            min_items,
+            min_items_inferred,
+            max_items,
+            format,
+            enumeration,
+            enumeration_inferred,
+            domain,
+            examples,
+            description,
+            label,
+            hidden,
+            references,
+            other_fields,
+            extensions,
+            count,
+            objects,
+            strings,
+            scalars,
+            distinct,
+            common_format,
+        } = self;
+        jlens_core::stack::grow(|| {
+            *types == other.types
+                && *fields == other.fields
+                && *items == other.items
+                && *prefix_items == other.prefix_items
+                && *minimum == other.minimum
+                && *maximum == other.maximum
+                && *min_items == other.min_items
+                && *min_items_inferred == other.min_items_inferred
+                && *max_items == other.max_items
+                && *format == other.format
+                && *enumeration == other.enumeration
+                && *enumeration_inferred == other.enumeration_inferred
+                && *domain == other.domain
+                && *examples == other.examples
+                && *description == other.description
+                && *label == other.label
+                && *hidden == other.hidden
+                && *references == other.references
+                && *other_fields == other.other_fields
+                && *extensions == other.extensions
+                && *count == other.count
+                && *objects == other.objects
+                && *strings == other.strings
+                && *scalars == other.scalars
+                && *distinct == other.distinct
+                && *common_format == other.common_format
+        })
+    }
+}
+
+/// Serializes a field of a [`Shape`] that holds shapes, through [`jlens_core::stack::grow`].
+fn grown<T: Serialize, S: serde::Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    jlens_core::stack::grow(|| value.serialize(serializer))
 }
 
 /// A field of an object shape.

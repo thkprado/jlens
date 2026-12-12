@@ -39,6 +39,56 @@ impl Span {
     }
 }
 
+// The clone and the drop of a node follow the nodes it holds by recursion, as deep as the tree,
+// which the parser caps at 1,000 levels: deeper than a small thread's stack holds (a thread of
+// 128 KiB cloned 100 levels and dropped 500, 0.40 #9). Each node clones and drops the nodes it
+// holds, in its kind and its stages, on a stack `grow` makes room on; a leaf, most nodes, drops
+// where it is. With `Raw`'s, these drops make compiling about 6% slower (0.40 #9).
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        crate::stack::grow(|| Node {
+            id: self.id,
+            kind: self.kind.clone(),
+            span: self.span,
+            pos: self.pos,
+            position: self.position,
+            attrs: self.attrs.clone(),
+            annotation: self.annotation.clone(),
+        })
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let attrs = &mut self.attrs;
+        let leaf = matches!(
+            self.kind,
+            NodeKind::Name { .. }
+                | NodeKind::Variable { .. }
+                | NodeKind::String { .. }
+                | NodeKind::Number { .. }
+                | NodeKind::Bool { .. }
+                | NodeKind::Null
+                | NodeKind::Regex { .. }
+                | NodeKind::Wildcard
+                | NodeKind::Descendant
+                | NodeKind::Parent { .. }
+                | NodeKind::Placeholder
+        ) && attrs.stages.is_empty()
+            && attrs.predicate.is_empty()
+            && attrs.group.is_none();
+        if !leaf {
+            let held = (
+                std::mem::replace(&mut self.kind, NodeKind::Placeholder),
+                std::mem::take(&mut attrs.stages),
+                std::mem::take(&mut attrs.predicate),
+                attrs.group.take(),
+            );
+            crate::stack::grow(|| drop(held));
+        }
+    }
+}
+
 /// Identifier of a node, unique within one [`Ast`] (assigned in pre-order).
 pub type NodeId = u32;
 
@@ -97,28 +147,63 @@ impl Slot {
 }
 
 /// A node of the processed syntax tree.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug)]
 pub struct Node {
     /// Unique identifier within the tree.
     pub id: NodeId,
     /// What kind of node this is.
-    #[serde(flatten)]
     pub kind: NodeKind,
     /// Byte range of the whole expression this node represents.
     pub span: Span,
     /// Byte offset just after the node's main token (operator or name). Errors raised for this
     /// node report this point, matching jsonata-js positions.
-    #[serde(skip)]
     pub pos: usize,
     /// The same point as `pos`, as a UTF-16 offset: the `position` reported by errors.
-    #[serde(skip)]
     pub position: usize,
     /// Step and sequence attributes set by `processAST`.
-    #[serde(flatten)]
     pub attrs: Attrs,
     /// Audit annotation attached through a `/** ... */` comment.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub annotation: Option<Box<Annotation>>,
+}
+
+/// The JSON form of a [`Node`]: its kind and attributes flattened into it, without `pos` and
+/// `position`.
+#[derive(Serialize)]
+struct NodeJson<'n> {
+    id: NodeId,
+    #[serde(flatten)]
+    kind: &'n NodeKind,
+    span: Span,
+    #[serde(flatten)]
+    attrs: &'n Attrs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotation: &'n Option<Box<Annotation>>,
+}
+
+// The serialization of a node follows the nodes it holds by recursion, as its clone does: each
+// node serializes on a stack `grow` makes room on.
+impl Serialize for Node {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Node {
+            id,
+            kind,
+            span,
+            pos: _,
+            position: _,
+            attrs,
+            annotation,
+        } = self;
+        crate::stack::grow(|| {
+            NodeJson {
+                id: *id,
+                kind,
+                span: *span,
+                attrs,
+                annotation,
+            }
+            .serialize(serializer)
+        })
+    }
 }
 
 /// The kinds of nodes.
