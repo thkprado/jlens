@@ -9,5 +9,5 @@
   entry: jlens check
   args: [--deny-warnings, -f]
   language: node
-  additional_dependencies: [jlens-cli@0.39.0]
+  additional_dependencies: [jlens-cli@0.40.0]
   files: \.jsonata$
