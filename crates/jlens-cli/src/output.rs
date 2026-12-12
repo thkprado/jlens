@@ -106,10 +106,11 @@ pub fn truthy(value: Option<&Value>) -> bool {
         Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Object(o)) => !o.is_empty(),
-        Some(Value::Array(items)) => match items.as_slice() {
+        // A result is nested as deep as the expression builds it.
+        Some(Value::Array(items)) => jlens_core::stack::grow(|| match items.as_slice() {
             [single] => truthy(Some(single)),
             many => many.iter().any(|v| truthy(Some(v))),
-        },
+        }),
     }
 }
 

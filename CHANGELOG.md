@@ -26,6 +26,16 @@ All notable changes are recorded here. The format follows
   `Shape::extensions` as a loaded schema keeps it, so the schema written carries it
   (`Override::extensions` in Rust; 0.40 #16).
 
+### Fixed
+
+- Recursions without the stack's guard, found by a new check in CI, `cargo xtask stack-check`,
+  which reads the workspace's Rust for cycles of calls that no function guards (0.40 #7):
+  `jlens test` comparing an expected value nested as deep as a test file writes it, `jlens eval
+  --filter` reading a deep result, the Python package listing the names an expression reads,
+  and a Python host function's exception whose attributes raise again; and the walks of a
+  syntax tree (`Node::walk`), as deep as the parser's 1,000 levels, on a small thread's stack.
+  Each now grows the stack where it would have overflowed it.
+
 ### Changed
 
 - An override is a fragment of JSON Schema, with the keywords of the schema it writes, so that

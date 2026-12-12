@@ -1,0 +1,58 @@
+# The exceptions of `cargo xtask stack-check`: functions in a cycle of calls that no function of
+# the cycle guards with `jlens_core::stack`, and why the cycle is bounded or false. One per line:
+# `crate::path` (or `crate::prefix::*`), two spaces, then the reason. A listed function counts as guarded; one
+# that is no longer in an unguarded cycle fails the check until it is removed.
+# `cargo xtask stack-check --explain` shows the calls that link a cycle.
+
+# jlens-cli
+jlens-cli::eval::<Tee as Tracer>::*  A Tee holds the two tracers the CLI builds for --explain and --audit, never another Tee: one level.
+
+# jlens-core: bounded
+jlens-core::datetime::number_to_words::lookup  Recurses on the part of the number above a power of a thousand: a few levels for any double.
+jlens-core::datetime::regular_repeat::gcd  Euclid's algorithm: logarithmic depth.
+jlens-core::functions::numeric::gcd  Euclid's algorithm: logarithmic depth.
+jlens-core::functions::merge_sort  Halves its input: logarithmic depth.
+jlens-core::functions::boolean  any_true calls it on the leaves of an array only, never on an array: two levels.
+jlens-core::functions::strings::substring_range  Calls itself once, with a start of 0, which does not recurse again.
+jlens-core::functions::collections::FirstFields::kept_level  One level per level of the keys the expression names, which the parser caps at 1,000 levels.
+jlens-core::parser::mark_keep_array  Follows the predicates of one step, which the parser caps at 1,000 levels.
+jlens-core::reads::<Read as Serialize>::serialize  A Read is as deep as the expression's paths, whose steps the parser caps at 1,000 levels (U1001).
+jlens-core::eval::Evaluator::ropes_read  The poll it reaches through `visit` reads the ropes again only once as many bytes were copied since, a count this read reset: two levels.
+jlens-core::eval::Evaluator::transform  Applies the transform's `$clone` copy, a built-in function, which applies nothing further.
+jlens-core::eval::Evaluator::apply_inner  A partial application's target is a built-in, host, transform or regex function, never a partial application or a lambda: one level more.
+jlens-core::eval::Vars::set  Sets the names on the `Vars::Few` it has just made, which does not recurse: one level.
+jlens-core::value::<Finished as Inspect>::*  Forwards to the value it holds: one level.
+jlens-core::value::<Only as Sources>::*  Forwards to the source it wraps: one level.
+
+# jlens-core: false, a method of the same name of another type, which the check cannot tell
+jlens-core::document::<CutSeed as Visitor>::visit_map  Calls ValueSeed's visit_map, which counts the depth (`deeper`).
+jlens-core::eval::<HostCaller as Caller>::arity  Calls Function::arity of an argument.
+jlens-core::value::Function::arity  Calls a host function's arity.
+jlens-core::eval::<HostCaller as Poll>::*  Calls the evaluator's method of the same name, through its RefCell.
+jlens-core::value::<Value as Inspect>::signature_symbol  Calls Value's inherent method of the same name.
+jlens-core::value::<Value as Inspect>::to_json_polled  Calls Value's inherent method of the same name.
+jlens-core::value::Array::is_unread  Calls LazyItems::is_unread.
+jlens-core::value::Value::unread  Calls Array::unread and Object::unread.
+jlens-core::value::Function::params  Calls Lambda::params.
+jlens-core::value::Sink::reserve  Calls the reserve of a Vec and of a Map.
+jlens-core::value::LazyItems::len  Calls the len of the items it reads.
+jlens-core::value::LazyItems::read_item  Calls a source's read_item.
+jlens-core::value::Object::read_field  Calls a source's read_field.
+jlens-core::value::Visits::room  Calls the room of the poll it holds.
+
+# jlens-lsp
+jlens-lsp::server::Server::hover  Calls the schema service's hover.
+jlens-lsp::server::Server::signature_help  Calls the schema service's signature_help.
+
+# jlens-regress
+jlens-regress::*  Upstream's code, ported one commit at a time (ADR 0009, 0020): its recursions are upstream's, over patterns its parser caps at MAX_NESTING_DEPTH, and most cycles found are false (the trait methods of its input types).
+
+# jlens-schema
+jlens-schema::service::declared_values::collect  Stops at a depth of 32.
+jlens-schema::shape::summary::parts  Stops at a depth of 8.
+jlens-schema::typing::Ty::elements::push  Enters at most 32 arrays.
+jlens-schema::typing::Ty::may_hold_empty_arrays::inside  Enters at most 32 arrays.
+
+# jlens-wasm
+jlens-wasm::convert::convert_spans  Walks JSON that serde_json has just built from a syntax tree or a language-service result, which the parser caps at 1,000 levels.
+jlens-wasm::convert::timestamp  Evaluates a jlens_core::Expression, not the package's Expression.

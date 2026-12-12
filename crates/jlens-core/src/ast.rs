@@ -632,12 +632,13 @@ impl Node {
     /// Visits this node and all its descendants in pre-order (children in source order).
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
         f(self);
-        self.for_each_child(|c| c.walk(f));
+        // The parser caps nesting at 1,000 levels, more than a small thread's stack may hold.
+        self.for_each_child(|c| crate::stack::grow(|| c.walk(f)));
     }
 
     pub(crate) fn walk_mut(&mut self, f: &mut impl FnMut(&mut Node)) {
         f(self);
-        self.for_each_child_mut(&mut |c| c.walk_mut(f));
+        self.for_each_child_mut(&mut |c| crate::stack::grow(|| c.walk_mut(f)));
     }
 
     /// Calls `f` for each direct child, including predicates, group-by pairs and sort keys.

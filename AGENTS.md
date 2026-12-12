@@ -29,6 +29,7 @@ cargo clippy --workspace --all-targets            # CI sets RUSTFLAGS=-D warning
 cargo test --workspace                            # unit, snapshot, guide and property tests, conformance baseline
 cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt   # and --doc, after touching jlens-regress's UTF-16 searches, which jlens does not build
 cargo xtask gen-docs --check                      # after changing the function catalog or error messages
+cargo xtask stack-check                           # after adding or changing a recursion (--explain shows a cycle's calls)
 cargo xtask doc-check                             # after touching docs/ or behaviour the book shows
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps   # after touching doc comments
 cargo clippy -p jlens-wasm --target wasm32-unknown-unknown
@@ -66,7 +67,13 @@ cargo xtask java                                  # after touching jlens-java, j
   - Never match on messages in code or tests; match on codes.
 - **Never panic or overflow the stack on user input.**
   - Recursive code over syntax trees or values goes through `jlens_core::stack::{grow,
-    exhausted}`.
+    exhausted}`. `cargo xtask stack-check` (CI) fails on a cycle of calls in `crates/` that no
+    function of it guards (calling `grow`, `exhausted` or `above`, or a helper such as
+    `value::nest`), unless `xtask/stack-check.txt` lists it with why it is bounded or false. It
+    matches calls by name and by the types it can tell, so it does not see calls through
+    closures or function pointers held in values, trait objects it cannot type, macros whose
+    arguments are not expressions, a standard-library method name (`len`, `clone`) on a value
+    of unknown type, derived impls (`Drop`, `Debug`, `Serialize`) or test code: review those.
   - The parser caps nesting at 1,000 levels.
   - New features need cases in the property tests (`crates/*/tests/robustness.rs`). Run them
     longer with `PROPTEST_CASES=100000`.

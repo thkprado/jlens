@@ -51,6 +51,9 @@ jobs:
         run: cargo test -p jlens-regress --features utf16 --doc
       - name: Generated docs are up to date
         run: cargo xtask gen-docs --check
+      - name: Recursion without the stack's guard
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask stack-check
       - name: Conformance report
         run: cargo xtask conformance
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

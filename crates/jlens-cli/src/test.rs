@@ -247,7 +247,8 @@ fn matches(actual: &jlens_core::Result<Option<Value>>, expected: &Expected) -> b
 /// JSON equality, with numbers compared by value (`1` and `1.0` are the same). The recursion is
 /// bounded by the depth of the expected value, which `serde_json` caps when parsing.
 fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
+    // An expected value is read from a file of tests, nested as deep as it is written.
+    jlens_core::stack::grow(|| match (a, b) {
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y))
@@ -256,7 +257,7 @@ fn same(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
         }
         _ => a == b,
-    }
+    })
 }
 
 fn expected_text(expected: &Expected) -> String {

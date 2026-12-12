@@ -501,7 +501,7 @@ impl Expression {
                 if !keys.contains_key(name.as_str()) {
                     keys.insert(name.as_str().into(), PyString::intern(py, name).unbind());
                 }
-                add(py, read, keys);
+                jlens_core::stack::grow(|| add(py, read, keys));
             }
         }
         self.keys.get_or_init(py, || {

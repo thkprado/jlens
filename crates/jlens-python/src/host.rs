@@ -139,12 +139,16 @@ impl Host {
             None => {
                 let code = match value.getattr("code") {
                     Ok(code) => code.extract::<String>().ok(),
-                    Err(e) if !e.is_instance_of::<PyException>(py) => return self.keep(py, e),
+                    Err(e) if !e.is_instance_of::<PyException>(py) => {
+                        return jlens_core::stack::grow(|| self.keep(py, e));
+                    }
                     Err(_) => None,
                 };
                 let message = match value.str() {
                     Ok(message) => message.to_string(),
-                    Err(e) if !e.is_instance_of::<PyException>(py) => return self.keep(py, e),
+                    Err(e) if !e.is_instance_of::<PyException>(py) => {
+                        return jlens_core::stack::grow(|| self.keep(py, e));
+                    }
                     Err(_) => String::new(),
                 };
                 Error::new(code.unwrap_or_else(type_name)).with("message", message)

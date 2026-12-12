@@ -25,6 +25,7 @@ mod regress_version;
 mod release;
 mod scoop;
 mod site;
+mod stack_check;
 mod vscode;
 mod wasm;
 mod wasm_global;
@@ -51,6 +52,8 @@ commands:
                                     and V8 and report where they differ (needs Node.js 24+)
   regress-version                   check that jlens-regress's version is not on crates.io, or is
                                     there with the same contents (needs curl)
+  stack-check [--explain]           find cycles of calls in crates/ that no function guards with
+                                    jlens_core::stack, past those xtask/stack-check.txt lists
   fuzz-seed                         seed the corpora of the fuzz targets with the JSONata suite
   fuzz-replay <target> <path>...    run saved inputs (files, or directories of them) through a
                                     fuzz target, without libFuzzer, on any platform
@@ -112,6 +115,7 @@ fn main() -> Result<()> {
         Some("regex-corpus") => regex_corpus::run(&args[1..]),
         Some("regex-differential") => regex_differential::run(&args[1..]),
         Some("regress-version") => regress_version::run(),
+        Some("stack-check") => stack_check::run(args.iter().any(|a| a == "--explain")),
         Some("fuzz-seed") => fuzz::seed(),
         Some("fuzz-replay") => fuzz::replay(&args[1..]),
         Some("homebrew") => match args.get(1) {
