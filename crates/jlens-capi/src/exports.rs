@@ -56,6 +56,12 @@ export! {
     /// that keeps one, the calling thread included, which converts it if it has not (0 for an
     /// unknown or freed handle).
     jlens_document_memory(document: u64) -> u64 = crate::api::document_memory, crate::zero;
+    /// Sets the limit of the native memory the documents hold, in bytes (0 for none): their texts
+    /// and each thread's conversion, counted before they allocate; a document or a conversion
+    /// that would pass it fails with `U1001`. Replies 1.
+    jlens_documents_limit(limit: u64) -> u32 = crate::documents::set_limit, crate::zero;
+    /// The bytes the documents hold against their limit now: their texts and their conversions.
+    jlens_documents_held() -> u64 = crate::documents::held, crate::zero;
     /// The native memory the library's allocator holds now, in bytes.
     jlens_native_memory() -> u64 = crate::allocator::current, crate::zero;
     /// The most native memory the library's allocator has held since it was loaded, in bytes.

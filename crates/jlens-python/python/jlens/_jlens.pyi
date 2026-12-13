@@ -149,11 +149,16 @@ class Document:
     times) against it. It can be shared between threads."""
 
     def __new__(cls, value: Any) -> Self:
-        """Converts a Python value, with the rules of `Expression.evaluate`'s input."""
+        """Converts a Python value, with the rules of `Expression.evaluate`'s input. Raises a
+        `JlensError` with code `U1001` when its JSON would pass the documents' memory limit
+        (`set_documents_memory_limit`); each thread converts it the first time it evaluates
+        against it."""
 
     @staticmethod
     def from_json(text: str, read: Read | None = None) -> Document:
-        """Parses JSON text. Raises a `ValueError` when it is not valid JSON. With `read` (the
+        """Parses JSON text. Raises a `ValueError` when it is not valid JSON, and a `JlensError`
+        with code `U1001` when its text or its conversion would pass the documents' memory
+        limit (`set_documents_memory_limit`). With `read` (the
         `"input"` of `reads()` or of `union_reads()`), the fields it leaves out are skipped,
         checked as JSON syntax only, and the document serves the expressions it comes from as
         the whole one would."""
@@ -162,10 +167,9 @@ class Document:
         """The bytes the document holds in memory, outside Python's objects: its source (its
         JSON text, or the JSON a Python value was converted to), and its conversion on each
         thread that keeps one, this one included, which converts it first if it has not, as an
-        evaluation would. The first call counts what a conversion holds by walking this
-        thread's, in about a quarter of the time the conversion took; later calls read the
-        count. The bytes are those asked of the allocator, which rounds each allocation up, so
-        `native_memory()` grows by somewhat more."""
+        evaluation would. A conversion is counted as it is made. The bytes are those asked of
+        the allocator, which rounds each allocation up, so `native_memory()` grows by somewhat
+        more."""
 
 @final
 class Function:
@@ -185,6 +189,21 @@ class Function:
 def native_memory() -> tuple[int, int]:
     """The native memory the package holds, in bytes: what its allocator has committed now, and
     at most since the package was loaded. `jlens.native_memory()` names them."""
+
+def set_documents_memory_limit(limit: int | None) -> None:
+    """Limits the memory the documents hold in the process, together, in bytes: the source of
+    each (its JSON text, or the JSON a Python value converts to), and each thread's conversion of
+    each, counted before it allocates. `None` removes the limit; there is none until one is set.
+    A document that would pass it is not made, and an evaluation whose thread's conversion would
+    pass it fails: both raise a `JlensError` with code `U1001`, holding nothing, while the other
+    documents and evaluations go on. A source's bytes are given back when its document is gone,
+    and a conversion's when its thread drops it: at its next conversion of a document, or when
+    it ends. What is held stays held under a lower limit."""
+
+def documents_memory_held() -> int:
+    """The bytes the documents hold now against their limit: their sources and their
+    conversions, with the room conversions under way have set aside, 64 KiB each at most. They
+    are counted whether a limit is set or not."""
 
 def union_reads(reads: list[Reads] | tuple[Reads, ...]) -> Reads:
     """What any of several expressions reads: an input cut down to the union gives each of them

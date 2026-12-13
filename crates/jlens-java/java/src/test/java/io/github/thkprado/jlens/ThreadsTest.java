@@ -188,6 +188,15 @@ class ThreadsTest {
         stderr(NativeMemoryProbe.class, "--enable-native-access=ALL-UNNAMED");
     }
 
+    /**
+     * The documents' texts and conversions count against one limit for the process, in a JVM
+     * of its own (roadmap 0.40 #2).
+     */
+    @Test
+    void documentsCountAgainstOneLimit() throws Exception {
+        stderr(MemoryLimitProbe.class, "--enable-native-access=ALL-UNNAMED");
+    }
+
     private static String stderr(Class<?> probe, String... flags) throws IOException, InterruptedException {
         List<String> command = new ArrayList<>();
         command.add(ProcessHandle.current().info().command().orElseThrow());

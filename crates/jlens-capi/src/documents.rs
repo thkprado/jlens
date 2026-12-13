@@ -9,7 +9,13 @@
 //!
 //! What a document holds (`memory`) is its text and a conversion for each thread that keeps
 //! one. The conversions are the same on every thread, so a document keeps the size of one, which
-//! the first call that asks for it counts, and the number of threads that hold one.
+//! the conversion counted as it was made, and the number of threads that hold one.
+//!
+//! What the documents hold counts against one budget for the process (`BUDGET`, 0.40 #2): the
+//! text of each, counted before it is copied or taken, and each thread's conversion, counted by
+//! the conversion before it allocates. A document or a conversion that would pass the limit the
+//! host sets fails with `U1001` on the thread that makes it, as its text is given back or its
+//! conversion dropped; a conversion gives its bytes back when its thread drops it.
 //!
 //! An evaluation takes documents as variables too ([`crate::api::evaluate_document_with`]), in
 //! a buffer that lists them, its numbers little-endian:
@@ -24,16 +30,42 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
-use jlens_core::Document;
 use jlens_core::reads::Read;
+use jlens_core::{Charge, Document, Error, MemoryBudget, ParseError};
 
 use crate::handles::Table;
+
+/// The budget of the documents' memory, with no limit until the host sets one.
+pub(crate) static BUDGET: LazyLock<Arc<MemoryBudget>> =
+    LazyLock::new(|| Arc::new(MemoryBudget::new(usize::MAX)));
+
+/// Sets the limit of the documents' memory, in bytes; 0 removes it. What the documents hold
+/// already stays held.
+pub(crate) fn set_limit(limit: u64) -> u32 {
+    BUDGET.set_limit(match limit {
+        0 => usize::MAX,
+        limit => usize::try_from(limit).unwrap_or(usize::MAX),
+    });
+    1
+}
+
+/// The bytes the documents hold against the budget now: their texts and their conversions.
+pub(crate) fn held() -> u64 {
+    BUDGET.held() as u64
+}
+
+/// Counts against the budget the `bytes` of a document's text, about to be held.
+pub(crate) fn charge_text(bytes: usize) -> Result<Charge, Error> {
+    BUDGET.charge(bytes)
+}
 
 /// What a document is made of, which each thread converts.
 pub(crate) struct Text {
     text: String,
+    /// The text's bytes, counted against the budget.
+    _charge: Charge,
     /// The fields the conversion keeps; `None` keeps them all.
     read: Option<Read>,
     /// The bytes a conversion holds, counted the first time they are asked for.
@@ -43,20 +75,18 @@ pub(crate) struct Text {
 }
 
 impl Text {
-    pub(crate) fn new(text: String, read: Option<Read>) -> Self {
+    pub(crate) fn new(text: String, read: Option<Read>, charge: Charge) -> Self {
         Text {
             text,
+            _charge: charge,
             read,
             size: OnceLock::new(),
             threads: Arc::default(),
         }
     }
 
-    fn convert(&self) -> serde_json::Result<Document> {
-        match &self.read {
-            None => Document::parse(&self.text),
-            Some(read) => Document::parse_cut(&self.text, read),
-        }
+    fn convert(&self) -> Result<Document, ParseError> {
+        Document::parse_within(&self.text, self.read.as_ref(), &BUDGET)
     }
 }
 
@@ -98,7 +128,7 @@ thread_local! {
 
 /// Converts `text`, to fail on text that is not JSON, adds it to the documents and keeps the
 /// conversion for this thread; `None` when the table is full.
-pub(crate) fn insert(text: Text) -> serde_json::Result<Option<u64>> {
+pub(crate) fn insert(text: Text) -> Result<Option<u64>, ParseError> {
     let document = Rc::new(text.convert()?);
     // Counted before the text moves into the table; dropped, and uncounted, if it is full.
     let mut kept = Kept::new(0, document, &text);
@@ -129,10 +159,10 @@ pub(crate) fn converted(handle: u64) -> Result<Rc<Document>, NotNamed> {
     }
     // The text is held only while it converts.
     let text = DOCUMENTS.get(handle).ok_or(NotNamed::Unknown(handle))?;
-    let document = Rc::new(
-        text.convert()
-            .map_err(|e| NotNamed::NotJson(e.to_string()))?,
-    );
+    let document = Rc::new(text.convert().map_err(|e| match e {
+        ParseError::Json(e) => NotNamed::NotJson(e.to_string()),
+        ParseError::Limit(e) => NotNamed::Limit(e),
+    })?);
     let kept = Kept::new(handle, document.clone(), &text);
     drop(text);
     CONVERTED.with_borrow_mut(|cache| cache.push(kept));
@@ -140,13 +170,14 @@ pub(crate) fn converted(handle: u64) -> Result<Rc<Document>, NotNamed> {
 }
 
 /// The bytes the document of `handle` holds in memory: its text, and a conversion for each
-/// thread that keeps one, this one included, which converts it if it has not. The first call
-/// counts what a conversion holds, walking this thread's; the others read it. `None` for a
-/// handle that names no live document.
+/// thread that keeps one, this one included, which converts it if it has not. A conversion's
+/// size is what it counted as it was made. `None` for a handle that names no live document.
 pub(crate) fn memory(handle: u64) -> Option<usize> {
     let document = converted(handle).ok()?;
     let text = DOCUMENTS.get(handle)?;
-    let size = *text.size.get_or_init(|| document.memory_size());
+    let size = *text
+        .size
+        .get_or_init(|| document.charged().unwrap_or_else(|| document.memory_size()));
     let threads = text.threads.load(Ordering::Relaxed);
     Some(text.text.capacity() + size * threads)
 }
@@ -182,6 +213,8 @@ pub(crate) enum NotNamed {
     Unknown(u64),
     /// A document's text does not convert: it did when the document was made.
     NotJson(String),
+    /// This thread's conversion of a document would pass the documents' memory limit.
+    Limit(Error),
 }
 
 /// The documents an evaluation binds to variables, as `bytes` lists them (see the

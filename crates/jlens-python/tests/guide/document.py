@@ -16,3 +16,22 @@ held = document.memory_size()  # its source, and its conversion on each thread t
 memory = jlens.native_memory()  # what the package holds in all, now and at its peak
 assert memory.current >= held and memory.peak >= memory.current
 # ANCHOR_END: memory
+
+# ANCHOR: limit
+from jlens import JlensError
+
+# Once, at start-up: what the documents may hold together, below the container's limit.
+jlens.set_documents_memory_limit(2 << 30)
+
+try:
+    large = Document.from_json('{"items": [{"price": 10, "qty": 2}]}')
+    total = rules[1].evaluate_document(large)
+except JlensError as e:
+    if e.code != "U1001":
+        raise
+    # Past the limit, on this thread: nothing of it is held. Refuse the document, or retry it
+    # once others are gone.
+# ANCHOR_END: limit
+assert total is False
+# The limit is the process's: the other tests share it.
+jlens.set_documents_memory_limit(None)

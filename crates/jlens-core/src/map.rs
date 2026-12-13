@@ -272,6 +272,18 @@ impl<V> Map<V> {
         self.entries.reserve(additional);
     }
 
+    /// The fields the map has room for without growing.
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    /// Makes room for exactly `additional` more fields.
+    #[inline]
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        self.entries.reserve_exact(additional);
+    }
+
     /// The bytes the map allocates for its entries and its index, as asked of the allocator: not
     /// what its keys and values hold, nor the allocator's rounding.
     pub(crate) fn allocated(&self) -> usize {

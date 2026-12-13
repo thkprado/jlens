@@ -60,7 +60,7 @@ mod value;
 
 pub use annotation::Annotation;
 pub use ast::{Ast, Node, NodeKind, Span};
-pub use document::Document;
+pub use document::{Charge, Document, MemoryBudget, ParseError};
 pub use error::{Diagnostic, Error, Result, Severity};
 pub use functions::{Category, FunctionInfo, catalog as function_catalog};
 pub use host::{Callable, HostCall, HostFunction};

@@ -145,8 +145,7 @@ Building a `Document` converts the whole value at once, with the rules above, an
 A document holds memory outside Python's objects, which `sys.getsizeof` and `tracemalloc` do not
 see: its source (the JSON text, or the JSON a Python value was converted to) and its conversion
 on each thread that keeps one ([Threads](#threads)). `memory_size()` gives those bytes, as asked
-of the allocator, which rounds them up; the first call counts the conversion, walking this
-thread's in about a quarter of the time the conversion took, and later calls read the count.
+of the allocator, which rounds them up, the conversion counted as it was made.
 `jlens.native_memory()` gives what the package holds in all, now and at its peak: the memory its
 allocator, mimalloc, has committed, which costs the evaluations nothing to count. On Linux and
 macOS it grows an arena at a time, 64 MiB at first, as the [Java guide](java.md#measuring-it)
@@ -157,6 +156,26 @@ application that keeps many documents sizes a budget with them, as the same sect
 ```python
 {{#include ../../../crates/jlens-python/tests/guide/document.py:memory}}
 ```
+
+What the documents hold together can be limited for the process, with
+`jlens.set_documents_memory_limit(bytes)`: the source of each, and each thread's conversion of
+each, counted by the conversion before it allocates (the JSON a Python value converts to is
+counted once made). A document that would pass the limit is not made, and an evaluation whose
+thread's conversion would pass it fails: both raise a `JlensError` with the code `U1001` on the
+thread that asked, holding nothing of it, while the other documents and evaluations go on. A
+source's bytes are given back when its document is gone, a conversion's when its thread drops it
+(at its next conversion, or when it ends); `jlens.documents_memory_held()` says what they hold
+now. There is no limit until one is set.
+
+```python
+{{#include ../../../crates/jlens-python/tests/guide/document.py:limit}}
+```
+
+The limit complements an application's own budget, which knows a document's size before it
+reads it: it turns an underestimate into an exception where the process would have ended. The
+[Java guide](java.md#a-limit-on-the-documents) tells how to size it: a conversion took up to 4.2
+times its compact text whole and 1.8 times cut in an application's measure, one more for each
+further thread, and the allocator holds 10 to 18% beyond the count.
 
 ## Threads
 

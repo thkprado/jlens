@@ -2,13 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jlens_core::audit::AuditOptions;
 use jlens_core::input::{Sink, Source, Sources};
 use jlens_core::output::{Builder, Member};
 use jlens_core::reads::{Read, Reads};
-use jlens_core::{Bindings, CancelToken, Document, Error, Expression, HostFunction, Options};
+use jlens_core::{
+    Bindings, CancelToken, Document, Error, Expression, HostFunction, MemoryBudget, Options,
+    ParseError,
+};
 use proptest::prelude::*;
 use serde_json::json;
 
@@ -612,6 +616,60 @@ proptest! {
             prop_assert_eq!(x.to_json(), Document::new(&variable_x()).to_json());
             prop_assert_eq!(doc.memory_size() + part.memory_size(), held);
         }
+    }
+
+    /// A conversion counted against a budget (0.40 #2), parsed or converted from JSON, whole or
+    /// cut, either fits its limit, counting what the document holds and giving it back when
+    /// dropped, or is refused with `U1001`, holding nothing.
+    #[test]
+    fn a_conversion_fits_its_budget_or_holds_nothing(
+        // An array of up to 40 values, so that it grows past its first room.
+        json in prop_oneof![
+            json_value(),
+            prop::collection::vec(json_value(), 0..40).prop_map(serde_json::Value::Array),
+        ],
+        share in 0.0f64..1.2,
+        cut in any::<bool>(),
+    ) {
+        let text = serde_json::to_string(&json).unwrap();
+        let read: Read = serde_json::from_str(r#"{"a": {"b": true}, "items": true, "s": true}"#)
+            .unwrap();
+        let read = cut.then_some(&read);
+        let unlimited = Arc::new(MemoryBudget::new(usize::MAX));
+        let whole = Document::parse_within(&text, read, &unlimited).unwrap();
+        let size = whole.memory_size();
+        prop_assert_eq!(whole.charged(), Some(size));
+        drop(whole);
+        prop_assert_eq!(unlimited.held(), 0);
+
+        let limit = (size as f64 * share) as usize;
+        let budget = Arc::new(MemoryBudget::new(limit));
+        match Document::parse_within(&text, read, &budget) {
+            Ok(document) => {
+                prop_assert!(size <= limit);
+                prop_assert_eq!(budget.held(), size);
+                drop(document);
+            }
+            Err(ParseError::Limit(error)) => {
+                prop_assert!(size > limit);
+                prop_assert_eq!(error.code(), "U1001");
+            }
+            Err(ParseError::Json(error)) => prop_assert!(false, "{error}"),
+        }
+        prop_assert_eq!(budget.held(), 0);
+
+        let converted = Document::new(&json).memory_size();
+        match Document::new_within(&json, &budget) {
+            Ok(document) => {
+                prop_assert!(converted <= limit);
+                prop_assert_eq!(document.charged(), Some(converted));
+            }
+            Err(error) => {
+                prop_assert!(converted > limit);
+                prop_assert_eq!(error.code(), "U1001");
+            }
+        }
+        prop_assert_eq!(budget.held(), 0);
     }
 
     /// A result written with a [`Builder`] (ADR 0017) is the one `evaluate` returns, and fails

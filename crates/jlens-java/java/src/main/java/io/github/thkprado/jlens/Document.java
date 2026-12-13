@@ -31,6 +31,11 @@ import java.util.Map;
  * at its next call into jlens; a thread that never calls jlens again keeps it until it exits.
  * {@link #memorySize()} says how much it holds, and {@link NativeMemory} how much the library
  * holds in all.
+ *
+ * <p>What the documents hold can be limited for the process ({@link #setMemoryLimit(long)}): their
+ * texts, and each thread's conversion, counted before they allocate. A document or a conversion
+ * that would pass the limit fails with {@code U1001} on the thread that makes it, holding
+ * nothing, while the others go on.
  */
 public final class Document implements AutoCloseable {
     private static final VarHandle I32 =
@@ -60,7 +65,8 @@ public final class Document implements AutoCloseable {
      *
      * @param text the JSON text
      * @return the document
-     * @throws JlensException when the text is not JSON ({@code U2001})
+     * @throws JlensException when the text is not JSON ({@code U2001}), or when the document
+     *     would pass the documents' memory limit ({@code U1001})
      */
     public static Document fromJson(String text) {
         return fromJson(text, null);
@@ -72,7 +78,8 @@ public final class Document implements AutoCloseable {
      * @param text the JSON text
      * @param read the fields to keep, {@code null} for all
      * @return the document
-     * @throws JlensException when the text is not JSON ({@code U2001})
+     * @throws JlensException when the text is not JSON ({@code U2001}), or when the document
+     *     would pass the documents' memory limit ({@code U1001})
      */
     public static Document fromJson(String text, Read read) {
         return fromJson(Native.utf8(text), read);
@@ -83,7 +90,8 @@ public final class Document implements AutoCloseable {
      *
      * @param text the JSON text, in UTF-8
      * @return the document
-     * @throws JlensException when the text is not JSON or not UTF-8 ({@code U2001})
+     * @throws JlensException when the text is not JSON or not UTF-8 ({@code U2001}), or when
+     *     the document would pass the documents' memory limit ({@code U1001})
      */
     public static Document fromJson(byte[] text) {
         return fromJson(text, null);
@@ -95,7 +103,8 @@ public final class Document implements AutoCloseable {
      * @param text the JSON text, in UTF-8
      * @param read the fields to keep, {@code null} for all
      * @return the document
-     * @throws JlensException when the text is not JSON or not UTF-8 ({@code U2001})
+     * @throws JlensException when the text is not JSON or not UTF-8 ({@code U2001}), or when
+     *     the document would pass the documents' memory limit ({@code U1001})
      */
     public static Document fromJson(byte[] text, Read read) {
         long readBuffer = read == null ? 0 : Native.buffer(read.toJson());
@@ -105,6 +114,43 @@ public final class Document implements AutoCloseable {
         } finally {
             if (readBuffer != 0) Native.free(readBuffer);
         }
+    }
+
+    /**
+     * Limits the native memory the documents hold in the process, together: the text of each,
+     * counted before it is copied into native memory, and each OS thread's conversion of each,
+     * counted by the conversion before it allocates. A document that would pass the limit is
+     * not made ({@link #fromJson(String)} throws a {@link JlensException} with the code {@code
+     * U1001}); an evaluation whose thread's conversion would pass it throws the same, and the
+     * thread converts the document again at its next evaluation. Nothing of what failed stays
+     * held, and the other documents and evaluations go on. A conversion's bytes are given back
+     * when its thread drops it, after the document is closed, and the text's when the document
+     * is closed.
+     *
+     * <p>There is no limit until one is set. It does not replace the application's own
+     * admission of documents, which knows their sizes before they are read: it turns an
+     * underestimate of what they convert to into an exception instead of the end of the
+     * process. The bytes are those jlens asks of its allocator, as {@link #memorySize()}
+     * counts them; the allocator holds somewhat more ({@link NativeMemory}).
+     *
+     * @param bytes the limit, in bytes; 0 removes it
+     * @throws IllegalArgumentException when {@code bytes} is negative
+     */
+    public static void setMemoryLimit(long bytes) {
+        if (bytes < 0) throw new IllegalArgumentException("jlens: a negative memory limit");
+        Native.documentsLimit(bytes);
+    }
+
+    /**
+     * The bytes the documents hold now, as their limit counts them ({@link
+     * #setMemoryLimit(long)}): their texts and their conversions, with the room conversions
+     * under way have set aside, 64 KiB each at most. They are counted whether a limit is set or
+     * not.
+     *
+     * @return the bytes held
+     */
+    public static long memoryHeld() {
+        return Native.documentsHeld();
     }
 
     /**
@@ -137,10 +183,9 @@ public final class Document implements AutoCloseable {
 
     /**
      * The bytes the document holds in native memory: its text, and its conversion on each OS
-     * thread that keeps one. The conversion is the same on every thread. The first call counts
-     * it, walking the calling thread's conversion, which takes about a quarter of the time the
-     * conversion did, and converts the document on this thread first if it has not been, as an
-     * evaluation would; later calls only read the count.
+     * thread that keeps one. The conversion is the same on every thread, and counted as it was
+     * made; this call converts the document on this thread first if it has not been, as an
+     * evaluation would.
      *
      * <p>The bytes are those jlens asks its allocator for, which rounds each allocation up and
      * keeps freed memory for reuse, so {@link NativeMemory} grows by somewhat more.

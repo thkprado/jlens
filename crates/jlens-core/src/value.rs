@@ -17,6 +17,7 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::ast::{LambdaDef, Span, TransformDef};
+use crate::document::Counting;
 use crate::error::{Error, Result};
 use crate::eval::Env;
 use crate::functions::Native;
@@ -33,8 +34,14 @@ pub(crate) type Map<'a> = crate::map::Map<Value<'a>>;
 
 /// The keys met while converting one document, so that objects with the same keys (the items
 /// of an array, typically) share them instead of allocating each.
+///
+/// A conversion counted against a [`MemoryBudget`](crate::MemoryBudget) counts here what it
+/// allocates, as the table goes with it through the conversion.
 #[derive(Default)]
-pub(crate) struct Keys(HashSet<Rc<str>, foldhash::fast::RandomState>);
+pub(crate) struct Keys {
+    table: HashSet<Rc<str>, foldhash::fast::RandomState>,
+    counting: Option<Counting>,
+}
 
 impl Keys {
     /// Past this many distinct keys, new keys are allocated without being remembered: a
@@ -42,22 +49,73 @@ impl Keys {
     /// the table.
     const CAPACITY: usize = 1024;
 
+    /// The table of a conversion counted by `counting`.
+    pub(crate) fn counted(counting: Counting) -> Self {
+        Keys {
+            table: HashSet::default(),
+            counting: Some(counting),
+        }
+    }
+
+    /// The key `key`, shared, not counted: a counted conversion takes
+    /// [`get_counted`](Keys::get_counted).
     pub(crate) fn get(&mut self, key: &str) -> Rc<str> {
-        if let Some(shared) = self.0.get(key) {
+        if let Some(shared) = self.table.get(key) {
             return shared.clone();
         }
         let key: Rc<str> = key.into();
-        if self.0.len() < Self::CAPACITY {
-            self.0.insert(key.clone());
+        if self.table.len() < Self::CAPACITY {
+            self.table.insert(key.clone());
         }
         key
+    }
+
+    /// The key `key`, shared, or `None` when a new one would pass the conversion's limit, which
+    /// then allocates nothing: a key the table has costs no count.
+    #[inline]
+    pub(crate) fn get_counted(&mut self, key: &str) -> Option<Rc<str>> {
+        if let Some(shared) = self.table.get(key) {
+            return Some(shared.clone());
+        }
+        if !self.count(held_by_rc(key.len())) {
+            return None;
+        }
+        let key: Rc<str> = key.into();
+        if self.table.len() < Self::CAPACITY {
+            self.table.insert(key.clone());
+        }
+        Some(key)
+    }
+
+    /// Counts `bytes` the conversion is about to allocate: `false` when they would pass its
+    /// limit. Always `true` for a conversion not counted.
+    #[inline]
+    pub(crate) fn count(&mut self, bytes: usize) -> bool {
+        match &mut self.counting {
+            None => true,
+            Some(counting) => counting.count(bytes),
+        }
+    }
+
+    /// Counts what `allocated` says was allocated, for a conversion that is counted only: it is
+    /// not called for one that is not.
+    #[inline]
+    pub(crate) fn count_after(&mut self, allocated: impl FnOnce() -> usize) {
+        if let Some(counting) = &mut self.counting {
+            counting.count(allocated());
+        }
+    }
+
+    /// What counted the conversion, taken out.
+    pub(crate) fn take_counting(&mut self) -> Option<Counting> {
+        self.counting.take()
     }
 
     /// Makes room for at least the keys of an object of `fields` fields, read whole, so that
     /// the table does not grow one rehash at a time while the first object is read.
     pub(crate) fn reserve(&mut self, fields: usize) {
         let fields = fields.min(Self::CAPACITY);
-        self.0.reserve(fields.saturating_sub(self.0.len()));
+        self.table.reserve(fields.saturating_sub(self.table.len()));
     }
 }
 
@@ -1403,28 +1461,71 @@ impl<'a> Value<'a> {
 
     /// Converts input JSON into a value.
     pub fn from_json(json: &JsonValue) -> Value<'a> {
-        Value::from_json_with(json, &mut Keys::default(), 0)
+        Value::from_json_with::<false>(json, &mut Keys::default(), 0)
+    }
+
+    /// [`Value::from_json`] counted by the conversion of `keys`: once it is refused, what is
+    /// left converts to `null`, allocating nothing.
+    pub(crate) fn from_json_counted(json: &JsonValue, keys: &mut Keys) -> Value<'a> {
+        Value::from_json_with::<true>(json, keys, 0)
     }
 
     /// [`Value::from_json`] for JSON nested in `depth` arrays and objects.
-    fn from_json_with(json: &JsonValue, keys: &mut Keys, depth: usize) -> Value<'a> {
+    /// Counted against the budget of `keys` when `COUNTED`, which a conversion that is not is
+    /// compiled without.
+    fn from_json_with<const COUNTED: bool>(
+        json: &JsonValue,
+        keys: &mut Keys,
+        depth: usize,
+    ) -> Value<'a> {
+        let count = |keys: &mut Keys, bytes: usize| !COUNTED || keys.count(bytes);
         match json {
             JsonValue::Null => Value::Null,
             JsonValue::Bool(b) => Value::Bool(*b),
             JsonValue::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
-            JsonValue::String(s) => Value::string(s.as_str()),
-            JsonValue::Array(items) => Value::array(
-                items
-                    .iter()
-                    .map(|v| nest(depth + 1, || Value::from_json_with(v, keys, depth + 1)))
-                    .collect(),
-                0,
-            ),
+            // A conversion counted against a budget converts nothing more once it is refused.
+            JsonValue::String(s) => match count(keys, held_by_rc(s.len())) {
+                true => Value::string(s.as_str()),
+                false => Value::Null,
+            },
+            JsonValue::Array(items) => {
+                if !count(keys, ARRAY_HELD + items.len() * size_of::<Value<'_>>()) {
+                    return Value::Null;
+                }
+                Value::array(
+                    items
+                        .iter()
+                        .map(|v| {
+                            nest(depth + 1, || {
+                                Value::from_json_with::<COUNTED>(v, keys, depth + 1)
+                            })
+                        })
+                        .collect(),
+                    0,
+                )
+            }
             JsonValue::Object(map) => {
+                let entries = map.len() * size_of::<(Rc<str>, Value<'_>)>();
+                if !count(keys, OBJECT_HELD + entries) {
+                    return Value::Null;
+                }
                 let mut out = Map::with_capacity(map.len());
                 for (k, v) in map {
-                    let v = nest(depth + 1, || Value::from_json_with(v, keys, depth + 1));
-                    out.insert(keys.get(k), v);
+                    let v = nest(depth + 1, || {
+                        Value::from_json_with::<COUNTED>(v, keys, depth + 1)
+                    });
+                    let key = match COUNTED {
+                        true => match keys.get_counted(k) {
+                            Some(key) => key,
+                            None => return Value::Null,
+                        },
+                        false => keys.get(k),
+                    };
+                    out.insert(key, v);
+                }
+                // The index of a large object, counted once built.
+                if COUNTED {
+                    keys.count_after(|| out.allocated() - entries);
                 }
                 Value::object(out)
             }
@@ -1446,7 +1547,7 @@ impl<'a> Value<'a> {
         depth: usize,
     ) -> Value<'a> {
         let Needed::Fields(fields) = read else {
-            return Value::from_json_with(json, keys, depth);
+            return Value::from_json_with::<false>(json, keys, depth);
         };
         match json {
             JsonValue::Object(map) => {
@@ -1472,7 +1573,7 @@ impl<'a> Value<'a> {
                     .collect(),
                 0,
             ),
-            scalar => Value::from_json_with(scalar, keys, depth),
+            scalar => Value::from_json_with::<false>(scalar, keys, depth),
         }
     }
 
@@ -2247,6 +2348,17 @@ pub(crate) fn nest<R>(depth: usize, step: impl FnOnce() -> R) -> R {
     }
 }
 
+/// The bytes of the allocation of an `Rc` of `bytes`: the counts first.
+pub(crate) const fn held_by_rc(bytes: usize) -> usize {
+    (2 * size_of::<usize>() + bytes).next_multiple_of(size_of::<usize>())
+}
+
+/// The bytes an array holds besides its items, as [`Value::memory_size`] counts them.
+pub(crate) const ARRAY_HELD: usize = held_by_rc(size_of::<Array<'static>>());
+
+/// The bytes an object holds besides its fields, as [`Value::memory_size`] counts them.
+pub(crate) const OBJECT_HELD: usize = held_by_rc(size_of::<Object<'static>>());
+
 impl Value<'_> {
     /// The bytes the value holds on the heap, as [`crate::Document::memory_size`] counts them.
     pub(crate) fn memory_size(&self) -> usize {
@@ -2259,9 +2371,8 @@ impl Value<'_> {
     /// allocations that hold it which counts as the walk's. An allocation behind an `Rc` counts
     /// for each of its holders a share, so that the shares of all its holders add up to it.
     fn hold(&self, share: f64, depth: usize, held: &mut f64) {
-        /// The bytes of the allocation of an `Rc` of `bytes`: the counts first.
         fn rc(bytes: usize) -> f64 {
-            (2 * size_of::<usize>() + bytes).next_multiple_of(size_of::<usize>()) as f64
+            held_by_rc(bytes) as f64
         }
         fn of<T: ?Sized>(share: f64, rc: &Rc<T>) -> f64 {
             share / Rc::strong_count(rc) as f64

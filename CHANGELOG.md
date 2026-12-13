@@ -13,15 +13,25 @@ All notable changes are recorded here. The format follows
   `memorySize()` in Java and WebAssembly, and `jlens_document_memory` in the C API give the
   bytes a document holds: in Rust and WebAssembly its values, and in the C API, Java and
   Python its text (or the JSON a Python value became) and its conversion on each thread that
-  keeps one. The first call walks the calling thread's conversion, about a quarter of the time
-  the conversion took, and the others read its count, so making and evaluating a document
-  cost nothing more. `NativeMemory.read()` in Java, `jlens.native_memory()` in Python and
+  keeps one, counted as the conversion was made (0.40 #2); in Rust and WebAssembly the call
+  walks the document. `NativeMemory.read()` in Java, `jlens.native_memory()` in Python and
   `jlens_native_memory` and `jlens_native_memory_peak` in the C API give the memory the
   library's allocator, mimalloc, has committed, now and at its peak, from counters it keeps
   when it asks the operating system for memory, the library's alone on every system (on
   Windows read by `mi_stats_get`, 0.40 #23); `nativeMemory()` in WebAssembly gives the size
   of the module's memory. The Java guide's *What a document costs* shows how to size a budget
   with them.
+- A limit on the native memory the documents hold together, in the C API, Java and Python
+  (0.40 #2): `Document.setMemoryLimit(bytes)` in Java, `jlens.set_documents_memory_limit` in
+  Python and `jlens_documents_limit` in the C API. Each document's text, and each thread's
+  conversion of it, are counted against it before they allocate, and a document or a
+  conversion that would pass it fails with `U1001` on the thread that asked, holding nothing,
+  where the process would have ended; the other documents and evaluations go on.
+  `Document.memoryHeld()`, `jlens.documents_memory_held()` and `jlens_documents_held` give what
+  the documents hold against it. No limit until one is set. In Rust, `MemoryBudget`, shared by
+  threads, `Document::parse_within` and `Document::new_within`, which count a conversion against
+  it, `Document::charged`, and `ParseError`. The Java guide's *A limit on the documents* tells
+  how to size it.
 - An override takes an application's own keywords, whose names begin with `x-` but not with
   `x-jlens-` (`x-acme-id`): each replaces the keyword of the same name at its path, kept in
   `Shape::extensions` as a loaded schema keeps it, so the schema written carries it

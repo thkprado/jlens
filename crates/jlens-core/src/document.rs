@@ -8,10 +8,16 @@ use std::rc::Rc;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as JsonValue;
 
+mod budget;
 mod serialize;
 
+pub(crate) use budget::Counting;
+pub use budget::{Charge, MemoryBudget, ParseError};
+
+use std::sync::Arc;
+
 use crate::reads::Read;
-use crate::value::{Keys, MAX_NESTING, Map, Value, nest};
+use crate::value::{ARRAY_HELD, Keys, MAX_NESTING, Map, OBJECT_HELD, Value, held_by_rc, nest};
 
 /// A JSON document in jlens's internal representation.
 ///
@@ -40,6 +46,8 @@ use crate::value::{Keys, MAX_NESTING, Map, Value, nest};
 /// A `Document` is not `Send`. Convert it on the thread that evaluates against it.
 pub struct Document {
     value: Value<'static>,
+    /// What the conversion counted against a budget, given back when the document is dropped.
+    charge: Option<Charge>,
 }
 
 impl Document {
@@ -62,25 +70,19 @@ impl Document {
     /// assert_eq!(result.unwrap(), Some(serde_json::json!(0.8)));
     /// ```
     pub fn undefined() -> Self {
-        Document {
-            value: Value::Undefined,
-        }
+        Document::of(Value::Undefined)
     }
 
     /// Converts a `serde_json` value.
     pub fn new(json: &JsonValue) -> Self {
-        Document {
-            value: Value::from_json(json),
-        }
+        Document::of(Value::from_json(json))
     }
 
     /// Parses JSON text straight into the internal representation. This is faster than parsing
     /// into a `serde_json::Value` and converting it. Arrays and objects may nest 1,000 levels
     /// deep, as in a value converted to JSON; `serde_json` alone stops at 128.
     pub fn parse(text: &str) -> serde_json::Result<Self> {
-        Ok(Document {
-            value: parse_value(text, &mut Keys::default())?,
-        })
+        Ok(Document::of(parse_value(text, &mut Keys::default())?))
     }
 
     /// Parses JSON text cut by `read`, skipping the fields it leaves out, as
@@ -110,12 +112,71 @@ impl Document {
     ///
     /// [`Reads::input`]: crate::reads::Reads::input
     pub fn parse_cut(text: &str, read: &Read) -> serde_json::Result<Self> {
-        let mut keys = Keys::default();
-        let mut deserializer = serde_json::Deserializer::from_str(text);
-        deserializer.disable_recursion_limit();
-        let value = CutSeed(&mut keys, read, 0, PhantomData).deserialize(&mut deserializer)?;
-        deserializer.end()?;
-        Ok(Document { value })
+        Ok(Document::of(parse_cut_value(
+            text,
+            read,
+            &mut Keys::default(),
+        )?))
+    }
+
+    /// Parses JSON text as [`parse`](Document::parse) does, or cut by `read` as
+    /// [`parse_cut`](Document::parse_cut) does, counting what the document allocates against
+    /// `budget` before allocating it: when it would pass the budget's limit, the parse stops
+    /// with a [`ParseError::Limit`], a `U1001` error, having given back what it counted and
+    /// freed what it allocated. The document gives its bytes back when it is dropped.
+    ///
+    /// What it counts is what [`memory_size`](Document::memory_size) says it holds, but for a
+    /// key repeated in an object, whose value replaced counts too; the index of an object of
+    /// more than eight fields is counted once the object is read.
+    pub fn parse_within(
+        text: &str,
+        read: Option<&Read>,
+        budget: &Arc<MemoryBudget>,
+    ) -> Result<Self, ParseError> {
+        let mut keys = Keys::counted(Counting::new(budget));
+        let parsed = match read {
+            None => parse_seed(text, ValueSeed::<true>(&mut keys, 0, PhantomData)),
+            Some(read) => parse_seed(text, CutSeed::<true>(&mut keys, read, 0, PhantomData)),
+        };
+        let counting = keys.take_counting();
+        match (parsed, counting) {
+            (Ok(value), Some(counting)) => match counting.finish() {
+                Ok(charge) => Ok(Document {
+                    value,
+                    charge: Some(charge),
+                }),
+                Err(error) => Err(ParseError::Limit(error)),
+            },
+            (Err(error), Some(counting)) if counting.refused() => match counting.finish() {
+                Err(error) => Err(ParseError::Limit(error)),
+                Ok(_) => Err(ParseError::Json(error)),
+            },
+            (Err(error), _) => Err(ParseError::Json(error)),
+            (Ok(value), None) => Ok(Document::of(value)),
+        }
+    }
+
+    /// Converts a `serde_json` value as [`new`](Document::new) does, counting what the
+    /// document allocates against `budget` before allocating it, as
+    /// [`parse_within`](Document::parse_within) does: when it would pass the budget's limit,
+    /// the conversion fails with `U1001`, having given back what it counted and freed what it
+    /// allocated.
+    pub fn new_within(json: &JsonValue, budget: &Arc<MemoryBudget>) -> crate::Result<Self> {
+        let mut keys = Keys::counted(Counting::new(budget));
+        let value = Value::from_json_counted(json, &mut keys);
+        let Some(counting) = keys.take_counting() else {
+            return Ok(Document::of(value));
+        };
+        if counting.refused() {
+            // Freed before the budget is given back.
+            drop(value);
+            return Err(counting.finish().err().unwrap_or_else(|| budget.refusal()));
+        }
+        let charge = counting.finish()?;
+        Ok(Document {
+            value,
+            charge: Some(charge),
+        })
     }
 
     /// Serializes a Rust value straight into the internal representation, without a
@@ -148,9 +209,11 @@ impl Document {
     /// assert_eq!(result.unwrap(), Some(serde_json::json!("book")));
     /// ```
     pub fn from_serialize<T: ?Sized + serde::Serialize>(value: &T) -> serde_json::Result<Self> {
-        Ok(Document {
-            value: serialize::to_value(value, &mut Keys::default(), 0)?,
-        })
+        Ok(Document::of(serialize::to_value(
+            value,
+            &mut Keys::default(),
+            0,
+        )?))
     }
 
     /// The part of the document that a JSON Pointer ([RFC 6901]) names, or `None`, with the
@@ -163,9 +226,7 @@ impl Document {
     /// [RFC 6901]: https://www.rfc-editor.org/rfc/rfc6901
     pub fn pointer(&self, pointer: &str) -> Option<Document> {
         if pointer.is_empty() {
-            return Some(Document {
-                value: self.value.clone(),
-            });
+            return Some(Document::of(self.value.clone()));
         }
         let rest = pointer.strip_prefix('/')?;
         let mut value = self.value.clone();
@@ -180,7 +241,7 @@ impl Document {
                 _ => return None,
             };
         }
-        Some(Document { value })
+        Some(Document::of(value))
     }
 
     /// The bytes the document holds on the heap: its arrays, objects, keys and strings, as
@@ -207,6 +268,20 @@ impl Document {
     /// The document as JSON.
     pub fn to_json(&self) -> JsonValue {
         self.value.to_json().unwrap_or(JsonValue::Null)
+    }
+
+    /// The bytes the document's conversion counted against a budget, which it gives back when it
+    /// is dropped: `None` for a document not converted against one, or a part of one that
+    /// [`pointer`](Document::pointer) gave.
+    pub fn charged(&self) -> Option<usize> {
+        self.charge.as_ref().map(Charge::bytes)
+    }
+
+    fn of(value: Value<'static>) -> Self {
+        Document {
+            value,
+            charge: None,
+        }
     }
 
     pub(crate) fn value(&self) -> &Value<'static> {
@@ -248,15 +323,111 @@ pub(crate) fn parse_value_at<'a>(
 ) -> serde_json::Result<Value<'a>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     deserializer.disable_recursion_limit();
-    let value = ValueSeed(keys, depth, PhantomData).deserialize(&mut deserializer)?;
+    let value = ValueSeed::<false>(keys, depth, PhantomData).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
 }
 
-/// Deserializes a value, sharing the keys of its objects through one table.
-struct ValueSeed<'k, 'a>(&'k mut Keys, usize, PhantomData<Value<'a>>);
+/// Parses JSON text cut by `read`, sharing the keys of its objects through `keys`.
+fn parse_cut_value<'a>(text: &str, read: &Read, keys: &mut Keys) -> serde_json::Result<Value<'a>> {
+    parse_seed(text, CutSeed::<false>(keys, read, 0, PhantomData))
+}
 
-impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'_, 'a> {
+/// Parses JSON text with `seed`.
+fn parse_seed<'a>(
+    text: &str,
+    seed: impl for<'de> DeserializeSeed<'de, Value = Value<'a>>,
+) -> serde_json::Result<Value<'a>> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    deserializer.disable_recursion_limit();
+    let value = seed.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+// The seeds below take `COUNTED`, whether the conversion counts what it allocates against a
+// budget: a parse that does not is compiled without the counts, at its former speed.
+
+/// Counts `bytes` about to be allocated, if the conversion is counted: the error of a refusal
+/// when they would pass its limit.
+#[inline]
+fn counted<const COUNTED: bool, E: serde::de::Error>(
+    keys: &mut Keys,
+    bytes: impl FnOnce() -> usize,
+) -> Result<(), E> {
+    match !COUNTED || keys.count(bytes()) {
+        true => Ok(()),
+        false => Err(refused()),
+    }
+}
+
+/// The shared key `key`, counted if the conversion is.
+#[inline]
+fn key<const COUNTED: bool, E: serde::de::Error>(keys: &mut Keys, key: &str) -> Result<Rc<str>, E> {
+    match COUNTED {
+        true => keys.get_counted(key).ok_or_else(refused),
+        false => Ok(keys.get(key)),
+    }
+}
+
+/// The error that stops a conversion refused; the caller reports the budget's.
+#[cold]
+fn refused<E: serde::de::Error>() -> E {
+    E::custom("the documents' memory limit was reached")
+}
+
+/// Pushes `item` on `items`, counting the room the array grows by first, if the conversion is
+/// counted: it grows as a `Vec` does on its own, doubling from four.
+#[inline]
+fn push<'a, const COUNTED: bool, E: serde::de::Error>(
+    keys: &mut Keys,
+    items: &mut Vec<Value<'a>>,
+    item: Value<'a>,
+) -> Result<(), E> {
+    if COUNTED && items.len() == items.capacity() {
+        let more = items.capacity().max(4);
+        counted::<COUNTED, E>(keys, || more * size_of::<Value<'_>>())?;
+        items.reserve_exact(more);
+    }
+    items.push(item);
+    Ok(())
+}
+
+/// The bytes of the entries of an object of `fields` fields.
+const fn entries(fields: usize) -> usize {
+    fields * size_of::<(Rc<str>, Value<'static>)>()
+}
+
+/// Inserts a field in `map`, counting the room it grows by first, as [`push`] does.
+#[inline]
+fn insert<'a, const COUNTED: bool, E: serde::de::Error>(
+    keys: &mut Keys,
+    map: &mut Map<'a>,
+    key: Rc<str>,
+    value: Value<'a>,
+) -> Result<(), E> {
+    if COUNTED && map.len() == map.capacity() {
+        let more = map.capacity().max(4);
+        counted::<COUNTED, E>(keys, || entries(more))?;
+        map.reserve_exact(more);
+    }
+    map.insert(key, value);
+    Ok(())
+}
+
+/// The value of an object read into `map`, counting its index, which it allocates on its own
+/// past eight fields, once it is read.
+fn object<'a, const COUNTED: bool>(keys: &mut Keys, map: Map<'a>) -> Value<'a> {
+    if COUNTED {
+        keys.count_after(|| map.allocated() - entries(map.capacity()));
+    }
+    Value::object(map)
+}
+
+/// Deserializes a value, sharing the keys of its objects through one table.
+struct ValueSeed<'k, 'a, const COUNTED: bool>(&'k mut Keys, usize, PhantomData<Value<'a>>);
+
+impl<'de, 'a, const COUNTED: bool> DeserializeSeed<'de> for ValueSeed<'_, 'a, COUNTED> {
     type Value = Value<'a>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value<'a>, D::Error> {
@@ -264,7 +435,7 @@ impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'_, 'a> {
     }
 }
 
-impl<'de, 'a> Visitor<'de> for ValueSeed<'_, 'a> {
+impl<'de, 'a, const COUNTED: bool> Visitor<'de> for ValueSeed<'_, 'a, COUNTED> {
     type Value = Value<'a>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -287,7 +458,8 @@ impl<'de, 'a> Visitor<'de> for ValueSeed<'_, 'a> {
         Ok(Value::Number(n))
     }
 
-    fn visit_str<E>(self, s: &str) -> Result<Value<'a>, E> {
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Value<'a>, E> {
+        counted::<COUNTED, E>(self.0, || held_by_rc(s.len()))?;
         Ok(Value::string(s))
     }
 
@@ -301,40 +473,54 @@ impl<'de, 'a> Visitor<'de> for ValueSeed<'_, 'a> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value<'a>, A::Error> {
         let depth = deeper(self.1)?;
-        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(item) = seq.next_element_seed(ValueSeed(&mut *self.0, depth, PhantomData))? {
-            items.push(item);
+        let hint = seq.size_hint().unwrap_or(0);
+        counted::<COUNTED, A::Error>(self.0, || ARRAY_HELD + hint * size_of::<Value<'_>>())?;
+        let mut items = Vec::with_capacity(hint);
+        while let Some(item) =
+            seq.next_element_seed(ValueSeed::<COUNTED>(&mut *self.0, depth, PhantomData))?
+        {
+            push::<COUNTED, A::Error>(self.0, &mut items, item)?;
         }
         Ok(Value::array(items, 0))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value<'a>, A::Error> {
         let depth = deeper(self.1)?;
-        let mut map = Map::with_capacity(access.size_hint().unwrap_or(0));
+        let hint = access.size_hint().unwrap_or(0);
+        counted::<COUNTED, A::Error>(self.0, || OBJECT_HELD + entries(hint))?;
+        let mut map = Map::with_capacity(hint);
         // A repeated key keeps its first position and takes the last value, as in `JSON.parse`.
-        while let Some(key) = access.next_key_seed(KeySeed(self.0))? {
-            let value = access.next_value_seed(ValueSeed(&mut *self.0, depth, PhantomData))?;
-            map.insert(key, value);
+        while let Some(key) = access.next_key_seed(KeySeed::<COUNTED>(self.0))? {
+            let value =
+                access.next_value_seed(ValueSeed::<COUNTED>(&mut *self.0, depth, PhantomData))?;
+            insert::<COUNTED, A::Error>(self.0, &mut map, key, value)?;
         }
-        Ok(Value::object(map))
+        Ok(object::<COUNTED>(self.0, map))
     }
 }
 
 /// Deserializes a value cut by a `Read`, skipping the fields it leaves out.
-struct CutSeed<'k, 'r, 'a>(&'k mut Keys, &'r Read, usize, PhantomData<Value<'a>>);
+struct CutSeed<'k, 'r, 'a, const COUNTED: bool>(
+    &'k mut Keys,
+    &'r Read,
+    usize,
+    PhantomData<Value<'a>>,
+);
 
-impl<'de, 'a> DeserializeSeed<'de> for CutSeed<'_, '_, 'a> {
+impl<'de, 'a, const COUNTED: bool> DeserializeSeed<'de> for CutSeed<'_, '_, 'a, COUNTED> {
     type Value = Value<'a>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value<'a>, D::Error> {
         match self.1 {
-            Read::Whole => ValueSeed(self.0, self.2, PhantomData).deserialize(deserializer),
+            Read::Whole => {
+                ValueSeed::<COUNTED>(self.0, self.2, PhantomData).deserialize(deserializer)
+            }
             Read::Fields(_) => nest(self.2, move || deserializer.deserialize_any(self)),
         }
     }
 }
 
-impl<'de, 'a> Visitor<'de> for CutSeed<'_, '_, 'a> {
+impl<'de, 'a, const COUNTED: bool> Visitor<'de> for CutSeed<'_, '_, 'a, COUNTED> {
     type Value = Value<'a>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -357,7 +543,8 @@ impl<'de, 'a> Visitor<'de> for CutSeed<'_, '_, 'a> {
         Ok(Value::Number(n))
     }
 
-    fn visit_str<E>(self, s: &str) -> Result<Value<'a>, E> {
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Value<'a>, E> {
+        counted::<COUNTED, E>(self.0, || held_by_rc(s.len()))?;
         Ok(Value::string(s))
     }
 
@@ -372,18 +559,20 @@ impl<'de, 'a> Visitor<'de> for CutSeed<'_, '_, 'a> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value<'a>, A::Error> {
         // The items of an array are cut by the `Read` of the array.
         let depth = deeper(self.2)?;
-        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        let hint = seq.size_hint().unwrap_or(0);
+        counted::<COUNTED, A::Error>(self.0, || ARRAY_HELD + hint * size_of::<Value<'_>>())?;
+        let mut items = Vec::with_capacity(hint);
         while let Some(item) =
-            seq.next_element_seed(CutSeed(&mut *self.0, self.1, depth, PhantomData))?
+            seq.next_element_seed(CutSeed::<COUNTED>(&mut *self.0, self.1, depth, PhantomData))?
         {
-            items.push(item);
+            push::<COUNTED, A::Error>(self.0, &mut items, item)?;
         }
         Ok(Value::array(items, 0))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value<'a>, A::Error> {
         let Read::Fields(fields) = self.1 else {
-            return ValueSeed(self.0, self.2, PhantomData).visit_map(access);
+            return ValueSeed::<COUNTED>(self.0, self.2, PhantomData).visit_map(access);
         };
         let depth = deeper(self.2)?;
         // Room for the fields of the `Read`, up to eight; past them the map grows with the fields
@@ -391,28 +580,34 @@ impl<'de, 'a> Visitor<'de> for CutSeed<'_, '_, 'a> {
         // small objects (0.39 #15). An empty map grows to three slots at its first field, which
         // made a cut document of 100,000 objects of one field 40% slower to drop, and the
         // evaluation over it 30% slower (0.39 #31).
-        let mut map = Map::with_capacity(fields.len().min(8));
-        while let Some(field) = access.next_key_seed(FieldSeed(&mut *self.0, fields))? {
+        let room = fields.len().min(8);
+        counted::<COUNTED, A::Error>(self.0, || OBJECT_HELD + entries(room))?;
+        let mut map = Map::with_capacity(room);
+        while let Some(field) = access.next_key_seed(FieldSeed::<COUNTED>(&mut *self.0, fields))? {
             match field {
                 Some((key, read)) => {
-                    let value =
-                        access.next_value_seed(CutSeed(&mut *self.0, read, depth, PhantomData))?;
-                    map.insert(key, value);
+                    let value = access.next_value_seed(CutSeed::<COUNTED>(
+                        &mut *self.0,
+                        read,
+                        depth,
+                        PhantomData,
+                    ))?;
+                    insert::<COUNTED, A::Error>(self.0, &mut map, key, value)?;
                 }
                 None => {
                     access.next_value::<IgnoredAny>()?;
                 }
             }
         }
-        Ok(Value::object(map))
+        Ok(object::<COUNTED>(self.0, map))
     }
 }
 
 /// Deserializes a key into the shared one of the table, with its `Read`, or into `None` when
 /// the field is not read.
-struct FieldSeed<'k, 'r>(&'k mut Keys, &'r BTreeMap<String, Read>);
+struct FieldSeed<'k, 'r, const COUNTED: bool>(&'k mut Keys, &'r BTreeMap<String, Read>);
 
-impl<'de, 'r> DeserializeSeed<'de> for FieldSeed<'_, 'r> {
+impl<'de, 'r, const COUNTED: bool> DeserializeSeed<'de> for FieldSeed<'_, 'r, COUNTED> {
     type Value = Option<(Rc<str>, &'r Read)>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -420,22 +615,25 @@ impl<'de, 'r> DeserializeSeed<'de> for FieldSeed<'_, 'r> {
     }
 }
 
-impl<'de, 'r> Visitor<'de> for FieldSeed<'_, 'r> {
+impl<'de, 'r, const COUNTED: bool> Visitor<'de> for FieldSeed<'_, 'r, COUNTED> {
     type Value = Option<(Rc<str>, &'r Read)>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a string")
     }
 
-    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
-        Ok(self.1.get(s).map(|read| (self.0.get(s), read)))
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        match self.1.get(s) {
+            Some(read) => Ok(Some((key::<COUNTED, E>(self.0, s)?, read))),
+            None => Ok(None),
+        }
     }
 }
 
 /// Deserializes a key into the shared one of the table.
-struct KeySeed<'k>(&'k mut Keys);
+struct KeySeed<'k, const COUNTED: bool>(&'k mut Keys);
 
-impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
+impl<'de, const COUNTED: bool> DeserializeSeed<'de> for KeySeed<'_, COUNTED> {
     type Value = Rc<str>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Rc<str>, D::Error> {
@@ -443,15 +641,15 @@ impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for KeySeed<'_> {
+impl<'de, const COUNTED: bool> Visitor<'de> for KeySeed<'_, COUNTED> {
     type Value = Rc<str>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a string")
     }
 
-    fn visit_str<E>(self, s: &str) -> Result<Rc<str>, E> {
-        Ok(self.0.get(s))
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Rc<str>, E> {
+        key::<COUNTED, E>(self.0, s)
     }
 }
 
@@ -541,5 +739,146 @@ mod tests {
     fn a_document_nested_as_deep_as_allowed_is_walked() {
         let text = format!("{}{}", "[".repeat(MAX_NESTING), "]".repeat(MAX_NESTING));
         assert!(size(&text) > MAX_NESTING * size_of::<Value<'_>>());
+    }
+
+    /// Documents of every shape the budget counts: strings, arrays that grow past their first
+    /// room, objects past eight fields (with an index), keys shared and not.
+    fn shapes() -> Vec<String> {
+        let wide = (0..20)
+            .map(|i| format!(r#""field{i}": "value {i}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let many = (0..1500)
+            .map(|i| format!(r#"{{"k{i}": {i}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        vec![
+            "1".into(),
+            r#""text""#.into(),
+            "[]".into(),
+            "{}".into(),
+            "[1, 2, 3, 4, 5, 6, 7, 8, 9]".into(),
+            format!("{{{wide}}}"),
+            format!("[{many}]"),
+            r#"{"items": [{"price": 2, "name": "pen"}, {"price": 3, "name": "book"}], "n": "x"}"#
+                .into(),
+        ]
+    }
+
+    fn budget(limit: usize) -> Arc<MemoryBudget> {
+        Arc::new(MemoryBudget::new(limit))
+    }
+
+    #[test]
+    fn a_counted_conversion_counts_what_the_document_holds() {
+        let read: Read =
+            serde_json::from_str(r#"{"items": {"price": true}, "field3": true}"#).unwrap();
+        for text in shapes() {
+            let json: JsonValue = serde_json::from_str(&text).unwrap();
+            let unlimited = budget(usize::MAX);
+            for kind in 0..3 {
+                let (document, plain) = match kind {
+                    0 => (
+                        Document::parse_within(&text, None, &unlimited).unwrap(),
+                        Document::parse(&text).unwrap(),
+                    ),
+                    1 => (
+                        Document::parse_within(&text, Some(&read), &unlimited).unwrap(),
+                        Document::parse_cut(&text, &read).unwrap(),
+                    ),
+                    _ => (
+                        Document::new_within(&json, &unlimited).unwrap(),
+                        Document::new(&json),
+                    ),
+                };
+                assert_eq!(document.to_json(), plain.to_json(), "{text}");
+                let size = document.memory_size();
+                assert_eq!(document.charged(), Some(size), "{text}");
+                assert_eq!(unlimited.held(), size, "{text}");
+                drop(document);
+                assert_eq!(unlimited.held(), 0, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conversion_refused_at_any_point_leaves_nothing_counted() {
+        for text in shapes() {
+            let json: JsonValue = serde_json::from_str(&text).unwrap();
+            // Every limit below the size, sampled for the large ones.
+            let limits = |size: usize| (0..size).step_by((size / 200).max(1));
+            let size = Document::parse(&text).unwrap().memory_size();
+            for limit in limits(size) {
+                let limited = budget(limit);
+                let refused = Document::parse_within(&text, None, &limited);
+                assert!(
+                    matches!(&refused, Err(ParseError::Limit(e)) if e.code() == "U1001"),
+                    "{text} at {limit}: {refused:?}"
+                );
+                assert_eq!(limited.held(), 0, "{text} at {limit}");
+            }
+            let exact = budget(size);
+            let document = Document::parse_within(&text, None, &exact).unwrap();
+            assert_eq!(exact.held(), size, "{text}");
+            drop(document);
+            // Its arrays have the room of their items, which a parse does not know.
+            let size = Document::new(&json).memory_size();
+            for limit in limits(size) {
+                let limited = budget(limit);
+                let refused = Document::new_within(&json, &limited);
+                assert!(matches!(&refused, Err(e) if e.code() == "U1001"), "{text}");
+                assert_eq!(limited.held(), 0, "{text} at {limit}");
+            }
+            let exact = budget(size);
+            assert!(Document::new_within(&json, &exact).is_ok(), "{text}");
+            assert_eq!(exact.held(), 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn documents_share_a_budget_and_give_back_on_drop() {
+        let text = r#"{"name": "a long enough name", "items": [1, 2, 3]}"#;
+        let size = Document::parse(text).unwrap().memory_size();
+        let shared = budget(2 * size);
+        let first = Document::parse_within(text, None, &shared).unwrap();
+        let second = Document::parse_within(text, None, &shared).unwrap();
+        assert!(matches!(
+            Document::parse_within(text, None, &shared),
+            Err(ParseError::Limit(_))
+        ));
+        // A part shares the document's values and counts nothing.
+        let part = first.pointer("/items").unwrap();
+        assert_eq!(part.charged(), None);
+        drop(first);
+        assert_eq!(shared.held(), size);
+        let third = Document::parse_within(text, None, &shared).unwrap();
+        drop((second, third, part));
+        assert_eq!(shared.held(), 0);
+    }
+
+    #[test]
+    fn a_charge_counts_until_dropped_and_a_lower_limit_keeps_what_is_held() {
+        let shared = budget(100);
+        let charge = shared.charge(60).unwrap();
+        assert_eq!(charge.bytes(), 60);
+        assert_eq!(shared.charge(41).unwrap_err().code(), "U1001");
+        shared.set_limit(10);
+        assert_eq!(shared.held(), 60);
+        assert!(shared.charge(1).is_err());
+        drop(charge);
+        assert_eq!(shared.held(), 0);
+        assert!(shared.charge(10).is_ok());
+    }
+
+    #[test]
+    fn text_that_is_not_json_is_a_json_error_and_counts_nothing() {
+        let shared = budget(usize::MAX);
+        for text in [r#"{"a": [1, 2"#, r#"["a", "b"] x"#, "nul"] {
+            assert!(matches!(
+                Document::parse_within(text, None, &shared),
+                Err(ParseError::Json(_))
+            ));
+            assert_eq!(shared.held(), 0);
+        }
     }
 }

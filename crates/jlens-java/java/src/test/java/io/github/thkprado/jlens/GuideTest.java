@@ -163,6 +163,29 @@ class GuideTest {
     }
 
     @Test
+    void documentsMemoryLimit() {
+        byte[] text = "{\"items\": [{\"sku\": \"a\", \"price\": 2}]}".getBytes(StandardCharsets.UTF_8);
+        // ANCHOR: documents_limit
+        // Once, at start-up: what the documents may hold together, below the container's limit.
+        Document.setMemoryLimit(2L << 30);
+
+        try (Expression total = Expression.compile("$sum(items.price)");
+                Document document = Document.fromJson(text)) {
+            Object sum = total.evaluate(document);
+            // ANCHOR_END: documents_limit
+            assertEquals(2L, sum);
+            // ANCHOR: documents_limit
+        } catch (JlensException e) {
+            if (!e.code().equals("U1001")) throw e;
+            // Past the limit, on this thread: nothing of it is held. Refuse the document, or
+            // retry it once others are closed.
+        }
+        // ANCHOR_END: documents_limit
+        // The limit is the process's: other tests share it.
+        Document.setMemoryLimit(0);
+    }
+
+    @Test
     void documentVariables() {
         String stored = """
                 {"id": 7, "lines": [{"sku": "a", "qty": 1}], "history": ["..."]}""";

@@ -208,7 +208,8 @@ Only some of jlens's allocations can fail with an exception:
 | The UTF-8 `byte[]` of `fromJson(String)`, the copy of a reply into the heap, the Java objects `evaluate` returns | `OutOfMemoryError` from the heap, as for any Java object |
 | The native copy of a document's text, of an expression's or a schema's, or of any other buffer the package fills | `OutOfMemoryError` (`jlens: no buffer of … bytes`), and the JVM goes on |
 | A string, an array or a result past `maxStringLength`, `maxArrayLength` or `maxResultSize` ([Limits](#limits)) | `JlensException` `U1001`, checked before allocating |
-| Anything else jlens allocates: a document's conversion, on each thread, an evaluation's working memory, its reply | the process ends: `memory allocation of … bytes failed` on standard error, then `SIGABRT` (exit status 134 on Linux), with no exception and no `hs_err` file |
+| A document's text or a thread's conversion of it past the documents' limit ([A limit on the documents](#a-limit-on-the-documents)), when one is set | `JlensException` `U1001`, checked before allocating |
+| Anything else jlens allocates: a document's conversion, on each thread, when no limit is set, an evaluation's working memory, its reply | the process ends: `memory allocation of … bytes failed` on standard error, then `SIGABRT` (exit status 134 on Linux), with no exception and no `hs_err` file |
 
 When it does end, every evaluation in the JVM ends with it. On Linux, though, an allocation
 rarely fails at all: with the kernel's usual overcommit (`vm.overcommit_memory` 0, or 1, which
@@ -234,6 +235,43 @@ it converts **before** it converts it:
 
 The container's limit stays the last barrier, and an estimate is not a hard bound.
 
+#### A limit on the documents
+
+What the documents hold together can be limited for the process, with
+`Document.setMemoryLimit(bytes)`: the text of each, counted before it is copied into native
+memory, and each thread's conversion of each, counted by the conversion before it allocates. A
+document that would pass the limit is not made, and an evaluation whose thread's conversion
+would pass it fails: both throw a `JlensException` with the code `U1001` on the thread that
+asked, holding nothing of it, while the other documents and evaluations go on. A text's bytes
+are given back when its document is closed, a conversion's when its thread drops it (at its next
+call into jlens once the document is closed, or when it ends); `Document.memoryHeld()` says what
+they hold now.
+
+```java
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:documents_limit}}
+```
+
+The limit complements the budget above rather than replacing it. The application knows a
+document's size before it reads it, so its budget decides which documents to admit; the limit
+turns an underestimate, or a thread more than planned converting a large document, into an
+exception, where the process would have ended. A small document can then fail because larger
+ones hold the limit: the application's budget is what keeps that rare. There is no limit until
+one is set, and no default, as it depends on the container's limit, the heap's share of it and
+the documents. Sized from an application's measure on documents of up to 183 MB (whole, with no
+read cut):
+
+- **A conversion** took at most 4.2 times the compact text of its main type whole, and 1.8
+  times [cut](#the-fields-an-expression-reads), as `memorySize()` counts it; the text adds 1.
+  Measure the application's own types: the multiple depends on how many small values the text
+  holds.
+- **Each further thread** that evaluates a document adds one conversion.
+- **The allocator** held 10 to 18% beyond what `memorySize()` and the limit count: it rounds
+  each allocation up and keeps memory for reuse. Set the limit that much below the native memory
+  the container leaves, after the heap and the JVM's own.
+
+The count costs a conversion a few instructions per value, whether a limit is set or not, and
+the evaluations nothing.
+
 #### Measuring it
 
 jlens allocates through its own allocator, mimalloc, inside the native library, so the JVM sees
@@ -243,11 +281,10 @@ process's counters see it (the resident size, a cgroup's `memory.current`), but 
 heap and everything else. Two counters of jlens's own tell it apart:
 
 - **`Document.memorySize()`**, the bytes a document holds: its text, and its conversion on each
-  operating system thread that keeps one. The conversion is the same on every thread, so the
-  first call counts it, walking the calling thread's conversion (converting the document on
-  that thread first if it has not been, as an evaluation would), in about a quarter of the time
-  the conversion took; later calls read the count. The bytes are those jlens asks for: the
-  allocator rounds each allocation up and keeps memory it was given back for the next ones.
+  operating system thread that keeps one. The conversion is the same on every thread, and
+  counted as it is made (converting the document on the calling thread first if it has not
+  been, as an evaluation would). The bytes are those jlens asks for: the allocator rounds each
+  allocation up and keeps memory it was given back for the next ones.
 - **`NativeMemory.read()`**, what jlens holds in all, documents, evaluations and everything else:
   the memory mimalloc has committed from the operating system, now (`current`) and at most since
   the library was loaded (`peak`). The allocator counts when it asks the operating system for

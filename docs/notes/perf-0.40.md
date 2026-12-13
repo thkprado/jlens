@@ -279,3 +279,35 @@ three runs:
 for itself while the conversion runs. Python, the same build: `jlens.native_memory()` read 2.8 MiB
 after the import and 130 MiB holding a document of 200,000 items that `memory_size()` counted at
 104 MiB, and took 1.21 µs a call (`timeit`, the call and its `NamedTuple` included).
+
+## #2: the limit on the documents' memory
+
+**What a counted conversion costs.** The core's conversion benchmark (`cargo bench -p jlens-core
+--bench evaluate -- "^document/"`, the workload's 200 orders, 66 µs of parse), on the M1, base
+`c85bb6e` against the change, three rounds in alternation, each side's median per round; aligned
+(`-align-all-functions=6 -align-all-nofallthru-blocks=5`), since the plain builds moved
+`serde_json::from_str`, which the change does not touch, by +2.5%:
+
+| Case | Base | Change | |
+|---|---|---|---|
+| `Document::parse` | 66.0 to 66.2 µs | 66.6 to 68.1 µs | +0.8% (two rounds of three) |
+| `Document::parse_within` (no limit) | | 68.1 to 68.2 µs | +3.1% on the base's `parse` |
+| `Document::new` | 38.7 µs | 39.4 to 39.5 µs | +1.9% |
+| `Document::new_within` (no limit) | | 40.1 to 40.2 µs | +3.7% on the base's `new` |
+| `Document::parse_cut`, names over items | 37.1 to 37.2 µs | 37.8 µs | +1.9% |
+| `Document::parse_cut`, union | 65.7 µs | 66.6 to 67.0 µs | +1.6% |
+| wide `Document::parse` (3.2 ms) | 3.236 to 3.253 ms | 3.244 to 3.255 ms | +0.1% |
+| `serde_json::from_str` (untouched) | 111.7 to 112.0 µs | 107.8 to 108.1 µs | −3.4% |
+
+The counted parse is what the C API, Java and Python run: about 3% on a conversion, for an
+addition and a branch per value and an atomic operation per 64 KiB. The plain parse is compiled
+without the counts (the seeds take a `const COUNTED: bool`): a first version that checked a
+budget of `None` at each value cost it 2 to 6% plain (`new` without its drop +6.5%, a cut of
+names +5.9%), and a second, which checked a refusal only where a key is allocated, still 2 to
+5%; the generic one is within placement's swing.
+
+**Evaluations.** `cargo xtask ab c85bb6e . --mode evaluate --rounds 5` on the M1, plain: every
+case within ±1.6% on its fastest run; `recursion`'s median +6.9% with its fastest −2.4%, and
+`index in a variable` +2.7% with −0.2%: noise. The first version's `regex` +4.2% median (+1.7%
+fastest) came back at +0.6% (−0.1%) with 9 rounds: placement. Nothing of the evaluation's path
+changed but the table of keys' type, which carries an `Option` more.

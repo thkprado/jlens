@@ -1503,3 +1503,50 @@ block that declares that one function, under `cfg(windows)`.
 - The guide's document, measured again with this count (`docs/notes/perf-0.40.md`): the commit
   grew by 5.9 times the text where #1 read 6.3 from the process's commit, so the allocator's
   share a budget adds is about a tenth, not a fifth.
+
+## Amendment: a limit on the documents' memory (0.40 #2)
+
+### Context
+
+The adoption measured (2026-12-12) documents of up to 183 MB under pods of 2 and 4 GiB: no
+conversion alone ended the process, but their sum did, a second thread's conversion of a
+183 MB document killed by the cgroup with no message. Its application reserves a multiple of a
+document's text before converting it; an underestimate ends the process, as a conversion that
+cannot allocate aborts it (*When native memory runs out* in the Java guide).
+
+### Decision
+
+1. **One budget for the process, counted by the conversions.** The core's `MemoryBudget` is a
+   limit and an atomic count shared by threads. `Document::parse_within` and
+   `Document::new_within` count each string, key, array and object against it before they
+   allocate it, with the sizes `Document::memory_size` adds up, an array's or an object's room
+   as it doubles; an object's index, past eight fields, is counted once the object is read. A
+   conversion takes from the budget 64 KiB at a time, and gives back what it did not use, so
+   that threads converting at once share the counter at a cost that stays out of the
+   conversion's time. One that would pass the limit stops with `U1001`, gives back everything,
+   and frees what it allocated; a document gives its bytes back when it is dropped.
+2. **The text counts too**, before the C API copies it, or as it takes the host's buffer (which
+   it then frees), and a Python value's JSON once made, as its size is known only then.
+3. **Counted always, limited on demand.** The packages count whether or not a limit is set
+   (a branch and an addition per value, about 3% of a conversion on the M1), so that a limit
+   set later sees what is held, and `memorySize()` reads the conversion's count instead of
+   walking it. No limit and no default until the application sets one. The core's plain
+   `parse`, `parse_cut` and `new` are compiled without the counts (the seeds take a
+   `const COUNTED: bool`), at their former speed.
+4. **Not in the allocator.** Counting in a `GlobalAlloc` around mimalloc would see everything,
+   but costs every allocation of every evaluation, and an allocation refused there aborts the
+   process: the parser is where a refusal can be an error.
+5. **One limit, not one per document** (the adoption's view, 2026-12-13): the application's own
+   budget decides admission and bounds the sum; a limit per document could come later,
+   compatibly.
+
+### Consequences
+
+- `Document.setMemoryLimit(long)` and `Document.memoryHeld()` in Java,
+  `jlens.set_documents_memory_limit` and `jlens.documents_memory_held` in Python,
+  `jlens_documents_limit` and `jlens_documents_held` in the C API.
+- A refused conversion on another thread fails that thread's evaluation, which converts again
+  at its next one. A conversion is given back when its thread drops it: in the C API at its next
+  call once the document is freed, in Python at its next conversion, and at the thread's end.
+- Evaluations, and allocations other than a document's, are not counted: the limit bounds the
+  documents, not the process.

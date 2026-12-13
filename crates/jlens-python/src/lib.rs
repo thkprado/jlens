@@ -28,10 +28,10 @@ mod source;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
 
 use jlens_core::reads::Read;
-use jlens_core::{Bindings, Options, audit};
+use jlens_core::{Bindings, Charge, MemoryBudget, Options, ParseError, audit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
@@ -315,8 +315,12 @@ impl Expression {
         // An array or object is written attached again, once the evaluation has succeeded; any
         // other result once the evaluation has returned, which spares attaching twice.
         let result = py.detach(|| {
-            let document = converted(document)
-                .map_err(|e| Failure::Input(format!("the document is not valid JSON: {e}")))?;
+            let document = converted(document).map_err(|e| match e {
+                ParseError::Json(e) => {
+                    Failure::Input(format!("the document is not valid JSON: {e}"))
+                }
+                ParseError::Limit(e) => Failure::Evaluation(e),
+            })?;
             self.inner
                 .evaluate_document_to(&document, &bindings, &options, |out| {
                     if !out.is_array_or_object() {
@@ -594,6 +598,8 @@ impl Expression {
 #[pyclass(frozen, module = "jlens")]
 pub struct Document {
     source: Arc<Source>,
+    /// The source's bytes, counted against the documents' budget while the document lives.
+    _charge: Charge,
     /// The bytes a conversion holds, the same on every thread: counted the first time they are
     /// asked for.
     size: OnceLock<usize>,
@@ -602,9 +608,10 @@ pub struct Document {
 }
 
 impl Document {
-    fn of(source: Source) -> Self {
+    fn of(source: Source, charge: Charge) -> Self {
         Document {
             source: Arc::new(source),
+            _charge: charge,
             size: OnceLock::new(),
             threads: Arc::default(),
         }
@@ -630,11 +637,15 @@ impl Drop for Source {
 }
 
 impl Source {
-    fn convert(&self) -> serde_json::Result<jlens_core::Document> {
+    /// This thread's conversion, counted against the documents' budget.
+    fn convert(&self) -> Result<jlens_core::Document, ParseError> {
         match self {
-            Source::Json(json) => Ok(jlens_core::Document::new(json)),
-            Source::Text(text, None) => jlens_core::Document::parse(text),
-            Source::Text(text, Some(read)) => jlens_core::Document::parse_cut(text, read),
+            Source::Json(json) => {
+                jlens_core::Document::new_within(json, &BUDGET).map_err(ParseError::Limit)
+            }
+            Source::Text(text, read) => {
+                jlens_core::Document::parse_within(text, read.as_ref(), &BUDGET)
+            }
         }
     }
 
@@ -682,10 +693,12 @@ impl Document {
     /// Converts a Python value, with the rules of `evaluate`'s input.
     #[new]
     fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(Document::of(Source::Json(convert::to_json(
-            value,
-            "the document",
-        )?)))
+        let source = Source::Json(convert::to_json(value, "the document")?);
+        // The JSON is counted once made, as its size is known only then.
+        let charge = BUDGET
+            .charge(source.memory_size())
+            .map_err(|e| convert::error(value.py(), &e, ""))?;
+        Ok(Document::of(source, charge))
     }
 
     /// Parses JSON text. With `read` (the `"input"` of `reads()` or of `union_reads()`), the
@@ -700,23 +713,27 @@ impl Document {
             ),
             None => None,
         };
-        let document = Document::of(Source::Text(text.to_owned(), read));
+        // The text is counted before it is copied.
+        let charge = BUDGET
+            .charge(text.len())
+            .map_err(|e| convert::error(py, &e, ""))?;
+        let document = Document::of(Source::Text(text.to_owned(), read), charge);
         // Parsed now, to raise on invalid JSON; this thread keeps the conversion.
         py.detach(|| converted(&document).map(drop))
-            .map_err(|e| PyValueError::new_err(format!("the document is not valid JSON: {e}")))?;
+            .map_err(|e| parse_error(py, e))?;
         Ok(document)
     }
 
     /// The bytes the document holds in memory: its source (its JSON text, or the JSON a Python
     /// value was converted to), and its conversion on each thread that keeps one, this one
-    /// included, which converts it first if it has not, as an evaluation would. The first call
-    /// counts what a conversion holds by walking this thread's; later calls read the count.
+    /// included, which converts it first if it has not, as an evaluation would. A conversion is
+    /// counted as it is made.
     fn memory_size(&self, py: Python<'_>) -> PyResult<usize> {
         py.detach(|| {
-            let document = converted(self).map_err(|e| {
-                PyValueError::new_err(format!("the document is not valid JSON: {e}"))
-            })?;
-            let size = *self.size.get_or_init(|| document.memory_size());
+            let document = converted(self).map_err(|e| Python::attach(|py| parse_error(py, e)))?;
+            let size = *self
+                .size
+                .get_or_init(|| document.charged().unwrap_or_else(|| document.memory_size()));
             let threads = self.threads.load(Ordering::Relaxed);
             Ok(self.source.memory_size() + size * threads)
         })
@@ -741,9 +758,44 @@ thread_local! {
     static CONVERTED: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The exception of a document that does not convert: a `ValueError` for text that is not JSON,
+/// a `JlensError` (`U1001`) for one past the documents' memory limit.
+fn parse_error(py: Python<'_>, error: ParseError) -> PyErr {
+    match error {
+        ParseError::Json(e) => {
+            PyValueError::new_err(format!("the document is not valid JSON: {e}"))
+        }
+        ParseError::Limit(e) => convert::error(py, &e, ""),
+    }
+}
+
+/// The budget of the documents' memory, with no limit until one is set.
+static BUDGET: LazyLock<Arc<MemoryBudget>> =
+    LazyLock::new(|| Arc::new(MemoryBudget::new(usize::MAX)));
+
+/// Limits the memory the documents hold in the process, together, in bytes: the source of each
+/// (its JSON text, or the JSON a Python value converts to), and each thread's conversion of
+/// each, counted before it allocates. `None` removes the limit. A document that would pass it
+/// is not made, and an evaluation whose thread's conversion would pass it fails: both raise a
+/// `JlensError` with the code `U1001`, holding nothing, while the other documents and
+/// evaluations go on.
+#[pyfunction]
+#[pyo3(signature = (limit))]
+fn set_documents_memory_limit(limit: Option<usize>) -> PyResult<()> {
+    BUDGET.set_limit(limit.unwrap_or(usize::MAX));
+    Ok(())
+}
+
+/// The bytes the documents hold now against their limit: their sources and their conversions,
+/// with the room conversions under way have set aside, 64 KiB each at most.
+#[pyfunction]
+fn documents_memory_held() -> usize {
+    BUDGET.held()
+}
+
 /// This thread's conversion of `document`, made on its first use. Conversions whose documents
 /// are gone are dropped first.
-fn converted(document: &Document) -> serde_json::Result<Rc<jlens_core::Document>> {
+fn converted(document: &Document) -> Result<Rc<jlens_core::Document>, ParseError> {
     let source = &document.source;
     CONVERTED.with_borrow_mut(|cache| {
         cache.retain(|kept| kept.source.strong_count() > 0);
@@ -798,6 +850,8 @@ fn _jlens(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Function>()?;
     m.add_function(wrap_pyfunction!(union_reads, m)?)?;
     m.add_function(wrap_pyfunction!(native_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(set_documents_memory_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(documents_memory_held, m)?)?;
     m.add("JlensError", m.py().get_type::<JlensError>())?;
     Ok(())
 }

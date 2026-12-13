@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use jlens_core::input::{Sink, Source};
 use jlens_core::output::Output;
 use jlens_core::reads::{Read, Reads};
-use jlens_core::{Bindings, Document, Error, Expression, Options};
+use jlens_core::{Bindings, Document, Error, Expression, Options, ParseError};
 use serde_json::{Map, Value};
 
 use crate::documents::{self, DOCUMENTS, Named, NotNamed};
@@ -222,12 +222,14 @@ pub fn document_take(text: u64, read: u64) -> u64 {
 
 fn document_text(text: u64, read: u64, take: bool) -> Result<Vec<u8>, Vec<u8>> {
     // The handles are checked before what they hold, so that an unknown one is always `U2002`.
-    let text = if take {
-        buffers::take(text).map(String::from_utf8)
-    } else {
-        buffers::with(text, |bytes| String::from_utf8(bytes.clone()))
-    }
-    .ok_or_else(|| unknown("buffer", text))?;
+    // A buffer taken is taken first: the call frees it, whatever it replies.
+    let taken = match take {
+        true => Some(buffers::take(text).ok_or_else(|| unknown("buffer", text))?),
+        false => {
+            buffers::with(text, |_| ()).ok_or_else(|| unknown("buffer", text))?;
+            None
+        }
+    };
     let read = match read {
         0 => None,
         read => Some(
@@ -236,9 +238,23 @@ fn document_text(text: u64, read: u64, take: bool) -> Result<Vec<u8>, Vec<u8>> {
                 .map_err(|e| invalid("read", e.to_string()))?,
         ),
     };
+    // The text is counted against the documents' budget before it is copied; a buffer taken,
+    // as it is.
+    let length = taken
+        .as_ref()
+        .map_or_else(|| buffers::len(text), Vec::capacity);
+    let charge = documents::charge_text(length).map_err(|e| failure(&e, ""))?;
+    let text = match taken {
+        Some(bytes) => String::from_utf8(bytes),
+        None => buffers::with(text, |bytes| String::from_utf8(bytes.clone()))
+            .ok_or_else(|| unknown("buffer", text))?,
+    };
     let text = text.map_err(|e| not_json(e.utf8_error().to_string()))?;
     let Some(handle) =
-        documents::insert(documents::Text::new(text, read)).map_err(|e| not_json(e.to_string()))?
+        documents::insert(documents::Text::new(text, read, charge)).map_err(|e| match e {
+            ParseError::Json(e) => not_json(e.to_string()),
+            ParseError::Limit(e) => failure(&e, ""),
+        })?
     else {
         return Err(full());
     };
@@ -498,6 +514,7 @@ fn not_named(error: NotNamed) -> Vec<u8> {
         NotNamed::Form(message) => invalid("documents", message),
         NotNamed::Unknown(handle) => unknown("document", handle),
         NotNamed::NotJson(message) => not_json(message),
+        NotNamed::Limit(error) => failure(&error, ""),
     }
 }
 

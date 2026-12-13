@@ -6,7 +6,16 @@ Errors raise :class:`JlensError`, which carries the JSONata error code.
 """
 
 from . import _jlens
-from ._jlens import Document, Expression, Function, JlensError, __version__, union_reads
+from ._jlens import (
+    Document,
+    Expression,
+    Function,
+    JlensError,
+    __version__,
+    documents_memory_held,
+    set_documents_memory_limit,
+    union_reads,
+)
 from ._types import AuditResult, CaptureLimits, ErrorInfo, NativeMemory, Read, Reads
 
 __all__ = [
@@ -21,7 +30,9 @@ __all__ = [
     "Read",
     "Reads",
     "__version__",
+    "documents_memory_held",
     "native_memory",
+    "set_documents_memory_limit",
     "union_reads",
 ]
 

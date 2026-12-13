@@ -76,6 +76,8 @@ final class Native {
     private static final MethodHandle DOCUMENT_TAKE = function("jlens_document_take", U64, U64, U64);
     private static final MethodHandle DOCUMENT_FREE = function("jlens_document_free", U32, U64);
     private static final MethodHandle DOCUMENT_MEMORY = function("jlens_document_memory", U64, U64);
+    private static final MethodHandle DOCUMENTS_LIMIT = function("jlens_documents_limit", U32, U64);
+    private static final MethodHandle DOCUMENTS_HELD = function("jlens_documents_held", U64);
     private static final MethodHandle NATIVE_MEMORY = function("jlens_native_memory", U64);
     private static final MethodHandle NATIVE_MEMORY_PEAK = function("jlens_native_memory_peak", U64);
     private static final MethodHandle BINDINGS_NEW =
@@ -227,6 +229,24 @@ final class Native {
     static long documentMemory(long document) {
         try {
             return (long) DOCUMENT_MEMORY.invokeExact(document);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    /** Sets the limit of the documents' native memory, in bytes; 0 removes it. */
+    static void documentsLimit(long limit) {
+        try {
+            int _ = (int) DOCUMENTS_LIMIT.invokeExact(limit);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    /** The bytes the documents hold against their limit now. */
+    static long documentsHeld() {
+        try {
+            return (long) DOCUMENTS_HELD.invokeExact();
         } catch (Throwable e) {
             throw failed(e);
         }

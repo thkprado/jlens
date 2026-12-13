@@ -1399,3 +1399,76 @@ def test_from_json_and_evaluate_json_skip_the_fields_not_read():
     assert constant.evaluate_json('{"z": 1e400}') == "2"
     with pytest.raises(ValueError):
         constant.evaluate_json("[1,")
+
+
+DOCUMENTS_MEMORY_LIMIT = """
+import threading
+import time
+import jlens
+
+def held_comes_to(size):
+    # A thread's conversion is given back as its OS thread exits, a moment after `join`.
+    deadline = time.monotonic() + 10
+    while jlens.documents_memory_held() != size:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+items = ", ".join(f'{{"id": {i}, "name": "item {i}"}}' for i in range(2000))
+text = '{"items": [' + items + ']}'
+expr = jlens.Expression("$count(items)")
+
+def code(action):
+    try:
+        action()
+    except jlens.JlensError as e:
+        return e.code
+    return None
+
+def on_another_thread(document):
+    found = []
+    thread = threading.Thread(target=lambda: found.append(code(lambda: expr.evaluate_document(document))))
+    thread.start()
+    thread.join()
+    return found[0]
+
+assert jlens.documents_memory_held() == 0
+first = jlens.Document.from_json(text)
+one = jlens.documents_memory_held()
+assert one == first.memory_size(), (one, first.memory_size())
+conversion = one - len(text)
+
+# Room for a conversion on another thread, not for a second document.
+jlens.set_documents_memory_limit(one + conversion + 100)
+assert code(lambda: jlens.Document.from_json(text)) == "U1001"
+assert jlens.documents_memory_held() == one
+assert on_another_thread(first) is None
+assert held_comes_to(one), "the thread's conversion given back as it ended"
+
+# Another thread's conversion is refused; this thread's is kept.
+jlens.set_documents_memory_limit(one + 100)
+assert on_another_thread(first) == "U1001"
+assert jlens.documents_memory_held() == one
+assert expr.evaluate_document(first) == 2000
+
+# A document of Python values counts its JSON, then each thread's conversion.
+jlens.set_documents_memory_limit(None)
+value = jlens.Document({"items": [{"id": i} for i in range(2000)]})
+source = jlens.documents_memory_held() - one
+assert source > 0
+jlens.set_documents_memory_limit(one + source + 100)
+assert code(lambda: expr.evaluate_document(value)) == "U1001"
+jlens.set_documents_memory_limit(None)
+assert expr.evaluate_document(value) == 2000
+del value, first
+# This thread drops the conversions of the documents gone at its next conversion.
+empty = jlens.Document.from_json("[]")
+assert jlens.documents_memory_held() == empty.memory_size()
+"""
+
+
+def test_documents_count_against_one_limit():
+    # The limit is the process's: in a new interpreter, where no other test holds documents.
+    run = subprocess.run([sys.executable, "-c", DOCUMENTS_MEMORY_LIMIT], capture_output=True)
+    assert run.returncode == 0, run.stderr.decode(errors="replace")

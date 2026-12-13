@@ -93,6 +93,14 @@ fn document(c: &mut Criterion) {
     group.bench_function("Document::new", |b| {
         b.iter(|| Document::new(black_box(&input)))
     });
+    // Counted against a budget with no limit, as the C API, Java and Python convert (0.40 #2).
+    let budget = std::sync::Arc::new(jlens_core::MemoryBudget::new(usize::MAX));
+    group.bench_function("Document::parse_within", |b| {
+        b.iter(|| Document::parse_within(black_box(&text), None, &budget).unwrap())
+    });
+    group.bench_function("Document::new_within", |b| {
+        b.iter(|| Document::new_within(black_box(&input), &budget).unwrap())
+    });
     // The two steps of `Document::new`: converting, then dropping the converted document.
     group.bench_function("Document::new without drop", |b| {
         b.iter_with_large_drop(|| Document::new(black_box(&input)))
