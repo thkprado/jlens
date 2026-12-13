@@ -8,6 +8,7 @@ import datetime
 import enum
 import gc
 import json
+import os
 import pathlib
 import platform
 import subprocess
@@ -622,6 +623,24 @@ def test_native_memory():
     assert isinstance(memory, jlens.NativeMemory)
     assert memory.current >= document.memory_size()
     assert memory.peak >= memory.current
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="mimalloc reads the process's commit there")
+def test_native_memory_follows_what_is_held():
+    # In a process of its own, so that no other test's memory is counted. Where the system
+    # overcommits (Linux, macOS), mimalloc commits each arena whole, 1 GiB by default; the
+    # package is built with arenas of 64 MiB there (0.40 #21).
+    code = (
+        "import jlens\n"
+        "d = jlens.Document({'items': [{'id': i} for i in range(1000)]})\n"
+        "m = jlens.native_memory()\n"
+        "assert m.current >= d.memory_size()\n"
+        "print(m.current, m.peak)\n"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MIMALLOC_")}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    current, peak = map(int, out.stdout.split())
+    assert peak < 256 * 1024 * 1024, (current, peak)
 
 
 def test_documents_are_released():

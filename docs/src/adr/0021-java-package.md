@@ -1419,6 +1419,50 @@ Decided by the maintainer (2026-12-11):
   rounding and the parse's leftovers, about a fifth more, which a budget adds as its margin
   (`docs/notes/perf-0.40.md`).
 - The commit is the operating system's on Windows, and mimalloc's count of the memory it made
-  writable elsewhere, which the kernel may not have backed yet: the guide says so.
+  writable elsewhere, which the kernel may not have backed yet: the guide says so. On Windows
+  it is the whole process's, the JVM's memory included, as 0.40 #21 found: `mi_process_info`
+  replaces mimalloc's count with the process's `PagefileUsage` there.
 - Each conversion a thread keeps holds a reference to its document's count of threads, 8 bytes
   more, and adds and subtracts once when it is made and dropped.
+
+## Amendment: mimalloc's arenas of 64 MiB (0.40 #21)
+
+### Context
+
+The adoption measured (2026-12-12) that on Linux the count of #1 read 0 until jlens first
+allocated, then 1 GiB, and moved in steps of 1 GiB: where the system overcommits (Linux, and
+macOS, where mimalloc assumes it), mimalloc reserves memory an arena at a time, 1 GiB, and
+commits each arena whole (`arena_eager_commit` 2), so a document of 314 MiB changed nothing and
+the count told nothing of what jlens held. With `MIMALLOC_ARENA_EAGER_COMMIT=0` the count
+followed `memorySize()` within 12 to 13%. The plan's first answer, setting that option before
+the first allocation, has a cost: committed whole, an arena is backed by transparent huge pages;
+committed as it is used, in 4 KiB pages. Converting 126 MB of text faulted 211,000 pages
+against 1,500, and took 19 to 40% longer (Linux arm64 in Podman on the M1 and x86_64 in WSL),
+and evaluating against the document 7 to 15%.
+
+### Decision
+
+1. **Arenas of 64 MiB, committed whole**, on the targets that overcommit: Linux (glibc and
+   musl, x86_64 and aarch64) and macOS (x86_64 and aarch64). The huge pages stay (1,500 faults,
+   the same times) and the count grows in steps of 64 MiB; mimalloc doubles an arena's size
+   every eight arenas, so the step stays near an eighth of what is held. Windows keeps
+   mimalloc's arenas: there the count is the operating system's commit, which was never the
+   arena's.
+2. **A default of mimalloc's build, not a call.** `MI_DEFAULT_ARENA_RESERVE` (in KiB), given
+   by the workspace's `.cargo/config.toml` as `CFLAGS_<target>`, which cc adds to `CFLAGS`. A
+   default holds from the first allocation, which a `mi_option_set` at run time would have to
+   come before: the Python package allocates while it is imported, the C API on any first
+   export. No `unsafe` is added, and `MIMALLOC_ARENA_RESERVE` still overrides it. The `jlens`
+   command, built from the same workspace, takes it too: on 90 MB of text it ran in the same
+   time.
+3. **Tests in a process of their own**, as the C API's test binary `native_memory`, the Python
+   package's test in a subprocess and the Java probe in a new JVM: a small document reads less
+   than 256 MiB. They fail without the define (1,024 MiB), so a build that loses it, an
+   environment that sets the same `CFLAGS_<target>`, is found where it is tested.
+
+### Consequences
+
+- The count reads what jlens holds rounded up to an arena: the guide's document of 80,000
+  items, 20.8 MB of text counted 5.2 times, took it from 64 to 128 MiB on Linux. It does not
+  fall when a document is closed: the arena stays for the next allocations.
+- The guides say how the count grows, and what the two variables change.

@@ -10,9 +10,10 @@ class NativeMemory(NamedTuple):
     """The native memory the package holds, as `jlens.native_memory()` reads it: what its
     allocator, mimalloc, has committed from the operating system. Python's own objects are not
     in it: they keep the interpreter's allocator. Memory the package freed and the allocator
-    keeps for reuse still counts. On Windows the commit is the operating system's own; on Linux
-    and macOS it is the allocator's count of the memory it made writable, which the kernel backs
-    page by page as it is written."""
+    keeps for reuse still counts. On Linux and macOS it is the allocator's count of the memory it
+    made writable, which the kernel backs page by page as it is written, an arena at a time: it
+    grows in steps of 64 MiB, larger past eight arenas. On Windows it is the operating system's
+    commit of the whole process, the interpreter's memory included."""
 
     current: int
     """The bytes held now."""

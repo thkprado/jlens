@@ -12,10 +12,12 @@ package io.github.thkprado.jlens;
  * }
  *
  * <p>Memory that jlens has freed and the allocator keeps for its next allocations still counts.
- * On Windows the commit is the operating system's own; on Linux and macOS it is the allocator's
- * count of the memory it has made writable, which the kernel backs page by page as it is
- * written, so the resident size may be less. Reading it costs no evaluation anything: the
- * allocator counts when it asks the operating system for memory, not at each allocation.
+ * On Linux and macOS it is the allocator's count of the memory it has made writable, which the
+ * kernel backs page by page as it is written, so the resident size may be less; it makes
+ * memory writable an arena at a time, so the count grows in steps of 64 MiB, larger past eight
+ * arenas. On Windows it is the operating system's commit of the whole process, the JVM's
+ * memory included, not jlens's alone. Reading it costs no evaluation anything: the allocator
+ * counts when it asks the operating system for memory, not at each allocation.
  *
  * @param current the bytes held now
  * @param peak the most bytes held since the library was loaded

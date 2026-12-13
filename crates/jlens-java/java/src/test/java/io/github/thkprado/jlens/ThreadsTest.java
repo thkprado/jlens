@@ -182,6 +182,14 @@ class ThreadsTest {
         stderr(ReplyFreedProbe.class, "--enable-native-access=ALL-UNNAMED", "-Xmx16m");
     }
 
+    /** The native memory a small document holds, in a JVM of its own (roadmap 0.40 #21). */
+    @Test
+    void nativeMemoryFollowsWhatIsHeld() throws Exception {
+        // On Windows mimalloc reads the process's commit, the JVM's included.
+        org.junit.jupiter.api.Assumptions.assumeFalse(System.getProperty("os.name").startsWith("Windows"));
+        stderr(NativeMemoryProbe.class, "--enable-native-access=ALL-UNNAMED");
+    }
+
     private static String stderr(Class<?> probe, String... flags) throws IOException, InterruptedException {
         List<String> command = new ArrayList<>();
         command.add(ProcessHandle.current().info().command().orElseThrow());
@@ -190,7 +198,10 @@ class ThreadsTest {
         command.add(System.getProperty("jlens.test.classes") + File.pathSeparator
                 + System.getProperty("jlens.test.testClasses"));
         command.add(probe.getName());
-        Process process = new ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        ProcessBuilder builder = new ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+        // mimalloc's options from the environment would change what the probes measure.
+        builder.environment().keySet().removeIf(name -> name.startsWith("MIMALLOC_"));
+        Process process = builder.start();
         String stderr = new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
         assertEquals(0, process.waitFor(), stderr);
         return stderr;

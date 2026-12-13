@@ -111,6 +111,13 @@ All notable changes are recorded here. The format follows
   checks for a fatal exception only when the evaluation failed, bound a host function or met
   one in a read: about 12 ns less a call on Apple M1.
 
+- On Linux and macOS, the native memory the Java and Python packages count grows in steps of
+  64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB
+  (0.40 #21): their allocator, mimalloc, which commits a region (an arena) whole there, is built
+  with arenas of 64 MiB, not its own 1 GiB. The transparent huge pages a whole arena gets are
+  kept, and the time with them. `MIMALLOC_ARENA_RESERVE` in the environment still sets the
+  size; the Java guide's *Measuring it* tells how the count grows.
+
 ### Migration from 0.39
 
 | Where | 0.39 | 0.40 |

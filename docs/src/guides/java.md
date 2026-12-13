@@ -252,13 +252,28 @@ heap and everything else. Two counters of jlens's own tell it apart:
   the memory mimalloc has committed from the operating system, now (`current`) and at most since
   the library was loaded (`peak`). The allocator counts when it asks the operating system for
   memory, not at each allocation, so reading it costs the evaluations nothing. Memory it keeps
-  for reuse still counts. On Windows the commit is the operating system's own; on Linux and
-  macOS it is mimalloc's count of the memory it made writable, which the kernel backs page by
-  page as it is written, so the resident size may be less.
+  for reuse still counts. On Linux and macOS it is mimalloc's count of the memory it made
+  writable, which the kernel backs page by page as it is written, so the resident size may be
+  less. On Windows it is the operating system's commit of the whole process, the JVM's
+  memory included: there it tells jlens's share only as a difference, read before and after
+  converting a document while nothing else allocates.
+
+On Linux and macOS mimalloc makes memory writable a region (an arena) at a time, whole, so
+that the kernel can back it with huge pages. jlens builds it with arenas of 64 MiB, where
+mimalloc's own are 1 GiB: the count starts at 64 MiB with the first allocation and grows in
+steps of 64 MiB, then of 128 MiB past eight arenas, 256 MiB past sixteen, and so on, so it
+reads what jlens holds rounded up to an arena, and closing a document does not lower it, the
+arena staying for the next allocations. The environment can change both, as mimalloc reads it
+when the library loads: `MIMALLOC_ARENA_RESERVE=1GiB` brings back mimalloc's arenas, and
+`MIMALLOC_ARENA_EAGER_COMMIT=0` makes memory writable as it is used, in steps of 32 MiB,
+without the huge pages: converting a large document then took 20 to 40% longer, and
+evaluating against it 7 to 15%.
 
 On a document like the table's (80,000 items of the same eight fields, 19.7 MB of text, whole),
 `memorySize()` counted 5.4 times the text and the commit grew by 6.3 times (Windows): the
-allocator's share, about a fifth more, is the margin a budget adds to the count. A budget
+allocator's share, about a fifth more, is the margin a budget adds to the count. On Linux the
+same document, counted 5.2 times its 20.8 MB, took the count from 64 to 128 MiB: one arena
+more. A budget
 calibrated once on documents like the application's, checked against `NativeMemory` under the
 application's own load:
 

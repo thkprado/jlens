@@ -218,3 +218,49 @@ their own): 42.1 → 41.1 µs (−2.2%), `$sum(items.price)` −1.5%, every case
 over 100,000 items, +9.1% on spreads of 18% and 10% (+3.6% plain), the cost of building the
 whole document in Java, which no change of the plan touched. The plain +5.4% is the layout of the
 C API's library; left.
+
+## #21: the count of native memory on Linux and macOS
+
+**The 1 GiB.** On Linux and macOS (mimalloc 2, `libmimalloc-sys` 0.1.49), a fresh Python process
+read 1,024 MiB from its first allocation, the import, and still 1,024 MiB holding a document of
+303 MiB: mimalloc reserves an arena of 1 GiB and commits it whole where the system overcommits
+(`arena_eager_commit` 2; `unix_detect_overcommit` is true on macOS without a test). The C API's
+test without the define reads 1,024 MiB on both systems.
+
+**Committing as it goes costs the huge pages.** Timed with one build and the option set by the
+environment, each run a new process (`conv.py`: `Document.from_json` of a text of items of six
+fields, then `$count(items)`; then `$sum(items[ok].price)` five times), five ABBA rounds on Linux
+arm64 in Podman on the idle M1 (4 CPUs, Rust 1.100.1, Python 3.14), medians:
+
+| Text | First conversion | Later conversions | Evaluation |
+|---|---|---|---|
+| 2.4 MB | 8.15 → 11.0 ms (+35%) | 9.08 → 8.93 ms | 0.96 → 0.96 ms |
+| 25 MB | 90.5 → 110 ms (+21%) | 92.6 → 92.2 ms | 19.0 → 20.1 ms (+6%) |
+| 126 MB | 0.45 → 0.60 s (+30%) | 0.47 → 0.56 s (+19%) | 100 → 108 ms (+7%) |
+
+In WSL on the Ryzen (x86_64, not idle; the effect is far past its noise), 126 MB: later
+conversions 0.80 → 1.14 s (+40%), evaluation 103 → 118 ms (+15%), and the minor page faults of
+one conversion 1,500 → 211,000. With `MIMALLOC_ALLOW_THP=0` the default faults 211,000 times and
+takes as long: a whole arena is mapped writable at once, and the kernel (`madvise` mode in WSL)
+backs it with transparent huge pages; an arena committed piece by piece by `mprotect` is not.
+`python.py ab` on the M1 found no difference on the suite's cases, whose documents are small.
+
+**Arenas of 64 MiB, committed whole.** `MIMALLOC_ARENA_RESERVE=64MiB` against the default, the
+same runs: on the M1 in Podman, every median within 2% (126 MB: later conversions 470 → 460 ms,
+evaluation 100.4 → 102.9 ms, whose runs fall near 100 or 108 ms in both builds, the fastest
+99.9 and 100.3), the count 64 MiB at 2.4 MB, 256 MiB at 25 MB, 1,152 MiB at 126 MB, against 1,024,
+1,024 and 2,048; `python.py ab` with no case marked. On macOS on the M1, three rounds: within 1%
+(later conversions at 25 MB 4% faster). In WSL: 1,500 faults, the same times. The `jlens`
+command, which has mimalloc 3, on 90 MB of text: 412 ms with either. A document closed does not
+lower the count with either arena size, nor with the option at 0, after 2 s of further
+evaluations.
+
+**The guide's document on Linux.** 80,000 items of the guide's eight fields, 20.8 MB of text:
+`memory_size()` 107.8 MB (5.18 times), the count from 64 to 128 MiB with arenas of 64 MiB (from
+1,024 to 1,024 with mimalloc's, from 32 to 128 MiB with the option at 0).
+
+**Windows reads the process.** The Java probe read 1,161 MiB on Windows for a document of
+280 KB: there `mi_process_info` replaces mimalloc's own count with the operating system's
+`PagefileUsage`, the commit of the whole process, the JVM's heap included. #1's measure of the
+guide's document was a difference in a process that did nothing else, which holds; the count
+alone does not.

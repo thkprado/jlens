@@ -9,9 +9,10 @@
 //! mimalloc keeps these counters whether or not it is built with statistics (`MI_STAT`), one
 //! atomic addition when it commits or decommits memory from the operating system, not at each
 //! allocation, so they cost the evaluation nothing. Memory that mimalloc keeps for its next
-//! allocations, freed by jlens but not yet returned, still counts. On Windows the commit is the
-//! operating system's own; elsewhere it is mimalloc's count of the memory it made writable,
-//! which the kernel may not have backed yet.
+//! allocations, freed by jlens but not yet returned, still counts. On Windows `mi_process_info`
+//! gives the operating system's commit of the whole process instead, the host's memory included
+//! (found by 0.40 #21); elsewhere it is mimalloc's count of the memory it made writable, which
+//! the kernel may not have backed yet.
 
 /// The native memory the library's allocator holds, in bytes: committed now, and at most.
 pub(crate) fn native_memory() -> (usize, usize) {

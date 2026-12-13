@@ -239,3 +239,12 @@ maintainer on 2026-12-11). The C API's `tests/no_unsafe.rs` checks this crate's 
 `cargo test` does not build. `jlens.native_memory()` returns them, and `Document.memory_size()`
 the bytes a document holds: its source, and its conversion on each thread that keeps one,
 counted once by walking the caller's.
+
+## Amendment: mimalloc's arenas of 64 MiB (0.40 #21)
+
+On Linux and macOS the package's mimalloc is built with arenas of 64 MiB, where its own are
+1 GiB, committed whole as mimalloc commits them there, so that `jlens.native_memory()` grows in
+steps of 64 MiB, not 1 GiB, and keeps the transparent huge pages that committing as it goes
+would lose
+([ADR 0021](0021-java-package.md#amendment-mimallocs-arenas-of-64-mib-040-21)). The test that
+checks it runs in a subprocess.

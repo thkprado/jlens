@@ -21,7 +21,10 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
   replied as JSON text; two answers of what an expression uses are
   compared from two buffers, with no handle (`src/schema.rs`, ADR 0023); completion, hover and signature help do not cross.
 - mimalloc is its allocator. `jlens_native_memory` reads its counters; a document's bytes are
-  its text and a conversion per thread, counted once (`src/documents.rs`, 0.40 #1).
+  its text and a conversion per thread, counted once (`src/documents.rs`, 0.40 #1). On Linux and
+  macOS mimalloc is built with arenas of 64 MiB (`CFLAGS_<target>` in `.cargo/config.toml`,
+  0.40 #21), so that the count follows what the library holds; on Windows `mi_process_info`
+  reads the whole process's commit (0.40 #23).
 
 ## Rules
 
