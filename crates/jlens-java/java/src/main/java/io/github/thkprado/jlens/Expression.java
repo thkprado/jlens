@@ -2,6 +2,8 @@ package io.github.thkprado.jlens;
 
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
@@ -829,6 +831,33 @@ public final class Expression implements AutoCloseable {
             return Reads.fromJson(Native.json(Native.reads(expression, bindings.live())));
         } finally {
             Reference.reachabilityFence(bindings);
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /**
+     * The built-in functions the expression names, without the {@code $}, sorted and each once:
+     * an application that allows only some functions refuses the expressions that name others.
+     *
+     * <p>A name counts wherever it is a variable, called or not: {@code $map(xs, $string)}
+     * names {@code string}, and {@code ($f := $max; $f(a))} names {@code max}. It counts also
+     * where a variable of the expression's, or a binding, of the same name takes the built-in's
+     * place. What a string given to {@code $eval} names is known only when it is evaluated: an
+     * expression that names {@code eval} may call any built-in, which only a binding of the
+     * built-in's name refuses there.
+     *
+     * @return the names, which cannot be changed
+     * @throws IllegalStateException when the expression was closed
+     */
+    public List<String> builtins() {
+        long expression = live();
+        try {
+            List<String> names = new ArrayList<>();
+            for (Object name : (List<?>) Json.parse(Native.json(Native.builtins(expression)))) {
+                names.add((String) name);
+            }
+            return List.copyOf(names);
+        } finally {
             Reference.reachabilityFence(this);
         }
     }

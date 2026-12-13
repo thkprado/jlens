@@ -291,6 +291,17 @@ impl Expression {
         Ok(ser_to_js(&self.inner.reads_with(&bindings)))
     }
 
+    /// The built-in functions the expression names, without the `$`, sorted and each once
+    /// (`jlens_core::Expression::builtins`).
+    #[wasm_bindgen(skip_typescript)]
+    pub fn builtins(&self) -> Vec<String> {
+        self.inner
+            .builtins()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// What the expression reads of its input, without bindings: a superset of what it reads
     /// with any bindings. An expression that does not read its input needs none of its fields.
     fn input_read(&self) -> &Read {

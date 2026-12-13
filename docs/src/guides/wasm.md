@@ -401,6 +401,38 @@ const results = rules.map((rule) => rule.evaluateDocument(doc, bindings));
 The fields skipped are checked as JSON syntax only: a number too large for a float, which a full
 parse rejects, passes there.
 
+## The functions an expression names
+
+An application that lets its users write expressions may allow only some built-in functions.
+`builtins()` gives those an expression names, without the `$`, sorted, and the bindings of its
+reads the variables it names that it does not bind itself: an expression that names others can be
+refused before it runs.
+
+```js
+const allowed = new Set(["round", "sum", "string"]);
+const expr = new Expression("($f := $millis; $round($sum(items.price) * $rate, 2) & $f())");
+expr.builtins().filter((name) => !allowed.has(name)); // ["millis"]
+Object.keys(expr.reads().bindings);                   // ["rate"]
+
+// `$eval` evaluates a string, which may name any built-in: an application that allows it
+// refuses them at evaluation too, with a host function in each one's place.
+const refused = {};
+for (const { name } of functions()) {
+  if (!allowed.has(name) && name !== "eval" && name !== "clone") {
+    refused[name] = () => { throw new Error(`$${name} is not allowed`); };
+  }
+}
+new Expression("$eval('$now()')").evaluate(null, refused); // throws a JlensError, code "D3121"
+```
+
+A name counts wherever it is a variable, called or not (`$map(xs, $string)` names `string`), and
+where a variable of the expression's, or a binding, of the same name takes the built-in's place.
+`$eval` evaluates a string, whose names are known only then: an expression that names `eval` may
+call any built-in, which only a function of its name in the bindings refuses there, as above; the
+error of a function the string calls comes back with code `D3121`, as every error of the
+string's does. `$clone` stays, as every transform copies with it. The
+[Rust guide](crate.md#the-functions-an-expression-names) says more.
+
 ## Explaining results
 
 `evaluateWithAudit` evaluates and records how the result was reached; see the

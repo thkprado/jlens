@@ -823,6 +823,15 @@ export class Expression {
    * read only their arguments; a call to a function it does not know reads its context whole.
    */
   reads(bindings?: Bindings | null): Reads;
+  /**
+   * The built-in functions the expression names, without the `$`, sorted and each once: an
+   * application that allows only some functions refuses the expressions that name others. A
+   * name counts wherever it is a variable, called or not (`$map(xs, $string)` names `string`,
+   * `($f := $max; $f(a))` names `max`), and where a variable or a binding of the same name
+   * takes the built-in's place. An expression that names `eval` may call any built-in, which
+   * only a binding of its name refuses there.
+   */
+  builtins(): string[];
   /** The processed syntax tree, as plain objects. */
   ast(): AstNode;
   /** Releases the compiled expression. */

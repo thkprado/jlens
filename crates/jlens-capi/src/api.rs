@@ -146,6 +146,24 @@ fn reads_text(expression: u64, bindings: u64) -> Result<Vec<u8>, Vec<u8>> {
     Ok(json_reply(&reads.unwrap_or_default()))
 }
 
+/// Replies with the built-in functions expression `expression` names, as
+/// `Expression::builtins` gives them: a JSON array of names without the `$`, sorted (roadmap
+/// 0.40 #20).
+pub fn builtins(expression: u64) -> u64 {
+    reply(builtins_text(expression))
+}
+
+fn builtins_text(expression: u64) -> Result<Vec<u8>, Vec<u8>> {
+    let compiled = EXPRESSIONS
+        .get(expression)
+        .ok_or_else(|| unknown("expression", expression))?;
+    let names = compiled.expression.builtins();
+    let mut reply = vec![REPLY_JSON];
+    // Names of the catalog, which need no escape.
+    serde_json::to_writer(&mut reply, &names).map_err(|e| invalid("builtins", e.to_string()))?;
+    Ok(reply)
+}
+
 /// Replies with the union of the reads in buffer `reads`, a JSON array of what `reads` replies
 /// with: what any of several expressions reads.
 pub fn union_reads(reads: u64) -> u64 {

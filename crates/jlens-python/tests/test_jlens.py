@@ -1298,6 +1298,15 @@ def test_audit_spans_count_code_points():
     assert span in list(outputs(captured["audit"]["root"]))
 
 
+def test_builtins():
+    assert Expression("($f := $max; $map(items, $string) ~> $f())").builtins() == [
+        "map",
+        "max",
+        "string",
+    ]
+    assert Expression("sum(a) & $x").builtins() == []
+
+
 def test_reads_and_union_reads():
     expr = Expression("$sum(items[type = $kind].(unitPrice * quantity))")
     assert expr.reads() == {

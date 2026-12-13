@@ -268,6 +268,27 @@ names for the input and for each binding; `union` combines the answers of severa
 - **A binding named after a built-in function** shadows it during the evaluation, but the
   analysis takes the name as the built-in's: such an application cannot cut its input by it.
 
+## The functions an expression names
+
+An application that lets its users write expressions may allow only some built-in functions.
+`Expression::builtins` gives those an expression names, without the `$`, and the bindings of
+its `reads` the variables it names that it does not bind itself: an expression that names
+others can be refused before it runs.
+
+```rust,ignore
+{{#include ../../../crates/jlens-core/tests/guide.rs:builtins}}
+```
+
+- **A name counts wherever it is a variable**, called or not: `$map(xs, $string)` names
+  `string`, and `($f := $millis; $f())` names `millis`. It counts also where a variable of the
+  expression's, or a binding, of the same name takes the built-in's place
+  (`($sum := function($x) { $x }; $sum(1))` names `sum`). A step's name never calls a built-in
+  (`sum(a)` fails with `T1005`), and the copy a transform makes with `$clone` is not named.
+- **`$eval` evaluates a string**, whose names are known only then: an expression that names
+  `eval` may call any built-in, and `Reads::every_binding` says it may read any binding. To
+  allow it, refuse the other built-ins at evaluation too, as above: a host function of a
+  built-in's name takes its place, in the string as in the expression.
+
 ## Explaining results
 
 `evaluate_audited` records an audit tree of the evaluation: comparisons and their operands,

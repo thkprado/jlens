@@ -460,6 +460,12 @@ impl Expression {
         to_py(py, &reads)
     }
 
+    /// The built-in functions the expression names, without the `$`, sorted and each once
+    /// (`jlens_core::Expression::builtins`).
+    fn builtins(&self) -> Vec<&'static str> {
+        self.inner.builtins()
+    }
+
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         if let Ok(registered) = self.registered.try_read() {
             for r in registered.iter() {

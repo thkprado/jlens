@@ -586,6 +586,22 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
     }
 }
 
+/// The built-in functions a processed tree names as variables, sorted and each once (see
+/// [`Expression::builtins`](crate::Expression::builtins)). Unlike [`Variables::builtins`], a
+/// step's name does not count, as `sum()` never calls `$sum`, nor does the `$clone` a transform
+/// copies with, which the expression does not name.
+pub(crate) fn builtins(ast: &Ast) -> Vec<&'static str> {
+    let mut names = BTreeSet::new();
+    ast.root.walk(&mut |node| {
+        if let NodeKind::Variable { name } = &node.kind
+            && let Some(native) = functions::native(name)
+        {
+            names.insert(native.name);
+        }
+    });
+    names.into_iter().collect()
+}
+
 /// Analyses a processed tree for an evaluation against a [`Document`].
 pub(crate) fn variables(ast: &Ast) -> Variables {
     let bindings = Bindings::new();

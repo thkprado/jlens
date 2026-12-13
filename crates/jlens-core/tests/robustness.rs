@@ -438,6 +438,40 @@ proptest! {
         }
     }
 
+    /// `Expression::builtins` (0.40 #20) lists every built-in an evaluation may call: each one
+    /// it leaves out, taken by a host function that fails, changes no outcome. An expression
+    /// that names `$eval` may call any.
+    #[test]
+    fn an_evaluation_calls_only_the_builtins_named(source in expression()) {
+        if let Ok(expr) = Expression::compile(&source) {
+            let named = expr.builtins();
+            prop_assert!(named.is_sorted() && named.windows(2).all(|w| w[0] != w[1]), "{named:?}");
+            if !named.contains(&"eval") {
+                let options = Options::new()
+                    .timeout(Duration::from_millis(50))
+                    .max_depth(300)
+                    .now(0)
+                    .seed(1);
+                let mut refused = bindings();
+                for info in jlens_core::function_catalog() {
+                    // A transform copies with `$clone`, which it does not name.
+                    if !named.contains(&info.name) && info.name != "clone" {
+                        let fails = HostFunction::new(1, |_, _| {
+                            Err(Error::new("X0002").with("message", "a built-in not named"))
+                        });
+                        refused = refused.function(info.name, fails);
+                    }
+                }
+                let input = input();
+                let whole = outcome(expr.evaluate_with(Some(&input), &bindings(), &options));
+                let cut = outcome(expr.evaluate_with(Some(&input), &refused, &options));
+                if let (Some(whole), Some(cut)) = (whole, cut) {
+                    prop_assert_eq!(whole, cut, "{} names {:?}", source, named);
+                }
+            }
+        }
+    }
+
     #[test]
     fn cancelled_token_stops_every_evaluation(source in expression()) {
         if let Ok(expr) = Expression::compile(&source) {

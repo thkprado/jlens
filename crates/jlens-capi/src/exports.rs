@@ -33,6 +33,9 @@ export! {
     /// What an expression reads, evaluated with bindings `bindings` (0 for none): a reply with
     /// its reads as JSON text, or the error.
     jlens_reads(expression: u64, bindings: u64) -> u64 = crate::api::reads, crate::api::panicked;
+    /// The built-in functions an expression names: a reply with a JSON array of their names,
+    /// or the error.
+    jlens_builtins(expression: u64) -> u64 = crate::api::builtins, crate::api::panicked;
     /// The union of the reads in buffer `reads`, a JSON array: a reply with the union as JSON
     /// text, or the error.
     jlens_union_reads(reads: u64) -> u64 = crate::api::union_reads, crate::api::panicked;

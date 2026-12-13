@@ -1112,6 +1112,12 @@ export const cases = [
     ok(parsed.ast, "a partial tree");
   }],
 
+  ["builtins", (j) => {
+    const expr = new j.Expression("($f := $max; $map(items, $string) ~> $f())");
+    equal(expr.builtins(), ["map", "max", "string"], "named, aliased");
+    expr.free();
+    equal(new j.Expression("sum(a) & $x").builtins(), [], "none");
+  }],
   ["reads and unionReads", (j) => {
     const expr = new j.Expression("$sum(items[type = $kind].(unitPrice * quantity))");
     equal(expr.reads(), {

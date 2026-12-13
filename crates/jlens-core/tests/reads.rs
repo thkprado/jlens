@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jlens_core::reads::Reads;
-use jlens_core::{Bindings, Document, Expression, Options};
+use jlens_core::{Bindings, Document, Error, Expression, HostFunction, Options};
 use serde_json::{Map, Value};
 
 fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
@@ -382,4 +382,106 @@ fn a_callback_passed_as_it_is_keeps_its_context_when_cut() {
         .evaluate_document_with(&Document::undefined(), &[], &bindings, &Options::default())
         .unwrap();
     assert_eq!(result, Some(serde_json::json!("{\"secret\":42}")));
+}
+
+/// `Expression::builtins` (0.40 #20): every suite case gives its result, or its error code,
+/// when each built-in it does not name is taken by a host function that fails, so that no
+/// evaluation calls a built-in the list leaves out. Cases that name `$eval` are left out: the
+/// string it evaluates may name any built-in.
+#[test]
+fn every_suite_case_calls_only_the_builtins_it_names() {
+    let cases = cases();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for case in &cases {
+        let Ok(expr) = Expression::compile(&case.expr) else {
+            continue;
+        };
+        let named = expr.builtins();
+        assert!(named.is_sorted(), "{}: {named:?}", case.id);
+        if named.contains(&"eval") {
+            continue;
+        }
+        let plain = bindings(&case.bindings, None);
+        let whole = expr.evaluate_with(case.input.as_ref(), &plain, &case.options);
+        let mut refused = bindings(&case.bindings, None);
+        for info in jlens_core::function_catalog() {
+            // A transform copies with `$clone`, which it does not name.
+            if !named.contains(&info.name)
+                && info.name != "clone"
+                && !case.bindings.contains_key(info.name)
+            {
+                let fails = HostFunction::new(1, |_, _| {
+                    Err(Error::new("X0001").with("message", "a built-in not named"))
+                });
+                refused = refused.function(info.name, fails);
+            }
+        }
+        let refused = expr.evaluate_with(case.input.as_ref(), &refused, &case.options);
+        if let (Some(whole), Some(refused)) = (outcome(whole), outcome(refused)) {
+            compared += 1;
+            if whole != refused {
+                failures.push(format!(
+                    "{}: {}\n  builtins: {named:?}\n  whole:   {whole}\n  refused: {refused}",
+                    case.id, case.expr
+                ));
+            }
+        }
+    }
+    assert!(compared > 1000, "{compared} cases compared");
+    assert!(
+        failures.is_empty(),
+        "{} of {compared} cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn the_builtins_an_expression_names() {
+    let cases: [(&str, &[&str]); 12] = [
+        ("$sum(a) + $count(a)", &["count", "sum"]),
+        // Named, not called.
+        ("$map(items, $string)", &["map", "string"]),
+        // Through an alias, and on the right of `~>`.
+        ("($f := $max; a ~> $f())", &["max"]),
+        ("a ~> $uppercase", &["uppercase"]),
+        // A partial application, a lambda's body, a predicate, a sort key, a group, a template.
+        ("$substring(?, 1)", &["substring"]),
+        ("function($x) { $abs($x) }", &["abs"]),
+        (
+            "items[$contains(name, 'a')]^($length(name)){name: $sum(price)}",
+            &["contains", "length", "sum"],
+        ),
+        ("«total: {$sum(price)}»", &["sum"]),
+        // A local of a built-in's name counts as the built-in.
+        ("($sum := function($x) { $x }; $sum(1))", &["sum"]),
+        // A step's name never calls a built-in; a transform's copy is not named.
+        ("sum(a)", &[]),
+        ("$ ~> | a | {'b': 1} |", &[]),
+        ("$eval(s) & $ & $$ & $x", &["eval"]),
+    ];
+    for (source, expected) in cases {
+        let expr = Expression::compile(source).unwrap();
+        assert_eq!(expr.builtins(), expected, "{source}");
+    }
+}
+
+/// What `$eval` evaluates names built-ins the list cannot give, which a binding of the same
+/// name refuses all the same (the guide's advice, 0.40 #20): its error comes back as `D3121`,
+/// as every error of the string's does.
+#[test]
+fn a_binding_refuses_a_builtin_inside_eval() {
+    let expr = Expression::compile("$eval('$' & 'now()')").unwrap();
+    assert_eq!(expr.builtins(), ["eval"]);
+    let refused = Bindings::new().function(
+        "now",
+        HostFunction::new(0, |_, _| {
+            Err(Error::new("X0001").with("message", "$now is not allowed"))
+        }),
+    );
+    let error = expr.evaluate(None, &refused).unwrap_err();
+    assert_eq!(error.code(), "D3121");
+    let allowed = expr.evaluate(None, &Bindings::new()).unwrap();
+    assert!(allowed.is_some_and(|now| now.is_string()));
 }

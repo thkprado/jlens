@@ -474,6 +474,26 @@ would:
 The fields skipped are checked as JSON syntax only: a number too large for a `double`, which a
 full parse rejects, passes there.
 
+## The functions an expression names
+
+An application that lets its users write expressions may allow only some built-in functions.
+`builtins()` gives those an expression names, without the `$`, sorted, and the bindings of its
+reads the variables it names that it does not bind itself: an expression that names others can be
+refused before it runs.
+
+```java
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:builtins}}
+```
+
+A name counts wherever it is a variable, called or not (`$map(xs, $string)` names `string`), and
+where a variable of the expression's, or a binding, of the same name takes the built-in's place.
+`$eval` evaluates a string, whose names are known only then: an expression that names `eval` may
+call any built-in. An application that allows it refuses the others at evaluation too, with a host
+function of each one's name in the bindings, which takes the built-in's place in the string as in
+the expression: its exception comes back as a `JlensException` with code `D3121`, as every error of
+the string's does. Leave `$clone` alone, as every transform copies with it. The
+[Rust guide](crate.md#the-functions-an-expression-names) says more.
+
 ## Explaining results
 
 `evaluateWithAudit` evaluates and records how the result was reached; see the

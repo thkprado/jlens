@@ -380,6 +380,65 @@ fn fields_read() -> Result<()> {
 }
 
 #[test]
+fn functions_allowed() -> Result<()> {
+    use jlens_core::{Bindings, Expression, HostFunction};
+    // ANCHOR: builtins
+    // The built-in functions and the variables this application's users may name.
+    let functions = ["round", "sum", "string"];
+    let variables = ["rate"];
+    let refusal = |source: &str| -> Result<Option<String>> {
+        let expression = Expression::compile(source)?;
+        if let Some(name) = expression
+            .builtins()
+            .into_iter()
+            .find(|n| !functions.contains(n))
+        {
+            return Ok(Some(format!("${name} is not allowed")));
+        }
+        let reads = expression.reads();
+        if let Some(name) = reads
+            .bindings()
+            .keys()
+            .find(|n| !variables.contains(&n.as_str()))
+        {
+            return Ok(Some(format!("${name} is not defined")));
+        }
+        Ok(None)
+    };
+    assert_eq!(refusal("$round($sum(items.price) * $rate, 2)")?, None);
+    assert_eq!(refusal("$now()")?.as_deref(), Some("$now is not allowed"));
+    assert_eq!(
+        refusal("($f := $millis; $f())")?.as_deref(),
+        Some("$millis is not allowed")
+    );
+    assert_eq!(
+        refusal("$secret")?.as_deref(),
+        Some("$secret is not defined")
+    );
+
+    // `$eval` evaluates a string, which may name any built-in: an application that allows it
+    // refuses the others at evaluation, with a host function in each one's place. `$clone`
+    // stays, as every transform copies with it.
+    let mut bindings = Bindings::new().var("rate", 0.2);
+    for function in jlens_core::function_catalog() {
+        let name = function.name;
+        if !functions.contains(&name) && !["eval", "clone"].contains(&name) {
+            let refused = HostFunction::new(0, move |_, _| {
+                Err(jlens_core::Error::new("APP01")
+                    .with("message", format!("${name} is not allowed")))
+            });
+            bindings = bindings.function(name, refused);
+        }
+    }
+    let expression = Expression::compile("$eval('$now()')")?;
+    // An error of the string's comes back as `D3121`, with its message.
+    let error = expression.evaluate(None, &bindings).unwrap_err();
+    assert_eq!(error.code(), "D3121");
+    // ANCHOR_END: builtins
+    Ok(())
+}
+
+#[test]
 fn audit() -> Result<()> {
     use jlens_core::{Bindings, Expression, Options};
     use serde_json::json;

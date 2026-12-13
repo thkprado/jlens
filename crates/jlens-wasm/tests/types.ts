@@ -93,6 +93,7 @@ export async function check(): Promise<void> {
   const input: Read | undefined = reads.input;
   const every: true | undefined = unionReads([reads, expr.reads()]).everyBinding;
   const fields = input === true ? [] : Object.keys(input ?? {});
+  const named: string[] = expr.builtins();
   const type: string = expr.ast().type;
   expr.free();
 

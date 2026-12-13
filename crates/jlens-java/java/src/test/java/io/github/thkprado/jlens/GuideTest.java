@@ -15,6 +15,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -331,6 +332,34 @@ class GuideTest {
             }
         }
         // ANCHOR_END: document_read
+    }
+
+    @Test
+    void builtins() {
+        // ANCHOR: builtins
+        Set<String> functions = Set.of("round", "sum", "string");
+        Set<String> variables = Set.of("rate");
+        try (Expression expression = Expression.compile(
+                "($f := $millis; $round($sum(items.price) * $rate, 2) & $f())")) {
+            List<String> refused = expression.builtins().stream()
+                    .filter(name -> !functions.contains(name))
+                    .toList();
+            assertEquals(List.of("millis"), refused);
+            assertTrue(variables.containsAll(expression.reads().bindings().keySet()));
+        }
+        // `$eval` evaluates a string, which may name any built-in: an application that allows
+        // it refuses them at evaluation too, with a host function in each one's place.
+        try (Bindings bindings = Bindings.builder()
+                        .function("now", 0, args -> {
+                            throw new IllegalArgumentException("$now is not allowed");
+                        })
+                        .build();
+                Expression expression = Expression.compile("$eval('$now()')")) {
+            JlensException error = assertThrows(
+                    JlensException.class, () -> expression.evaluate(null, bindings));
+            assertEquals("D3121", error.code());   // an error of the string's
+        }
+        // ANCHOR_END: builtins
     }
 
     @Test

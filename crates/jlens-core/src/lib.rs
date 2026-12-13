@@ -241,6 +241,31 @@ impl Expression {
             .hides(bindings, &[])
     }
 
+    /// The built-in functions the expression names, without the `$`, sorted and each once: an
+    /// application that allows only some functions refuses the expressions that name others.
+    ///
+    /// A name counts wherever it is a variable, called or not: `$map(xs, $string)` names
+    /// `string`, and `($f := $max; $f(a))` names `max`. It counts also where a variable of the
+    /// expression's, or a binding, of the same name takes the built-in's place
+    /// (`($sum := function($x) { $x }; $sum(1))` names `sum`). A step's name never calls a
+    /// built-in (`sum(a)` fails with `T1005`), and the copy a transform makes is not named.
+    ///
+    /// What a string given to `$eval` names is known only when it is evaluated: an expression
+    /// that names `eval` may call any built-in ([`reads::Reads::every_binding`] is then set
+    /// too), and only a binding that takes a built-in's place refuses it there.
+    ///
+    /// The list is found on each call, in time linear in the size of the expression.
+    ///
+    /// ```
+    /// use jlens_core::Expression;
+    ///
+    /// let expr = Expression::compile("($f := $max; $map(items, $string) ~> $f())").unwrap();
+    /// assert_eq!(expr.builtins(), ["map", "max", "string"]);
+    /// ```
+    pub fn builtins(&self) -> Vec<&'static str> {
+        reads::builtins(&self.compiled.ast)
+    }
+
     /// Where in its source the expression reads each field and uses a value whole, by the
     /// analysis of [`reads_with`](Expression::reads_with) with `bindings`: what rewriting the
     /// names of renamed fields takes ([`reads::Sites`]).

@@ -787,6 +787,19 @@ fn reads_are_json_and_their_union_prunes_a_document() {
 }
 
 #[test]
+fn builtins_are_a_json_array_of_names() {
+    let expression = compile("($f := $max; $map(items, $string) ~> $f())");
+    assert_eq!(
+        json(reply(jlens_builtins(expression))),
+        json!(["map", "max", "string"])
+    );
+    assert_eq!(json(reply(jlens_builtins(compile("sum(a)")))), json!([]));
+    assert_eq!(code(&reply(jlens_builtins(u64::MAX))), "U2002");
+    jlens_expression_free(expression);
+    assert_eq!(code(&reply(jlens_builtins(expression))), "U2002");
+}
+
+#[test]
 fn reads_not_in_their_form_fail_with_u2005() {
     for given in ["{}", "[{\"input\": 1}]", "[{\"inputs\": true}]", "["] {
         let Reply::Error(error) = with_buffer(given, |b| jlens_union_reads(b)) else {

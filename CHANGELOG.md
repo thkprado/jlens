@@ -31,6 +31,13 @@ All notable changes are recorded here. The format follows
   and a choice of them are known, as declared and never undefined: the signature is the
   application's promise, which the evaluation does not check. A function that may give
   nothing is declared without a result type, and its calls stay unknown.
+- The built-in functions an expression names, for an application that allows only some
+  (0.40 #20): `Expression::builtins` in Rust, `builtins()` in Python, Java and WebAssembly, and
+  `jlens_builtins` in the C API give their names, without the `$`, sorted. A name counts
+  wherever it is a variable, called or not, through an alias too (`($f := $millis; $f())`
+  names `millis`), and where a variable or a binding of its name takes the built-in's place.
+  An expression that names `eval` may call any built-in, which only a host function of its
+  name refuses at evaluation; the guides show both checks, *The functions an expression names*.
 
 ### Fixed
 

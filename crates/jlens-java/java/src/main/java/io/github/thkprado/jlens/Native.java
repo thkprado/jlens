@@ -70,6 +70,7 @@ final class Native {
     private static final MethodHandle EXPRESSION_FREE = function("jlens_expression_free", U32, U64);
     private static final MethodHandle READS = function("jlens_reads", U64, U64, U64);
     private static final MethodHandle UNION_READS = function("jlens_union_reads", U64, U64);
+    private static final MethodHandle BUILTINS = function("jlens_builtins", U64, U64);
     private static final MethodHandle OPTIONS_NEW = function("jlens_options_new", U64, U64);
     private static final MethodHandle OPTIONS_FREE = function("jlens_options_free", U32, U64);
     private static final MethodHandle DOCUMENT_TAKE = function("jlens_document_take", U64, U64, U64);
@@ -168,6 +169,14 @@ final class Native {
     static long reads(long expression, long bindings) {
         try {
             return (long) READS.invokeExact(expression, bindings);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    static long builtins(long expression) {
+        try {
+            return (long) BUILTINS.invokeExact(expression);
         } catch (Throwable e) {
             throw failed(e);
         }

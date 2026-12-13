@@ -87,6 +87,19 @@ class ExpressionTest {
         expression.close();
         assertThrows(IllegalStateException.class, expression::evaluateJson);
         assertThrows(IllegalStateException.class, expression::reads);
+        assertThrows(IllegalStateException.class, expression::builtins);
+    }
+
+    @Test
+    void theBuiltinsAnExpressionNames() {
+        try (Expression expression =
+                Expression.compile("($f := $max; $map(items, $string) ~> $f())")) {
+            assertEquals(List.of("map", "max", "string"), expression.builtins());
+            assertThrows(UnsupportedOperationException.class, () -> expression.builtins().clear());
+        }
+        try (Expression expression = Expression.compile("sum(a) & $x")) {
+            assertEquals(List.of(), expression.builtins());
+        }
     }
 
     @Test
