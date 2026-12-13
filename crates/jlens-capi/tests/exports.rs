@@ -769,6 +769,20 @@ fn reads_are_json_and_their_union_prunes_a_document() {
     let none = json(with_buffer("[]", |b| jlens_union_reads(b)));
     assert_eq!(none, json!({"bindings": {}}));
 
+    // One value read as the input of one expression and as a variable of another.
+    let reads_v = json(reply(jlens_reads(compile("$v.c[0] + $count($v.a)"), 0)));
+    let reads = json!([reads_a["input"], reads_v["bindings"]["v"]]).to_string();
+    let read = json(with_buffer(&reads, |b| jlens_union_read(b)));
+    assert_eq!(read, json!({"a": {"b": true}, "c": true}));
+    let whole = json(with_buffer(r#"[{"a": true}, true]"#, |b| {
+        jlens_union_read(b)
+    }));
+    assert_eq!(whole, json!(true));
+    let none = json(with_buffer("[]", |b| jlens_union_read(b)));
+    assert_eq!(none, json!({}));
+    let invalid = with_buffer(r#"[false]"#, |b| jlens_union_read(b));
+    assert_eq!(code(&invalid), "U2005");
+
     let input = r#"{"a": {"b": 1, "x": 2}, "c": [1, 2], "d": 3}"#;
     let pruned = document(input, Some(&union["input"].to_string()));
     assert_eq!(on_document(a, pruned, 0), Reply::Json("1".into()));

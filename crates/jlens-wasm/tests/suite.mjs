@@ -1150,6 +1150,20 @@ export const cases = [
     }
   }],
 
+  ["unionRead", (j) => {
+    // One value, the input of one expression and the variable $doc of another.
+    const read = j.unionRead([
+      new j.Expression("a.b").reads().input,
+      new j.Expression("$count($doc.c)").reads().bindings.doc,
+    ]);
+    equal(read, { a: { b: true }, c: {} });
+    equal(j.unionRead([{ a: true }, true]), true, "whole");
+    equal(j.unionRead([]), {}, "empty union");
+    for (const bad of [{}, [false], [{ a: 1 }], [null]]) {
+      throws(() => j.unionRead(bad), (e) => ok(e instanceof TypeError, "a TypeError"));
+    }
+  }],
+
   ["inferSchema with overrides", (j) => {
     const schema = j.inferSchema([order], {
       "items[].type": { description: "Product category", enum: ["apparel", "electronic", "toy"] },

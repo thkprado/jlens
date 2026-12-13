@@ -425,6 +425,18 @@ an arity or a signature:
 A host function bound but not called costs nothing: the evaluation looks it up when a name is
 not found in its own frames ([ADR 0006](../adr/0006-host-functions.md#amendment-host-functions-looked-up-on-a-miss-025)).
 
+**The arguments are converted at each call**, into new Java objects, a list bound to a variable
+(`$prefixes`) as well as one the expression builds. A large constant argument pays that at
+every call: on 0.39.0, a list of 3,737 prefixes took about 0.16 ms a call to convert, so testing
+1,410 codes against it through a host function took 223 ms. Written in JSONata, with the list
+bound once, the same test took 10.3 ms:
+
+```java
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:constant_list}}
+```
+
+A host function that holds the list itself, rather than receiving it, avoids the conversion too.
+
 ### Exceptions
 
 An exception thrown by a host function is thrown again by the evaluation, the same object,
@@ -524,6 +536,14 @@ would:
 
 The fields skipped are checked as JSON syntax only: a number too large for a `double`, which a
 full parse rejects, passes there.
+
+A document that is the input of some expressions and a variable of others keeps what any of
+them reads of it: `Read.union` unites the `input()` of the first with the entry of `bindings()`
+of the others, as `Reads.union` unites whole answers:
+
+```java
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:read_union}}
+```
 
 ## The functions an expression names
 

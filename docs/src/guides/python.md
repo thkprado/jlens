@@ -236,6 +236,18 @@ like built-in functions:
 - **Precedence:** a function in the bindings replaces a registered function of the same name,
   and both replace a built-in function.
 
+**The arguments are converted at each call**, into new Python objects, a list bound to a
+variable (`$prefixes`) as well as one the expression builds. A large constant argument pays that
+at every call: measured in the Java package on 0.39.0, which converts the same way, a list of
+3,737 prefixes took about 0.16 ms a call, so testing 1,410 codes against it through a host
+function took 223 ms. Written in JSONata, with the list bound once, the same test took 10.3 ms:
+
+```python
+{{#include ../../../crates/jlens-python/tests/guide/host_functions.py:constant_list}}
+```
+
+A host function that holds the list itself, rather than receiving it, avoids the conversion too.
+
 ### Exceptions
 
 An exception raised by a host function is raised again by the evaluation as is, the same
@@ -338,6 +350,13 @@ each expression that went into the union as the whole one would:
 The fields skipped are checked as JSON syntax only: a number too large for a float, which a full
 parse rejects, passes there.
 
+`union_read` unites `Read`s of one value: what an application keeps, or fetches, of a value that
+is the input of some expressions and a binding of others:
+
+```python
+{{#include ../../../crates/jlens-python/tests/guide/reads.py:read_union}}
+```
+
 ## The functions an expression names
 
 An application that lets its users write expressions may allow only some built-in functions.
@@ -413,8 +432,9 @@ for Python.
 
 The package ships type stubs and `py.typed`. `Expression`, `Document`, `Function` and
 `JlensError` are typed, and so are the values `evaluate_with_audit` takes and returns:
-`AuditResult`, `ErrorInfo` and `CaptureLimits`, which are `TypedDict`s, and those `reads` and
-`union_reads` return: `Reads`, a `TypedDict`, and `Read`. Results of `evaluate` are `Any`.
+`AuditResult`, `ErrorInfo` and `CaptureLimits`, which are `TypedDict`s, and those `reads`,
+`union_reads` and `union_read` return: `Reads`, a `TypedDict`, and `Read`. Results of `evaluate`
+are `Any`.
 
 ## What the package leaves out
 

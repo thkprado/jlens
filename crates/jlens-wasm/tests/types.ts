@@ -44,6 +44,7 @@ import init, {
   nativeMemory,
   type NativeMemory,
   parseRecover,
+  unionRead,
   unionReads,
   usesChanges,
   schemaReport,
@@ -93,6 +94,7 @@ export async function check(): Promise<void> {
   const input: Read | undefined = reads.input;
   const every: true | undefined = unionReads([reads, expr.reads()]).everyBinding;
   const fields = input === true ? [] : Object.keys(input ?? {});
+  const either: Read = unionRead([input ?? true, true]);
   const named: string[] = expr.builtins();
   const type: string = expr.ast().type;
   expr.free();

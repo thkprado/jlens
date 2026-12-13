@@ -39,6 +39,9 @@ export! {
     /// The union of the reads in buffer `reads`, a JSON array: a reply with the union as JSON
     /// text, or the error.
     jlens_union_reads(reads: u64) -> u64 = crate::api::union_reads, crate::api::panicked;
+    /// The union of the reads of one value in buffer `reads`, a JSON array of `Read`s: a reply
+    /// with the union as JSON text (`{}` for none), or the error.
+    jlens_union_read(reads: u64) -> u64 = crate::api::union_read, crate::api::panicked;
     /// Makes options from the JSON text in buffer `options`: a reply with their handle or the
     /// error.
     jlens_options_new(options: u64) -> u64 = crate::api::options_new, crate::api::panicked;

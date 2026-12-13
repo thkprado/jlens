@@ -841,6 +841,25 @@ fn union_reads<'py>(reads: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     to_py(reads.py(), &union)
 }
 
+/// What several expressions read of one value: the union of `Read`s, such as one expression's
+/// `"input"` and another's binding. An empty list gives `{}`, which unites with any read to that
+/// read. Raises a `TypeError` when `reads` is not a list or a tuple, and a `ValueError` when an
+/// item is not a `Read`.
+#[pyfunction]
+fn union_read<'py>(reads: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let Json::Array(items) = convert::to_json(reads, "reads")? else {
+        return Err(PyTypeError::new_err("reads must be a list"));
+    };
+    let mut union = jlens_core::reads::Read::Fields(Default::default());
+    for item in items {
+        let item: jlens_core::reads::Read = serde_json::from_value(item)
+            .map_err(|e| PyValueError::new_err(format!("invalid read: {e}")))?;
+        union = union.union(&item);
+    }
+    let union = serde_json::to_value(&union).map_err(json_error)?;
+    to_py(reads.py(), &union)
+}
+
 /// The native module of the `jlens` package.
 #[pymodule(gil_used = false)]
 fn _jlens(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -849,6 +868,7 @@ fn _jlens(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Document>()?;
     m.add_class::<Function>()?;
     m.add_function(wrap_pyfunction!(union_reads, m)?)?;
+    m.add_function(wrap_pyfunction!(union_read, m)?)?;
     m.add_function(wrap_pyfunction!(native_memory, m)?)?;
     m.add_function(wrap_pyfunction!(set_documents_memory_limit, m)?)?;
     m.add_function(wrap_pyfunction!(documents_memory_held, m)?)?;

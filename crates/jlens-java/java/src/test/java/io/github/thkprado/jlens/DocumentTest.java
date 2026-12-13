@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,6 +50,22 @@ class DocumentTest {
                 assertEquals("3", other.evaluateJson(document));
             }
         }
+    }
+
+    @Test
+    void keepsWhatTheExpressionsReadOfItAsInputOrVariable() {
+        try (Expression names = Expression.compile("items.name");
+                Expression other = Expression.compile("$count($doc.other)")) {
+            Read read = Read.union(List.of(names.reads().input(), other.reads().bindings().get("doc")));
+            assertEquals(Read.fromJson("{\"items\":{\"name\":true},\"other\":{}}"), read);
+            try (Document document = Document.fromJson(TEXT, read)) {
+                assertEquals("[\"a\",\"b\"]", names.evaluateJson(document));
+                assertEquals(3L, other.evaluate((Document) null, Map.of("doc", document)));
+            }
+        }
+        assertEquals(Read.WHOLE, Read.union(List.of(Read.fromJson("{\"a\":true}"), Read.WHOLE)));
+        assertEquals(new Read.Fields(Map.of()), Read.union(List.of()));
+        assertThrows(NullPointerException.class, () -> Read.union(Arrays.asList(Read.WHOLE, null)));
     }
 
     @Test

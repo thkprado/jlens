@@ -13,6 +13,7 @@
 jlens-capi::api::<Input as Drop>::drop  False: it holds a `source::Input`, another type of the same name.
 jlens-capi::api::reads_text  Converts a `Reads`, whose `Read`s nest at most `MAX_DEPTH` (100) levels.
 jlens-capi::api::union_text  Converts a `Reads`, whose `Read`s nest at most `MAX_DEPTH` (100) levels.
+jlens-capi::api::union_read_text  Converts a `Read` that nests at most `MAX_DEPTH` (100) levels, as the union of such `Read`s does.
 jlens-capi::audit::limits  Converts `CaptureLimits`, a flat object.
 jlens-capi::schema::changes_text  Converts a list of changes, each a few levels deep.
 jlens-capi::schema::diagnostics_text  Converts a list of diagnostics, each a few levels deep.
@@ -87,6 +88,7 @@ jlens-regress::*  Upstream's code, ported one commit at a time (ADR 0009, 0020):
 # jlens-python
 jlens-python::Expression::reads  Converts a `Reads`, whose `Read`s nest at most `MAX_DEPTH` (100) levels.
 jlens-python::union_reads  Converts a `Reads`, whose `Read`s nest at most `MAX_DEPTH` (100) levels.
+jlens-python::union_read  Converts a `Read` that nests at most `MAX_DEPTH` (100) levels, as the union of such `Read`s does.
 
 # jlens-schema
 jlens-schema::service::declared_values::collect  Stops at a depth of 32.

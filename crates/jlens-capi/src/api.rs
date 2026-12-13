@@ -182,6 +182,28 @@ fn union_text(reads: u64) -> Result<Vec<u8>, Vec<u8>> {
     ))
 }
 
+/// Replies with the union of the reads in buffer `reads`, a JSON array of `Read`s (`true` or an
+/// object of reads), as the `input` of what `reads` replies with: what any of several
+/// expressions reads of one value. An empty array gives `{}`, the value with none of its fields,
+/// which unites with any read to that read.
+pub fn union_read(reads: u64) -> u64 {
+    reply(union_read_text(reads))
+}
+
+fn union_read_text(reads: u64) -> Result<Vec<u8>, Vec<u8>> {
+    let all: Vec<Read> = buffers::with(reads, |bytes| serde_json::from_slice(bytes))
+        .ok_or_else(|| unknown("buffer", reads))?
+        .map_err(|e| invalid("reads", e.to_string()))?;
+    let union = all
+        .iter()
+        .fold(Read::Fields(Default::default()), |union, read| {
+            union.union(read)
+        });
+    Ok(json_reply(
+        &serde_json::to_value(&union).unwrap_or_default(),
+    ))
+}
+
 /// Makes options from the JSON text in buffer `options`, which stays the caller's, and replies
 /// with their handle or a `U2005` error. The text is an object with `timeout` (milliseconds),
 /// `maxDepth`, `maxSteps`, `maxStringLength`, `maxArrayLength`, `maxResultSize`,

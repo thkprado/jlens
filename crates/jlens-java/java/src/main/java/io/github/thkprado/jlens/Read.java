@@ -1,9 +1,11 @@
 package io.github.thkprado.jlens;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 import java.util.TreeMap;
 
 /**
@@ -83,6 +85,28 @@ public sealed interface Read permits Read.Whole, Read.Fields {
         @Override
         public String toString() {
             return "Fields[" + toJson() + "]";
+        }
+    }
+
+    /**
+     * What several expressions read of one value: the read to keep for a {@link Document} that
+     * is the input of some expressions and a variable of others. {@link Whole} absorbs any read,
+     * and fields read by several reads unite their reads.
+     *
+     * @param reads the reads of the value, such as an expression's {@link Reads#input()} and
+     *     another's {@link Reads#bindings()} entry
+     * @return their union; for none, {@code Fields} with no fields, which unites with any read
+     *     to that read
+     * @throws NullPointerException when {@code reads} or a read in it is {@code null}
+     */
+    static Read union(Collection<Read> reads) {
+        StringJoiner json = new StringJoiner(",", "[", "]");
+        reads.forEach(read -> json.add(read.toJson()));
+        long buffer = Native.buffer(json.toString());
+        try {
+            return fromJson(Native.json(Native.unionRead(buffer)));
+        } finally {
+            Native.free(buffer);
         }
     }
 

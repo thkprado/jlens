@@ -14,6 +14,7 @@ from ._jlens import (
     __version__,
     documents_memory_held,
     set_documents_memory_limit,
+    union_read,
     union_reads,
 )
 from ._types import AuditResult, CaptureLimits, ErrorInfo, NativeMemory, Read, Reads
@@ -33,6 +34,7 @@ __all__ = [
     "documents_memory_held",
     "native_memory",
     "set_documents_memory_limit",
+    "union_read",
     "union_reads",
 ]
 

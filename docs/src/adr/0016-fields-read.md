@@ -394,3 +394,14 @@ where a wrong answer is silent. The items left out would need a stand-in to keep
 `Read` of the public API cannot say any of this without changing its JSON form. An application
 that reads a few items of a long variable has two ways that convert nothing: the variable as a
 `Document` of `evaluate_document_with`, or `evaluate_with`, which reads it lazily.
+
+## Amendment: the union of `Read`s in the packages (0.40)
+
+A value can be the input of some expressions and a variable of others, as a Java `Document` is
+when it is passed both ways. What to keep of it is the union of a `Read` from each: the `input`
+of some answers and an entry of the `bindings` of others. Rust had `Read::union`; the packages
+had only the union of whole `Reads`, which an application met by wrapping each `Read` as the
+input of a `Reads` of its own (roadmap 0.40 #22). Each package now unites `Read`s:
+`jlens_union_read` in the C API, `Read.union` in Java, `union_read` in Python and `unionRead` in
+WebAssembly, each taking a list of `Read`s. The union of none is `{}`, the value with none of its
+fields, which unites with any `Read` to that `Read`; `Read` has no form for reading nothing.

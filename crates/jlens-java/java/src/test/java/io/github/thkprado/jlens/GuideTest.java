@@ -245,6 +245,16 @@ class GuideTest {
             assertEquals(10L, expression.evaluate(order, bindings));
         }
         // ANCHOR_END: host_functions
+
+        // ANCHOR: constant_list
+        List<String> prefixes = List.of("40011234", "40015678");   // thousands, in practice
+        Map<String, Object> batch = Map.of("items", List.of(
+                Map.of("code", "4001567890"), Map.of("code", "5001567890")));
+        try (Bindings bindings = Bindings.builder().value("prefixes", prefixes).build();
+                Expression known = Expression.compile("items[$substring(code, 0, 8) in $prefixes].code")) {
+            assertEquals("4001567890", known.evaluate(batch, bindings));
+        }
+        // ANCHOR_END: constant_list
     }
 
     @Test
@@ -355,6 +365,18 @@ class GuideTest {
             }
         }
         // ANCHOR_END: document_read
+
+        // ANCHOR: read_union
+        try (Expression big = Expression.compile("total > 100");
+                Expression gold = Expression.compile("$order.customer.tier = 'gold'")) {
+            // The document is the input of one expression and the variable $order of the other.
+            Read read = Read.union(List.of(big.reads().input(), gold.reads().bindings().get("order")));
+            try (Document document = Document.fromJson(text, read)) {
+                assertEquals(true, big.evaluate(document));
+                assertEquals(true, gold.evaluate((Document) null, Map.of("order", document)));
+            }
+        }
+        // ANCHOR_END: read_union
     }
 
     @Test

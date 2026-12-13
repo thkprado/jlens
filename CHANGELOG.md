@@ -49,6 +49,14 @@ All notable changes are recorded here. The format follows
   names `millis`), and where a variable or a binding of its name takes the built-in's place.
   An expression that names `eval` may call any built-in, which only a host function of its
   name refuses at evaluation; the guides show both checks, *The functions an expression names*.
+- The union of `Read`s, which Rust had (`Read::union`), in every package (0.40 #22):
+  `Read.union` in Java, `union_read` in Python, `unionRead` in WebAssembly and
+  `jlens_union_read` in the C API unite what several expressions read of one value, such as a
+  document that is the input of some and a variable of others. The union of none is `{}`.
+- The Java, Python and WebAssembly guides say that a host function's arguments are converted at
+  each call, a list bound to a variable as well, and show a large constant list tested in
+  JSONata instead (`$substring(code, 0, 8) in $prefixes`), which took 10.3 ms where the host
+  function took 223 ms (0.40 #22).
 
 ### Fixed
 

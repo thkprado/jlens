@@ -73,6 +73,8 @@ enum Call {
     Reads(usize),
     /// The union of the reads in one of the buffers.
     UnionReads(usize),
+    /// The union of the reads of one value in one of the buffers.
+    UnionRead(usize),
     FreeBuffer(usize),
     FreeExpression(usize),
     FreeOptions(usize),
@@ -117,6 +119,7 @@ fn call() -> impl Strategy<Value = Call> {
             .prop_map(|(e, d, l, o)| Call::EvaluateWith(e, d, l, o)),
         1 => any::<usize>().prop_map(Call::Reads),
         1 => any::<usize>().prop_map(Call::UnionReads),
+        1 => any::<usize>().prop_map(Call::UnionRead),
         2 => any::<usize>().prop_map(Call::FreeBuffer),
         2 => any::<usize>().prop_map(Call::FreeExpression),
         1 => any::<usize>().prop_map(Call::FreeOptions),
@@ -353,6 +356,16 @@ proptest! {
                 Call::UnionReads(index) => {
                     let Some(reads) = pick(&buffers_made, index) else { continue };
                     match (reply(jlens_union_reads(reads.handle))?, reads.live) {
+                        (replied, false) => prop_assert_eq!(replied, unknown()),
+                        (Replied::Value, true) => {}
+                        (replied, true) => {
+                            prop_assert_eq!(replied, Replied::Error("U2005".to_owned()));
+                        }
+                    }
+                }
+                Call::UnionRead(index) => {
+                    let Some(reads) = pick(&buffers_made, index) else { continue };
+                    match (reply(jlens_union_read(reads.handle))?, reads.live) {
                         (replied, false) => prop_assert_eq!(replied, unknown()),
                         (Replied::Value, true) => {}
                         (replied, true) => {

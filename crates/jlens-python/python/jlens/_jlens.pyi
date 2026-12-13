@@ -12,6 +12,7 @@ __all__ = [
     "Function",
     "JlensError",
     "__version__",
+    "union_read",
     "union_reads",
 ]
 
@@ -209,6 +210,12 @@ def union_reads(reads: list[Reads] | tuple[Reads, ...]) -> Reads:
     """What any of several expressions reads: an input cut down to the union gives each of them
     its result. Raises a `ValueError` when an item is not in the form `Expression.reads`
     returns."""
+
+def union_read(reads: list[Read] | tuple[Read, ...]) -> Read:
+    """What several expressions read of one value: the union of `Read`s, such as one expression's
+    `"input"` and another's binding. `True` absorbs any read, and fields read by several reads
+    unite their reads; an empty list gives `{}`, which unites with any read to that read. Raises a
+    `ValueError` when an item is not a `Read`."""
 
 class JlensError(Exception):
     """A JSONata error. Offsets count code points, the unit of `str`."""

@@ -991,6 +991,14 @@ export interface UnsureRename {
 export function unionReads(reads: Reads[]): Reads;
 
 /**
+ * What several expressions read of one value: the union of `Read`s, such as one expression's
+ * `input` and another's binding. `true` absorbs any read, and fields read by several reads unite
+ * their reads; no reads give `{}`, which unites with any read to that read. Throws a `TypeError`
+ * when an item is not a `Read`.
+ */
+export function unionRead(reads: Read[]): Read;
+
+/**
  * What a load of `schema` does not read, with the documents that `sources` gives: the `$ref`s
  * it does not follow. A `LanguageService` made of the same schema and sources leaves their
  * places unknown, so that nothing is warned under them. Throws a `TypeError` for a document

@@ -503,6 +503,24 @@ pub fn union_reads(reads: JsValue) -> Result<JsValue, JsValue> {
     Ok(ser_to_js(&union))
 }
 
+/// What several expressions read of one value: the union of `Read`s, such as one expression's
+/// `input` and another's binding; `{}` for none. Throws a `TypeError` when an item is not a
+/// `Read`.
+#[wasm_bindgen(js_name = unionRead, skip_typescript)]
+pub fn union_read(reads: JsValue) -> Result<JsValue, JsValue> {
+    convert::install_hooks();
+    let Some(Value::Array(items)) = from_js(&reads, "reads")? else {
+        return Err(type_error("reads must be an array"));
+    };
+    let mut union = jlens_core::reads::Read::Fields(Default::default());
+    for item in items {
+        let item: jlens_core::reads::Read =
+            serde_json::from_value(item).map_err(|e| type_error(&format!("invalid read: {e}")))?;
+        union = union.union(&item);
+    }
+    Ok(ser_to_js(&union))
+}
+
 /// Parses an expression, recovering from syntax errors: returns the (partial) syntax tree and
 /// every problem found. This never throws.
 #[wasm_bindgen(js_name = parseRecover, unchecked_return_type = "ParseResult")]

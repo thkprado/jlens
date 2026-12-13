@@ -292,6 +292,19 @@ expr.registerFunction("shipping", (weight, region) => weight * rates[region], "<
 - **Precedence:** a function in the bindings replaces a registered function of the same name,
   and both replace a built-in function.
 
+**The arguments are converted at each call**, into new JavaScript values, a list bound to a
+variable (`$prefixes`) as well as one the expression builds. A large constant argument pays that
+at every call: measured in the Java package on 0.39.0, which converts the same way, a list of
+3,737 prefixes took about 0.16 ms a call, so testing 1,410 codes against it through a host
+function took 223 ms. Written in JSONata, with the list bound once, the same test took 10.3 ms:
+
+```js
+const known = new Expression("items[$substring(code, 0, 8) in $prefixes].code");
+known.evaluate(batch, { prefixes });
+```
+
+A host function that holds the list itself, rather than receiving it, avoids the conversion too.
+
 The [Rust crate guide](crate.md#host-functions) describes the same model.
 
 ### Functions as arguments
@@ -400,6 +413,16 @@ const results = rules.map((rule) => rule.evaluateDocument(doc, bindings));
 
 The fields skipped are checked as JSON syntax only: a number too large for a float, which a full
 parse rejects, passes there.
+
+`unionRead` unites `Read`s of one value: what an application keeps of a document that is the
+input of some expressions and a binding of others:
+
+```js
+const big = new Expression("total > 100");
+const gold = new Expression("$order.customer.tier = 'gold'");
+unionRead([big.reads().input, gold.reads().bindings.order]);
+// {customer: {tier: true}, total: true}
+```
 
 ## The functions an expression names
 

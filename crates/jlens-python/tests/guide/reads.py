@@ -1,6 +1,6 @@
 import json
 
-from jlens import Document, Expression, union_reads
+from jlens import Document, Expression, union_read, union_reads
 
 RATES = {"BR": 0.1, "PT": 0.23}
 
@@ -22,3 +22,10 @@ rules = [Expression("total > 100"), Expression("customer.tier = 'gold'")]
 document = Document.from_json(text, union_reads([rule.reads() for rule in rules])["input"])
 assert [rule.evaluate_document(document) for rule in rules] == [True, True]
 # ANCHOR_END: document
+
+# ANCHOR: read_union
+# The order is the input of one rule and the variable $order of another.
+big, gold = Expression("total > 100"), Expression("$order.customer.tier = 'gold'")
+read = union_read([big.reads()["input"], gold.reads()["bindings"]["order"]])
+assert read == {"customer": {"tier": True}, "total": True}
+# ANCHOR_END: read_union

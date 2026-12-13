@@ -1368,6 +1368,21 @@ def test_reads_and_union_reads():
         Expression("a").reads([])
 
 
+def test_union_read_unites_what_expressions_read_of_one_value():
+    # One value, the input of one expression and the variable $doc of another.
+    read = jlens.union_read(
+        [Expression("a.b").reads()["input"], Expression("$count($doc.c)").reads()["bindings"]["doc"]]
+    )
+    assert read == {"a": {"b": True}, "c": {}}
+    assert jlens.union_read(({"a": True}, True)) is True
+    assert jlens.union_read([]) == {}
+    with pytest.raises(TypeError):
+        jlens.union_read({})
+    for bad in [[False], [{"a": 1}], [None]]:
+        with pytest.raises(ValueError):
+            jlens.union_read(bad)
+
+
 def test_from_json_and_evaluate_json_skip_the_fields_not_read():
     text = '{"a": {"b": 1, "c": 2}, "d": [{"e": 1, "f": 2}], "g": "x"}'
     whole = Expression("$")

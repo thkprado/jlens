@@ -55,8 +55,8 @@
 //! package's ([`api::options_new`]), and an evaluation takes their handle, or 0 for the
 //! defaults. A document is JSON text parsed once, kept behind an `Arc` and converted once per
 //! thread that evaluates against it ([`documents`]); it can be pruned to the fields that
-//! [`api::reads`] or [`api::union_reads`] give. An evaluation against a document, or with no
-//! input, takes documents as variables too, by name, none of them copied
+//! [`api::reads`], [`api::union_reads`] or [`api::union_read`] give. An evaluation against a
+//! document, or with no input, takes documents as variables too, by name, none of them copied
 //! ([`api::evaluate_document_with`]).
 //!
 //! The host's own values can be the input too, read one level at a time as the evaluation
