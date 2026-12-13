@@ -13,7 +13,8 @@ PYO3_BUILD_EXTENSION_MODULE = "1"
 # in KiB, so it holds from the first allocation, which an option set at run time would follow;
 # `MIMALLOC_ARENA_RESERVE` still overrides it. cc adds these flags to `CFLAGS`; an environment
 # that sets the same name takes its place, so the C API's and the Python package's tests check
-# the count.
+# the count. The Python package's `pyproject.toml` repeats them (`[tool.maturin] config`) for a
+# build from its source distribution, which does not carry this file: change both.
 CFLAGS_x86_64_unknown_linux_gnu = "-DMI_DEFAULT_ARENA_RESERVE=65536L"
 CFLAGS_aarch64_unknown_linux_gnu = "-DMI_DEFAULT_ARENA_RESERVE=65536L"
 CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_RESERVE=65536L"

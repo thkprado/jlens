@@ -29,3 +29,13 @@ Repository = "https://github.com/thkprado/jlens"
 [tool.maturin]
 python-source = "python"
 module-name = "jlens._jlens"
+# mimalloc's arenas of 64 MiB on Linux and macOS, as the workspace's `.cargo/config.toml` sets
+# them (0.40 #21): here too, for a build from the source distribution, which does not carry it.
+config = [
+    'env.CFLAGS_x86_64_unknown_linux_gnu="-DMI_DEFAULT_ARENA_RESERVE=65536L"',
+    'env.CFLAGS_aarch64_unknown_linux_gnu="-DMI_DEFAULT_ARENA_RESERVE=65536L"',
+    'env.CFLAGS_x86_64_unknown_linux_musl="-DMI_DEFAULT_ARENA_RESERVE=65536L"',
+    'env.CFLAGS_aarch64_unknown_linux_musl="-DMI_DEFAULT_ARENA_RESERVE=65536L"',
+    'env.CFLAGS_x86_64_apple_darwin="-DMI_DEFAULT_ARENA_RESERVE=65536L"',
+    'env.CFLAGS_aarch64_apple_darwin="-DMI_DEFAULT_ARENA_RESERVE=65536L"',
+]

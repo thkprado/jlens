@@ -1452,7 +1452,10 @@ and evaluating against the document 7 to 15%.
    by the workspace's `.cargo/config.toml` as `CFLAGS_<target>`, which cc adds to `CFLAGS`. A
    default holds from the first allocation, which a `mi_option_set` at run time would have to
    come before: the Python package allocates while it is imported, the C API on any first
-   export. No `unsafe` is added, and `MIMALLOC_ARENA_RESERVE` still overrides it. The `jlens`
+   export. No `unsafe` is added, and `MIMALLOC_ARENA_RESERVE` still overrides it. The Python
+   package's `pyproject.toml` repeats the flags as maturin's `config`, for a build from its
+   source distribution, which does not carry `.cargo/config.toml` (its test in CI read 1 GiB
+   before). The `jlens`
    command, built from the same workspace, takes it too: on 90 MB of text it ran in the same
    time.
 3. **Tests in a process of their own**, as the C API's test binary `native_memory`, the Python

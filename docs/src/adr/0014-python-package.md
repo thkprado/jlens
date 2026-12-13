@@ -247,4 +247,5 @@ On Linux and macOS the package's mimalloc is built with arenas of 64 MiB, where 
 steps of 64 MiB, not 1 GiB, and keeps the transparent huge pages that committing as it goes
 would lose
 ([ADR 0021](0021-java-package.md#amendment-mimallocs-arenas-of-64-mib-040-21)). The test that
-checks it runs in a subprocess.
+checks it runs in a subprocess. `pyproject.toml` gives the flags to maturin as Cargo settings
+(`[tool.maturin] config`), so that a build from the source distribution has them too.
