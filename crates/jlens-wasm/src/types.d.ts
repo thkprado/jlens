@@ -184,7 +184,10 @@ export interface AuditNode {
   /** The operator, function or variable name. */
   op?: string;
   span: Span;
-  /** The node's source text (possibly shortened). */
+  /**
+   * The node's source text without its comments, its white space collapsed and shortened to
+   * `maxSource` characters (an ellipsis marks the cut).
+   */
   source: string;
   /** Annotation `@label`, `@message` and `@id`. */
   label?: string;
@@ -210,8 +213,11 @@ export interface AuditNode {
 /** Statistics of a predicate filter. */
 export interface FilterAudit {
   node: number;
+  /** The predicate's source text, as `AuditNode.source` gives a node's. */
   source: string;
+  /** Annotation `@label` and `@id` of the predicate. */
   label?: string;
+  checkId?: string;
   tested: number;
   passed: number;
   /** A sample of the items that did not pass. */

@@ -1264,6 +1264,18 @@ def test_evaluate_with_audit():
     off = expr.evaluate_with_audit(SALES_ORDER, {"minimum": 1}, level="off")
     assert off["audit"].get("root") is None
 
+    # A filter's statistics carry its predicate's @id, its source no comments (0.40 #24).
+    tagged = Expression('$exists(items[/** @label "dear" @id "prdd:1" */ (price > 2)])')
+    tree = tagged.evaluate_with_audit({"items": [{"price": 1}, {"price": 3}]})["audit"]
+    filters, stack = [], [tree["root"]]
+    while stack:
+        node = stack.pop()
+        filters.extend(node.get("filters", []))
+        stack.extend(node.get("children", []))
+    [f] = filters
+    assert (f["label"], f["checkId"], f["source"]) == ("dear", "prdd:1", "(price > 2)")
+    assert (f["tested"], f["passed"]) == (2, 1)
+
     failing = Expression("$x.y + 1").evaluate_with_audit(None, {"x": {"y": "a"}})
     assert failing["error"]["code"] == "T2001"
     assert failing["error"]["value"] == "a"

@@ -334,10 +334,9 @@ impl Tracer for AuditCollector {
             return;
         }
         let source = snippet(&self.source, predicate.span, self.options.limits.max_source);
-        let label = predicate
-            .annotation
-            .as_deref()
-            .and_then(|a| a.label.clone());
+        let annotation = predicate.annotation.as_deref();
+        let label = annotation.and_then(|a| a.label.clone());
+        let check_id = annotation.and_then(|a| a.id.clone());
         if let Some(top) = self.top()
             && !top.filters.iter().any(|f| f.node == predicate.id)
         {
@@ -345,6 +344,7 @@ impl Tracer for AuditCollector {
                 node: predicate.id,
                 source,
                 label,
+                check_id,
                 tested: 0,
                 passed: 0,
                 rejected: Vec::new(),

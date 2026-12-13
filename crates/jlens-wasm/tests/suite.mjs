@@ -1082,6 +1082,16 @@ export const cases = [
     const count = (n) => 1 + (n.children || []).reduce((sum, c) => sum + count(c), 0);
     equal(count(full.audit.root), 5, "the tree holds the nodes it counts");
 
+    // A filter's statistics carry its predicate's @id, its source no comments (0.40 #24).
+    const tagged = new j.Expression('$exists(items[/** @label "dear" @id "prdd:1" */ (price > 2)])')
+      .evaluateWithAudit({ items: [{ price: 1 }, { price: 3 }] });
+    const filters = [];
+    const walk = (n) => { filters.push(...(n.filters || [])); (n.children || []).forEach(walk); };
+    walk(tagged.audit.root);
+    equal(filters.length, 1, "one filter");
+    equal([filters[0].label, filters[0].checkId, filters[0].source], ["dear", "prdd:1", "(price > 2)"], "filter id");
+    equal([filters[0].tested, filters[0].passed], [2, 1], "filter statistics");
+
     const failing = new j.Expression("$x.y + 1").evaluateWithAudit(undefined, { x: { y: "a" } });
     equal(failing.error.code, "T2001", "reported error");
     equal(failing.result, undefined, "no result");

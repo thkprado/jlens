@@ -127,6 +127,35 @@ fn an_audit_has_the_result_the_tree_and_the_explanation() {
     assert_eq!(none["result"], json!(false));
 }
 
+/// 0.40 #24: a filter's statistics carry its predicate's `@id`, its `source` no comments.
+#[test]
+fn a_filter_carries_its_annotation_id() {
+    let input = json!({"items": [{"price": 1}, {"price": 3}]});
+    let audit = audited(
+        r#"$exists(items[/** @label "dear" @id "prdd:1" */ (price > 2)])"#,
+        Some(&input),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut stack = vec![&audit["audit"]["root"]];
+    let mut filters = Vec::new();
+    while let Some(node) = stack.pop() {
+        filters.extend(node["filters"].as_array().into_iter().flatten());
+        stack.extend(node["children"].as_array().into_iter().flatten());
+    }
+    let [filter] = filters[..] else {
+        panic!("one filter: {filters:?}")
+    };
+    assert_eq!(filter["label"], "dear");
+    assert_eq!(filter["checkId"], "prdd:1");
+    assert_eq!(filter["source"], "(price > 2)");
+    assert_eq!(
+        (&filter["tested"], &filter["passed"]),
+        (&json!(2), &json!(1))
+    );
+}
+
 #[test]
 fn the_error_of_the_evaluation_is_in_the_reply() {
     let failing = audited("$x.y + 1", None, Some(&json!({"x": {"y": "a"}})), None).unwrap();

@@ -1,7 +1,8 @@
 //! Auditing: audit trees, explanations and event logs.
 
 use jlens_core::audit::{
-    AuditLevel, AuditOptions, AuditTree, CaptureLimits, JsonlTracer, OutcomeKind, explain,
+    AuditLevel, AuditNode, AuditOptions, AuditTree, CaptureLimits, JsonlTracer, OutcomeKind,
+    explain,
 };
 use jlens_core::{Bindings, Expression, Options};
 use serde_json::{Value, json};
@@ -95,6 +96,28 @@ fn levels_control_what_is_recorded() {
     assert_eq!((filter.tested, filter.passed), (3, 1));
     assert!(full.node_count > 10, "full: {}", full.node_count);
     assert!(full.root.unwrap().input.is_some());
+}
+
+/// 0.40 #24: a filter's statistics carry its predicate's `@id` beside its `label`, so the
+/// default level answers an audit by id; its `source` drops the comments.
+#[test]
+fn a_filter_carries_its_annotation_id() {
+    let src = r#"$exists(items[/** @label "dear" @id "prdd:1" */ (unitPrice > 30)])"#;
+    let tree = audit(src, &order(), AuditOptions::decisions());
+    let mut filters = Vec::new();
+    let mut pending: Vec<&AuditNode> = tree.root.iter().collect();
+    while let Some(node) = pending.pop() {
+        filters.extend(&node.filters);
+        pending.extend(&node.children);
+    }
+    let [filter] = filters[..] else {
+        panic!("one filter: {filters:?}")
+    };
+    assert_eq!(filter.label.as_deref(), Some("dear"));
+    assert_eq!(filter.check_id.as_deref(), Some("prdd:1"));
+    assert_eq!(filter.source, "(unitPrice > 30)");
+    let json = serde_json::to_value(filter).unwrap();
+    assert_eq!(json["checkId"], "prdd:1");
 }
 
 #[test]

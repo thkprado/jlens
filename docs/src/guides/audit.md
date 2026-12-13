@@ -74,14 +74,14 @@ item, or once per function call) appears three times. Each `AuditNode` has these
 
 | Field | Meaning |
 |---|---|
-| `node`, `kind`, `op`, `span`, `source` | The syntax-tree node, its type, its operator or function, its location and text |
+| `node`, `kind`, `op`, `span`, `source` | The syntax-tree node, its type, its operator or function, its location and text: the text at its span without comments, its white space collapsed, shortened to `max_source` characters (an ellipsis marks the cut) |
 | `label`, `message`, `checkId` | From the node's annotation |
 | `output`, `outcome` | The value produced, and whether it was `true`, `false`, another value, `undefined`, or an `error` |
 | `operands` | For comparisons: the two values compared |
 | `shortCircuited` | For `and`/`or`: the right side was not evaluated |
 | `branch` | For conditionals: `then`, `else` or `none` |
 | `binding` | For `$x := …`: the variable bound |
-| `filters` | Predicate filters applied: items tested, items passed, and a sample of rejected items |
+| `filters` | Predicate filters applied: the predicate's node, `source`, and `label` and `checkId` from its annotation; items tested, items passed, and a sample of rejected items |
 | `input` | The context value (level `full` only) |
 | `children` | Recorded evaluations nested inside this one |
 

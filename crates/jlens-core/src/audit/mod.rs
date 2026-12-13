@@ -350,7 +350,8 @@ pub struct AuditNode {
     pub op: Option<String>,
     /// Byte range of the node in the expression source.
     pub span: Span,
-    /// The node's source text (possibly shortened).
+    /// The node's source text without its comments, its white space collapsed and shortened
+    /// to [`CaptureLimits::max_source`] characters (an ellipsis marks the cut).
     pub source: String,
     /// `@label` of the node's annotation.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -472,11 +473,15 @@ impl AuditNode {
 pub struct FilterAudit {
     /// The predicate node.
     pub node: NodeId,
-    /// The predicate's source text.
+    /// The predicate's source text without its comments, its white space collapsed and
+    /// shortened to [`CaptureLimits::max_source`] characters (an ellipsis marks the cut).
     pub source: String,
     /// `@label` of the predicate's annotation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// `@id` of the predicate's annotation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
     /// Items tested.
     pub tested: usize,
     /// Items that passed.

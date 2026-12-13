@@ -57,6 +57,12 @@ All notable changes are recorded here. The format follows
   each call, a list bound to a variable as well, and show a large constant list tested in
   JSONata instead (`$substring(code, 0, 8) in $prefixes`), which took 10.3 ms where the host
   function took 223 ms (0.40 #22).
+- A filter's statistics in an audit carry its predicate's `@id` beside its `label` (0.40 #24):
+  `checkId` in the JSON of audits, `FilterAudit::check_id` in Rust and
+  `AuditNode.Filter.checkId()` in Java, so the default level, which summarizes a filter's
+  predicate with its statistics, answers an audit by id, where it took `full`. The
+  documentation says what a node's and a filter's `source` hold: the text at the span without
+  comments, its white space collapsed, shortened to `maxSource` characters.
 
 ### Fixed
 
@@ -145,6 +151,8 @@ All notable changes are recorded here. The format follows
 | Rust, `jlens_schema::Override` | the field `label` | `title` (`hidden` and `domain` keep their names) |
 | WebAssembly, `SchemaOverride` | `label`, `hidden`, `domain` | `title`, `"x-jlens-hidden"`, `"x-jlens-domain"` |
 | Rust, a field moved out of a `jlens_core::ast::Node` (`let kind = node.kind`) | allowed | taken: `std::mem::replace(&mut node.kind, NodeKind::Placeholder)` |
+| Rust, `jlens_core::audit::FilterAudit` built by a struct literal | `label`, then `tested` | `check_id` between them |
+| Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
 
 The web editor example opens a shared address made before 0.40 with its overrides' keys
 renamed.

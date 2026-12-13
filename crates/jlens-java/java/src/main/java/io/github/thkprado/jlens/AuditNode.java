@@ -27,7 +27,8 @@ import java.util.Objects;
  *     condition}...
  * @param op the operator, function or variable name, {@code null} when there is none
  * @param span where the node is in the expression's source, in UTF-16 code units
- * @param source the node's source text, possibly shortened ({@link CaptureLimits#maxSource()})
+ * @param source the node's source text without its comments, its white space collapsed and
+ *     shortened to {@link CaptureLimits#maxSource()} characters (an ellipsis marks the cut)
  * @param label the {@code @label} of the node's annotation, or {@code null}
  * @param message the {@code @message} of the node's annotation, or {@code null}
  * @param checkId the {@code @id} of the node's annotation, or {@code null}
@@ -198,14 +199,15 @@ public record AuditNode(
      * The statistics of a predicate filter ({@code items[price > 10]}).
      *
      * @param node the number of the predicate's syntax-tree node
-     * @param source the predicate's source text
+     * @param source the predicate's source text, as {@link AuditNode#source()} gives a node's
      * @param label the {@code @label} of the predicate's annotation, or {@code null}
+     * @param checkId the {@code @id} of the predicate's annotation, or {@code null}
      * @param tested the items tested
      * @param passed the items that passed
      * @param rejected a sample of the items that did not pass ({@link CaptureLimits#maxRejected()})
      */
-    public record Filter(int node, String source, String label, long tested, long passed,
-            List<Object> rejected) {
+    public record Filter(int node, String source, String label, String checkId, long tested,
+            long passed, List<Object> rejected) {
         /** Copies {@code rejected}, unmodifiable; it may hold {@code null}. */
         public Filter {
             rejected = java.util.Collections.unmodifiableList(new java.util.ArrayList<>(rejected));

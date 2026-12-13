@@ -160,6 +160,17 @@ class AuditTest {
             @SuppressWarnings("unchecked")
             Map<String, Object> rejected = (Map<String, Object>) filter.rejected().getFirst();
             assertEquals("1", rejected.get("code"));
+            assertNull(filter.label());
+            assertNull(filter.checkId());
+        }
+        // A filter's statistics carry its predicate's @id, its source no comments (0.40 #24).
+        try (Expression expression = Expression.compile(
+                "$exists(items[/** @label \"dear\" @id \"prdd:1\" */ (unitPrice > 11000)])")) {
+            AuditNode.Filter filter = nodes(expression.evaluateWithAudit(ORDER).audit().root())
+                    .stream().flatMap(n -> n.filters().stream()).findFirst().orElseThrow();
+            assertEquals("dear", filter.label());
+            assertEquals("prdd:1", filter.checkId());
+            assertEquals("(unitPrice > 11000)", filter.source());
         }
         // An undefined operand is null.
         try (Expression expression = Expression.compile("missing = 1")) {

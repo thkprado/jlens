@@ -91,6 +91,7 @@ final class Audits {
                     integer(f.get("node")),
                     (String) f.get("source"),
                     (String) f.get("label"),
+                    (String) f.get("checkId"),
                     ((Number) f.get("tested")).longValue(),
                     ((Number) f.get("passed")).longValue(),
                     list(f.get("rejected"))));
