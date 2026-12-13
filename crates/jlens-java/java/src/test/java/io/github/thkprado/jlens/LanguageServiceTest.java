@@ -172,6 +172,21 @@ class LanguageServiceTest {
     }
 
     @Test
+    void aDeclaredFunctionsCallHasTheTypeItsSignatureDeclares() {
+        try (LanguageService service = LanguageService.builder()
+                .function("valid", "<jj:b>")
+                .function("tax")
+                .resultType("boolean")
+                .build()) {
+            // As declared, never undefined; unknown without a result type.
+            assertEquals(List.of(), service.diagnostics("$not($valid(code, ['1']))"));
+            assertEquals(new ResultType(List.of("boolean"), null, null, ResultType.Check.ALWAYS),
+                    service.resultType("$valid(code, ['1'])"));
+            assertEquals(ResultType.Check.UNKNOWN, service.resultType("$tax(1)").check());
+        }
+    }
+
+    @Test
     void aNameLosesOneDollarAtMost() {
         // `$$x` is the variable `$x`, written `$$x` in the expression: not `x`.
         try (Schema customer = Schema.fromJson(CUSTOMER);

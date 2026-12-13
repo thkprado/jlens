@@ -17,7 +17,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::shape::{
     Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary, summary_of,
 };
-use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins};
+use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins, declared_result};
 
 /// The identifier substituted for the word under the cursor before parsing.
 const PLACEHOLDER: &str = "__jlens_cursor__";
@@ -1662,9 +1662,15 @@ impl LanguageService {
                 .iter()
                 .map(|f| (f.name.clone(), Ty::unknown())),
         );
+        // A call to one is typed from its signature, unless a variable of its name hides it.
+        let functions: Vec<(String, Ty<'s>)> = (self.functions.iter())
+            .filter(|f| !self.variables.iter().any(|(n, _)| *n == f.name))
+            .map(|f| (f.name.clone(), declared_result(f.signature.as_deref())))
+            .collect();
         let mut walker = Walker {
             root: self.root_ty(),
             externals: &externals,
+            functions: &functions,
             visit,
         };
         let (ctx, parents) = self.context_tys();

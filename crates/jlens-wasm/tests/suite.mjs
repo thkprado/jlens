@@ -1303,6 +1303,17 @@ export const cases = [
     ok(regex[0].message.startsWith("Invalid regular expression: /a**/: "), regex[0].message);
   }],
 
+  ["a declared function's call has the type its signature declares", (j) => {
+    const service = new j.LanguageService({
+      functions: [{ name: "valid", signature: "<jj:b>" }, { name: "tax" }],
+      resultType: "boolean",
+    });
+    // As declared, never undefined; unknown without a result type.
+    equal(service.diagnostics("$not($valid(code, ['1']))"), []);
+    equal(service.resultType("$valid(code, ['1'])"), { types: ["boolean"], undefined: null, sequence: null, check: "always" });
+    equal(service.resultType("$tax(1)").check, "unknown");
+  }],
+
   ["declared host functions in the language service", (j) => {
     const service = new j.LanguageService({
       functions: [

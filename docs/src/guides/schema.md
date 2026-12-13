@@ -584,13 +584,22 @@ where an operand is, and these may be undefined:
   that does not read it: `$v.$$.total > 100` is undefined where `$v` gives nothing, and points
   at `$v`.
 
+A call to a [declared function](#in-rust) has the type its signature's
+result names: with `$valid` declared `<jj:b>`, `$valid(code, ['1'])` and
+`$not($valid(code, ['1']))` always give a boolean. `n`, `s`, `b`, `l` and a choice of them,
+`(sl)`, are known; another result, an array or an object, is not. The call is taken as declared,
+never undefined: the evaluation does not check a host function's result against its signature,
+so the signature is the application's promise. Declare a function that may give nothing, as one
+that cannot read its argument, without a result type (`<jj>`), and its calls are not known. A
+variable of the expression of the same name hides the function, as it does during evaluation.
+
 A path over several items gives a **sequence**: one value alone, or several in an array.
 `lines.price` is a number for an order of one line and an array for an order of two, so a
 result expected to be a number gets `W0213`, pointing at `lines`; `$sum(lines.price)` is one
 number. An array constructor, `[price]`, and functions such as `$sort` always give an array.
 
 Where the typing does not know the type, nothing is reported: a function the expression
-defines, an object constructor, a path that binds `@$v` or `#$i`, a variable declared without a
+defines, a declared function whose signature gives no result type it knows, an object constructor, a path that binds `@$v` or `#$i`, a variable declared without a
 shape, a field without a schema, the parent of a step inside parentheses. `LanguageService::result_type` gives what it knows as a value,
 with no expected type: the types the result may have (`None` where they are not known) and the
 spans of the operands that may make it undefined or a sequence. `ResultType::check` compares

@@ -236,6 +236,23 @@ fn declared_functions_are_known_with_their_signatures() {
 }
 
 #[test]
+fn a_declared_functions_call_has_the_type_its_signature_declares() {
+    let declarations = json!({
+        "functions": [{"name": "valid", "signature": "<jj:b>"}, {"name": "tax"}],
+        "resultType": "boolean"
+    });
+    let service = handle(service(0, Some(&declarations)));
+    // As declared, never undefined; unknown without a result type.
+    assert!(diagnostics(service, "$not($valid(code, ['1']))").is_empty());
+    assert_eq!(
+        result_type(service, "$valid(code, ['1'])"),
+        json!({"types": ["boolean"], "undefined": null, "sequence": null, "check": "always"})
+    );
+    assert_eq!(result_type(service, "$tax(1)")["check"], "unknown");
+    assert_eq!(jlens_service_free(service), 1);
+}
+
+#[test]
 fn a_service_of_nothing_still_checks_the_syntax_and_the_functions() {
     let service = handle(service(0, None));
     assert!(diagnostics(service, "$sum(a.b)").is_empty());

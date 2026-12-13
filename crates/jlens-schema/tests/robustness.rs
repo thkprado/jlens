@@ -311,6 +311,54 @@ const SAMPLE_FIELDS: &[(&str, &str)] = &[
     ("total", "/total"),
 ];
 
+#[rustfmt::skip]
+const CALL_TOKENS: &[&str] = &[
+    "$rate()", "$rate(customer.login)", "~> $rate()", "$flag(items)", "$pick('a')", "$any(1)",
+    "($rate := function() {'s'}; $rate())", "$not(", "$string(", "$exists(", "$count(", "(", ")",
+    "&", "+", "=", "and", "?", ":", "[", "]", ",", "1", "'s'", "customer", "login", "items", ".",
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// A call to a declared function has the type its signature declares, never undefined,
+    /// where the host function keeps that promise.
+    #[test]
+    fn a_declared_function_gives_what_its_signature_declares(
+        text in prop::collection::vec(prop::sample::select(CALL_TOKENS), 1..8).prop_map(|t| t.join(" "))
+    ) {
+        let sample = json!({"customer": {"login": "1"}, "items": [{"type": "a"}]});
+        let schema = Schema::infer(std::slice::from_ref(&sample));
+        let declared = [("rate", "<s?:n>"), ("flag", "<j?:b>"), ("pick", "<s:(sl)>")];
+        let mut service = LanguageService::new(Some(schema)).with_function(FunctionDecl::new("any", ""));
+        for (name, signature) in declared {
+            service = service.with_function(FunctionDecl::new(name, "").signature(signature));
+        }
+        let host = |signature: &str, result: serde_json::Value| {
+            jlens_core::HostFunction::with_signature(signature, move |_, _| Ok(Some(result.clone()))).unwrap()
+        };
+        let bindings = jlens_core::Bindings::new()
+            .function("rate", host("<s?:n>", json!(1.5)))
+            .function("flag", host("<j?:b>", json!(true)))
+            .function("pick", host("<s:(sl)>", json!(null)))
+            .function("any", host("<x:x>", json!({"a": 1})));
+        let result = service.result_type(&text);
+        let (Some(types), Ok(expr)) = (&result.types, jlens_core::Expression::compile(&text)) else {
+            return Ok(());
+        };
+        let options = jlens_core::Options::default().max_steps(10_000);
+        if let Ok(value) = expr.evaluate_with(Some(&sample), &bindings, &options) {
+            match value {
+                None => prop_assert!(result.undefined.is_some(), "undefined: {result:?}"),
+                Some(value) => {
+                    let actual = types_of(&value);
+                    prop_assert!(actual.iter().any(|t| types.contains(t)), "{value}: {result:?}");
+                }
+            }
+        }
+    }
+}
+
 fn without(sample: &serde_json::Value, pointer: &str) -> serde_json::Value {
     let mut sample = sample.clone();
     let (parent, name) = pointer.rsplit_once('/').unwrap();

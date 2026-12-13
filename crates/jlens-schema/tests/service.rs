@@ -2556,3 +2556,49 @@ fn diagnostics_report_invalid_regular_expressions_as_evaluation_does() {
     let codes = diagnostic_codes(&svc, "$match('a', /a**/) +");
     assert!(codes.contains(&"S0302".to_owned()), "{codes:?}");
 }
+
+#[test]
+fn a_declared_functions_call_has_the_type_its_signature_declares() {
+    use jlens_schema::FunctionDecl;
+    use jlens_schema::JsonType::{Boolean, Null, Number, String};
+    use jlens_schema::ResultCheck::{Always, Never, Unknown};
+    let service = || {
+        order_service()
+            .with_function(FunctionDecl::new("f", "").signature("<jj:b>"))
+            .with_function(FunctionDecl::new("g", "").signature("<s:(sl)>"))
+            .with_function(FunctionDecl::new("h", "").signature("<s:a<s>>"))
+            .with_function(FunctionDecl::new("k", ""))
+            .with_function(FunctionDecl::new("length", "").signature("<s:o>"))
+    };
+    let svc = service();
+    // As declared, never undefined: the signature is the application's promise. Applied with
+    // `~>` too.
+    for text in [
+        "$f(status, ['1'])",
+        "$not($f(status, ['1']))",
+        "status ~> $f(['1'])",
+        "$f(status, ['1']) = true",
+    ] {
+        let result = svc.result_type(text);
+        assert_eq!(result.check(&[Boolean]), Always, "{text}");
+        assert_eq!(result.undefined, None, "{text}");
+    }
+    assert_eq!(svc.result_type("$f(1, 2)").types, Some(vec![Boolean]));
+    assert_eq!(svc.result_type("$g('a')").types, Some(vec![Null, String]));
+    // A declared function replaces a built-in of its name.
+    assert_eq!(svc.result_type("$length('a')").check(&[Number]), Unknown);
+    // Unknown where the result is not a scalar of a type the signature names, or without one;
+    // and where a variable of the expression hides the function.
+    for text in ["$h('a')", "$k(1)", "($f := function() {1}; $f())", "$f"] {
+        assert_eq!(svc.result_type(text).check(&[Boolean]), Unknown, "{text}");
+    }
+    // The result check follows.
+    let boolean = service().with_result_type([Boolean]);
+    assert!(boolean.diagnostics("$f(status, ['1'])").is_empty());
+    assert!(boolean.diagnostics("$not($f(status, ['1']))").is_empty());
+    assert_eq!(svc.result_type("$g('a')").check(&[Boolean]), Never);
+    let codes: Vec<_> = (boolean.diagnostics("$g('a')").into_iter())
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(codes, ["W0212"]);
+}

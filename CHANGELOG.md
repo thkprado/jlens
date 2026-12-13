@@ -25,6 +25,12 @@ All notable changes are recorded here. The format follows
   `x-jlens-` (`x-acme-id`): each replaces the keyword of the same name at its path, kept in
   `Shape::extensions` as a loaded schema keeps it, so the schema written carries it
   (`Override::extensions` in Rust; 0.40 #16).
+- The language service types a call to a declared host function from its signature's result
+  (0.40 #19): with `$valid` declared `<jj:b>`, `$not($valid(code, ['1']))` is always a
+  boolean, where it was unknown, so a `resultType` of `boolean` is met. `n`, `s`, `b`, `l`
+  and a choice of them are known, as declared and never undefined: the signature is the
+  application's promise, which the evaluation does not check. A function that may give
+  nothing is declared without a result type, and its calls stay unknown.
 
 ### Fixed
 

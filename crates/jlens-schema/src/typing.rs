@@ -679,6 +679,9 @@ const OPAQUE: &[&str] = &[
 pub(crate) struct Walker<'s, 'v> {
     pub root: Ty<'s>,
     pub externals: &'v [(String, Ty<'s>)],
+    /// The declared functions that no variable of the same name hides, each with the type of
+    /// its result: what its signature declares, never undefined (`declared_result`).
+    pub functions: &'v [(String, Ty<'s>)],
     pub visit: &'v mut dyn FnMut(Event<'_, 's>),
 }
 
@@ -1329,10 +1332,17 @@ impl<'s> Walker<'s, '_> {
                 types: Some(&typed),
             });
         }
+        let local = |n: &str| scope.iter().any(|(v, _)| v == n);
+        if let Some((_, ty)) = name
+            .filter(|n| !local(n))
+            .and_then(|n| self.functions.iter().find(|(f, _)| f == n))
+        {
+            return ty.clone();
+        }
         let types: Vec<Ty<'s>> = typed.into_iter().map(|(_, t)| t).collect();
         let builtin = name.is_some_and(|n| {
             built_ins().iter().any(|f| f.name == n)
-                && !scope.iter().any(|(v, _)| v == n)
+                && !local(n)
                 && !self.externals.iter().any(|(v, _)| v == n)
         });
         let Some(name) = name.filter(|_| builtin) else {
@@ -1424,6 +1434,42 @@ impl<'s> Walker<'s, '_> {
         ty.undefined = undefined;
         ty.unknown_if(unknown)
     }
+}
+
+/// The type of the result of a call to a declared function whose signature is `signature`: the
+/// type its result symbol names, where it is `n`, `s`, `b`, `l` or a choice of them (`(sn)`),
+/// unknown otherwise and without a signature. Never undefined: `jlens-core` does not check a host
+/// function's result against its signature, which is the application's promise; a function that
+/// may give nothing is declared without a result type.
+pub(crate) fn declared_result(signature: Option<&str>) -> Ty<'static> {
+    let result = signature
+        .and_then(|s| s.strip_suffix('>'))
+        .and_then(|s| s.rsplit_once(':'))
+        .map(|(_, r)| r);
+    let symbols = result.map(|r| {
+        r.strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(r)
+    });
+    let Some(symbols) = symbols.filter(|s| !s.is_empty()) else {
+        return Ty::unknown();
+    };
+    let mut ty: Option<Ty<'static>> = None;
+    for c in symbols.chars() {
+        let one = match c {
+            'n' => JsonType::Number,
+            's' => JsonType::String,
+            'b' => JsonType::Boolean,
+            'l' => JsonType::Null,
+            _ => return Ty::unknown(),
+        };
+        let one = Ty::literal(one);
+        ty = Some(match ty {
+            Some(t) => t.union(one),
+            None => one,
+        });
+    }
+    ty.unwrap_or_else(Ty::unknown)
 }
 
 /// The symbol of the result type in the signature of the built-in function `name`, `<s-:n>` for
@@ -1552,6 +1598,7 @@ mod tests {
         let mut walker = Walker {
             root: root.clone(),
             externals: &[("bound".to_string(), Ty::literal(JsonType::Number))],
+            functions: &[],
             visit: &mut visit,
         };
         let ty = walker.walk(&ast.root, &root, &mut Vec::new());
