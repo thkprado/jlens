@@ -254,9 +254,8 @@ heap and everything else. Two counters of jlens's own tell it apart:
   memory, not at each allocation, so reading it costs the evaluations nothing. Memory it keeps
   for reuse still counts. On Linux and macOS it is mimalloc's count of the memory it made
   writable, which the kernel backs page by page as it is written, so the resident size may be
-  less. On Windows it is the operating system's commit of the whole process, the JVM's
-  memory included: there it tells jlens's share only as a difference, read before and after
-  converting a document while nothing else allocates.
+  less. On Windows, where mimalloc commits memory as it allocates, it is mimalloc's count too,
+  jlens's alone, not the commit of the process, which the JVM's heap fills.
 
 On Linux and macOS mimalloc makes memory writable a region (an arena) at a time, whole, so
 that the kernel can back it with huge pages. jlens builds it with arenas of 64 MiB, where
@@ -270,8 +269,8 @@ without the huge pages: converting a large document then took 20 to 40% longer, 
 evaluating against it 7 to 15%.
 
 On a document like the table's (80,000 items of the same eight fields, 19.7 MB of text, whole),
-`memorySize()` counted 5.4 times the text and the commit grew by 6.3 times (Windows): the
-allocator's share, about a fifth more, is the margin a budget adds to the count. On Linux the
+`memorySize()` counted 5.4 times the text and the commit grew by 5.9 times (Windows): the
+allocator's share, about a tenth more, is the margin a budget adds to the count. On Linux the
 same document, counted 5.2 times its 20.8 MB, took the count from 64 to 128 MiB: one arena
 more. A budget
 calibrated once on documents like the application's, checked against `NativeMemory` under the

@@ -1,7 +1,9 @@
 //! The crate's two exceptions to the workspace lint (ADR 0021): `unsafe` appears only in
-//! `#[unsafe(no_mangle)]`, inside the exports' macro, and in the one call that reads mimalloc's
-//! counters (0.40 #1), and `allow(unsafe_code)` only on those two modules. Every Rust file of the crate is scanned, not only `src/`, since a `#[path]`
-//! module can live elsewhere. Comments and string literals are skipped.
+//! `#[unsafe(no_mangle)]`, inside the exports' macro, and in the calls that read mimalloc's
+//! counters, one per platform (0.40 #1, #23), with the declaration of Windows's, and
+//! `allow(unsafe_code)` only on those two modules. Every Rust file of the crate is scanned, not
+//! only `src/`, since a `#[path]` module can live elsewhere. Comments and string literals are
+//! skipped.
 
 use std::path::{Path, PathBuf};
 
@@ -81,41 +83,90 @@ fn lines_in(root: &Path, word: &str) -> Vec<String> {
 }
 
 #[test]
-fn unsafe_only_in_the_exports_attribute_and_the_allocators_call() {
+fn unsafe_only_in_the_exports_attribute_and_the_allocators_calls() {
     let found = lines_with("unsafe");
-    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_eq!(found.len(), 4, "{found:#?}");
+    allocator_lines(&found[..3]);
     assert!(
-        found[0].starts_with("src/allocator.rs:") && found[0].ends_with(": unsafe {"),
+        found[3].starts_with("src/exports.rs:") && found[3].ends_with(": #[unsafe(no_mangle)]"),
         "{found:#?}"
     );
-    assert!(
-        found[1].starts_with("src/exports.rs:") && found[1].ends_with(": #[unsafe(no_mangle)]"),
-        "{found:#?}"
-    );
-    one_call(include_str!("../src/allocator.rs"));
+    calls(include_str!("../src/allocator.rs"));
 }
 
-/// The one `unsafe` block of an allocator module calls one function, mimalloc's.
-fn one_call(allocator: &str) {
-    let block = &allocator[allocator.find("unsafe {").unwrap()..];
-    let block = &block[..block.find("};").unwrap()];
-    assert_eq!(block.matches('(').count(), 1, "{block}");
+/// The allocator module's lines with `unsafe`: the block that calls `mi_process_info`, the
+/// declaration of `mi_stats_get`, and the call to it.
+fn allocator_lines(found: &[String]) {
+    let ends = [
+        ": unsafe {",
+        ": unsafe extern \"C\" {",
+        ": let read = unsafe { mi_stats_get(&mut stats) };",
+    ];
+    for (line, end) in found.iter().zip(ends) {
+        assert!(
+            line.starts_with("src/allocator.rs:") && line.ends_with(end),
+            "{found:#?}"
+        );
+    }
+}
+
+/// The `unsafe` blocks of an allocator module call one function each, mimalloc's
+/// `mi_process_info` outside Windows and `mi_stats_get` on Windows, and its `extern` block
+/// declares that one function alone.
+fn calls(allocator: &str) {
+    let blocks: Vec<_> = allocator
+        .match_indices("unsafe {")
+        .map(|(at, _)| {
+            let block = &allocator[at..];
+            &block[..block.find("};").unwrap()]
+        })
+        .collect();
+    assert_eq!(blocks.len(), 2, "{blocks:#?}");
+    for block in &blocks {
+        assert_eq!(block.matches('(').count(), 1, "{block}");
+    }
     assert!(
-        block.contains("libmimalloc_sys::mi_process_info("),
-        "{block}"
+        blocks[0].contains("libmimalloc_sys::mi_process_info("),
+        "{blocks:#?}"
     );
+    assert_eq!(
+        blocks[1], "unsafe { mi_stats_get(&mut stats) ",
+        "{blocks:#?}"
+    );
+    let declared = &allocator[allocator.find("unsafe extern \"C\" {").unwrap()..];
+    let declared = &declared[..declared.find("\n}").unwrap()];
+    assert_eq!(declared.matches("fn ").count(), 1, "{declared}");
+    assert!(
+        declared.contains("fn mi_stats_get(stats: *mut Stats) -> bool;"),
+        "{declared}"
+    );
+    let windows = |at: usize| allocator[..at].trim_end().ends_with("#[cfg(windows)]");
+    let at = |text: &str| allocator.find(text).unwrap();
+    assert!(windows(at("unsafe extern")), "the declaration is Windows's");
+    let functions: Vec<_> = allocator.match_indices("fn native_memory()").collect();
+    assert_eq!(functions.len(), 2, "one per platform");
+    let attribute = |at: usize| {
+        let before = allocator[..at].trim_end();
+        let before = &before[..before.rfind('\n').unwrap()];
+        before[before.rfind('\n').unwrap() + 1..].trim().to_owned()
+    };
+    let attributes: Vec<_> = functions.iter().map(|(at, _)| attribute(*at)).collect();
+    assert_eq!(
+        attributes,
+        ["#[cfg(not(windows))]", "#[cfg(windows)]"],
+        "each platform's call in its own function"
+    );
+    assert!(at("mi_process_info(") < functions[1].0, "outside Windows");
+    assert!(at("unsafe { mi_stats_get") > functions[1].0, "on Windows");
 }
 
 #[test]
-fn the_python_crate_has_only_the_allocators_call() {
+fn the_python_crate_has_only_the_allocators_calls() {
     let root = python();
     let found = lines_in(&root, "unsafe");
-    assert_eq!(found.len(), 1, "{found:#?}");
-    assert!(
-        found[0].starts_with("src/allocator.rs:") && found[0].ends_with(": unsafe {"),
-        "{found:#?}"
-    );
-    one_call(&std::fs::read_to_string(root.join("src/allocator.rs")).unwrap());
+    assert_eq!(found.len(), 3, "{found:#?}");
+    allocator_lines(&found);
+    calls(&std::fs::read_to_string(root.join("src/allocator.rs")).unwrap());
     let found = lines_in(&root, "unsafe_code");
     assert_eq!(found.len(), 1, "{found:#?}");
     let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();

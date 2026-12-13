@@ -249,3 +249,11 @@ would lose
 ([ADR 0021](0021-java-package.md#amendment-mimallocs-arenas-of-64-mib-040-21)). The test that
 checks it runs in a subprocess. `pyproject.toml` gives the flags to maturin as Cargo settings
 (`[tool.maturin] config`), so that a build from the source distribution has them too.
+
+## Amendment: mimalloc's own count on Windows (0.40 #23)
+
+On Windows `jlens.native_memory()` reads mimalloc's own count with `mi_stats_get`, where
+`mi_process_info` gave the commit of the whole process, the interpreter's memory included
+([ADR 0021](0021-java-package.md#amendment-mimallocs-own-count-on-windows-040-23)). The module
+declares the function and the layout of its statistics, which mimalloc checks by size and
+version; the test that reads the count in a subprocess runs on Windows too.

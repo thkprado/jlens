@@ -625,11 +625,11 @@ def test_native_memory():
     assert memory.peak >= memory.current
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="mimalloc reads the process's commit there")
 def test_native_memory_follows_what_is_held():
     # In a process of its own, so that no other test's memory is counted. Where the system
     # overcommits (Linux, macOS), mimalloc commits each arena whole, 1 GiB by default; the
-    # package is built with arenas of 64 MiB there (0.40 #21).
+    # package is built with arenas of 64 MiB there (0.40 #21). On Windows the count is
+    # mimalloc's own, not the process's commit, the interpreter's included (0.40 #23).
     code = (
         "import jlens\n"
         "d = jlens.Document({'items': [{'id': i} for i in range(1000)]})\n"

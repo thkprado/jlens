@@ -150,7 +150,8 @@ thread's in about a quarter of the time the conversion took, and later calls rea
 `jlens.native_memory()` gives what the package holds in all, now and at its peak: the memory its
 allocator, mimalloc, has committed, which costs the evaluations nothing to count. On Linux and
 macOS it grows an arena at a time, 64 MiB at first, as the [Java guide](java.md#measuring-it)
-tells; on Windows it is the commit of the whole process, the interpreter's included. An
+tells; on Windows, where mimalloc commits memory as it allocates, it grows with what the
+package allocates. An
 application that keeps many documents sizes a budget with them, as the same section shows.
 
 ```python

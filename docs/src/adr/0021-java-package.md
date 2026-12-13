@@ -1469,3 +1469,37 @@ and evaluating against the document 7 to 15%.
   items, 20.8 MB of text counted 5.2 times, took it from 64 to 128 MiB on Linux. It does not
   fall when a document is closed: the arena stays for the next allocations.
 - The guides say how the count grows, and what the two variables change.
+
+## Amendment: mimalloc's own count on Windows (0.40 #23)
+
+### Context
+
+#21 found that on Windows `mi_process_info` replaces mimalloc's count of committed memory with
+the operating system's `PagefileUsage`, the commit of the whole process: the Java probe read
+1,161 MiB for a document of 280 KB, the JVM's heap included. mimalloc 3, which Windows builds,
+keeps its own count there too, which `mi_stats_get` copies into a structure of its statistics
+and `mi_stats_get_json` writes as JSON text. `libmimalloc-sys` binds only the second.
+
+### Decision
+
+Decided by the maintainer (2026-12-13): on Windows the `allocator` modules of the C API and the
+Python package read the count with `mi_stats_get`, which they declare, into a `#[repr(C)]` copy
+of mimalloc's `mi_stats_t` (`MI_STAT_VERSION` 5, 4,368 bytes): its header, the two counts before
+the commit's, the commit's at offset 64, and the rest as words. mimalloc compares the size and
+version the caller sets with its own and, when they differ, writes nothing and returns false: a
+mimalloc that changes the layout makes the count 0, never a wrong field, and the C API's test on
+Windows that the count holds its own allocation fails. `mi_stats_get_json` would format every
+statistic as text to be parsed for two numbers. The read copies the statistics and adds each
+heap's under mimalloc's lock: 1.2 µs a call from Python, on demand, never by an evaluation.
+`tests/no_unsafe.rs` checks one block per platform, each calling one function, and an `extern`
+block that declares that one function, under `cfg(windows)`.
+
+### Consequences
+
+- On Windows the count is jlens's alone, as elsewhere. mimalloc commits memory there as it
+  allocates, not an arena at a time, so it grows with what jlens holds: 2.8 MiB after Python's
+  import, 130 MiB holding a document that `memory_size()` counts at 104 MiB. The tests that read
+  the count in a process of their own run on Windows too.
+- The guide's document, measured again with this count (`docs/notes/perf-0.40.md`): the commit
+  grew by 5.9 times the text where #1 read 6.3 from the process's commit, so the allocator's
+  share a budget adds is about a tenth, not a fifth.

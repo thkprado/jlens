@@ -23,13 +23,14 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
 - mimalloc is its allocator. `jlens_native_memory` reads its counters; a document's bytes are
   its text and a conversion per thread, counted once (`src/documents.rs`, 0.40 #1). On Linux and
   macOS mimalloc is built with arenas of 64 MiB (`CFLAGS_<target>` in `.cargo/config.toml`,
-  0.40 #21), so that the count follows what the library holds; on Windows `mi_process_info`
-  reads the whole process's commit (0.40 #23).
+  0.40 #21), so that the count follows what the library holds; on Windows it is read by
+  `mi_stats_get`, since `mi_process_info` reads the whole process's commit there (0.40 #23).
 
 ## Rules
 
 - **`unsafe_code` is `deny` here**, as in the Python package: it is allowed only on
   `src/exports.rs` for `#[unsafe(no_mangle)]`, and on `src/allocator.rs` for its one call to
-  mimalloc's `mi_process_info` (0.40 #1), which `tests/no_unsafe.rs` checks, in this crate and in
+  mimalloc on each platform, `mi_process_info` (0.40 #1), and on Windows `mi_stats_get`, which
+  it declares (0.40 #23), which `tests/no_unsafe.rs` checks, in this crate and in
   `jlens-python`.
 - **Every export catches panics**: a panic in `extern "C"` aborts the JVM.

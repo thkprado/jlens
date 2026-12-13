@@ -185,8 +185,6 @@ class ThreadsTest {
     /** The native memory a small document holds, in a JVM of its own (roadmap 0.40 #21). */
     @Test
     void nativeMemoryFollowsWhatIsHeld() throws Exception {
-        // On Windows mimalloc reads the process's commit, the JVM's included.
-        org.junit.jupiter.api.Assumptions.assumeFalse(System.getProperty("os.name").startsWith("Windows"));
         stderr(NativeMemoryProbe.class, "--enable-native-access=ALL-UNNAMED");
     }
 

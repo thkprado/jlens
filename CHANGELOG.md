@@ -18,7 +18,8 @@ All notable changes are recorded here. The format follows
   cost nothing more. `NativeMemory.read()` in Java, `jlens.native_memory()` in Python and
   `jlens_native_memory` and `jlens_native_memory_peak` in the C API give the memory the
   library's allocator, mimalloc, has committed, now and at its peak, from counters it keeps
-  when it asks the operating system for memory; `nativeMemory()` in WebAssembly gives the size
+  when it asks the operating system for memory, the library's alone on every system (on
+  Windows read by `mi_stats_get`, 0.40 #23); `nativeMemory()` in WebAssembly gives the size
   of the module's memory. The Java guide's *What a document costs* shows how to size a budget
   with them.
 - An override takes an application's own keywords, whose names begin with `x-` but not with

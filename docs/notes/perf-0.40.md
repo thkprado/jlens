@@ -264,3 +264,18 @@ evaluations.
 `PagefileUsage`, the commit of the whole process, the JVM's heap included. #1's measure of the
 guide's document was a difference in a process that did nothing else, which holds; the count
 alone does not.
+
+## #23: mimalloc's own count on Windows
+
+**The guide's document again.** The temporary test of #1, run again (removed) with the count read
+by `mi_stats_get`: 20.3 MB of text, 80,000 items of the same eight fields, Windows, release,
+three runs:
+
+| Document | Counted (`jlens_document_memory`) | Committed (difference + text) | Counted / committed |
+|---|---|---|---|
+| whole | 110.5 MB (5.44 times the text) | 120.3 to 120.4 MB (5.92 to 5.93) | 0.92 |
+
+#1's 6.32 was a difference of the process's commit, which also counts what the process commits
+for itself while the conversion runs. Python, the same build: `jlens.native_memory()` read 2.8 MiB
+after the import and 130 MiB holding a document of 200,000 items that `memory_size()` counted at
+104 MiB, and took 1.21 µs a call (`timeit`, the call and its `NamedTuple` included).
