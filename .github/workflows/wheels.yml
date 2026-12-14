@@ -46,7 +46,11 @@ jobs:
         working-directory: crates/jlens-python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # No cache: a restored one holds a jlens wheel of an earlier commit, of the same name and
+      # version, which uv would install in place of the one this job builds.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
       # On Linux the wheels build in a manylinux or musllinux container, which has its own
       # interpreters; elsewhere maturin finds python3.10 and python3.15t on the PATH.
       - if: runner.os != 'Linux'
@@ -112,7 +116,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+      # No cache, as for the wheels: it could hold a jlens of an earlier commit.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist

@@ -82,7 +82,7 @@ jobs:
             *-musl)
               # musl alone.
               test "$(objdump -p "$lib" | grep -c NEEDED)" -eq 1
-              objdump -p "$lib" | grep -q 'NEEDED *libc\.musl-' ;;
+              grep -q 'NEEDED *libc\.musl-' <<< "$(objdump -p "$lib")" ;;
             *)
               newest=$(objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)
               echo "newest glibc symbol version: $newest"
@@ -169,6 +169,14 @@ jobs:
           distribution: temurin
           java-version: "25"
           cache: maven
+      # The Alpine container gets the runner's ~/.m2, kept between runs: without it, each run
+      # downloads Maven and the plugins, and Maven Central answers 429 to a busy runner.
+      - if: ${{ matrix.alpine }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2
+          key: maven-alpine-${{ matrix.platform }}-${{ hashFiles('crates/jlens-java/java/pom.xml', 'crates/jlens-java/java/.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: maven-alpine-${{ matrix.platform }}-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: java-jar
@@ -183,6 +191,12 @@ jobs:
             set -eu
             mvnw=./mvnw
             [ "${RUNNER_OS-}" = Windows ] && mvnw=./mvnw.cmd
+            # The wrapper downloads Maven once and does not retry: a refused download (429)
+            # is tried again later. A last failure shows again in test-compile.
+            for wait in 20 60 0; do
+              "$mvnw" -B -q --version > /dev/null && break
+              [ "$wait" = 0 ] || sleep "$wait"
+            done
             "$mvnw" -B test-compile
             rm -rf target/classes
             mkdir target/classes
@@ -191,7 +205,8 @@ jobs:
         # On musl, Alpine's own JDK, which has no libgcc_s.
         run: |
           if [ "${{ matrix.alpine }}" = true ]; then
-            docker run --rm -e JLENS_TEST_PLATFORM -v "$GITHUB_WORKSPACE:/w" \
+            mkdir -p "$HOME/.m2"
+            docker run --rm -e JLENS_TEST_PLATFORM -v "$GITHUB_WORKSPACE:/w" -v "$HOME/.m2:/root/.m2" \
               -w /w/crates/jlens-java/java alpine:3.24 sh -c \
               "apk add -q openjdk25-jdk && PATH=/usr/lib/jvm/default-jvm/bin:\$PATH && $TEST"
           else

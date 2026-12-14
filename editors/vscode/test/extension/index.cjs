@@ -152,7 +152,9 @@ const tests = {
       assert.deepEqual(lines.sort(), [10, 11]);
       await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      // On Windows, VS Code may still hold a file of the folder a moment after the editor
+      // closes: rmSync retries on EPERM and EBUSY.
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   },
 };
