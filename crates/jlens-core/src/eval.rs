@@ -522,6 +522,11 @@ pub(crate) struct Evaluator<'t, 'a> {
     /// `Expression` is shared between threads, so its tree cannot hold the `Rc<str>` a value
     /// takes.
     literals: Vec<Option<Rc<str>>>,
+    /// Under a tracer, the predicates of the steps that bind their items to a focus variable
+    /// (`items@$o[…]`), with its name: a filter tells the tracer of the item that variable
+    /// holds, not of the tuple's context. Filled by [`Self::stages`], so that the untraced
+    /// filter takes no argument for it: one made `filter + aggregate` 17% slower (0.40 #30).
+    focus_of: Vec<(crate::ast::NodeId, Rc<str>)>,
 }
 
 /// A walk's poll, as one of the backtracker's: it spends its steps and reads the clock.
@@ -846,6 +851,7 @@ fn evaluate_above<'t, 'a, 'v, R>(
         copied: Cell::new(0),
         source,
         literals: Vec::new(),
+        focus_of: Vec::new(),
         stack_floor,
     };
     let mut input = input;
@@ -1657,7 +1663,7 @@ impl<'a> Evaluator<'_, 'a> {
             } = stage
             {
                 let chained = ii + 1 < predicates.len();
-                result = self.filter(predicate, *constant, result, env, chained, None)?;
+                result = self.filter(predicate, *constant, result, env, chained)?;
             }
         }
         if !matches!(expr.kind, NodeKind::Path { .. })
@@ -1869,7 +1875,7 @@ impl<'a> Evaluator<'_, 'a> {
             let stages = &step.attrs.stages;
             for (ss, stage) in stages.iter().enumerate() {
                 if let Stage::Filter { expr, constant, .. } = stage {
-                    res = self.filter(expr, *constant, res, env, ss + 1 < stages.len(), None)?;
+                    res = self.filter(expr, *constant, res, env, ss + 1 < stages.len())?;
                 }
             }
             if !res.is_undefined() {
@@ -1914,13 +1920,15 @@ impl<'a> Evaluator<'_, 'a> {
     /// Applies a step's stages to the tuples it made.
     fn stages(&mut self, step: &Node, input: Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
         let stages = &step.attrs.stages;
-        let focus = step.attrs.focus.as_deref();
         let mut result = input;
         for (ss, stage) in stages.iter().enumerate() {
             match stage {
                 Stage::Filter { expr, constant, .. } => {
+                    if self.tracer.is_some() {
+                        self.note_focus(step, expr);
+                    }
                     let chained = matches!(stages.get(ss + 1), Some(Stage::Filter { .. }));
-                    result = self.filter(expr, *constant, result, env, chained, focus)?;
+                    result = self.filter(expr, *constant, result, env, chained)?;
                 }
                 Stage::Index { var, .. } => {
                     if let Value::Array(a) = &result {
@@ -2070,6 +2078,19 @@ impl<'a> Evaluator<'_, 'a> {
         self.stages(step, result, env)
     }
 
+    /// Notes, for a tracer, the focus variable of the step whose predicate this is
+    /// ([`Self::focus_of`]). Only the expression's nodes are noted, whose ids are unique.
+    #[cold]
+    #[inline(never)]
+    fn note_focus(&mut self, step: &Node, predicate: &Node) {
+        if let Some(focus) = &step.attrs.focus
+            && !predicate.attrs.untraced
+            && !self.focus_of.iter().any(|(id, _)| *id == predicate.id)
+        {
+            self.focus_of.push((predicate.id, focus.as_str().into()));
+        }
+    }
+
     /// Applies a predicate to a sequence (jsonata-js `evaluateFilter`). It is kept out of
     /// `eval`, which it made 3% slower on `customer.name` when inlined there.
     ///
@@ -2077,9 +2098,6 @@ impl<'a> Evaluator<'_, 'a> {
     /// for every item then selects an array as a literal index does: the array itself, whose
     /// items the next predicate reads, where a sequence that holds it would give the next one
     /// the array as its one item (`$arr[$i][$j]`, jsonata-js#861, in 2.3.0).
-    ///
-    /// `focus` is the variable a step of a tuple stream binds its items to (`items@$o`): a
-    /// tracer is told of the item it holds, since the tuple's context is then the step's.
     #[inline(never)]
     fn filter(
         &mut self,
@@ -2088,7 +2106,6 @@ impl<'a> Evaluator<'_, 'a> {
         input: Value<'a>,
         env: &Env<'a>,
         chained: bool,
-        focus: Option<&str>,
     ) -> Result<Value<'a>> {
         let is_tuple = input.has_flag(TUPLE_STREAM);
         let flags = SEQUENCE | if is_tuple { TUPLE_STREAM } else { 0 };
@@ -2136,7 +2153,7 @@ impl<'a> Evaluator<'_, 'a> {
         if let Some(t) = self.tracer_at(predicate) {
             t.filter_begin(predicate);
         }
-        let tested = self.filter_items(predicate, items, is_tuple, focus, env, &mut results);
+        let tested = self.filter_items(predicate, items, is_tuple, env, &mut results);
         if let Some(t) = self.tracer_at(predicate) {
             t.filter_end(predicate);
         }
@@ -2152,7 +2169,6 @@ impl<'a> Evaluator<'_, 'a> {
         predicate: &Node,
         items: &[Value<'a>],
         is_tuple: bool,
-        focus: Option<&str>,
         env: &Env<'a>,
         results: &mut Vec<Value<'a>>,
     ) -> Result<bool> {
@@ -2218,7 +2234,6 @@ impl<'a> Evaluator<'_, 'a> {
                     item,
                     &context,
                     is_tuple,
-                    focus,
                     results.len() > before,
                 );
             }
@@ -2227,10 +2242,10 @@ impl<'a> Evaluator<'_, 'a> {
     }
 
     /// Tells the tracer of an item a predicate tested: the item, never the tuple that carries
-    /// it (`{"@": …, "i": 0}`, 0.40 #30), which is the context unless a focus variable holds it.
+    /// it (`{"@": …, "i": 0}`, 0.40 #30), which is the context unless a focus variable holds it
+    /// ([`Self::focus_of`]).
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn trace_filter_item(
         &mut self,
         predicate: &Node,
@@ -2238,11 +2253,10 @@ impl<'a> Evaluator<'_, 'a> {
         item: &Value<'a>,
         context: &Value<'a>,
         is_tuple: bool,
-        focus: Option<&str>,
         passed: bool,
     ) {
-        let focused = match focus {
-            Some(name) if is_tuple => Some(tuple_get(item, name)),
+        let focused = match self.focus_of.iter().find(|(id, _)| *id == predicate.id) {
+            Some((_, name)) if is_tuple => Some(tuple_get(item, name)),
             _ => None,
         };
         let tested = match (&focused, is_tuple) {
