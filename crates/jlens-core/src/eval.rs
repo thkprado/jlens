@@ -1657,7 +1657,7 @@ impl<'a> Evaluator<'_, 'a> {
             } = stage
             {
                 let chained = ii + 1 < predicates.len();
-                result = self.filter(predicate, *constant, result, env, chained)?;
+                result = self.filter(predicate, *constant, result, env, chained, None)?;
             }
         }
         if !matches!(expr.kind, NodeKind::Path { .. })
@@ -1827,7 +1827,7 @@ impl<'a> Evaluator<'_, 'a> {
     ) -> Result<Value<'a>> {
         if let NodeKind::Sort { terms } = &step.kind {
             let sorted = self.sort(step, terms, input, env)?;
-            return self.stages(&step.attrs.stages, sorted, env);
+            return self.stages(step, sorted, env);
         }
         let items: &[Value<'a>] = input.as_array().map_or(&[], |a| a.items());
         // A plain field is looked up in each item without evaluating the step, unless the item
@@ -1869,7 +1869,7 @@ impl<'a> Evaluator<'_, 'a> {
             let stages = &step.attrs.stages;
             for (ss, stage) in stages.iter().enumerate() {
                 if let Stage::Filter { expr, constant, .. } = stage {
-                    res = self.filter(expr, *constant, res, env, ss + 1 < stages.len())?;
+                    res = self.filter(expr, *constant, res, env, ss + 1 < stages.len(), None)?;
                 }
             }
             if !res.is_undefined() {
@@ -1911,13 +1911,16 @@ impl<'a> Evaluator<'_, 'a> {
         Ok(Value::sequence(out))
     }
 
-    fn stages(&mut self, stages: &[Stage], input: Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
+    /// Applies a step's stages to the tuples it made.
+    fn stages(&mut self, step: &Node, input: Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
+        let stages = &step.attrs.stages;
+        let focus = step.attrs.focus.as_deref();
         let mut result = input;
         for (ss, stage) in stages.iter().enumerate() {
             match stage {
                 Stage::Filter { expr, constant, .. } => {
                     let chained = matches!(stages.get(ss + 1), Some(Stage::Filter { .. }));
-                    result = self.filter(expr, *constant, result, env, chained)?;
+                    result = self.filter(expr, *constant, result, env, chained, focus)?;
                 }
                 Stage::Index { var, .. } => {
                     if let Value::Array(a) = &result {
@@ -1982,7 +1985,7 @@ impl<'a> Evaluator<'_, 'a> {
                     Value::array(tuples, SEQUENCE | TUPLE_STREAM)
                 }
             };
-            return self.stages(&step.attrs.stages, result, env);
+            return self.stages(step, result, env);
         }
         let focus = step.attrs.focus.as_deref().map(Rc::<str>::from);
         let label = step.attrs.ancestor_label.as_deref().map(Rc::<str>::from);
@@ -2064,7 +2067,7 @@ impl<'a> Evaluator<'_, 'a> {
             }
         }
         let result = Value::array(out, SEQUENCE | TUPLE_STREAM);
-        self.stages(&step.attrs.stages, result, env)
+        self.stages(step, result, env)
     }
 
     /// Applies a predicate to a sequence (jsonata-js `evaluateFilter`). It is kept out of
@@ -2074,6 +2077,9 @@ impl<'a> Evaluator<'_, 'a> {
     /// for every item then selects an array as a literal index does: the array itself, whose
     /// items the next predicate reads, where a sequence that holds it would give the next one
     /// the array as its one item (`$arr[$i][$j]`, jsonata-js#861, in 2.3.0).
+    ///
+    /// `focus` is the variable a step of a tuple stream binds its items to (`items@$o`): a
+    /// tracer is told of the item it holds, since the tuple's context is then the step's.
     #[inline(never)]
     fn filter(
         &mut self,
@@ -2082,6 +2088,7 @@ impl<'a> Evaluator<'_, 'a> {
         input: Value<'a>,
         env: &Env<'a>,
         chained: bool,
+        focus: Option<&str>,
     ) -> Result<Value<'a>> {
         let is_tuple = input.has_flag(TUPLE_STREAM);
         let flags = SEQUENCE | if is_tuple { TUPLE_STREAM } else { 0 };
@@ -2129,7 +2136,7 @@ impl<'a> Evaluator<'_, 'a> {
         if let Some(t) = self.tracer_at(predicate) {
             t.filter_begin(predicate);
         }
-        let tested = self.filter_items(predicate, items, is_tuple, env, &mut results);
+        let tested = self.filter_items(predicate, items, is_tuple, focus, env, &mut results);
         if let Some(t) = self.tracer_at(predicate) {
             t.filter_end(predicate);
         }
@@ -2145,6 +2152,7 @@ impl<'a> Evaluator<'_, 'a> {
         predicate: &Node,
         items: &[Value<'a>],
         is_tuple: bool,
+        focus: Option<&str>,
         env: &Env<'a>,
         results: &mut Vec<Value<'a>>,
     ) -> Result<bool> {
@@ -2203,11 +2211,48 @@ impl<'a> Evaluator<'_, 'a> {
             } else if boolean(&res, self)? == Some(true) {
                 results.push(item.clone());
             }
-            if let Some(t) = self.tracer_at(predicate) {
-                t.filter_item(predicate, index, ValueRef(item), results.len() > before);
+            if self.tracer_at(predicate).is_some() {
+                self.trace_filter_item(
+                    predicate,
+                    index,
+                    item,
+                    &context,
+                    is_tuple,
+                    focus,
+                    results.len() > before,
+                );
             }
         }
         Ok(same_position)
+    }
+
+    /// Tells the tracer of an item a predicate tested: the item, never the tuple that carries
+    /// it (`{"@": …, "i": 0}`, 0.40 #30), which is the context unless a focus variable holds it.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn trace_filter_item(
+        &mut self,
+        predicate: &Node,
+        index: usize,
+        item: &Value<'a>,
+        context: &Value<'a>,
+        is_tuple: bool,
+        focus: Option<&str>,
+        passed: bool,
+    ) {
+        let focused = match focus {
+            Some(name) if is_tuple => Some(tuple_get(item, name)),
+            _ => None,
+        };
+        let tested = match (&focused, is_tuple) {
+            (Some(value), _) => value,
+            (None, true) => context,
+            (None, false) => item,
+        };
+        if let Some(t) = self.tracer_at(predicate) {
+            t.filter_item(predicate, index, ValueRef(tested), passed);
+        }
     }
 
     /// Tests the items against a predicate that gives the same value for each: evaluated once,
@@ -3498,7 +3543,9 @@ impl<'a> Evaluator<'_, 'a> {
     /// where the call stands, with its annotation (0.39 #19): it enters the call before making
     /// it and leaves it with the value of the last call, the value that call has, as each is
     /// in tail position of the one before. The calls nest as in a recursion, each a frame of a
-    /// tracer that keeps one, as an [`crate::audit::AuditCollector`] does.
+    /// tracer that keeps one, as an [`crate::audit::AuditCollector`] does. The calls entered
+    /// are kept as runs of one function, so a function that calls itself takes one entry, not
+    /// one for each call (0.40 #30).
     #[cold]
     #[inline(never)]
     fn trampoline_traced(
@@ -3507,7 +3554,7 @@ impl<'a> Evaluator<'_, 'a> {
         input: &Value<'a>,
         env: &Env<'a>,
     ) -> Result<Value<'a>> {
-        let mut entered: Vec<Arc<crate::ast::LambdaDef>> = Vec::new();
+        let mut entered: Vec<(Arc<crate::ast::LambdaDef>, usize)> = Vec::new();
         let outcome = loop {
             let Some(thunk) = thunk_of(&result) else {
                 break Ok(result);
@@ -3516,15 +3563,20 @@ impl<'a> Evaluator<'_, 'a> {
                 && let Some(t) = self.tracer_at(&lambda.def.body)
             {
                 t.enter(&lambda.def.body, ValueRef(&lambda.input));
-                entered.push(lambda.def.clone());
+                match entered.last_mut() {
+                    Some((def, calls)) if Arc::ptr_eq(def, &lambda.def) => *calls += 1,
+                    _ => entered.push((lambda.def.clone(), 1)),
+                }
             }
             match self.tail_call(&thunk, input, env) {
                 Ok(next) => result = next,
                 Err(e) => break Err(e),
             }
         };
-        for def in entered.iter().rev() {
-            self.trace_exit(&def.body, &outcome);
+        for (def, calls) in entered.iter().rev() {
+            for _ in 0..*calls {
+                self.trace_exit(&def.body, &outcome);
+            }
         }
         outcome
     }
@@ -3834,6 +3886,9 @@ impl<'a> Evaluator<'_, 'a> {
     ) -> Result<Value<'a>> {
         let value = self.eval(lhs, input, env)?;
         if let NodeKind::Function { procedure, args } = &rhs.kind {
+            if self.tracer.is_some() {
+                return self.apply_call_traced(rhs, procedure, args, input, env, value);
+            }
             return self.call(rhs, procedure, args, input, env, Some(value));
         }
         let func = self.eval(rhs, input, env)?;
@@ -3849,6 +3904,27 @@ impl<'a> Evaluator<'_, 'a> {
         } else {
             self.apply(&func, vec![value], &Value::Null, env)
         }
+    }
+
+    /// The call on the right of `~>`, which is made without evaluating its node, entered and
+    /// left under a tracer as an evaluated node is: its annotation was lost (0.40 #30).
+    #[cold]
+    #[inline(never)]
+    fn apply_call_traced(
+        &mut self,
+        rhs: &Node,
+        procedure: &Node,
+        args: &[Node],
+        input: &Value<'a>,
+        env: &Env<'a>,
+        value: Value<'a>,
+    ) -> Result<Value<'a>> {
+        if let Some(t) = self.tracer_at(rhs) {
+            t.enter(rhs, ValueRef(input));
+        }
+        let result = self.call(rhs, procedure, args, input, env, Some(value));
+        self.trace_exit(rhs, &result);
+        result
     }
 
     /// Applies a transform expression to a value (jsonata-js `evaluateTransformExpression`).

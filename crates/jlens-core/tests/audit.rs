@@ -548,3 +548,115 @@ fn a_loop_that_appends_to_a_string_is_audited_in_linear_time() {
         assert!(audited_time < plain_time * 30 + std::time::Duration::from_secs(2));
     }
 }
+
+/// Every filter's statistics in the tree, depth first.
+fn filters(tree: &AuditTree) -> Vec<&jlens_core::audit::FilterAudit> {
+    nodes(tree).into_iter().flat_map(|n| &n.filters).collect()
+}
+
+/// 0.40 #30: a predicate of one field keeps its annotation where the filter's statistics read
+/// it: a bare name's annotation is on its step, so `items[/** … */ active]` had neither `label`
+/// nor `checkId`, which `(active)` had.
+#[test]
+fn a_filter_of_one_field_carries_its_annotation() {
+    let input = json!({"items": [{"active": true}, {"active": false}]});
+    for src in [
+        r#"items[/** @label "on" @id "act:1" */ active]"#,
+        r#"items[/** @label "on" @id "act:1" */ (active)]"#,
+    ] {
+        for level in [AuditLevel::Decisions, AuditLevel::Full] {
+            let tree = audit(
+                src,
+                &input,
+                AuditOptions {
+                    level,
+                    ..Default::default()
+                },
+            );
+            let [filter] = filters(&tree)[..] else {
+                panic!("{src}: one filter: {:?}", filters(&tree))
+            };
+            assert_eq!(filter.label.as_deref(), Some("on"), "{src}");
+            assert_eq!(filter.check_id.as_deref(), Some("act:1"), "{src}");
+            assert_eq!((filter.tested, filter.passed), (2, 1), "{src}");
+        }
+    }
+}
+
+/// 0.40 #30: a filter over a tuple stream samples the items it rejects, not the tuples that
+/// carry them (`{"@": …, "i": 0}`).
+#[test]
+fn a_filter_over_tuples_samples_its_items() {
+    let input = json!({"items": [{"n": 1}, {"n": 2}, {"n": 3}]});
+    for src in ["items#$i[$i > 0]", "items#$i[n > 1]", "items@$o[$o.n > 2]"] {
+        let tree = audit(src, &input, AuditOptions::decisions());
+        let [filter] = filters(&tree)[..] else {
+            panic!("{src}: one filter: {:?}", filters(&tree))
+        };
+        assert_eq!(filter.tested, 3, "{src}");
+        let expected = if src.starts_with("items@") {
+            vec![json!({"n": 1}), json!({"n": 2})]
+        } else {
+            vec![json!({"n": 1})]
+        };
+        assert_eq!(filter.rejected, expected, "{src}");
+    }
+}
+
+/// 0.40 #30: the right side of `~>` is entered and left as any node is, so its annotation is
+/// recorded: a call there was made without it.
+#[test]
+fn the_right_side_of_a_chain_keeps_its_annotation() {
+    let input = json!({"items": [1, 2, 3]});
+    let src = r#"items ~> /** @label "how many" @id "cnt" */ $count() > 2"#;
+    for level in [AuditLevel::Decisions, AuditLevel::Full] {
+        let tree = audit(
+            src,
+            &input,
+            AuditOptions {
+                level,
+                ..Default::default()
+            },
+        );
+        assert_spans_are_the_expression(src, &tree);
+        let labelled: Vec<_> = nodes(&tree)
+            .into_iter()
+            .filter(|n| n.label.as_deref() == Some("how many"))
+            .collect();
+        let [count] = labelled[..] else {
+            panic!("{level:?}: one labelled node: {labelled:?}")
+        };
+        assert_eq!(count.check_id.as_deref(), Some("cnt"));
+        assert_eq!(count.output, Some(json!(3)));
+    }
+}
+
+/// 0.40 #30: at `FULL`, a filter inside another's predicate records its statistics on the node
+/// that applies it, as one outside a predicate does; `DECISIONS` records nothing inside a
+/// predicate.
+#[test]
+fn a_nested_filter_is_audited_in_full() {
+    let input = json!({"orders": [
+        {"lines": [{"q": 1}, {"q": 5}]},
+        {"lines": [{"q": 2}]},
+    ]});
+    let src = "orders[$count(lines[q > 2]) > 0]";
+    let tree = audit(src, &input, AuditOptions::full());
+    let inner: Vec<_> = filters(&tree)
+        .into_iter()
+        .filter(|f| f.source == "q > 2")
+        .collect();
+    let tested: usize = inner.iter().map(|f| f.tested).sum();
+    let passed: usize = inner.iter().map(|f| f.passed).sum();
+    assert_eq!((tested, passed), (3, 1), "{inner:?}");
+    let outer: Vec<_> = filters(&tree)
+        .into_iter()
+        .filter(|f| f.source != "q > 2")
+        .collect();
+    let [outer] = outer[..] else {
+        panic!("one outer filter: {outer:?}")
+    };
+    assert_eq!((outer.tested, outer.passed), (2, 1));
+    let tree = audit(src, &input, AuditOptions::decisions());
+    assert_eq!(filters(&tree).len(), 1);
+}

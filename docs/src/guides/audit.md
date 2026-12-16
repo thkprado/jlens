@@ -81,7 +81,7 @@ item, or once per function call) appears three times. Each `AuditNode` has these
 | `shortCircuited` | For `and`/`or`: the right side was not evaluated |
 | `branch` | For conditionals: `then`, `else` or `none` |
 | `binding` | For `$x := …`: the variable bound |
-| `filters` | Predicate filters applied: the predicate's node, `source`, and `label` and `checkId` from its annotation; items tested, items passed, and a sample of rejected items |
+| `filters` | Predicate filters applied: the predicate's node, `source`, and `label` and `checkId` from its annotation; items tested, items passed, and a sample of rejected items, each the item the predicate tested (in a tuple stream, `items#$i[…]` or `items@$o[…]`, the item, not the tuple that carries its variables) |
 | `input` | The context value (level `full` only) |
 | `children` | Recorded evaluations nested inside this one |
 
@@ -106,7 +106,8 @@ The header records:
 At level `decisions`, nodes that decide nothing are collapsed: their recorded descendants move
 up to the nearest recorded ancestor. Inside a filter, the per-item evaluations are summarized
 into the filter's statistics instead of being recorded one by one. Values are captured only for
-the nodes recorded.
+the nodes recorded. At level `full`, every node inside a filter is recorded, and a filter
+nested in another's predicate records its own statistics on the node that applies it.
 
 A call in tail position of a function's body, which jlens makes in a loop so that a recursion
 does not grow the stack, is recorded where it stands, with its annotation, nested in the call
@@ -129,6 +130,12 @@ Whatever the limits, a tree nests at most `MAX_TREE_DEPTH` (250) levels, the roo
 that code walking it by recursion, its serialization and the packages' conversions among it,
 stays within the stack. In the audit of a deep recursion, a node that would make it deeper is
 dropped as one past `max_nodes` is, and `truncated` is set: the deepest levels are kept.
+
+The nodes being evaluated at once, each holding what its events told until it ends, are bounded
+too, at `max_nodes` or 10,000, whichever is more. A recursion in tail position, which has no
+depth limit, nests each call in the one before; past that bound, the nodes a call evaluates are
+not recorded, their filters' statistics go to the deepest node kept, and `truncated` is set.
+Two million calls audited take 25 MiB, as they took 834.
 
 ## Event logs and custom tracers
 

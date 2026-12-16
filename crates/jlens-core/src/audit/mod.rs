@@ -212,7 +212,10 @@ pub struct CaptureLimits {
     /// Rejected items kept as samples per filter.
     pub max_rejected: usize,
     /// Nodes recorded in the tree, the root included; past it, a node is dropped, its parent
-    /// adopting its recorded descendants and filters, and `truncated` is set.
+    /// adopting its recorded descendants and filters, and `truncated` is set. It also bounds,
+    /// with a floor of 10,000, the nodes being evaluated at once that an [`AuditCollector`]
+    /// keeps: past them, as in a tail recursion of millions of calls, a node is not recorded,
+    /// its filters going to the deepest node kept, and `truncated` is set.
     pub max_nodes: usize,
     /// Characters of source text kept per node.
     pub max_source: usize,

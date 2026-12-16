@@ -32,6 +32,10 @@ pub struct AuditCollector {
     /// Depth of nested predicate filters; in `Decisions` mode nothing is recorded inside them,
     /// only the filter statistics.
     filter_depth: usize,
+    /// The nodes entered past [`AuditCollector::most_frames`] and not yet left, which have no
+    /// frame: their events are not recorded, but for their filters, which go to the last frame
+    /// as those of a node not recorded go to its parent.
+    overflow: usize,
     result: Option<JsonValue>,
     error: Option<AuditError>,
 }
@@ -47,6 +51,9 @@ struct Frame {
     binding: Option<String>,
     filters: Vec<FilterAudit>,
     suppressed: bool,
+    /// The node can be recorded: it is not suppressed, and the tree had room when it was
+    /// entered. Its operands are captured only then.
+    capture: bool,
     decision: bool,
     /// The node is an `and` or an `or`, whose operands are recorded.
     logical: bool,
@@ -87,6 +94,7 @@ impl AuditCollector {
             node_count: 0,
             truncated: false,
             filter_depth: 0,
+            overflow: 0,
             result: None,
             error: None,
         }
@@ -118,8 +126,31 @@ impl AuditCollector {
         self.options.level
     }
 
+    /// The frame the events of a node's evaluation go to: none while a node entered past
+    /// [`Self::most_frames`] is open.
     fn top(&mut self) -> Option<&mut Frame> {
-        self.stack.last_mut()
+        match self.overflow {
+            0 => self.stack.last_mut(),
+            _ => None,
+        }
+    }
+
+    /// Whether the filter just begun, or testing an item, is counted: at `DECISIONS`, only one
+    /// outside every predicate; at `FULL`, each, as each node is recorded (0.40 #30).
+    fn counts_filters(&self) -> bool {
+        match self.level() {
+            AuditLevel::Off => false,
+            AuditLevel::Decisions => self.filter_depth == 1,
+            AuditLevel::Full => true,
+        }
+    }
+
+    /// The most frames kept: an audited tail recursion nests a call in the one before for each
+    /// call, with no depth limit to stop it (2,000,000 calls took 874 MiB, 0.40 #30). Bounded
+    /// as the nodes are, but never below [`MIN_FRAMES`], so that a small `max_nodes` still
+    /// reaches the deep nodes of an expression.
+    fn most_frames(&self) -> usize {
+        self.options.limits.max_nodes.max(MIN_FRAMES)
     }
 
     /// The record of a node left: its description, read from the node now that it is known to
@@ -157,6 +188,21 @@ impl AuditCollector {
     }
 }
 
+/// The annotation of a filter's predicate: a bare name's is on its step, the path of one step
+/// that holds it having none (`items[/** @label … */ active]`, 0.40 #30).
+fn predicate_annotation(predicate: &Node) -> Option<&crate::annotation::Annotation> {
+    predicate
+        .annotation
+        .as_deref()
+        .or_else(|| match &predicate.kind {
+            NodeKind::Path { steps, .. } if steps.len() == 1 => steps[0].annotation.as_deref(),
+            _ => None,
+        })
+}
+
+/// The frames an [`AuditCollector`] keeps at least, whatever `max_nodes` is.
+const MIN_FRAMES: usize = 10_000;
+
 /// Nodes that decide: comparisons, `and`/`or`, conditionals and bindings.
 fn is_decision(node: &Node) -> bool {
     match &node.kind {
@@ -188,6 +234,10 @@ impl Tracer for AuditCollector {
         if self.level() == AuditLevel::Off {
             return;
         }
+        if self.overflow > 0 || self.stack.len() >= self.most_frames() {
+            self.overflow += 1;
+            return;
+        }
         let suppressed = self.filter_depth > 0 && self.level() == AuditLevel::Decisions;
         // An operand of `and` or `or` is recorded, whatever its value: one that is not a
         // boolean can decide (`items and …` with `items: []`), and `explain` shows it.
@@ -204,6 +254,7 @@ impl Tracer for AuditCollector {
             binding: None,
             filters: Vec::new(),
             suppressed,
+            capture: !suppressed && !full,
             decision: is_decision(node) || node.annotation.is_some() || operand,
             logical: matches!(
                 node.kind,
@@ -218,6 +269,24 @@ impl Tracer for AuditCollector {
     }
 
     fn exit(&mut self, node: &Node, outcome: Outcome<'_>) {
+        if self.overflow > 0 {
+            // A node that has no frame: the tree is cut if it would have been recorded.
+            self.overflow -= 1;
+            self.truncated |= match self.level() {
+                AuditLevel::Off => false,
+                AuditLevel::Full => true,
+                AuditLevel::Decisions => {
+                    self.filter_depth == 0
+                        && (is_decision(node)
+                            || node.annotation.is_some()
+                            || match outcome {
+                                Outcome::Value(v) => v.as_bool().is_some(),
+                                Outcome::Error(_) => true,
+                            })
+                }
+            };
+            return;
+        }
         let Some(mut frame) = self.stack.pop() else {
             return;
         };
@@ -304,8 +373,12 @@ impl Tracer for AuditCollector {
     }
 
     fn operands(&mut self, _node: &Node, lhs: ValueRef<'_>, rhs: ValueRef<'_>) {
+        // Captured for a node that can be recorded alone: those of a comparison in a predicate
+        // at `DECISIONS`, or past the tree's room, were captured to be dropped (0.40 #30).
         let limits = self.options.limits;
-        if let Some(top) = self.top() {
+        if let Some(top) = self.top()
+            && top.capture
+        {
             top.operands = Some([lhs.capture(&limits), rhs.capture(&limits)]);
         }
     }
@@ -330,14 +403,16 @@ impl Tracer for AuditCollector {
 
     fn filter_begin(&mut self, predicate: &Node) {
         self.filter_depth += 1;
-        if self.level() == AuditLevel::Off || self.filter_depth > 1 {
+        if !self.counts_filters() {
             return;
         }
         let source = snippet(&self.source, predicate.span, self.options.limits.max_source);
-        let annotation = predicate.annotation.as_deref();
+        let annotation = predicate_annotation(predicate);
         let label = annotation.and_then(|a| a.label.clone());
         let check_id = annotation.and_then(|a| a.id.clone());
-        if let Some(top) = self.top()
+        // The filter of a node that has no frame goes to the last frame, as the filter of a
+        // node not recorded goes to its parent.
+        if let Some(top) = self.stack.last_mut()
             && !top.filters.iter().any(|f| f.node == predicate.id)
         {
             top.filters.push(FilterAudit {
@@ -353,11 +428,11 @@ impl Tracer for AuditCollector {
     }
 
     fn filter_item(&mut self, predicate: &Node, _index: usize, item: ValueRef<'_>, passed: bool) {
-        if self.filter_depth != 1 {
+        if self.filter_depth == 0 || !self.counts_filters() {
             return;
         }
         let limits = self.options.limits;
-        if let Some(top) = self.top()
+        if let Some(top) = self.stack.last_mut()
             && let Some(f) = top.filters.iter_mut().find(|f| f.node == predicate.id)
         {
             f.tested += 1;
@@ -384,5 +459,94 @@ impl Tracer for AuditCollector {
             Outcome::Value(v) => self.result = v.to_json(),
             Outcome::Error(e) => self.error = Some(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Bindings, Expression, Options};
+
+    /// Forwards the events to a collector, noting the most frames it held and the operands it
+    /// captured for frames it does not record.
+    struct Probe {
+        collector: AuditCollector,
+        most_frames: usize,
+        wasted_operands: usize,
+    }
+
+    impl Tracer for Probe {
+        fn begin(&mut self, info: &EvalInfo) {
+            self.collector.begin(info);
+        }
+        fn enter(&mut self, node: &Node, input: ValueRef<'_>) {
+            self.collector.enter(node, input);
+            self.most_frames = self.most_frames.max(self.collector.stack.len());
+        }
+        fn exit(&mut self, node: &Node, outcome: Outcome<'_>) {
+            self.collector.exit(node, outcome);
+        }
+        fn operands(&mut self, node: &Node, lhs: ValueRef<'_>, rhs: ValueRef<'_>) {
+            self.collector.operands(node, lhs, rhs);
+            if self
+                .collector
+                .stack
+                .last()
+                .is_some_and(|f| f.suppressed && f.operands.is_some())
+            {
+                self.wasted_operands += 1;
+            }
+        }
+        fn filter_begin(&mut self, predicate: &Node) {
+            self.collector.filter_begin(predicate);
+        }
+        fn filter_item(&mut self, predicate: &Node, index: usize, item: ValueRef<'_>, ok: bool) {
+            self.collector.filter_item(predicate, index, item, ok);
+        }
+        fn filter_end(&mut self, predicate: &Node) {
+            self.collector.filter_end(predicate);
+        }
+        fn end(&mut self, outcome: Outcome<'_>) {
+            self.collector.end(outcome);
+        }
+    }
+
+    fn probe(src: &str, input: Option<&JsonValue>, options: AuditOptions) -> Probe {
+        let expr = Expression::compile(src).unwrap();
+        let mut probe = Probe {
+            collector: AuditCollector::new(options, input),
+            most_frames: 0,
+            wasted_operands: 0,
+        };
+        expr.evaluate_traced(input, &Bindings::new(), &Options::default(), &mut probe)
+            .unwrap();
+        probe
+    }
+
+    /// 0.40 #30: an audited tail recursion kept a frame for each call (2,000,000 calls took
+    /// 874 MiB, 6 MiB unaudited): the frames are bounded as the nodes are.
+    #[test]
+    fn a_tail_recursion_keeps_bounded_frames() {
+        let src = r#"(
+            $count := function($n) { $n <= 0 ? "done" : $count($n - 1) };
+            $count(100000)
+        )"#;
+        for options in [AuditOptions::decisions(), AuditOptions::full()] {
+            let probe = probe(src, None, options);
+            assert!(probe.most_frames <= MIN_FRAMES, "{}", probe.most_frames);
+            let tree = probe.collector.finish();
+            assert!(tree.truncated);
+            assert_eq!(tree.node_count, options.limits.max_nodes);
+            assert_eq!(tree.header.result, Some("done".into()));
+        }
+    }
+
+    /// 0.40 #30: a comparison the collector does not record captures no operands, as inside a
+    /// predicate at `DECISIONS`.
+    #[test]
+    fn operands_are_captured_for_recorded_nodes_alone() {
+        let input: JsonValue = (0..50).map(|n| serde_json::json!({"n": n})).collect();
+        let probe = probe("$[n > 10]", Some(&input), AuditOptions::decisions());
+        assert_eq!(probe.wasted_operands, 0);
     }
 }

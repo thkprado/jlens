@@ -148,6 +148,17 @@ All notable changes are recorded here. The format follows
   that no loop's iteration counted (`jlens-regress` 0.35.5, 0.40 #26): `^a*` followed by 65,000
   empty groups and `x`, over 1,024 `a`, ran 0.7 s under `max_steps` 100 and gave `false`, as a
   failure popped 130,000 entries for one step; it fails with `U1006` in 2 ms now.
+- Audits (0.40 #30). A predicate of one field (`items[/** @label "on" @id "x" */ active]`)
+  gave its filter's statistics neither `label` nor `checkId`, which `(active)` gave: a bare
+  name's annotation is on its step. A filter over a tuple stream (`items#$i[…]`,
+  `items@$o[…]`) sampled in `rejected` the tuple that carries its variables
+  (`{"@": …, "i": 0}`) where the item belongs. The call on the right of `~>`
+  (`x ~> /** @label … */ $f()`) was neither entered nor left, so its annotation was lost. At
+  level `full`, a filter nested in another's predicate recorded no statistics. An audited tail
+  recursion kept a frame for each call: 2,000,000 calls took 834 MiB and 3.4 s, 25 MiB and
+  1.0 s now; the nodes evaluated at once are bounded at `max_nodes` or 10,000, whichever is
+  more, past which a node is not recorded and `truncated` is set. A comparison the audit does
+  not record, as inside a predicate at level `decisions`, no longer captures its operands.
 
 ### Changed
 
