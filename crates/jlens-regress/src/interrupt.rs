@@ -119,6 +119,17 @@ impl<I: Interrupt> Poll<I> {
         }
     }
 
+    /// Counts a step on `countdown`, an attempt's copy of the counter, and returns whether the
+    /// match stops. Callers test `I::ENABLED` first.
+    #[inline(always)]
+    pub(crate) fn tick(&mut self, countdown: &mut u32) -> bool {
+        *countdown -= 1;
+        *countdown == 0 && {
+            *countdown = INTERRUPT_INTERVAL;
+            self.check()
+        }
+    }
+
     /// Counts `n` steps on `countdown`, an attempt's copy of the counter, and returns whether the
     /// match stops. A failure charges a step for each entry it takes off the backtrack stack, at
     /// least one; a loop's iteration one step and one for each entry the backtrack stack

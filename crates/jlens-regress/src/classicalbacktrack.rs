@@ -805,6 +805,24 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         matched != negate
     }
 
+    /// jlens-regress: counts the entry on top of the backtrack stack, which a failure takes off
+    /// it and goes on, and returns whether the match stops. An entry above `loop_depth` is a step:
+    /// no iteration of a loop counted it, and the groups of a large pattern, set outside a loop
+    /// or in an iteration that fails, may pop 131,070 for one failure. An entry at or below it,
+    /// which an iteration counted, lowers it, so that the next iteration counts the stack's
+    /// growth from where the failure left it. The entry a failure goes back to, the last it
+    /// takes off, is the failure's own step.
+    #[inline(always)]
+    fn count_pop(&mut self, countdown: &mut u32) -> bool {
+        let depth = self.bts.len();
+        if depth > self.loop_depth {
+            self.poll.tick(countdown)
+        } else {
+            self.loop_depth = depth - 1;
+            false
+        }
+    }
+
     /// jlens-regress: fails the match whose backtrack stack grew past its limit, as an interrupt
     /// would, without asking it.
     #[cold]
@@ -817,12 +835,15 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
 
     /// Attempt to backtrack.
     /// \return true if we backtracked, false if we exhaust the backtrack stack.
+    /// jlens-regress: false also when the entries it takes off stop the match
+    /// (`self.poll.interrupted`), each counted on `countdown`.
     fn try_backtrack<Dir: Direction>(
         &mut self,
         input: &Input,
         ip: &mut IP,
         pos: &mut Input::Position,
         dir: Dir,
+        countdown: &mut u32,
     ) -> bool {
         loop {
             // We always have a single Exhausted instruction backstopping our stack,
@@ -849,16 +870,25 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                     debug_assert!(loop_data.iters >= 1, "No iteration to undo");
                     loop_data.iters -= 1;
                     loop_data.entry = entry;
+                    if I::ENABLED && self.count_pop(countdown) {
+                        return false;
+                    }
                     self.pop_backtrack();
                 }
                 &mut BacktrackInsn::SetLoopData { id, iters, entry } => {
                     let loop_data = self.s.loops.mat(id as usize);
                     loop_data.iters = iters as usize;
                     loop_data.entry = entry;
+                    if I::ENABLED && self.count_pop(countdown) {
+                        return false;
+                    }
                     self.pop_backtrack();
                 }
                 &mut BacktrackInsn::SetLoopIters { id, iters } => {
                     self.s.loops.mat(id as usize).iters = iters;
+                    if I::ENABLED && self.count_pop(countdown) {
+                        return false;
+                    }
                     self.pop_backtrack();
                 }
                 &mut BacktrackInsn::SetCaptureGroup {
@@ -871,6 +901,9 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         cg.start = saved_pos;
                     } else {
                         cg.end = saved_pos;
+                    }
+                    if I::ENABLED && self.count_pop(countdown) {
+                        return false;
                     }
                     self.pop_backtrack();
                 }
@@ -941,6 +974,9 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                     let Some((later, _)) =
                         Self::with_scm_loop_inline(self.re, input, *stop, 1, 1, dir, loop_ip)
                     else {
+                        if I::ENABLED && self.count_pop(countdown) {
+                            return false;
+                        }
                         self.pop_backtrack();
                         continue;
                     };
@@ -1426,24 +1462,18 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
 
             // This after the backtrack loop.
             // A break 'backtrack will jump here.
-            // jlens-regress: a failure counts a step, and one for each entry it takes off the
-            // stack that no iteration of a loop counted, those above `loop_depth`: the groups of
-            // a large pattern, set outside a loop or in an iteration that fails, may pop 131,070.
-            // The next iteration counts from the depth the failure left.
-            let depth = self.bts.len();
-            let backtracked = self.try_backtrack(input, &mut ip, &mut pos, dir);
-            if I::ENABLED {
-                let left = self.bts.len();
-                let uncounted = depth.saturating_sub(left.max(self.loop_depth));
-                self.loop_depth = self.loop_depth.min(left);
-                if self.poll.charge(countdown, uncounted.max(1)) {
+            if I::ENABLED && self.poll.tick(countdown) {
+                self.bts.truncate(1);
+                return None;
+            }
+            if self.try_backtrack(input, &mut ip, &mut pos, dir, countdown) {
+                continue 'nextinsn;
+            } else {
+                // jlens-regress: or the entries it took off stopped the match.
+                if I::ENABLED && self.poll.interrupted {
                     self.bts.truncate(1);
                     return None;
                 }
-            }
-            if backtracked {
-                continue 'nextinsn;
-            } else {
                 // We have exhausted the backtracking stack.
                 debug_assert!(
                     self.bts.len() == self.bts_floor,

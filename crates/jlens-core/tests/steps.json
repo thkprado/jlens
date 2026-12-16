@@ -96,7 +96,7 @@
     {
       "note": "One step for each 1,024 steps of the backtracker, a code unit that a loop of one character walks and an entry a loop's iteration adds to its backtrack stack, or a failure takes off it uncounted, among them.",
       "counts": [
-        ["$contains(\"aaaaaaaaaaaaaaaaaa!\", /^(a+)+$/)", 2244],
+        ["$contains(\"aaaaaaaaaaaaaaaaaa!\", /^(a+)+$/)", 2180],
         ["$contains($pad(\"\", 3000, \"a\"), /[a-z]{1500}b/)", 3310],
         ["$contains($pad(\"\", 10000, \"c\"), /a*b{1000000}/)", 28]
       ]
