@@ -311,3 +311,54 @@ case within ±1.6% on its fastest run; `recursion`'s median +6.9% with its faste
 `index in a variable` +2.7% with −0.2%: noise. The first version's `regex` +4.2% median (+1.7%
 fastest) came back at +0.6% (−0.1%) with 9 rounds: placement. Nothing of the evaluation's path
 changed but the table of keys' type, which carries an `Option` more.
+
+## #26: regular expressions on a small stack, and their pops
+
+**What changed on the path.** A match of a pattern with lookarounds runs under
+`stack::with_headroom` (a read of `stacker`'s thread-local, a new segment only where less is
+left); one without, the usual pattern, takes a branch on its `headroom`, 0. Compiling runs
+under it too, once per literal. In `jlens-regress`, a failure counts the entries it takes off
+the backtrack stack that no loop's iteration counted, with an interrupt only.
+
+**The stack a pattern needs.** A probe crate (scratchpad) ran `jlens-regress` on threads of a
+given size, one process per size, searching the smallest that passes (Windows x86-64, release
+with `lto = true` and one codegen unit, and debug); the compile phase on the thread, the match
+phase with the pattern compiled on a large thread.
+
+| Pattern | Release | Debug |
+|---|---:|---:|
+| match, 1 to 64 lookaheads nested | ≤ 16 KiB | 67 KiB (1), 327 KiB (8), 2,191 KiB (64) |
+| match, 255 lookaheads nested | 131 KiB | 8,717 KiB |
+| match, 255 lookbehinds nested | 67 KiB | 8,078 KiB |
+| match, 255 lookaheads in a row | ≤ 16 KiB | 67 KiB |
+| compile, 255 groups nested (`(`, `(?:`, `(?=` alike) | 391 KiB | 1,423 to 1,551 KiB |
+| compile, 254 classes nested (`v`) | 259 KiB | 1,743 KiB |
+| compile, 254 groups of 1,024 / 4,096 alternatives nested | 519 / 591 KiB | 1,423 / 1,423 KiB |
+
+So a level of a lookaround costs about 0.5 KiB in release and 34 KiB in debug, and a level of a
+group or class about 1.5 KiB and 5.6 to 6.9 KiB; alternatives add the logarithm of their count.
+`regex_compile_headroom` takes 64 KiB and 4 KiB for each `(` and `[` (cap 1.5 MiB), debug 128
+KiB and 10 KiB (cap 4 MiB); `regex_match_headroom` 32 KiB and 2 KiB for each lookaround
+(at most 256), debug 128 KiB and 48 KiB. The test `regular_expressions_run_on_small_stacks`
+overflows without the guard, in release and in debug.
+
+**The pops: three variants.** On the M1, `jlens-regress`'s engine benchmark aligned, as in
+0.39 #12 (`~/workspaces/logs/m040-26.sh` and `m040-26v.sh`, logs in
+`~/workspaces/logs/040-26`): the median of three rounds alternated, `a` is `7d165db`, before
+#26. Each round's numbers within 1% of each other.
+
+| Variant | Geomean, no interrupt | with one | Cases past ±5% |
+|---|---:|---:|---|
+| v1 `5e091c0`: the stack's length before and after each failure, its difference charged | +0.4% | +3.4% | with: `lookahead` +13.4%, `lookbehind` +12.6%, `alternation of words` +11.1%, `lines` +6.9%, `classes` +5.3% |
+| v2: as v1, a pop of one entry ticks, more go to a `#[cold]` function | +0.3% | +3.2% | with: `alternation of words` +14.5%, `lookbehind` +11.7%, `lookahead` +10.9%, `backreference, no match` +5.4% |
+| v3 `f6a419f`: in `try_backtrack`, each entry taken off and gone on from | +0.1% | +0.1% | none (`backreference, no match` +4.7%) |
+
+v1 and v2 added a subtraction per failure and a length live across the call; the cost followed
+the shape of the attempt's loop, not the work, as in 0.39 #12. v3 leaves the failure's path as
+it was and counts in the arms that pop and continue, which the benchmark's cases rarely take.
+
+**Evaluations.** `cargo xtask ab 7d165db f6a419f --rounds 10` on the M1, `evaluate` mode: every
+median within −2.7% and +3.8%, `regex` −2.7% and `regex over a long text` +1.5%; with
+`--timeout 60000`, within −0.3% and +3.9%, `regex` +1.6% and `regex over a long text` +1.7%.
+The top in both, `strings` (+3.8%, +1.4% fastest), has no regular expression: aligned, it reads
++0.3% and `regex` −1.0%, placement.

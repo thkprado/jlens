@@ -118,6 +118,21 @@ All notable changes are recorded here. The format follows
   before its function; and `@` or `#` on a step that gives tuples to a `%` after it
   (`(a.b)@$v.c.%`), which binds no variable. A variable named after a built-in, read where the
   analysis has not seen it bound, now reads everything, as other variables do there.
+- Regular expressions on a small stack (0.40 #26): `jlens-regress` recurses as deep as a pattern
+  nests, past the 128 KiB of stack the evaluator keeps, so that matching 255 nested lookaheads
+  overflowed a thread of 192 to 384 KiB in a release build, and compiling 254 nested groups of
+  1,024 alternatives one of 256 or 512 KiB, ending the process. jlens now compiles and matches
+  a pattern with the stack it needs, counted from its groups, classes and lookarounds (none
+  more for a pattern without lookarounds), growing the stack where less is left; on
+  WebAssembly, whose stack cannot grow, it fails with `D1011` when the module's stack has less
+  left. The same guard
+  covers the patterns of a schema's `patternProperties` in `jlens-schema`, and Rust callers
+  have it as `stack::with_headroom`, `stack::regex_compile_headroom` and
+  `stack::regex_match_headroom`.
+- A regular expression's failure counts a step for each entry it takes off the backtrack stack
+  that no loop's iteration counted (`jlens-regress` 0.35.5, 0.40 #26): `^a*` followed by 65,000
+  empty groups and `x`, over 1,024 `a`, ran 0.7 s under `max_steps` 100 and gave `false`, as a
+  failure popped 130,000 entries for one step; it fails with `U1006` in 2 ms now.
 
 ### Changed
 
@@ -150,6 +165,12 @@ All notable changes are recorded here. The format follows
   with arenas of 64 MiB, not its own 1 GiB. The transparent huge pages a whole arena gets are
   kept, and the time with them. `MIMALLOC_ARENA_RESERVE` in the environment still sets the
   size; the Java guide's *Measuring it* tells how the count grows.
+
+### Step counts
+
+- A regular expression's failure counts a step of the backtracker for each entry it takes off
+  its backtrack stack that no loop's iteration counted (0.40 #26):
+  `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 2,180 steps, 1,604 before.
 
 ### Migration from 0.39
 

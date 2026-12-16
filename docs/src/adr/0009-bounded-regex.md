@@ -180,3 +180,31 @@ only place where it grows past the size of the pattern. Past it a match fails wh
 has an interrupt: the interruptible searches return `Interrupted` without asking it, which jlens
 reports as `U1001`. Without the limit, `(){100000000}` took memory until it ran out unless a
 timeout or a step limit stopped it first.
+
+### Follow-up: what a failure pops, and the native stack (0.40 #26)
+
+"Each pop is a failure" did not hold: one failure pops every entry the attempt pushed since the
+entry it goes back to, and the bounds of 65,000 capture groups set outside a loop are 130,000
+entries. `^a*` followed by them and `x`, over 1,024 `a`, ran 0.7 s under a step limit of 100, its
+1,025 failures counted as 1,025 steps. A failure now counts a step for each entry it takes off
+the stack above the depth the last iteration of a loop counted from, and lowers that depth for
+an entry at or below it, so that each entry counts once, when an iteration finds it on the
+stack or when a failure takes it off; the entry the failure goes back to is the failure's own
+step. `/^(a+)+$/` over 18 `a` and `!` asks its interrupt 2,175 times, 1,599 before. The count is
+made in `try_backtrack`, in the arms that take an entry off and go on: counting from the stack's
+length before and after each failure, around the call, cost 11 to 14% on the engine
+benchmark's lookahead, lookbehind and alternation cases with an interrupt, though it added only
+a subtraction; in the arms, the geometric mean moves by 0.1% (`docs/notes/perf-0.40.md`).
+
+The fork recurses on the native stack as upstream does: the parser and the walks of its tree
+once or more for each level a group or class nests, a match once for each lookaround inside
+another. The parser's 256 levels keep that within about 600 KiB to compile and 130 KiB to match
+in a release build (x86-64), but well past the 128 KiB that the evaluator keeps free
+(`jlens_core::stack::grow`), and a debug build's frames are many times larger (8.7 MiB to match
+255 nested lookarounds). The guard is in the caller, so that the fork's diff does not grow:
+`jlens-core` compiles a pattern, and matches one that has lookarounds, under
+`stack::with_headroom`, with the stack that `regex_compile_headroom` and `regex_match_headroom`
+count from the pattern's text (its `(` and `[`, its lookarounds), measured in both profiles with
+room for other targets. A match without lookarounds goes through no guard, so ordinary matches
+cost what they did. `cargo xtask stack-check` keeps `jlens-regress::*` among its exceptions, its
+reason naming the callers' guard, which a test on threads of 192 KiB to 1 MiB checks.

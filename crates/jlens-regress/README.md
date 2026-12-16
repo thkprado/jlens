@@ -30,6 +30,15 @@ text through one, as `$match`, `$replace` and `$split` move from one match to th
 search fails, where every other search keeps `MAX_BACKTRACK_STACK`: jlens passes the limit an
 application set.
 
+Compiling and matching recurse on the caller's stack, as upstream's code does, within the
+parser's limit of 256 nested levels. Measured on x86-64 (jlens 0.40 #26): compiling 254 nested
+groups of 4,096 alternatives takes about 600 KiB of stack in a release build and 1.4 MiB in a
+debug one; matching 255 nested lookarounds about 130 KiB in release and 8.7 MiB in debug, where
+a pattern without lookarounds needs no more than the matcher's own frame. A caller on a small
+thread, or one that keeps only some headroom free, runs them on a stack large enough, as jlens
+does: `jlens_core::stack::with_headroom` grows the stack (with `stacker`) by what
+`regex_compile_headroom` and `regex_match_headroom` give for the pattern.
+
 ```rust
 use regress::Regex;
 use std::time::{Duration, Instant};
@@ -251,6 +260,15 @@ Found by outside reviews of jlens (0.35.4):
 - `Matches` (from `find_iter` and the like) is fused: after `None`, `next` returns `None` at
   once, where it searched again from the same position, and in a debug build panicked on a
   group the stack's limit had left set. `split` with the `pattern` feature called it twice.
+
+Found by the outside review of jlens's `ab70df7` (0.35.5):
+
+- A failure counts a step for each entry it takes off the backtrack stack that no iteration of
+  a loop counted, and the next iteration counts from the depth the failure left: a failure
+  counted one step whatever it popped, and `^a*` followed by 65,000 empty groups and `x`, over
+  1,024 `a`, popped 130,000 entries at each of its 1,025 failures, 0.7 s before its interrupt
+  was first asked. `/^(a+)+$/` over 18 `a` and `!` asks its interrupt 2,175 times, 1,599
+  before.
 
 ## Ported from upstream
 
