@@ -160,6 +160,13 @@ class ValuesTest {
                     return List.of(back);
                 })
                 .build();
+        // A host function's first call links its upcall in the JVM, which takes more stack than
+        // 128 KiB leaves: a StackOverflowError the upcall cannot throw ends the JVM with exit
+        // code 1. Linked here, so the test does not depend on a class that ran before it
+        // (aarch64 musl; 0.40 #38 fixes the cause).
+        try (Expression link = Expression.compile("$echo(1, function($v) { $v })")) {
+            link.evaluate(null, bindings);
+        }
         AtomicReference<Object> outcome = new AtomicReference<>();
         Thread thread = new Thread(null, () -> {
             List<Object> seen = new ArrayList<>();
