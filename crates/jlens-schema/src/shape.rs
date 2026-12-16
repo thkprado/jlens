@@ -410,7 +410,7 @@ static UNKNOWN: LazyLock<Shape> = LazyLock::new(Shape::default);
 const PATTERN_BUDGET: u32 = 4;
 
 /// Whether `pattern` matches `name`; `None` when that cannot be told: the pattern is not a
-/// regular expression, or it runs out of steps.
+/// regular expression, or it runs out of steps (or, on WebAssembly, of stack).
 fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
     /// Patterns compiled on this thread, `None` for one that is not a regular expression:
     /// compiling took most of a field's look-up, made at each keystroke. Emptied when full.
@@ -426,15 +426,22 @@ fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
         if compiled.len() >= CAPACITY {
             compiled.clear();
         }
-        let re = regress::Regex::with_flags(pattern, "u").ok().map(Rc::new);
+        // `regress` recurses without a guard, past the headroom of `grow` (0.40 #26).
+        let headroom = jlens_core::stack::regex_compile_headroom(pattern);
+        let re = jlens_core::stack::with_headroom(headroom, || {
+            regress::Regex::with_flags(pattern, "u").ok().map(Rc::new)
+        })?;
         compiled.insert(pattern.to_owned(), re.clone());
         re
     })?;
     let mut budget = PATTERN_BUDGET;
-    let found = re.find_from_interruptible(name, 0, || {
-        budget = budget.saturating_sub(1);
-        budget == 0
-    });
+    let headroom = jlens_core::stack::regex_match_headroom(pattern);
+    let found = jlens_core::stack::with_headroom(headroom, || {
+        re.find_from_interruptible(name, 0, || {
+            budget = budget.saturating_sub(1);
+            budget == 0
+        })
+    })?;
     found.ok().map(|m| m.is_some())
 }
 

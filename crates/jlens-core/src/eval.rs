@@ -1197,8 +1197,25 @@ impl<'a> Evaluator<'_, 'a> {
     /// Finds the first match of a searcher's regex in its text at or after byte offset `from`.
     /// With a timeout, a cancellation token, a step limit or a tracer, the backtracker polls
     /// them, each poll spending a step (ADR 0018), and the match fails as an evaluation step
-    /// would (ADR 0009); without any, it runs the unchecked code path.
+    /// would (ADR 0009); without any, it runs the unchecked code path. A pattern with lookarounds
+    /// runs with the stack its `headroom` asks ([`crate::stack::regex_match_headroom`]), as
+    /// they recurse without a guard (0.40 #26); WebAssembly fails with `D1011` short of it.
     pub(crate) fn find_regex(
+        &self,
+        searcher: &mut regress::Searcher<'_, '_>,
+        from: usize,
+        headroom: usize,
+    ) -> Result<Option<regress::Match>> {
+        if headroom == 0 {
+            return self.search(searcher, from);
+        }
+        crate::stack::with_headroom(headroom, || self.search(searcher, from))
+            .unwrap_or_else(|| Err(Error::new("D1011")))
+    }
+
+    /// [`Evaluator::find_regex`] on the stack it has.
+    #[inline(always)]
+    fn search(
         &self,
         searcher: &mut regress::Searcher<'_, '_>,
         from: usize,

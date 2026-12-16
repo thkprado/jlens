@@ -83,7 +83,7 @@ jlens-lsp::server::Server::hover  Calls the schema service's hover.
 jlens-lsp::server::Server::signature_help  Calls the schema service's signature_help.
 
 # jlens-regress
-jlens-regress::*  Upstream's code, ported one commit at a time (ADR 0009, 0020): its recursions are upstream's, over patterns its parser caps at MAX_NESTING_DEPTH, and most cycles found are false (the trait methods of its input types).
+jlens-regress::*  Upstream's code, ported one commit at a time (ADR 0009, 0020): its recursions are upstream's, over patterns its parser caps at MAX_NESTING_DEPTH, and most cycles found are false (the trait methods of its input types). The guard is in its callers: jlens-core and jlens-schema compile and match under jlens_core::stack::with_headroom, with the stack regex_compile_headroom and regex_match_headroom give, which a test on threads of 192 KiB to 1 MiB checks (0.40 #26).
 
 # jlens-python
 jlens-python::Expression::reads  Converts a `Reads`, whose `Read`s nest at most `MAX_DEPTH` (100) levels.

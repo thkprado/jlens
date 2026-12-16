@@ -825,6 +825,76 @@ fn deep_recursion_grows_the_stack_and_returns() {
         .unwrap();
 }
 
+/// Runs `f` with the stack used down to a little above the floor of [`jlens_core::stack::floor`],
+/// where an evaluation finds only the headroom the evaluator keeps.
+#[cfg(not(target_arch = "wasm32"))]
+fn near_the_floor<R>(f: impl FnOnce() -> R) -> R {
+    #[inline(never)]
+    fn down<R>(floor: usize, f: impl FnOnce() -> R) -> R {
+        let page = [0u8; 1024];
+        let here = std::hint::black_box(&page) as *const _ as usize;
+        if here < floor.saturating_add(8 << 10) {
+            f()
+        } else {
+            down(floor, f)
+        }
+    }
+    down(jlens_core::stack::floor(), f)
+}
+
+/// The patterns of the review of `ab70df7` whose compiling or matching recursed past the stack
+/// the evaluator keeps, which `jlens-regress` does without a guard: each runs on threads of 192
+/// KiB to 1 MiB, from the thread's start and from a little above the evaluator's floor
+/// (0.40 #26).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn regular_expressions_run_on_small_stacks() {
+    let nested = |open: &str, close: &str, n| format!("{}a{}", open.repeat(n), close.repeat(n));
+    let alternatives = format!(
+        "{}x{}",
+        format!("(b|{}a", "b|".repeat(1022)).repeat(254),
+        ")+".repeat(254)
+    );
+    let cases = [
+        (nested("(?=", ")", 255), true),
+        (nested("(?<=", ")", 255), true),
+        (nested("(?!(?!", "))", 127), true),
+        (alternatives, false),
+    ];
+    for kib in [192, 256, 384, 512, 1024] {
+        for (pattern, expected) in &cases {
+            let source = format!(
+                "$contains(\"{}\", /{pattern}/)",
+                if *expected { "a" } else { "x" }
+            );
+            for at_the_floor in [false, true] {
+                // Compiled again each time, so that its literal compiles where it is evaluated.
+                let expr = Expression::compile(&source).unwrap();
+                let run = move || {
+                    let evaluate = || expr.evaluate(None, &Bindings::new()).unwrap();
+                    if at_the_floor {
+                        near_the_floor(evaluate)
+                    } else {
+                        evaluate()
+                    }
+                };
+                let result = std::thread::Builder::new()
+                    .stack_size(kib << 10)
+                    .spawn(run)
+                    .unwrap()
+                    .join()
+                    .unwrap();
+                assert_eq!(
+                    result,
+                    Some(json!(expected)),
+                    "{kib} KiB, {}",
+                    &pattern[..12]
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn guardrails_stop_catastrophic_regexes() {
     // Without a limit this match would backtrack for years (ADR 0009).

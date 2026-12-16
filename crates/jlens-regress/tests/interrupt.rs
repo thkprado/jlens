@@ -355,6 +355,27 @@ fn a_large_loop_body_stops_at_once() {
 }
 
 #[test]
+fn failures_count_what_they_take_off_the_stack() {
+    // The review of `ab70df7`'s cases, smaller: each failure takes the bounds of 2,000 groups off
+    // the stack, set outside any loop, and counted one step. 65 failures of `a*` asked the
+    // interrupt never; 4,000 entries each ask it about 250 times.
+    let empty = "()".repeat(2000);
+    let text = "a".repeat(64);
+    let (result, calls) = run(&format!("^a*{empty}x"), &text, u32::MAX);
+    assert!(result.unwrap().is_none());
+    assert!(calls >= 200, "{calls} calls");
+    // A loop whose body fails after its groups, and goes on through its empty alternative: the
+    // failure pops what the iteration pushed, so the next iteration found the stack no deeper
+    // than the last and counted one step.
+    let (result, calls) = run(&format!("^b(?:{empty}x|){{31}}"), "b", u32::MAX);
+    assert_eq!(result.unwrap().unwrap().range(), 0..1);
+    assert!(calls >= 100, "{calls} calls");
+    let (result, calls) = run(&format!("^a*{empty}x"), &text, 1);
+    assert_eq!(result.unwrap_err(), Interrupted);
+    assert_eq!(calls, 1);
+}
+
+#[test]
 fn the_backtrack_stack_has_a_limit() {
     // A few entries an iteration, a hundred million iterations: the stack passes
     // MAX_BACKTRACK_STACK after a few million, interrupt or not.

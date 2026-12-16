@@ -47,6 +47,81 @@ pub fn grow<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_RED_ZONE: usize = 128 * 1024;
 
+/// Runs `f`, which needs `headroom` bytes of stack, such as [`regex_compile_headroom`] or
+/// [`regex_match_headroom`] gives: natively on a new segment of the stack when less is left,
+/// and on WebAssembly only when that much is left above the headroom [`exhausted`] keeps,
+/// `None` otherwise. For code that recurses without a guard of its own, as `jlens-regress`
+/// does: [`grow`] keeps 128 KiB, and a regular expression may need several times more.
+#[inline]
+pub fn with_headroom<R>(headroom: usize, f: impl FnOnce() -> R) -> Option<R> {
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    musl::map_main_stack();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(stacker::maybe_grow(
+            headroom,
+            headroom.saturating_add(NATIVE_RED_ZONE),
+            f,
+        ))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (position() >= RED_ZONE.saturating_add(headroom)).then(f)
+    }
+}
+
+/// What the recursions of `jlens-regress` take of the stack for each level, measured (0.40 #26)
+/// with room to spare for other targets. An unoptimized build's frames are many times larger:
+/// matching nests a frame of about 34 KiB for each lookaround.
+#[cfg(not(debug_assertions))]
+mod regex_frames {
+    pub const COMPILE: usize = 64 * 1024;
+    pub const COMPILE_LEVEL: usize = 4 * 1024;
+    pub const COMPILE_MOST: usize = 1536 * 1024;
+    pub const MATCH: usize = 32 * 1024;
+    pub const MATCH_LEVEL: usize = 2 * 1024;
+}
+#[cfg(debug_assertions)]
+mod regex_frames {
+    pub const COMPILE: usize = 128 * 1024;
+    pub const COMPILE_LEVEL: usize = 10 * 1024;
+    pub const COMPILE_MOST: usize = 4 * 1024 * 1024;
+    pub const MATCH: usize = 128 * 1024;
+    pub const MATCH_LEVEL: usize = 48 * 1024;
+}
+
+/// The most levels `jlens-regress`'s parser nests (its `MAX_NESTING_DEPTH`).
+const REGEX_NESTING: usize = 256;
+
+/// The stack bytes compiling `pattern` with `jlens-regress` may need, for [`with_headroom`]. Its
+/// parser and the walks of its tree recurse once or more for each group and class a group or
+/// class is in, which its `(` and `[` bound; a disjunction adds the logarithm of its terms to
+/// that. Measured: 254 groups nested, each of 4,096 alternatives, take 600 KiB in a release build.
+pub fn regex_compile_headroom(pattern: &str) -> usize {
+    use regex_frames::*;
+    let openers = pattern.bytes().filter(|b| matches!(b, b'(' | b'[')).count();
+    COMPILE
+        .saturating_add(openers.saturating_mul(COMPILE_LEVEL))
+        .min(COMPILE_MOST)
+}
+
+/// The stack bytes a match of `pattern` may need, for [`with_headroom`]: none past the
+/// matcher's own frame without a lookaround, as only lookarounds recurse, each within the one it
+/// is in. Counted from the pattern's `(?=`, `(?!`, `(?<=` and `(?<!`, a bound on how deep they
+/// nest. Measured: 255 lookaheads nested take 131 KiB in a release build, 8.7 MiB in a debug one.
+pub fn regex_match_headroom(pattern: &str) -> usize {
+    use regex_frames::*;
+    let lookarounds = pattern
+        .as_bytes()
+        .windows(3)
+        .filter(|w| matches!(w, [b'(', b'?', b'=' | b'!' | b'<']))
+        .count();
+    if lookarounds == 0 {
+        return 0;
+    }
+    MATCH.saturating_add(lookarounds.min(REGEX_NESTING) * MATCH_LEVEL)
+}
+
 /// The address below which a recursive step must go through [`grow`] (natively) or stop
 /// ([`exhausted`], on WebAssembly), for a hot recursion that keeps it, such as the evaluator,
 /// and compares an address with it in [`above`] at each step instead of reading `stacker`'s

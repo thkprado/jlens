@@ -128,6 +128,26 @@ fn catastrophic_regexes_stop_on_steps() {
     );
 }
 
+/// The review of `ab70df7`'s cases: a failure that takes the bounds of 65,000 groups off the
+/// backtrack stack counted one step, so the first ran 0.7 s under 100 steps and found no match,
+/// and the second matched, the failures of its loop's iterations popping what they had pushed;
+/// the control, without the empty alternative, stopped (0.40 #26). Each stops now, the first in
+/// 2 ms in a release build.
+#[test]
+fn failures_that_pop_many_groups_spend_steps() {
+    let groups = "()".repeat(65_000);
+    let input = serde_json::json!("a".repeat(1024));
+    for source in [
+        format!("$contains($, /^a*{groups}x/)"),
+        format!("$contains('b', /^b(?:{groups}x|){{511}}/)"),
+        format!("$contains('b', /^b({groups}){{511}}/)"),
+    ] {
+        let expr = Expression::compile(&source).unwrap();
+        let err = evaluate(&expr, &input, &Bindings::new(), 100).unwrap_err();
+        assert_eq!(err.code(), "U1006", "{}", &source[..20]);
+    }
+}
+
 /// A predicate evaluated once for all the items spends the steps of each, also when a timeout's
 /// read of the clock falls inside it (found with `PROPTEST_CASES=100000`).
 #[test]

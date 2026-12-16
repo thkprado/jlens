@@ -1,7 +1,8 @@
 //! Interruptible matches (jlens-regress; not in regress 0.12.0).
 //!
-//! The backtracker counts steps: every failure that sends it back to its backtrack stack, every
-//! iteration of a loop and each entry it adds to that stack, and a step for each code unit
+//! The backtracker counts steps: every failure that sends it back to its backtrack stack and
+//! each entry the failure takes off it, every iteration of a loop and each entry it adds to that
+//! stack, and a step for each code unit
 //! that a loop whose body matches one character walks or a backreference compares. Every
 //! [`INTERRUPT_INTERVAL`] steps it asks an [`Interrupt`] whether to stop. Between two steps it
 //! does work bounded by the size of the pattern and the length of the text, so a match that
@@ -118,19 +119,9 @@ impl<I: Interrupt> Poll<I> {
         }
     }
 
-    /// Counts a step on `countdown`, an attempt's copy of the counter, and returns whether the
-    /// match stops. Callers test `I::ENABLED` first.
-    #[inline(always)]
-    pub(crate) fn tick(&mut self, countdown: &mut u32) -> bool {
-        *countdown -= 1;
-        *countdown == 0 && {
-            *countdown = INTERRUPT_INTERVAL;
-            self.check()
-        }
-    }
-
     /// Counts `n` steps on `countdown`, an attempt's copy of the counter, and returns whether the
-    /// match stops. A loop's iteration charges one step and one for each entry the backtrack stack
+    /// match stops. A failure charges a step for each entry it takes off the backtrack stack, at
+    /// least one; a loop's iteration one step and one for each entry the backtrack stack
     /// grew by since the last iteration; a loop whose body matches one
     /// character, the code units it walked; a backreference, the length of its group. The
     /// interrupt is asked once for each [`INTERRUPT_INTERVAL`] steps, as the steps one at a time

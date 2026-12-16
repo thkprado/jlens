@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use crate::ast::{Ast, Node, NodeId, NodeKind};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
+use crate::stack;
 use crate::value::{Function, Map, Value};
 
 /// A regular expression literal, compiled: shared by the evaluations of an expression
@@ -22,6 +23,8 @@ pub(crate) struct Pattern {
     pub re: regress::Regex,
     pub source: String,
     pub flags: String,
+    /// The stack a match needs ([`crate::stack::regex_match_headroom`]), 0 without a lookaround.
+    pub headroom: usize,
 }
 
 /// A regular expression literal as one evaluation holds it: its compiled pattern, and the keys
@@ -67,7 +70,12 @@ impl Pattern {
                 .with("flags", flags)
                 .with("message", message));
         }
-        let re = regress::Regex::with_flags(pattern, flags).map_err(|e| {
+        // `regress` recurses without a guard, past the headroom the evaluator keeps (0.40 #26).
+        let compiled = stack::with_headroom(stack::regex_compile_headroom(pattern), || {
+            regress::Regex::with_flags(pattern, flags)
+        })
+        .ok_or_else(|| Error::new("D1011"))?;
+        let re = compiled.map_err(|e| {
             // jsonata-js surfaces the JavaScript SyntaxError; jlens reports it as a regex
             // syntax error.
             Error::new("S0302")
@@ -79,6 +87,7 @@ impl Pattern {
             re,
             source: pattern.to_owned(),
             flags: flags.to_owned(),
+            headroom: stack::regex_match_headroom(pattern),
         })
     }
 }
@@ -235,11 +244,12 @@ impl Found {
 /// Finds the first match at or after `from` in the searcher's text, `text`.
 fn find(
     ev: &Evaluator<'_, '_>,
+    re: &Regex,
     searcher: &mut regress::Searcher<'_, '_>,
     text: &str,
     from: Offset,
 ) -> Result<Option<Found>> {
-    let Some(m) = ev.find_regex(searcher, from.byte)? else {
+    let Some(m) = ev.find_regex(searcher, from.byte, re.pattern.headroom)? else {
         return Ok(None);
     };
     let range = m.range();
@@ -265,7 +275,7 @@ fn find_next(
     if last.byte >= text.len() {
         return Ok(None);
     }
-    let found = find(ev, searcher, text, last)?;
+    let found = find(ev, re, searcher, text, last)?;
     if found.as_ref().is_some_and(|f| f.start.byte == f.end.byte) {
         return Err(Error::new("D1004").with("value", re.pattern.source.as_str()));
     }
@@ -304,7 +314,7 @@ pub(crate) fn exec<'a>(
     text: &Rc<str>,
     from: Offset,
 ) -> Result<Value<'a>> {
-    let found = find(ev, &mut ev.searcher(&re.pattern.re, text), text, from)?;
+    let found = find(ev, re, &mut ev.searcher(&re.pattern.re, text), text, from)?;
     Ok(object(re, text, found))
 }
 
@@ -347,7 +357,7 @@ impl<'r> Matches<'r> {
     pub fn next(&mut self, ev: &mut Evaluator<'_, '_>) -> Result<Option<Found>> {
         ev.callback_step()?;
         let found = match self.last {
-            None => find(ev, &mut self.searcher, self.text, Offset::START)?,
+            None => find(ev, self.re, &mut self.searcher, self.text, Offset::START)?,
             Some(last) => find_next(ev, self.re, &mut self.searcher, self.text, last)?,
         };
         if let Some(f) = &found {

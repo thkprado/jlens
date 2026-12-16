@@ -1426,11 +1426,22 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
 
             // This after the backtrack loop.
             // A break 'backtrack will jump here.
-            if I::ENABLED && self.poll.tick(countdown) {
-                self.bts.truncate(1);
-                return None;
+            // jlens-regress: a failure counts a step, and one for each entry it takes off the
+            // stack that no iteration of a loop counted, those above `loop_depth`: the groups of
+            // a large pattern, set outside a loop or in an iteration that fails, may pop 131,070.
+            // The next iteration counts from the depth the failure left.
+            let depth = self.bts.len();
+            let backtracked = self.try_backtrack(input, &mut ip, &mut pos, dir);
+            if I::ENABLED {
+                let left = self.bts.len();
+                let uncounted = depth.saturating_sub(left.max(self.loop_depth));
+                self.loop_depth = self.loop_depth.min(left);
+                if self.poll.charge(countdown, uncounted.max(1)) {
+                    self.bts.truncate(1);
+                    return None;
+                }
             }
-            if self.try_backtrack(input, &mut ip, &mut pos, dir) {
+            if backtracked {
                 continue 'nextinsn;
             } else {
                 // We have exhausted the backtracking stack.
