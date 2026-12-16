@@ -374,3 +374,30 @@ the table's resolution); `recursion`, which reaches no changed code, +2.0, +1.6 
 three columns. jsonata-js, the control, within −1.7% and +0.9%. `to_js` still parses
 `format_json`'s text, so its cost did not change; `format_json` writes a control character
 without `write!`: a failed conversion of 90 MB of `\u0000` took 5.4 s in the module, now 1.0 s.
+
+## #28: the core, an error's value and allocations within the limits
+
+The review's cases, release CLI on the Ryzen, peak commit (`PeakPagedMemorySize64`) of a 50 MB
+string input under `--max-string-length 10`. The input alone takes 104 MiB (`$length($)`). Each
+function now fails at that peak: `$base64encode` (`U1001`, 87 ms), `$trim` (57 ms), `$decodeUrl`
+(70 ms), `$base64decode` (85 ms), `$formatInteger(1, $)` over 50 MB of `0` (124 ms), and
+`$toMillis($, '')` (82 ms, undefined). `$decodeUrlComponent` peaks at 55 MiB over 50 MB of `%41`.
+The review measured 194 MiB for `$base64encode`, 196 MiB for `$trim` and 1,056 MiB in 1.69 s for
+`$formatNumber(1, $)`. `$formatNumber` now fails in 590 ms with `D3086` at 104 MiB: about ten
+linear scans of the picture's bytes, for #29 to charge. A signature of 100,000 `n?` (391 KiB)
+fails with `U1001` in 86 ms; it committed 1.3 GiB before. The DAG of 200 functions doubled 20
+times, under `--timeout 5 --max-steps 800 --max-result-size 64`, gives `D1002` in 19 ms and 147
+bytes of output, where it took 3.06 s and 31 MB. The numeric DAG doubled 14 times gives 145 bytes,
+where it gave 917 KB.
+
+`cargo xtask ab 6d1b8f9 20a5aba` on the M1, 10 rounds. `evaluate`: medians within −1.9% and
++1.3%, `recursion` −3.1%, except the two shortest cases that read one item, `index into 10,000
+items` +2.4% (534 → 547 ns) and `index in a variable` +3.5% (662 → 685 ns), whose fastest rounds
+were +0.6% and +1.2%. `source`: within −2.6% and +1.5%, `strings` +3.4% (+1.2% fastest), and the
+same two cases +3.9% and +4.1%. Neither case reaches the changed code: no arithmetic, comparison
+or error, and its result is JSON of the input, not a source's member. Aligned (functions 2^6,
+blocks 2^5) and run again on those two cases and `path`: `source` −0.3% and +0.5%; `evaluate`
++3.0% (559 → 576 ns) and +2.5% (689 → 706 ns) in the medians, +1.1% and +0.6% fastest, with `path`
+−1.2%. These cases moved 2 to 5% with layout in 0.39 (`perf-0.39.md`).
+Recorded for #14 to look at again over the plan's commits. Logs are in
+`~/workspaces/logs/040-28` on the M1.
