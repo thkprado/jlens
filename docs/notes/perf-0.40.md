@@ -427,3 +427,21 @@ With the fix, against 927a488. `evaluate`: within −0.4% and +5.2%: `recursion`
 group's items as it fills; the others within +1.8%. Logs are in `~/workspaces/logs/040-29` on
 the M1 (`evaluate.log`, `aligned-evaluate.log` and `split.log` for 911fc3d; `v-*.log` for the
 variants; `fix-*.log` for the fix).
+
+## #30: audits, what the review of `ab70df7` found
+
+The audit of a tail recursion of 2,000,000 calls (`$count(2000000)` with `$count` calling itself
+in tail position), `jlens eval --audit json`, release build on the Ryzen, peak working set:
+`decisions` 834.4 MiB and 3.4 s at 59ed4ed, 25.3 MiB and 1.0 s at c47cda3; `full` 820.9 MiB,
+23.2 MiB; unaudited 6.6 MiB. The JSON written is the same size on both sides (3.37 MB).
+
+The untraced path, `cargo xtask ab 59ed4ed c47cda3` on the M1, 10 rounds, `evaluate`: plain within
+−2.5% and +3.9% (`max and min`, `tuples` +3.8%, `recursion` +3.8%); aligned (functions 2^6,
+blocks 2^5) all within +1.5% but `filter + aggregate`, +19.1% and +17.3% in two runs (+19.4% and
++2.4% fastest), +0.3% alone. c47cda3 passed the focus variable of a tuple step (`items@$o[…]`) to
+`filter` and `filter_items` as an argument, so a tracer could sample the item it holds. A variant
+without the argument (`bed83e3`, not kept) was within −1.1% and +1.5%, `filter + aggregate`
+−0.4%. 8aed77c keeps the signatures and lets `stages` note, under a tracer only, the predicates of
+steps with a focus variable. Against 59ed4ed: aligned within −1.4% and +1.5%
+(`filter + aggregate` +0.3%), plain within −5.1% (`recursion`, A's layout: 234 µs aligned, 245 µs
+plain) and +0.0%. Logs are in `~/workspaces/logs/040-30` on the M1.
