@@ -33,6 +33,12 @@ pub(crate) fn copied() -> u64 {
     COPIED.with(Cell::get)
 }
 
+/// Adds `bytes` read outside a step, out of an evaluation's sight, to those the evaluation
+/// counts at its next step, as a joined string's read.
+pub(crate) fn read(bytes: usize) {
+    COPIED.with(|copied| copied.set(copied.get().wrapping_add(bytes as u64)));
+}
+
 /// A string value.
 #[derive(Clone)]
 pub(crate) enum Text {

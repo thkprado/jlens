@@ -147,9 +147,11 @@ timeout, a limit an application does not set changes nothing.
    next, so that many short reads add up. Strings are compared byte by byte only when their
    lengths match, and a comparison of two strings of fewer than 16 bytes costs a test of
    lengths. A transform counts its matches before it indexes them, `$toMillis` with a picture
-   counts each move of its matcher, and a literal of a tree `$eval` evaluates counts its
-   comparison with the one kept for its node; the expression's own literals are kept by node
-   and no longer compared. The aggregates' fast paths count the polls of the two walks the
+   counts each move of its matcher, and a string or regex literal of 1,024 bytes or more counts
+   its comparison with the one kept for its node at the next step, as a rope's read is counted:
+   a literal of a tree `$eval` evaluates may share its node's id with another, and a literal's
+   evaluation in `eval_inner` cannot return an error without slowing every path of arithmetic
+   by 20% (an added `Result` there). The aggregates' fast paths count the polls of the two walks the
    general path takes over the values, the signature's check of `a<n>` and the function's
    own, so that `$sum(items.p)` takes the same steps with and without a tracer.
 

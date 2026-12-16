@@ -418,6 +418,10 @@ const KEYS_AT_ONCE: usize = 4_096;
 /// steps late.
 const CLOCK_EVERY: u64 = 256;
 
+/// The length from which a string or regex literal's comparison with the one kept for its node,
+/// or its copy, counts its bytes, at the next step: shorter, they cost less than 64 visits.
+const LONG_LITERAL: usize = 1024;
+
 /// The node ids below which an evaluation keeps the shared string of each string literal it
 /// evaluates: a tree with more nodes makes the strings of the others again each time.
 const LITERALS_MAX: usize = 1 << 16;
@@ -431,16 +435,6 @@ fn walk_polls(before: usize, visits: usize) -> u64 {
         return 0;
     }
     1 + ((visits - left) / per_step) as u64
-}
-
-/// Keeps `value` for the node `id` in `cache`, when `id` is below [`LITERALS_MAX`].
-fn keep<T: Clone>(cache: &mut Vec<Option<T>>, id: usize, value: &T) {
-    if id < LITERALS_MAX {
-        if id >= cache.len() {
-            cache.resize(id + 1, None);
-        }
-        cache[id] = Some(value.clone());
-    }
 }
 
 /// The most argument lists an evaluation keeps for its calls to reuse (0.32 #16): a recursion
@@ -526,19 +520,8 @@ pub(crate) struct Evaluator<'t, 'a> {
     stack_floor: usize,
     /// The string of each string literal evaluated, by node id, made the first time: an
     /// `Expression` is shared between threads, so its tree cannot hold the `Rc<str>` a value
-    /// takes. Only the expression's nodes are kept here, whose ids are unique.
+    /// takes.
     literals: Vec<Option<Rc<str>>>,
-    /// The literals of the trees `$eval` and `~>` evaluate, made on the first one.
-    untraced: Option<Box<Literals>>,
-}
-
-/// The string and regex literals of the nodes of trees other than the expression's
-/// ([`crate::ast::Attrs::untraced`]), by node id: several trees share an id, so a literal is
-/// compared with the one kept before it is taken, and the bytes compared are counted.
-#[derive(Default)]
-struct Literals {
-    strings: Vec<Option<Rc<str>>>,
-    regexes: Vec<Option<Rc<Regex>>>,
 }
 
 /// A walk's poll, as one of the backtracker's: it spends its steps and reads the clock.
@@ -863,7 +846,6 @@ fn evaluate_above<'t, 'a, 'v, R>(
         copied: Cell::new(0),
         source,
         literals: Vec::new(),
-        untraced: None,
         stack_floor,
     };
     let mut input = input;
@@ -1131,6 +1113,18 @@ impl<'a> Evaluator<'_, 'a> {
         self.copied
             .set(now.wrapping_sub(bytes % ROPE_BYTES_PER_VISIT));
         self.visit(usize::try_from(bytes / ROPE_BYTES_PER_VISIT).unwrap_or(usize::MAX))
+    }
+
+    /// Counts `bytes` read where no error can be returned, at the next step, as rope reads are.
+    /// Out of line, as `literal` and `regex` are inlined into `eval_inner`, whose code an added
+    /// `Result` made 20% slower on paths of arithmetic (0.40 #29).
+    #[cold]
+    #[inline(never)]
+    fn read_later(&mut self, bytes: usize) {
+        if !self.ropes {
+            self.watch_ropes();
+        }
+        crate::text::read(bytes);
     }
 
     /// Turns on the count of rope reads: from now on, each step counts those since the last.
@@ -1547,7 +1541,7 @@ impl<'a> Evaluator<'_, 'a> {
                 )?,
                 other => functions::field(other, name),
             },
-            NodeKind::String { value } => Value::string(self.literal(expr, value)?),
+            NodeKind::String { value } => Value::string(self.literal(expr, value)),
             NodeKind::Template { parts } => self.template(expr, parts, input, env)?,
             NodeKind::Number { value } => Value::Number(*value),
             NodeKind::Bool { value } => Value::Bool(*value),
@@ -2331,8 +2325,8 @@ impl<'a> Evaluator<'_, 'a> {
     ) -> Result<Value<'a>> {
         // One part is taken as it is: the literal's shared string, or the value's string.
         match parts {
-            [] => return Ok(Value::string(self.literal(expr, "")?)),
-            [TemplatePart::Text(text)] => return Ok(Value::string(self.literal(expr, text)?)),
+            [] => return Ok(Value::string(self.literal(expr, ""))),
+            [TemplatePart::Text(text)] => return Ok(Value::string(self.literal(expr, text))),
             [TemplatePart::Expr { .. }] => {
                 return self.template_part(&parts[0], input, env).map(Value::String);
             }
@@ -2442,42 +2436,28 @@ impl<'a> Evaluator<'_, 'a> {
     }
 
     /// The shared string of the string literal `node`, whose text is `text`: made the first time
-    /// the evaluation meets it and cloned afterwards. Node ids are unique only within one tree:
-    /// the literals of the trees `$eval` evaluates are kept apart, compared on each use. The
-    /// expression's own were compared too, a literal of 10 MB in a loop of `$eval` 1,000 times
-    /// with no visit (0.40 #29).
-    fn literal(&mut self, node: &Node, text: &str) -> Result<Rc<str>> {
-        if node.attrs.untraced {
-            return self.untraced_literal(node, text);
-        }
+    /// the evaluation meets it and cloned afterwards. The text is compared on each use, since
+    /// node ids are unique only within one tree and `$eval` evaluates others; a long one's
+    /// comparison, or copy, counts its bytes ([`Self::read_later`]): 1,000 uses of a literal of
+    /// 10 MB in `$eval`'s text compared 10 GB within 7,000 steps (0.40 #29).
+    fn literal(&mut self, node: &Node, text: &str) -> Rc<str> {
         let id = node.id as usize;
-        if let Some(Some(shared)) = self.literals.get(id) {
-            return Ok(shared.clone());
+        if text.len() >= LONG_LITERAL {
+            self.read_later(text.len());
         }
-        // Made the first time, or each time past the ids kept: a copy, its bytes counted.
-        self.visit_bytes(text.len())?;
-        let shared: Rc<str> = Rc::from(text);
-        keep(&mut self.literals, id, &shared);
-        Ok(shared)
-    }
-
-    /// [`Self::literal`] of a node of another tree, compared with the literal kept for its id,
-    /// its bytes counted, and copied, its bytes counted, where they differ.
-    #[cold]
-    #[inline(never)]
-    fn untraced_literal(&mut self, node: &Node, text: &str) -> Result<Rc<str>> {
-        let id = node.id as usize;
-        let poll: &dyn value::Poll = &*self;
-        if let Some(Some(shared)) = self.untraced.as_ref().and_then(|u| u.strings.get(id))
-            && value::equal_strings(shared, text, &mut { poll })?
+        if let Some(Some(shared)) = self.literals.get(id)
+            && **shared == *text
         {
-            return Ok(shared.clone());
+            return shared.clone();
         }
-        self.visit_bytes(text.len())?;
         let shared: Rc<str> = Rc::from(text);
-        let untraced = self.untraced.get_or_insert_default();
-        keep(&mut untraced.strings, id, &shared);
-        Ok(shared)
+        if id < LITERALS_MAX {
+            if id >= self.literals.len() {
+                self.literals.resize(id + 1, None);
+            }
+            self.literals[id] = Some(shared.clone());
+        }
+        shared
     }
 
     /// The regex literal `node`, `/pattern/flags`: compiled once for the expression
@@ -2491,40 +2471,15 @@ impl<'a> Evaluator<'_, 'a> {
     #[inline(always)]
     fn regex(&mut self, node: &Node, pattern: &str, flags: &str) -> Result<Rc<Regex>> {
         let id = node.id as usize;
-        if node.attrs.untraced {
-            return self.untraced_regex(node, pattern, flags);
+        if pattern.len() >= LONG_LITERAL {
+            self.read_later(pattern.len());
         }
-        if let Some(Some(re)) = self.regexes.get(id) {
-            return Ok(re.clone());
-        }
-        let re = self.made_regex(node, pattern, flags)?;
-        keep(&mut self.regexes, id, &re);
-        Ok(re)
-    }
-
-    /// [`Self::regex`] of a node of another tree, as [`Self::untraced_literal`].
-    #[cold]
-    #[inline(never)]
-    fn untraced_regex(&mut self, node: &Node, pattern: &str, flags: &str) -> Result<Rc<Regex>> {
-        let id = node.id as usize;
-        let poll: &dyn value::Poll = &*self;
-        if let Some(Some(re)) = self.untraced.as_ref().and_then(|u| u.regexes.get(id))
-            && value::equal_strings(&re.pattern.source, pattern, &mut { poll })?
+        if let Some(Some(re)) = self.regexes.get(id)
+            && re.pattern.source == pattern
             && re.pattern.flags == flags
         {
             return Ok(re.clone());
         }
-        let re = self.made_regex(node, pattern, flags)?;
-        let untraced = self.untraced.get_or_insert_default();
-        keep(&mut untraced.regexes, id, &re);
-        Ok(re)
-    }
-
-    /// The regex literal `node` made for the evaluation, its pattern compiled for the
-    /// expression or here. Inlined into [`Self::regex`], so into `eval_inner`, as it was before
-    /// it was a function of its own (0.37 #7).
-    #[inline(always)]
-    fn made_regex(&mut self, node: &Node, pattern: &str, flags: &str) -> Result<Rc<Regex>> {
         let compiled = match self
             .patterns
             .and_then(|(ast, patterns)| patterns.get(ast, node, pattern, flags))
@@ -2536,10 +2491,17 @@ impl<'a> Evaluator<'_, 'a> {
         let keys = self
             .regex_keys
             .get_or_insert_with(|| Rc::new(regex::Keys::new()));
-        Ok(Rc::new(Regex {
+        let re = Rc::new(Regex {
             pattern: compiled,
             keys: keys.clone(),
-        }))
+        });
+        if id < LITERALS_MAX {
+            if id >= self.regexes.len() {
+                self.regexes.resize(id + 1, None);
+            }
+            self.regexes[id] = Some(re.clone());
+        }
+        Ok(re)
     }
 
     fn literal_guardrails(&self) -> Result<()> {
@@ -2823,7 +2785,7 @@ impl<'a> Evaluator<'_, 'a> {
                     None => {
                         let key = match evaluated.clone() {
                             Some(key) => key,
-                            None => self.literal(key_expr, key)?,
+                            None => self.literal(key_expr, key),
                         };
                         groups.insert(key, (vec![item.clone()], pair_index, joined(item)));
                     }
@@ -2875,7 +2837,7 @@ impl<'a> Evaluator<'_, 'a> {
             let key = match literal {
                 Some(text) => {
                     self.literal_guardrails()?;
-                    self.literal(key_expr, text)?
+                    self.literal(key_expr, text)
                 }
                 None => match self.eval(key_expr, &item, env)? {
                     Value::Undefined => continue,

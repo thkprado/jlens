@@ -127,8 +127,8 @@ All notable changes are recorded here. The format follows
   and the text a regular expression is called on. A transform counts its matches before it
   indexes them (200,000 under 10 steps), a group-by checks `max_array_length` as it fills each
   group (5,000 items copied into 200 groups under a limit of 10), `$toMillis` with a picture
-  counts its matcher's moves, and a string literal of `$eval`'s text counts its comparison at
-  each use. The aggregates' fast paths (`$sum(items.p)`) count the steps the general path and
+  counts its matcher's moves, and a string literal of 1,024 bytes or more counts its comparison
+  at each use (1,000 uses of one of 10 MB in `$eval`'s text compared 10 GB). The aggregates' fast paths (`$sum(items.p)`) count the steps the general path and
   an audit count, two to eight short past 1,021 values. The size of a built-in's result is
   checked only when the call made it: `$lookup($, 'items')` and `$eval('items')` gave `U1001`
   for an array of the input past `max_array_length`, which `items` gives, and read a lazy array

@@ -401,3 +401,29 @@ blocks 2^5) and run again on those two cases and `path`: `source` −0.3% and +0
 −1.2%. These cases moved 2 to 5% with layout in 0.39 (`perf-0.39.md`).
 Recorded for #14 to look at again over the plan's commits. Logs are in
 `~/workspaces/logs/040-28` on the M1.
+
+## #29: the core, the work the limits do not count
+
+`cargo xtask ab 927a488 911fc3d` on the M1, 10 rounds, `evaluate`: `max and min` +23.6%,
+`shipping rule` +11.1%, `group-by` +8.5%, `regex` +8.2%, `filter + aggregate` +5.6%; aligned
+(functions 2^6, blocks 2^5), `max and min` still +20.4%. Cases split from `max and min` placed the
+cost in the path, not in the aggregates' new counts: `$max(items.unitPrice)` +0.8%,
+`$sum(items.unitPrice)` +0.9%, `items.(unitPrice * quantity)` +25.3%. `sample` on that path gave
+`eval_inner` 1,346 samples of its own where 927a488 gave 731, every other function level, though
+no node evaluated there is a literal. `literal()` and `regex()`, inlined into `eval_inner`, had
+come to return a `Result` (to count a comparison of `$eval`'s literals, and a miss's copy), with
+their untraced cases out of line. Variants of 911fc3d on the path (`t map`): `keep` inlined
++22.6%, the string comparisons of `deep_eq_within` and `comparison` out of line +23.7%,
+927a488's `literal()` and `regex()` back +3.5%. The fix keeps those two infallible: a literal or
+pattern of 1,024 bytes or more adds its bytes to the thread's count of rope reads, in a cold
+function, and the evaluation counts them at its next step, as it counts a rope's read; the
+expression's own literals are compared again, as before #29 (+3.3% on the path).
+
+With the fix, against 927a488. `evaluate`: within −0.4% and +5.2%: `recursion` +5.2%,
+`max and min` +4.1% (+3.6% fastest), `sort + map` +4.0% (+0.5% fastest), `distinct items` +3.3%,
+`object constructor` +3.1%. `source`: within −2.6% and +3.7%, `sort + map` +3.7% (+1.6% fastest),
+`recursion` +2.6%. Aligned `evaluate`: within −3.6% (`recursion`) and +2.7%: `max and min` +2.7%
+(+1.1% fastest), `distinct items` +2.4% (+1.2%), `group-by` +2.1% (+2.3%), the count of each
+group's items as it fills; the others within +1.8%. Logs are in `~/workspaces/logs/040-29` on
+the M1 (`evaluate.log`, `aligned-evaluate.log` and `split.log` for 911fc3d; `v-*.log` for the
+variants; `fix-*.log` for the fix).
