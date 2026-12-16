@@ -98,7 +98,7 @@
       "counts": [
         ["$contains(\"aaaaaaaaaaaaaaaaaa!\", /^(a+)+$/)", 2180],
         ["$contains($pad(\"\", 3000, \"a\"), /[a-z]{1500}b/)", 3310],
-        ["$contains($pad(\"\", 10000, \"c\"), /a*b{1000000}/)", 28]
+        ["$contains($pad(\"\", 10000, \"c\"), /a*b{1000000}/)", 29]
       ]
     },
     {

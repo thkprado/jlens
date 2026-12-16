@@ -427,6 +427,17 @@ fn array_type_name(subtype: &str) -> &'static str {
 }
 
 impl Signature {
+    /// The parameters, of the first 64, whose type is a string or a choice that takes one, by
+    /// bit: a built-in reads the strings they take.
+    pub(crate) fn texts(&self) -> u64 {
+        self.params
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, p)| p.ty.contains('s'))
+            .fold(0, |mask, (i, _)| mask | 1 << i)
+    }
+
     /// Checks `args` against the signature and returns them adjusted: missing context
     /// arguments are filled in and single values are wrapped where an array is expected. The
     /// match and the items of an `a<T>` argument count as `visits`.

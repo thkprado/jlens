@@ -127,6 +127,10 @@ fn radix_value(digits: &str, radix: u32) -> f64 {
             sticky |= bit;
         }
         count += 1;
+        // Past 1,024 bits the value is infinite, whatever the bits after (0.40 #29).
+        if count > 1024 {
+            break;
+        }
     }
     if count <= 64 {
         return high as f64;

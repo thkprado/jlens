@@ -118,6 +118,21 @@ All notable changes are recorded here. The format follows
   before its function; and `@` or `#` on a step that gives tuples to a `%` after it
   (`(a.b)@$v.c.%`), which binds no variable. A variable named after a built-in, read where the
   analysis has not seen it bound, now reads everything, as other variables do there.
+- Work the limits did not count (0.40 #29). Comparing, ordering, hashing and writing long
+  strings counted no step: `s1 = s2`, `s1 < s2`, `in`, `^()` and `$string` over strings of
+  megabytes, `$replace` over 200 MB and a regular expression called with an offset passed under
+  50 to 2,000 steps. The bytes are now counted where those paths meet, a visit for each 16
+  ([ADR 0018](docs/src/adr/0018-step-limit.md)): comparing and ordering strings, hashing them and
+  the keys of objects, writing JSON, the strings a built-in takes for its parameters typed `s`
+  and the text a regular expression is called on. A transform counts its matches before it
+  indexes them (200,000 under 10 steps), a group-by checks `max_array_length` as it fills each
+  group (5,000 items copied into 200 groups under a limit of 10), `$toMillis` with a picture
+  counts its matcher's moves, and a string literal of `$eval`'s text counts its comparison at
+  each use. The aggregates' fast paths (`$sum(items.p)`) count the steps the general path and
+  an audit count, two to eight short past 1,021 values. The size of a built-in's result is
+  checked only when the call made it: `$lookup($, 'items')` and `$eval('items')` gave `U1001`
+  for an array of the input past `max_array_length`, which `items` gives, and read a lazy array
+  whole to count it.
 - Regular expressions on a small stack (0.40 #26): `jlens-regress` recurses as deep as a pattern
   nests, past the 128 KiB of stack the evaluator keeps, so that matching 255 nested lookaheads
   overflowed a thread of 192 to 384 KiB in a release build, and compiling 254 nested groups of
@@ -171,6 +186,14 @@ All notable changes are recorded here. The format follows
 - A regular expression's failure counts a step of the backtracker for each entry it takes off
   its backtrack stack that no loop's iteration counted (0.40 #26):
   `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 2,180 steps, 1,604 before.
+- The bytes of strings compared, ordered, hashed or written, and those a built-in's string
+  parameters take, count a visit for each 16 (0.40 #29), so an expression that reads strings
+  of 16 KiB or more in all takes more steps: `$contains($pad("", 10000, "c"), /a*b{1000000}/)`
+  takes 29 steps, 28 before. One that reads only short strings takes the steps it took. The
+  aggregates `$sum`, `$max`, `$min` and `$average` of a field take the steps an audit counts:
+  one more than before from 1,022 values, and about two more for each 1,024 after (`$sum(items.p)`
+  over 2,048 items takes 2,056 steps, 2,052 before); `$count(items[c = 'x'])` one more for each
+  1,024 items that pass.
 
 ### Migration from 0.39
 

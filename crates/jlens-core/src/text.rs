@@ -198,6 +198,7 @@ impl Text {
 
     /// Whether the string is two joined by `&` whose text is not made yet, which reading it
     /// copies.
+    #[cfg(test)]
     pub(crate) fn is_unmade(&self) -> bool {
         matches!(self, Text::Joined(j) if j.text.get().is_none())
     }

@@ -422,6 +422,27 @@ const CLOCK_EVERY: u64 = 256;
 /// evaluates: a tree with more nodes makes the strings of the others again each time.
 const LITERALS_MAX: usize = 1 << 16;
 
+/// The polls of a walk of its own ([`Visits::new`]) that counts `before` visits and then
+/// `visits`: a step for each [`Visits::PER_STEP`] they complete, as [`Visits::add`] polls.
+fn walk_polls(before: usize, visits: usize) -> u64 {
+    let per_step = Visits::PER_STEP as usize;
+    let left = per_step - before;
+    if visits < left {
+        return 0;
+    }
+    1 + ((visits - left) / per_step) as u64
+}
+
+/// Keeps `value` for the node `id` in `cache`, when `id` is below [`LITERALS_MAX`].
+fn keep<T: Clone>(cache: &mut Vec<Option<T>>, id: usize, value: &T) {
+    if id < LITERALS_MAX {
+        if id >= cache.len() {
+            cache.resize(id + 1, None);
+        }
+        cache[id] = Some(value.clone());
+    }
+}
+
 /// The most argument lists an evaluation keeps for its calls to reuse (0.32 #16): a recursion
 /// takes one back for each call it starts, and needs few more.
 const LISTS: usize = 16;
@@ -505,8 +526,19 @@ pub(crate) struct Evaluator<'t, 'a> {
     stack_floor: usize,
     /// The string of each string literal evaluated, by node id, made the first time: an
     /// `Expression` is shared between threads, so its tree cannot hold the `Rc<str>` a value
-    /// takes.
+    /// takes. Only the expression's nodes are kept here, whose ids are unique.
     literals: Vec<Option<Rc<str>>>,
+    /// The literals of the trees `$eval` and `~>` evaluate, made on the first one.
+    untraced: Option<Box<Literals>>,
+}
+
+/// The string and regex literals of the nodes of trees other than the expression's
+/// ([`crate::ast::Attrs::untraced`]), by node id: several trees share an id, so a literal is
+/// compared with the one kept before it is taken, and the bytes compared are counted.
+#[derive(Default)]
+struct Literals {
+    strings: Vec<Option<Rc<str>>>,
+    regexes: Vec<Option<Rc<Regex>>>,
 }
 
 /// A walk's poll, as one of the backtracker's: it spends its steps and reads the clock.
@@ -525,6 +557,10 @@ impl value::Poll for Evaluator<'_, '_> {
 
     fn result_limit(&self) -> usize {
         self.limits.max_result_size
+    }
+
+    fn read(&self, bytes: usize) -> Result<()> {
+        self.visit_bytes(bytes)
     }
 }
 
@@ -681,6 +717,11 @@ impl value::Poll for HostCaller<'_, '_, '_> {
             .try_borrow()
             .map_or(0, |ev| value::Poll::result_limit(&**ev))
     }
+
+    fn read(&self, bytes: usize) -> Result<()> {
+        let ev = self.ev.try_borrow().map_err(|_| evaluator_busy())?;
+        value::Poll::read(&**ev, bytes)
+    }
 }
 
 impl crate::host::Caller for HostCaller<'_, '_, '_> {
@@ -822,6 +863,7 @@ fn evaluate_above<'t, 'a, 'v, R>(
         copied: Cell::new(0),
         source,
         literals: Vec::new(),
+        untraced: None,
         stack_floor,
     };
     let mut input = input;
@@ -1354,11 +1396,30 @@ impl<'a> Evaluator<'_, 'a> {
         Ok(())
     }
 
-    /// Checks the size of a value returned by a built-in or host function.
+    /// Counts the bytes of the strings a built-in reads, those its parameters typed `s` take
+    /// (`texts`, [`crate::signature::Signature::texts`]): the text, date and number functions
+    /// scan, copy or convert them, `$replace` 200 MB under 2,000 steps (0.40 #29).
+    #[inline]
+    fn read_texts(&self, texts: u64, args: &[Value<'a>]) -> Result<()> {
+        for (i, arg) in args.iter().enumerate().take(64) {
+            if texts & 1 << i != 0
+                && let Value::String(s) = arg
+            {
+                self.visit_bytes(s.len())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the size of a value returned by a built-in or host function. Only an array the
+    /// call made is checked, which nothing else holds, by the length it tells: an array the
+    /// input or an earlier step holds was made before, by the input or within the limit, and
+    /// reading it whole read a lazy array whole and refused `$lookup($, 'items')` where
+    /// `items` passes (0.40 #29).
     fn check_size(&self, v: Value<'a>) -> Result<Value<'a>> {
         match &v {
             Value::String(s) => self.check_string(s.len())?,
-            Value::Array(a) => self.check_array(a.items().len())?,
+            Value::Array(a) if Rc::strong_count(a) == 1 => self.check_array(a.len())?,
             _ => {}
         }
         Ok(v)
@@ -1486,7 +1547,7 @@ impl<'a> Evaluator<'_, 'a> {
                 )?,
                 other => functions::field(other, name),
             },
-            NodeKind::String { value } => Value::string(self.literal(expr, value)),
+            NodeKind::String { value } => Value::string(self.literal(expr, value)?),
             NodeKind::Template { parts } => self.template(expr, parts, input, env)?,
             NodeKind::Number { value } => Value::Number(*value),
             NodeKind::Bool { value } => Value::Bool(*value),
@@ -2270,8 +2331,8 @@ impl<'a> Evaluator<'_, 'a> {
     ) -> Result<Value<'a>> {
         // One part is taken as it is: the literal's shared string, or the value's string.
         match parts {
-            [] => return Ok(Value::string(self.literal(expr, ""))),
-            [TemplatePart::Text(text)] => return Ok(Value::string(self.literal(expr, text))),
+            [] => return Ok(Value::string(self.literal(expr, "")?)),
+            [TemplatePart::Text(text)] => return Ok(Value::string(self.literal(expr, text)?)),
             [TemplatePart::Expr { .. }] => {
                 return self.template_part(&parts[0], input, env).map(Value::String);
             }
@@ -2381,28 +2442,47 @@ impl<'a> Evaluator<'_, 'a> {
     }
 
     /// The shared string of the string literal `node`, whose text is `text`: made the first time
-    /// the evaluation meets it and cloned afterwards. The text is compared on each use, since
-    /// node ids are unique only within one tree and `$eval` evaluates others.
-    fn literal(&mut self, node: &Node, text: &str) -> Rc<str> {
+    /// the evaluation meets it and cloned afterwards. Node ids are unique only within one tree:
+    /// the literals of the trees `$eval` evaluates are kept apart, compared on each use. The
+    /// expression's own were compared too, a literal of 10 MB in a loop of `$eval` 1,000 times
+    /// with no visit (0.40 #29).
+    fn literal(&mut self, node: &Node, text: &str) -> Result<Rc<str>> {
+        if node.attrs.untraced {
+            return self.untraced_literal(node, text);
+        }
         let id = node.id as usize;
-        if let Some(Some(shared)) = self.literals.get(id)
-            && **shared == *text
-        {
-            return shared.clone();
+        if let Some(Some(shared)) = self.literals.get(id) {
+            return Ok(shared.clone());
         }
+        // Made the first time, or each time past the ids kept: a copy, its bytes counted.
+        self.visit_bytes(text.len())?;
         let shared: Rc<str> = Rc::from(text);
-        if id < LITERALS_MAX {
-            if id >= self.literals.len() {
-                self.literals.resize(id + 1, None);
-            }
-            self.literals[id] = Some(shared.clone());
+        keep(&mut self.literals, id, &shared);
+        Ok(shared)
+    }
+
+    /// [`Self::literal`] of a node of another tree, compared with the literal kept for its id,
+    /// its bytes counted, and copied, its bytes counted, where they differ.
+    #[cold]
+    #[inline(never)]
+    fn untraced_literal(&mut self, node: &Node, text: &str) -> Result<Rc<str>> {
+        let id = node.id as usize;
+        let poll: &dyn value::Poll = &*self;
+        if let Some(Some(shared)) = self.untraced.as_ref().and_then(|u| u.strings.get(id))
+            && value::equal_strings(shared, text, &mut { poll })?
+        {
+            return Ok(shared.clone());
         }
-        shared
+        self.visit_bytes(text.len())?;
+        let shared: Rc<str> = Rc::from(text);
+        let untraced = self.untraced.get_or_insert_default();
+        keep(&mut untraced.strings, id, &shared);
+        Ok(shared)
     }
 
     /// The regex literal `node`, `/pattern/flags`: compiled once for the expression
-    /// ([`Patterns`]) and made once for the evaluation. As in [`Self::literal`], the pattern is
-    /// compared on each use, since `$eval` evaluates other trees.
+    /// ([`Patterns`]) and made once for the evaluation. As in [`Self::literal`], the literals
+    /// of other trees are kept apart, compared on each use.
     ///
     /// Inlined into `eval_inner` on purpose (0.37 #7): out of line, or left to the compiler,
     /// `eval_inner`'s frame shrank from 896 bytes to 368, and evaluations without a regex
@@ -2411,12 +2491,40 @@ impl<'a> Evaluator<'_, 'a> {
     #[inline(always)]
     fn regex(&mut self, node: &Node, pattern: &str, flags: &str) -> Result<Rc<Regex>> {
         let id = node.id as usize;
-        if let Some(Some(re)) = self.regexes.get(id)
-            && re.pattern.source == pattern
+        if node.attrs.untraced {
+            return self.untraced_regex(node, pattern, flags);
+        }
+        if let Some(Some(re)) = self.regexes.get(id) {
+            return Ok(re.clone());
+        }
+        let re = self.made_regex(node, pattern, flags)?;
+        keep(&mut self.regexes, id, &re);
+        Ok(re)
+    }
+
+    /// [`Self::regex`] of a node of another tree, as [`Self::untraced_literal`].
+    #[cold]
+    #[inline(never)]
+    fn untraced_regex(&mut self, node: &Node, pattern: &str, flags: &str) -> Result<Rc<Regex>> {
+        let id = node.id as usize;
+        let poll: &dyn value::Poll = &*self;
+        if let Some(Some(re)) = self.untraced.as_ref().and_then(|u| u.regexes.get(id))
+            && value::equal_strings(&re.pattern.source, pattern, &mut { poll })?
             && re.pattern.flags == flags
         {
             return Ok(re.clone());
         }
+        let re = self.made_regex(node, pattern, flags)?;
+        let untraced = self.untraced.get_or_insert_default();
+        keep(&mut untraced.regexes, id, &re);
+        Ok(re)
+    }
+
+    /// The regex literal `node` made for the evaluation, its pattern compiled for the
+    /// expression or here. Inlined into [`Self::regex`], so into `eval_inner`, as it was before
+    /// it was a function of its own (0.37 #7).
+    #[inline(always)]
+    fn made_regex(&mut self, node: &Node, pattern: &str, flags: &str) -> Result<Rc<Regex>> {
         let compiled = match self
             .patterns
             .and_then(|(ast, patterns)| patterns.get(ast, node, pattern, flags))
@@ -2428,17 +2536,10 @@ impl<'a> Evaluator<'_, 'a> {
         let keys = self
             .regex_keys
             .get_or_insert_with(|| Rc::new(regex::Keys::new()));
-        let re = Rc::new(Regex {
+        Ok(Rc::new(Regex {
             pattern: compiled,
             keys: keys.clone(),
-        });
-        if id < LITERALS_MAX {
-            if id >= self.regexes.len() {
-                self.regexes.resize(id + 1, None);
-            }
-            self.regexes[id] = Some(re.clone());
-        }
-        Ok(re)
+        }))
     }
 
     fn literal_guardrails(&self) -> Result<()> {
@@ -2568,25 +2669,41 @@ impl<'a> Evaluator<'_, 'a> {
 
     /// `lhs in rhs`, each item compared a visit (0.38 #31), counted a chunk at a time: the
     /// count after the whole scan let `0 in $big` scan 2 million items past a step limit of
-    /// 200 (0.39 #14).
+    /// 200 (0.39 #14). A string of a visit or more is compared item by item, its bytes counted
+    /// before each comparison: 1,024 strings of 1 MB were compared in one chunk under 3,000
+    /// steps (0.40 #29).
     #[inline(never)]
     fn member(&self, lhs: &Value<'a>, rhs: &Value<'a>) -> Result<bool> {
         if lhs.is_undefined() {
             return Ok(false);
         }
-        Ok(match rhs {
+        let poll: &dyn value::Poll = self;
+        match rhs {
             Value::Array(a) => {
+                let long =
+                    matches!(lhs, Value::String(s) if s.len() >= crate::text::BYTES_PER_VISIT);
                 for chunk in a.items().chunks(Visits::PER_STEP as usize) {
-                    let found = chunk.iter().position(|item| item.strict_eq(lhs));
+                    let found = if long {
+                        let mut found = None;
+                        for (i, item) in chunk.iter().enumerate() {
+                            if item.strict_eq_within(lhs, &mut { poll })? {
+                                found = Some(i);
+                                break;
+                            }
+                        }
+                        found
+                    } else {
+                        chunk.iter().position(|item| item.strict_eq(lhs))
+                    };
                     self.visit(found.map_or(chunk.len(), |i| i + 1))?;
                     if found.is_some() {
                         return Ok(true);
                     }
                 }
-                false
+                Ok(false)
             }
-            rhs => rhs.strict_eq(lhs),
-        })
+            rhs => rhs.strict_eq_within(lhs, &mut { poll }),
+        }
     }
 
     fn array_constructor(
@@ -2654,9 +2771,12 @@ impl<'a> Evaluator<'_, 'a> {
             other => std::slice::from_ref(other),
         };
 
-        // key -> (items, index of the key/value pair that produced it); the items are joined once
-        // at the end, as jsonata-js's repeated `fn.append` would join them
-        let mut groups: IndexMap<Rc<str>, (Vec<Value<'a>>, usize)> = IndexMap::new();
+        // key -> (items, index of the key/value pair that produced it, the items they join
+        // into); the items are joined once at the end, as jsonata-js's repeated `fn.append`
+        // would join them. The size limit `join_group` checks is checked as each item is added:
+        // 5,000 items in 200 groups were copied under a limit of 10 (0.40 #29).
+        let mut groups: IndexMap<Rc<str>, (Vec<Value<'a>>, usize, usize)> = IndexMap::new();
+        let joined = |item: &Value<'a>| item.as_array().map_or(1, |a| a.items().len());
         for item in items {
             self.visit(1)?;
             let frame = if reduce {
@@ -2692,18 +2812,20 @@ impl<'a> Evaluator<'_, 'a> {
                     },
                 };
                 match groups.get_mut(key) {
-                    Some((data, index)) => {
+                    Some((data, index, len)) => {
                         if *index != pair_index {
                             return Err(err_at("D1009", expr).with("value", key));
                         }
+                        *len = len.saturating_add(joined(item));
+                        self.check_array(*len)?;
                         data.push(item.clone());
                     }
                     None => {
                         let key = match evaluated.clone() {
                             Some(key) => key,
-                            None => self.literal(key_expr, key),
+                            None => self.literal(key_expr, key)?,
                         };
-                        groups.insert(key, (vec![item.clone()], pair_index));
+                        groups.insert(key, (vec![item.clone()], pair_index, joined(item)));
                     }
                 }
             }
@@ -2713,7 +2835,7 @@ impl<'a> Evaluator<'_, 'a> {
         }
 
         let mut result = Map::default();
-        for (key, (data, pair_index)) in groups {
+        for (key, (data, pair_index, _)) in groups {
             let max = self.limits.max_array_length;
             let data = join_group(data, max, &mut self.visits())?;
             let (context, frame) = if reduce {
@@ -2753,7 +2875,7 @@ impl<'a> Evaluator<'_, 'a> {
             let key = match literal {
                 Some(text) => {
                     self.literal_guardrails()?;
-                    self.literal(key_expr, text)
+                    self.literal(key_expr, text)?
                 }
                 None => match self.eval(key_expr, &item, env)? {
                     Value::Undefined => continue,
@@ -2872,7 +2994,10 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 let ordering = match (&aa, &bb) {
                     (Value::Number(x), Value::Number(y)) => x.partial_cmp(y),
-                    (Value::String(x), Value::String(y)) => Some(value::js_string_cmp(x, y)),
+                    (Value::String(x), Value::String(y)) => {
+                        let poll: &dyn value::Poll = &*self;
+                        Some(value::order_strings(x, y, &mut { poll })?)
+                    }
                     _ => {
                         return Err(err_at("T2007", expr)
                             .with_value("value", &aa, &*self)
@@ -3034,6 +3159,11 @@ impl<'a> Evaluator<'_, 'a> {
         if !native {
             return Ok(None);
         }
+        // Nothing is read past the steps left: a lazy source read for a prefix the general
+        // path would not reach, and failed, turned `U1006` into `U1004` (0.40 #29).
+        if !self.can_spend(2 + prefix.len() as u64) {
+            return Ok(None);
+        }
         // The value the last step is evaluated against, and the steps that gave it.
         let (base, taken) = match prefix {
             [] => (input.clone(), 0),
@@ -3081,6 +3211,10 @@ impl<'a> Evaluator<'_, 'a> {
         };
         // An array made by a constructor is a single item to the step after it.
         if after_prefix && array.has(CONS) {
+            return Ok(None);
+        }
+        // As in `aggregate`, nothing is read past the steps left.
+        if !self.can_spend(2 + taken) {
             return Ok(None);
         }
         let items = array.items();
@@ -3147,9 +3281,22 @@ impl<'a> Evaluator<'_, 'a> {
         if other || count > self.limits.max_array_length {
             return Ok(None);
         }
-        // The procedure, the path, the prefix's steps and one for each item.
+        // The procedure, the path, the prefix's steps and one for each item, and the polls of
+        // the two walks over the values the general path takes, the signature's check of
+        // `a<n>` and the function's scan, each a walk of its own (ADR 0018): the count was two
+        // to eight steps short past 1,021 values, which an audit counts (0.40 #29).
+        let walks = match kind {
+            Aggregate::Count => 0,
+            _ => walk_polls(2, count) + walk_polls(0, count),
+        };
         self.charge(2 + taken + items.len() as u64)?;
         self.watch()?;
+        // The walks run within the call, whose error a limit they reach is.
+        if walks > 0
+            && let Err(e) = self.charge(walks)
+        {
+            return Ok(Some(Err(e)));
+        }
         // No value is an undefined argument.
         Ok(Some(match (kind, count) {
             (Aggregate::Count, n) => Ok(Value::Number(n as f64)),
@@ -3273,6 +3420,9 @@ impl<'a> Evaluator<'_, 'a> {
         if passed > self.limits.max_array_length {
             return Ok(None);
         }
+        // Each item that passes is a visit, as the general path counts the filter's results
+        // (0.40 #29).
+        self.visit(passed)?;
         // The procedure, the path, the prefix's steps, the step, and for each item the
         // comparison, the literal, the field's path and its step.
         self.charge(3 + taken + 4 * items.len() as u64)?;
@@ -3442,6 +3592,7 @@ impl<'a> Evaluator<'_, 'a> {
                     Some(sig) => sig.validate(args, input, &mut self.visits())?,
                     None => args,
                 };
+                self.read_texts(native.texts, &args)?;
                 let result = (native.imp)(
                     self,
                     args,
@@ -3494,15 +3645,18 @@ impl<'a> Evaluator<'_, 'a> {
                 // jsonata-js, as it relies on its signature for what it receives
                 // (compatibility.md).
                 let result = match &**target {
-                    Function::Native(native) => (native.imp)(
-                        self,
-                        full,
-                        &Call {
-                            input: &Value::Undefined,
-                            env,
-                            unwrapped: as_is,
-                        },
-                    ),
+                    Function::Native(native) => {
+                        self.read_texts(native.texts, &full)?;
+                        (native.imp)(
+                            self,
+                            full,
+                            &Call {
+                                input: &Value::Undefined,
+                                env,
+                                unwrapped: as_is,
+                            },
+                        )
+                    }
                     Function::Host(host) => {
                         let full = match host.signature() {
                             Some(sig) => {
@@ -3554,6 +3708,9 @@ impl<'a> Evaluator<'_, 'a> {
                 let Value::String(text) = args.next().unwrap_or_default() else {
                     return Ok(Value::Undefined);
                 };
+                // The text is read, as a built-in's is: the offset to start from, and those of
+                // the match, are counted through it (0.40 #29).
+                self.visit_bytes(text.len())?;
                 let from = match args.next() {
                     Some(Value::Number(n)) if n > 0.0 => {
                         let from = crate::regex::Offset::from_utf16(&text, n as usize);
@@ -3756,13 +3913,19 @@ impl<'a> Evaluator<'_, 'a> {
         if matches.is_undefined() {
             return Ok(result);
         }
-        let matches = matches.items_or_self();
+        // The matches are read where they are, each a visit counted before they are checked or
+        // updated: 200,000 were copied and indexed under 10 steps (0.40 #29).
+        let matches = match &matches {
+            Value::Array(a) => a.items().as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        self.visit(matches.len())?;
         // Only the copy can change: every match is checked before any is (jsonata-js#870).
-        if !reads_copy_alone(&def.pattern) && outside_copy(&result, &matches, &mut self.visits())? {
+        if !reads_copy_alone(&def.pattern) && outside_copy(&result, matches, &mut self.visits())? {
             return Err(Error::new("D1014"));
         }
         for m in matches {
-            let update = self.eval(&def.update, &m, env)?;
+            let update = self.eval(&def.update, m, env)?;
             if !update.is_undefined() {
                 let Value::Object(update) = &update else {
                     return Err(err_at("T2011", &def.update).with_value("value", &update, &*self));
@@ -3775,7 +3938,7 @@ impl<'a> Evaluator<'_, 'a> {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                if let Value::Object(target) = &m {
+                if let Value::Object(target) = m {
                     match reaches(entries.iter().map(|(_, v)| v), target, &mut self.visits())? {
                         // jsonata-js would build a circular object here, which cannot be
                         // converted to JSON; jlens reports it instead.
@@ -3798,7 +3961,7 @@ impl<'a> Evaluator<'_, 'a> {
                 }
             }
             if let Some(delete) = &def.delete {
-                let deletions = self.eval(delete, &m, env)?;
+                let deletions = self.eval(delete, m, env)?;
                 if deletions.is_undefined() {
                     continue;
                 }
@@ -3812,7 +3975,7 @@ impl<'a> Evaluator<'_, 'a> {
                 if !list.iter().all(|d| matches!(d, Value::String(_))) {
                     return Err(err_at("T2012", delete).with_value("value", &deletions, &*self));
                 }
-                if let Value::Object(target) = &m {
+                if let Value::Object(target) = m {
                     let mut target = target.borrow_mut();
                     // Each field removed by its own shift took the fields times the keys, with
                     // no visit (0.38 #31): several keys are removed in one pass, each key and
@@ -4022,7 +4185,7 @@ fn comparison<'a>(
             _ => l >= r,
         },
         (Value::String(l), Value::String(r)) => {
-            let ord = value::js_string_cmp(l, r);
+            let ord = value::order_strings(l, r, &mut { poll })?;
             match op {
                 BinaryOp::Lt => ord.is_lt(),
                 BinaryOp::Le => ord.is_le(),

@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use crate::error::{Error, Result};
 use crate::functions::Decimal;
-use crate::value::{is_js_space, js_number};
+use crate::value::{Visits, is_js_space, js_number};
 
 const FEW: [&str; 20] = [
     "Zero",
@@ -1449,12 +1449,17 @@ fn fraction_format(m: &Marker) -> Result<(IntegerFormat, usize, usize)> {
 
 /// `$toMillis`: parses an ISO 8601 timestamp, or one described by a picture string. `now` is the
 /// evaluation's timestamp, used to fill in unspecified leading components.
-pub(crate) fn to_millis(timestamp: &str, picture: Option<&str>, now: f64) -> Result<Option<f64>> {
+pub(crate) fn to_millis(
+    timestamp: &str,
+    picture: Option<&str>,
+    now: f64,
+    visits: &mut Visits<'_>,
+) -> Result<Option<f64>> {
     match picture {
         None => parse_iso8601(timestamp)
             .map(Some)
             .ok_or_else(|| Error::new("D3110").with("value", timestamp)),
-        Some(picture) => parse_datetime(timestamp, picture, now),
+        Some(picture) => parse_datetime(timestamp, picture, now, visits),
     }
 }
 
@@ -1809,10 +1814,17 @@ impl Matching<'_> {
 /// time is the timestamp's length times the number of parts, however the picture is built, where
 /// a regular expression can take time exponential in the parts that match the same characters
 /// (jsonata-js#833). The text of each part, or `None` if the timestamp does not match.
-fn match_parts(parts: &[MatchPart], timestamp: &str) -> Option<Vec<String>> {
+///
+/// Each move from one part's end to the next is a visit: up to a million of them ran between
+/// two reads of the clock (0.40 #29).
+fn match_parts(
+    parts: &[MatchPart],
+    timestamp: &str,
+    visits: &mut Visits<'_>,
+) -> Result<Option<Vec<String>>> {
     let count = parts.len();
     if count == 0 {
-        return timestamp.is_empty().then(Vec::new);
+        return Ok(timestamp.is_empty().then(Vec::new));
     }
     // After the check above: a picture of no parts copied the timestamp, of any length, to
     // tell whether it was empty (0.40 #28).
@@ -1834,6 +1846,7 @@ fn match_parts(parts: &[MatchPart], timestamp: &str) -> Option<Vec<String>> {
     m.start(0, &mut cursors[0], 0);
     let mut depth = 1;
     while depth > 0 {
+        visits.visit()?;
         let index = depth - 1;
         match m.next(index, &mut cursors[index]) {
             None => {
@@ -1847,7 +1860,7 @@ fn match_parts(parts: &[MatchPart], timestamp: &str) -> Option<Vec<String>> {
                         let to = if i + 1 < count { starts[i + 1] } else { length };
                         out.push(original[starts[i]..to].iter().collect());
                     }
-                    return Some(out);
+                    return Ok(Some(out));
                 }
             }
             Some(end) => {
@@ -1859,7 +1872,7 @@ fn match_parts(parts: &[MatchPart], timestamp: &str) -> Option<Vec<String>> {
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// The component a part of a picture gives and its parser; none for a literal.
@@ -2002,7 +2015,12 @@ fn datetime_matcher(spec: &[Part]) -> Result<Vec<(MatchPart, ComponentParser)>> 
     Ok(out)
 }
 
-fn parse_datetime(timestamp: &str, picture: &str, now: f64) -> Result<Option<f64>> {
+fn parse_datetime(
+    timestamp: &str,
+    picture: &str,
+    now: f64,
+    visits: &mut Visits<'_>,
+) -> Result<Option<f64>> {
     let (spec, min_length) = analyse_datetime_picture(picture)?;
     // Too short a timestamp cannot match, and too long a one would take too long to match.
     let max_length = js_length(timestamp);
@@ -2011,7 +2029,7 @@ fn parse_datetime(timestamp: &str, picture: &str, now: f64) -> Result<Option<f64
     }
     let (parts, parsers): (Vec<MatchPart>, Vec<ComponentParser>) =
         datetime_matcher(&spec)?.into_iter().unzip();
-    let Some(info) = match_parts(&parts, timestamp) else {
+    let Some(info) = match_parts(&parts, timestamp, visits)? else {
         return Ok(None);
     };
 
@@ -2321,7 +2339,13 @@ mod tests {
         );
         assert_eq!(parse_iso8601("2018"), Some(1_514_764_800_000.0));
         assert_eq!(
-            to_millis("23rd March 2018", Some("[D1o] [MNn] [Y]"), 0.0).unwrap(),
+            to_millis(
+                "23rd March 2018",
+                Some("[D1o] [MNn] [Y]"),
+                0.0,
+                &mut Visits::unwatched()
+            )
+            .unwrap(),
             Some(1_521_763_200_000.0)
         );
     }

@@ -137,6 +137,22 @@ timeout, a limit an application does not set changes nothing.
    host function runs puts the thread's count back when it ends, so the evaluation that called
    the function does not count that one's reads.
 
+   Since 0.40 #29 the bytes of strings are counted where every path that reads them meets,
+   not at each site: comparing two strings (`=`, `in`, `$distinct`, the keys of objects
+   compared), ordering them (`<`, `^()`, `$sort`), hashing them (values and keys), writing them
+   as JSON (a result, `$string`, `$clone`, a host function's arguments), and the strings a
+   built-in takes for its parameters typed `s` and the text a regular expression is called on,
+   which cover the text, date and number functions and the UTF-16 offsets they convert. Where
+   no walk runs the evaluation keeps what is too few for a visit from one comparison to the
+   next, so that many short reads add up. Strings are compared byte by byte only when their
+   lengths match, and a comparison of two strings of fewer than 16 bytes costs a test of
+   lengths. A transform counts its matches before it indexes them, `$toMillis` with a picture
+   counts each move of its matcher, and a literal of a tree `$eval` evaluates counts its
+   comparison with the one kept for its node; the expression's own literals are kept by node
+   and no longer compared. The aggregates' fast paths count the polls of the two walks the
+   general path takes over the values, the signature's check of `a<n>` and the function's
+   own, so that `$sum(items.p)` takes the same steps with and without a tracer.
+
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
    a size limit (`U1001`, which carries only a message) without reading the message, as it

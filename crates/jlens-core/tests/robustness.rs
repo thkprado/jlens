@@ -4233,3 +4233,162 @@ fn a_cut_object_takes_room_for_what_it_reads() {
     let result = count.evaluate_document(&doc, &Bindings::new(), &Options::new());
     assert_eq!(result.unwrap(), Some(json!(100_000)));
 }
+
+/// Comparing, ordering, hashing and writing long strings, and reading them in the text
+/// functions, count their bytes where those paths meet (0.40 #29): `s1 = s2`, `s1 < s2`, `in`,
+/// `^()`, `$string` and `$replace` over strings of megabytes passed under 50 steps. Each case
+/// succeeded under the limit it fails under here, and succeeds under the larger one.
+#[test]
+fn the_core_counts_its_work_eighth_pass() {
+    let long = |c: char| c.to_string().repeat(1 << 20);
+    let input = json!({
+        "s1": long('a'),
+        "s2": long('a'),
+        "keyed": {long('k'): 1},
+        "list": (0..32).map(|i| format!("{}{i:02}", "p".repeat(1 << 16))).collect::<Vec<_>>(),
+    });
+    let cases = [
+        "s1 = s2",
+        "s1 < s2",
+        "s1 in [1..10].($$.s2)",
+        "$string([s1, s1, s1, s1, s1]) ? true : false",
+        "$string(keyed) ? true : false",
+        "$count(list^($))",
+        "$count($sort(list))",
+        "$replace(s1, 'zzz', '') ? true : false",
+        "$contains(s1, /z/)",
+        "($r := /z/; $r(s1, 99999999))",
+        "$count($distinct([s1, s2]))",
+    ];
+    let mut wrong = Vec::new();
+    for source in cases {
+        let under = code_under(source, Some(&input), &Options::new().max_steps(20));
+        let over = code_under(source, Some(&input), &Options::new().max_steps(2_000));
+        if under.as_deref() != Some("U1006") || over.is_some() {
+            wrong.push(format!("{source:.80}: {under:?}, {over:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A transform counts its matches before it indexes them, and a group-by checks the size of
+/// each group as it fills it (0.40 #29): 200,000 matches were copied and indexed under 10
+/// steps, and 5,000 items copied into each of 200 groups under a size limit of 10.
+#[test]
+fn transforms_and_groups_stop_before_they_copy() {
+    let big: Vec<serde_json::Value> = (0..200_000).map(|_| json!({})).collect();
+    let input = json!({"small": {"a": 1}, "big": big});
+    let source = "small ~> | $$.big | {} |";
+    let under = code_under(source, Some(&input), &Options::new().max_steps(10));
+    assert_eq!(under.as_deref(), Some("U1006"));
+    let over = code_under(source, Some(&input), &Options::new());
+    assert_eq!(over.as_deref(), Some("D1014"));
+
+    let items = json!({"items": (0..5_000).collect::<Vec<u32>>()});
+    let keys: Vec<String> = (0..200).map(|i| format!("'k{i}': 1")).collect();
+    let source = format!("items{{{}}}", keys.join(", "));
+    // Eleven items reach the limit well within these steps; all of them would not.
+    let options = Options::new().max_array_length(10).max_steps(20_000);
+    assert_eq!(
+        code_under(&source, Some(&items), &options).as_deref(),
+        Some("U1001")
+    );
+    // A group of arrays counts their items, as the join does.
+    let nested = json!({"items": [[1, 2], [3, 4], [5, 6]]});
+    let limited = Options::new().max_array_length(5);
+    let code = |s: &str| code_under(s, Some(&nested), &limited);
+    assert_eq!(code("items{'k': $count($)}").as_deref(), Some("U1001"));
+    let fits = Options::new().max_array_length(6);
+    assert_eq!(
+        code_under("items{'k': $count($)}", Some(&nested), &fits),
+        None
+    );
+}
+
+/// A function's result is checked for the size limit only when the call made it: an array
+/// of the input, which a path reads past the limit, passes through `$lookup` and `$eval` too,
+/// and is not read whole to be counted (0.40 #29).
+#[test]
+fn only_arrays_a_call_makes_are_checked_for_size() {
+    let input = json!({"items": (1..=20).collect::<Vec<u32>>()});
+    let options = Options::new().max_array_length(10);
+    let result = |source: &str| {
+        let expr = Expression::compile(source).unwrap();
+        expr.evaluate_with(Some(&input), &Bindings::new(), &options)
+            .map_err(|e| e.code().to_owned())
+    };
+    assert_eq!(result("items[0]"), Ok(Some(json!(1))));
+    assert_eq!(result("$lookup($, 'items')[0]"), Ok(Some(json!(1))));
+    assert_eq!(result("$eval('items')[0]"), Ok(Some(json!(1))));
+    assert_eq!(result("$reverse(items)[0]"), Err("U1001".to_owned()));
+    let doc = Document::new(&input);
+    let expr = Expression::compile("$lookup($, 'items')[0]").unwrap();
+    let from_doc = expr.evaluate_document(&doc, &Bindings::new(), &options);
+    assert_eq!(
+        from_doc.map_err(|e| e.code().to_owned()),
+        Ok(Some(json!(1)))
+    );
+}
+
+/// A string literal of a tree `$eval` evaluates is compared with the one kept for its id at
+/// each use, its bytes counted: 1,000 uses of a literal of 10 MB compared 10 GB within 7,000
+/// steps (0.40 #29).
+#[test]
+fn literals_of_eval_count_their_comparisons() {
+    let source = |len: usize| {
+        format!(
+            "$eval(\"($f := function($n){{ $n = 0 ? 0 : ('\" & $pad('', {len}, 'a') & \"' ? \
+             $f($n - 1) : 0) }}; $f(200))\")"
+        )
+    };
+    let options = Options::new().max_steps(10_000);
+    assert_eq!(code_under(&source(10), None, &options), None);
+    assert_eq!(
+        code_under(&source(1 << 20), None, &options).as_deref(),
+        Some("U1006")
+    );
+}
+
+proptest! {
+    // The default count of cases, which `PROPTEST_CASES` raises.
+
+    /// An aggregate's fast path counts the steps the general path, which an audit takes, counts
+    /// (ADR 0018), over arrays long enough for its walks to poll: it was two to eight steps
+    /// short past 1,021 values (0.40 #29).
+    #[test]
+    fn aggregates_count_the_steps_of_an_audit(
+        source in prop::sample::select(vec![
+            "$sum(items.p)",
+            "$max(items.p)",
+            "$min(items.p)",
+            "$average(items.p)",
+            "$count(items.p)",
+            "$sum($.items.p)",
+            "($v := items; $sum($v.p))",
+            "$count(items[c = 'x'])",
+            "$count(items[c != 'x'])",
+            "($r := [1..300]; $sum(items.p) + $count(items[c = 'x']))",
+        ]),
+        len in 0usize..3_200,
+        every in 1usize..4,
+        offset in -3i64..4,
+    ) {
+        let items: Vec<serde_json::Value> = (0..len)
+            .map(|i| match i % every {
+                0 => json!({"p": i, "c": "x"}),
+                _ => json!({"c": "y"}),
+            })
+            .collect();
+        let input = json!({"items": items});
+        let expr = Expression::compile(source).unwrap();
+        let audit_options = AuditOptions::decisions();
+        let (_, audit) =
+            expr.evaluate_audited(Some(&input), &Bindings::new(), &Options::new(), &audit_options);
+        let limit = audit.header.steps.saturating_add_signed(offset);
+        let limited = Options::new().max_steps(limit);
+        let plain = expr.evaluate_with(Some(&input), &Bindings::new(), &limited);
+        let (audited, _) =
+            expr.evaluate_audited(Some(&input), &Bindings::new(), &limited, &audit_options);
+        prop_assert_eq!(format!("{plain:?}"), format!("{audited:?}"));
+    }
+}

@@ -82,6 +82,9 @@ pub(crate) struct Native {
     pub category: Category,
     pub summary: &'static str,
     pub imp: NativeImpl,
+    /// The parameters whose strings the function reads, by bit ([`Signature::texts`]): their
+    /// bytes are counted at the call, where every function's path meets (0.40 #29).
+    pub texts: u64,
 }
 
 /// Public description of a built-in function.
@@ -117,14 +120,18 @@ pub(crate) fn text<'a>(args: &[Value<'a>], i: usize) -> Option<crate::value::Tex
 macro_rules! natives {
     ($( $name:literal $sig:literal [$($param:literal),*] $arity:literal $cat:ident $summary:literal => $imp:expr ;)*) => {
         fn build() -> Vec<Native> {
-            vec![$(Native {
-                name: $name,
-                signature: Some(Signature::parse($sig).expect("valid built-in signature")),
-                params: &[$($param),*],
-                arity: $arity,
-                category: Category::$cat,
-                summary: $summary,
-                imp: $imp,
+            vec![$({
+                let signature = Signature::parse($sig).expect("valid built-in signature");
+                Native {
+                    name: $name,
+                    texts: signature.texts(),
+                    signature: Some(signature),
+                    params: &[$($param),*],
+                    arity: $arity,
+                    category: Category::$cat,
+                    summary: $summary,
+                    imp: $imp,
+                }
             }),*]
         }
     };
@@ -157,6 +164,10 @@ natives! {
 
     // String
     "string" "<x-b?:s>" ["arg", "prettify"] 1 String "Casts a value to a string; objects and arrays become JSON" => |ev, a, _| {
+        // A string is its own result, shared, not copied (0.40 #29).
+        if let Value::String(s) = arg(&a, 0) {
+            return Ok(Value::String(s));
+        }
         let pretty = matches!(arg(&a, 1), Value::Bool(true));
         Ok(to_string(&arg(&a, 0), pretty, ev.max_string_length(), &mut ev.visits())?.map_or(Value::Undefined, Value::string))
     };
@@ -179,13 +190,10 @@ natives! {
         None => Ok(Value::Undefined),
         Some(v) => crate::datetime::format_integer(v, &text(&a, 1).unwrap_or_default(), ev.max_string_length()).map(Value::string),
     };
-    "parseInteger" "<s-s:n>" ["value", "picture"] 2 Numeric "Parses an integer written according to an XPath picture string" => |ev, a, _| match text(&a, 0) {
+    "parseInteger" "<s-s:n>" ["value", "picture"] 2 Numeric "Parses an integer written according to an XPath picture string" => |_, a, _| match text(&a, 0) {
         None => Ok(Value::Undefined),
-        // The text is read whole, its bytes counted before (0.39 #42).
-        Some(v) => {
-            ev.visit_bytes(v.len())?;
-            crate::datetime::parse_integer(&v, &text(&a, 1).unwrap_or_default()).and_then(value::finite)
-        }
+        // The text is read whole, its bytes counted at the call (0.39 #42, 0.40 #29).
+        Some(v) => crate::datetime::parse_integer(&v, &text(&a, 1).unwrap_or_default()).and_then(value::finite),
     };
 
     // Numeric
@@ -259,7 +267,7 @@ natives! {
     };
     "toMillis" "<s-s?:n>" ["timestamp", "picture"] 2 DateTime "Parses a timestamp string into milliseconds since the epoch" => |ev, a, _| match text(&a, 0) {
         None => Ok(Value::Undefined),
-        Some(ts) => crate::datetime::to_millis(&ts, text(&a, 1).as_deref(), ev.timestamp())
+        Some(ts) => crate::datetime::to_millis(&ts, text(&a, 1).as_deref(), ev.timestamp(), &mut ev.visits())
             .map(|v| v.map_or(Value::Undefined, Value::Number)),
     };
 }

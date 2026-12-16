@@ -107,7 +107,7 @@ result is written.
 | Expression nesting | (fixed) | `U1001` | 1,000 levels of syntax tree, checked by the parser |
 | Value nesting | (fixed) | `U1001` | 1,000 levels of arrays and objects, checked where a value is converted to JSON, compared or serialized |
 | Length of a built string | `Options::max_string_length` | `U1001` | 256 MiB (in bytes of UTF-8) |
-| Items of a built array | `Options::max_array_length` | `U1001` | 16,777,216 |
+| Items of a built array (of a group as it fills; of a function's result when the call made it, not an array of the input it gives back) | `Options::max_array_length` | `U1001` | 16,777,216 |
 | Size of the result, and of the arguments of a host function | `Options::max_result_size` | `U1001` | 256 MiB (in bytes of compact JSON) |
 | Entries of a regular expression's backtrack stack, its lookarounds' included, checked at each iteration of a loop | `Options::max_backtrack_stack` | `U1001` | 7,864,320 (24 bytes each) |
 | Table that matches a call's arguments against a signature, a bit per parameter and argument | (fixed) | `U1001` | 16 MiB |

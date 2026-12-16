@@ -7,7 +7,6 @@ use std::rc::Rc;
 
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
-use crate::text::BYTES_PER_VISIT;
 use crate::value::{self, DeepHasher, Map, SEQUENCE, Value, Visits, write_scalar};
 
 type R<'a> = Result<Value<'a>>;
@@ -401,11 +400,7 @@ pub(super) fn sort<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
             Ok(match (x, y) {
                 (Value::Number(x), Value::Number(y)) => x > y,
                 (Value::String(x), Value::String(y)) => {
-                    let shorter = x.len().min(y.len());
-                    if shorter >= BYTES_PER_VISIT {
-                        visits.add(shorter / BYTES_PER_VISIT)?;
-                    }
-                    value::js_string_cmp(x, y).is_gt()
+                    value::order_strings(x, y, &mut visits)?.is_gt()
                 }
                 _ => false,
             })
@@ -536,12 +531,9 @@ fn is_kept<'a>(kept: &[Value<'a>], v: &Value<'a>, visits: &mut Visits<'_>) -> Re
         Value::String(x) => {
             for k in kept {
                 if let Value::String(y) = k
-                    && y.len() == x.len()
+                    && value::equal_strings(x, y, visits)?
                 {
-                    visits.add(x.len() / BYTES_PER_VISIT)?;
-                    if y == x {
-                        return Ok(true);
-                    }
+                    return Ok(true);
                 }
             }
             Ok(false)

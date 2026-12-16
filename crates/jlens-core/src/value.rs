@@ -882,6 +882,66 @@ pub(crate) trait Poll {
     fn reads_input(&self) -> bool {
         true
     }
+
+    /// Counts the visits of reading `bytes` of strings, one for each [`BYTES_PER_VISIT`]
+    /// (0.39 #41). The evaluation keeps what is too few for a visit from one call to the next,
+    /// so that many short reads add up (0.40 #29); any other poll spends a step for each
+    /// [`Visits::PER_STEP`] visits.
+    fn read(&self, bytes: usize) -> Result<()> {
+        let steps = bytes / BYTES_PER_VISIT / Visits::PER_STEP as usize;
+        if steps == 0 {
+            return Ok(());
+        }
+        self.poll(steps as u64)
+    }
+}
+
+/// What counts the bytes of strings that comparing, hashing or copying them reads, a visit for
+/// each [`BYTES_PER_VISIT`]: a walk's [`Visits`], or the evaluation's [`Poll`] where no walk
+/// runs. Comparing, ordering and hashing strings go through [`equal_strings`],
+/// [`order_strings`] and [`DeepHasher`], whatever compares them: `s1 = s2`, `s1 < s2`, `in`,
+/// `^()` and `$sort` over strings of 5 MB passed under 50 steps, where `[s1] = [s2]` counted
+/// them (0.40 #29).
+pub(crate) trait Bytes {
+    /// Counts the visits of reading `bytes`, failing as the evaluation's next step would.
+    fn read(&mut self, bytes: usize) -> Result<()>;
+}
+
+impl Bytes for Visits<'_> {
+    #[inline]
+    fn read(&mut self, bytes: usize) -> Result<()> {
+        self.add(bytes / BYTES_PER_VISIT)
+    }
+}
+
+impl Bytes for &dyn Poll {
+    #[inline]
+    fn read(&mut self, bytes: usize) -> Result<()> {
+        // A string shorter than a visit, the common case, costs a comparison.
+        if bytes < BYTES_PER_VISIT {
+            return Ok(());
+        }
+        Poll::read(*self, bytes)
+    }
+}
+
+/// Whether two strings are equal, the bytes compared counted first: those of strings of one
+/// length, which alone are compared byte by byte.
+#[inline]
+pub(crate) fn equal_strings(a: &str, b: &str, bytes: &mut impl Bytes) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    bytes.read(a.len())?;
+    Ok(a == b)
+}
+
+/// The order of two strings ([`js_string_cmp`]), the bytes compared counted first: at most
+/// those of the shorter.
+#[inline]
+pub(crate) fn order_strings(a: &str, b: &str, bytes: &mut impl Bytes) -> Result<Ordering> {
+    bytes.read(a.len().min(b.len()))?;
+    Ok(js_string_cmp(a, b))
 }
 
 /// The most bytes of compact JSON text the `value` detail of an error takes, and the most
@@ -1400,6 +1460,20 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// [`Value::strict_eq`], the bytes of two strings compared counted in `bytes` first
+    /// ([`equal_strings`]).
+    #[inline]
+    pub(crate) fn strict_eq_within(
+        &self,
+        other: &Value<'a>,
+        bytes: &mut impl Bytes,
+    ) -> Result<bool> {
+        match (self, other) {
+            (Value::String(a), Value::String(b)) => equal_strings(a, b, bytes),
+            _ => Ok(self.strict_eq(other)),
+        }
+    }
+
     /// [`Value::deep_eq_within`] outside an evaluation.
     #[cfg(test)]
     pub(crate) fn deep_eq(&self, other: &Value<'a>) -> Result<bool> {
@@ -1415,7 +1489,7 @@ impl<'a> Value<'a> {
             (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_)) => {
                 self.deep_eq_walk(other, &mut Visits::new(poll))
             }
-            _ => Ok(self.strict_eq(other)),
+            _ => self.strict_eq_within(other, &mut { poll }),
         }
     }
 
@@ -1484,7 +1558,8 @@ impl<'a> Value<'a> {
                 let mut fields = a.iter();
                 let mut unpaired = None;
                 for ((k, v), (l, w)) in fields.by_ref().zip(b.iter()) {
-                    if !Rc::ptr_eq(k, l) && **k != **l {
+                    // Keys are strings too, their bytes compared counted (0.40 #29).
+                    if !Rc::ptr_eq(k, l) && !equal_strings(k, l, equal.visits)? {
                         unpaired = Some((k, v));
                         break;
                     }
@@ -1493,6 +1568,8 @@ impl<'a> Value<'a> {
                     }
                 }
                 for (k, v) in unpaired.into_iter().chain(fields) {
+                    // A lookup hashes the key and compares it.
+                    equal.visits.read(2 * k.len())?;
                     match b.get(k) {
                         Some(w) if nested(v, w, equal)? => {}
                         _ => return Ok(false),
@@ -1502,11 +1579,7 @@ impl<'a> Value<'a> {
                 Ok(true)
             }
             // Strings of one length are compared by their bytes, at a visit each few (0.39 #41).
-            (Value::String(a), Value::String(b)) if a.len() == b.len() => {
-                equal.visits.add(a.len() / BYTES_PER_VISIT)?;
-                Ok(a == b)
-            }
-            _ => Ok(self.strict_eq(other)),
+            _ => self.strict_eq_within(other, equal.visits),
         }
     }
 
@@ -1823,14 +1896,11 @@ impl<'a> Value<'a> {
             }
             Value::String(s) => {
                 charge(budget, s.len() + 2)?;
-                // Writing a joined string makes its text, a copy counted before it, as a step
-                // counts those an evaluation reads: written after the last step, four of 8 MiB
-                // went out within 200 steps (0.39 #41).
-                if s.is_unmade() {
-                    visits
-                        .add(s.len() / BYTES_PER_VISIT)
-                        .map_err(TooLarge::Limit)?;
-                }
+                // Writing a string copies its text, or makes it for a joined one, a copy counted
+                // before it, as a step counts those an evaluation reads: written after the last
+                // step, four of 8 MiB went out within 200 steps (0.39 #41), as did a string
+                // that was not joined (0.40 #29).
+                visits.read(s.len()).map_err(TooLarge::Limit)?;
                 builder.string(s)
             }
             Value::Array(a) => {
@@ -1866,6 +1936,7 @@ impl<'a> Value<'a> {
                         Value::Undefined | Value::Function(_) => None,
                         v => {
                             charge(budget, k.len() + 4)?;
+                            visits.read(k.len()).map_err(TooLarge::Limit)?;
                             nest(depth + 1, || {
                                 v.write_spending(builder, budget, visits, depth + 1)
                             })?
@@ -2216,6 +2287,7 @@ fn write_json_within<B: Builder>(
         }
         JsonValue::String(s) => {
             charge(budget, s.len() + 2)?;
+            visits.read(s.len()).map_err(TooLarge::Limit)?;
             builder.string(s)
         }
         JsonValue::Array(items) => {
@@ -2236,6 +2308,7 @@ fn write_json_within<B: Builder>(
             let mut out = builder.object(fields_within(fields.len(), *budget));
             for (k, v) in fields {
                 charge(budget, k.len() + 4)?;
+                visits.read(k.len()).map_err(TooLarge::Limit)?;
                 let v = nest(depth + 1, || {
                     write_json_within(v, builder, budget, visits, depth + 1)
                 })?;
@@ -2642,6 +2715,8 @@ impl DeepHasher {
         let mut fields = 0u64;
         let mut levels = 0;
         for (key, value) in map {
+            // A key's bytes are read too (0.40 #29).
+            self.walk(key.len() / BYTES_PER_VISIT, visits)?;
             let (hash, below) = nest(depth + 1, || self.value(value, depth + 1, visits))?;
             let mut hasher = self.state.build_hasher();
             hasher.write(key.as_bytes());
@@ -2893,7 +2968,9 @@ fn write_json<'a>(
         }
         Ok(())
     };
-    let string = |out: &mut String, s: &str| -> Result<()> {
+    // A string's bytes are visits, counted before it is written (0.40 #29).
+    let string = |out: &mut String, s: &str, visits: &mut Visits<'_>| -> Result<()> {
+        visits.read(s.len())?;
         let most = s.len().saturating_mul(6).saturating_add(2);
         if out.len().saturating_add(most) > limit {
             room(out, json_string_len(s))?;
@@ -2911,7 +2988,7 @@ fn write_json<'a>(
                 out.push_str(&js_number(round15(*n)));
             }
         }
-        Value::String(s) => string(out, s)?,
+        Value::String(s) => string(out, s, visits)?,
         Value::Function(_) => out.push_str("\"\""),
         Value::Array(_) | Value::Object(_) if depth >= MAX_NESTING => return Err(too_deep()),
         Value::Array(a) if a.items().is_empty() => out.push_str("[]"),
@@ -2943,7 +3020,7 @@ fn write_json<'a>(
                 }
                 first = false;
                 newline(out, depth + 1)?;
-                string(out, k)?;
+                string(out, k, visits)?;
                 out.push(':');
                 if pretty {
                     out.push(' ');
@@ -3041,6 +3118,7 @@ impl Copier<'_, '_> {
             }
             Value::Number(n) => self.number(*n)?,
             Value::String(s) => {
+                self.visits.read(s.len())?;
                 self.add(json_string_len(s));
                 Value::String(s.clone())
             }
@@ -3088,6 +3166,7 @@ impl Copier<'_, '_> {
     /// Adds the `{` or `,` before a field and its key, which `stringify` checks before it
     /// writes it, so that a key too long fails before its value does, then the `:`.
     fn key(&mut self, key: &str) -> Result<()> {
+        self.visits.read(key.len())?;
         self.add(json_string_len(key) + 1);
         self.check()?;
         self.add(1);
@@ -3118,6 +3197,7 @@ impl Copier<'_, '_> {
             }
             JsonValue::Number(n) => self.number(n.as_f64().unwrap_or(f64::NAN))?,
             JsonValue::String(s) => {
+                self.visits.read(s.len())?;
                 self.add(json_string_len(s));
                 Value::string(s.as_str())
             }
