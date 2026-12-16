@@ -522,6 +522,10 @@ impl value::Poll for Evaluator<'_, '_> {
             .saturating_mul(Visits::PER_STEP as usize)
             .saturating_add(self.visits_left.get() as usize)
     }
+
+    fn result_limit(&self) -> usize {
+        self.limits.max_result_size
+    }
 }
 
 impl Drop for Evaluator<'_, '_> {
@@ -552,12 +556,12 @@ fn err_at(code: &str, node: &Node) -> Error {
 
 /// Adds the value as the `value` detail of an error (omitted for undefined, like jsonata-js).
 trait WithValue {
-    fn with_value(self, key: &str, v: &Value<'_>) -> Self;
+    fn with_value(self, key: &str, v: &Value<'_>, poll: &dyn value::Poll) -> Self;
 }
 
 impl WithValue for Error {
-    fn with_value(self, key: &str, v: &Value<'_>) -> Self {
-        match v.to_json_detail() {
+    fn with_value(self, key: &str, v: &Value<'_>, poll: &dyn value::Poll) -> Self {
+        match v.to_json_detail(poll) {
             Some(json) => self.with(key, json),
             None => self,
         }
@@ -670,6 +674,12 @@ impl value::Poll for HostCaller<'_, '_, '_> {
         self.ev
             .try_borrow()
             .map_or(usize::MAX, |ev| value::Poll::room(&**ev))
+    }
+
+    fn result_limit(&self) -> usize {
+        self.ev
+            .try_borrow()
+            .map_or(0, |ev| value::Poll::result_limit(&**ev))
     }
 }
 
@@ -1461,7 +1471,7 @@ impl<'a> Evaluator<'_, 'a> {
                     other => {
                         return Err(err_at("D1002", expr)
                             .with("token", "-")
-                            .with_value("value", &other));
+                            .with_value("value", &other, &*self));
                     }
                 }
             }
@@ -2498,14 +2508,16 @@ impl<'a> Evaluator<'_, 'a> {
         }
         let result = match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                numeric(&lhs, &rhs, op)
+                numeric(&lhs, &rhs, op, &*self)
             }
             BinaryOp::Eq | BinaryOp::Ne => Ok(if lhs.is_undefined() || rhs.is_undefined() {
                 Value::Bool(false)
             } else {
                 Value::Bool(lhs.deep_eq_within(&rhs, self)? == (op == BinaryOp::Eq))
             }),
-            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => comparison(&lhs, &rhs, op),
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                comparison(&lhs, &rhs, op, &*self)
+            }
             BinaryOp::Concat => {
                 // A string side is taken as it is, so that a long result holds both sides
                 // instead of a copy (`Text::join`).
@@ -2545,7 +2557,7 @@ impl<'a> Evaluator<'_, 'a> {
     /// under a step limit of 10 (0.39 #14).
     #[inline(never)]
     fn range_counted(&self, lhs: &Value<'a>, rhs: &Value<'a>) -> Result<Value<'a>> {
-        let Some((l, r)) = range_bounds(lhs, rhs, self.limits.max_array_length)? else {
+        let Some((l, r)) = range_bounds(lhs, rhs, self.limits.max_array_length, self)? else {
             return Ok(Value::Undefined);
         };
         self.visit((r - l + 1) as usize)?;
@@ -2674,7 +2686,9 @@ impl<'a> Evaluator<'_, 'a> {
                             evaluated = Some(s.into_rc());
                             evaluated.as_deref().unwrap_or_default()
                         }
-                        other => return Err(err_at("T1003", expr).with_value("value", &other)),
+                        other => {
+                            return Err(err_at("T1003", expr).with_value("value", &other, &*self));
+                        }
                     },
                 };
                 match groups.get_mut(key) {
@@ -2744,7 +2758,7 @@ impl<'a> Evaluator<'_, 'a> {
                 None => match self.eval(key_expr, &item, env)? {
                     Value::Undefined => continue,
                     Value::String(s) => s.into_rc(),
-                    other => return Err(err_at("T1003", expr).with_value("value", &other)),
+                    other => return Err(err_at("T1003", expr).with_value("value", &other, &*self)),
                 },
             };
             // Each pair gives the item one key, so a key seen before comes from another pair.
@@ -2854,15 +2868,15 @@ impl<'a> Evaluator<'_, 'a> {
                 let comparable = |v: &Value<'a>| matches!(v, Value::String(_) | Value::Number(_));
                 if !comparable(&aa) || !comparable(&bb) {
                     let bad = if comparable(&aa) { &bb } else { &aa };
-                    return Err(err_at("T2008", expr).with_value("value", bad));
+                    return Err(err_at("T2008", expr).with_value("value", bad, &*self));
                 }
                 let ordering = match (&aa, &bb) {
                     (Value::Number(x), Value::Number(y)) => x.partial_cmp(y),
                     (Value::String(x), Value::String(y)) => Some(value::js_string_cmp(x, y)),
                     _ => {
                         return Err(err_at("T2007", expr)
-                            .with_value("value", &aa)
-                            .with_value("value2", &bb));
+                            .with_value("value", &aa, &*self)
+                            .with_value("value2", &bb, &*self));
                     }
                 };
                 // As jsonata-js (`===`, then `<`): a NaN key is neither equal to nor less than
@@ -3705,7 +3719,7 @@ impl<'a> Evaluator<'_, 'a> {
         }
         let func = self.eval(rhs, input, env)?;
         if !func.is_function() {
-            return Err(err_at("T2006", expr).with_value("value", &func));
+            return Err(err_at("T2006", expr).with_value("value", &func, &*self));
         }
         if value.is_function() {
             // Function composition: λ($f, $g) { λ($x){ $g($f($x)) } }
@@ -3751,7 +3765,7 @@ impl<'a> Evaluator<'_, 'a> {
             let update = self.eval(&def.update, &m, env)?;
             if !update.is_undefined() {
                 let Value::Object(update) = &update else {
-                    return Err(err_at("T2011", &def.update).with_value("value", &update));
+                    return Err(err_at("T2011", &def.update).with_value("value", &update, &*self));
                 };
                 // Each field merged is a visit, counted before the fields are copied: 500 merges
                 // of 20,000 fields took 10 million insertions under 50,000 steps (0.39 #42).
@@ -3796,7 +3810,7 @@ impl<'a> Evaluator<'_, 'a> {
                 };
                 self.visit(list.len())?;
                 if !list.iter().all(|d| matches!(d, Value::String(_))) {
-                    return Err(err_at("T2012", delete).with_value("value", &deletions));
+                    return Err(err_at("T2012", delete).with_value("value", &deletions, &*self));
                 }
                 if let Value::Object(target) = &m {
                     let mut target = target.borrow_mut();
@@ -3954,12 +3968,17 @@ fn first_step_name(procedure: &Node) -> Option<&str> {
     }
 }
 
-fn numeric<'a>(lhs: &Value<'a>, rhs: &Value<'a>, op: BinaryOp) -> Result<Value<'a>> {
+fn numeric<'a>(
+    lhs: &Value<'a>,
+    rhs: &Value<'a>,
+    op: BinaryOp,
+    poll: &dyn value::Poll,
+) -> Result<Value<'a>> {
     if !lhs.is_undefined() && !lhs.is_numeric()? {
-        return Err(Error::new("T2001").with_value("value", lhs));
+        return Err(Error::new("T2001").with_value("value", lhs, poll));
     }
     if !rhs.is_undefined() && !rhs.is_numeric()? {
-        return Err(Error::new("T2002").with_value("value", rhs));
+        return Err(Error::new("T2002").with_value("value", rhs, poll));
     }
     let (Some(l), Some(r)) = (lhs.as_number(), rhs.as_number()) else {
         return Ok(Value::Undefined);
@@ -3976,7 +3995,12 @@ fn numeric<'a>(lhs: &Value<'a>, rhs: &Value<'a>, op: BinaryOp) -> Result<Value<'
     value::finite(n)
 }
 
-fn comparison<'a>(lhs: &Value<'a>, rhs: &Value<'a>, op: BinaryOp) -> Result<Value<'a>> {
+fn comparison<'a>(
+    lhs: &Value<'a>,
+    rhs: &Value<'a>,
+    op: BinaryOp,
+    poll: &dyn value::Poll,
+) -> Result<Value<'a>> {
     let comparable =
         |v: &Value<'a>| matches!(v, Value::Undefined | Value::String(_) | Value::Number(_));
     if !comparable(lhs) || !comparable(rhs) {
@@ -3985,7 +4009,7 @@ fn comparison<'a>(lhs: &Value<'a>, rhs: &Value<'a>, op: BinaryOp) -> Result<Valu
         } else {
             lhs
         };
-        return Err(Error::new("T2010").with_value("value", bad));
+        return Err(Error::new("T2010").with_value("value", bad, poll));
     }
     if lhs.is_undefined() || rhs.is_undefined() {
         return Ok(Value::Undefined);
@@ -4008,8 +4032,8 @@ fn comparison<'a>(lhs: &Value<'a>, rhs: &Value<'a>, op: BinaryOp) -> Result<Valu
         }
         _ => {
             return Err(Error::new("T2009")
-                .with_value("value", lhs)
-                .with_value("value2", rhs));
+                .with_value("value", lhs, poll)
+                .with_value("value2", rhs, poll));
         }
     };
     Ok(Value::Bool(result))
@@ -4025,12 +4049,17 @@ fn is_range_integer<'a>(v: &Value<'a>) -> bool {
 
 /// The first and last items of `lhs..rhs`, which holds at most `max` items; `None` when it is
 /// undefined.
-fn range_bounds<'a>(lhs: &Value<'a>, rhs: &Value<'a>, max: usize) -> Result<Option<(i64, i64)>> {
+fn range_bounds<'a>(
+    lhs: &Value<'a>,
+    rhs: &Value<'a>,
+    max: usize,
+    poll: &dyn value::Poll,
+) -> Result<Option<(i64, i64)>> {
     if !lhs.is_undefined() && !is_range_integer(lhs) {
-        return Err(Error::new("T2003").with_value("value", lhs));
+        return Err(Error::new("T2003").with_value("value", lhs, poll));
     }
     if !rhs.is_undefined() && !is_range_integer(rhs) {
-        return Err(Error::new("T2004").with_value("value", rhs));
+        return Err(Error::new("T2004").with_value("value", rhs, poll));
     }
     let (Some(l), Some(r)) = (lhs.as_number(), rhs.as_number()) else {
         return Ok(None);

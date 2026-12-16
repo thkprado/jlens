@@ -215,7 +215,8 @@ impl Param {
 ///
 /// The match takes time in `params × args`, where a backtracking one can take exponential time
 /// (twenty `n+` against forty arguments), and it does not recurse. Arguments whose table of
-/// `params × args` bits a target cannot index do not match, at the first argument.
+/// `params × args` bits a target cannot index, or that takes more than 16 MiB, do not match,
+/// at the first argument.
 pub fn match_arguments<P>(
     params: &[P],
     args: usize,
@@ -223,8 +224,7 @@ pub fn match_arguments<P>(
     accepts: impl Fn(&P, usize) -> bool,
 ) -> std::result::Result<Vec<(usize, usize)>, usize> {
     let mut visits = Visits::unwatched();
-    match_arguments_within(params, args, repeat, accepts, &mut visits)
-        .unwrap_or_else(|_| unreachable!("unwatched visits do not fail"))
+    match_arguments_within(params, args, repeat, accepts, &mut visits).unwrap_or(Err(0))
 }
 
 /// [`match_arguments`] within an evaluation's limits: the table it allocates counts a visit per
@@ -260,6 +260,8 @@ pub(crate) fn match_arguments_within<P>(
     if table.fill(params, &repeat, &accepts, true, visits)? {
         return Ok(table.spans(params, &repeat, &accepts).ok_or(0));
     }
+    // Freed before the second is made, which would double what the match holds.
+    drop(table);
     // The longest run of parameters that match from the first argument, found forward: the
     // positions where the parameters so far can end.
     let mut reach = vec![false; args + 1];
@@ -309,9 +311,15 @@ struct Table {
 }
 
 impl Table {
+    /// The most words a table takes, 16 MiB: a signature of 100,000 optional parameters,
+    /// matched against as many arguments, made a table of 1.3 GiB, before any limit but
+    /// `max_steps` bounded it (0.40 #28). A signature written by hand takes a few bits.
+    const MAX_WORDS: usize = 1 << 21;
+
     /// The table, or `None` when its bits are more than a `usize` counts, as on a 32-bit
     /// target, where the product wrapped to a table too small for its indexes (0.38 #23). Its
-    /// words count as visits before they are allocated.
+    /// words count as visits before they are allocated; `U1001` when they are more than
+    /// [`Table::MAX_WORDS`].
     fn new(params: usize, args: usize, visits: &mut Visits<'_>) -> Result<Option<Self>> {
         let Some(width) = args.checked_add(1) else {
             return Ok(None);
@@ -320,6 +328,16 @@ impl Table {
             return Ok(None);
         };
         let words = bits.div_ceil(64);
+        if words > Table::MAX_WORDS {
+            return Err(Error::new("U1001").with(
+                "message",
+                format!(
+                    "Matching the arguments against the signature would take a table of more \
+                     than {} bytes",
+                    Table::MAX_WORDS * 8
+                ),
+            ));
+        }
         visits.add(words)?;
         Ok(Some(Table {
             width,
@@ -456,7 +474,10 @@ impl Signature {
             Ok(spans) => spans,
             Err(good_to) => {
                 let mut err = Error::new("T0410").with("index", good_to + 1);
-                if let Some(v) = args.get(good_to).and_then(Value::to_json_detail) {
+                if let Some(v) = args
+                    .get(good_to)
+                    .and_then(|v| v.to_json_detail(visits.poll()))
+                {
                     err = err.with("value", v);
                 }
                 return Err(err);
@@ -479,7 +500,7 @@ impl Signature {
                         });
                     } else {
                         let mut err = Error::new("T0411").with("index", arg_index + 1);
-                        if let Some(v) = context.to_json_detail() {
+                        if let Some(v) = context.to_json_detail(visits.poll()) {
                             err = err.with("value", v);
                         }
                         return Err(err);
@@ -538,7 +559,7 @@ fn array_arg<'a>(
             "type",
             array_type_name(param.subtype.as_deref().unwrap_or("")),
         );
-        if let Some(v) = arg.to_json_detail() {
+        if let Some(v) = arg.to_json_detail(visits.poll()) {
             err = err.with("value", v);
         }
         return Err(err);

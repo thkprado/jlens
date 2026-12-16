@@ -10,7 +10,7 @@ use crate::value::{Value, is_js_space, js_number};
 
 type R<'a> = Result<Value<'a>>;
 
-pub(super) fn number<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
+pub(super) fn number<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
     Ok(match arg(&a, 0) {
         Value::Undefined => Value::Undefined,
         Value::Number(n) => Value::Number(n),
@@ -32,7 +32,7 @@ pub(super) fn number<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<
         }
         other => {
             let mut err = Error::new("D3030").with("index", 1);
-            if let Some(v) = other.to_json_detail() {
+            if let Some(v) = other.to_json_detail(&*ev) {
                 err = err.with("value", v);
             }
             return Err(err);
@@ -489,16 +489,38 @@ pub(crate) struct Picture {
 /// How many parsed pictures an evaluation keeps.
 pub(crate) const PICTURES: usize = 8;
 
-#[derive(Clone)]
-struct Parts {
-    prefix: Vec<char>,
-    suffix: Vec<char>,
-    active: Vec<char>,
-    mantissa: Vec<char>,
-    exponent: Option<Vec<char>>,
-    integer: Vec<char>,
-    fractional: Vec<char>,
-    sub: Vec<char>,
+/// The longest picture an evaluation keeps parsed: a longer one is parsed at each call, so
+/// that a picture of 50 MB is not held after its call (0.40 #28).
+const KEPT_PICTURE: usize = 1024;
+
+/// The parts of a sub-picture, each a run of its characters.
+struct Parts<'p, T> {
+    prefix: &'p [T],
+    suffix: &'p [T],
+    active: &'p [T],
+    mantissa: &'p [T],
+    exponent: Option<&'p [T]>,
+    integer: &'p [T],
+    fractional: &'p [T],
+    sub: &'p [T],
+}
+
+/// A character of a picture: a byte of an ASCII picture, read in place, or a `char` of one
+/// copied into an array. Their copies took 20 times a picture of 50 MB (0.40 #28).
+trait Unit: Copy {
+    fn ch(self) -> char;
+}
+
+impl Unit for u8 {
+    fn ch(self) -> char {
+        char::from(self)
+    }
+}
+
+impl Unit for char {
+    fn ch(self) -> char {
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -513,18 +535,25 @@ struct Analysis {
     max_fraction: usize,
     min_exponent: usize,
     suffix: String,
-    picture: Vec<char>,
+    /// Whether the sub-picture holds the percent sign, which scales the number by 100.
+    percent: bool,
+    /// Whether it holds the per-mille sign, which scales it by 1000.
+    per_mille: bool,
 }
 
-fn index_of(hay: &[char], c: char, from: usize) -> Option<usize> {
+fn index_of<T: Unit>(hay: &[T], c: char, from: usize) -> Option<usize> {
     hay.iter()
         .skip(from)
-        .position(|&x| x == c)
+        .position(|&x| x.ch() == c)
         .map(|i| i + from)
 }
 
-fn last_index_of(hay: &[char], c: char) -> Option<usize> {
-    hay.iter().rposition(|&x| x == c)
+fn last_index_of<T: Unit>(hay: &[T], c: char) -> Option<usize> {
+    hay.iter().rposition(|&x| x.ch() == c)
+}
+
+fn holds<T: Unit>(hay: &[T], c: char) -> bool {
+    hay.iter().any(|&x| x.ch() == c)
 }
 
 fn gcd(a: usize, b: usize) -> usize {
@@ -627,6 +656,13 @@ pub(super) fn format_number<'a>(
             }
         }
     }
+    // The result holds the prefix and the suffix of its sub-picture, checked before it is made.
+    let max = ev.max_string_length();
+    if picture.len() > KEPT_PICTURE {
+        let parsed = Picture::parse(picture, p)?;
+        check_affixes(&parsed, value, max)?;
+        return Ok(Value::string(format_picture(&parsed, value)));
+    }
     let pictures = ev.pictures();
     let i = match pictures
         .iter()
@@ -642,7 +678,21 @@ pub(super) fn format_number<'a>(
             pictures.len() - 1
         }
     };
+    check_affixes(&pictures[i], value, max)?;
     Ok(Value::string(format_picture(&pictures[i], value)))
+}
+
+/// Fails with `U1001` when the prefix and suffix of the sub-picture that formats `value` are
+/// longer than `max` bytes together.
+fn check_affixes(picture: &Picture, value: f64, max: usize) -> Result<()> {
+    if value.is_nan() {
+        return Ok(());
+    }
+    let pic = &picture.variables[usize::from(value < 0.0)];
+    if pic.prefix.len().saturating_add(pic.suffix.len()) > max {
+        return Err(crate::value::string_too_long(max));
+    }
+    Ok(())
 }
 
 impl Picture {
@@ -663,45 +713,53 @@ fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2]
     let family: Vec<char> = (0..10)
         .map(|i| char::from_u32(zero_code + i).unwrap_or('\u{FFFD}'))
         .collect();
-    let is_digit = |c: char| family.contains(&c);
-    let mut active = family.clone();
-    active.extend([p.decimal, p.exponent, p.grouping, p.digit, p.pattern]);
-    let is_active = |c: char| active.contains(&c);
+    let variables = if picture.is_ascii() {
+        analyse_units(picture.as_bytes(), p, &family)?
+    } else {
+        let pic: Vec<char> = picture.chars().collect();
+        analyse_units(&pic, p, &family)?
+    };
+    Ok((family, variables))
+}
 
-    let pic: Vec<char> = picture.chars().collect();
-    let sub_pictures: Vec<Vec<char>> = pic
-        .split(|&c| c == p.pattern)
-        .map(<[char]>::to_vec)
-        .collect();
+/// The sub-pictures of `pic` for positive and for negative values, analysed, `family` its ten
+/// digits.
+fn analyse_units<'p, T: Unit>(pic: &'p [T], p: &Props, family: &[char]) -> Result<[Analysis; 2]> {
+    let is_digit = |c: char| family.contains(&c);
+    let is_active = |c: char| {
+        is_digit(c) || [p.decimal, p.exponent, p.grouping, p.digit, p.pattern].contains(&c)
+    };
+
+    let sub_pictures: Vec<&'p [T]> = pic.split(|&c| c.ch() == p.pattern).take(3).collect();
     if sub_pictures.len() > 2 {
         return Err(Error::new("D3080"));
     }
 
-    let split_parts = |sub: Vec<char>| -> Parts {
-        let prefix_len = sub
-            .iter()
-            .position(|&c| is_active(c) && c != p.exponent)
-            .unwrap_or(0);
-        let prefix: Vec<char> = sub[..prefix_len].to_vec();
-        let suffix: Vec<char> = match sub.iter().rposition(|&c| is_active(c) && c != p.exponent) {
-            Some(i) => sub[i + 1..].to_vec(),
-            None => Vec::new(),
+    let split_parts = |sub: &'p [T]| -> Parts<'p, T> {
+        let is_mark = |c: &T| is_active(c.ch()) && c.ch() != p.exponent;
+        let prefix_len = sub.iter().position(is_mark).unwrap_or(0);
+        let prefix = &sub[..prefix_len];
+        let suffix = match sub.iter().rposition(is_mark) {
+            Some(i) => &sub[i + 1..],
+            None => &sub[sub.len()..],
         };
-        let active_part: Vec<char> = sub[prefix.len()..sub.len() - suffix.len()].to_vec();
-        let exponent_position = index_of(&sub, p.exponent, prefix.len());
+        let active_part = &sub[prefix.len()..sub.len() - suffix.len()];
+        let exponent_position = index_of(sub, p.exponent, prefix.len());
         let (mantissa, exponent) = match exponent_position {
             Some(e) if e <= sub.len() - suffix.len() => {
                 // jsonata-js indexes the active part with a position taken from the whole
                 // sub-picture; reproduced as is.
-                let m: Vec<char> = active_part.iter().take(e).copied().collect();
-                let x: Vec<char> = active_part.iter().skip(e + 1).copied().collect();
-                (m, Some(x))
+                let len = active_part.len();
+                (
+                    &active_part[..e.min(len)],
+                    Some(&active_part[(e + 1).min(len)..]),
+                )
             }
-            _ => (active_part.clone(), None),
+            _ => (active_part, None),
         };
-        let (integer, fractional) = match index_of(&mantissa, p.decimal, 0) {
-            None => (mantissa.clone(), suffix.clone()),
-            Some(d) => (mantissa[..d].to_vec(), mantissa[d + 1..].to_vec()),
+        let (integer, fractional) = match index_of(mantissa, p.decimal, 0) {
+            None => (mantissa, suffix),
+            Some(d) => (&mantissa[..d], &mantissa[d + 1..]),
         };
         Parts {
             prefix,
@@ -715,9 +773,9 @@ fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2]
         }
     };
 
-    let validate = |parts: &Parts| -> Result<()> {
+    let validate = |parts: &Parts<'p, T>| -> Result<()> {
         let mut error = None;
-        let sub = &parts.sub;
+        let sub = parts.sub;
         let decimal_pos = index_of(sub, p.decimal, 0);
         if decimal_pos != last_index_of(sub, p.decimal) {
             error = Some("D3081");
@@ -728,49 +786,54 @@ fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2]
         if index_of(sub, p.per_mille, 0) != last_index_of(sub, p.per_mille) {
             error = Some("D3083");
         }
-        if sub.contains(&p.percent) && sub.contains(&p.per_mille) {
+        if holds(sub, p.percent) && holds(sub, p.per_mille) {
             error = Some("D3084");
         }
-        if !parts.mantissa.iter().any(|&c| is_digit(c) || c == p.digit) {
+        if !parts
+            .mantissa
+            .iter()
+            .any(|&c| is_digit(c.ch()) || c.ch() == p.digit)
+        {
             error = Some("D3085");
         }
-        if parts.active.iter().any(|&c| !is_active(c)) {
+        if parts.active.iter().any(|&c| !is_active(c.ch())) {
             error = Some("D3086");
         }
+        let at = |i: usize| sub.get(i).map(|&c| c.ch());
         match decimal_pos {
             Some(d) => {
-                let before = d.checked_sub(1).and_then(|i| sub.get(i));
-                if before == Some(&p.grouping) || sub.get(d + 1) == Some(&p.grouping) {
+                let before = d.checked_sub(1).and_then(at);
+                if before == Some(p.grouping) || at(d + 1) == Some(p.grouping) {
                     error = Some("D3087");
                 }
             }
             None => {
-                if parts.integer.last() == Some(&p.grouping) {
+                if parts.integer.last().map(|&c| c.ch()) == Some(p.grouping) {
                     error = Some("D3088");
                 }
             }
         }
         if sub
             .windows(2)
-            .any(|w| w[0] == p.grouping && w[1] == p.grouping)
+            .any(|w| w[0].ch() == p.grouping && w[1].ch() == p.grouping)
         {
             error = Some("D3089");
         }
-        if let Some(pos) = index_of(&parts.integer, p.digit, 0)
-            && parts.integer[..pos].iter().any(|&c| is_digit(c))
+        if let Some(pos) = index_of(parts.integer, p.digit, 0)
+            && parts.integer[..pos].iter().any(|&c| is_digit(c.ch()))
         {
             error = Some("D3090");
         }
-        if let Some(pos) = last_index_of(&parts.fractional, p.digit)
-            && parts.fractional[pos..].iter().any(|&c| is_digit(c))
+        if let Some(pos) = last_index_of(parts.fractional, p.digit)
+            && parts.fractional[pos..].iter().any(|&c| is_digit(c.ch()))
         {
             error = Some("D3091");
         }
-        if let Some(exp) = &parts.exponent {
-            if !exp.is_empty() && (sub.contains(&p.percent) || sub.contains(&p.per_mille)) {
+        if let Some(exp) = parts.exponent {
+            if !exp.is_empty() && (holds(sub, p.percent) || holds(sub, p.per_mille)) {
                 error = Some("D3092");
             }
-            if exp.is_empty() || exp.iter().any(|&c| !is_digit(c)) {
+            if exp.is_empty() || exp.iter().any(|&c| !is_digit(c.ch())) {
                 error = Some("D3093");
             }
         }
@@ -780,41 +843,41 @@ fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2]
         }
     };
 
-    let analyse = |parts: &Parts| -> Analysis {
-        let grouping_positions = |part: &[char], to_left: bool| -> Vec<usize> {
-            // The digits of `part` before each index, counted once rather than for each
-            // separator, which made a long grouped picture quadratic (0.36 #23).
-            let mut counts = Vec::with_capacity(part.len() + 1);
-            counts.push(0);
-            for &c in part {
-                let last = counts[counts.len() - 1];
-                counts.push(last + usize::from(is_digit(c) || c == p.digit));
-            }
-            let mut positions = Vec::new();
+    let analyse = |parts: &Parts<'p, T>| -> Analysis {
+        let counts = |c: &T| is_digit(c.ch()) || c.ch() == p.digit;
+        let grouping_positions = |part: &[T], to_left: bool| -> Vec<usize> {
+            // The separators' indexes: the first in `part`, the next ones searched for in the
+            // integer part, as jsonata-js does even for the fraction. Each is past the one
+            // before, so that the digits before each are counted in one pass, rather than for
+            // each separator, which made a long grouped picture quadratic (0.36 #23), or kept
+            // for each index of the part, which took eight bytes per character (0.40 #28).
+            let mut at = Vec::new();
             let mut gp = index_of(part, p.grouping, 0);
             while let Some(g) = gp {
-                let before = counts[g.min(part.len())];
-                positions.push(if to_left {
-                    before
-                } else {
-                    counts[part.len()] - before
-                });
-                // jsonata-js continues the search in the integer part, even for the fraction.
-                gp = index_of(&parts.integer, p.grouping, g + 1);
+                at.push(g.min(part.len()));
+                gp = index_of(parts.integer, p.grouping, g + 1);
             }
-            positions
+            let total = part.iter().filter(|&c| counts(c)).count();
+            let mut before = 0;
+            let mut read = 0;
+            for g in &mut at {
+                before += part[read..*g].iter().filter(|&c| counts(c)).count();
+                read = *g;
+                *g = if to_left { before } else { total - before };
+            }
+            at
         };
-        let integer_grouping = grouping_positions(&parts.integer, false);
+        let integer_grouping = grouping_positions(parts.integer, false);
         let regular_grouping = regular(&integer_grouping);
-        let fractional_grouping = grouping_positions(&parts.fractional, true);
-        let mut min_integer = parts.integer.iter().filter(|&&c| is_digit(c)).count();
+        let fractional_grouping = grouping_positions(parts.fractional, true);
+        let mut min_integer = parts.integer.iter().filter(|&&c| is_digit(c.ch())).count();
         let scaling = min_integer;
-        let mut min_fraction = parts.fractional.iter().filter(|&&c| is_digit(c)).count();
-        let mut max_fraction = parts
+        let mut min_fraction = parts
             .fractional
             .iter()
-            .filter(|&&c| is_digit(c) || c == p.digit)
+            .filter(|&&c| is_digit(c.ch()))
             .count();
+        let mut max_fraction = parts.fractional.iter().filter(|&c| counts(c)).count();
         let exponent_present = parts.exponent.is_some();
         if min_integer == 0 && max_fraction == 0 {
             if exponent_present {
@@ -824,7 +887,7 @@ fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2]
                 min_integer = 1;
             }
         }
-        if exponent_present && min_integer == 0 && parts.integer.contains(&p.digit) {
+        if exponent_present && min_integer == 0 && holds(parts.integer, p.digit) {
             min_integer = 1;
         }
         if min_integer == 0 && min_fraction == 0 {
@@ -832,24 +895,24 @@ fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2]
         }
         let min_exponent = parts
             .exponent
-            .as_ref()
-            .map_or(0, |e| e.iter().filter(|&&c| is_digit(c)).count());
+            .map_or(0, |e| e.iter().filter(|&&c| is_digit(c.ch())).count());
         Analysis {
             integer_grouping,
             regular_grouping,
             min_integer,
             scaling,
-            prefix: parts.prefix.iter().collect(),
+            prefix: parts.prefix.iter().map(|&c| c.ch()).collect(),
             fractional_grouping,
             min_fraction,
             max_fraction,
             min_exponent,
-            suffix: parts.suffix.iter().collect(),
-            picture: parts.sub.clone(),
+            suffix: parts.suffix.iter().map(|&c| c.ch()).collect(),
+            percent: holds(parts.sub, p.percent),
+            per_mille: holds(parts.sub, p.per_mille),
         }
     };
 
-    let parts: Vec<Parts> = sub_pictures.into_iter().map(split_parts).collect();
+    let parts: Vec<Parts<'p, T>> = sub_pictures.into_iter().map(split_parts).collect();
     for part in &parts {
         validate(part)?;
     }
@@ -862,7 +925,7 @@ fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2]
     let negative = variables.pop();
     let positive = variables.pop();
     match (positive, negative) {
-        (Some(positive), Some(negative)) => Ok((family, [positive, negative])),
+        (Some(positive), Some(negative)) => Ok([positive, negative]),
         _ => Err(Error::new("D3080")),
     }
 }
@@ -880,9 +943,9 @@ fn format_picture(picture: &Picture, value: f64) -> String {
     } else {
         &variables[1]
     };
-    let adjusted = if pic.picture.contains(&p.percent) {
+    let adjusted = if pic.percent {
         value * 100.0
-    } else if pic.picture.contains(&p.per_mille) {
+    } else if pic.per_mille {
         value * 1000.0
     } else {
         value

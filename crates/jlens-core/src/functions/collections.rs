@@ -318,11 +318,16 @@ pub(super) fn merge<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<
         return Ok(Value::Undefined);
     }
     let mut out = Map::default();
-    // Each item and each field is a visit, as in a walk over values.
+    // Each item and each field is a visit, as in a walk over values. The items are borrowed:
+    // their copy took the array's size before the first visit (0.40 #28).
     let mut visits = ev.visits();
-    for item in arr.items_or_self() {
+    let items = match &arr {
+        Value::Array(a) => a.items().as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    for item in items {
         visits.visit()?;
-        if let Value::Object(o) = &item {
+        if let Value::Object(o) = item {
             let o = o.borrow();
             visits.add(o.len())?;
             for (k, v) in o.iter() {

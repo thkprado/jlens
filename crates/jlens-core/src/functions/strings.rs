@@ -242,13 +242,21 @@ pub(super) fn length<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<
     ))
 }
 
-pub(super) fn trim<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
+pub(super) fn trim<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
     let Some(s) = text(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    let mut out = String::with_capacity(s.len());
+    // The result is no longer than the text, and two spaces longer than it ends at most
+    // before they are cut: checked as it grows when the text is longer than the limit, which
+    // a copy of 50 MB passed before the limit of 10 bytes stopped it (0.40 #28).
+    let max = ev.max_string_length();
+    let checked = s.len() > max;
+    let mut out = String::with_capacity(s.len().min(max.saturating_add(2)));
     let mut in_space = false;
     for c in s.chars() {
+        if checked && out.len() > max.saturating_add(2) {
+            return Err(too_long(max));
+        }
         if matches!(c, ' ' | '\t' | '\n' | '\r') {
             if !in_space {
                 out.push(' ');
@@ -672,7 +680,7 @@ pub(super) fn replace<'a>(
                 Value::String(r) => push_within(&mut result, &r, max)?,
                 other => {
                     let mut err = Error::new("D3012");
-                    if let Some(v) = other.to_json_detail() {
+                    if let Some(v) = other.to_json_detail(&*ev) {
                         err = err.with("value", v);
                     }
                     return Err(err);
@@ -843,22 +851,25 @@ pub(super) fn base64encode<'a>(
     let Some(s) = text(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    let bytes: Vec<u8> = s.encode_utf16().map(|u| u as u8).collect();
-    // The length of the result is known before it is allocated (0.38 #31).
+    // The length of the result is known before it is allocated (0.38 #31), and the text is
+    // read as it is written: its bytes, collected first, took 50 MB past the limit (0.40 #28).
+    let len = utf16_len(&s);
     let max = ev.max_string_length();
-    if bytes.len().div_ceil(3).saturating_mul(4) > max {
+    if len.div_ceil(3).saturating_mul(4) > max {
         return Err(too_long(max));
     }
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+    let mut out = String::with_capacity(len.div_ceil(3) * 4);
+    // Node reads each UTF-16 code unit as its low byte.
+    let mut units = s.encode_utf16().map(|u| u as u8);
+    while let Some(first) = units.next() {
+        let second = units.next();
+        let third = second.and_then(|_| units.next());
+        let n = (u32::from(first) << 16)
+            | (u32::from(second.unwrap_or(0)) << 8)
+            | u32::from(third.unwrap_or(0));
+        let count = 1 + usize::from(second.is_some()) + usize::from(third.is_some());
         for i in 0..4 {
-            if i <= chunk.len() {
+            if i <= count {
                 out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
             } else {
                 out.push('=');
@@ -876,9 +887,14 @@ pub(super) fn base64decode<'a>(
     let Some(s) = text(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    // Node reads each UTF-16 code unit as its low byte: `Ĵ` (U+0134) is the digit `4`. A sextet
-    // takes a byte: four took four times the text (0.38 #31).
-    let mut sextets: Vec<u8> = Vec::with_capacity(s.len());
+    // Node reads each UTF-16 code unit as its low byte: `Ĵ` (U+0134) is the digit `4`. Each
+    // four sextets are decoded as they are read: kept a byte each, they took the text's length
+    // past the limit (0.40 #28); four bytes each, four times the text (0.38 #31). Each byte
+    // becomes a character of up to two bytes, the result checked as it grows.
+    let max = ev.max_string_length();
+    let mut out = String::new();
+    let mut chunk = [0u8; 4];
+    let mut held = 0;
     for c in s.encode_utf16().map(|u| u as u8 as char) {
         let v = match c {
             'A'..='Z' => c as u8 - b'A',
@@ -889,31 +905,34 @@ pub(super) fn base64decode<'a>(
             '=' => break,
             _ => continue,
         };
-        sextets.push(v);
-    }
-    // Each byte becomes a character of up to two bytes: the result is checked as it grows when
-    // it could pass the size limit.
-    let max = ev.max_string_length();
-    let checked = (sextets.len() / 4 + 1).saturating_mul(6) > max;
-    let mut out = String::new();
-    for chunk in sextets.chunks(4) {
-        if checked && out.len() > max {
-            return Err(too_long(max));
+        chunk[held] = v;
+        held += 1;
+        if held == 4 {
+            if out.len() > max {
+                return Err(too_long(max));
+            }
+            push_sextets(&mut out, &chunk);
+            held = 0;
         }
-        let mut n = 0u32;
-        for (i, v) in chunk.iter().enumerate() {
-            n |= u32::from(*v) << (18 - 6 * i);
-        }
-        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-        let count = match chunk.len() {
-            4 => 3,
-            3 => 2,
-            2 => 1,
-            _ => 0,
-        };
-        out.extend(bytes[..count].iter().map(|&b| b as char));
     }
+    push_sextets(&mut out, &chunk[..held]);
     Ok(Value::string(out))
+}
+
+/// Appends the bytes up to four sextets stand for, each as the character of its code.
+fn push_sextets(out: &mut String, chunk: &[u8]) {
+    let mut n = 0u32;
+    for (i, v) in chunk.iter().enumerate() {
+        n |= u32::from(*v) << (18 - 6 * i);
+    }
+    let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+    let count = match chunk.len() {
+        4 => 3,
+        3 => 2,
+        2 => 1,
+        _ => 0,
+    };
+    out.extend(bytes[..count].iter().map(|&b| b as char));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -988,8 +1007,10 @@ fn encode(s: &str, keep: &[bool; 128], max: usize) -> Result<String> {
 /// `decodeURI` does, which leaves those of reserved characters as they are written. `None` for
 /// what JavaScript raises a `URIError` for: an escape whose two digits are not hexadecimal, or
 /// bytes that are not a character in UTF-8 (a lone continuation byte, an overlong form, a
-/// surrogate, a character past U+10FFFF).
-fn decode(s: &str, keep_reserved: bool) -> Option<String> {
+/// surrogate, a character past U+10FFFF). `U1001` when the result would be longer than `max`
+/// bytes: no longer than the text, it is checked as it grows, before the copies it takes from
+/// the text, which a copy of 50 MB passed before the limit stopped it (0.40 #28).
+fn decode(s: &str, keep_reserved: bool, max: usize) -> Result<Option<String>> {
     let bytes = s.as_bytes();
     // Two hexadecimal digits, no more: `u8::from_str_radix` would also take `+1`.
     let hex = |i: usize| -> Option<u8> {
@@ -998,18 +1019,24 @@ fn decode(s: &str, keep_reserved: bool) -> Option<String> {
         let low = digit(bytes.get(i + 1)?)?;
         u8::try_from(high * 16 + low).ok()
     };
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(max.saturating_add(4)));
     let mut i = 0;
     while i < bytes.len() {
         // The text up to the next escape, copied whole: `%` is ASCII, so that it starts and
         // ends at characters' starts.
-        let Some(skip) = bytes[i..].iter().position(|&b| b == b'%') else {
-            out.push_str(&s[i..]);
+        let skip = bytes[i..].iter().position(|&b| b == b'%');
+        let run = skip.unwrap_or(bytes.len() - i);
+        if out.len().saturating_add(run) > max {
+            return Err(too_long(max));
+        }
+        out.push_str(&s[i..i + run]);
+        if skip.is_none() {
             break;
+        }
+        i += run;
+        let Some(first) = hex(i + 1) else {
+            return Ok(None);
         };
-        out.push_str(&s[i..i + skip]);
-        i += skip;
-        let first = hex(i + 1)?;
         if first < 0x80 {
             if keep_reserved && URI_RESERVED.as_bytes().contains(&first) {
                 out.push_str(&s[i..i + 3]);
@@ -1023,24 +1050,33 @@ fn decode(s: &str, keep_reserved: bool) -> Option<String> {
             0xC0..=0xDF => 2,
             0xE0..=0xEF => 3,
             0xF0..=0xF7 => 4,
-            _ => return None,
+            _ => return Ok(None),
         };
         let mut buf = [first, 0, 0, 0];
         for (k, slot) in buf.iter_mut().enumerate().take(len).skip(1) {
             let at = i + 3 * k;
             if bytes.get(at) != Some(&b'%') {
-                return None;
+                return Ok(None);
             }
-            let b = hex(at + 1)?;
+            let Some(b) = hex(at + 1) else {
+                return Ok(None);
+            };
             if b & 0xC0 != 0x80 {
-                return None;
+                return Ok(None);
             }
             *slot = b;
         }
-        out.push_str(std::str::from_utf8(&buf[..len]).ok()?);
+        let Ok(text) = std::str::from_utf8(&buf[..len]) else {
+            return Ok(None);
+        };
+        out.push_str(text);
         i += 3 * len;
     }
-    Some(out)
+    // The escapes after the last copy: a few bytes each.
+    if out.len() > max {
+        return Err(too_long(max));
+    }
+    Ok(Some(out))
 }
 
 fn url_error(name: &str, s: &str) -> Error {
@@ -1080,27 +1116,27 @@ pub(super) fn encode_url<'a>(
 }
 
 pub(super) fn decode_url_component<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
     let Some(s) = text(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    decode(&s, false)
+    decode(&s, false, ev.max_string_length())?
         .map(Value::string)
         .ok_or_else(|| url_error("decodeUrlComponent", &s))
 }
 
 pub(super) fn decode_url<'a>(
-    _: &mut Evaluator<'_, 'a>,
+    ev: &mut Evaluator<'_, 'a>,
     a: Vec<Value<'a>>,
     _: &Call<'_, 'a>,
 ) -> R<'a> {
     let Some(s) = text(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    decode(&s, true)
+    decode(&s, true, ev.max_string_length())?
         .map(Value::string)
         .ok_or_else(|| url_error("decodeUrl", &s))
 }
@@ -1108,6 +1144,22 @@ pub(super) fn decode_url<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::decode`] without a limit.
+    fn decode(s: &str, keep_reserved: bool) -> Option<String> {
+        super::decode(s, keep_reserved, usize::MAX).unwrap()
+    }
+
+    /// The limit stops a decoding before the copy that would pass it.
+    #[test]
+    fn a_decoding_stops_at_the_limit() {
+        let code = |s: &str, max| super::decode(s, false, max).map_err(|e| e.code().to_owned());
+        assert_eq!(code("abc%20d", 5), Ok(Some("abc d".to_owned())));
+        assert_eq!(code("abc%20de", 5), Err("U1001".to_owned()));
+        assert_eq!(code("abcdef%2", 5), Err("U1001".to_owned()));
+        assert_eq!(code("abc%2", 5), Ok(None));
+        assert_eq!(code("abc%C3%A7", 4), Err("U1001".to_owned()));
+    }
 
     #[test]
     fn url_round_trips() {

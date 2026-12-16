@@ -15,6 +15,11 @@ Errors expose:
 - `span()`, the byte range of the offending text;
 - details such as `token()` and `value()`.
 
+An error's `value` and `value2` are written within 64 KiB of JSON text and the
+evaluation's `max_result_size`, `max_steps`, `timeout` and cancellation token, and
+without reading a level of a lazy input the evaluation has not read; they are left
+out when they do not fit ([Compatibility](compatibility.md)).
+
 ## Static errors (S)
 
 Raised while compiling an expression.

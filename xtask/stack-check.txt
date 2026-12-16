@@ -53,6 +53,7 @@ jlens-core::document::<CutSeed as Visitor>::visit_map  Calls ValueSeed's visit_m
 jlens-core::eval::<HostCaller as Caller>::arity  Calls Function::arity of an argument.
 jlens-core::value::Function::arity  Calls a host function's arity.
 jlens-core::eval::<HostCaller as Poll>::*  Calls the evaluator's method of the same name, through its RefCell.
+jlens-core::value::<Detail as Poll>::*  Calls the method of the same name of the poll it wraps, the evaluation's: an error's detail is written with no detail of its own, so that no Detail wraps another.
 jlens-core::value::<Value as Inspect>::signature_symbol  Calls Value's inherent method of the same name.
 jlens-core::value::<Value as Inspect>::to_json_polled  Calls Value's inherent method of the same name.
 jlens-core::value::Array::is_unread  Calls LazyItems::is_unread.

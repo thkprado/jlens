@@ -1788,6 +1788,148 @@ fn size_caps_stop_results_while_they_are_built() {
     );
 }
 
+/// 0.40 #28: an error's `value` is written within the evaluation's limits, and within 64 KiB:
+/// an object holding 200 functions 2^20 times over took 3 s under a timeout of 5 ms to write,
+/// and a value of 917 KB went out under a `max_result_size` of 64. It is left out when it does
+/// not fit.
+#[test]
+fn an_error_value_is_written_within_the_limits() {
+    let error = |source: &str, options: &Options| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(None, &Bindings::new(), options)
+            .unwrap_err()
+    };
+    // `$a` doubled `folds` times over a leaf.
+    let folded = |leaf: &str, folds: usize| {
+        let mut source = format!("($a := {leaf};");
+        for _ in 0..folds {
+            source.push_str(" $a := {'a': $a, 'b': $a};");
+        }
+        source.push_str(" -$a)");
+        source
+    };
+    let functions = format!(
+        "($f := function() {{ 1 }}; {{{}}})",
+        (0..200)
+            .map(|i| format!("'k{i}': $f"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let tight = Options::new()
+        .max_result_size(64)
+        .max_steps(800)
+        .timeout(Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let e = error(&folded(&functions, 20), &tight);
+    assert_eq!(e.code(), "D1002");
+    assert_eq!(e.value(), None);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let e = error(&folded("{'a': 1, 'b': 1}", 14), &tight);
+    assert_eq!((e.code(), e.value()), ("D1002", None));
+    // Under the default limits, a value of more than 64 KiB is left out, a smaller one kept.
+    let e = error(&folded("{'a': 1, 'b': 1}", 14), &Options::new());
+    assert_eq!((e.code(), e.value()), ("D1002", None));
+    let e = error(&folded("{'a': 1, 'b': 1}", 8), &Options::new());
+    assert!(e.value().is_some_and(serde_json::Value::is_object));
+    // A small value fits within a small limit.
+    let e = error("-'abc'", &tight);
+    assert_eq!(e.value(), Some(&json!("abc")));
+    let e = error("1 + 'abc'", &Options::new().max_result_size(4));
+    assert_eq!((e.code(), e.value()), ("T2002", None));
+}
+
+/// 0.40 #28: the table that matches arguments against a signature is capped at 16 MiB: 100,000
+/// optional parameters against as many arguments took 1.3 GiB, and the second table was made
+/// while the first was held.
+#[test]
+fn a_signature_table_is_capped() {
+    let call = |params: usize| {
+        format!(
+            "function($x)<{}>{{ 1 }}({}'x')",
+            "n?".repeat(params),
+            "1, ".repeat(params)
+        )
+    };
+    let code = |source: &str| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(None, &Bindings::new(), &Options::new())
+            .unwrap_err()
+            .code()
+            .to_owned()
+    };
+    assert_eq!(code(&call(2_000)), "T0410");
+    assert_eq!(code(&call(12_000)), "U1001");
+}
+
+/// 0.40 #28: text functions check the size limit before they copy their input, which a text
+/// of 50 MB passed by up to a gigabyte (`$formatNumber`) before the limit of 10 bytes stopped
+/// it; the results within the limit are whole.
+#[test]
+fn text_functions_check_the_limit_before_they_copy() {
+    let ten = Options::new().max_string_length(10);
+    let evaluate = |source: &str, input: serde_json::Value| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(Some(&input), &Bindings::new(), &ten)
+            .map_err(|e| e.code().to_owned())
+    };
+    let long = |unit: &str| json!(unit.repeat(100_000));
+    for (source, input, code) in [
+        ("$base64encode($)", long("a"), "U1001"),
+        ("$base64decode($)", long("QUJD"), "U1001"),
+        ("$trim($)", long("a"), "U1001"),
+        ("$trim($)", long("a "), "U1001"),
+        ("$decodeUrl($)", long("a"), "U1001"),
+        ("$decodeUrlComponent($)", long("%41"), "U1001"),
+        ("$formatInteger(1, $)", long("0"), "U1001"),
+        ("$formatInteger(1, $)", long("\u{0660}"), "U1001"),
+        ("$formatNumber(1, $)", long("x;"), "D3080"),
+        ("$formatNumber(1, $)", long("a0"), "D3086"),
+        ("$formatNumber(1, $ & '0')", long("x"), "U1001"),
+        ("$formatNumber(-1, '0;' & $ & '0')", long("x"), "U1001"),
+    ] {
+        assert_eq!(
+            evaluate(source, input).map(|_| ()),
+            Err(code.to_owned()),
+            "{source}"
+        );
+    }
+    let spaces = json!(format!("{0}a{0}b{0}", " \t\n".repeat(1000)));
+    for (source, input, want) in [
+        ("$trim($)", spaces, json!("a b")),
+        (
+            "$decodeUrl($)",
+            json!("%41".repeat(10)),
+            json!("A".repeat(10)),
+        ),
+        (
+            "$base64decode($)",
+            json!("QUJD".repeat(3)),
+            json!("ABC".repeat(3)),
+        ),
+        ("$base64encode($)", json!("ABCDEF"), json!("QUJDREVG")),
+        ("$base64encode($)", json!("ABCDE"), json!("QUJDREU=")),
+        ("$base64encode($)", json!("ABCD"), json!("QUJDRA==")),
+        // A picture longer than those an evaluation keeps, and one of characters past ASCII.
+        (
+            "$formatNumber(1, $)",
+            json!(format!("{}0", "#".repeat(5000))),
+            json!("1"),
+        ),
+        ("$formatNumber(-12, $)", json!("0 €"), json!("-12 €")),
+        ("$formatNumber(0.5, $)", json!("0%;(0)"), json!("50%")),
+        ("$toMillis($, '')", json!("a".repeat(1000)), json!(null)),
+    ] {
+        assert_eq!(
+            evaluate(source, input).map(|v| v.unwrap_or(json!(null))),
+            Ok(want),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn the_result_size_cap_counts_shared_values() {
     let code = |source: &str, options: &Options| {

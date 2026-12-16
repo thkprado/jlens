@@ -438,6 +438,32 @@ impl<'j> Source<'j> for JsonSource<'j> {
     }
 }
 
+/// Whether `got` is `want`, or `want` with its error's `value` or `value2` left out: an
+/// error's detail is left out where it does not fit within the limits, or would read a level of
+/// the input the evaluation has not read (0.40 #28).
+fn agrees(
+    got: &Result<Option<serde_json::Value>, Error>,
+    want: &Result<Option<serde_json::Value>, Error>,
+) -> bool {
+    if format!("{got:?}") == format!("{want:?}") {
+        return true;
+    }
+    let (Err(g), Err(w)) = (got, want) else {
+        return false;
+    };
+    let strip = |e: &Error| {
+        let mut json = serde_json::to_value(e).unwrap();
+        for key in ["value", "value2", "message"] {
+            json.as_object_mut().unwrap().remove(key);
+        }
+        json
+    };
+    ["value", "value2"]
+        .iter()
+        .all(|key| g.detail(key).is_none() || g.detail(key) == w.detail(key))
+        && strip(g) == strip(w)
+}
+
 fn input() -> serde_json::Value {
     json!({
         "a": {"b": [1, 2, {"b": "x"}]},
@@ -577,7 +603,7 @@ proptest! {
             if !timed_out(&free) && !timed_out(&tight) {
                 match &tight {
                     Err(e) if e.code() == "U1001" => {}
-                    _ => prop_assert_eq!(format!("{tight:?}"), format!("{free:?}")),
+                    _ => prop_assert!(agrees(&tight, &free), "{tight:?} != {free:?}"),
                 }
             }
         }
@@ -608,13 +634,13 @@ proptest! {
                 prop_assert_eq!(format!("{lazy:?}"), format!("{document:?}"));
             }
             if !timed_out(&source) && !timed_out(&document) {
-                prop_assert_eq!(format!("{source:?}"), format!("{document:?}"));
+                prop_assert!(agrees(&source, &document), "{source:?} != {document:?}");
             }
             if !timed_out(&fields) && !timed_out(&document) {
-                prop_assert_eq!(format!("{fields:?}"), format!("{document:?}"));
+                prop_assert!(agrees(&fields, &document), "{fields:?} != {document:?}");
             }
             if !timed_out(&members) && !timed_out(&document) {
-                prop_assert_eq!(format!("{members:?}"), format!("{document:?}"));
+                prop_assert!(agrees(&members, &document), "{members:?} != {document:?}");
             }
         }
     }
@@ -1278,6 +1304,12 @@ fn a_level_that_cannot_be_read_fails_the_evaluation() {
         }
         // A host function is not called with a level that could not be read.
         assert_eq!(evaluate("$f(bad)").unwrap_err().code(), "U1004");
+        // An error's value is left out where it would read a level the evaluation has not: the
+        // level's failure replaced the error with U1004 (0.40 #28). A level read is written.
+        let error = evaluate("-$").unwrap_err();
+        assert_eq!((error.code(), error.value()), ("D1002", None));
+        let error = evaluate("($count($keys(ok)); -ok)").unwrap_err();
+        assert_eq!(error.value(), Some(&json!({"a": 1})));
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
     }
     // Nothing written: the input is undefined.

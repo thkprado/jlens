@@ -317,7 +317,11 @@ fn errors_page() -> String {
          - `message()`;\n\
          - `position()`, a UTF-16 offset just past the offending token, as in jsonata-js;\n\
          - `span()`, the byte range of the offending text;\n\
-         - details such as `token()` and `value()`.\n",
+         - details such as `token()` and `value()`.\n\n\
+         An error's `value` and `value2` are written within 64 KiB of JSON text and the\n\
+         evaluation's `max_result_size`, `max_steps`, `timeout` and cancellation token, and\n\
+         without reading a level of a lazy input the evaluation has not read; they are left\n\
+         out when they do not fit ([Compatibility](compatibility.md)).\n",
     );
     let sections = [
         (

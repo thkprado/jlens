@@ -561,6 +561,14 @@ pub(crate) fn format_integer(value: f64, picture: &str, max_len: usize) -> Resul
     {
         return Err(crate::value::string_too_long(max_len));
     }
+    // A decimal takes its mandatory digits at least: a picture of millions of them made the
+    // digits, then their copies, before the result was checked (0.40 #28).
+    if format.primary == Primary::Decimal {
+        let zero = char::from_u32(format.zero_code).map_or(3, char::len_utf8);
+        if format.mandatory_digits.saturating_mul(zero) > max_len {
+            return Err(crate::value::string_too_long(max_len));
+        }
+    }
     format_integer_with(value.floor(), &format)
 }
 
@@ -1802,11 +1810,13 @@ impl Matching<'_> {
 /// a regular expression can take time exponential in the parts that match the same characters
 /// (jsonata-js#833). The text of each part, or `None` if the timestamp does not match.
 fn match_parts(parts: &[MatchPart], timestamp: &str) -> Option<Vec<String>> {
-    let original: Vec<char> = timestamp.chars().collect();
     let count = parts.len();
     if count == 0 {
-        return original.is_empty().then(Vec::new);
+        return timestamp.is_empty().then(Vec::new);
     }
+    // After the check above: a picture of no parts copied the timestamp, of any length, to
+    // tell whether it was empty (0.40 #28).
+    let original: Vec<char> = timestamp.chars().collect();
     let text = canonicalize(timestamp);
     let length = text.len();
     let stride = length + 1;

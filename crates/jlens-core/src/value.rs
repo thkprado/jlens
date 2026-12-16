@@ -870,6 +870,48 @@ pub(crate) trait Poll {
     fn room(&self) -> usize {
         usize::MAX
     }
+
+    /// The evaluation's limit on the size of a result (`Options::max_result_size`).
+    fn result_limit(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Whether a walk may read the levels of a [`Source`] the evaluation has not read: an
+    /// error's detail may not, as a level that fails to read would replace the error with
+    /// `U1004` ([`Value::to_json_detail`]).
+    fn reads_input(&self) -> bool {
+        true
+    }
+}
+
+/// The most bytes of compact JSON text the `value` detail of an error takes, and the most
+/// visits it is written with: it is there to tell what went wrong, never to carry a result.
+pub(crate) const DETAIL_LIMIT: usize = 64 * 1024;
+
+/// The poll of an error's detail: the evaluation's, within [`DETAIL_LIMIT`] visits however many
+/// steps are left, and reading nothing of the input the evaluation has not read.
+struct Detail<'p> {
+    poll: &'p dyn Poll,
+    steps: Cell<u64>,
+}
+
+impl Poll for Detail<'_> {
+    fn poll(&self, steps: u64) -> Result<()> {
+        let spent = self.steps.get().saturating_add(steps);
+        self.steps.set(spent);
+        if spent > (DETAIL_LIMIT / Visits::PER_STEP as usize) as u64 {
+            return Err(Error::new("U1001"));
+        }
+        self.poll.poll(steps)
+    }
+
+    fn room(&self) -> usize {
+        self.poll.room().min(DETAIL_LIMIT)
+    }
+
+    fn reads_input(&self) -> bool {
+        false
+    }
 }
 
 /// The poll of a walk outside an evaluation, or of one that walks nothing: never fails.
@@ -909,6 +951,16 @@ impl<'p> Visits<'p> {
             left: u32::MAX,
             poll: None,
         }
+    }
+
+    /// What the walk polls: the evaluation, or nothing outside one.
+    pub(crate) fn poll(&self) -> &'p dyn Poll {
+        self.poll.unwrap_or(&Unpolled)
+    }
+
+    /// Whether the walk may read the levels of a [`Source`] the evaluation has not read.
+    fn may_read_input(&self) -> bool {
+        self.poll.is_none_or(|poll| poll.reads_input())
     }
 
     /// Counts a visit, polling once every [`Visits::PER_STEP`].
@@ -1744,10 +1796,13 @@ impl<'a> Value<'a> {
         if let Some(json) = self.unread() {
             return write_json_within(json, builder, budget, visits, depth).map(Some);
         }
-        if let Some(member) = self.member()
-            && let Some(built) = builder.input(member)
-        {
-            return Ok(Some(built));
+        if let Some(member) = self.member() {
+            if let Some(built) = builder.input(member) {
+                return Ok(Some(built));
+            }
+            if !visits.may_read_input() && !self.is_read_whole() {
+                return Err(TooLarge::Limit(Error::new("U1004")));
+            }
         }
         if matches!(self, Value::Array(_) | Value::Object(_)) && depth >= MAX_NESTING {
             return Err(TooLarge::Nesting);
@@ -1824,11 +1879,34 @@ impl<'a> Value<'a> {
         }))
     }
 
-    /// The JSON of a value shown in an error detail; `None` when it is undefined, or larger
-    /// than the default size limit of a result.
-    pub(crate) fn to_json_detail(&self) -> Option<JsonValue> {
-        self.to_json_within(crate::eval::DEFAULT_MAX_RESULT_SIZE)
+    /// The JSON of a value shown in the detail of an error of the evaluation `poll` stands for;
+    /// `None` when it is undefined, or does not fit: its text longer than [`DETAIL_LIMIT`] or
+    /// the evaluation's `max_result_size`, more visits than [`DETAIL_LIMIT`] or the steps left,
+    /// or a level of the input the evaluation has not read. An object holding a thousand
+    /// functions 2^20 times over took 3 s under a timeout of 5 ms to write, and an error under
+    /// a `max_result_size` of 64 carried 31 MB; a level whose source failed replaced the error
+    /// with `U1004` (0.40 #28).
+    pub(crate) fn to_json_detail(&self, poll: &dyn Poll) -> Option<JsonValue> {
+        let detail = Detail {
+            poll,
+            steps: Cell::new(0),
+        };
+        let mut budget = poll.result_limit().min(DETAIL_LIMIT);
+        self.to_json_spending(&mut budget, &mut Visits::new(&detail), 0)
             .unwrap_or(None)
+    }
+
+    /// Whether an array or object of a [`Source`] has had its level read whole; true for
+    /// every other value.
+    fn is_read_whole(&self) -> bool {
+        match self {
+            Value::Array(a) => a
+                .lazy
+                .as_ref()
+                .is_none_or(|lazy| lazy.items.get().is_some()),
+            Value::Object(o) => o.pending.is_none() || o.read.get() == Read::Whole,
+            _ => true,
+        }
     }
 }
 
@@ -3117,7 +3195,10 @@ mod tests {
     /// Each control character as `JSON.stringify` writes it, as long as `json_string_len` says.
     #[test]
     fn control_characters_are_escaped_as_json_stringify_does() {
-        let text: String = (0u8..0x20).map(char::from).chain(['"', '\\', 'é']).collect();
+        let text: String = (0u8..0x20)
+            .map(char::from)
+            .chain(['"', '\\', 'é'])
+            .collect();
         let mut out = String::new();
         write_json_string(&mut out, &text);
         let expected = concat!(
