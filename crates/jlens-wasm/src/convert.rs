@@ -298,14 +298,21 @@ impl Drop for Owned {
 }
 
 /// Converts JSON to a JS value, through `JSON.parse`. Numbers are formatted the way
-/// JavaScript formats them, so they round-trip exactly.
-pub fn to_js(value: &Value) -> JsValue {
-    js_sys::JSON::parse(&format_json(value, false)).expect("format_json produces valid JSON")
+/// JavaScript formats them, so they round-trip exactly. The exception of a text the engine
+/// cannot hold is returned (a `RangeError` past its longest string, which a value within the
+/// default limits reaches: a string of 90 MB of `\u0000` is written six times as long), never
+/// a trap, which would skip the destructors that release the expression and the registry of
+/// host functions.
+pub fn to_js(value: &Value) -> Result<JsValue, JsValue> {
+    js_sys::JSON::parse(&format_json(value, false))
 }
 
 /// Serializes a Rust value to a JS value through JSON.
-pub fn ser_to_js<T: Serialize>(value: &T) -> JsValue {
-    to_js(&serde_json::to_value(value).expect("serializable"))
+pub fn ser_to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
+    let json = serde_json::to_value(value).expect("serializable");
+    let js = to_js(&json);
+    drop_json(json);
+    js
 }
 
 /// A function registered on an expression with `registerFunction`.
@@ -547,17 +554,9 @@ fn timestamp(text: &str) -> Option<i64> {
     )
 }
 
-/// The fields of a jlens error, as JSON, with offsets in UTF-16 code units.
-pub fn error_json(err: &jlens_core::Error, offsets: &Offsets) -> Value {
-    let mut map = error_fields(err, offsets);
-    if let Some(value) = err.value() {
-        map.insert("value".into(), value.clone());
-    }
-    Value::Object(map)
-}
-
-/// The fields of [`error_json`] but its `value`.
-fn error_fields(err: &jlens_core::Error, offsets: &Offsets) -> serde_json::Map<String, Value> {
+/// The fields of a jlens error but its `value`, as JSON, with offsets in UTF-16 code units: the
+/// value is written from the error, not copied, by [`set_error_value`].
+pub fn error_fields(err: &jlens_core::Error, offsets: &Offsets) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
     map.insert("code".into(), err.code().into());
     map.insert("message".into(), err.message().into());
@@ -574,19 +573,30 @@ fn error_fields(err: &jlens_core::Error, offsets: &Offsets) -> serde_json::Map<S
     map
 }
 
-/// A JS `Error` named `JlensError`, carrying the fields of [`error_json`].
+/// A JS `Error` named `JlensError`, carrying the fields of [`error_fields`] and the error's
+/// `value`.
 pub fn js_error(err: &jlens_core::Error, offsets: &Offsets) -> JsValue {
     let error = js_sys::Error::new(&err.message());
     error.set_name("JlensError");
-    // The value is written from the error, not copied: it nests up to 1,000 levels (0.39 #40).
-    let fields = error_fields(err, offsets);
-    let value = err.value().map(|value| ("value", value));
-    for (key, value) in fields.iter().map(|(k, v)| (k.as_str(), v)).chain(value) {
-        if key != "message" {
-            let _ = js_sys::Reflect::set(&error, &JsValue::from_str(key), &to_js(value));
+    for (key, value) in &error_fields(err, offsets) {
+        if key != "message"
+            && let Ok(value) = to_js(value)
+        {
+            let _ = js_sys::Reflect::set(&error, &JsValue::from_str(key), &value);
         }
     }
-    error.into()
+    let error = error.into();
+    set_error_value(&error, err);
+    error
+}
+
+/// Sets the `value` of `err` on `target`, written from the error, not copied: it nests up to
+/// 1,000 levels (0.39 #40). Left out when it cannot be converted (a text past the engine's
+/// longest string): the error is thrown or reported without it.
+pub fn set_error_value(target: &JsValue, err: &jlens_core::Error) {
+    if let Some(Ok(value)) = err.value().map(to_js) {
+        let _ = js_sys::Reflect::set(target, &JsValue::from_str("value"), &value);
+    }
 }
 
 // Named in release builds too, where `install_hooks` does not call it, so that cargo's

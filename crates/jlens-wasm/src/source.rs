@@ -211,15 +211,16 @@ export function jlensRead(node, kind, index, n) {
 // fields `keys` of each object, as jlensRead does a level of `n` values or fewer. A longer
 // array of objects (its first item one) is not returned as JSON text: each object is tag 8,
 // its node, and the value of each key in turn, 0 for one JSON.stringify leaves out, 9 for one
-// that throws while it is read (a getter, a BigInt, a cycle), left to be read alone: a field
-// fails when the expression reads it, as in a level of `n` values. Null for a node deeper than
-// MAX_NESTING.
+// that throws while it is read (a getter, a BigInt, a cycle, a text past the engine's longest
+// string), left to be read alone: a field fails when the expression reads it, as in a level of
+// `n` values. Null for a node deeper than MAX_NESTING; an array at MAX_NESTING, whose objects
+// are below it, is read as a level, whose objects then fail.
 export function jlensItems(nodes, index, n, keys) {
   const up = nodes[index];
   if (up.d > MAX_NESTING) return null;
   const items = up.v;
   const length = lengthOf(items);
-  if (length <= n) return jlensRead(nodes, 1, index, n);
+  if (length <= n || up.d === MAX_NESTING) return jlensRead(nodes, 1, index, n);
   const first = items[0];
   if (!isObject(first)) return jlensRead(nodes, 1, index, n);
   const nums = [length * 2];
@@ -230,8 +231,8 @@ export function jlensItems(nodes, index, n, keys) {
   const put = (v, parent) => {
     switch (typeof v) {
       case "string":
-        nums.push(5, v.length);
         text += end(v);
+        nums.push(5, v.length);
         return true;
       case "number":
         if (isFinite(v)) nums.push(4, v);
@@ -266,11 +267,14 @@ export function jlensItems(nodes, index, n, keys) {
     nums.push(8);
     nested.push(item);
     for (const key of keys) {
+      // What `put` pushed before it threw is taken back.
+      const pushed = nums.length, held = nested.length;
       try {
         const has = Object.prototype.propertyIsEnumerable.call(v, key);
         if (!(has && put(unwrap(v[key], key), item))) nums.push(0);
       } catch {
-        // `put` pushes nothing before it throws.
+        nums.length = pushed;
+        nested.length = held;
         nums.push(9);
       }
     }

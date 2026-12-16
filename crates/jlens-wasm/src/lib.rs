@@ -38,8 +38,8 @@ use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 use convert::{
-    Owned, Registered, convert_audit_spans, convert_spans, error_json, from_js, js_error,
-    ser_to_js, to_js, type_error,
+    Owned, Registered, convert_audit_spans, convert_spans, error_fields, from_js, js_error,
+    ser_to_js, set_error_value, to_js, type_error,
 };
 use host::Scope;
 use output::{JsBuilder, NoInput};
@@ -255,13 +255,16 @@ impl Expression {
         // which their recursive drops overflow the stack with (0.39 #20).
         drop(input);
         let mut out = serde_json::Map::new();
+        let mut failed = None;
         match result {
             Ok(Some(value)) => {
                 out.insert("result".into(), value);
             }
             Ok(None) => {}
             Err(err) => {
-                out.insert("error".into(), error_json(&err, &self.offsets));
+                let fields = error_fields(&err, &self.offsets);
+                out.insert("error".into(), Value::Object(fields));
+                failed = Some(err);
             }
         }
         let json = serde_json::to_value(&tree).expect("serializable");
@@ -277,6 +280,13 @@ impl Expression {
         let out = Value::Object(out);
         let js = to_js(&out);
         jlens_core::drop_json(out);
+        let js = js?;
+        if let Some(err) = failed {
+            set_error_value(
+                &js_sys::Reflect::get(&js, &JsValue::from_str("error"))?,
+                &err,
+            );
+        }
         Ok(js)
     }
 
@@ -288,7 +298,7 @@ impl Expression {
     pub fn reads(&self, bindings: Option<JsValue>) -> Result<JsValue, JsValue> {
         let scope = Scope::enter(&self.offsets);
         let bindings = self.bindings(&scope, bindings)?;
-        Ok(ser_to_js(&self.inner.reads_with(&bindings)))
+        ser_to_js(&self.inner.reads_with(&bindings))
     }
 
     /// The built-in functions the expression names, without the `$`, sorted and each once
@@ -316,7 +326,7 @@ impl Expression {
 
     /// The processed syntax tree, as plain objects (spans in UTF-16 code units).
     #[wasm_bindgen(skip_typescript)]
-    pub fn ast(&self) -> JsValue {
+    pub fn ast(&self) -> Result<JsValue, JsValue> {
         let mut tree = serde_json::to_value(&self.inner.ast().root).expect("serializable");
         convert_spans(&self.offsets, &mut tree);
         let js = to_js(&tree);
@@ -425,8 +435,12 @@ impl Document {
     /// The document as a JavaScript value, which `JSON.stringify` calls: a `Document` given
     /// where a value is expected (the input of `evaluate`, a binding) reads as its contents.
     #[wasm_bindgen(js_name = toJSON, skip_typescript)]
-    pub fn to_json(&self) -> JsValue {
-        to_js(&self.inner.to_json())
+    pub fn to_json(&self) -> Result<JsValue, JsValue> {
+        // Up to 1,000 levels (0.39 #40).
+        let json = self.inner.to_json();
+        let js = to_js(&json);
+        jlens_core::drop_json(json);
+        js
     }
 
     /// The bytes the document holds in the module's memory, as the core's
@@ -500,7 +514,7 @@ pub fn union_reads(reads: JsValue) -> Result<JsValue, JsValue> {
             serde_json::from_value(item).map_err(|e| type_error(&format!("invalid reads: {e}")))?;
         union = union.union(&item);
     }
-    Ok(ser_to_js(&union))
+    ser_to_js(&union)
 }
 
 /// What several expressions read of one value: the union of `Read`s, such as one expression's
@@ -518,13 +532,13 @@ pub fn union_read(reads: JsValue) -> Result<JsValue, JsValue> {
             serde_json::from_value(item).map_err(|e| type_error(&format!("invalid read: {e}")))?;
         union = union.union(&item);
     }
-    Ok(ser_to_js(&union))
+    ser_to_js(&union)
 }
 
 /// Parses an expression, recovering from syntax errors: returns the (partial) syntax tree and
-/// every problem found. This never throws.
+/// every problem found. It throws only a result past the engine's longest string.
 #[wasm_bindgen(js_name = parseRecover, unchecked_return_type = "ParseResult")]
-pub fn parse_recover(source: &str) -> JsValue {
+pub fn parse_recover(source: &str) -> Result<JsValue, JsValue> {
     convert::install_hooks();
     let offsets = Offsets::new(source);
     let ast = jlens_core::parse_recover(source);

@@ -29,7 +29,7 @@ pub fn infer_schema(samples: JsValue, overrides: Option<JsValue>) -> Result<JsVa
     }
     // Up to 2,000 levels for a path of 1,000 steps (0.39 #40).
     let doc = Owned(Some(schema.to_json_schema()));
-    Ok(to_js(doc.0.as_ref().unwrap_or(&Value::Null)))
+    to_js(doc.0.as_ref().unwrap_or(&Value::Null))
 }
 
 /// The paths of `overrides` that the samples lack, which `inferSchema` declares: each as
@@ -40,7 +40,7 @@ pub fn missing_override_paths(samples: JsValue, overrides: JsValue) -> Result<Js
     crate::convert::install_hooks();
     let (schema, overrides) = read_samples(&samples, Some(&overrides))?;
     let missing = overrides.map_or_else(Vec::new, |o| schema.missing_override_paths(&o));
-    Ok(ser_to_js(&missing))
+    ser_to_js(&missing)
 }
 
 /// The schema inferred from `samples`, and the overrides, not applied yet.
@@ -90,7 +90,7 @@ pub fn value_literal(value: JsValue, quote: Option<String>) -> Result<String, Js
 
 /// The built-in functions: name, signature, parameters, category and summary.
 #[wasm_bindgen(unchecked_return_type = "FunctionInfo[]")]
-pub fn functions() -> JsValue {
+pub fn functions() -> Result<JsValue, JsValue> {
     ser_to_js(&jlens_core::function_catalog())
 }
 
@@ -192,7 +192,7 @@ pub fn schema_report(schema: JsValue, sources: Option<JsValue>) -> Result<JsValu
     };
     let doc = from_js(&schema, "schema")?.ok_or_else(|| type_error("schema has no JSON form"))?;
     let (_, report) = sources.load(&doc, true, "schema")?;
-    Ok(ser_to_js(&report))
+    ser_to_js(&report)
 }
 
 /// Completion, diagnostics, hover and signature help for expressions over documents described
@@ -284,12 +284,12 @@ impl LanguageService {
         let mut out =
             serde_json::to_value(self.inner.complete(text, offset)).expect("serializable");
         convert_spans(&offsets, &mut out);
-        Ok(to_js(&out))
+        to_js(&out)
     }
 
     /// Syntax errors, and references to fields the schema does not have.
     #[wasm_bindgen(skip_typescript)]
-    pub fn diagnostics(&self, text: &str) -> JsValue {
+    pub fn diagnostics(&self, text: &str) -> Result<JsValue, JsValue> {
         let offsets = Offsets::new(text);
         let mut out = serde_json::to_value(self.inner.diagnostics(text)).expect("serializable");
         convert_spans(&offsets, &mut out);
@@ -305,14 +305,14 @@ impl LanguageService {
         };
         let mut out = serde_json::to_value(hover).expect("serializable");
         convert_spans(&offsets, &mut out);
-        Ok(to_js(&out))
+        to_js(&out)
     }
 
     /// What the typing knows of the result of `text`: `{types, undefined, sequence}`, with
     /// `check` when the service expects a result type. `undefined` and `sequence` are the
     /// spans of the operands that make the result so.
     #[wasm_bindgen(js_name = resultType, skip_typescript)]
-    pub fn result_type(&self, text: &str) -> JsValue {
+    pub fn result_type(&self, text: &str) -> Result<JsValue, JsValue> {
         let offsets = Offsets::new(text);
         let result = self.inner.result_type(text);
         let mut out = serde_json::to_value(&result).expect("serializable");
@@ -334,10 +334,10 @@ impl LanguageService {
     #[wasm_bindgen(js_name = signatureHelp, skip_typescript)]
     pub fn signature_help(&self, text: &str, offset: JsValue) -> Result<JsValue, JsValue> {
         let offset = Offsets::new(text).to_byte(unit(&offset)?);
-        Ok(match self.inner.signature_help(text, offset) {
+        match self.inner.signature_help(text, offset) {
             Some(help) => ser_to_js(&help),
-            None => JsValue::UNDEFINED,
-        })
+            None => Ok(JsValue::UNDEFINED),
+        }
     }
 }
 
@@ -370,13 +370,13 @@ impl LanguageService {
             }
             _ => return Err(type_error("reads must be an object")),
         };
-        Ok(ser_to_js(&self.inner.uses(&reads)))
+        ser_to_js(&self.inner.uses(&reads))
     }
 
     /// The fields of the schema of the service's input, each with what completion and hover
     /// tell of it, in the order of their paths; none without a schema.
     #[wasm_bindgen(skip_typescript)]
-    pub fn fields(&self) -> JsValue {
+    pub fn fields(&self) -> Result<JsValue, JsValue> {
         ser_to_js(&self.inner.fields())
     }
 
@@ -407,7 +407,7 @@ impl LanguageService {
             .map_err(|message| type_error(&format!("invalid renames: {message}")))?;
         let mut out = serde_json::to_value(&renamed).expect("serializable");
         convert_spans(&offsets, &mut out);
-        Ok(to_js(&out))
+        to_js(&out)
     }
 }
 
@@ -422,5 +422,5 @@ pub fn uses_changes(old: JsValue, new: JsValue) -> Result<JsValue, JsValue> {
         jlens_schema::Uses::from_json(&json)
             .map_err(|e| type_error(&format!("invalid {what}: {e}")))
     };
-    Ok(ser_to_js(&read(&old, "old")?.changes(&read(&new, "new")?)))
+    ser_to_js(&read(&old, "old")?.changes(&read(&new, "new")?))
 }

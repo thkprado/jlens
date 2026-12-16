@@ -9,7 +9,6 @@
 use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -2750,7 +2749,11 @@ pub(crate) fn write_json_string(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                // Not through `write!`, which made a text of U+0000s ten times slower.
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[c as usize >> 4] as char);
+                out.push(HEX[c as usize & 0xf] as char);
             }
             c => out.push(c),
         }
@@ -3110,6 +3113,21 @@ impl std::fmt::Debug for Value<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each control character as `JSON.stringify` writes it, as long as `json_string_len` says.
+    #[test]
+    fn control_characters_are_escaped_as_json_stringify_does() {
+        let text: String = (0u8..0x20).map(char::from).chain(['"', '\\', 'é']).collect();
+        let mut out = String::new();
+        write_json_string(&mut out, &text);
+        let expected = concat!(
+            r#""\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f"#,
+            r#"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c"#,
+            r#"\u001d\u001e\u001f\"\\é""#,
+        );
+        assert_eq!(out, expected);
+        assert_eq!(json_string_len(&text), out.len());
+    }
 
     /// What [`Function::take_held`] must move to the list, for each variant, when the function
     /// holds it alone: what can hold another function, which a drop by recursion would follow

@@ -104,7 +104,6 @@ wasm32: jlens-schema::shape::*  Shapes nest as deep as the values they are infer
 # jlens-wasm
 jlens-wasm::source::<Plan as Drop>::drop  A plan is as deep as the `Read` it is made from: at most `MAX_DEPTH` (100) levels.
 jlens-wasm::audit_options  Converts `CaptureLimits`, a flat object.
-jlens-wasm::convert::ser_to_js  Converts what its callers give it: reads, whose `Read`s nest at most `MAX_DEPTH` (100) levels, and the language service's lists, a few levels deep.
 jlens-wasm::service::LanguageService::complete  Converts a list of completions, each a few levels deep.
 jlens-wasm::service::LanguageService::diagnostics  Converts a list of diagnostics, each a few levels deep.
 jlens-wasm::service::LanguageService::hover  Converts a hover, a few levels deep.

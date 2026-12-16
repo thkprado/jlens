@@ -678,23 +678,38 @@ export const cases = [
       throws(() => expr.evaluate(make(1001)), (e) => equal(e.code, "U1004", `${name}, 1,001 levels`));
       throws(() => expr.evaluate(make(100000)), (e) => equal(e.code, "U1004", `${name}, 100,000 levels`));
     }
+    // Objects at level 1,001 fail whatever the length of their array, which is read in one
+    // call past 16 items (0.40 #27).
+    const x = new j.Expression("x");
+    for (const n of [16, 17, 40]) {
+      let v = Array.from({ length: n }, () => ({ x: 1 }));
+      for (let i = 0; i < 999; i++) v = [v];
+      throws(() => x.evaluate(v, null, { maxDepth: 2000 }), (e) => equal(e.code, "U1004", `${n} objects at 1,001`));
+    }
 
-    // An exception building the result, or wrapping a JSONata function for a host function,
-    // is rethrown, and leaves the expression and the registry of host functions usable.
+    // An exception building the result is rethrown, and leaves the expression and the registry
+    // of host functions usable.
     const setter = new Error("setter");
     const result = new j.Expression("{'boom': 1}");
-    const callback = new j.Expression("$f(function($x) { $x * 2 })");
-    const f = (g) => g(21);
-    for (const [target, key, expr] of [[Object.prototype, "boom", result], [Function.prototype, "arity", callback]]) {
-      Object.defineProperty(target, key, { set() { throw setter; }, configurable: true });
-      try {
-        throws(() => expr.evaluate(null, { f }), (e) => ok(e === setter, `${key}: ${e.message}`));
-      } finally {
-        delete target[key];
-      }
+    Object.defineProperty(Object.prototype, "boom", { set() { throw setter; }, configurable: true });
+    try {
+      throws(() => result.evaluate(), (e) => ok(e === setter, `boom: ${e.message}`));
+    } finally {
+      delete Object.prototype.boom;
     }
     equal(result.evaluate(), { boom: 1 }, "the result again");
-    equal(callback.evaluate(null, { f }), 42, "the callback again");
+    // The `arity` of a JSONata function given to a host function is defined: a setter of it on
+    // `Function.prototype` never sees the function, which ends with its call (0.40 #27).
+    const callback = new j.Expression("$f(function($x) { $x * 2 })");
+    const f = (g) => g(21);
+    let stolen;
+    Object.defineProperty(Function.prototype, "arity", { set() { stolen = this; throw setter; }, configurable: true });
+    try {
+      equal(callback.evaluate(null, { f }), 42, "the callback");
+    } finally {
+      delete Function.prototype.arity;
+    }
+    equal(stolen, undefined, "no setter called");
 
     // A thenable function is U1002; the exception of a `then` getter propagates, read once.
     const thenable = () => 1;
@@ -1592,5 +1607,50 @@ export const cases = [
   ["function catalog", (j) => {
     const sum = j.functions().find((f) => f.name === "sum");
     equal([sum.category, sum.signature, sum.params], ["aggregation", "<a<n>:n>", ["array"]]);
+  }],
+
+  ["the fields of a long array of objects past V8's longest string (0.40 #27)", (j) => {
+    // The text of the fields read passes the longest string at the 14th object: its field and
+    // the next ones are read alone, and no tag is left behind.
+    const s = "x".repeat(40_000_000);
+    const items = Array.from({ length: 20 }, (_, i) => ({ a: s, b: i }));
+    const result = new j.Expression('items.{"len": $length(a), "b": b}').evaluate({ items });
+    equal(result, items.map((_, b) => ({ len: 40_000_000, b })));
+  }],
+
+  // Last: it grows the module's memory to about 3 GiB, which it never gives back, and takes a
+  // second for each failure. A document is converted through JSON.stringify, so its toJSON
+  // cannot be given a value past the longest string.
+  ["a value whose JSON text the engine cannot hold fails without a trap (0.40 #27)", (j) => {
+    // The engine's exception: a RangeError in a browser, an Error in Node.js.
+    const engine = (e) => ok(e instanceof Error && e.name !== "JlensError" && !(e instanceof WebAssembly.RuntimeError), String(e));
+    // 90 MB of U+0000, within the default limits, written six times as long: past V8's
+    // longest string (2^29 - 24 code units). Made by the expression: a binding is converted
+    // through JSON.stringify, which refuses it with a TypeError.
+    const nul = '$join([1..90].$pad("", 1000000, "\\u0000"))';
+    const usable = (expr) => equal(expr.evaluate(null, { n: 1 }), 2, "the expression usable after");
+    // The error's value is left out.
+    const sum = new j.Expression(`$n ? $n + 1 : 1 + ${nul}`);
+    throws(() => sum.evaluate(), (e) => {
+      equal([e.name, e.code], ["JlensError", "T2002"]);
+      ok(!("value" in e), "no value");
+    });
+    const audited = sum.evaluateWithAudit();
+    equal(audited.error.code, "T2002", "audited");
+    ok(!("value" in audited.error), "no value audited");
+    usable(sum);
+    sum.free();
+    // An argument of a host function, and the result of a JSONata function given to one.
+    const arg = new j.Expression(`$n ? $n + 1 : $f(${nul})`);
+    throws(() => arg.evaluate(null, { f: (s) => s.length }), engine);
+    usable(arg);
+    arg.free();
+    const back = new j.Expression(`$n ? $n + 1 : $f(function() { ${nul} })`);
+    let thrown;
+    const f = (g) => { try { g(); } catch (e) { thrown = e; } return "caught"; };
+    equal(back.evaluate(null, { f }), "caught", "the callback throws");
+    engine(thrown);
+    usable(back);
+    back.free();
   }],
 ];

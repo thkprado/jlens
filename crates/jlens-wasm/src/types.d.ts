@@ -89,7 +89,10 @@ export interface JlensError extends Error {
   end?: number;
   /** The token involved, when there is one. */
   token?: string;
-  /** The value involved, when there is one. */
+  /**
+   * The value involved, when there is one, and when the engine can hold its JSON text (a string
+   * of 90 MB of `\u0000` is past V8's longest string).
+   */
   value?: unknown;
 }
 
@@ -840,7 +843,10 @@ export class Expression {
   builtins(): string[];
   /** The processed syntax tree, as plain objects. */
   ast(): AstNode;
-  /** Releases the compiled expression. */
+  /**
+   * Releases the compiled expression. Never while it evaluates (from a host function, a getter
+   * of the input or a `toJSON` it calls): it throws then, and the expression's memory is lost.
+   */
   free(): void;
   [Symbol.dispose](): void;
 }
@@ -869,6 +875,10 @@ export class Document {
    * conversion took. A document holds no text beside them.
    */
   memorySize(): number;
+  /**
+   * Releases the document. Never while an expression evaluates it (from a host function): it
+   * throws then, and the document's memory is lost.
+   */
   free(): void;
   [Symbol.dispose](): void;
 }

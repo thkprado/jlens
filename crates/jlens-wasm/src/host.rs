@@ -43,13 +43,14 @@ export function jlensCallable(inner, arity) {
     if (expired) throw expired;
     return inner(args);
   };
-  callable.arity = arity;
+  // Defined, not assigned: a setter of `arity` on `Function.prototype` would see the function
+  // before the call could end it.
+  Object.defineProperty(callable, "arity", { value: arity, writable: true, enumerable: true, configurable: true });
   return [callable, (error) => { expired = error; }];
 }
 "#)]
 extern "C" {
-    // Caught, as every helper: an exception (a setter of `arity` on `Function.prototype`)
-    // thrown through Rust would skip the evaluation's destructors, leaving the registry and the
+    // Caught, as every helper: an exception thrown through Rust would skip the evaluation's destructors, leaving the registry and the
     // expression borrowed for good.
     #[wasm_bindgen(catch, js_name = jlensCallable)]
     fn callable(inner: &JsValue, arity: u32) -> Result<js_sys::Array, JsValue>;
@@ -184,10 +185,16 @@ fn call(
 ) -> jlens_core::Result<Option<Value>> {
     // The registry is not borrowed during the call: the function may evaluate expressions too.
     let function = FRAMES.with(|frames| frames.borrow()[frame].functions[index].clone());
-    let js_args: js_sys::Array = args
-        .iter()
-        .map(|a| a.as_ref().map_or(JsValue::UNDEFINED, to_js))
-        .collect();
+    // An argument that cannot be converted (a text past the engine's longest string) fails the
+    // call, as an exception of the function would.
+    let js_args = js_sys::Array::new_with_length(args.len() as u32);
+    for (i, arg) in args.iter().enumerate() {
+        let arg = match arg {
+            Some(arg) => to_js(arg).map_err(|e| exception(frame, e))?,
+            None => JsValue::UNDEFINED,
+        };
+        js_args.set(i as u32, arg);
+    }
     // The JSONata functions among the arguments, as JavaScript functions.
     let callables: Vec<(u32, Callable<'_>)> = (0..args.len())
         .filter_map(|i| Some((i as u32, host.function(i)?)))
@@ -256,11 +263,12 @@ fn callback(
     let result = callable.call(&converted);
     drop_all(converted);
     match result {
-        Ok(result) => Ok(result.map_or(JsValue::UNDEFINED, |value| {
+        // A result that cannot be converted throws, which the JavaScript function may catch.
+        Ok(result) => result.map_or(Ok(JsValue::UNDEFINED), |value| {
             let js = to_js(&value);
             drop_json(value);
             js
-        })),
+        }),
         Err(err) => {
             // A JavaScript function's exception, or a level's of the input, as `evaluate`
             // would rethrow it.

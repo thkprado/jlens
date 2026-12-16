@@ -361,7 +361,10 @@ try {
 ```
 
 Evaluation errors carry `value` too, when there is one (for `T2001`, the value that is not a
-number). Invalid arguments, such as bindings that are not an object or malformed JSON for
+number), and when the JavaScript engine can hold it: the package converts it through its JSON
+text, which a string of 90 MB of `\u0000` makes longer than V8's longest string. A result, an
+argument of a host function or the result of a JSONata function given to one that cannot be
+converted so throws the engine's exception (a `RangeError` in a browser). Invalid arguments, such as bindings that are not an object or malformed JSON for
 `evaluateJson`, throw a `TypeError` instead. The [error reference](../language/errors.md) lists
 every code.
 
@@ -484,7 +487,7 @@ a node's source in the editor. The [web editor](#the-web-editor-example) example
 
 ## Tooling
 
-`parseRecover(source)` never throws. It returns the partial syntax tree and every diagnostic:
+`parseRecover(source)` throws no syntax error. It returns the partial syntax tree and every diagnostic:
 
 ```js
 parseRecover("Account.Order[0;].");
@@ -874,7 +877,9 @@ stacks. The [evaluator chapter](../architecture/evaluator.md#guardrails) has the
 
 `Expression`, `Document` and `LanguageService` objects live in WebAssembly memory. The garbage collector
 frees them through `FinalizationRegistry`. Call `free()`, or use `using`, to release them
-promptly in loops.
+promptly in loops. Never free an expression or a document while it evaluates, from a host
+function, a getter of the input or a `toJSON` it calls: `free()` then throws, and the object's
+memory is lost for good, as the object has already let go of it.
 
 A document's `memorySize()` gives the bytes it holds there, as asked of the allocator, which
 rounds them up; it walks the document, in about a quarter of the time its conversion took.
