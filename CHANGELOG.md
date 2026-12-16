@@ -159,6 +159,18 @@ All notable changes are recorded here. The format follows
   1.0 s now; the nodes evaluated at once are bounded at `max_nodes` or 10,000, whichever is
   more, past which a node is not recorded and `truncated` is set. A comparison the audit does
   not record, as inside a predicate at level `decisions`, no longer captures its operands.
+- Java on a stack the JVM does not know of (0.40 #38). Where less than 256 KiB of the thread's
+  stack was left, on a small thread or in an evaluation deep enough to move onto a stack segment
+  of its own, the C API ran a host function, or the reader of a Java input, on such a segment.
+  Where the JVM calls into Java itself, as to link a host function's first call or to load a
+  class, it threw `StackOverflowError` there, which ended the JVM with exit code 1 (Linux,
+  glibc and musl); on Windows, a Java recursion there, or a host function called 600 levels
+  deep on a thread of 1 MiB, was a fatal error. Java now runs only on the thread's own stack:
+  where less than 256 KiB of it is left, a host function fails with `U1001` and a read of a Java
+  input with `U1004`, and the Java guide's *Threads* says how much stack a thread needs. On
+  Windows, a call back from a thread that had not been as deep before ended the JVM with an
+  access violation about once in a few hundred threads, as the JVM wrote 32 KiB below the part of
+  the stack committed: the C API commits it first.
 
 ### Changed
 
@@ -216,6 +228,7 @@ All notable changes are recorded here. The format follows
 | Rust, a field moved out of a `jlens_core::ast::Node` (`let kind = node.kind`) | allowed | taken: `std::mem::replace(&mut node.kind, NodeKind::Placeholder)` |
 | Rust, `jlens_core::audit::FilterAudit` built by a struct literal | `label`, then `tested` | `check_id` between them |
 | Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
+| Java, a host function or a Java input read with less than 256 KiB of the thread's stack left (a thread of 128 KiB; past about 160 to 200 levels of recursion on a thread of 1 MiB) | called on a stack segment, which could end the JVM | `U1001` for the function, `U1004` for the input: use a thread with a larger stack |
 
 The web editor example opens a shared address made before 0.40 with its overrides' keys
 renamed.

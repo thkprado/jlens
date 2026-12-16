@@ -445,3 +445,16 @@ without the argument (`bed83e3`, not kept) was within −1.1% and +1.5%, `filter
 steps with a focus variable. Against 59ed4ed: aligned within −1.4% and +1.5%
 (`filter + aggregate` +0.3%), plain within −5.1% (`recursion`, A's layout: 234 µs aligned, 245 µs
 plain) and +0.0%. Logs are in `~/workspaces/logs/040-30` on the M1.
+
+## #38: Java only on the thread's own stack
+
+Each export notes in a thread-local where the thread's stack ends, and each call back into Java
+checks the stack pointer against it; on Windows it also commits 64 KiB of the stack below, a
+probe of pages already committed after the first call. `cargo xtask java-compare ab` on the M1,
+the spike's document of 1,000 items, five rounds, `575f1c5` (A) against the change (B): over
+Java objects, read one level per call back, `$sum(items.price)` 79.2 against 79.5 µs (+0.3%),
+`items[0].name` 1.21 against 1.19 µs, `items[price > 98].id` 131.4 against 132.5 µs; over
+documents within −2.7% and +2.3%; nothing flagged. The objects' "JSON text" column reads +2.4%
+to +4.4%: it is Jackson's parse (about 450 µs) around the same reads, which the "converted"
+column times within −1.8% and +0.9%, and A's spread there reaches 5.7%. The commit on Windows,
+which the M1 does not build, was not timed. Logs are in `~/workspaces/logs/040-38` on the M1.

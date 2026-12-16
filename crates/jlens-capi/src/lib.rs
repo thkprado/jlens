@@ -84,6 +84,7 @@
 //! others return 0. A panic is a bug in jlens.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 // Evaluation allocates for most of its work, and Windows' system allocator made the spike's
@@ -129,6 +130,7 @@ pub fn guarded<R>(fallback: impl FnOnce(Box<dyn Any + Send>) -> R, f: impl FnOnc
     // dropped; the tables take their locks back from a poisoned mutex, and are never left in
     // the middle of an update.
     catch_unwind(AssertUnwindSafe(|| {
+        note_own_stack();
         documents::sweep_if_freed();
         api::sweep_if_freed();
         f()
@@ -141,14 +143,82 @@ pub fn zero<R: Default>(_payload: Box<dyn Any + Send>) -> R {
     R::default()
 }
 
-/// Stack bytes left free when the host is called back. The JVM needs its guard zones and its
-/// shadow zone below the caller's frame, sized in 4 KiB units rounded up to the page size: about
-/// 96 KiB with 4 KiB pages, 128 KiB with the 16 KiB pages of macOS on ARM, more than the 128 KiB
-/// [`jlens_core::stack::grow`] keeps once the frames up to the call are counted. Then the host's
-/// own code runs there (ADR 0021, the JAR of 0.25 #12).
-const HOST_ROOM: usize = 256 * 1024;
+/// Stack bytes a call back into the host needs left below it. The JVM needs its guard zones and
+/// its shadow zone below the caller's frame, sized in 4 KiB units rounded up to the page size:
+/// about 96 KiB with 4 KiB pages, 128 KiB with the 16 KiB pages of macOS on ARM, more than the
+/// 128 KiB [`jlens_core::stack::grow`] keeps once the frames up to the call are counted. Then the
+/// host's own code runs there (ADR 0021, the JAR of 0.25 #12).
+pub(crate) const HOST_ROOM: usize = 256 * 1024;
 
-/// Calls the host back through `f`, on a new stack segment when less than [`HOST_ROOM`] is left.
-pub(crate) fn upcall<R>(f: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(HOST_ROOM, 4 * 1024 * 1024, f)
+thread_local! {
+    /// This thread's own stack, as the exports found it: the address it ends at, and the
+    /// highest address an export was called from. 0 and 0 before the first export.
+    static OWN_STACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Notes where this thread's own stack ends, from an export: the host calls in on that stack,
+/// as [`upcall`] never runs it anywhere else.
+#[inline]
+fn note_own_stack() {
+    let here = position();
+    let (_, top) = OWN_STACK.get();
+    if here > top {
+        let end = jlens_core::stack::remaining().map_or(usize::MAX, |left| here - left);
+        OWN_STACK.set((end, here));
+    }
+}
+
+/// Calls the host back through `f`, when the caller runs on the thread's own stack with
+/// [`HOST_ROOM`] left below it; `None`, without calling it, otherwise.
+///
+/// The host's code must run on the stack the host knows of. When an evaluation goes deep enough
+/// for [`jlens_core::stack::grow`] to move it onto a segment of its own, or the thread's stack is
+/// small, it ran the host on a segment too, below or above the bounds the JVM registered for the
+/// thread: where the JVM calls into Java (linking the first call of a host function, loading a
+/// class) it threw `StackOverflowError`, which the upcall cannot throw and the JVM ended with, and
+/// a Java recursion ran into the segment's guard page, a fatal error (Linux, Windows; 0.40 #38).
+pub(crate) fn upcall<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let (end, top) = OWN_STACK.get();
+    let here = position();
+    if here > top || here < end.saturating_add(HOST_ROOM) {
+        return None;
+    }
+    #[cfg(windows)]
+    commit_below();
+    Some(f())
+}
+
+/// Stack bytes [`commit_below`] commits.
+#[cfg(windows)]
+const COMMITTED: usize = 64 * 1024;
+
+/// Commits [`COMMITTED`] bytes of the stack below the caller, page by page. Windows commits a
+/// thread's stack as it is touched in order, through a guard page below the part committed; a
+/// write further down is an access violation. Entering Java, the JVM writes once to the last page
+/// of its shadow zone, 32 KiB below the stack pointer, assuming its own frames committed that far
+/// ahead; the library's frames between the last Java frame and the call back commit only as deep
+/// as they went, so a call back made less than 32 KiB above that depth ended the JVM, on a thread
+/// that had not been that deep before (0.40 #38). The frame of an array is probed one page at a
+/// time, which commits it; left uninitialized, it costs no write.
+#[cfg(windows)]
+#[inline(never)]
+fn commit_below() {
+    let pages = std::mem::MaybeUninit::<[u8; COMMITTED]>::uninit();
+    std::hint::black_box(&pages);
+}
+
+/// The message of a call back that [`upcall`] refused, for `what` (such as "to read the input").
+pub(crate) fn no_room(what: &str) -> String {
+    format!(
+        "less than {} KiB of the thread's stack is left {what}: evaluate on a thread with a \
+         larger stack, or nest less deeply",
+        HOST_ROOM / 1024
+    )
+}
+
+/// The address of a local, about the stack pointer.
+#[inline(always)]
+fn position() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
 }

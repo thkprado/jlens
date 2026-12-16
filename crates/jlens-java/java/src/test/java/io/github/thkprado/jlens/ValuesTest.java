@@ -160,24 +160,14 @@ class ValuesTest {
                     return List.of(back);
                 })
                 .build();
-        // A host function's first call links its upcall in the JVM, which takes more stack than
-        // 128 KiB leaves: a StackOverflowError the upcall cannot throw ends the JVM with exit
-        // code 1. Linked here, so the test does not depend on a class that ran before it
-        // (aarch64 musl; 0.40 #38 fixes the cause).
-        try (Expression link = Expression.compile("$echo(1, function($v) { $v })")) {
-            link.evaluate(null, bindings);
-        }
         AtomicReference<Object> outcome = new AtomicReference<>();
         Thread thread = new Thread(null, () -> {
             List<Object> seen = new ArrayList<>();
             try (Expression failing = Expression.compile(deep + " - 1");
-                    Expression json = Expression.compile(deep);
-                    Expression echo = Expression.compile("$count($echo($x, function($v) { $v }))");
-                    bindings) {
+                    Expression json = Expression.compile(deep)) {
                 seen.add(assertThrows(JlensException.class, failing::evaluate).code());
                 seen.add(failing.evaluateWithAudit(null).error().code());
                 seen.add(json.evaluateJson().length());
-                seen.add(echo.evaluate(null, bindings));
                 outcome.set(seen);
             } catch (Throwable e) {
                 outcome.set(e);
@@ -185,6 +175,20 @@ class ValuesTest {
         }, "small stack", 128 << 10);
         thread.start();
         thread.join();
-        assertEquals(List.of("T2001", "T2001", 990 * 6 + 1, 1L), outcome.get());
+        assertEquals(List.of("T2001", "T2001", 990 * 6 + 1), outcome.get());
+        // A call back into Java needs 256 KiB of the thread's stack (0.40 #38): the host function
+        // and its arguments on a thread of 512 KiB.
+        AtomicReference<Object> echoed = new AtomicReference<>();
+        Thread host = new Thread(null, () -> {
+            try (Expression echo = Expression.compile("$count($echo($x, function($v) { $v }))");
+                    bindings) {
+                echoed.set(echo.evaluate(null, bindings));
+            } catch (Throwable e) {
+                echoed.set(e);
+            }
+        }, "small stack", 512 << 10);
+        host.start();
+        host.join();
+        assertEquals(1L, echoed.get());
     }
 }

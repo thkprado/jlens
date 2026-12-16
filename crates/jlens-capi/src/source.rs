@@ -235,7 +235,8 @@ impl Host {
     ) -> Result<bool, String> {
         let address = key.as_ptr().expose_provenance();
         let level =
-            crate::upcall(|| (self.reader)(self.context, op, node, index, address, key.len()));
+            crate::upcall(|| (self.reader)(self.context, op, node, index, address, key.len()))
+                .ok_or_else(|| crate::no_room("to read the input"))?;
         let mut last = self.last.borrow_mut();
         let buffer = match &*last {
             Some((handle, buffer)) if *handle == level => buffer,
@@ -522,7 +523,8 @@ impl Sources<'_> for Host {
         }) {
             return count.ok().map(|count| count as usize);
         }
-        let length = crate::upcall(|| (self.reader)(self.context, LENGTH, index, 0, 0, 0));
+        // Refused, the length is unknown: the level read next is refused with the reason.
+        let length = crate::upcall(|| (self.reader)(self.context, LENGTH, index, 0, 0, 0))?;
         usize::try_from(length).ok().filter(|_| length != u64::MAX)
     }
 

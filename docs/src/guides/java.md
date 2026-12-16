@@ -396,6 +396,25 @@ The evaluation grows its stack as it needs, so threads with a small stack (`-Xss
 platform thread's `stackSize`) work: an evaluation nested too deep stops with `D1011` or
 `U1001`, never with a crash.
 
+Java code, though, runs only on the thread's own stack, the one the JVM knows of: a host
+function, and the reader of a Java input (`evaluate(Object)`), are called only with 256 KiB of
+that stack left below the call. Where less is left, the call is refused: a host function fails
+with `U1001`, a read of the input with `U1004`, and both messages say the stack is short. A
+thread then needs about 256 KiB of stack, plus about 4 KiB for each level that a JSONata
+function recurses before it calls the host:
+
+| Thread's stack | Windows, x86-64 | Linux, x86-64 | macOS, ARM |
+|---|---|---|---|
+| Smallest that calls back | 272 KiB | 256 KiB | 272 KiB |
+| 1 MiB | 160 levels | 200 levels | 200 levels |
+| 2 MiB | 390 levels | 470 levels | 460 levels |
+| 8 MiB | 1,750 levels | 2,100 levels | 2,070 levels |
+
+The levels are those a JSONata function recursed before it called a host function, measured
+with Java 25. Evaluate deeper recursions that call the host on a platform thread with a larger
+stack. An input of JSON text or a `Document` is read without calling back, so only host
+functions need the room then.
+
 ## Host functions
 
 Java functions in the bindings are called from the expression like built-in functions. Each has
@@ -606,6 +625,7 @@ dropped, their recorded descendants going to their parent, and `truncated()` is 
 | Entries of a regular expression's backtrack stack (`maxBacktrackStack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in a value that is read, returned, compared or serialized | 1,000 levels | `U1001` |
+| The thread's own stack left to call a host function, or the reader of a Java input ([Threads](#threads)) | 256 KiB | `U1001`, `U1004` |
 
 The size of the result counts a value each time it appears, as the JSON text does, and also
 limits the arguments passed to a host function. The stack grows as needed, so the depth limit is

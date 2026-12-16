@@ -148,6 +148,24 @@ pub fn floor() -> usize {
     }
 }
 
+/// The stack bytes left below the caller on the stack it runs on, `None` when the limit of the
+/// stack is unknown. On a segment [`grow`] made, that segment's; on WebAssembly, down to address
+/// 0. For a host that calls code which must run on the thread's own stack, such as Java's: read
+/// where the host calls in, it gives the end of that stack.
+#[inline]
+pub fn remaining() -> Option<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(position())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        musl::map_main_stack();
+        stacker::remaining_stack()
+    }
+}
+
 /// Whether the stack is above `floor` (from [`floor`]), so that a step may run without [`grow`].
 #[inline(always)]
 pub fn above(floor: usize) -> bool {

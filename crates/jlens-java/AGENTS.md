@@ -53,9 +53,13 @@ The system property `jlens.library` points the package at a library outside the 
   the C API on the evaluating thread, which finds it in a `ScopedValue`. An upcall must never
   throw: every failure becomes a level the evaluation fails with (`U1004`). A map or list of the
   input that the result holds unchanged comes back as itself (`INPUT` in `Values`).
-- **Every call back into Java goes through `upcall` in `jlens-capi`**, which keeps 256 KiB of
-  stack free for the JVM: with the 16 KiB pages of macOS on ARM, Java needs more below the caller
-  than the core keeps, and a `StackOverflowError` that leaves an upcall aborts the JVM.
+- **Every call back into Java goes through `upcall` in `jlens-capi`**, which runs it only on the
+  thread's own stack with 256 KiB left below it, and refuses it otherwise (0.40 #38): Java on a
+  stack segment the JVM does not know of throws `StackOverflowError` where the VM calls into
+  Java (linking a host function's first call, loading a class), which ends the JVM. With the
+  16 KiB pages of macOS on ARM, Java needs more below the caller than the core keeps. On
+  Windows `upcall` commits 64 KiB of the stack below it first, as the JVM writes 32 KiB below
+  its entry at once.
 - **Documents as variables** (0.35 #7): `evaluate(Document, Map<String, Document>, ...)` writes
   the names and handles as a list (`Document.listed`) at the start of the evaluation's scratch
   buffer, which the C API reads before it replies there, so that the list costs no call; a list

@@ -111,6 +111,70 @@ class ThreadsTest {
         }
     }
 
+    /** Set when {@link FirstLoaded} is initialized. */
+    private static final java.util.concurrent.atomic.AtomicBoolean LOADED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** A class the host function loads, which nothing else loads first. */
+    private static final class FirstLoaded {
+        static final long VALUE;
+
+        static {
+            LOADED.set(true);
+            VALUE = 7;
+        }
+
+        private FirstLoaded() {}
+    }
+
+    /** Evaluates {@code expression} against {@code input} on a thread of {@code stack} bytes. */
+    private static String onThread(long stack, String expression, Object input, Bindings bindings)
+            throws InterruptedException {
+        AtomicReference<String> outcome = new AtomicReference<>();
+        Thread thread = new Thread(null, () -> {
+            try (Expression compiled = Expression.compile(expression)) {
+                outcome.set(String.valueOf(compiled.evaluate(input, bindings)));
+            } catch (JlensException e) {
+                outcome.set(e.code() + (e.getMessage().contains("stack") ? " stack" : ""));
+            } catch (Throwable e) {
+                outcome.set(e.toString());
+            }
+        }, "small stack", stack);
+        thread.start();
+        thread.join();
+        return outcome.get();
+    }
+
+    /**
+     * Java runs only on the stack the JVM knows of (0.40 #38). Where too little of it is left, the
+     * C API ran a host function, or the reader of a Java input, on a stack segment of its own: the
+     * JVM threw {@code StackOverflowError} where it calls into Java itself, such as for a class
+     * loaded for the first time, and ended the process when that was the first call of a host
+     * function; a Java recursion there was a fatal error. Now such calls are refused. And on
+     * Windows, a call back from a fresh thread ended the JVM with an access violation now and
+     * then, as the JVM wrote below the part of the stack committed: the C API commits it first.
+     */
+    @Test
+    void javaNeverRunsOnAStackTheJvmDoesNotKnow() throws Exception {
+        try (Bindings bindings = Bindings.builder()
+                .function("load", "<:n>", args -> FirstLoaded.VALUE)
+                .build()) {
+            assertEquals("U1001 stack", onThread(128 << 10, "$load()", null, bindings));
+            assertFalse(LOADED.get());
+            String deep = "($f := function($n) { $n = 0 ? $load() : 1 + $f($n - 1) }; $f(%d))";
+            // About 4 KiB of stack for each level the function recurses.
+            assertEquals("U1001 stack", onThread(1 << 20, deep.formatted(600), null, bindings));
+            assertFalse(LOADED.get());
+            assertEquals("17", onThread(1 << 20, deep.formatted(10), null, bindings));
+            assertTrue(LOADED.get());
+            // Some of such threads crashed, more once the JIT compiled the calls.
+            for (int i = 0; i < 30; i++) {
+                assertEquals("17", onThread(1 << 20, deep.formatted(10), null, bindings));
+            }
+        }
+        // The reader of a Java input is refused the same way, with U1004: SourceTest.
+    }
+
     /**
      * The package's own JSON and reads, 1,000 levels deep, on a thread of 128 KiB: read and
      * written without recursion, as values are (roadmap 0.37 #4).

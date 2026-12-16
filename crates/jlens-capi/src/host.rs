@@ -239,7 +239,13 @@ fn run(
         crate::upcall(|| function(context, index, id, arguments))
     });
     buffers::free(arguments);
-    let result = read_reply(reply, name);
+    let result = match reply {
+        Some(reply) => read_reply(reply, name),
+        None => Err(Error::new("U1001").with(
+            "message",
+            crate::no_room(&format!("to call the host function ${name}")),
+        )),
+    };
     if !FRAME.is_set() {
         // The outermost host call returned: no failure can come back any more.
         FAILURES.with_borrow_mut(Vec::clear);

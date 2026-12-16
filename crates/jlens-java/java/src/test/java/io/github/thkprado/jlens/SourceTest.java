@@ -345,8 +345,14 @@ class SourceTest {
                     boolean expected;
                     if (expression.equals("$")) {
                         expected = got.equals("the input");
+                    } else if (stack == 128 << 10) {
+                        // Less than the 256 KiB a call back into Java needs is left: the reader
+                        // is never called on a stack the JVM does not know of (0.40 #38). On a
+                        // thread of 256 KiB, Linux leaves that much, Windows does not.
+                        expected = got.equals("U1004") && message.get().contains("stack");
                     } else if (depth > 1_000 && expression.equals("$string($)")) {
-                        expected = got.equals("U1001");
+                        expected = got.equals("U1001")
+                                || stack < 1 << 20 && got.equals("U1004") && message.get().contains("stack");
                     } else {
                         expected = got.equals("a result") || got.matches("[A-Z]\\d{4}");
                     }

@@ -811,7 +811,8 @@ at a time, as the evaluation reaches them, through one upcall per level (`source
   than a result may be fails with `U1001` when it is written; returned as itself, it is not
   written. On threads of 128 KiB to 1 MiB, inputs nested 100,000 levels deep stop with `U1001`
   or give their result, with the upcalls made from the stack segments jlens grows into
-  (`jlens_core::stack`): the JVM runs them there.
+  (`jlens_core::stack`): the JVM runs them there (not safely: see *Java only on the thread's own
+  stack*, 0.40 #38).
 
 Microseconds per evaluation with #4's harness on the maintainer's Windows machine, Java 25.0.4;
 "objects" reads the maps and lists that Jackson's `readValue(json, Object.class)` built, and the
@@ -1550,3 +1551,58 @@ cannot allocate aborts it (*When native memory runs out* in the Java guide).
   call once the document is freed, in Python at its next conversion, and at the thread's end.
 - Evaluations, and allocations other than a document's, are not counted: the limit bounds the
   documents, not the process.
+
+## Amendment: Java only on the thread's own stack (0.40 #38)
+
+### Context
+
+Since the JAR of 0.25 #12, `upcall` ran a call back into Java on a new stack segment of 4 MiB
+when less than 256 KiB was left, and an evaluation that the core's `grow` had moved onto a
+segment called back from there; the reader's section above says the JVM runs them there. It
+does not, safely. HotSpot checks the stack against the bounds it registered for the thread
+where the VM calls into Java (`javaCalls.cpp`): a segment below them throws
+`StackOverflowError` there, which the upcall cannot throw. The JAR workflow met it on Linux
+aarch64 musl (2026-12-16): the process's first host function, on a thread of 128 KiB, ended the
+JVM with exit code 1 and no message, as its first call links its upcall. Probed on x86-64, a host
+function that loads a class ended the JVM the same way on Linux (glibc), on a thread of 128 KiB
+and at 600 levels of recursion on a thread of 1 MiB (about 4 KiB a level, so deeper than the
+core's room). On Windows, where `stacker`'s segments are fibers, the deep case was a fatal
+`EXCEPTION_GUARD_PAGE`, and so was a Java recursion inside a host function on a thread of 128
+KiB, where the JVM's own guard zones do not cover the segment.
+
+Running the call on a thread the JVM knows of, with a stack of its own, would break what runs
+on the evaluating thread: the `ScopedValue` that finds the evaluation's `Host` and `Reader`, and
+a `JsonataFunction`, which works on its thread while its call runs and needs the evaluation's
+values, which are not `Send`. Switching back to the thread's own stack would need `unsafe`, and
+leaves less room than the JVM needs, as the core moves to a segment with 128 KiB left.
+
+### Decision
+
+1. **Java runs only on the thread's own stack, with 256 KiB left below the call.** Every
+   export notes, in a thread-local, the address the thread's own stack ends at
+   (`jlens_core::stack::remaining`, new) and the highest address an export was called from:
+   the host calls in on that stack. `upcall` calls the host only when the stack pointer lies
+   between them with `HOST_ROOM` (256 KiB) above the end, and returns `None` otherwise, without
+   calling it. A host function's call fails with `U1001`, a read of a Java input with `U1004`,
+   each with a message that names the stack and says what to do.
+2. **On Windows, the stack is committed before the call.** Windows commits a thread's stack as
+   it is touched in order, through a guard page; the JVM, entering Java, writes once 32 KiB
+   below the stack pointer, the last page of its shadow zone. jlens's frames between the last
+   Java frame and the call commit only as deep as they went, so the probe of this item found the
+   JVM ended with an access violation (no `hs_err` file, or one in `getstatic`) on about one fresh
+   thread in a few hundred, more after the JIT compiled the calls, on the thread's own stack and
+   before this item too. `upcall` first calls a function whose frame is an uninitialized array of
+   64 KiB, which the compiler's stack probe commits page by page, with no write and no `unsafe`.
+
+### Consequences
+
+- A host function or a Java input needs a thread of 256 KiB (Linux x86-64) to 272 KiB (Windows,
+  macOS on ARM), and about 4 KiB more for each level a JSONata function recurses before it calls
+  the host: about 160 levels on a thread of 1 MiB on Windows, 200 on Linux and on macOS. Deeper
+  recursions that called the host
+  from a segment now fail with `U1001` where they ran, or ended the JVM; the Java guide's
+  *Threads* gives the table.
+- An evaluation that needs no call back is unchanged: the core still grows its stack, and a JSON
+  or `Document` input is read without calling back.
+- The note costs each export one thread-local read and a compare; the refusal's check, each call
+  back a few instructions, and on Windows a probe of 16 pages already committed.
