@@ -181,10 +181,48 @@ fn valid() -> impl Strategy<Value = String> {
             }),
             // Any location, which may reach outside the copy (`D1014`), under a `$clone` the
             // transform does not use (0.36 #18).
-            (inner.clone(), inner.clone(), inner)
+            (inner.clone(), inner.clone(), inner.clone())
                 .prop_map(|(v, l, u)| format!("($clone := {u}; {v} ~> |{l}|{{'p': {u}}}|)")),
+            // Assignments in the frame around a step, a predicate, `^()`, a group and a partial
+            // application, which an item reads after the item before assigned: `$x.{f}` reads
+            // a field of what `$x` held first, then of what the body assigns (0.40 #25).
+            (inner.clone(), list(), field(), inner.clone()).prop_map(|(d, l, f, r)| {
+                format!("($x := {d}; {l}.[$x.{f}, $exists($x := {r})])")
+            }),
+            (inner.clone(), list(), field(), inner.clone()).prop_map(|(d, l, f, r)| {
+                format!("($x := {d}; {l}[$x.{f} or $exists($x := {r})])")
+            }),
+            (inner.clone(), list(), field(), inner.clone()).prop_map(|(d, l, f, r)| {
+                format!("($x := {d}; {l}^($string($x.{f}) & $string($exists($x := {r}))))")
+            }),
+            (inner.clone(), list(), field(), inner.clone()).prop_map(|(d, l, f, r)| {
+                format!("($x := {d}; {l}{{'k': $x.{f}, $string($exists($x := {r})): 1}})")
+            }),
+            (inner.clone(), field(), inner.clone()).prop_map(|(d, f, r)| {
+                format!(
+                    "($x := {d}; (($x.{f}) ? function($v, $w){{ $v }} : function($v, $w){{ 0 }})(?, $exists($x := {r}))(1))"
+                )
+            }),
+            (list(), inner.clone(), field()).prop_map(|(l, q, f)| {
+                format!("{l}.[$count({q}), $exists($count := function($e){{ $e.{f} }})]")
+            }),
+            // `@` and `#` after a step that gives tuples, under `%` (0.40 #25).
+            inner.clone().prop_map(|s| format!("(items.a)@$v.%.{s}")),
+            inner.clone().prop_map(|s| format!("(o.p)#$x.%.[$x, {s}]")),
+            inner.prop_map(|s| format!("(o.p)@$x.q.(%.%.{s}; $)")),
         ]
     })
+}
+
+/// A field name, or two, of [`input`] or of [`variable_x`].
+fn field() -> impl Strategy<Value = String> {
+    prop::sample::select(&["a", "b", "p", "q", "r", "s", "price", "p.r", "o.p", "a.b"][..])
+        .prop_map(str::to_owned)
+}
+
+/// A value of several items, over which a step, a predicate or a group runs more than once.
+fn list() -> impl Strategy<Value = String> {
+    prop::sample::select(&["items", "[1, 2]", "a.b", "$x"][..]).prop_map(str::to_owned)
 }
 
 fn expression() -> impl Strategy<Value = String> {
@@ -577,6 +615,42 @@ proptest! {
             }
             if !timed_out(&members) && !timed_out(&document) {
                 prop_assert_eq!(format!("{members:?}"), format!("{document:?}"));
+            }
+        }
+    }
+
+    /// An evaluation of the input parsed cut by the expression's reads, and of its bindings cut
+    /// by them, gives the result of the whole ones (0.40 #25).
+    #[test]
+    fn an_evaluation_cut_by_its_reads_gives_its_result(source in valid()) {
+        if let Ok(expr) = Expression::compile(&source) {
+            let options = Options::new()
+                .timeout(Duration::from_millis(50))
+                .max_depth(300)
+                .now(0)
+                .seed(1);
+            let input = input();
+            let bindings = bindings();
+            let whole = outcome(expr.evaluate_with(Some(&input), &bindings, &options));
+            let reads = expr.reads_with(&bindings);
+            let document = match reads.input() {
+                Some(read) => Document::parse_cut(&input.to_string(), read).unwrap(),
+                None => Document::undefined(),
+            };
+            let cut_bindings = match reads.binding("x") {
+                _ if reads.every_binding() => bindings.clone(),
+                Some(read) => functions().var("x", read.cut(&variable_x())),
+                None => functions(),
+            };
+            let cut = outcome(expr.evaluate_document(&document, &cut_bindings, &options));
+            if let (Some(whole), Some(cut)) = (whole, cut) {
+                prop_assert_eq!(
+                    whole,
+                    cut,
+                    "{} reads {}",
+                    source,
+                    serde_json::to_string(&reads).unwrap()
+                );
             }
         }
     }

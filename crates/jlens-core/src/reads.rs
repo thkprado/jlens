@@ -72,6 +72,10 @@ pub const MAX_DEPTH: usize = 100;
 /// expressions such as `[a, b].[a, b].[a, b]…` stay linear.
 const MAX_PLACES: usize = 256;
 
+/// The most times a body evaluated for each item is analysed while it changes the variables
+/// around it, before the analysis gives up (0.40 #25).
+const MAX_ROUNDS: usize = 8;
+
 /// What is needed of a value, whatever its type.
 ///
 /// Its JSON form writes `Whole` as `true` and `Fields` as an object.
@@ -423,6 +427,16 @@ enum Body<'n> {
     Transform(&'n TransformDef),
 }
 
+impl Body<'_> {
+    /// The body's address, which tells it from the others.
+    fn key(&self) -> usize {
+        match self {
+            Body::Lambda(def) => std::ptr::from_ref(*def) as usize,
+            Body::Transform(def) => std::ptr::from_ref(*def) as usize,
+        }
+    }
+}
+
 struct Deferred<'n> {
     body: Body<'n>,
     /// The context of the definition.
@@ -447,12 +461,30 @@ struct Analysis<'n> {
     /// The variables some part of the expression binds.
     locals: BTreeSet<&'n str>,
     scopes: Vec<Scope>,
+    /// The function bodies to analyse, in order, each taken out when analysed.
     queue: VecDeque<Deferred<'n>>,
+    /// The bodies in `queue`, by address, with their index there counted from the first ever
+    /// queued: a body queued again, as a repeated run analyses its definition again, joins
+    /// the one waiting.
+    pending: HashMap<usize, usize>,
+    /// How many bodies have been taken out of `queue`.
+    taken: usize,
     /// The scopes that held the definitions of the function bodies being analysed, with the
     /// clock at each definition. A function can be called before a variable of those scopes
     /// assigned after its definition is, and then reads the variable of an outer scope.
     frontier: Vec<(usize, usize)>,
     seq: usize,
+    /// The lowest scope with a variable an assignment changed, since a repeated body's run
+    /// began: `usize::MAX` for none.
+    changed: usize,
+    /// Whether the expression assigns a variable anywhere, and whether each node analysed
+    /// repeatedly does in the frame around it, by address.
+    assigns: bool,
+    binds: HashMap<usize, bool>,
+    /// How many nodes the analysis has met, and how many it may meet before a repeated body
+    /// is no longer analysed again but makes it give up.
+    visits: usize,
+    budget: usize,
     /// The analysis gave up: everything named is read whole.
     everything: bool,
     every_binding: bool,
@@ -631,8 +663,15 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
             vars: HashMap::new(),
         }],
         queue: VecDeque::new(),
+        pending: HashMap::new(),
+        taken: 0,
         frontier: Vec::new(),
         seq: 0,
+        changed: usize::MAX,
+        assigns: false,
+        binds: HashMap::new(),
+        visits: 0,
+        budget: 0,
         everything: false,
         every_binding: false,
         calls: Vec::new(),
@@ -659,6 +698,12 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
         recorder.off = false;
     }
     while let Some(deferred) = analysis.queue.pop_front() {
+        let index = analysis.taken;
+        analysis.taken += 1;
+        let key = deferred.body.key();
+        if analysis.pending.get(&key) == Some(&index) {
+            analysis.pending.remove(&key);
+        }
         analysis.body(deferred);
     }
     analysis
@@ -668,13 +713,16 @@ impl<'n> Analysis<'n> {
     /// Notes the variables the expression binds and the built-ins it names, and gives up on
     /// `$eval`, which can read any variable of the environment where it is called (decision 7).
     fn survey(&mut self, root: &'n Node) {
+        let mut nodes = 0usize;
         root.walk(&mut |node| {
+            nodes += 1;
             match &node.kind {
                 NodeKind::Variable { name } if name == "eval" => {
                     self.everything = true;
                     self.every_binding = true;
                 }
                 NodeKind::Bind { lhs, .. } => {
+                    self.assigns = true;
                     if let NodeKind::Variable { name } = &lhs.kind {
                         self.locals.insert(name.as_str());
                     }
@@ -703,6 +751,8 @@ impl<'n> Analysis<'n> {
                 }
             }
         });
+        // Each node is analysed about once, without repeated bodies; they may make it 16 times.
+        self.budget = nodes.saturating_mul(16).saturating_add(1024);
     }
 
     fn body(&mut self, deferred: Deferred<'n>) {
@@ -915,15 +965,17 @@ impl<'n> Analysis<'n> {
 
     fn assign(&mut self, scope: usize, name: &str, places: Places, seq: usize, sure: bool) {
         let var = self.scopes[scope].vars.remove(name);
-        let var = match var {
+        let (var, changed) = match var {
             Some(mut var) => {
+                let before = (var.places.len(), var.sure);
                 // Sure from this assignment on, when the ones before may not have run.
                 if sure && !var.sure {
                     var.seq = seq;
                     var.sure = true;
                 }
                 self.join(&mut var.places, places);
-                var
+                let changed = (var.places.len(), var.sure) != before;
+                (var, changed)
             }
             None => {
                 let mut var = Var {
@@ -932,9 +984,12 @@ impl<'n> Analysis<'n> {
                     sure,
                 };
                 self.join(&mut var.places, places);
-                var
+                (var, true)
             }
         };
+        if changed {
+            self.changed = self.changed.min(scope);
+        }
         self.scopes[scope].vars.insert(name.to_owned(), var);
     }
 
@@ -969,10 +1024,15 @@ impl<'n> Analysis<'n> {
         (out, found, false)
     }
 
-    /// The built-in a call names, unless a variable of the expression hides it.
-    fn builtin(&self, procedure: &Node, scope: usize) -> Option<&'static Native> {
+    /// The built-in a call names, unless a variable of the expression hides it, or may: one
+    /// the expression binds where the analysis does not see it from here (0.40 #25).
+    fn builtin(&self, procedure: &Node) -> Option<&'static Native> {
         match &procedure.kind {
-            NodeKind::Variable { name } if is_plain(procedure) && !self.lookup(name, scope).1 => {
+            // A variable of the expression, found or not: [`Analysis::variable`] gives up on one
+            // it does not find.
+            NodeKind::Variable { name }
+                if is_plain(procedure) && !self.locals.contains(name.as_str()) =>
+            {
                 functions::native(name)
             }
             _ => None,
@@ -990,6 +1050,7 @@ impl<'n> Analysis<'n> {
             _ => around + 1,
         };
         self.site = node.span;
+        self.visits += 1;
         let value = crate::stack::grow(|| self.node(node, context, scope));
         self.conditional = around;
         self.site = node.span;
@@ -1000,6 +1061,62 @@ impl<'n> Analysis<'n> {
     fn used(&mut self, node: &'n Node, context: &[Place], scope: usize) {
         let value = self.eval(node, context, scope);
         self.use_whole(&value);
+    }
+
+    /// Analyses a body evaluated for each item of a value, which `binds` says assigns a
+    /// variable in the frame around it: an item's run reads what the run of an item before
+    /// assigned, after the read in the source. It is analysed again while a run changes a
+    /// variable of a scope around it, until none changes; past [`MAX_ROUNDS`] runs, or past
+    /// the analysis's budget, the analysis gives up (0.40 #25).
+    fn repeated<T>(&mut self, binds: bool, mut run: impl FnMut(&mut Self) -> T) -> T {
+        if !binds {
+            return run(self);
+        }
+        let floor = self.scopes.len();
+        let around = self.changed;
+        let mut lowest = usize::MAX;
+        let mut rounds = 0;
+        let value = loop {
+            self.changed = usize::MAX;
+            let value = run(self);
+            lowest = lowest.min(self.changed);
+            rounds += 1;
+            if self.changed >= floor {
+                break value;
+            }
+            if rounds == MAX_ROUNDS || self.visits > self.budget {
+                self.everything = true;
+                break value;
+            }
+        };
+        self.changed = around.min(lowest);
+        value
+    }
+
+    /// Whether evaluating a node assigns a variable in the frame it is evaluated in: not in a
+    /// lambda's body or in a block with a frame of its own, whose predicates and group still
+    /// run there. Kept by the node's address, so that nested bodies cost their size once.
+    fn binds(&mut self, node: &Node) -> bool {
+        if !self.assigns {
+            return false;
+        }
+        let key = std::ptr::from_ref(node) as usize;
+        if let Some(&binds) = self.binds.get(&key) {
+            return binds;
+        }
+        let binds = crate::stack::grow(|| {
+            let mut binds = matches!(node.kind, NodeKind::Bind { .. });
+            let mut visit = |child: &Node| binds |= self.binds(child);
+            match node.kind {
+                NodeKind::Lambda(_) | NodeKind::Block { frame: true, .. } => {
+                    node.for_each_attr_child(&mut visit)
+                }
+                _ => node.for_each_child(&mut visit),
+            }
+            binds
+        });
+        self.binds.insert(key, binds);
+        binds
     }
 
     fn node(&mut self, node: &'n Node, context: &[Place], scope: usize) -> Places {
@@ -1116,12 +1233,13 @@ impl<'n> Analysis<'n> {
                 let args = args.iter().map(Arg::Node).collect();
                 self.call(procedure, args, context, scope, tail)
             }
+            // Its arguments are evaluated before its procedure (0.40 #25).
             NodeKind::Partial { procedure, args } => {
-                self.step_variable(procedure, context, scope);
-                self.used(procedure, context, scope);
                 for arg in args {
                     self.used(arg, context, scope);
                 }
+                self.step_variable(procedure, context, scope);
+                self.used(procedure, context, scope);
                 Vec::new()
             }
             NodeKind::Variable { name } => self.variable(name, context, scope),
@@ -1145,7 +1263,7 @@ impl<'n> Analysis<'n> {
                 if [Some(&def.pattern), Some(&def.update), def.delete.as_ref()]
                     .into_iter()
                     .flatten()
-                    .any(binds_in_frame)
+                    .any(|part| self.binds(part))
                 {
                     self.everything = true;
                 }
@@ -1196,49 +1314,9 @@ impl<'n> Analysis<'n> {
         };
         let mut context = context.to_vec();
         for (ii, step) in steps.iter().enumerate() {
-            // A step is evaluated for each item of its context, except a variable that starts
-            // the path, evaluated once.
-            if ii > 0 || !matches!(step.kind, NodeKind::Variable { .. }) {
-                self.need(&context);
-            }
-            let value = match &step.kind {
-                NodeKind::Sort { terms } => {
-                    for term in terms {
-                        self.used(&term.expr, &context, scope);
-                    }
-                    context.clone()
-                }
-                _ => {
-                    self.gives_tuples = step.attrs.tuple;
-                    self.eval(step, &context, scope)
-                }
-            };
-            if let Some(label) = &step.attrs.ancestor_label {
-                let seq = self.next_seq();
-                self.bind(scope, label, context.clone(), seq);
-            }
-            match &step.attrs.focus {
-                Some(focus) => {
-                    // A tuple for each item of the value, whether its variable is used or not.
-                    self.need(&value);
-                    let seq = self.next_seq();
-                    self.bind(scope, focus, value, seq);
-                }
-                None => context = value,
-            }
-            if let Some(index) = &step.attrs.index {
-                let seq = self.next_seq();
-                self.bind(scope, index, Vec::new(), seq);
-            }
-            for stage in &step.attrs.stages {
-                match stage {
-                    Stage::Filter { expr, .. } => self.filter(expr, &context, scope),
-                    Stage::Index { var, .. } => {
-                        let seq = self.next_seq();
-                        self.bind(scope, var, Vec::new(), seq);
-                    }
-                }
-            }
+            // A step and its stages are evaluated for each item of the context.
+            let binds = self.binds(step);
+            context = self.repeated(binds, |this| this.step(step, ii == 0, &context, scope));
         }
         if let Some(group) = &node.attrs.group {
             self.group(&group.pairs, &context, scope);
@@ -1247,23 +1325,89 @@ impl<'n> Analysis<'n> {
         context
     }
 
+    /// A step of a path and its stages, given the places of its context; gives those of the
+    /// context of the next step.
+    fn step(&mut self, step: &'n Node, first: bool, context: &[Place], scope: usize) -> Places {
+        // A step is evaluated for each item of its context, except a variable that starts the
+        // path, evaluated once.
+        if !first || !matches!(step.kind, NodeKind::Variable { .. }) {
+            self.need(context);
+        }
+        let value = match &step.kind {
+            NodeKind::Sort { terms } => {
+                for term in terms {
+                    self.used(&term.expr, context, scope);
+                }
+                context.to_vec()
+            }
+            _ => {
+                self.gives_tuples = step.attrs.tuple;
+                self.eval(step, context, scope)
+            }
+        };
+        // A step that gives tuples binds no focus, index or ancestor of its own: its items
+        // are the context of the next step (0.40 #25). Should it give none, it binds them
+        // and keeps its context; both are kept.
+        let tuples = gives_tuple_stream(step);
+        let mut next = context.to_vec();
+        if let Some(label) = &step.attrs.ancestor_label {
+            let seq = self.next_seq();
+            self.assign(scope, label, next.clone(), seq, !tuples);
+        }
+        match &step.attrs.focus {
+            Some(focus) => {
+                // A tuple for each item of the value, whether its variable is used or not.
+                self.need(&value);
+                let seq = self.next_seq();
+                self.assign(scope, focus, value.clone(), seq, !tuples);
+                if tuples {
+                    self.join(&mut next, value);
+                }
+            }
+            None => next = value,
+        }
+        if let Some(index) = &step.attrs.index {
+            let seq = self.next_seq();
+            self.assign(scope, index, Vec::new(), seq, !tuples);
+        }
+        for stage in &step.attrs.stages {
+            match stage {
+                Stage::Filter { expr, .. } => self.filter(expr, &next, scope),
+                Stage::Index { var, .. } => {
+                    let seq = self.next_seq();
+                    self.bind(scope, var, Vec::new(), seq);
+                }
+            }
+        }
+        next
+    }
+
     /// A predicate, evaluated with each item of `value` as its context. A number selects
     /// items by position.
     fn filter(&mut self, predicate: &'n Node, value: &[Place], scope: usize) {
         self.need(value);
         if !matches!(predicate.kind, NodeKind::Number { .. }) {
-            self.used(predicate, value, scope);
+            let binds = self.binds(predicate);
+            self.repeated(binds, |this| this.used(predicate, value, scope));
         }
     }
 
-    /// An object constructor or a group-by: keys with each item as their context, values with
-    /// each group.
+    /// An object constructor or a group-by: keys with each item as their context, then values
+    /// with each group, every key before any value (0.40 #25).
     fn group(&mut self, pairs: &'n [(Node, Node)], context: &[Place], scope: usize) {
         self.need(context);
-        for (key, value) in pairs {
-            self.used(key, context, scope);
-            self.used(value, context, scope);
-        }
+        let binds = pairs.iter().any(|(key, _)| self.binds(key));
+        self.repeated(binds, |this| {
+            for (key, _) in pairs {
+                this.used(key, context, scope);
+            }
+        });
+        let binds = pairs.iter().any(|(_, value)| self.binds(value));
+        self.repeated(binds, |this| {
+            for (_, value) in pairs {
+                this.used(value, context, scope);
+            }
+        });
     }
 
     fn variable(&mut self, name: &str, context: &[Place], scope: usize) -> Places {
@@ -1274,17 +1418,17 @@ impl<'n> Analysis<'n> {
         if !bound {
             let unbound = if name == "$" {
                 Some(Root::Input)
+            } else if !found && self.locals.contains(name) {
+                // A variable bound somewhere the analysis does not see from here; it may still
+                // be a binding's, as the right side of `$x := $x` is, or a built-in.
+                self.everything = true;
+                self.named.insert(name.to_owned());
+                None
             } else if let Some(native) = functions::native(name) {
                 // A built-in taken as a value may be called with its context.
                 if has_context_param(native) {
                     self.context_functions = true;
                 }
-                None
-            } else if !found && self.locals.contains(name) {
-                // A variable bound somewhere the analysis does not see from here; it may still
-                // be a binding's, as the right side of `$x := $x` is.
-                self.everything = true;
-                self.named.insert(name.to_owned());
                 None
             } else {
                 self.named.insert(name.to_owned());
@@ -1307,6 +1451,27 @@ impl<'n> Analysis<'n> {
         let seq = self.next_seq();
         let mut frontier = self.frontier.clone();
         frontier.push((scope, seq));
+        let key = body.key();
+        // A definition analysed again by a repeated body: its scopes hold at least what they
+        // held the run before, so this body replaces the one waiting, with both contexts.
+        if let Some(&index) = self.pending.get(&key)
+            && let Some(waiting) = index
+                .checked_sub(self.taken)
+                .and_then(|at| self.queue.get_mut(at))
+        {
+            let mut joined = std::mem::take(&mut waiting.context);
+            waiting.scope = scope;
+            waiting.frontier = frontier;
+            self.join(&mut joined, context.to_vec());
+            if let Some(waiting) = index
+                .checked_sub(self.taken)
+                .and_then(|at| self.queue.get_mut(at))
+            {
+                waiting.context = joined;
+            }
+            return;
+        }
+        self.pending.insert(key, self.taken + self.queue.len());
         self.queue.push_back(Deferred {
             body,
             context: context.to_vec(),
@@ -1334,7 +1499,7 @@ impl<'n> Analysis<'n> {
         }
         // `x ~> $f` applies `$f` without a context, or composes it after a function `x`, and
         // the composition, called through a variable, gives `$f` the context of the call.
-        if let Some(native) = self.builtin(rhs, scope) {
+        if let Some(native) = self.builtin(rhs) {
             if has_context_param(native) && may_give_function(lhs) {
                 self.context_functions = true;
             }
@@ -1355,7 +1520,7 @@ impl<'n> Analysis<'n> {
         scope: usize,
         tail: bool,
     ) -> Places {
-        if let Some(native) = self.builtin(procedure, scope) {
+        if let Some(native) = self.builtin(procedure) {
             return self.native(native, args, context, scope, tail);
         }
         self.step_variable(procedure, context, scope);
@@ -1623,6 +1788,23 @@ fn may_give_object(native: &Native) -> bool {
     !matches!(result, Some("s" | "n" | "b" | "a<s>" | "a<n>"))
 }
 
+/// Whether a step gives a stream of tuples, whose items carry their own `@` and variables: a
+/// path that binds `@`, `#` or `%` labels for a path around it, or a block whose last
+/// expression is one.
+fn gives_tuple_stream(step: &Node) -> bool {
+    let mut node = step;
+    while let NodeKind::Block { exprs, .. } = &node.kind {
+        match exprs.last() {
+            Some(last) if node.attrs.tuple => node = last,
+            _ => return false,
+        }
+    }
+    match &node.kind {
+        NodeKind::Path { steps, .. } => node.attrs.tuple && steps.iter().any(|s| s.attrs.tuple),
+        _ => false,
+    }
+}
+
 /// A node evaluated as it is, without predicates, stages or a group.
 fn is_plain(node: &Node) -> bool {
     node.attrs.predicate.is_empty() && node.attrs.stages.is_empty() && node.attrs.group.is_none()
@@ -1691,23 +1873,6 @@ fn may_give_function(node: &Node) -> bool {
             | NodeKind::Template { .. }
             | NodeKind::Object { .. }
     )
-}
-
-/// Whether evaluating a node binds a variable in the frame it is evaluated in: not in a
-/// lambda's body or in a block with a frame of its own, whose predicates and group still run
-/// there.
-fn binds_in_frame(node: &Node) -> bool {
-    crate::stack::grow(|| {
-        let mut binds = matches!(node.kind, NodeKind::Bind { .. });
-        let mut visit = |child: &Node| binds = binds || binds_in_frame(child);
-        match node.kind {
-            NodeKind::Lambda(_) | NodeKind::Block { frame: true, .. } => {
-                node.for_each_attr_child(&mut visit)
-            }
-            _ => node.for_each_child(&mut visit),
-        }
-        binds
-    })
 }
 
 #[cfg(test)]
@@ -2055,6 +2220,43 @@ mod tests {
             reads("($f := function() { $y.c }; $f(); $y := a; $f())"),
             json!({"input": {"a": {"c": true}}, "bindings": {"y": {"c": true}}})
         );
+    }
+
+    #[test]
+    fn a_body_run_for_each_item_reads_what_the_item_before_assigned() {
+        // The second item reads `a.c`, which the first assigned to `$x` (0.40 #25).
+        assert_eq!(
+            reads("($x := b; [1, 2].[$x.c, $exists($x := $$.a)])"),
+            json!({"input": {"a": {"c": true}, "b": {"c": true}}, "bindings": {}})
+        );
+        // Each run moves `a` one variable down the chain: one longer than the runs analysed
+        // makes the analysis give up.
+        let chain = |length: usize| {
+            let first: Vec<String> = (0..=length).map(|i| format!("$v{i} := b;")).collect();
+            let mut assigns: Vec<String> = (0..length)
+                .map(|i| format!("$exists($v{i} := $v{})", i + 1))
+                .collect();
+            assigns.push(format!("$exists($v{length} := $$.a)"));
+            format!(
+                "({} [1, 2].[$v0.c, {}])",
+                first.join(" "),
+                assigns.join(", ")
+            )
+        };
+        assert_eq!(
+            reads(&chain(MAX_ROUNDS - 2))["input"],
+            json!({"a": {"c": true}, "b": {"c": true}})
+        );
+        assert_eq!(reads(&chain(MAX_ROUNDS))["input"], json!(true));
+        // Nested bodies cost their runs, not their runs' product: the budget stops them.
+        let mut nested = String::from("$exists($x := $$.a)");
+        for _ in 0..200 {
+            nested = format!("[1, 2].[$x.c, {nested}]");
+        }
+        let started = std::time::Instant::now();
+        let nested = format!("($x := b; {nested})");
+        assert_eq!(reads(&nested)["input"], json!(true));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

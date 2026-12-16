@@ -110,6 +110,14 @@ All notable changes are recorded here. The format follows
   (`$v.x`) gives no warning, as before.
 - `evaluateWithAudit` in Java names in its Javadoc the `JlensException` with `U1001` it throws
   for an input nested more than 1,000 levels deep, refused before the evaluation (0.40 #10).
+- `reads` left out fields and bindings the evaluation reads where it does not run in the order
+  of the source, so that `jlens eval`, `Document::parse_cut` and `evaluate_document` with the
+  bindings cut gave a wrong result with no error (0.40 #25): an assignment in a step, a
+  predicate, `^()` or a group (`[1, 2].[$x.c, $count($x := $$.a)]`), which the next item reads;
+  a group's keys, all evaluated before its values; a partial application's arguments, evaluated
+  before its function; and `@` or `#` on a step that gives tuples to a `%` after it
+  (`(a.b)@$v.c.%`), which binds no variable. A variable named after a built-in, read where the
+  analysis has not seen it bound, now reads everything, as other variables do there.
 
 ### Changed
 

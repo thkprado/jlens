@@ -329,6 +329,118 @@ fn reads_follow_what_jsonata_js_reads_fourth_pass() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The cases of the review of `ab70df7` (0.40 #25): each gives jsonata-js 2.3.3's result on its
+/// input and bindings whole, and cut by its reads.
+#[test]
+fn what_reads_missed_in_the_review_of_ab70df7() {
+    let cases = [
+        // A step that gives tuples binds no focus, index or ancestor: its `@` is the context.
+        (
+            "(a.b)@$v.c.(%.%.x; $)",
+            r#"{"a": {"b": {"c": "SECRET"}, "x": 1}}"#,
+            "{}",
+            r#""SECRET""#,
+        ),
+        (
+            "(a.b)@$v.%.$v.secret",
+            r#"{"a": {"b": 1}}"#,
+            r#"{"v": {"secret": 99}}"#,
+            "99",
+        ),
+        (
+            "(a.b)#$i.%.$i.secret",
+            r#"{"a": {"b": 1}}"#,
+            r#"{"i": {"secret": 99}}"#,
+            "99",
+        ),
+        // A variable assigned for one item is read by the next: a step, a built-in's name, a
+        // predicate, `^()`.
+        (
+            r#"($x := {"secret": 0}; [1, 2].[$x.secret, $count($x := $$.a)])"#,
+            r#"{"a": {"secret": 42}}"#,
+            "{}",
+            "[[0, 1], [42, 1]]",
+        ),
+        (
+            r#"($x := {"secret": 0}; [1, 2].[$x.secret, $count($x := $y)])"#,
+            "{}",
+            r#"{"y": {"secret": 42}}"#,
+            "[[0, 1], [42, 1]]",
+        ),
+        (
+            "[1, 2].[$count($$.a), $exists($count := function($x) { $x.secret })]",
+            r#"{"a": {"secret": 42}}"#,
+            "{}",
+            "[[1, true], [42, true]]",
+        ),
+        (
+            r#"($x := {"secret": false}; [1, 2][$x.secret ? true : $count($x := $$.a) = 99])"#,
+            r#"{"a": {"secret": true}}"#,
+            "{}",
+            "2",
+        ),
+        (
+            r#"($x := {"secret": 0}; [1, 2]^($x.secret + $count($x := $$.a)))"#,
+            r#"{"a": {"secret": -10}}"#,
+            "{}",
+            "[2, 1]",
+        ),
+        // A group evaluates all its keys before its values.
+        (
+            r#"($x := {"ok": false}; items{"k1": $x.ok, $count($x := $$.a) ? "k2" : "k3": 1})"#,
+            r#"{"items": [1, 2], "a": {"ok": true}}"#,
+            "{}",
+            r#"{"k1": true, "k2": 1}"#,
+        ),
+        (
+            r#"($x := {"ok": false}; {"k1": $x.ok, $count($x := $y) ? "k2" : "k3": 1})"#,
+            "{}",
+            r#"{"y": {"ok": true}}"#,
+            r#"{"k1": true, "k2": 1}"#,
+        ),
+        // A partial application evaluates its arguments before its procedure.
+        (
+            r#"($x := {"ok": false}; (($x.ok ? function($v, $w) { $v } : function($v, $w) { 0 })(?, $count($x := a)))(1))"#,
+            r#"{"a": {"ok": true}}"#,
+            "{}",
+            "1",
+        ),
+        // A local named as a built-in is not the built-in.
+        (
+            "(($sum.ok ? function($x, $w) { $x } : function($x, $w) { 0 })(?, $count($sum := a)))(1)",
+            r#"{"a": {"ok": true}}"#,
+            "{}",
+            "1",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (source, input, values, expected) in cases {
+        let expr = Expression::compile(source).unwrap();
+        let input: Value = serde_json::from_str(input).unwrap();
+        let values: Map<String, Value> = serde_json::from_str(values).unwrap();
+        let expected: Value = serde_json::from_str(expected).unwrap();
+        let whole = expr
+            .evaluate_with(Some(&input), &bindings(&values, None), &Options::default())
+            .unwrap();
+        assert_eq!(whole, Some(expected), "{source}");
+        let reads = expr.reads();
+        let cut = match reads.input() {
+            Some(read) => Document::parse_cut(&input.to_string(), read).unwrap(),
+            None => Document::undefined(),
+        };
+        let cut = expr
+            .evaluate_document(&cut, &bindings(&values, Some(&reads)), &Options::default())
+            .unwrap();
+        if cut != whole {
+            failures.push(format!(
+                "{source}: {whole:?} whole, {cut:?} cut by {}",
+                serde_json::to_string(&reads).unwrap()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `T1007` names a binding, which the reads keep (it gave `T1008` once bindings were cut).
 #[test]
 fn a_partial_application_of_no_function_names_its_binding_when_cut() {

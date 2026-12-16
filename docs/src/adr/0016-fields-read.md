@@ -405,3 +405,40 @@ input of a `Reads` of its own (roadmap 0.40 #22). Each package now unites `Read`
 `jlens_union_read` in the C API, `Read.union` in Java, `union_read` in Python and `unionRead` in
 WebAssembly, each taking a list of `Read`s. The union of none is `{}`, the value with none of its
 fields, which unites with any `Read` to that `Read`; `Read` has no form for reading nothing.
+
+## Amendment: the order the evaluation runs in (0.40 #25)
+
+Decision 3 walks the tree once, in the order of the source. The evaluation does not always run
+in that order, and the review of `ab70df7` found four places where `reads` then left out what
+it read, so that `Document::parse_cut` and `evaluate_document`, as `jlens eval` runs them, gave
+a wrong result with no error (roadmap 0.40 #25):
+
+- **A body run for each item.** A step, a predicate, a sort's keys and a group's keys and values
+  run once for each item, or each group. An assignment among them that is not in a block or a
+  lambda of its own (`$count($x := $$.a)`) runs in the frame around them, and the next item reads
+  it before its own assignment: `[1, 2].[$x.c, $count($x := $$.a)]` reads `a.c`. Such a body is
+  analysed again while a run changes a variable of a scope around it, so that each read sees
+  every value an item before could assign; the places only grow, so the runs end. A chain of
+  assignments moves a value one variable per run: past eight runs, or once the analysis has met
+  16 times the expression's nodes, it gives up on the input and the bindings named, as `$eval`
+  does without the flag. A function defined in such a body and analysed again is analysed once,
+  with the contexts of both definitions.
+- **A group's keys before its values.** The evaluation computes every key, for every item,
+  before any value: a key's assignment is seen by every value.
+- **A partial application's arguments before its function.** `f(?, $count($x := a))` evaluates
+  its arguments, then `f`, which sees `$x`.
+- **A step that gives tuples.** `(a.b)@$v` before a `%` makes its block give the tuples of
+  `a.b`: their `@` is the next step's context, and the evaluation binds neither `$v`, nor an
+  index nor an ancestor. The analysis takes the step's value as a context too, and binds those
+  variables as maybe bound, so that a read of `$v` also reads a binding `v`; it does so even if
+  the block should give no tuples, which costs a field or a binding read in that case only.
+
+A variable of the expression named after a built-in, met where the analysis has not seen it
+bound, was taken for the built-in. It now makes the analysis give up, as any variable bound
+where the analysis does not see it does (decision 3): a lambda's parameter named `$string`
+makes a call of `$string` elsewhere read everything. A binding named after a built-in still
+reads as the built-in (decision 5).
+
+A property test checks the whole: each expression generated, its generator writing these
+forms, gives the same result on the input parsed cut by its reads and its bindings cut, as on
+the whole ones.
