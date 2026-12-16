@@ -763,7 +763,8 @@ public final class Expression implements AutoCloseable {
             Options options, int format, Function<byte[], T> decode) {
         long expression = live();
         long document = input == null ? 0 : input.live();
-        byte[] list = Document.listed(documents);
+        Document.Listed listed = Document.listed(documents);
+        byte[] list = listed.bytes();
         long bound = bindings.live();
         try {
             return run(bindings,
@@ -773,8 +774,8 @@ public final class Expression implements AutoCloseable {
         } finally {
             Reference.reachabilityFence(this);
             Reference.reachabilityFence(input);
-            // The map keeps its documents.
-            Reference.reachabilityFence(documents);
+            // The documents themselves: the map may lose them while the evaluation runs.
+            Reference.reachabilityFence(listed);
             Reference.reachabilityFence(bindings);
         }
     }

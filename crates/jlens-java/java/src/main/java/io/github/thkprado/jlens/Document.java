@@ -154,31 +154,42 @@ public final class Document implements AutoCloseable {
     }
 
     /**
+     * The documents an evaluation binds to variables: the list the C API reads, and the
+     * documents it names, which the caller keeps reachable until the evaluation returns, since
+     * the map may lose them meanwhile (0.40 #31).
+     */
+    record Listed(byte[] bytes, Document[] documents) {}
+
+    /**
      * The list of the documents an evaluation binds to variables, as the C API reads it ({@code
      * documents.rs} in {@code jlens-capi}): their number, then the handle of each and its name,
-     * without the leading {@code $}, in UTF-8.
+     * without the leading {@code $}, in UTF-8; and the documents it names.
      *
      * @throws IllegalStateException when a document was closed
      * @throws NullPointerException when a name or a document is {@code null}
      */
-    static byte[] listed(Map<String, Document> documents) {
+    static Listed listed(Map<String, Document> documents) {
         byte[] list = new byte[64];
+        Document[] named = new Document[documents.size()];
         int at = 4;
         int count = 0;
         for (Map.Entry<String, Document> entry : documents.entrySet()) {
             String key = entry.getKey();
             byte[] name = Native.utf8(key.startsWith("$") ? key.substring(1) : key);
-            long handle = entry.getValue().live();
+            Document document = entry.getValue();
+            long handle = document.live();
             int end = at + 12 + name.length;
             if (end > list.length) list = Arrays.copyOf(list, Math.max(end, list.length * 2));
             I64.set(list, at, handle);
             I32.set(list, at + 8, name.length);
             System.arraycopy(name, 0, list, at + 12, name.length);
+            if (count == named.length) named = Arrays.copyOf(named, count * 2 + 1);
+            named[count] = document;
             at = end;
             count++;
         }
         I32.set(list, 0, count);
-        return Arrays.copyOf(list, at);
+        return new Listed(Arrays.copyOf(list, at), named);
     }
 
     /**
@@ -192,13 +203,13 @@ public final class Document implements AutoCloseable {
      *
      * @return the bytes the document holds
      * @throws IllegalStateException when the document was closed
+     * @throws JlensException when this thread's conversion would pass the documents' memory
+     *     limit ({@code U1001}), as an evaluation would; the next call converts it again
      */
     public long memorySize() {
         long document = live();
         try {
-            long bytes = Native.documentMemory(document);
-            if (bytes == 0) throw new IllegalStateException("jlens: the document was closed");
-            return bytes;
+            return Native.documentMemory(document);
         } finally {
             Reference.reachabilityFence(this);
         }

@@ -234,13 +234,19 @@ final class Native {
         }
     }
 
-    /** The bytes a document holds in native memory: 0 for an unknown or freed handle. */
+    /**
+     * The bytes a document holds in native memory. A closed document throws an {@link
+     * IllegalStateException}, and this thread's conversion past the documents' memory limit a
+     * {@link JlensException} ({@code U1001}).
+     */
     static long documentMemory(long document) {
+        long reply;
         try {
-            return (long) DOCUMENT_MEMORY.invokeExact(document);
+            reply = (long) DOCUMENT_MEMORY.invokeExact(document);
         } catch (Throwable e) {
             throw failed(e);
         }
+        return Long.parseLong(json(reply));
     }
 
     /** Sets the limit of the documents' native memory, in bytes; 0 removes it. */

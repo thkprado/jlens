@@ -45,6 +45,13 @@ def deep_list(levels):
     return value
 
 
+def deep_dict(levels):
+    value = {}
+    for _ in range(levels):
+        value = {"a": value}
+    return value
+
+
 def test_version():
     assert isinstance(jlens.__version__, str)
     assert jlens.__version__.count(".") == 2
@@ -336,6 +343,28 @@ def test_deep_values_fail_cleanly():
     raises("U1004", bottom.evaluate, deep_list(1001))
     error = raises("U1004", bottom.evaluate, deep_list(100_000))
     assert "1000 levels" in str(error)
+    # A field looked up, or a length, past 1,000 levels fails as the level read whole does,
+    # a missing field included (0.40 #31).
+    field = Expression("($f := function($v) { $exists($v.a) ? $f($v.a) : $v.missing }; $f($))")
+    keys = Expression("($f := function($v) { $exists($v.a) ? $f($v.a) : $keys($v) }; $f($))")
+    count = Expression("($f := function($v) { $type($v[0]) = 'array' ? $f($v[0]) : $count($v) }; $f($))")
+    whole = Expression("($f := function($v) { $type($v[0]) = 'array' ? $f($v[0]) : $string($v) }; $f($))")
+
+    def fails(expression, value):
+        try:
+            expression.evaluate(value)
+        except JlensError as e:
+            assert e.code == "U1004"
+            return True
+        return False
+
+    for levels in [998, 999, 1000, 1001, 1002]:
+        deep = deep_dict(levels)
+        assert fails(field, deep) == fails(keys, deep), levels
+        deep = deep_list(levels)
+        assert fails(count, deep) == fails(whole, deep), levels
+    assert fails(field, deep_dict(1001)) and fails(count, deep_list(1001))
+    assert not fails(field, deep_dict(998)) and not fails(count, deep_list(998))
     # Closures chained by a tail-recursive function are dropped without recursion, and the
     # audit of a deep recursion nests at most 250 levels (0.38 #14).
     closures = "$f := function($n, $g) { $n = 0 ? $g : $f($n - 1, function() { $g() }) }"
@@ -1492,6 +1521,17 @@ del value, first
 # This thread drops the conversions of the documents gone at its next conversion.
 empty = jlens.Document.from_json("[]")
 assert jlens.documents_memory_held() == empty.memory_size()
+
+# A new document is charged after this thread drops its conversions of the documents gone, so
+# that a thread with no document alive is not refused for them (0.40 #31).
+held = jlens.Document.from_json(text)
+conversion = held.memory_size() - len(text)
+del held, empty
+jlens.set_documents_memory_limit(conversion + 1000)
+padded = jlens.Document.from_json(" " * conversion + "[]")
+assert padded.memory_size() <= conversion + 1000
+del padded
+jlens.set_documents_memory_limit(None)
 """
 
 
@@ -1499,3 +1539,22 @@ def test_documents_count_against_one_limit():
     # The limit is the process's: in a new interpreter, where no other test holds documents.
     run = subprocess.run([sys.executable, "-c", DOCUMENTS_MEMORY_LIMIT], capture_output=True)
     assert run.returncode == 0, run.stderr.decode(errors="replace")
+
+
+def test_the_stubs_all_names_every_public_name():
+    # `_jlens.pyi` declares the native module; its `__all__` lists each public name (0.40 #31).
+    import ast
+
+    stub = pathlib.Path(jlens.__file__).with_name("_jlens.pyi")
+    tree = ast.parse(stub.read_text(encoding="utf-8"))
+    declared, listed = set(), None
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            declared.add(node.name)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            declared.add(node.target.id)
+        elif isinstance(node, ast.Assign) and node.targets[0].id == "__all__":
+            listed = set(ast.literal_eval(node.value))
+    public = {name for name in declared if not name.startswith("_") or name == "__version__"}
+    assert listed == public
+    assert all(hasattr(jlens._jlens, name) for name in listed)

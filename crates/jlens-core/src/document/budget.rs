@@ -174,14 +174,18 @@ impl Counting {
         }
     }
 
-    /// Counts `bytes` about to be allocated; `false` when they would pass the limit, and from
-    /// then on.
+    /// Counts `bytes` about to be allocated; `false` when they would pass the limit, or the
+    /// count `usize`, and from then on.
     #[inline]
     pub(crate) fn count(&mut self, bytes: usize) -> bool {
         if self.refused {
             return false;
         }
-        self.used += bytes;
+        let Some(used) = self.used.checked_add(bytes) else {
+            self.refused = true;
+            return false;
+        };
+        self.used = used;
         if self.used <= self.taken {
             return true;
         }

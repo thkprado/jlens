@@ -1,6 +1,7 @@
 package io.github.thkprado.jlens;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -103,6 +104,31 @@ class DocumentTest {
             assertTrue(memory.peak() >= memory.current(), "peak " + memory.peak());
         }
         assertThrows(IllegalStateException.class, closed::memorySize);
+    }
+
+    @Test
+    void memorySizeThrowsWhenItsConversionPassesTheLimit() throws Exception {
+        try (Document document = Document.fromJson(TEXT)) {
+            // No room for another thread's conversion (0.40 #31): the limit is the process's,
+            // and set back for the other tests.
+            Document.setMemoryLimit(Document.memoryHeld() + 1);
+            try {
+                Object[] thrown = new Object[1];
+                Thread other = Thread.ofPlatform().start(() -> {
+                    try {
+                        thrown[0] = document.memorySize();
+                    } catch (RuntimeException e) {
+                        thrown[0] = e;
+                    }
+                });
+                other.join();
+                JlensException error = assertInstanceOf(JlensException.class, thrown[0]);
+                assertEquals("U1001", error.code());
+            } finally {
+                Document.setMemoryLimit(0);
+            }
+            assertTrue(document.memorySize() > TEXT.length());
+        }
     }
 
     @Test

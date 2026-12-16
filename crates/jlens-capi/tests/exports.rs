@@ -104,6 +104,13 @@ fn json(reply: Reply) -> Value {
     }
 }
 
+/// The bytes document `document` holds, as `jlens_document_memory` replies them.
+fn memory(document: u64) -> usize {
+    json(reply(jlens_document_memory(document)))
+        .as_u64()
+        .expect("a number") as usize
+}
+
 fn code(reply: &Reply) -> &str {
     match reply {
         Reply::Error(error) => error["code"].as_str().unwrap(),
@@ -671,11 +678,11 @@ fn threads_share_the_documents_of_variables() {
 fn a_document_holds_its_text_and_a_conversion_per_thread() {
     let text = r#"{"items": [{"price": 2, "name": "pen"}, {"price": 3, "name": "book"}]}"#;
     let whole = document(text, None);
-    let held = jlens_document_memory(whole) as usize;
+    let held = memory(whole);
     let conversion = held - text.len();
     assert!(conversion > text.len(), "{held}");
     let cut = document(text, Some(r#"{"items": {"price": true}}"#));
-    let cut_held = jlens_document_memory(cut) as usize;
+    let cut_held = memory(cut);
     assert!(cut_held - text.len() < conversion, "{cut_held} {held}");
     // Another thread that evaluates it keeps a conversion while it lives.
     let expression = compile("$sum(items.price)");
@@ -690,15 +697,15 @@ fn a_document_holds_its_text_and_a_conversion_per_thread() {
         wait.recv().unwrap();
     });
     evaluated.1.recv().unwrap();
-    assert_eq!(jlens_document_memory(whole) as usize, held + conversion);
+    assert_eq!(memory(whole), held + conversion);
     finish.0.send(()).unwrap();
     other.join().unwrap();
-    assert_eq!(jlens_document_memory(whole) as usize, held);
+    assert_eq!(memory(whole), held);
     // A thread that asks converts it, as an evaluation would.
-    let asked = std::thread::spawn(move || jlens_document_memory(whole) as usize);
+    let asked = std::thread::spawn(move || memory(whole));
     assert_eq!(asked.join().unwrap(), held + conversion);
     assert_eq!(jlens_document_free(whole), 1);
-    assert_eq!(jlens_document_memory(whole), 0);
+    assert_eq!(code(&reply(jlens_document_memory(whole))), "U2002");
     assert_eq!(jlens_document_free(cut), 1);
     assert_eq!(jlens_expression_free(expression), 1);
 }
@@ -711,7 +718,7 @@ fn the_allocators_memory_holds_a_live_document() {
     }
     text.push_str("{}]");
     let made = document(&text, None);
-    let held = jlens_document_memory(made);
+    let held = memory(made) as u64;
     let current = jlens_native_memory();
     assert!(current >= held, "{current} {held}");
     assert!(jlens_native_memory_peak() >= current);

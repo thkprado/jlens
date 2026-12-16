@@ -7,11 +7,18 @@
 //! where mimalloc commits as it goes, its count is read by `mi_stats_get` (0.40 #23), since
 //! `mi_process_info` gives the operating system's commit of the whole process there.
 
-use jlens_capi::REPLY_HANDLE;
 use jlens_capi::buffers;
 use jlens_capi::exports::*;
+use jlens_capi::{REPLY_HANDLE, REPLY_JSON};
 
 const MIB: u64 = 1024 * 1024;
+
+/// The bytes document `document` holds, as `jlens_document_memory` replies them.
+fn memory(document: u64) -> u64 {
+    let reply = buffers::take(jlens_document_memory(document)).expect("a reply");
+    assert_eq!(reply[0], REPLY_JSON, "{reply:?}");
+    std::str::from_utf8(&reply[1..]).unwrap().parse().unwrap()
+}
 
 #[test]
 fn a_small_document_holds_far_less_than_an_arena() {
@@ -25,7 +32,7 @@ fn a_small_document_holds_far_less_than_an_arena() {
     assert_eq!(jlens_buffer_free(buffer), 1);
     assert_eq!(reply[0], REPLY_HANDLE, "{reply:?}");
     let document = u64::from_le_bytes(reply[1..].try_into().unwrap());
-    let held = jlens_document_memory(document);
+    let held = memory(document);
     let current = jlens_native_memory();
     assert!(current >= held, "{current} {held}");
     // mimalloc's own arena was 1 GiB; jlens's is 64 MiB.

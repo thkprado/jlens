@@ -63,8 +63,9 @@ The system property `jlens.library` points the package at a library outside the 
 - **Documents as variables** (0.35 #7): `evaluate(Document, Map<String, Document>, ...)` writes
   the names and handles as a list (`Document.listed`) at the start of the evaluation's scratch
   buffer, which the C API reads before it replies there, so that the list costs no call; a list
-  larger than the scratch goes in a buffer of its own. The map is kept reachable until the call
-  returns, and with it its documents.
+  larger than the scratch goes in a buffer of its own. The documents listed are kept reachable
+  until the call returns (`Document.Listed`), not the map, which may lose them meanwhile
+  (0.40 #31).
 - **Host functions** (0.25 #7) are run by `Host`, called back on the evaluating thread, which
   finds the evaluation's `Host` in a `ScopedValue` and the function by its `Bindings`' context;
   the `Host` keeps the functions from the evaluation's start, so that closing the bindings during

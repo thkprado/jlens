@@ -171,15 +171,16 @@ pub(crate) fn converted(handle: u64) -> Result<Rc<Document>, NotNamed> {
 
 /// The bytes the document of `handle` holds in memory: its text, and a conversion for each
 /// thread that keeps one, this one included, which converts it if it has not. A conversion's
-/// size is what it counted as it was made. `None` for a handle that names no live document.
-pub(crate) fn memory(handle: u64) -> Option<usize> {
-    let document = converted(handle).ok()?;
-    let text = DOCUMENTS.get(handle)?;
+/// size is what it counted as it was made. The error of this thread's conversion, refused by
+/// the documents' memory limit, or of a handle that names no live document.
+pub(crate) fn memory(handle: u64) -> Result<usize, NotNamed> {
+    let document = converted(handle)?;
+    let text = DOCUMENTS.get(handle).ok_or(NotNamed::Unknown(handle))?;
     let size = *text
         .size
         .get_or_init(|| document.charged().unwrap_or_else(|| document.memory_size()));
     let threads = text.threads.load(Ordering::Relaxed);
-    Some(text.text.capacity() + size * threads)
+    Ok(text.text.capacity() + size * threads)
 }
 
 /// The documents an evaluation binds to variables: their names, one after another, and this

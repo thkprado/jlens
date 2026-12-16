@@ -293,10 +293,20 @@ pub fn document_free(document: u64) -> u32 {
     u32::from(live)
 }
 
-/// The bytes a document holds in native memory, as `documents::memory` counts them: 0 for an
-/// unknown or freed handle.
+/// Replies with the bytes a document holds in native memory, as `documents::memory` counts
+/// them, as a JSON number; or with the error of an unknown or freed handle (`U2002`), or of
+/// this thread's conversion refused by the documents' memory limit (`U1001`), as an evaluation
+/// would (0.40 #31).
 pub fn document_memory(document: u64) -> u64 {
-    documents::memory(document).map_or(0, |bytes| bytes as u64)
+    reply(
+        documents::memory(document)
+            .map(|bytes| {
+                let mut reply = vec![REPLY_JSON];
+                reply.extend_from_slice(bytes.to_string().as_bytes());
+                reply
+            })
+            .map_err(not_named),
+    )
 }
 
 /// How an evaluation gives its result.

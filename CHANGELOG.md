@@ -26,7 +26,11 @@ All notable changes are recorded here. The format follows
   Python and `jlens_documents_limit` in the C API. Each document's text, and each thread's
   conversion of it, are counted against it before they allocate, and a document or a
   conversion that would pass it fails with `U1001` on the thread that asked, holding nothing,
-  where the process would have ended; the other documents and evaluations go on.
+  where the process would have ended; the other documents and evaluations go on. Asking what a
+  document holds on a thread that has not converted it converts it, and fails the same way:
+  `memorySize()` in Java throws `U1001`, and `jlens_document_memory` replies with the error, or
+  with the bytes as a JSON number (0.40 #31). In Python, a thread drops its conversions of the
+  documents gone before a new document is counted, so that they do not refuse it.
   `Document.memoryHeld()`, `jlens.documents_memory_held()` and `jlens_documents_held` give what
   the documents hold against it. No limit until one is set. In Rust, `MemoryBudget`, shared by
   threads, `Document::parse_within` and `Document::new_within`, which count a conversion against
@@ -171,6 +175,12 @@ All notable changes are recorded here. The format follows
   Windows, a call back from a thread that had not been as deep before ended the JVM with an
   access violation about once in a few hundred threads, as the JVM wrote 32 KiB below the part of
   the stack committed: the C API commits it first.
+- Python's input read one level at a time (0.40 #31): past 1,000 levels, a field looked up in a
+  `dict` that lacks it was undefined, and a `list`'s length was told, where reading the level
+  whole fails with `U1004`; both fail now. In Java, an evaluation keeps the documents it binds
+  to variables reachable until it returns, not only their map; and the reader of a Java input
+  catches every error, finding its reader included, and after failing to make a buffer for a
+  level, asks for the size its failure needs, not again for the one that failed.
 
 ### Changed
 

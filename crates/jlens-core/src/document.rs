@@ -140,6 +140,14 @@ impl Document {
         };
         let counting = keys.take_counting();
         match (parsed, counting) {
+            // A root object whose index passed the limit once it was read: freed before the
+            // budget is given back, as `new_within` does.
+            (Ok(value), Some(counting)) if counting.refused() => {
+                drop(value);
+                Err(ParseError::Limit(
+                    counting.finish().err().unwrap_or_else(|| budget.refusal()),
+                ))
+            }
             (Ok(value), Some(counting)) => match counting.finish() {
                 Ok(charge) => Ok(Document {
                     value,
@@ -868,6 +876,19 @@ mod tests {
         drop(charge);
         assert_eq!(shared.held(), 0);
         assert!(shared.charge(10).is_ok());
+    }
+
+    #[test]
+    fn a_count_past_usize_max_is_refused_and_gives_everything_back() {
+        let shared = budget(usize::MAX);
+        let mut counting = Counting::new(&shared);
+        assert!(counting.count(10));
+        assert!(shared.held() >= 10);
+        assert!(!counting.count(usize::MAX));
+        assert!(counting.refused());
+        assert!(!counting.count(1), "refused from then on");
+        assert_eq!(counting.finish().unwrap_err().code(), "U1001");
+        assert_eq!(shared.held(), 0);
     }
 
     #[test]

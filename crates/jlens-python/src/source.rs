@@ -290,19 +290,26 @@ where
             let Ok(dict) = member.cast::<PyDict>() else {
                 return Ok(false);
             };
+            // Before the lookup: a `dict` nested too deep fails, a missing key included, as
+            // its level read whole would (0.40 #31).
+            let this = self.this.upgrade();
+            let mut writer = self.writer(member, this.as_ref())?;
             let item = match self.reading.keys.get(key) {
                 Some(key) => dict.get_item(key.bind(member.py())),
                 None => dict.get_item(key),
             };
             if let Some(item) = item.map_err(|e| self.reading.failed(member.py(), e))? {
-                let this = self.this.upgrade();
-                self.writer(member, this.as_ref())?.put(sink, &item)?;
+                writer.put(sink, &item)?;
             }
             Ok(true)
         })
     }
 
     fn length(&self, index: u32) -> Option<usize> {
+        // Nested too deep, the length is not told: the level is read whole, and fails.
+        if self.depth > MAX_NESTING {
+            return None;
+        }
         self.with(index, |member| {
             if let Ok(list) = member.cast::<PyList>() {
                 Some(list.len())

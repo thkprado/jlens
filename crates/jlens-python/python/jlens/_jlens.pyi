@@ -12,6 +12,9 @@ __all__ = [
     "Function",
     "JlensError",
     "__version__",
+    "documents_memory_held",
+    "native_memory",
+    "set_documents_memory_limit",
     "union_read",
     "union_reads",
 ]
@@ -168,9 +171,10 @@ class Document:
         """The bytes the document holds in memory, outside Python's objects: its source (its
         JSON text, or the JSON a Python value was converted to), and its conversion on each
         thread that keeps one, this one included, which converts it first if it has not, as an
-        evaluation would. A conversion is counted as it is made. The bytes are those asked of
-        the allocator, which rounds each allocation up, so `native_memory()` grows by somewhat
-        more."""
+        evaluation would, and raises a `JlensError` (`U1001`) as it would when that conversion
+        would pass the documents' memory limit. A conversion is counted as it is made. The bytes
+        are those asked of the allocator, which rounds each allocation up, so `native_memory()`
+        grows by somewhat more."""
 
 @final
 class Function:

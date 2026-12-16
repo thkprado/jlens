@@ -55,10 +55,11 @@ export! {
     jlens_document_take(text: u64, read: u64) -> u64 = crate::api::document_take, crate::api::panicked;
     /// Frees a document: 1 when it was live, 0 for an unknown or freed handle.
     jlens_document_free(document: u64) -> u32 = crate::api::document_free, crate::zero;
-    /// The bytes a document holds in native memory: its text, and its conversion on each thread
-    /// that keeps one, the calling thread included, which converts it if it has not (0 for an
-    /// unknown or freed handle).
-    jlens_document_memory(document: u64) -> u64 = crate::api::document_memory, crate::zero;
+    /// A reply with the bytes a document holds in native memory, as a JSON number: its text, and
+    /// its conversion on each thread that keeps one, the calling thread included, which converts
+    /// it if it has not; or the error of an unknown or freed handle (`U2002`), or of that
+    /// conversion past the documents' memory limit (`U1001`).
+    jlens_document_memory(document: u64) -> u64 = crate::api::document_memory, crate::api::panicked;
     /// Sets the limit of the native memory the documents hold, in bytes (0 for none): their texts
     /// and each thread's conversion, counted before they allocate; a document or a conversion
     /// that would pass it fails with `U1001`. Replies 1.

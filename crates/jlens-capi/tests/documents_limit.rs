@@ -3,13 +3,14 @@
 
 use jlens_capi::buffers;
 use jlens_capi::exports::*;
-use jlens_capi::{REPLY_ERROR, REPLY_HANDLE};
+use jlens_capi::{REPLY_ERROR, REPLY_HANDLE, REPLY_JSON};
 
-/// A reply's handle, or its error's code.
+/// A reply's handle or number, or its error's code.
 fn reply(reply: u64) -> Result<u64, String> {
     let bytes = buffers::take(reply).expect("a reply");
     match bytes[0] {
         REPLY_HANDLE => Ok(u64::from_le_bytes(bytes[1..9].try_into().unwrap())),
+        REPLY_JSON => Ok(std::str::from_utf8(&bytes[1..]).unwrap().parse().unwrap()),
         REPLY_ERROR => {
             let error: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
             Err(error["code"].as_str().unwrap().to_owned())
@@ -57,7 +58,7 @@ fn documents_count_against_one_limit_for_the_process() {
     let one = jlens_documents_held();
     assert_eq!(
         one,
-        jlens_document_memory(first),
+        reply(jlens_document_memory(first)).unwrap(),
         "its text and one conversion"
     );
     let conversion = one - text.len() as u64;
@@ -92,10 +93,15 @@ fn documents_count_against_one_limit_for_the_process() {
     // Another thread's conversion of the first document is refused, and the evaluation fails.
     assert_eq!(on_another_thread(first), Some("U1001".to_owned()));
     assert_eq!(jlens_documents_held(), one);
+    // So is the conversion of a thread that asks what the document holds, which converts it as
+    // an evaluation would: the error, not 0, which read as a document freed (0.40 #31).
+    let asked = std::thread::spawn(move || reply(jlens_document_memory(first)));
+    assert_eq!(asked.join().unwrap(), Err("U1001".to_owned()));
+    assert_eq!(jlens_documents_held(), one);
 
     // A lower limit keeps what is held; freeing the document gives it all back.
     assert_eq!(jlens_documents_limit(1), 1);
-    assert_eq!(jlens_document_memory(first), one);
+    assert_eq!(reply(jlens_document_memory(first)), Ok(one));
     assert_eq!(jlens_document_free(first), 1);
     assert_eq!(jlens_documents_held(), 0);
     assert_eq!(document("[]"), Err("U1001".to_owned()));

@@ -118,10 +118,16 @@ final class Reader implements AutoCloseable {
      * cross into Rust: a failure is written as a level the evaluation fails with ({@code U1004}).
      */
     static long read(long context, int op, int node, long index, long key, long keyLength) {
-        // The reader numbered `context`: the current one, or one it runs inside, when a
-        // function of an outer evaluation is called from a nested one (0.38 #7).
-        Reader reader = CURRENT.isBound() ? CURRENT.get() : null;
-        while (reader != null && reader.id != context) reader = reader.outer;
+        Reader reader;
+        try {
+            // The reader numbered `context`: the current one, or one it runs inside, when a
+            // function of an outer evaluation is called from a nested one (0.38 #7). Looked up
+            // inside a `try`, as an error (a `StackOverflowError`) may come from anywhere.
+            reader = CURRENT.isBound() ? CURRENT.get() : null;
+            while (reader != null && reader.id != context) reader = reader.outer;
+        } catch (Throwable e) {
+            return 0;
+        }
         if (reader == null) return 0;
         try {
             return reader.answer(op, node, index, key, keyLength);
@@ -359,15 +365,26 @@ final class Reader implements AutoCloseable {
         if (at + more > out.length) out = Arrays.copyOf(out, Math.max(out.length * 2, at + more));
     }
 
-    /** Copies the level into the C API's buffer, made larger when it does not fit. */
+    /**
+     * Copies the level into the C API's buffer, made larger when it does not fit. A buffer that
+     * could not be made leaves none: the failure published next, a short level, asks for the
+     * size it needs, not the one that failed (0.40 #31).
+     */
     private long publish() {
         I32.set(out, 0, at - 4);
         if (buffer == 0 || bytes.byteSize() < at) {
+            long size = Math.max(at, Math.max(4096, bytes == null ? 0 : bytes.byteSize() * 2));
             if (buffer != 0) Native.free(buffer);
             buffer = 0;
-            long size = Math.max(at, Math.max(4096, bytes == null ? 0 : bytes.byteSize() * 2));
-            buffer = Native.bufferNew(size);
-            bytes = Native.bufferBytes(buffer, size);
+            bytes = null;
+            long made = Native.bufferNew(size);
+            try {
+                bytes = Native.bufferBytes(made, size);
+            } catch (Throwable e) {
+                Native.free(made);
+                throw e;
+            }
+            buffer = made;
         }
         MemorySegment.copy(out, 0, bytes, ValueLayout.JAVA_BYTE, 0, at);
         return buffer;

@@ -694,7 +694,9 @@ impl Document {
     #[new]
     fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         let source = Source::Json(convert::to_json(value, "the document")?);
-        // The JSON is counted once made, as its size is known only then.
+        // The JSON is counted once made, as its size is known only then, after this thread's
+        // conversions of documents gone are dropped.
+        purge();
         let charge = BUDGET
             .charge(source.memory_size())
             .map_err(|e| convert::error(value.py(), &e, ""))?;
@@ -713,7 +715,9 @@ impl Document {
             ),
             None => None,
         };
-        // The text is counted before it is copied.
+        // The text is counted before it is copied, after this thread's conversions of documents
+        // gone are dropped.
+        purge();
         let charge = BUDGET
             .charge(text.len())
             .map_err(|e| convert::error(py, &e, ""))?;
@@ -791,6 +795,13 @@ fn set_documents_memory_limit(limit: Option<usize>) -> PyResult<()> {
 #[pyfunction]
 fn documents_memory_held() -> usize {
     BUDGET.held()
+}
+
+/// Drops this thread's conversions of the documents gone, which still count against the
+/// budget: before a document or a conversion is charged, so that a thread with no document
+/// alive is never refused for those it held (0.40 #31).
+fn purge() {
+    CONVERTED.with_borrow_mut(|cache| cache.retain(|kept| kept.source.strong_count() > 0));
 }
 
 /// This thread's conversion of `document`, made on its first use. Conversions whose documents
