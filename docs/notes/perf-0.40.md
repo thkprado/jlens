@@ -362,3 +362,15 @@ median within −2.7% and +3.8%, `regex` −2.7% and `regex over a long text` +1
 `--timeout 60000`, within −0.3% and +3.9%, `regex` +1.6% and `regex over a long text` +1.7%.
 The top in both, `strings` (+3.8%, +1.4% fastest), has no regular expression: aligned, it reads
 +0.3% and `regex` −1.0%, placement.
+
+## #27: WebAssembly, what the review of `ab70df7` found
+
+`jlensItems` reads the lengths of its two lists before each field it serves, to take back what a
+field that throws pushed. `compare.mjs --pkg --engines jsonata-js` on the M1, `40a363a` against
+`9cc8172`, four processes of each alternated: the cases that read a long array of objects in one
+call, `names over items` −0.5% and `filter + aggregate` −0.4% (`evaluate`), −0.0 and −0.7%
+against a `Document`; every other median within −2.6% and +2.2%, but `path` +4.2% (2.4 → 2.5 µs,
+the table's resolution); `recursion`, which reaches no changed code, +2.0, +1.6 and +1.7% in the
+three columns. jsonata-js, the control, within −1.7% and +0.9%. `to_js` still parses
+`format_json`'s text, so its cost did not change; `format_json` writes a control character
+without `write!`: a failed conversion of 90 MB of `\u0000` took 5.4 s in the module, now 1.0 s.
