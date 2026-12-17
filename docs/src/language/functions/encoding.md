@@ -13,11 +13,18 @@ $base64encode("myuser:mypass")
 
 ## `$base64decode`
 
-`$base64decode(str)` decodes base 64 into a string, reading the bytes as UTF-8.
+`$base64decode(str)` decodes base 64 into a string. Each byte becomes one character, the
+reverse of `$base64encode`, as in jsonata-js: the bytes are not read as UTF-8, so the two bytes
+that encode `é` in UTF-8 come back as two characters.
 
 ```jsonata-example
 $base64decode("bXl1c2VyOm15cGFzcw==")
 => "myuser:mypass"
+```
+
+```jsonata-example
+$base64decode("w6k=")
+=> "Ã©"
 ```
 
 ## `$encodeUrlComponent`

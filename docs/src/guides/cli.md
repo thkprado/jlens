@@ -22,6 +22,7 @@ jlens schema uses     <EXPR> | -f FILE  [--schema SCHEMA] [--config FILE] [--pat
 jlens schema result   <EXPR> | -f FILE  [--schema SCHEMA] [--config FILE] [--path FILE]
                       [--result-type TYPES] [--context-path PATH]
 jlens schema changes  OLD NEW  [--json]
+jlens lsp       [--untrusted]
 jlens ast       <EXPR> | -f FILE  [--tokens | [--raw] [--recover]]
 ```
 
@@ -208,8 +209,9 @@ result: false
 ```
 
 These options apply to a single document; they cannot be combined with `--ndjson` or
-`--filter`, nor with `-c` or `-r`, which shape a result. `--audit-level` needs `--explain` or
-`--audit`.
+`--filter`. `--explain` and `--audit` print instead of the result, so they cannot be combined
+with `-c` or `-r`, which shape it; `--trace-log` writes to its file and can. `--audit-level`
+needs `--explain` or `--audit`.
 
 ## `jlens check`
 

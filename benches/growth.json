@@ -135,13 +135,13 @@
 
     { "name": "compile an array", "prefix": "[", "repeat": "1,", "suffix": "1]" },
     { "name": "compile an object", "prefix": "{", "repeat": "'k{i}': 1,", "suffix": "'z': 1}" },
-    { "name": "compile sums", "prefix": "", "repeat": "1 + ", "suffix": "1", "nest": true },
+    { "name": "compile sums", "prefix": "", "repeat": "1 + ", "suffix": "1", "sizes": [100, 200, 400, 800] },
     { "name": "compile a long string", "prefix": "'", "repeat": "ação ", "suffix": "'" },
     { "name": "compile a long comment", "prefix": "/* ", "repeat": "ação ", "suffix": " */ 1" },
     { "name": "compile a Unicode array", "prefix": "[", "repeat": "'ação',", "suffix": "1]" },
     { "name": "compile a block", "prefix": "(", "repeat": "$x := 1; ", "suffix": "$x)" },
     { "name": "compile a block of names", "prefix": "(", "repeat": "$x{i} := {i}; ", "suffix": "1)" },
-    { "name": "compile a long path", "prefix": "", "repeat": "a.", "suffix": "b", "nest": true },
+    { "name": "compile a long path", "prefix": "", "repeat": "a.", "suffix": "b", "sizes": [100, 200, 400, 800] },
     { "name": "compile a long regex", "prefix": "$contains('a', /", "repeat": "b|", "suffix": "a/)" },
     { "name": "compile functions", "prefix": "(", "repeat": "$f{i} := function($x){ $x + 1 }; ", "suffix": "$f0(1))" }
   ]

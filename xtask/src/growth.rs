@@ -5,7 +5,10 @@
 //! sizes, the exponent `e` of a time that grows as `n^e`: 1 is linear, 2 quadratic. A case marked
 //! `loop` calls something `n` times, and `natural` is quadratic in any implementation (`$reduce`
 //! with `$append`). A case with `repeat` builds its expression from a piece written `n` times, and
-//! times compiling it as well; `{i}` in the piece is its index. Times are those of the fastest run.
+//! times compiling it as well; `{i}` in the piece is its index. A case with `sizes` of its own
+//! runs at those, against the first input, and its row names them: a piece nested with each
+//! repetition stops at the parser's limit of 1,000 levels, below the sizes of a run. Times are
+//! those of the fastest run.
 //!
 //! The times of `node benches/compare/growth.mjs`, the same cases in jsonata-js, come out in the
 //! same format, on the inputs that `--write-inputs` leaves in `target/growth`.
@@ -93,10 +96,28 @@ pub fn run(args: &[String]) -> Result<()> {
         if !wanted.is_empty() && !wanted.iter().any(|w| name.contains(w.as_str())) {
             continue;
         }
+        let own: Option<Vec<usize>> = case["sizes"].as_array().map(|list| {
+            list.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                .collect()
+        });
+        let (case_sizes, note) = match &own {
+            Some(list) => {
+                let shown: Vec<String> = list.iter().map(usize::to_string).collect();
+                (list.as_slice(), format!(" (at {})", shown.join(", ")))
+            }
+            None => (sizes.as_slice(), String::new()),
+        };
         for mode in ["evaluate", "document"] {
             let mut times = Vec::new();
             let mut stop = None;
-            for (&n, (input, document)) in sizes.iter().zip(&inputs) {
+            for (i, &n) in case_sizes.iter().enumerate() {
+                let (input, document) = if own.is_some() {
+                    &inputs[0]
+                } else {
+                    &inputs[i]
+                };
                 match measure(case, n, mode, input, document) {
                     Ok(time) => {
                         times.push(time);
@@ -110,12 +131,12 @@ pub fn run(args: &[String]) -> Result<()> {
                     }
                 }
             }
-            let exponents = exponents(&sizes, &times);
+            let exponents = exponents(case_sizes, &times);
             let shown: Vec<String> = times.iter().map(|t| micros(*t)).collect();
             let list: Vec<String> = exponents.iter().map(|e| format!("{e:.2}")).collect();
             println!(
-                "{name}\t{mode}\t{}\t{}{}",
-                pad(shown, sizes.len()),
+                "{name}\t{mode}\t{}\t{}{note}{}",
+                pad(shown, case_sizes.len().max(sizes.len())),
                 list.join(" "),
                 stop.map_or(String::new(), |code| format!(" stopped by {code}"))
             );
@@ -125,7 +146,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 } else {
                     ""
                 };
-                marked.push(format!("{name}, {mode}: {}{mark}", list.join(" ")));
+                marked.push(format!("{name}, {mode}: {}{note}{mark}", list.join(" ")));
             }
         }
     }
@@ -207,14 +228,7 @@ fn source(case: &Value, n: usize) -> String {
         return case["expr"].as_str().unwrap_or_default().to_owned();
     };
     let mut text = case["prefix"].as_str().unwrap_or_default().to_owned();
-    // A piece nested with each repetition stops at the parser's limit of 1,000 levels, which is
-    // what the case is there to show, so that it stays below it.
-    let times = if case["nest"].as_bool() == Some(true) {
-        n.min(900)
-    } else {
-        n
-    };
-    for i in 0..times {
+    for i in 0..n {
         text.push_str(&piece.replace("{i}", &i.to_string()));
     }
     text.push_str(case["suffix"].as_str().unwrap_or_default());

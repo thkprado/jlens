@@ -61,8 +61,8 @@ $fromMillis(1510067557121, "[FNn], [D1o] [MNn] [Y]")
 ## `$toMillis`
 
 `$toMillis(timestamp, picture?)` parses a timestamp into milliseconds since the epoch. Without a
-picture it expects ISO 8601. With one, it parses according to the picture. A timestamp that
-does not match fails with `D3110`.
+picture it expects ISO 8601, and a timestamp that is not fails with `D3110`. With one, it parses
+according to the picture, and a timestamp that does not match it gives undefined.
 
 ```jsonata-example
 $toMillis("2017-11-07T15:07:54.972Z")
@@ -72,6 +72,11 @@ $toMillis("2017-11-07T15:07:54.972Z")
 ```jsonata-example
 $toMillis("10/12/2018", "[D]/[M]/[Y]") ~> $fromMillis("[Y]-[M01]-[D01]")
 => "2018-12-10"
+```
+
+```jsonata-example
+$toMillis("December 10", "[D]/[M]/[Y]")
+=> undefined
 ```
 
 A date and time without a time zone is read as UTC. jsonata-js reads it in the machine's local

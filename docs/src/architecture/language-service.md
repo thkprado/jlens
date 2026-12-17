@@ -58,9 +58,10 @@ computes the type of each node and applies the evaluator's context rules:
 - **Calls** to built-ins that return their first argument (`$sort`, `$filter`, `$reverse`,
   `$distinct`, `$shuffle`, `$single`, `$clone`, `$sift`) keep its type. `$append` returns the
   union of its arguments' types. Other built-ins return scalars, except those whose structure is
-  opaque, such as `$map` and `$lookup`, which return unknown types. A name bound outside the
-  expression (a declared variable or host function) is not a built-in, and its calls return
-  unknown types.
+  opaque, such as `$map` and `$lookup`, which return unknown types. A declared host function
+  that no variable of the expression or declared variable of its name hides returns the type of
+  its signature's result (`n`, `s`, `b`, `l` or a choice of them), never undefined; another
+  result, no signature, or a name bound otherwise outside the expression gives unknown types.
 
 A type also tells whether its value may be undefined, by the span of the operand that makes it
 so; nothing is warned by this alone. The context a node is walked against is always there, as

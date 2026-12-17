@@ -4,7 +4,8 @@
 //   cargo xtask growth --write-inputs --case '$count' && node growth.mjs [--sizes N,N] [text]...
 //
 // Only the cases whose name holds one of the texts run, or all of them. Each size takes the
-// fastest of a few runs, and a case that takes longer than `BUDGET` ms stops there.
+// fastest of a few runs, and a case that takes longer than `BUDGET` ms stops there. A case with
+// `sizes` of its own runs at those, against the first input, and its row names them.
 
 import { readFileSync } from "node:fs";
 import jsonata from "jsonata";
@@ -30,9 +31,8 @@ const inputs = sizes.map((n) =>
 
 function source(c, n) {
   if (c.repeat === undefined) return c.expr;
-  const times = c.nest ? Math.min(n, 900) : n;
   let text = c.prefix;
-  for (let i = 0; i < times; i++) text += c.repeat.replaceAll("{i}", i);
+  for (let i = 0; i < n; i++) text += c.repeat.replaceAll("{i}", i);
   return text + c.suffix;
 }
 
@@ -56,11 +56,14 @@ async function measure(c, n, input) {
 console.log(`case\tmode\t${sizes.join("\t")}\texponents`);
 for (const c of spec.cases) {
   if (wanted.length && !wanted.some((w) => c.name.includes(w))) continue;
+  const own = c.sizes !== undefined;
+  const caseSizes = own ? c.sizes : sizes;
+  const note = own ? ` (at ${caseSizes.join(", ")})` : "";
   const times = [];
   let stop = "";
-  for (let i = 0; i < sizes.length; i++) {
+  for (let i = 0; i < caseSizes.length; i++) {
     try {
-      const time = await measure(c, sizes[i], inputs[i]);
+      const time = await measure(c, caseSizes[i], own ? inputs[0] : inputs[i]);
       times.push(time);
       if (time > BUDGET) break;
     } catch (e) {
@@ -70,8 +73,8 @@ for (const c of spec.cases) {
   }
   const exponents = times
     .slice(1)
-    .map((t, i) => (Math.log(t / times[i]) / Math.log(sizes[i + 1] / sizes[i])).toFixed(2));
+    .map((t, i) => (Math.log(t / times[i]) / Math.log(caseSizes[i + 1] / caseSizes[i])).toFixed(2));
   const shown = times.map((t) => (t * 1000).toFixed(1));
-  while (shown.length < sizes.length) shown.push("-");
-  console.log(`${c.name}\tjsonata-js\t${shown.join("\t")}\t${exponents.join(" ")}${stop}`);
+  while (shown.length < Math.max(caseSizes.length, sizes.length)) shown.push("-");
+  console.log(`${c.name}\tjsonata-js\t${shown.join("\t")}\t${exponents.join(" ")}${note}${stop}`);
 }
