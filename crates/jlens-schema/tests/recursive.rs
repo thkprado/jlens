@@ -285,6 +285,50 @@ fn overrides_and_variables() {
 }
 
 #[test]
+fn an_override_follows_the_definition_that_has_its_path() {
+    // Both definitions have `shared`, only the second `shared.only_b`: the override went into
+    // the first, as the first that has `shared`, and created a field of no type there, where
+    // `missing_override_paths` had found the path (the review of `ab70df7`).
+    let node = |name: &str, field: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "shared": {"type": "object", "properties": {field: {"type": "string"}}},
+                "next": {"$ref": format!("#/$defs/{name}")}
+            }
+        })
+    };
+    let mut schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "properties": {"item": {"anyOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/b"}]}},
+        "$defs": {"a": node("a", "only_a"), "b": node("b", "only_b")}
+    }))
+    .unwrap();
+    assert_eq!(schema.definitions.len(), 2);
+    let overrides: BTreeMap<String, Override> =
+        serde_json::from_value(json!({"item.shared.only_b": {"description": "B"}})).unwrap();
+    assert!(schema.missing_override_paths(&overrides).is_empty());
+    assert!(schema.apply_overrides(&overrides).is_empty());
+    let leaf = schema.shape_at("item.shared.only_b").unwrap();
+    assert_eq!(leaf.type_summary(), "string");
+    assert_eq!(leaf.description.as_deref(), Some("B"));
+    assert!(
+        !schema.definitions["a"].fields["shared"]
+            .shape
+            .fields
+            .contains_key("only_b")
+    );
+    // A path none of them has is created in the first that has the most of it.
+    let overrides: BTreeMap<String, Override> =
+        serde_json::from_value(json!({"item.shared.new": {"type": "number"}})).unwrap();
+    assert_eq!(schema.missing_override_paths(&overrides).len(), 1);
+    assert!(schema.apply_overrides(&overrides).is_empty());
+    let shared = |name: &str| &schema.definitions[name].fields["shared"].shape;
+    assert!(shared("a").fields.contains_key("new"));
+    assert!(!shared("b").fields.contains_key("new"));
+}
+
+#[test]
 fn many_definitions_that_all_refer_to_each_other() {
     let names: Vec<String> = (0..60).map(|i| format!("d{i}")).collect();
     let mut definitions = serde_json::Map::new();

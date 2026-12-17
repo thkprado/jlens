@@ -732,6 +732,10 @@ impl<'s> Walker<'s, '_> {
                     && steps.first().is_some_and(Self::is_simple_step))
                 .then(|| steps.first().map_or(node.span, |s| s.span));
                 let mut sequence = None;
+                // A step that may be anything, and so may give an array: the steps after it run
+                // over several items where one of them is known (`$v.$$.id`); where none is,
+                // nothing is known of the result, a sequence included (`a.b` with no schema).
+                let mut anything = None;
                 // A step before bound a variable (`@$v`): the steps after it are evaluated
                 // against the items of the step before it.
                 let mut bound = false;
@@ -767,6 +771,9 @@ impl<'s> Walker<'s, '_> {
                     let empty = res.may_be_empty() || (lookup && res.may_hold_empty_arrays());
                     if !cons && empty && (i < last || several.is_some()) {
                         undefined = undefined.or(Some(step.span));
+                    }
+                    if !res.partial {
+                        several = several.or(anything);
                     }
                     sequence = several.or(res.sequence);
                     several = several.or(res.sequence);
@@ -873,17 +880,17 @@ impl<'s> Walker<'s, '_> {
                     // A step that may be anything may give an array too: the steps after it may
                     // run over several items, which a step that does not read them, the root
                     // `$$`, gives as several values (`$v.$$.id`).
-                    let gives_several = match &kept {
-                        Some(kept) => {
-                            kept_several.is_some()
-                                || kept.has_arrays()
-                                || kept.form != Form::Value
-                                || kept.partial
-                        }
-                        None => arrays || cons || res.partial,
+                    let (gives_several, partial) = match &kept {
+                        Some(kept) => (
+                            kept_several.is_some() || kept.has_arrays() || kept.form != Form::Value,
+                            kept.partial,
+                        ),
+                        None => (arrays || cons, res.partial),
                     };
                     if gives_several {
                         several = several.or(Some(step.span));
+                    } else if partial {
+                        anything = anything.or(Some(step.span));
                     }
                     // A filter gives the items it keeps.
                     let res = kept.unwrap_or(res);

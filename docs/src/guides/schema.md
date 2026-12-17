@@ -282,7 +282,7 @@ and the schema written from it say the same:
 | `x-jlens-domain` | An open domain: values the application provides (see [Open domains](#open-domains)) |
 | `examples` | Example values |
 | `format` | A format name |
-| `type` | Replaces the inferred types: one name such as `"integer"`, or a list such as `["string", "null"]`, as in JSON Schema. The names are JSON Schema's: `null`, `boolean`, `integer` (a number without a fraction), `number`, `string`, `array` and `object` |
+| `type` | Replaces the inferred types: one name such as `"integer"`, or a list such as `["string", "null"]`, as in JSON Schema. The names are JSON Schema's: `null`, `boolean`, `integer` (a number without a fraction), `number`, `string`, `array` and `object`. A list is kept as the schema keeps its types, each once and in that order, `integer` within `number`; an empty one is refused |
 | `x-jlens-hidden` | Never suggested by completion |
 | `x-` keywords outside `x-jlens-` | An application's own, such as a stable key for a field (`x-acme-id`): written into the schema as given, replacing the keyword of the same name, and read by nothing else |
 

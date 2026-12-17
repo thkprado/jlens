@@ -155,6 +155,25 @@ fn conditional_fields_at_any_depth() {
 }
 
 #[test]
+fn conditions_add_no_fields_to_what_is_no_object() {
+    // A schema of no type, or of another, gets no fields from its conditions, as from
+    // `required`: it took them as a shape of no type that has fields, which read back as an
+    // object (the review of `ab70df7`).
+    let then = json!({"properties": {"a": {"type": "string"}}, "additionalProperties": false});
+    for document in [
+        json!({"if": {"properties": {"k": {"const": "a"}}}, "then": then}),
+        json!({"type": "string", "if": {"minLength": 1}, "then": then}),
+        json!({"dependentSchemas": {"k": then}}),
+    ] {
+        let schema = Schema::from_json_schema(&document).unwrap();
+        assert!(schema.root.fields.is_empty(), "{document}");
+        assert!(schema.root.other_fields.is_none(), "{document}");
+        let back = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+        assert_eq!(back, schema, "{document}");
+    }
+}
+
+#[test]
 fn the_items_of_a_tuple() {
     let schema = Schema::from_json_schema(&order()).unwrap();
     // `prefixItems` and the rest, merged.

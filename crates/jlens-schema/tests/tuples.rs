@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use jlens_schema::{CompletionKind, JsonType, LanguageService, Override, Schema};
+use jlens_schema::{CompletionKind, JsonType, LanguageService, Override, Schema, SchemaLoader};
 use serde_json::{Value, json};
 
 /// A point of two numbers that any item may follow (draft-07), an entry closed to its two
@@ -394,4 +394,43 @@ fn positions_survive_a_round_trip_and_take_overrides() {
     let service = LanguageService::new(Some(schema));
     assert!(codes(&service, r#"entry[1].status = "held""#).is_empty());
     assert!(codes(&service, "entry[1].note & entry.note").is_empty());
+}
+
+#[test]
+fn a_closed_tuple_simplified_by_the_load_is_written_within_a_budget() {
+    // Each position's other fields are a large definition: the load merges the positions into
+    // the items within its budget of copies, then leaves the items unknown. Writing it back
+    // compared the positions merged again with no budget, quadratic in them (200: 4.5 s).
+    let big: serde_json::Map<String, Value> = (0..80)
+        .map(|i| (format!("f{i}"), json!({"type": "string"})))
+        .collect();
+    let positions: Vec<Value> = (0..200)
+        .map(|i| {
+            json!({
+                "properties": {format!("k{i}"): {"type": "null"}},
+                "additionalProperties": {"$ref": "#/$defs/big"}
+            })
+        })
+        .collect();
+    let document = json!({
+        "$defs": {"big": {"type": "object", "properties": big}},
+        "type": "array",
+        "prefixItems": positions,
+        "items": false
+    });
+    let started = std::time::Instant::now();
+    let (schema, report) = SchemaLoader::new().load(&document).unwrap();
+    let load = started.elapsed();
+    assert!(!report.simplified.is_empty());
+    // The export copies within a budget of the schema's size, as the load does: about twice as
+    // long here, where the copies of `big` make the schema larger than the document (20 times
+    // in debug, 30 in release, before).
+    let started = std::time::Instant::now();
+    let exported = schema.to_json_schema();
+    let elapsed = started.elapsed();
+    assert!(elapsed < load * 6, "{elapsed:?} to write, {load:?} to load");
+    // The tuple is still closed when read back.
+    let back = Schema::from_json_schema(&exported).unwrap();
+    assert_eq!(back.root.max_items, Some(200));
+    assert_eq!(back.root.prefix_items.len(), 200);
 }

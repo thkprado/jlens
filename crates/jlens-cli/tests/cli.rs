@@ -888,6 +888,34 @@ fn stdout(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// A path added or removed is printed with all the answer says of it, as a change is: `whole`
+/// and `closed` were left out, and a path of any value printed nothing after its colon (the
+/// review of `ab70df7`).
+#[test]
+fn schema_changes_prints_all_of_a_path_added_or_removed() {
+    use serde_json::json;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("changes-said");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = json!({"input": {
+        "free": {},
+        "items[]": {"whole": true},
+        "status": {"types": ["string"], "enum": ["a"], "closed": true, "required": true}
+    }});
+    std::fs::write(dir.join("none.json"), r#"{"input": {}}"#).unwrap();
+    std::fs::write(dir.join("paths.json"), paths.to_string()).unwrap();
+    assert_eq!(
+        stdout(&dir, &["schema", "changes", "none.json", "paths.json"]),
+        "input\n  added    free: any\n  added    items[]: whole\n  \
+         added    status: string, enum \"a\", closed, required\n"
+    );
+    assert_eq!(
+        stdout(&dir, &["schema", "changes", "paths.json", "none.json"]),
+        "input\n  removed  free: any\n  removed  items[]: whole\n  \
+         removed  status: string, enum \"a\", closed, required\n"
+    );
+}
+
 /// The cases every package answers with the same JSON (roadmap 0.33 #7), through a
 /// configuration that declares the variables and the host functions.
 #[test]

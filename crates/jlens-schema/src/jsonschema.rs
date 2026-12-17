@@ -54,7 +54,7 @@ impl Schema {
     /// assert_eq!(Schema::from_json_schema(&doc).unwrap().root, schema.root.without_state());
     /// ```
     pub fn to_json_schema(&self) -> JsonValue {
-        let first = Written::new(&self.definitions, HashSet::new());
+        let first = Written::new(&self.root, &self.definitions, HashSet::new());
         let doc = self.write(&first);
         // A `$ref` that leads nowhere may lead somewhere in the document written, whose places
         // are not the read one's: written again, under `$defs`, where nothing is.
@@ -65,7 +65,7 @@ impl Schema {
             return doc;
         }
         jlens_core::drop_json(doc);
-        self.write(&Written::new(&self.definitions, moved))
+        self.write(&Written::new(&self.root, &self.definitions, moved))
     }
 
     /// The document [`Schema::to_json_schema`] writes, its references written as `to` says.
@@ -527,16 +527,36 @@ struct Written<'a> {
     moved: HashSet<&'a str>,
     /// The names met of `$ref`s that lead nowhere in this document, a fragment alone.
     nowhere: RefCell<IndexSet<&'a str>>,
+    /// What the document may still copy to tell a closed tuple ([`closes`]): a load that
+    /// simplified the tuple's items had copied more than its budget there.
+    copies: RefCell<Copies>,
 }
 
 impl<'a> Written<'a> {
-    fn new(definitions: &'a Definitions, moved: HashSet<&'a str>) -> Self {
+    /// The document of `root` and `definitions`, given a budget of copies as a load of it would
+    /// have ([`LEAST_BUDGET`], [`BUDGET_FACTOR`] times its weight).
+    fn new(root: &Shape, definitions: &'a Definitions, moved: HashSet<&'a str>) -> Self {
+        let weight = (std::iter::once(root).chain(definitions.values()))
+            .map(|shape| shapes_within(shape, u64::MAX).unwrap_or(u64::MAX))
+            .fold(0_u64, u64::saturating_add);
         Written {
             definitions,
             moved,
             nowhere: RefCell::default(),
+            copies: RefCell::new(Copies::new(
+                LEAST_BUDGET.max(weight.saturating_mul(BUDGET_FACTOR)),
+            )),
         }
     }
+}
+
+/// Whether `items` are those of `positions` alone, so that no item follows them: their
+/// positions merged within the document's copies, `false` past them.
+fn closes(items: &Shape, positions: &[Shape], to: &Written<'_>) -> bool {
+    let mut copies = to.copies.borrow_mut();
+    copies.cut = false;
+    let merged = tuple_items(positions, None, &mut copies);
+    !copies.cut && *items == merged
 }
 
 /// Whether `name`, a `$ref` in the document `doc`, leads to a place of it: a JSON Pointer in
@@ -692,7 +712,7 @@ fn export_inner<'a>(shape: &'a Shape, to: &Written<'a>) -> JsonValue {
         Some(items)
             if length > 0
                 && max_items.is_some_and(|n| n <= length)
-                && **items == tuple_items(&shape.prefix_items, None, &mut Copies::unlimited()) =>
+                && closes(items, &shape.prefix_items, to) =>
         {
             out.insert("items".into(), false.into());
             max_items = max_items.filter(|n| *n < length);
@@ -968,7 +988,8 @@ impl Copies {
         }
     }
 
-    /// No budget: for the export, whose shapes the load bounded already.
+    /// No budget.
+    #[cfg(test)]
     fn unlimited() -> Copies {
         Copies::new(u64::MAX)
     }
@@ -1987,6 +2008,9 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut 
     // A shape that may be anything stays so: the definitions a condition refers to, beside no
     // type, would stand for them alone (see `shape::members`), as in `either_inner`.
     let anything = shape.types.is_empty() && shape.references.is_empty();
+    // A shape that is no object takes no fields, as in `place_required`: what its schema gives
+    // no type, or another, says nothing of its fields.
+    let objects = refers || shape.is_object();
     // An object whose fields were not known stays one whose fields are not known.
     let open = !refers && shape.fields.is_empty() && shape.other_fields.is_none();
     // The shapes of a field the conditions add, one or another, as those of `then` and `else`.
@@ -1994,17 +2018,21 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut 
     let mut under: IndexMap<String, Vec<Shape>> = IndexMap::new();
     let mut items = Vec::new();
     for mut condition in conditions {
-        for (name, field) in take(&mut condition.fields) {
-            match shape.fields.contains_key(&name) {
-                true => under.entry(name).or_default().push(field.shape),
-                false => added.entry(name).or_default().push(field.shape),
+        let fields = take(&mut condition.fields);
+        let other = condition.other_fields.take();
+        if objects {
+            for (name, field) in fields {
+                match shape.fields.contains_key(&name) {
+                    true => under.entry(name).or_default().push(field.shape),
+                    false => added.entry(name).or_default().push(field.shape),
+                }
             }
-        }
-        if let Some(other) = condition.other_fields.take() {
-            match &mut shape.other_fields {
-                Some(mine) => union_others(mine, *other, Holds::Either, copies),
-                None if !open => shape.other_fields = Some(other),
-                None => {}
+            if let Some(other) = other {
+                match &mut shape.other_fields {
+                    Some(mine) => union_others(mine, *other, Holds::Either, copies),
+                    None if !open => shape.other_fields = Some(other),
+                    None => {}
+                }
             }
         }
         // The fields of a position are fields of the items, and of the position they are at.

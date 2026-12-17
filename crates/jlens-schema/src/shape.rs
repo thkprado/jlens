@@ -619,6 +619,7 @@ pub(crate) fn summary_of(shapes: &[(&Shape, &Definitions)]) -> String {
 }
 
 /// A step of a path: a field, or the items of an array.
+#[derive(Clone)]
 enum Step {
     Field(String),
     Items,
@@ -650,6 +651,7 @@ impl Step {
 
 /// Where a path leads: the definition it is in (`None` for the root), the steps from there,
 /// none of which goes through a reference, and the steps the schema does not have.
+#[derive(Clone)]
 struct Location {
     base: Option<String>,
     steps: Vec<Step>,
@@ -769,73 +771,100 @@ impl Schema {
             .find_map(|m| m.shape.items.as_deref())
     }
 
-    /// Where `path` leads, as [`Schema::shape_at`] follows it.
+    /// Where `path` leads, as [`Schema::shape_at`] follows it: each step from any of the shapes
+    /// the one before stands for, the first place the whole path reaches being the answer.
+    /// Where no place has a step, the rest of the path is created from the first that may
+    /// take it (an object, an array), or else the first definition, as `null` beside a
+    /// reference does not, or else the first.
     fn locate(&self, path: &str) -> Option<Location> {
         let mut pending: Vec<Step> = Vec::new();
         for (name, arrays) in parse_path(path)? {
             pending.extend(name.map(Step::Field));
             pending.extend((0..arrays).map(|_| Step::Items));
         }
-        let mut location = Location {
+        let start = Location {
             base: None,
             steps: Vec::new(),
             rest: Vec::new(),
         };
-        let mut shape = &self.root;
-        let mut pending = pending.into_iter();
-        loop {
-            let step = pending.next();
-            // The shape the next step is taken from: of the shapes this one stands for, the
-            // first that has it, or else the first that may (an object, an array), or else the
-            // first definition, as `null` beside a reference does not, or else the first.
-            let has = |member: &Sh<'_>| match &step {
-                Some(Step::Field(name)) => member.fields.contains_key(name),
-                Some(Step::Items) => member.items.is_some(),
-                None => false,
-            };
-            let may = |member: &Sh<'_>| match &step {
-                Some(Step::Field(_)) => member.types.contains(&JsonType::Object),
-                Some(Step::Items) => member.types.contains(&JsonType::Array),
-                None => false,
-            };
-            let members = match shape.references.is_empty() {
-                true => Vec::new(),
-                false => members_of(shape, &self.definitions).0,
-            };
-            let member = (members.iter().find(|m| has(m)))
-                .or_else(|| members.iter().find(|m| may(m)))
-                .or_else(|| members.iter().find(|m| !std::ptr::eq(m.shape, shape)))
-                .or(members.first());
-            if let Some(member) = member
-                && !std::ptr::eq(member.shape, shape)
-            {
-                let (name, definition) = self
-                    .definitions
-                    .iter()
-                    .find(|(_, d)| std::ptr::eq(*d, member.shape))?;
-                location.base = Some(name.clone());
-                location.steps.clear();
-                shape = definition;
+        // The places the path has led to, each once, in the order `shape_at` takes them.
+        let mut places: Vec<(&Shape, Location)> = vec![(&self.root, start)];
+        for at in 0..pending.len() {
+            let step = &pending[at];
+            let mut next: Vec<(&Shape, Location)> = Vec::new();
+            for (shape, location) in &places {
+                for member in self.stood_for(shape) {
+                    let child = match step {
+                        Step::Field(name) => member.fields.get(name).map(|f| &f.shape),
+                        Step::Items => member.items.as_deref(),
+                    };
+                    let Some(child) = child else { continue };
+                    if next.iter().any(|(s, _)| std::ptr::eq(*s, child)) {
+                        continue;
+                    }
+                    let mut location = self.within(shape, member, location)?;
+                    location.steps.push(step.clone());
+                    next.push((child, location));
+                }
             }
-            let Some(step) = step else {
+            if next.is_empty() {
+                let mut location = self.chosen(&places, Some(step))?;
+                location.rest = pending.split_off(at);
                 return Some(location);
-            };
-            let next = match &step {
-                Step::Field(name) => shape.fields.get(name).map(|f| &f.shape),
-                Step::Items => shape.items.as_deref(),
-            };
-            match next {
-                Some(next) => {
-                    location.steps.push(step);
-                    shape = next;
-                }
-                None => {
-                    location.rest.push(step);
-                    location.rest.extend(pending);
-                    return Some(location);
-                }
             }
+            places = next;
         }
+        self.chosen(&places, None)
+    }
+
+    /// The shapes `shape` stands for ([`Schema::members`]), or itself when its references
+    /// lead nowhere.
+    fn stood_for<'a>(&'a self, shape: &'a Shape) -> Vec<&'a Shape> {
+        let members = match shape.references.is_empty() {
+            true => Vec::new(),
+            false => self.members(shape),
+        };
+        match members.is_empty() {
+            true => vec![shape],
+            false => members,
+        }
+    }
+
+    /// Where `member`, one of the shapes `shape` at `location` stands for, is: at `location`
+    /// when it is `shape` itself, otherwise at the start of its definition.
+    fn within(&self, shape: &Shape, member: &Shape, location: &Location) -> Option<Location> {
+        if std::ptr::eq(member, shape) {
+            return Some(location.clone());
+        }
+        let (name, _) = (self.definitions.iter()).find(|(_, d)| std::ptr::eq(*d, member))?;
+        Some(Location {
+            base: Some(name.clone()),
+            steps: Vec::new(),
+            rest: Vec::new(),
+        })
+    }
+
+    /// Of the shapes `places` stand for, where the path stays when none has `step` (or the
+    /// path ends): the first that may take it (an object, an array), or else the first
+    /// definition, or else the first.
+    fn chosen(&self, places: &[(&Shape, Location)], step: Option<&Step>) -> Option<Location> {
+        let candidates: Vec<(&Shape, &Shape, &Location)> = (places.iter())
+            .flat_map(|(shape, location)| {
+                (self.stood_for(shape).into_iter()).map(move |member| (*shape, member, location))
+            })
+            .collect();
+        let may = |member: &Shape| match step {
+            Some(Step::Field(_)) => member.types.contains(&JsonType::Object),
+            Some(Step::Items) => member.types.contains(&JsonType::Array),
+            None => false,
+        };
+        let (shape, member, location) = (candidates.iter())
+            .find(|(_, member, _)| may(member))
+            .or_else(|| {
+                (candidates.iter()).find(|(shape, member, _)| !std::ptr::eq(*member, *shape))
+            })
+            .or(candidates.first())?;
+        self.within(shape, member, location)
     }
 
     /// The shape at `location`, with what the schema does not have of it created.
@@ -919,7 +948,9 @@ impl Schema {
     /// ([`Schema::missing_override_paths`] lists them first, to catch misspelt paths).
     /// Returns the paths that could not be applied, a path of more than 1,000 steps (fields and
     /// `[]` together) among them. A path that goes through a reference to a definition changes
-    /// the definition, and so every place that refers to it.
+    /// the definition, and so every place that refers to it: of several, the one where
+    /// [`Schema::shape_at`] finds the path, or, where none has it whole, the first that has the
+    /// most of it.
     ///
     /// ```
     /// use jlens_schema::{Override, Schema};
@@ -1202,7 +1233,7 @@ impl Override {
             shape.format = Some(f.clone());
         }
         if let Some(types) = &self.types {
-            shape.types = types.clone();
+            shape.types = kept_types(types);
         }
         if let Some(examples) = &self.examples {
             shape.examples = examples.clone();
@@ -1210,7 +1241,18 @@ impl Override {
     }
 }
 
-/// Reads `type` as JSON Schema writes it: `"integer"` or `["string", "null"]`.
+/// `types` as a shape keeps them ([`Shape::add_type`]): each once, in order, an integer
+/// within a number.
+fn kept_types(types: &[JsonType]) -> Vec<JsonType> {
+    let mut shape = Shape::default();
+    for &ty in types {
+        shape.add_type(ty);
+    }
+    std::mem::take(&mut shape.types)
+}
+
+/// Reads `type` as JSON Schema writes it, `"integer"` or `["string", "null"]`, and keeps
+/// it as a shape does ([`kept_types`]). An empty list is refused, as in JSON Schema.
 fn one_or_more_types<'de, D>(deserializer: D) -> Result<Option<Vec<JsonType>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1219,7 +1261,7 @@ where
     impl<'de> serde::de::Visitor<'de> for Types {
         type Value = Vec<JsonType>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a type name or a list of type names")
+            f.write_str("a type name or a non-empty list of type names")
         }
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
             JsonType::deserialize(serde::de::value::StrDeserializer::new(v)).map(|t| vec![t])
@@ -1232,7 +1274,10 @@ where
             while let Some(t) = seq.next_element()? {
                 types.push(t);
             }
-            Ok(types)
+            if types.is_empty() {
+                return Err(serde::de::Error::invalid_length(0, &self));
+            }
+            Ok(kept_types(&types))
         }
     }
     deserializer.deserialize_any(Types).map(Some)

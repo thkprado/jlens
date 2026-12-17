@@ -335,17 +335,24 @@ fn paths(value: &str, changes: &PathChanges) -> Result<()> {
     Ok(())
 }
 
-/// What a schema says of a path, on one line.
+/// What a schema says of a path, on one line, in the order of [`members`]: `any` when it
+/// says nothing.
 fn said(entry: &Use) -> String {
     let mut parts = Vec::new();
     if entry.unknown {
         parts.push("unknown".to_owned());
+    }
+    if entry.whole {
+        parts.push("whole".to_owned());
     }
     if !entry.types.is_empty() {
         parts.push(types(&entry.types));
     }
     if let Some(values) = &entry.enumeration {
         parts.push(format!("enum {}", list(values)));
+    }
+    if entry.closed {
+        parts.push("closed".to_owned());
     }
     if let Some(domain) = &entry.domain {
         parts.push(format!("domain {domain}"));
@@ -357,6 +364,9 @@ fn said(entry: &Use) -> String {
         Some(true) => parts.push("required".to_owned()),
         Some(false) => parts.push("optional".to_owned()),
         None => {}
+    }
+    if parts.is_empty() {
+        return "any".to_owned();
     }
     parts.join(", ")
 }

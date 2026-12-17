@@ -1,6 +1,6 @@
 //! Table-driven tests of the language service. `|` marks the cursor in each expression.
 
-use jlens_schema::{CompletionKind, LanguageService, Override, Schema};
+use jlens_schema::{CompletionKind, JsonType, LanguageService, Override, Schema};
 use serde_json::{Value, json};
 
 fn fixture(name: &str) -> String {
@@ -698,13 +698,37 @@ fn open_domains_request_their_values_from_the_application() {
         serde_json::to_value(&one).unwrap()["type"],
         json!("integer")
     );
+    // A list is kept as a shape keeps its types: each once, in order, an integer within a
+    // number; an empty list is refused, as JSON Schema refuses it.
     let union: Override = serde_json::from_value(json!({"type": ["string", "null"]})).unwrap();
     assert_eq!(
         serde_json::to_value(&union).unwrap()["type"],
-        json!(["string", "null"])
+        json!(["null", "string"])
     );
+    for (written, kept) in [
+        (json!(["string", "string"]), json!("string")),
+        (
+            json!(["number", "integer", "null"]),
+            json!(["null", "number"]),
+        ),
+    ] {
+        let o: Override = serde_json::from_value(json!({"type": written})).unwrap();
+        assert_eq!(serde_json::to_value(&o).unwrap()["type"], kept);
+    }
+    assert!(serde_json::from_value::<Override>(json!({"type": []})).is_err());
     assert!(serde_json::from_value::<Override>(json!({"type": "int"})).is_err());
     assert!(serde_json::from_value::<Override>(json!({"type": 1})).is_err());
+    // One built in Rust is applied the same way.
+    let mut schema = Schema::infer(&[json!({"a": "x"})]);
+    let built = Override {
+        types: Some(vec![JsonType::String, JsonType::Null, JsonType::String]),
+        ..Override::default()
+    };
+    let overrides = std::collections::BTreeMap::from([("a".to_owned(), built)]);
+    assert!(schema.apply_overrides(&overrides).is_empty());
+    let a = schema.shape_at("a").unwrap();
+    assert_eq!(a.types, [JsonType::Null, JsonType::String]);
+    assert_eq!(a.type_summary(), "string | null");
 
     // An override declares a domain on an inferred schema, and literals keep the request's quote.
     let mut schema = Schema::infer(&[json!({"status": "open"}), json!({"status": "closed"})]);
@@ -1860,6 +1884,15 @@ fn result_type_tells_what_the_typing_knows() {
     let none = LanguageService::new(None);
     assert_eq!(none.result_type("a > 1").check(&[Boolean]), Unknown);
     assert_eq!(none.result_type("a = 1").check(&[Boolean]), Always);
+    // Nothing is known of a path of them, a sequence included: a step after one of no known
+    // type gives several values where it is known (`$x.$$.total`), as 0.40 #34 has it, not
+    // where it is not known either.
+    let result = none.result_type("a.b");
+    assert_eq!((result.types, result.sequence), (None, None));
+    assert_eq!(
+        svc.result_type("$x.$$.total").sequence.map(|s| s.start),
+        Some(0)
+    );
 }
 
 #[test]
