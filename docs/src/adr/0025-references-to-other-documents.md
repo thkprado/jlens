@@ -114,7 +114,11 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
   `jlens.json`'s `schema` nor as a `$ref` to a `file:` document, nor a drive, a share or a
   device, so that a repository cannot make the server open a network share; one schema reads
   at most 64 MiB; and in a workspace the editor does not trust, `jlens lsp --untrusted` reads
-  nothing outside the workspace folder, symbolic links resolved.) A variable's schema, written in
+  nothing outside the workspace folder, symbolic links resolved. 0.40 #36: a relative `$ref`
+  resolved against a subschema's `$id` written as an absolute path is refused as the absolute
+  `$ref` it amounts to; the schema's own `$id` stays the base of the paths. `jlens.json` itself
+  passes the untrusted check, and a path is checked by its names before the file system is
+  asked about it.) A variable's schema, written in
   `jlens.json`, refers to files from that folder. `SchemaLoader::load_asking`, in
   `jlens-schema`, is the loop behind it: load, ask a function for the documents the report
   names, load again with those it gave, until none is new; each URI is asked for once and no

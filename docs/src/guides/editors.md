@@ -48,7 +48,8 @@ expressions must give:
   `jlens schema infer` creates one from sample documents; see the [schema guide](schema.md).
   Its `$ref`s to other files are followed when the files are at the same relative paths from
   the schema's; nothing is read from the network, nor from a file a `$ref` names by an
-  absolute path (`/etc/common.json`) or on another drive, and a `$ref` that is not followed is
+  absolute path (`/etc/common.json`), written so or through an `$id`, or on another drive,
+  and a `$ref` that is not followed is
   shown as a message and leaves its place unchecked
   ([A schema in several documents](schema.md#a-schema-in-several-documents)).
 - **`variables`** declares the variables the expressions are evaluated with, with a JSON Schema
@@ -74,9 +75,10 @@ one schema hold at most 64 MiB in all: a repository opened in the editor cannot 
 device or a pipe. Workspace folders added or removed while the editor runs bring their
 `jlens.json` or take it away.
 
-For a workspace the editor does not trust, `jlens lsp --untrusted` reads schemas only from
-files inside the workspace folder whose configuration names them: a `schema` or a `$ref` that
-leads out of it through `..`, or through a symbolic link, is reported and not read. The VS Code
+For a workspace the editor does not trust, `jlens lsp --untrusted` reads `jlens.json` and
+schemas only from files inside the workspace folder whose configuration names them: a
+`jlens.json`, a `schema` or a `$ref` that leads out of it through `..`, or through a symbolic
+link, is reported and not read, a path through `..` before anything outside is looked at. The VS Code
 extension passes it until the workspace is trusted.
 
 The client can also pass the same object as `initializationOptions`, relative to the first

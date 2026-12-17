@@ -282,7 +282,8 @@ schema cannot be, ends with exit code 2.
 
 A schema whose `$ref`s lead to other files is read with them, when they are at the same
 relative paths from the schema's file; nothing is read from the network, nor from a file a
-`$ref` names by an absolute path, and one schema reads at most 64 MiB. A `$ref` that is not
+`$ref` names by an absolute path, written so or through an `$id`, and one schema reads at most
+64 MiB. A `$ref` that is not
 followed prints a `warning:` line on standard error and leaves its place unknown, so nothing
 is reported under it; the exit code does not change. So does a keyword the load does not read,
 such as `$dynamicRef`. One more `warning:` line names the tuples that say nothing of the items
@@ -459,7 +460,8 @@ All are described in the [schema guide](schema.md); `uses` and `changes` in
 
 Runs the language server on standard input and output. Editors start it; it is configured by
 the `jlens.json` of each workspace folder. With `--untrusted`, for a workspace the editor does
-not trust, it reads schemas only from files inside the folder whose `jlens.json` names them. It
+not trust, it reads `jlens.json` and schemas only from files inside the folder whose
+`jlens.json` names them, symbolic links resolved. It
 ends when the client asks it to, with exit code 1 when `exit` comes before `shutdown`. See the
 [editors guide](editors.md).
 

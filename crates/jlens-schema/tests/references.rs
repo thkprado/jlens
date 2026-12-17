@@ -732,6 +732,71 @@ fn a_file_named_by_an_absolute_path_is_not_beside_the_schema() {
     );
 }
 
+/// A relative `$ref` resolved against an `$id` written as an absolute path names a place of
+/// the file system, as the same `$ref` written absolute does (roadmap 0.40 #36): its document
+/// is asked for without a path. Relative `$id`s keep the path, and the document's own `$id` is
+/// the base of the paths; a document given for a path counts its own `$id` too.
+#[test]
+fn a_ref_under_an_absolute_id_is_not_beside_the_schema() {
+    let ask = |schema: &serde_json::Value, given: &[(&str, serde_json::Value)]| {
+        let mut asked = Vec::new();
+        SchemaLoader::new()
+            .load_asking("file:///work/s/main.json", schema, |uri, relative| {
+                asked.push((uri.to_owned(), relative.map(str::to_owned)));
+                Ok(given
+                    .iter()
+                    .find(|(path, _)| Some(*path) == relative)
+                    .map(|(_, document)| document.clone()))
+            })
+            .unwrap();
+        asked.sort();
+        asked
+    };
+    let relative = |p: &str| Some(p.to_owned());
+    let main = json!({"properties": {
+        "a": {"$id": "file:///outside/anchor.json", "$ref": "secret.json"},
+        "b": {"$id": "/elsewhere/anchor.json", "properties": {"c": {"$ref": "other.json"}}},
+        "d": {"$id": "sub/anchor.json", "$ref": "kept.json"},
+        "e": {"$id": "file:///outside/x.json", "properties": {
+            "f": {"$id": "y/z.json", "$ref": "deeper.json"}
+        }}
+    }});
+    assert_eq!(
+        ask(&main, &[]),
+        [
+            ("file:///elsewhere/other.json".to_owned(), None),
+            ("file:///outside/secret.json".to_owned(), None),
+            ("file:///outside/y/deeper.json".to_owned(), None),
+            (
+                "file:///work/s/sub/kept.json".to_owned(),
+                relative("sub/kept.json")
+            ),
+        ]
+    );
+    // The document's own `$id`, even absolute, is the base of the paths.
+    let own = json!({"$id": "file:///elsewhere/main.json", "$ref": "beside.json"});
+    assert_eq!(
+        ask(&own, &[]),
+        [(
+            "file:///elsewhere/beside.json".to_owned(),
+            relative("beside.json")
+        )]
+    );
+    // A document given for a path: its own `$id` is one more on the way.
+    let main = json!({"properties": {"a": {"$ref": "common.json"}}});
+    let common = json!({"$id": "file:///outside/common.json", "$ref": "secret.json"});
+    assert_eq!(
+        ask(&main, &[("common.json", common)]),
+        [
+            ("file:///outside/secret.json".to_owned(), None),
+            (
+                "file:///work/s/common.json".to_owned(),
+                relative("common.json")
+            ),
+        ]
+    );
+}
+
 #[test]
 fn a_load_that_asks_fails_with_the_answer_s_error_and_stops_asking() {
     let main = json!({"$ref": "a.json"});

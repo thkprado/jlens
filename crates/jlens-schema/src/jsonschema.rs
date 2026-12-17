@@ -238,8 +238,10 @@ impl<'d> SchemaLoader<'d> {
     /// schema's is. It answers with the document, `None` for one it does not have, which the
     /// report then names, or an error, which fails the load. Each URI is asked for once, and no
     /// more than 256 of them. A `file:` document that only `$ref`s written as absolute paths
-    /// lead to (`/etc/common.json`, `file:///etc/common.json`) is asked for without a path:
-    /// such a `$ref` names a place of the file system, not one beside the schema.
+    /// lead to (`/etc/common.json`, `file:///etc/common.json`), or resolved against an `$id`
+    /// written as one (`"$id": "file:///etc/anchor.json"` above `"$ref": "common.json"`), is
+    /// asked for without a path: such a `$ref` names a place of the file system, not one
+    /// beside the schema. The document's own `$id` is the base of the paths, and does not count.
     ///
     /// ```
     /// use jlens_schema::SchemaLoader;
@@ -293,11 +295,11 @@ impl<'d> SchemaLoader<'d> {
                     continue;
                 }
                 asked.push(missing.to_owned());
-                // A `file:` document that only absolute paths lead to is not beside the schema.
+                // A `file:` document that only absolute paths lead to, written so or through an
+                // `$id`, is not beside the schema.
                 let beside = !is_file(missing)
-                    || report.unresolved.iter().any(|u| {
-                        u.document.as_deref() == Some(missing) && is_relative_path(&u.reference)
-                    });
+                    || (report.unresolved.iter())
+                        .any(|u| u.document.as_deref() == Some(missing) && u.by_path);
                 let relative = beside.then(|| relative(&base, missing)).flatten();
                 if let Some(document) = give(missing, relative.as_deref())? {
                     given.push((missing.to_owned(), document));
@@ -377,6 +379,13 @@ pub struct UnresolvedRef {
     /// no such place.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<String>,
+    /// Whether the `$ref` is a relative path (`common.json`, `../shared/a.json`) that only
+    /// `$id`s written as relative paths stand between it and its document's base, so that it
+    /// names a file beside that document: one resolved against an `$id` such as
+    /// `file:///etc/anchor.json` or `/etc/anchor.json` names a place of the file system, as
+    /// an absolute `$ref` does.
+    #[serde(skip)]
+    by_path: bool,
 }
 
 /// A keyword that a load did not read: the place of the schema that has it is unknown.
@@ -1095,23 +1104,28 @@ struct Index<'d> {
     /// From the URI of each document and of each schema with an `$id` to its root, and from
     /// `uri#anchor` to the schema with that `$anchor`.
     places: HashMap<String, &'d JsonValue>,
-    /// Each schema with a `$ref`, the base it is resolved against, and its text.
-    references: Vec<(&'d JsonValue, String, &'d str)>,
+    /// Each schema with a `$ref`, the base it is resolved against, its text, and whether it
+    /// is a relative path that no `$id` but relative paths stands between it and its document
+    /// (see [`UnresolvedRef::by_path`]).
+    references: Vec<(&'d JsonValue, String, &'d str, bool)>,
     /// The number of JSON values, with the weight of what the shapes keep of them as written
     /// ([`kept_weight`]).
     values: u64,
 }
 
 impl<'d> Index<'d> {
-    /// Reads `document`, given as the one `uri` names.
-    fn add(&mut self, uri: &str, document: &'d JsonValue) {
+    /// Reads `document`, given as the one `uri` names. When it is `first`, the document a load
+    /// reads, its own `$id` is the base [`SchemaLoader::load_asking`] gives paths from.
+    fn add(&mut self, uri: &str, document: &'d JsonValue, first: bool) {
         let base = split_fragment(&resolve("", uri)).0.to_owned();
         self.places.entry(base.clone()).or_insert(document);
         // Iterative, so that a deep document cannot overflow the stack. A value is read as a
         // schema, or as a map from names to schemas (`properties`), whose own names are not
         // keywords.
-        let mut pending = vec![(document, std::rc::Rc::<str>::from(base), true)];
-        while let Some((node, mut base, schema)) = pending.pop() {
+        // With each value, whether every `$id` above it that is not the first document's own is
+        // a relative path, so that its base is still a path from the document's.
+        let mut pending = vec![(document, std::rc::Rc::<str>::from(base), true, true)];
+        while let Some((node, mut base, schema, mut by_path)) = pending.pop() {
             self.values += 1;
             match node {
                 JsonValue::Object(map) if schema => {
@@ -1128,6 +1142,8 @@ impl<'d> Index<'d> {
                             let uri = split_fragment(&uri).0;
                             self.places.entry(uri.to_owned()).or_insert(node);
                             base = uri.into();
+                            by_path &=
+                                is_relative_path(id) || (first && std::ptr::eq(node, document));
                         }
                         None => {}
                     }
@@ -1136,7 +1152,9 @@ impl<'d> Index<'d> {
                         self.places.entry(place).or_insert(node);
                     }
                     if let Some(reference) = text("$ref") {
-                        self.references.push((node, base.to_string(), reference));
+                        let by_path = by_path && is_relative_path(reference);
+                        self.references
+                            .push((node, base.to_string(), reference, by_path));
                     }
                     for (key, value) in map {
                         match key.as_str() {
@@ -1146,17 +1164,19 @@ impl<'d> Index<'d> {
                             _ if key.starts_with("x-") => {}
                             "properties" | "patternProperties" | "dependentSchemas"
                             | "dependencies" | "$defs" | "definitions" => {
-                                pending.push((value, base.clone(), false));
+                                pending.push((value, base.clone(), false, by_path));
                             }
-                            _ => pending.push((value, base.clone(), true)),
+                            _ => pending.push((value, base.clone(), true, by_path)),
                         }
                     }
                 }
                 JsonValue::Object(map) => {
-                    pending.extend(map.values().map(|value| (value, base.clone(), true)));
+                    let children = map.values();
+                    pending.extend(children.map(|value| (value, base.clone(), true, by_path)));
                 }
                 JsonValue::Array(items) => {
-                    pending.extend(items.iter().map(|value| (value, base.clone(), true)));
+                    let children = items.iter();
+                    pending.extend(children.map(|value| (value, base.clone(), true, by_path)));
                 }
                 _ => {}
             }
@@ -1205,6 +1225,9 @@ struct Importer<'d> {
     /// The `$ref`s the import met that lead to nothing: the schema's address, and its text
     /// and what it is missing.
     unresolved: IndexMap<usize, (&'d str, Option<usize>)>,
+    /// The schemas whose `$ref` is a path from their document's folder
+    /// ([`UnresolvedRef::by_path`]), by their addresses.
+    by_path: HashSet<usize>,
     /// The schemas the import met with a keyword it does not read: their addresses, and the
     /// keyword.
     unread: IndexMap<usize, &'static str>,
@@ -1249,13 +1272,17 @@ impl<'d> Importer<'d> {
             references: Vec::new(),
             values: 0,
         };
-        for (uri, document) in &documents {
-            index.add(uri, document);
+        for (i, (uri, document)) in documents.iter().enumerate() {
+            index.add(uri, document, i == 0);
         }
         let mut targets: IndexMap<usize, &'d JsonValue> = IndexMap::new();
         let mut missing = IndexMap::new();
         let mut references = HashMap::with_capacity(index.references.len());
-        for (node, base, reference) in &index.references {
+        let mut by_path = HashSet::new();
+        for (node, base, reference, path) in &index.references {
+            if *path {
+                by_path.insert(address(node));
+            }
             let uri = resolve(base, reference);
             let target = match index.find(&uri) {
                 Ok(target) => Target::Found(targets.insert_full(address(target), target).0),
@@ -1310,6 +1337,7 @@ impl<'d> Importer<'d> {
             root,
             missing,
             unresolved: IndexMap::new(),
+            by_path,
             unread: IndexMap::new(),
             open_tuples: IndexSet::new(),
             definitions: Definitions::new(),
@@ -1483,6 +1511,7 @@ impl<'d> Importer<'d> {
                 reference: (*reference).to_owned(),
                 uri,
                 document,
+                by_path: self.by_path.contains(node),
             });
         }
         for (node, keyword) in &self.unread {

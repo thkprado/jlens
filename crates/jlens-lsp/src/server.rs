@@ -91,9 +91,9 @@ pub fn run(connection: &Connection) -> Result<(), Error> {
     run_with(connection, Trust::Trusted)
 }
 
-/// Runs the server as [`run`] does, reading the schemas of the configurations as `trust`
+/// Runs the server as [`run`] does, reading the configurations and their schemas as `trust`
 /// allows: when [`Trust::Untrusted`], only from files inside the workspace folder whose
-/// configuration names them, for a workspace the editor does not trust.
+/// configuration names them, `jlens.json` included, for a workspace the editor does not trust.
 pub fn run_with(connection: &Connection, trust: Trust) -> Result<(), Error> {
     let (id, params) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
@@ -287,8 +287,9 @@ impl Server<'_> {
     /// configuration.
     fn load_folders(&mut self) -> Result<(), Error> {
         let mut problems = Vec::new();
+        let trust = self.trust;
         for (root, entries) in &mut self.folders {
-            *entries = config::load(root).unwrap_or_else(|e| {
+            *entries = config::load_with(root, trust).unwrap_or_else(|e| {
                 problems.push(e);
                 Vec::new()
             });

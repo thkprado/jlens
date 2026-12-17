@@ -145,7 +145,8 @@ pub struct Made {
 /// Reads the JSON Schema in the file `path`. A `$ref` to another document is followed into the
 /// file at the same relative path from this one as between the two URIs (`common.json`,
 /// `../shared/common.json`), when there is one, and never anywhere else: nothing is fetched, and
-/// a `$ref` written as an absolute path is not followed. The documents of one load hold at
+/// a `$ref` written as an absolute path, or resolved against an `$id` written as one, is not
+/// followed. The documents of one load hold at
 /// most [`MAX_LOAD_BYTES`]. The report names the `$ref`s that were not followed.
 pub fn load_schema(path: &Path) -> Result<(Schema, LoadReport), String> {
     load_schema_within(path, None)
@@ -242,17 +243,31 @@ impl Reader {
             .is_none_or(|(within, _)| lexically_inside(path, within))
     }
 
-    fn read(&mut self, path: &Path) -> Result<Value, String> {
+    /// Fails unless `path` is inside the folder, if any: by its names first, so that nothing
+    /// outside is looked at, then with its symbolic links resolved.
+    fn check(&self, path: &Path) -> Result<(), String> {
         let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         if let Some((given, within)) = &self.within {
-            let inside = std::fs::canonicalize(path).map_err(|e| failed(&e))?;
-            if !lexically_inside(path, given) || !inside.starts_with(within) {
-                return Err(failed(&format!(
+            let outside = || {
+                failed(&format!(
                     "outside the folder {}, in a workspace that is not trusted",
                     given.display()
-                )));
+                ))
+            };
+            if !lexically_inside(path, given) {
+                return Err(outside());
+            }
+            let inside = std::fs::canonicalize(path).map_err(|e| failed(&e))?;
+            if !inside.starts_with(within) {
+                return Err(outside());
             }
         }
+        Ok(())
+    }
+
+    fn read(&mut self, path: &Path) -> Result<Value, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        self.check(path)?;
         let text = read_text(path).map_err(|e| failed(&e))?;
         let size = text.len() as u64;
         if size > self.left {
@@ -536,10 +551,21 @@ pub fn parse(value: &Value, root: &Path) -> Result<Vec<Entry>, String> {
 
 /// Reads `jlens.json` in `root`. A missing file is an empty configuration.
 pub fn load(root: &Path) -> Result<Vec<Entry>, String> {
+    load_with(root, Trust::Trusted)
+}
+
+/// Reads `jlens.json` in `root` as [`load`] does, and when `trust` is [`Trust::Untrusted`],
+/// only if the file, its symbolic links resolved, is inside `root`.
+pub fn load_with(root: &Path, trust: Trust) -> Result<Vec<Entry>, String> {
     let path = root.join(FILE_NAME);
     match std::fs::metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        _ => load_file(&path, root),
+        _ => {
+            if trust == Trust::Untrusted {
+                Reader::new(Some(root))?.check(&path)?;
+            }
+            load_file(&path, root)
+        }
     }
 }
 
@@ -726,6 +752,43 @@ mod tests {
             std::os::unix::fs::symlink(root.join("b.json"), work.join("link.json")).unwrap();
             let err = reader.read(&work.join("link.json")).unwrap_err();
             assert!(err.contains("outside the folder"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// In a workspace that is not trusted, a path outside is refused by its names before the
+    /// file system is asked about it, whether its file exists or not, and `jlens.json` is read
+    /// only from inside the folder (roadmap 0.40 #36).
+    #[test]
+    fn untrusted_workspaces_read_nothing_outside() {
+        let root = std::env::temp_dir().join(format!("jlens-lsp-untrusted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(root.join("secret.json"), r#"{"*.jsonata": {"token": 1}}"#).unwrap();
+        let mut reader = Reader::new(Some(&work)).unwrap();
+        for name in ["secret.json", "missing.json"] {
+            let err = reader.read(&work.join("..").join(name)).unwrap_err();
+            assert!(err.contains("outside the folder"), "{err}");
+        }
+
+        std::fs::write(work.join(FILE_NAME), r#"{"*.jsonata": {}}"#).unwrap();
+        assert_eq!(load_with(&work, Trust::Untrusted).unwrap().len(), 1);
+        std::fs::remove_file(work.join(FILE_NAME)).unwrap();
+        assert!(load_with(&work, Trust::Untrusted).unwrap().is_empty());
+        // A link to a file outside: read when trusted, refused when not.
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(root.join("secret.json"), work.join(FILE_NAME));
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(root.join("secret.json"), work.join(FILE_NAME));
+        // Windows makes links only for an administrator or in developer mode.
+        if linked.is_ok() {
+            let err = load_with(&work, Trust::Trusted).unwrap_err();
+            assert!(err.contains("token"), "{err}");
+            let err = load_with(&work, Trust::Untrusted).unwrap_err();
+            assert!(err.contains("outside the folder"), "{err}");
+            assert!(!err.contains("token"), "{err}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -112,7 +112,9 @@ beside `schemas/order.json`, `"$ref": "common.json"` is `schemas/common.json` an
 path between `https://example.com/schemas/order.json` and
 `https://example.com/schemas/common.json` is `common.json`) or not. A document on another
 host or drive, one that a `$ref` names only by an absolute path (`/etc/common.json`,
-`file:///etc/common.json`), or one with no file there, is not read, and one schema reads at
+`file:///etc/common.json`) or resolves against an `$id` written as one (a subschema's
+`"$id": "file:///etc/anchor.json"` above `"$ref": "common.json"`), or one with no file there,
+is not read, and one schema reads at
 most 64 MiB of documents. In a workspace the editor does not trust, the language server reads
 no file outside the workspace folder ([editors guide](editors.md#configuration-jlensjson)). A variable's schema in `jlens.json` refers to
 files from the folder of `jlens.json`. For each document that was not found, each `$ref`
@@ -125,7 +127,8 @@ is not JSON does.
 In the Rust crate, `SchemaLoader::load_asking` is that loop: it asks a function for each
 document the load misses, with its URI and its relative path from the schema, then for the
 documents those refer to, each URI once and no more than 256. A `file:` document that only
-`$ref`s written as absolute paths lead to comes without a relative path.
+`$ref`s written as absolute paths lead to, or resolved against an `$id` written as one, comes
+without a relative path.
 
 What JSON Schema has no keyword for travels in jlens's own `x-jlens-*` keywords, which other
 tools ignore. jlens writes them and reads them back, so they can also be written by hand:

@@ -67,7 +67,9 @@ fn encode(text: &str, out: &mut String) {
 }
 
 /// The path of a `file:` URI: `file:///home/a/b.jsonata`, `file:///c%3A/a/b.jsonata`, or a UNC
-/// path such as `file://server/share/b.jsonata` on Windows. Other URIs (`untitled:`) have none.
+/// path such as `file://server/share/b.jsonata` on Windows, whose host must be a server's name
+/// (not `.` or `?`, which name devices and verbatim paths) and whose share must be named.
+/// Other URIs (`untitled:`) have none, nor does a path holding a NUL.
 pub fn path_of(uri: &str) -> Option<PathBuf> {
     let scheme = uri.get(..5)?;
     if !scheme.eq_ignore_ascii_case("file:") {
@@ -82,12 +84,16 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
         },
         None => ("", rest),
     };
+    let (host, path) = (decode(host)?, decode(path)?);
+    if host.contains('\0') || path.contains('\0') {
+        return None;
+    }
     let host = if host.eq_ignore_ascii_case("localhost") {
         ""
     } else {
-        host
+        &host
     };
-    to_path(&decode(host)?, &decode(path)?)
+    to_path(host, &path)
 }
 
 /// Percent-decodes, failing on malformed escapes and on text that is not UTF-8.
@@ -112,7 +118,15 @@ fn decode(text: &str) -> Option<String> {
 fn to_path(host: &str, path: &str) -> Option<PathBuf> {
     let path = path.replace('/', "\\");
     if !host.is_empty() {
-        return Some(PathBuf::from(format!(r"\\{host}{path}")));
+        // A server's name, and a share: `\\.\pipe` and `\\?\C:` are not shares, and a
+        // separator in the host would move the share.
+        let server = host
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))
+            && host.chars().any(|c| c != '.');
+        let share = path.strip_prefix('\\').and_then(|p| p.split('\\').next());
+        let share = share.is_some_and(|s| !s.is_empty() && !s.contains([':', '?', '*']));
+        return (server && share).then(|| PathBuf::from(format!(r"\\{host}{path}")));
     }
     // `\c:\a` is `c:\a`.
     let bytes = path.as_bytes();
@@ -226,6 +240,30 @@ mod tests {
             Some(PathBuf::from(r"C:\a"))
         );
         assert_eq!(path_of("file:///work/a"), None, "no drive");
+        // Hosts that name no server, or a share that is not one (roadmap 0.40 #36).
+        for uri in [
+            "file://./pipe/foo",
+            "file://%3F/C:/Windows/win.ini",
+            "file://?/C:/a",
+            "file://a%5Cb/c",
+            "file://a%2Fb/c/d",
+            "file://../c/d",
+            "file://server",
+            "file://server/",
+            "file://server//a",
+            "file://server/c:/a",
+            "file:///C:/a%00b",
+        ] {
+            assert_eq!(path_of(uri), None, "{uri}");
+        }
+        assert_eq!(
+            path_of("file://%6Cocalhost/C:/a.jsonata"),
+            Some(PathBuf::from(r"C:\a.jsonata"))
+        );
+        assert_eq!(
+            path_of("file://my-server.corp/share$/a"),
+            Some(PathBuf::from(r"\\my-server.corp\share$\a"))
+        );
     }
 
     #[cfg(not(windows))]
@@ -240,5 +278,11 @@ mod tests {
             Some(PathBuf::from("/home/a"))
         );
         assert_eq!(path_of("file://server/share/a"), None, "a remote host");
+        assert_eq!(
+            path_of("file://%6Cocalhost/home/a"),
+            Some(PathBuf::from("/home/a")),
+            "decoded before it is compared"
+        );
+        assert_eq!(path_of("file:///home/a%00b"), None);
     }
 }
