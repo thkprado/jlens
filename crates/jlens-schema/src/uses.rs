@@ -722,12 +722,12 @@ impl LanguageService {
             })
             .map(|(name, read)| (name.clone(), collect(declared(name).flatten(), read)))
             .collect();
+        // `$eval` may read any of them whole, one the expression reads in part too.
         if reads.every_binding() {
-            for (name, schema) in &self.variables {
-                if let Some(schema) = schema {
-                    bindings
-                        .entry(name.clone())
-                        .or_insert_with(|| collect(Some(schema), &Read::Whole));
+            for (name, _) in &self.variables {
+                let schema = declared(name).flatten();
+                if schema.is_some() || bindings.contains_key(name) {
+                    bindings.insert(name.clone(), collect(schema, &Read::Whole));
                 }
             }
         }
@@ -792,7 +792,10 @@ impl LanguageService {
     /// reading its arguments alone, for the analysis of what an expression reads.
     pub(crate) fn host_bindings(&self) -> Bindings {
         let mut bindings = Bindings::new();
-        for function in &self.functions {
+        // A declared variable hides the function of its name.
+        let functions =
+            (self.functions.iter()).filter(|f| self.variables.iter().all(|(n, _)| *n != f.name));
+        for function in functions {
             let host = match &function.signature {
                 Some(signature) => HostFunction::with_signature(signature, |_, _| Ok(None)),
                 None => Ok(HostFunction::new(0, |_, _| Ok(None))),

@@ -2300,7 +2300,13 @@ impl LanguageService {
                     Some(&(shape, defs, field)) => {
                         let shapes: Vec<(&Shape, &Definitions)> =
                             given.iter().map(|&(s, d, _)| (s, d)).collect();
-                        let mut s = format!("`{name}`: {}", summary_of(&shapes));
+                        // A context that may be anything may give the field any value too.
+                        let summary = if elements.partial {
+                            "unknown".to_owned()
+                        } else {
+                            summary_of(&shapes)
+                        };
+                        let mut s = format!("`{name}`: {summary}");
                         if let Some(docs) = shape_docs(shape, defs, field) {
                             s.push_str("\n\n");
                             s.push_str(&docs);
@@ -2316,11 +2322,10 @@ impl LanguageService {
                 ty,
                 scope,
             } => {
-                // A variable bound in the expression, or the host's, hides a built-in function
-                // of its name; a host function hides the host's variable.
+                // A variable bound in the expression, or the host's, hides a function of its
+                // name, built in or declared, as the typing and the checks of calls read it.
                 let bound = scope.iter().any(|(n, _)| n == name)
-                    || (self.variables.iter().any(|(n, _)| n == name)
-                        && !self.functions.iter().any(|f| f.name == name));
+                    || self.variables.iter().any(|(n, _)| n == name);
                 let contents = match self.function(name).filter(|_| !bound) {
                     Some(f) => format!("`${}{}`\n\n{}", f.name, f.signature, f.summary),
                     None => match variable_summary(ty) {

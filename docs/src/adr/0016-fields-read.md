@@ -67,7 +67,8 @@ makes it `{}`, which is false.
 
 `Reads` and `Read` have a union: what either reads. `Whole` absorbs everything; two `Fields`
 merge their maps, uniting the `Read`s of a field present in both; the input and each binding
-unite the same way, and the flag is or-ed. The union is commutative, associative and
+unite the same way, and the flag is or-ed; where it is set, every binding is whole, as an
+expression's own `Reads` gives them (0.40 #34). The union is commutative, associative and
 idempotent. An input cut by the union of several expressions' `Reads` gives each of them its
 result, since each `Read` of the union contains that expression's own. The analysis stays per
 expression; an application unites the results it needs, and decision 9's parse takes a result,

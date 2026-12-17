@@ -546,11 +546,22 @@ pub(crate) fn summary(shape: &Shape, defs: &Definitions) -> String {
 }
 
 /// The [`summary`] of a value that has one of `shapes`: `unknown` when one of them says
-/// nothing of its type.
+/// nothing of its type, or may be anything (a member of no type, a reference not resolved).
 pub(crate) fn summary_of(shapes: &[(&Shape, &Definitions)]) -> String {
-    fn parts(shape: &Shape, defs: &Definitions, depth: usize, out: &mut Vec<String>) -> bool {
+    /// Pushes the types of `shape` to `out`, and gives whether it may be null; `None` where it
+    /// may be anything.
+    fn parts(
+        shape: &Shape,
+        defs: &Definitions,
+        depth: usize,
+        out: &mut Vec<String>,
+    ) -> Option<bool> {
+        let (members, unknown) = members_of(shape, defs);
+        if unknown || members.iter().any(|m| m.types.is_empty()) {
+            return None;
+        }
         let mut null = false;
-        for member in members_of(shape, defs).0 {
+        for member in members {
             for t in &member.types {
                 let part = match t {
                     JsonType::Null => {
@@ -559,8 +570,9 @@ pub(crate) fn summary_of(shapes: &[(&Shape, &Definitions)]) -> String {
                     }
                     JsonType::Array => match member.shape.items.as_deref() {
                         Some(items) if depth < 8 => {
+                            // Items that may be anything push nothing: `array` alone.
                             let mut inner = Vec::new();
-                            if parts(items, member.defs, depth + 1, &mut inner) {
+                            if parts(items, member.defs, depth + 1, &mut inner) == Some(true) {
                                 inner.push("null".to_owned());
                             }
                             if inner.is_empty() {
@@ -578,17 +590,17 @@ pub(crate) fn summary_of(shapes: &[(&Shape, &Definitions)]) -> String {
                 }
             }
         }
-        null
+        Some(null)
     }
     // The shapes' types in order, `null` last; unknown if one of them gives none.
     let mut out = Vec::new();
     let mut null = false;
     for &(shape, defs) in shapes {
         let mut one = Vec::new();
-        let one_null = parts(shape, defs, 0, &mut one);
-        if one.is_empty() && !one_null {
-            return "unknown".to_owned();
-        }
+        let one_null = match parts(shape, defs, 0, &mut one) {
+            Some(null) if null || !one.is_empty() => null,
+            _ => return "unknown".to_owned(),
+        };
         null |= one_null;
         for part in one {
             if !out.contains(&part) {

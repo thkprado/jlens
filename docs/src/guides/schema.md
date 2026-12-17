@@ -591,7 +591,9 @@ result names: with `$valid` declared `<jj:b>`, `$valid(code, ['1'])` and
 never undefined: the evaluation does not check a host function's result against its signature,
 so the signature is the application's promise. Declare a function that may give nothing, as one
 that cannot read its argument, without a result type (`<jj>`), and its calls are not known. A
-variable of the expression of the same name hides the function, as it does during evaluation.
+variable of the expression of the same name hides the function, as it does during evaluation, and
+so does a variable declared to the service, in the typing, the checks of calls, hover and `uses`.
+`x ~> $f` is the call `$f(x)`, typed as one.
 
 A path over several items gives a **sequence**: one value alone, or several in an array.
 `lines.price` is a number for an order of one line and an array for an order of two, so a
@@ -691,8 +693,10 @@ The paths are those of the analysis of the reads, which is an upper bound. Where
 value, they are the fields the expression names, those of a predicate included. Where it does
 not (`*`, `**`, `$eval`, a value given to a host function), the value is read whole, and every
 path the schema has under it is listed. `$eval` can also read any variable: the answer then has
-`"everyBinding": true`, and every variable declared with a schema, whole. The host functions
-declared to the service are not values, and are left out of `bindings`.
+`"everyBinding": true`, and every variable declared with a schema, whole, as is a variable it
+reads in part (in the union of the reads of several expressions, or in `Reads` given as JSON). The
+host functions declared to the service are not values, and are left out of `bindings`, unless a
+variable declared of the same name hides them.
 
 The call of a function that is not built in reads the context of its call whole, as a host
 function written in Rust can read it: `$describe(items[0])` at the top of an expression uses the

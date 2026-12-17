@@ -437,7 +437,8 @@ impl<'s> Ty<'s> {
             partial: elements.partial,
             ..Ty::default()
         };
-        let mut miss = self.may_be_empty();
+        // The lookup finds nothing in an empty array, at any depth (`x` over `[[]]`).
+        let mut miss = self.may_be_empty() || self.may_hold_empty_arrays();
         for shape in &elements.shapes {
             let field = shape.shape.fields.get(name);
             miss |= shape.types.iter().any(|t| *t != JsonType::Object)
@@ -744,7 +745,8 @@ impl<'s> Walker<'s, '_> {
                     // A step that a parent operator (`%`) refers to binds the item it is
                     // evaluated against, under the operator's label. The item is always there.
                     if let Some(label) = &step.attrs.ancestor_label {
-                        scope.push((label.clone(), cur.elements()));
+                        let item = if i == 0 { cur.elements() } else { cur.clone() };
+                        scope.push((label.clone(), item));
                     }
                     let res = self.step(step, &cur, scope);
                     if i < last && res.partial {
@@ -768,7 +770,11 @@ impl<'s> Walker<'s, '_> {
                     }
                     sequence = several.or(res.sequence);
                     several = several.or(res.sequence);
-                    let mut elements = res.elements();
+                    // What the step's filters, and the steps after it, read of its result: the
+                    // items one level down, as the path's sequence gives them, so that the
+                    // items of `array<array<T>>` are arrays (`m.($count($))`), or tuples whose
+                    // positions are known.
+                    let mut elements = Self::read_after(step, &res);
                     // What the filters keep. A literal index, `point[1]`, takes one item: of a
                     // tuple, the item at its position, and an index after it takes an item
                     // of that item, `rows[0][1]`. The position holds where the step gives one
@@ -779,6 +785,8 @@ impl<'s> Walker<'s, '_> {
                     // `rows[$i][$j]`, or the values a test kept.
                     let mut kept: Option<Ty<'s>> = None;
                     let mut held = Held::Value;
+                    // What the next step reads of the values the last filter kept.
+                    let mut next = Held::Value;
                     let mut literal_so_far = true;
                     let mut one_array = None;
                     // Whether the value the next filter reads may hold several items, and the
@@ -809,10 +817,16 @@ impl<'s> Walker<'s, '_> {
                             constant,
                         } = stage
                         {
+                            // The items the filter runs over: those of the step's result, or what
+                            // the filter before held.
+                            let reads = match &kept {
+                                Some(kept) => held.read(kept),
+                                None => elements.clone(),
+                            };
                             let over = if step.attrs.focus.is_some() {
                                 &cur
                             } else {
-                                &elements
+                                &reads
                             };
                             let test = self.walk(expr, over, scope);
                             undefined = undefined.or(Some(*span));
@@ -830,38 +844,43 @@ impl<'s> Walker<'s, '_> {
                                 (None, Some(index)) => res.item_at(index).filter(|_| {
                                     *one_array.get_or_insert_with(|| {
                                         let over = if i == 0 { ctx } else { &result };
-                                        let whole = i == 0
-                                            && matches!(step.kind, NodeKind::Variable { .. });
+                                        // A variable gives one value for each item: `$` the
+                                        // item itself.
+                                        let whole = matches!(step.kind, NodeKind::Variable { .. });
                                         !bound && (whole || !over.items().has_arrays())
                                     })
                                 }),
                                 _ => None,
                             };
-                            let item = match position {
-                                Some(item) => item,
-                                None => held.read(kept.as_ref().unwrap_or(&res)),
-                            };
-                            // The filters after a literal index, and the next step, read the
-                            // item it took.
-                            if literal.is_some() {
-                                elements = item.elements();
-                            }
+                            let item = position.unwrap_or(reads);
                             if number {
                                 over_several = item.may_hold_several();
                             }
                             kept = Some(item);
                             let chained = matches!(stages.get(ss + 1), Some(Stage::Filter { .. }));
-                            held = Held::after(expr, &test, *constant, chained);
+                            next = Held::after(expr, &test, *constant, true);
+                            held = if chained { next } else { Held::Value };
                         }
+                    }
+                    // The next step reads what the last filter held, as a filter after it would:
+                    // the items of the one value an index took, or the values a test kept.
+                    if let Some(kept) = &kept {
+                        elements = next.read(kept);
                     }
                     // The next steps run over several items where this one gave arrays, or
                     // its filters may have kept several items or an array.
                     sequence = sequence.or(kept_several);
+                    // A step that may be anything may give an array too: the steps after it may
+                    // run over several items, which a step that does not read them, the root
+                    // `$$`, gives as several values (`$v.$$.id`).
                     let gives_several = match &kept {
                         Some(kept) => {
-                            kept_several.is_some() || kept.has_arrays() || kept.form != Form::Value
+                            kept_several.is_some()
+                                || kept.has_arrays()
+                                || kept.form != Form::Value
+                                || kept.partial
                         }
-                        None => arrays || cons,
+                        None => arrays || cons || res.partial,
                     };
                     if gives_several {
                         several = several.or(Some(step.span));
@@ -1097,6 +1116,10 @@ impl<'s> Walker<'s, '_> {
                         ctx,
                         scope,
                     ),
+                    // `x ~> $f` is the call `$f(x)`.
+                    NodeKind::Variable { .. } if rhs.attrs.predicate.is_empty() => {
+                        self.call(rhs.span, rhs, &[], Some((lhs.span, value)), ctx, scope)
+                    }
                     _ => {
                         self.walk(rhs, ctx, scope);
                         Ty::unknown()
@@ -1140,12 +1163,13 @@ impl<'s> Walker<'s, '_> {
             NodeKind::Placeholder | NodeKind::Error { .. } => Ty::unknown(),
         };
         let mut ty = ty;
-        let mut elements = ty.elements();
         // Whether the filters so far were literal indexes, each of which takes one item of
         // one value: the next one takes an item of that item. A step read outside a path may
         // read the items of several arrays.
         let mut one = !Self::is_simple_step(node);
         let mut held = Held::Value;
+        // What a group-by reads of the value: its items, or what the last filter held.
+        let mut next = Held::Value;
         let stages = &node.attrs.predicate;
         for (ss, stage) in stages.iter().enumerate() {
             if let Stage::Filter {
@@ -1154,7 +1178,9 @@ impl<'s> Walker<'s, '_> {
                 constant,
             } = stage
             {
-                let test = self.walk(expr, &elements, scope);
+                // The filter runs over the items of the value, one level down, or over what
+                // the filter before held.
+                let test = self.walk(expr, &held.read(&ty), scope);
                 // A filter gives the items it keeps: one for an index or of one value, a
                 // sequence otherwise. A literal index into a tuple gives the item at its
                 // position. A filter after another reads what that one held ([`Held`]).
@@ -1163,10 +1189,7 @@ impl<'s> Walker<'s, '_> {
                 one = literal.is_some();
                 ty = match literal.and_then(|index| ty.item_at(index)) {
                     // The filters after a literal index read the item it took.
-                    Some(item) => {
-                        elements = item.elements();
-                        item
-                    }
+                    Some(item) => item,
                     None => {
                         let sequence =
                             (!Self::number_filter(expr) && ty.may_hold_several()).then_some(*span);
@@ -1178,9 +1201,17 @@ impl<'s> Walker<'s, '_> {
                 };
                 ty.undefined = undefined;
                 let chained = matches!(stages.get(ss + 1), Some(Stage::Filter { .. }));
-                held = Held::after(expr, &test, *constant, chained);
+                next = Held::after(expr, &test, *constant, true);
+                held = if chained { next } else { Held::Value };
             }
         }
+        // A sequence a test kept is the one value it holds, where it holds one: the group reads
+        // its items then.
+        let next = match next {
+            Held::Sequence => Held::Either,
+            other => other,
+        };
+        let elements = next.read(&ty);
         // `[]` keeps what a filter gives an array, of one item too, as in a path: `1[][0]` is
         // `[1]`, and an index that selects an array gives that array (0.35 #9). Without a
         // filter, the value is kept as it is unless it is a sequence, which it may not be.
@@ -1236,6 +1267,22 @@ impl<'s> Walker<'s, '_> {
                 ctx.clone()
             }
             _ => self.walk(step, ctx, scope),
+        }
+    }
+
+    /// What the filters of `step` (`step.attrs.stages`) and the step after it read of `res`, the
+    /// step's result: its items, one level down. A filter that the step applies to its own value
+    /// (`$v[...]`, a block's) keeps a sequence that the evaluation gives as its one value where
+    /// it holds one: the step after reads the values a test kept, or the items of the one kept
+    /// (`$v[$count($) > 1].$`); after a number, the items of the item it took.
+    fn read_after(step: &Node, res: &Ty<'s>) -> Ty<'s> {
+        let last = step.attrs.predicate.iter().rev().find_map(|s| match s {
+            Stage::Filter { expr, .. } => Some(expr),
+            _ => None,
+        });
+        match last {
+            Some(expr) if !Self::number_filter(expr) => Held::Either.read(res),
+            _ => res.items(),
         }
     }
 

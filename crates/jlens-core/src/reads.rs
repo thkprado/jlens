@@ -251,7 +251,8 @@ impl Reads {
     }
 
     /// What either `Reads` reads: the input and each binding unite their `Read`s, and the
-    /// *every binding* flags are or-ed. An input cut by the union of several expressions'
+    /// *every binding* flags are or-ed; where it is set, every binding is read whole, as `$eval`
+    /// may read it. An input cut by the union of several expressions'
     /// `Reads` gives each of them its result.
     pub fn union(&self, other: &Reads) -> Reads {
         let mut reads = self.clone();
@@ -270,6 +271,13 @@ impl Reads {
             }
         }
         reads.every_binding |= other.every_binding;
+        // `$eval` may read any binding whole, one the other expression reads in part too, as
+        // an expression's own `Reads` gives it.
+        if reads.every_binding {
+            for read in reads.bindings.values_mut() {
+                *read = Read::Whole;
+            }
+        }
         reads
     }
 }
@@ -2355,5 +2363,14 @@ mod tests {
         );
         assert_eq!(a.union(&b), b.union(&a));
         assert_eq!(a.union(&a), a);
+
+        // A binding read in part by one is read whole where the other may read any binding.
+        let c: Reads = serde_json::from_value(json!({"bindings": {"y": {}}})).unwrap();
+        let eval = crate::Expression::compile("$eval('1')").unwrap().reads();
+        assert_eq!(
+            serde_json::to_value(c.union(&eval)).unwrap(),
+            json!({"input": true, "bindings": {"y": true}, "everyBinding": true})
+        );
+        assert_eq!(c.union(&eval), eval.union(&c));
     }
 }

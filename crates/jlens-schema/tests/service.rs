@@ -1784,13 +1784,23 @@ fn diagnostics_compare_the_result_with_the_expected_type() {
 
     // A variable declared without a shape may be anything: what is read from it is not known,
     // and gives no warning, but a step after it that does not read it, the root `$$`, is known,
-    // and undefined where the variable gives nothing.
+    // undefined where the variable gives nothing, and several values where it is an array.
     let unknown = boolean.clone().with_variable("v", None);
     assert_eq!(located(&unknown, "$v.x"), []);
     assert_eq!(located(&unknown, "$v.x > 100"), []);
     assert_eq!(
         located(&unknown, "$v.$$.total > 100"),
-        [("W0214".to_owned(), "$v".to_owned())]
+        [
+            ("W0215".to_owned(), "$v.$$.total".to_owned()),
+            ("W0214".to_owned(), "$v".to_owned())
+        ]
+    );
+    let number = order_service()
+        .with_result_type([Number])
+        .with_variable("v", None);
+    assert_eq!(
+        located(&number, "$v.$$.total ?? 0"),
+        [("W0213".to_owned(), "$v".to_owned())]
     );
 
     let number = order_service().with_result_type([Number]);
@@ -2601,4 +2611,166 @@ fn a_declared_functions_call_has_the_type_its_signature_declares() {
         .map(|d| d.code)
         .collect();
     assert_eq!(codes, ["W0212"]);
+}
+
+/// The code of the error evaluating `text` against `doc` gives, or `None` where it gives a value.
+fn fails(text: &str, doc: &Value) -> Option<String> {
+    let expr = jlens_core::Expression::compile(text).unwrap();
+    let result = expr.evaluate(Some(doc), &jlens_core::Bindings::new());
+    result.err().map(|e| e.code().to_owned())
+}
+
+/// The review of `ab70df7` (0.40 #34): a path reads the items of what each step gives one level
+/// down, as the evaluation's sequence does, so the items of an array of arrays are arrays, and
+/// those of an array of tuples tuples whose positions are known.
+#[test]
+fn steps_read_nested_arrays_one_level_down() {
+    use jlens_schema::JsonType::{Array, Number};
+    let svc = LanguageService::new(Some(
+        Schema::from_json_schema(&json!({
+            "type": "object",
+            "required": ["m", "p"],
+            "properties": {
+                "m": {"type": "array", "items": {"type": "array", "items": {
+                    "type": "object", "required": ["x"], "properties": {"x": {"type": "number"}}
+                }}},
+                "p": {"type": "array", "items": {
+                    "type": "array", "minItems": 2, "maxItems": 2,
+                    "prefixItems": [{"type": "string"}, {"type": "number"}]
+                }}
+            }
+        }))
+        .unwrap(),
+    ));
+    let doc = json!({"m": [[{"x": 1}, {"x": 2}], [{"x": 3}]], "p": [["a", 1], ["b", 2]]});
+    for (text, expected, error) in [
+        // `$` is an inner array, whose `x` are several values.
+        ("m[x > 1]", vec![("W0215", "x")], Some("T2010")),
+        ("m.($.x + 1)", vec![("W0215", "$.x")], Some("T2001")),
+        ("m.($count($) + 1)", vec![], None),
+        // A test in a path keeps the inner arrays, which the step after reads as they are.
+        (
+            "m[$count($) > 1].($.x + 1)",
+            vec![("W0215", "$.x")],
+            Some("T2001"),
+        ),
+        // `$` is a tuple, whose positions keep their types.
+        ("p.($[0] + 1)", vec![("W0209", "$[0]")], Some("T2001")),
+        ("p.($[1] + 1)", vec![], None),
+        ("p[$[1] > 1].($[1] + 1)", vec![], None),
+    ] {
+        let found = located(&svc, text);
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|(c, s)| (c.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(found, expected, "{text}");
+        assert_eq!(fails(text, &doc).as_deref(), error, "{text}");
+    }
+    assert_eq!(svc.result_type("p.$[1]").types, Some(vec![Number, Array]));
+
+    // A field looked up over an array of arrays finds nothing in an empty inner array.
+    let svc = LanguageService::new(Some(
+        Schema::from_json_schema(&json!({
+            "type": "array", "minItems": 1, "items": {"type": "array", "items": {
+                "type": "object", "required": ["x"], "properties": {"x": {"type": "number"}}
+            }}
+        }))
+        .unwrap(),
+    ));
+    let undefined = svc.result_type("x").undefined.unwrap();
+    assert_eq!(&"x"[undefined.start..undefined.end], "x");
+    let expr = jlens_core::Expression::compile("x").unwrap();
+    let empty = json!([[]]);
+    assert_eq!(
+        expr.evaluate(Some(&empty), &jlens_core::Bindings::new())
+            .unwrap(),
+        None
+    );
+}
+
+/// `x ~> $f` is the call `$f(x)`, typed and checked as one (0.40 #34).
+#[test]
+fn apply_to_a_function_name_is_a_call() {
+    use jlens_schema::FunctionDecl;
+    use jlens_schema::JsonType::String;
+    let svc =
+        order_service().with_function(FunctionDecl::new("label", "A label").signature("<n:s>"));
+    assert_eq!(svc.result_type("total ~> $label").types, Some(vec![String]));
+    assert_eq!(
+        svc.result_type("total ~> $uppercase").types,
+        Some(vec![String])
+    );
+    assert_eq!(
+        located(&svc, "total ~> $uppercase"),
+        located(&svc, "$uppercase(total)")
+    );
+    assert!(!located(&svc, "total ~> $uppercase").is_empty());
+}
+
+/// A declared variable hides the declared function of its name, in hover and in what the
+/// expression uses as in the typing and the checks of calls (0.40 #34).
+#[test]
+fn a_declared_variable_hides_the_function_of_its_name() {
+    use jlens_schema::FunctionDecl;
+    let number = Schema::from_json_schema(&json!({"type": "number"})).unwrap();
+    let svc = order_service()
+        .with_function(FunctionDecl::new("f", "A function").signature("<n:n>"))
+        .with_variable("f", Some(number.root));
+    assert_eq!(svc.hover("$f", 1).unwrap().contents, "`$f`: number");
+    let expr = jlens_core::Expression::compile("$f").unwrap();
+    assert_eq!(
+        svc.uses_of(&expr).bindings.keys().collect::<Vec<_>>(),
+        ["f"]
+    );
+}
+
+/// With `everyBinding`, `$eval` may read any variable whole, one read in part too (0.40 #34).
+#[test]
+fn every_binding_reads_each_variable_whole() {
+    let pair = Schema::from_json_schema(&json!({
+        "type": "object",
+        "properties": {"a": {"type": "number"}, "b": {"type": "number"}}
+    }))
+    .unwrap();
+    let svc = order_service().with_variable_schema("v", pair);
+    // `Reads` given as JSON, as the packages take it.
+    let reads: jlens_core::reads::Reads = serde_json::from_value(json!({
+        "bindings": {"v": {"a": true}},
+        "everyBinding": true
+    }))
+    .unwrap();
+    let uses = svc.uses(&reads);
+    assert!(uses.every_binding);
+    assert!(uses.bindings["v"].contains_key("b"), "{:?}", uses.bindings);
+    // The union of the reads of two expressions, one of which calls `$eval`.
+    let reads = (jlens_core::Expression::compile("$v.a").unwrap().reads()).union(
+        &jlens_core::Expression::compile("$eval('1')")
+            .unwrap()
+            .reads(),
+    );
+    assert_eq!(svc.uses(&reads).bindings["v"], uses.bindings["v"]);
+}
+
+/// A field's type is unknown in hover beside a reference not resolved, or over a context that
+/// may be anything (0.40 #34).
+#[test]
+fn hover_tells_a_type_only_where_it_is_known() {
+    let svc = LanguageService::new(Some(
+        Schema::from_json_schema(&json!({
+            "type": "object",
+            "properties": {
+                "r": {"anyOf": [{"type": "string"}, {"$ref": "gone.json"}]},
+                "o": {"anyOf": [
+                    {"type": "object", "properties": {"x": {"type": "string"}}},
+                    {"$ref": "gone.json"}
+                ]},
+                "s": {"type": "string"}
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(svc.hover("r", 0).unwrap().contents, "`r`: unknown");
+    assert_eq!(svc.hover("o.x", 2).unwrap().contents, "`x`: unknown");
+    assert_eq!(svc.hover("s", 0).unwrap().contents, "`s`: string");
 }
