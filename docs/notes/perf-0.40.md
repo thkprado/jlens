@@ -458,3 +458,21 @@ documents within −2.7% and +2.3%; nothing flagged. The objects' "JSON text" co
 to +4.4%: it is Jackson's parse (about 450 µs) around the same reads, which the "converted"
 column times within −1.8% and +0.9%, and A's spread there reaches 5.7%. The commit on Windows,
 which the M1 does not build, was not timed. Logs are in `~/workspaces/logs/040-38` on the M1.
+
+## #32: `serde_json::Value` on small stacks
+
+`JsonBuilder` writes into `JsonItems` and `JsonFields`, which drop their members without
+recursion when the writing fails; a finished array or object leaves none to drop. `cargo xtask ab
+a60041c 578fc53` on the M1, 10 rounds, `evaluate`: plain within −1.6% and +2.4%, aligned
+(functions 2^6, blocks 2^5) within −1.4% and +1.3%. The top in both, `object constructor`
+(+2.4% plain, +1.3% aligned), held in 20 rounds of that case alone: +2.1% plain, +1.5% aligned
+(+1.9% fastest).
+
+A variant (`752fc12`, not kept) left `JsonBuilder`'s arrays and objects as they were, and had the
+writer end a partial array or object and hand it to a new defaulted `Builder::discard` when a
+member failed, which `JsonBuilder` drops with `drop_json`: nothing on the success path. Against
+a60041c, `object constructor` read +0.9% plain and +1.2% aligned, so the cost the aligned builds
+show is not the wrappers'; against 578fc53, plain −2.3% on that case and within −1.3% and +1.2%
+elsewhere, aligned −0.7% on it and slower elsewhere (`recursion` +4.2%, `filter + aggregate`
++1.6%). Kept: the wrappers, simpler and with no method added to a public trait. Logs are in
+`~/workspaces/logs/040-32` on the M1.
