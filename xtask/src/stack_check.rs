@@ -4,22 +4,28 @@
 //! `jlens_core::stack::{grow, exhausted}`" (AGENTS.md) used to be kept by review alone. This
 //! reads the Rust of each crate in `crates/` with `syn`, builds the graph of the calls between
 //! its functions, and fails on a cycle of calls none of whose functions calls `stack::grow`,
-//! `exhausted` or `above`.
+//! `exhausted` or `above`, or a helper of theirs: a check that takes no argument (`stack_short()`),
+//! or a function that takes a closure, does not call itself, and runs the closure under a guard
+//! (`nest(depth, step)` calls `stack::grow(step)`) or gives it a check's answer
+//! (`nested_drop`). A recursive walk that takes a visitor, as `Node::walk`, guards its own
+//! recursion, not its callers'.
 //!
 //! A call reaches the functions of its crate that bear its name and that its form allows:
 //! `f()` the free functions of its module (or of the module it was imported from), `m::f()` those
 //! of `m`, `T::f()` the functions of `T`, `x.f()` the methods of `x`'s type when the check can
 //! tell it (`self`, a field of it, a typed parameter or `let`, `T::new()`, a value of another
-//! crate), else every method named `f`. A value whose type is a generic parameter reaches only
-//! the impls of the crate's own traits, and a type of another crate only the crate's trait impls
-//! on it. So a cycle can still be false (a method that calls a method of the same name of a
-//! value whose type the check cannot tell); it is listed in [`EXCEPTIONS`] with its reason, as
-//! is a true one whose depth is bounded otherwise (a syntax tree the parser caps at 1,000
-//! levels, a recursion of `jlens-regress` kept as upstream's). A listed function counts as
-//! guarded; `path::*` lists the functions whose path starts with `path`, such as those of a type
-//! or of a crate. A method of the standard library's (`len`, `insert`, `clone`, [`STD_METHODS`])
-//! called on a value whose type the check cannot tell is taken as the standard library's, so a
-//! recursion through it is not seen.
+//! crate), else every method named `f`; a method called on a value of unknown type reaches no
+//! helper of the guards. A value whose type is a generic parameter reaches only the impls of the
+//! crate's own traits, and a type of another crate only the crate's trait impls on it. A clone,
+//! `==` or `!=`, hash or serialization of a collection ([`COLLECTIONS`], a slice, an array)
+//! reaches that of the types it holds. So a cycle can still be false (a method that calls a
+//! method of the same name of a value whose type the check cannot tell); it is listed in
+//! [`EXCEPTIONS`] with its reason, as is a true one whose depth is bounded otherwise (a syntax
+//! tree the parser caps at 1,000 levels, a recursion of `jlens-regress` kept as upstream's). A
+//! listed function counts as guarded; `path::*` lists the functions whose path starts with
+//! `path`, such as those of a type or of a crate. A method of the standard library's (`len`,
+//! `insert`, `clone`, [`STD_METHODS`]) called on a value whose type the check cannot tell is
+//! taken as the standard library's, so a recursion through it is not seen.
 //!
 //! Three more kinds of recursion show in no call (0.40 #9):
 //!
@@ -39,12 +45,18 @@
 //!   made by `serde_json::to_value` in a function that calls neither `drop_json` nor a guard:
 //!   `serde_json` clones, drops and builds one by recursion. And `serde_json::from_value`, which
 //!   drops by recursion what it does not move, all of the value when it fails:
-//!   `jlens_core::deserialize_json` reads it by reference, then drops it with `drop_json`. A value dropped where it goes out
-//!   of scope is not seen: the bindings' tests on threads of 128 KiB keep those.
+//!   `jlens_core::deserialize_json` reads it by reference, then drops it with `drop_json`. And a
+//!   value the function owns that a `match` arm leaves unbound (`Some(_)`) with no `drop_json`
+//!   in the arm, that a `let … else` refuses with none in its `else`, or that an `if let` on a
+//!   value it makes does not match (0.40 #33): listed as `refuses: crate::path`, apart from the
+//!   rest. A value dropped where it goes out of scope is not seen: the bindings' tests on threads
+//!   of 128 KiB keep those.
 //!
 //! What the check cannot see: calls through closures stored and called later, trait objects and
 //! function pointers held in values, code inside macros whose arguments are not expressions,
-//! derived `Debug` (for tests and diagnostics), and test code.
+//! derived `Debug` (for tests and diagnostics), and test code (items under `#[cfg(test)]` are left out of
+//! every reading). Nor a manual `Serialize` that hands a field to the serializer by reference
+//! (`serialize_field("x", &self.children)`), nor the type of a `for` loop's variable.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -70,6 +82,10 @@ const WASM: [&str; 3] = ["jlens-core", "jlens-schema", "jlens-wasm"];
 
 /// What starts the exceptions of the check for wasm32.
 const WASM32: &str = "wasm32: ";
+
+/// What starts the exceptions for a `serde_json::Value` refused in the bindings
+/// ([`JsonUse::Refuses`]).
+const REFUSES: &str = "refuses: ";
 
 /// The crates that bind jlens to another language, whose `serde_json::Value`s may be as deep as
 /// a result (1,000 levels) on a thread of the host's, as small as 128 KiB: there a clone, a
@@ -108,6 +124,44 @@ const WRAPPERS: [&str; 17] = [
     "RefMut",
     "MutexGuard",
 ];
+
+/// Collections of the standard library and of other crates (or of the crate, as `Map`), whose
+/// clone, comparison, hash and serialization go through what they hold.
+const COLLECTIONS: [&str; 12] = [
+    "Vec",
+    "VecDeque",
+    "LinkedList",
+    "BinaryHeap",
+    "BTreeMap",
+    "BTreeSet",
+    "HashMap",
+    "HashSet",
+    "IndexMap",
+    "IndexSet",
+    "SmallVec",
+    "Map",
+];
+
+/// Methods of a collection that move out one of the values it holds.
+const TAKES_ONE: [&str; 6] = [
+    "remove",
+    "swap_remove",
+    "shift_remove",
+    "pop",
+    "pop_front",
+    "pop_back",
+];
+
+/// Methods of [`DERIVED`] that a collection does through what it holds (`ne` through `eq`).
+fn held_method(method: &str) -> Option<&'static str> {
+    match method {
+        "clone" | "to_owned" | "to_vec" => Some("clone"),
+        "eq" | "ne" => Some("eq"),
+        "hash" => Some("hash"),
+        "serialize" => Some("serialize"),
+        _ => None,
+    }
+}
 
 /// Methods that return the value they are called on, or the value a [`WRAPPERS`] holds.
 const TRANSPARENT: [&str; 22] = [
@@ -271,6 +325,12 @@ struct Function {
     no_inputs: bool,
     /// Whether one of its parameters is a closure (`impl FnOnce`, or a generic `F: Fn`).
     takes_closure: bool,
+    /// Whether it names a closure parameter inside the arguments of a guard, as `nest` runs
+    /// `stack::grow(step)`; `Some(true)` when that guard is `exhausted` or `above`.
+    wraps: Option<bool>,
+    /// What the arguments of its calls of a closure parameter call, as `nested_drop` gives its
+    /// closure `stack_short()`.
+    gives: BTreeSet<Callee>,
     file: PathBuf,
     calls: BTreeSet<Callee>,
     /// Whether it calls one of [`GUARDS`].
@@ -298,6 +358,10 @@ enum JsonUse {
     Converts,
     /// `serde_json::from_value(..)`, which drops its argument by recursion.
     Reads,
+    /// A value it owns, matched by a `_` or `..` of a `match` arm, refused by a `let … else`,
+    /// or not matched by an `if let` on a value it makes: dropped by recursion where the match
+    /// ends or the value goes out of scope, unless that arm (or the `else`) calls `drop_json`.
+    Refuses,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -321,7 +385,33 @@ enum Ty {
     Trait(String),
     /// `serde_json::Value`, which clones, drops and serializes by recursion.
     Json,
+    /// A collection ([`COLLECTIONS`], a slice or an array), the type its methods are of
+    /// (`Named` or `External`), with the types it holds: its clone, comparison, hash and
+    /// serialization are those of what it holds.
+    Holds(Box<Ty>, Vec<Ty>),
     Unknown,
+}
+
+impl Ty {
+    /// The type whose methods a call on a value of this type reaches.
+    fn base(&self) -> &Ty {
+        match self {
+            Ty::Holds(base, _) => base,
+            ty => ty,
+        }
+    }
+
+    /// The types a collection holds, through the collections it holds; none for another type.
+    fn held(&self, out: &mut Vec<Ty>) {
+        if let Ty::Holds(_, held) = self {
+            for ty in held {
+                match ty {
+                    Ty::Holds(..) => ty.held(out),
+                    ty => out.push(ty.clone()),
+                }
+            }
+        }
+    }
 }
 
 /// The modules a call of a free function can reach.
@@ -346,12 +436,15 @@ enum Callee {
 }
 
 impl Crate {
-    /// Marks as guarded the functions that call one that `helper` accepts.
-    fn guard_calls(&mut self, helper: impl Fn(&Function) -> bool) {
-        let mut helpers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    /// Marks as guarded the functions that call a helper of the guards: those for which
+    /// `helper` gives whether a recursion through them stops (in wasm32). A method called on a
+    /// value whose type the check cannot tell reaches no helper: a recursive method of the same
+    /// name would pass for guarded.
+    fn guard_calls(&mut self, helpers: &[Option<bool>]) {
+        let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (i, f) in self.functions.iter().enumerate() {
-            if helper(f) {
-                helpers.entry(&f.name).or_default().push(i);
+            if helpers[i].is_some() {
+                by_name.entry(&f.name).or_default().push(i);
             }
         }
         // Each function that calls a helper, and whether one it calls stops a recursion.
@@ -363,10 +456,13 @@ impl Crate {
             for callee in &f.calls {
                 let (Callee::Free(_, name) | Callee::Method(_, name) | Callee::Assoc(_, name)) =
                     callee;
-                for &h in helpers.get(name.as_str()).into_iter().flatten() {
+                if matches!(callee, Callee::Method(Ty::Unknown, _)) {
+                    continue;
+                }
+                for &h in by_name.get(name.as_str()).into_iter().flatten() {
                     if h != i && this.reaches(callee, &this.functions[h]) {
                         reached = true;
-                        stops |= this.functions[h].stops;
+                        stops |= helpers[h] == Some(true);
                     }
                 }
             }
@@ -378,6 +474,34 @@ impl Crate {
             self.functions[i].guarded = true;
             self.functions[i].stops |= stops;
         }
+    }
+
+    /// The helpers that run a closure under a guard, each with whether a recursion through it
+    /// stops: a function that takes a closure and does not call itself, and that names the
+    /// closure inside a guard's arguments (`stack::grow(step)`) or gives it what a check of
+    /// `checks` answers (`drop(stack_short())`). A recursive walk that takes a visitor, as
+    /// `Node::walk`, guards its own recursion, not its callers'.
+    fn wrappers(&self, checks: &[Option<bool>]) -> Vec<Option<bool>> {
+        self.functions
+            .iter()
+            .map(|f| {
+                if !f.takes_closure || f.calls.iter().any(|c| self.reaches(c, f)) {
+                    return None;
+                }
+                let given = f.gives.iter().find_map(|c| {
+                    self.functions
+                        .iter()
+                        .zip(checks)
+                        .filter(|(g, check)| check.is_some() && self.reaches(c, g))
+                        .map(|(_, check)| *check == Some(true))
+                        .reduce(|a, b| a && b)
+                });
+                match (f.wraps, given) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(false) || b.unwrap_or(false)),
+                }
+            })
+            .collect()
     }
 
     /// Whether `callee` can be a call of `f`.
@@ -408,7 +532,9 @@ impl Crate {
             f.implements.as_ref() == Some(t)
                 || (f.kind == Kind::TraitDefault && f.owner.as_ref() == Some(t))
         };
-        match ty {
+        match ty.base() {
+            // `base` takes the collection's own type.
+            Ty::Holds(..) => false,
             Ty::Unknown => !(method && STD_METHODS.contains(&name.as_str())),
             Ty::Bound => {
                 let t = f.implements.as_ref().or(f.owner.as_ref());
@@ -492,11 +618,11 @@ fn check(
         }
         if BINDINGS.contains(&name.as_str()) {
             for f in functions {
-                let found: Vec<&str> = f
+                let found: Vec<(JsonUse, &str)> = f
                     .json
                     .iter()
                     .filter(|&&u| u != JsonUse::Converts || !(f.drops_json || f.guarded))
-                    .map(|u| match u {
+                    .map(|&u| (u, match u {
                         JsonUse::Clones => "clones a serde_json::Value by recursion",
                         JsonUse::Drops => "drops a serde_json::Value by recursion (drop_json)",
                         JsonUse::Converts => {
@@ -507,16 +633,23 @@ fn check(
                             "reads with serde_json::from_value, which drops the value by \
                              recursion (jlens_core::deserialize_json)"
                         }
-                    })
+                        JsonUse::Refuses => {
+                            "refuses a serde_json::Value it owns in a match arm, a let … else or \
+                             an if let, and drops it by recursion (bind it and drop_json it)"
+                        }
+                    }))
                     .collect();
-                if found.is_empty() {
-                    continue;
-                }
-                if let Some(key) = listed(f) {
-                    used.insert(key);
-                    continue;
-                }
-                for what in found {
+                for (u, what) in found {
+                    // A refusal is listed on its own, as `refuses: path`: a listing of what a
+                    // function converts does not hide it.
+                    let key = match u {
+                        JsonUse::Refuses => exception(exceptions, &format!("{REFUSES}{name}"), f),
+                        _ => listed(f),
+                    };
+                    if let Some(key) = key {
+                        used.insert(key);
+                        continue;
+                    }
                     report.push_str(&format!(
                         "{name}: {} ({}) {what}\n",
                         f.path,
@@ -807,8 +940,14 @@ fn read_crate(sources: &[Source]) -> Result<Crate> {
     // Helpers of the guards count as guards: first a check without arguments, such as
     // `stack_short()`, then a function that runs a closure under a guard, such as
     // `nest(depth, || ..)`.
-    krate.guard_calls(|f| f.guarded && f.no_inputs && !f.takes_closure);
-    krate.guard_calls(|f| f.guarded && f.takes_closure);
+    let checks: Vec<Option<bool>> = krate
+        .functions
+        .iter()
+        .map(|f| (f.guarded && f.no_inputs && !f.takes_closure).then_some(f.stops))
+        .collect();
+    krate.guard_calls(&checks);
+    let wrappers = krate.wrappers(&checks);
+    krate.guard_calls(&wrappers);
     Ok(krate)
 }
 
@@ -909,6 +1048,8 @@ fn derived_impls<'a>(
                 has_self: true,
                 no_inputs: false,
                 takes_closure: false,
+                wraps: None,
+                gives: BTreeSet::new(),
                 file: t.file.to_path_buf(),
                 calls: calls.collect(),
                 guarded: false,
@@ -1087,9 +1228,9 @@ impl Held<'_> {
     }
 }
 
-/// Whether a function takes a closure: a parameter of type `impl Fn..`, or of a generic type
-/// bound by `Fn..`.
-fn takes_closure(sig: &syn::Signature) -> bool {
+/// The parameters of a function that are closures: of type `impl Fn..`, or of a generic type
+/// bound by `Fn..` (`_` for one not bound to a single name).
+fn closure_params(sig: &syn::Signature) -> BTreeSet<String> {
     let is_fn = |bound: &TypeParamBound| {
         matches!(bound, TypeParamBound::Trait(t)
             if matches!(last_segment(&t.path).as_str(), "Fn" | "FnMut" | "FnOnce"))
@@ -1127,20 +1268,27 @@ fn takes_closure(sig: &syn::Signature) -> bool {
     };
     sig.inputs
         .iter()
-        .any(|input| matches!(input, FnArg::Typed(t) if closure(&t.ty)))
+        .filter_map(|input| match input {
+            FnArg::Typed(t) if closure(&t.ty) => Some(match &*t.pat {
+                Pat::Ident(i) => i.ident.to_string(),
+                _ => "_".to_owned(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn modules_and_traits(items: &[Item], module: &str, declared: &mut Declarations) {
     for item in items {
         match item {
-            Item::Mod(m) => {
+            Item::Mod(m) if !is_test(&m.attrs) => {
                 let inner = join(module, &m.ident.to_string());
                 declared.modules.insert(inner.clone());
                 if let Some((_, items)) = &m.content {
                     modules_and_traits(items, &inner, declared);
                 }
             }
-            Item::Trait(t) => {
+            Item::Trait(t) if !is_test(&t.attrs) => {
                 declared.traits.insert(t.ident.to_string());
             }
             _ => {}
@@ -1151,6 +1299,7 @@ fn modules_and_traits(items: &[Item], module: &str, declared: &mut Declarations)
 fn uses(items: &[Item], module: &str, declared: &Declarations, imports: &mut Imports) {
     for item in items {
         match item {
+            Item::Use(u) if is_test(&u.attrs) => {}
             Item::Use(u) if u.leading_colon.is_none() => {
                 use_tree(&u.tree, &mut Vec::new(), module, declared, imports);
             }
@@ -1163,7 +1312,7 @@ fn uses(items: &[Item], module: &str, declared: &Declarations, imports: &mut Imp
                     imports,
                 );
             }
-            Item::Mod(m) => {
+            Item::Mod(m) if !is_test(&m.attrs) => {
                 if let Some((_, items)) = &m.content {
                     let inner = join(module, &m.ident.to_string());
                     uses(items, &inner, declared, imports);
@@ -1242,7 +1391,7 @@ fn struct_fields(
 ) {
     for item in items {
         match item {
-            Item::Struct(s) => {
+            Item::Struct(s) if !is_test(&s.attrs) => {
                 let names = Names {
                     declared,
                     imports,
@@ -1259,7 +1408,7 @@ fn struct_fields(
                     fields.insert(name, names.ty(&field.ty));
                 }
             }
-            Item::Mod(m) => {
+            Item::Mod(m) if !is_test(&m.attrs) => {
                 if let Some((_, items)) = &m.content {
                     let inner = join(module, &m.ident.to_string());
                     struct_fields(items, &inner, declared, imports, out);
@@ -1334,7 +1483,12 @@ impl Names<'_> {
             Type::Paren(p) => self.ty(&p.elem),
             Type::Group(g) => self.ty(&g.elem),
             Type::Path(p) if p.qself.is_none() => self.path_type(&p.path),
-            Type::Slice(_) | Type::Array(_) => Ty::Named("[]".to_owned()),
+            Type::Slice(s) => {
+                Ty::Holds(Box::new(Ty::Named("[]".to_owned())), vec![self.ty(&s.elem)])
+            }
+            Type::Array(a) => {
+                Ty::Holds(Box::new(Ty::Named("[]".to_owned())), vec![self.ty(&a.elem)])
+            }
             Type::TraitObject(t) => Self::bounds(&t.bounds),
             Type::ImplTrait(t) => Self::bounds(&t.bounds),
             _ => Ty::Unknown,
@@ -1370,15 +1524,29 @@ impl Names<'_> {
             }
             return Ty::Unknown;
         }
-        if path.leading_colon.is_some() {
-            return Ty::External(name);
-        }
         let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-        match segments.split_last() {
+        let ty = match segments.split_last() {
+            _ if path.leading_colon.is_some() => Ty::External(name.clone()),
             Some((_, [])) => self.type_name(&name),
             Some((_, prefix)) if starts_upper(&prefix[0]) => Ty::Unknown,
-            Some((_, prefix)) if self.module_of(prefix).is_some() => Ty::Named(name),
-            _ => Ty::External(name),
+            Some((_, prefix)) if self.module_of(prefix).is_some() => Ty::Named(name.clone()),
+            _ => Ty::External(name.clone()),
+        };
+        match (&ty, &last.arguments) {
+            (Ty::Named(_) | Ty::External(_), PathArguments::AngleBracketed(args))
+                if COLLECTIONS.contains(&name.as_str()) =>
+            {
+                let held = args
+                    .args
+                    .iter()
+                    .filter_map(|a| match a {
+                        GenericArgument::Type(t) => Some(self.ty(t)),
+                        _ => None,
+                    })
+                    .collect();
+                Ty::Holds(Box::new(ty), held)
+            }
+            _ => ty,
         }
     }
 
@@ -1490,10 +1658,10 @@ impl Collector<'_> {
                     generics: generics.clone(),
                 };
                 let self_ty = names.ty(&i.self_ty);
-                let ty = match &self_ty {
+                let ty = match self_ty.base() {
                     Ty::Named(n) | Ty::External(n) | Ty::Trait(n) => n.clone(),
                     Ty::Json => "Value".to_owned(),
-                    Ty::Bound | Ty::Unknown => "_".to_owned(),
+                    Ty::Bound | Ty::Unknown | Ty::Holds(..) => "_".to_owned(),
                 };
                 let implements = i.trait_.as_ref().map(|(path, _)| last_segment(path));
                 let (shown, kind) = match &implements {
@@ -1563,12 +1731,21 @@ impl Collector<'_> {
             json: BTreeSet::new(),
             drops_json: false,
             nested: Vec::new(),
+            closures: closure_params(sig),
+            borrowed: BTreeSet::new(),
+            in_guard: Vec::new(),
+            in_closure_call: 0,
+            wraps: None,
+            gives: BTreeSet::new(),
         };
         for input in &sig.inputs {
             if let FnArg::Typed(t) = input
                 && let Pat::Ident(i) = &*t.pat
             {
                 let ty = body.names.ty(&t.ty);
+                if holds_reference(&t.ty) {
+                    body.borrowed.insert(i.ident.to_string());
+                }
                 body.locals.insert(i.ident.to_string(), ty);
             }
         }
@@ -1584,6 +1761,9 @@ impl Collector<'_> {
             json,
             drops_json,
             nested,
+            closures,
+            wraps,
+            gives,
             ..
         } = body;
         self.out.push(Function {
@@ -1594,11 +1774,13 @@ impl Collector<'_> {
             owner: owner.name.clone(),
             implements: owner.implements.clone(),
             kind: owner.kind,
-            foreign: matches!(owner.self_ty, Ty::External(_) | Ty::Json),
+            foreign: matches!(owner.self_ty.base(), Ty::External(_) | Ty::Json),
             returns,
             has_self: sig.receiver().is_some(),
             no_inputs: sig.inputs.is_empty(),
-            takes_closure: takes_closure(sig),
+            takes_closure: !closures.is_empty(),
+            wraps,
+            gives,
             file: self.file.to_path_buf(),
             calls,
             guarded,
@@ -1628,6 +1810,16 @@ struct Body<'a> {
     json: BTreeSet<JsonUse>,
     drops_json: bool,
     nested: Vec<Item>,
+    /// The names of its closure parameters.
+    closures: BTreeSet<String>,
+    /// The parameters and `let`s that hold a reference, not a value they own.
+    borrowed: BTreeSet<String>,
+    /// The guards whose arguments are being read, each with whether it stops a recursion.
+    in_guard: Vec<bool>,
+    /// How many calls of a closure parameter's arguments are being read.
+    in_closure_call: usize,
+    wraps: Option<bool>,
+    gives: BTreeSet<Callee>,
 }
 
 impl Body<'_> {
@@ -1648,12 +1840,12 @@ impl Body<'_> {
                     syn::Member::Named(i) => i.to_string(),
                     syn::Member::Unnamed(i) => i.index.to_string(),
                 };
-                match self.type_of(&f.base) {
+                match self.type_of(&f.base).base() {
                     Ty::Named(t) => self
                         .names
                         .declared
                         .fields
-                        .get(&t)
+                        .get(t)
                         .and_then(|fields| fields.get(&member))
                         .cloned()
                         .unwrap_or(Ty::Unknown),
@@ -1669,8 +1861,14 @@ impl Body<'_> {
                 self.type_of(&m.receiver)
             }
             Expr::MethodCall(m) => match self.type_of(&m.receiver) {
-                Ty::Named(t) => self.returns(Some(t), &m.method.to_string()),
-                _ => Ty::Unknown,
+                // A map's value, or a list's item.
+                Ty::Holds(_, held) if TAKES_ONE.contains(&m.method.to_string().as_str()) => {
+                    held.last().cloned().unwrap_or(Ty::Unknown)
+                }
+                ty => match ty.base() {
+                    Ty::Named(t) => self.returns(Some(t.clone()), &m.method.to_string()),
+                    _ => Ty::Unknown,
+                },
             },
             Expr::Struct(s) if s.qself.is_none() => self.names.path_type(&s.path),
             Expr::Call(c) => self.call_type(c),
@@ -1743,17 +1941,152 @@ impl Body<'_> {
     fn path(&mut self, path: &syn::ExprPath) {
         if path.qself.is_some() {
             if let Some(last) = path.path.segments.last() {
-                self.calls
-                    .insert(Callee::Assoc(Ty::Unknown, last.ident.to_string()));
+                self.call(Callee::Assoc(Ty::Unknown, last.ident.to_string()));
             }
         } else if let Some(callee) = self.names.callee(&path.path) {
-            self.calls.insert(callee);
+            self.call(callee);
         }
+    }
+
+    fn call(&mut self, callee: Callee) {
+        if self.in_closure_call > 0 {
+            self.gives.insert(callee.clone());
+        }
+        self.calls.insert(callee);
+    }
+
+    /// A call of `method` on a value of type `ty`: on a collection, the clone, comparison, hash
+    /// or serialization of what it holds too.
+    fn method(&mut self, ty: Ty, method: &str) {
+        if let Some(held_method) = held_method(method) {
+            let mut held = Vec::new();
+            ty.held(&mut held);
+            for t in held {
+                if t == Ty::Json && held_method == "clone" {
+                    self.json.insert(JsonUse::Clones);
+                }
+                self.call(Callee::Method(t, held_method.to_owned()));
+            }
+        }
+        self.call(Callee::Method(ty, method.to_owned()));
+    }
+
+    /// Whether `expr` is a `serde_json::Value` (or an `Option` of one) that the function owns:
+    /// one it makes, or a parameter or `let` that holds no reference.
+    fn owns_json(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(p) => self.owns_json(&p.expr),
+            Expr::Group(g) => self.owns_json(&g.expr),
+            Expr::Try(t) => self.owns_json(&t.expr),
+            Expr::Path(p) => {
+                p.path
+                    .get_ident()
+                    .is_some_and(|i| !self.borrowed.contains(&i.to_string()))
+                    && self.type_of(expr) == Ty::Json
+            }
+            Expr::MethodCall(m) => {
+                let method = m.method.to_string();
+                let by_value = if TRANSPARENT.contains(&method.as_str()) {
+                    matches!(
+                        method.as_str(),
+                        "unwrap"
+                            | "expect"
+                            | "unwrap_or_else"
+                            | "unwrap_or_default"
+                            | "map_err"
+                            | "ok_or"
+                            | "ok_or_else"
+                    ) && self.owns_json(&m.receiver)
+                } else {
+                    TAKES_ONE.contains(&method.as_str()) || method == "take"
+                };
+                by_value && self.type_of(expr) == Ty::Json
+            }
+            Expr::Call(_) | Expr::Macro(_) => self.type_of(expr) == Ty::Json,
+            _ => false,
+        }
+    }
+}
+
+/// Whether a pattern leaves a part of the value it matches unbound: `_`, `..`, or a struct
+/// pattern with `..`.
+fn refuses(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild(_) | Pat::Rest(_) => true,
+        Pat::Or(o) => o.cases.iter().any(refuses),
+        Pat::Paren(p) => refuses(&p.pat),
+        Pat::Reference(r) => refuses(&r.pat),
+        Pat::Tuple(t) => t.elems.iter().any(refuses),
+        Pat::TupleStruct(t) => t.elems.iter().any(refuses),
+        Pat::Slice(s) => s.elems.iter().any(refuses),
+        Pat::Struct(s) => s.rest.is_some() || s.fields.iter().any(|f| refuses(&f.pat)),
+        Pat::Type(t) => refuses(&t.pat),
+        _ => false,
+    }
+}
+
+/// Whether a pattern of an `if let` or a `let … else` binds the whole value but for a `None`
+/// or an `Err`, which leave no `serde_json::Value` unmatched: `x`, `Some(x)`, `Ok(x)`.
+fn binds_whole(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(i) => i.subpat.is_none(),
+        Pat::Type(t) => binds_whole(&t.pat),
+        Pat::Paren(p) => binds_whole(&p.pat),
+        Pat::TupleStruct(t) => {
+            matches!(last_segment(&t.path).as_str(), "Some" | "Ok")
+                && t.elems.len() == 1
+                && binds_whole(&t.elems[0])
+        }
+        _ => false,
+    }
+}
+
+/// Whether a type holds a reference, as `&Value` or `Option<&mut Value>` do.
+fn holds_reference(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(_) => true,
+        Type::Paren(p) => holds_reference(&p.elem),
+        Type::Group(g) => holds_reference(&g.elem),
+        Type::Tuple(t) => t.elems.iter().any(holds_reference),
+        Type::Path(p) => p.path.segments.iter().any(|s| match &s.arguments {
+            PathArguments::AngleBracketed(args) => args
+                .args
+                .iter()
+                .any(|a| matches!(a, GenericArgument::Type(t) if holds_reference(t))),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Whether code calls `drop_json`.
+fn calls_drop_json(visit: impl FnOnce(&mut DropsJson)) -> bool {
+    let mut found = DropsJson(false);
+    visit(&mut found);
+    found.0
+}
+
+/// Finds a call of `drop_json`.
+struct DropsJson(bool);
+
+impl<'ast> Visit<'ast> for DropsJson {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let Expr::Path(p) = &*call.func
+            && p.path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "drop_json")
+        {
+            self.0 = true;
+        }
+        syn::visit::visit_expr_call(self, call);
     }
 }
 
 impl<'ast> Visit<'ast> for Body<'_> {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        let mut guard = None;
+        let mut closure = false;
         if let Expr::Path(p) = &*call.func {
             let segments = &p.path.segments;
             let name = segments.last().unwrap().ident.to_string();
@@ -1763,7 +2096,9 @@ impl<'ast> Visit<'ast> for Body<'_> {
             {
                 self.guarded = true;
                 self.stops |= name != "grow";
+                guard = Some(name != "grow");
             }
+            closure = segments.len() == 1 && self.closures.contains(&name);
             match name.as_str() {
                 "drop_json" => self.drops_json = true,
                 "to_value" if segments.len() == 1 || segments[0].ident == "serde_json" => {
@@ -1783,11 +2118,20 @@ impl<'ast> Visit<'ast> for Body<'_> {
                 }
                 _ => {}
             }
-            if segments.len() == 1 {
+            if segments.len() == 1 && !closure {
                 self.path(p);
             }
         }
-        syn::visit::visit_expr_call(self, call);
+        self.visit_expr(&call.func);
+        self.in_guard.extend(guard);
+        self.in_closure_call += usize::from(closure);
+        for arg in &call.args {
+            self.visit_expr(arg);
+        }
+        self.in_closure_call -= usize::from(closure);
+        if guard.is_some() {
+            self.in_guard.pop();
+        }
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
@@ -1795,9 +2139,20 @@ impl<'ast> Visit<'ast> for Body<'_> {
         if ty == Ty::Json && matches!(call.method.to_string().as_str(), "clone" | "to_owned") {
             self.json.insert(JsonUse::Clones);
         }
-        self.calls
-            .insert(Callee::Method(ty, call.method.to_string()));
+        self.method(ty, &call.method.to_string());
         syn::visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_expr_binary(&mut self, binary: &'ast syn::ExprBinary) {
+        // `a == b` and `a != b` call `PartialEq::eq`.
+        if matches!(binary.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            let ty = match self.type_of(&binary.left) {
+                Ty::Unknown => self.type_of(&binary.right),
+                ty => ty,
+            };
+            self.method(ty, "eq");
+        }
+        syn::visit::visit_expr_binary(self, binary);
     }
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
@@ -1806,11 +2161,47 @@ impl<'ast> Visit<'ast> for Body<'_> {
         if path.qself.is_some() || path.path.segments.len() > 1 {
             self.path(path);
         }
+        // A closure parameter named inside a guard's arguments.
+        if let Some(i) = path.path.get_ident()
+            && self.closures.contains(&i.to_string())
+            && !self.in_guard.is_empty()
+        {
+            let stops = self.in_guard.iter().any(|&s| s);
+            self.wraps = Some(self.wraps.unwrap_or(false) || stops);
+        }
         syn::visit::visit_expr_path(self, path);
+    }
+
+    fn visit_expr_match(&mut self, m: &'ast syn::ExprMatch) {
+        if self.owns_json(&m.expr)
+            && m.arms
+                .iter()
+                .any(|arm| refuses(&arm.pat) && !calls_drop_json(|v| v.visit_expr(&arm.body)))
+        {
+            self.json.insert(JsonUse::Refuses);
+        }
+        syn::visit::visit_expr_match(self, m);
+    }
+
+    fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
+        // An `if let` or `while let`: a value it makes is dropped when it does not match; one a
+        // `let` holds stays there, for the code after it.
+        if !matches!(&*l.expr, Expr::Path(_)) && !binds_whole(&l.pat) && self.owns_json(&l.expr) {
+            self.json.insert(JsonUse::Refuses);
+        }
+        syn::visit::visit_expr_let(self, l);
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
         syn::visit::visit_local(self, local);
+        if let Some(init) = &local.init
+            && let Some((_, diverge)) = &init.diverge
+            && !binds_whole(&local.pat)
+            && self.owns_json(&init.expr)
+            && !calls_drop_json(|v| v.visit_expr(diverge))
+        {
+            self.json.insert(JsonUse::Refuses);
+        }
         let (pat, ty) = match &local.pat {
             Pat::Type(t) => (&*t.pat, self.names.ty(&t.ty)),
             pat => (
@@ -1822,7 +2213,20 @@ impl<'ast> Visit<'ast> for Body<'_> {
             ),
         };
         if let Pat::Ident(i) = pat {
-            self.locals.insert(i.ident.to_string(), ty);
+            let name = i.ident.to_string();
+            let borrowed = match &local.pat {
+                Pat::Type(t) => holds_reference(&t.ty),
+                _ => local
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| !self.owns_json(&init.expr)),
+            };
+            if borrowed {
+                self.borrowed.insert(name.clone());
+            } else {
+                self.borrowed.remove(&name);
+            }
+            self.locals.insert(name, ty);
         }
     }
 
@@ -2200,5 +2604,114 @@ mod tests {
             &["wasm32: jlens-core::grown"],
         );
         assert!(report.contains("without a guard:\n  grown"), "{report}");
+    }
+
+    #[test]
+    fn only_a_helper_that_runs_its_closure_under_a_guard_guards_its_callers() {
+        // A recursive walk that takes a visitor guards its own recursion, not a method of the
+        // same name on a value whose type the check cannot tell (0.40 #33).
+        let source = "
+            struct Node(Vec<Node>);
+            impl Node {
+                fn walk(&self, f: &mut impl FnMut(&Node)) {
+                    f(self);
+                    for c in &self.0 { stack::grow(|| c.walk(f)) }
+                }
+            }
+            struct Bad(Vec<Bad>);
+            impl Bad { fn walk(&self) { for c in &self.0 { c.walk(); } } }
+            fn evaluate<R>(finish: impl FnOnce() -> R) -> R {
+                if stack::above(0) { finish() } else { stack::grow(move || finish()) }
+            }
+            fn eval(n: u32) { if n > 0 { evaluate(|| eval(n - 1)) } }
+            fn nested_drop(drop: impl FnOnce(bool)) { drop(short()) }
+            fn short() -> bool { !stack::above(stack::floor()) }
+            fn drops(n: u32) { nested_drop(|stop| if !stop { drops(n - 1) }) }
+        ";
+        let drops = [
+            "fixture::<Bad as Drop>::drop",
+            "fixture::<Node as Drop>::drop",
+        ];
+        assert_eq!(
+            report(source, &drops),
+            "fixture: a cycle of calls without a guard:\n  Bad::walk (lib.rs)\n"
+        );
+        // `evaluate` runs its closure under `grow` alone: in wasm32, nothing stops `eval`.
+        let report = report_in("jlens-core", &[("", source)], &[]);
+        assert!(report.contains("only stack::grow guards"), "{report}");
+        assert!(report.contains("  eval (lib.rs)\n"), "{report}");
+        assert!(!report.contains("drops"), "{report}");
+    }
+
+    #[test]
+    fn test_modules_leave_the_production_code_alone() {
+        let source = "
+            struct Tree(Vec<Tree>);
+            #[cfg(test)]
+            mod tests { use ext::Tree; use super::*; struct Tree; trait Walk {} }
+        ";
+        assert_eq!(
+            report(source, &[]),
+            "fixture: a cycle of calls without a guard:\n  <Tree as Drop>::drop (lib.rs, derived)\n"
+        );
+    }
+
+    #[test]
+    fn manual_impls_reach_what_their_collections_hold() {
+        let source = "
+            struct Tree { children: Vec<Tree>, names: BTreeMap<String, Tree> }
+            impl PartialEq for Tree {
+                fn eq(&self, other: &Self) -> bool { let Tree { children, .. } = self; *children == other.children }
+            }
+            impl Clone for Tree {
+                fn clone(&self) -> Self { Tree { children: self.children.clone(), names: todo!() } }
+            }
+            impl Hash for Tree {
+                fn hash<H: Hasher>(&self, state: &mut H) { self.names.hash(state) }
+            }
+            impl Tree {
+                fn first(&mut self) -> usize { self.children.len() + self.names.remove(\"a\").map_or(0, |t| t.size()) }
+                fn size(&self) -> usize { 1 }
+            }
+        ";
+        let found = report(source, &["fixture::<Tree as Drop>::drop"]);
+        assert_eq!(
+            found,
+            "fixture: a cycle of calls without a guard:\n  <Tree as Clone>::clone (lib.rs)\n\
+             fixture: a cycle of calls without a guard:\n  <Tree as Hash>::hash (lib.rs)\n\
+             fixture: a cycle of calls without a guard:\n  <Tree as PartialEq>::eq (lib.rs)\n"
+        );
+    }
+
+    #[test]
+    fn json_values_refused_in_the_bindings() {
+        let source = "
+            use serde_json::Value;
+            fn from_js(v: u8) -> Result<Option<Value>, String> { todo!() }
+            fn arm(v: Option<Value>) -> Result<(), String> {
+                match v { None => Ok(()), Some(Value::Object(_)) => Ok(()), Some(_) => Err(todo!()) }
+            }
+            fn made() -> Result<(), String> {
+                let Some(Value::Object(table)) = from_js(1)? else { return Err(todo!()) };
+                Ok(())
+            }
+            fn tried() { if let Some(Value::Array(items)) = from_js(1).unwrap() {} }
+            fn bound(v: Option<Value>) {
+                match v { Some(other @ Value::Array(_)) => {}, other => jlens_core::drop_json(other) }
+            }
+            fn dropped(v: Value) { match v { Value::Null => {} _ => jlens_core::drop_json(v) } }
+            fn whole() { if let Some(v) = from_js(1).unwrap() { jlens_core::drop_json(v) } }
+            fn borrowed(v: Option<&mut Value>, w: &Value) {
+                let Some(Value::Object(m)) = v else { return };
+                match w { Value::Array(_) => {} _ => {} }
+            }
+        ";
+        let report = report_in("jlens-wasm", &[("", source)], &[]);
+        let found: Vec<&str> = report
+            .lines()
+            .map(|l| l.split(' ').nth(1).unwrap())
+            .collect();
+        assert_eq!(found, ["arm", "made", "tried"], "{report}");
+        assert_eq!(report_in("jlens-core", &[("", source)], &[]), "");
     }
 }

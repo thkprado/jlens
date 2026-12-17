@@ -8,13 +8,15 @@
 # `serde_json::Value` with no `drop_json` is listed by its path too.
 # `wasm32: crate::path` lists a cycle that only `stack::grow` guards, which does nothing in
 # wasm32, without hiding it from the check of the other targets.
+# `refuses: crate::path` lists a function of the bindings that refuses a `serde_json::Value` it
+# owns (a `_` of a match arm, a `let … else`, an `if let`), apart from what else it does with one.
 
 # jlens-capi
 jlens-capi::api::<Input as Drop>::drop  False: it holds a `source::Input`, another type of the same name.
 jlens-capi::api::reads_text  Converts a `Reads`, whose `Read`s nest at most `MAX_DEPTH` (100) levels.
 jlens-capi::api::union_text  Converts a `Reads`, whose `Read`s nest at most `MAX_DEPTH` (100) levels.
 jlens-capi::api::union_read_text  Converts a `Read` that nests at most `MAX_DEPTH` (100) levels, as the union of such `Read`s does.
-jlens-capi::audit::limits  Converts `CaptureLimits`, a flat object.
+refuses: jlens-capi::audit::limits  Refuses, in its `let … else`, what `serde_json::to_value` makes of `CaptureLimits`, a flat object.
 jlens-capi::schema::changes_text  Converts a list of changes, each a few levels deep.
 jlens-capi::schema::diagnostics_text  Converts a list of diagnostics, each a few levels deep.
 jlens-capi::schema::fields_text  Converts a list of fields, each a few levels deep.

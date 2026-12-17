@@ -160,8 +160,12 @@ fn audit_options(bytes: &[u8]) -> Result<AuditOptions, String> {
 
 /// Capture limits from a JSON object, the limits it does not give keeping their defaults.
 fn limits(given: Value) -> Result<CaptureLimits, String> {
-    let Value::Object(given) = given else {
-        return Err("the limits must be an object".into());
+    let given = match given {
+        Value::Object(given) => given,
+        other => {
+            jlens_core::drop_json(other);
+            return Err("the limits must be an object".into());
+        }
     };
     let Ok(Value::Object(mut merged)) = serde_json::to_value(CaptureLimits::default()) else {
         return Err("no default limits".into());

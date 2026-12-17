@@ -74,7 +74,8 @@ cargo xtask java                                  # after touching jlens-java, j
     `Hash` or `Serialize`, when no manual impl guards them; in the crates built for wasm32, on a
     cycle only `grow` guards (it does nothing there: `exhausted` or `above` stops it); and in
     the bindings, on a `serde_json::Value` cloned, `drop`ped or made by `to_value` without
-    `drop_json`, and on `serde_json::from_value` (use `jlens_core::deserialize_json`). It
+    `drop_json`, on `serde_json::from_value` (use `jlens_core::deserialize_json`), and on one it owns
+    that a `match` arm leaves unbound (`Some(_)`) or a `let … else` refuses with no `drop_json`. It
     matches calls and types by name and by the types it can tell, so it does not see calls
     through closures or function pointers held in values, trait objects it cannot type, macros
     whose arguments are not expressions, a standard-library method name (`len`, `clone`) on a

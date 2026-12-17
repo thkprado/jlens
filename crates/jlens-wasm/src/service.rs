@@ -8,7 +8,7 @@ use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 use crate::convert::{Owned, convert_bounds, convert_spans, from_js, ser_to_js, to_js, type_error};
-use jlens_core::Offsets;
+use jlens_core::{Offsets, drop_json};
 
 /// Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
 /// `overrides` adds titles, descriptions, allowed values and hidden fields by path, such as
@@ -116,7 +116,10 @@ impl Sources {
             // A derived `Deserialize` would take an array for its fields in order.
             Some(sources @ Value::Object(_)) => jlens_core::deserialize_json(sources)
                 .map_err(|e| type_error(&format!("invalid sources: {e}"))),
-            Some(_) => Err(type_error("sources must be an object")),
+            Some(other) => {
+                drop_json(other);
+                Err(type_error("sources must be an object"))
+            }
         }
     }
 
@@ -162,7 +165,8 @@ fn read_options(options: &JsValue) -> Result<serde_json::Map<String, Value>, JsV
     let options = match from_js(options, "options")? {
         None | Some(Value::Null) => return Ok(serde_json::Map::new()),
         Some(Value::Object(options)) => options,
-        Some(_) => {
+        Some(other) => {
+            drop_json(other);
             return Err(type_error(&format!(
                 "LanguageService takes one object, {OPTIONS_FORM}"
             )));
@@ -245,7 +249,10 @@ impl LanguageService {
                     };
                 }
             }
-            Some(_) => return Err(type_error("variables must be an object")),
+            Some(other) => {
+                drop_json(other);
+                return Err(type_error("variables must be an object"));
+            }
         }
         match options.remove("functions") {
             None | Some(Value::Null) => {}
@@ -259,7 +266,10 @@ impl LanguageService {
                     inner = inner.with_function(decl);
                 }
             }
-            Some(_) => return Err(type_error("functions must be an array")),
+            Some(other) => {
+                drop_json(other);
+                return Err(type_error("functions must be an array"));
+            }
         }
         match options.remove("resultType") {
             None | Some(Value::Null) => {}
@@ -272,7 +282,10 @@ impl LanguageService {
         match options.remove("contextPath") {
             None | Some(Value::Null) => {}
             Some(Value::String(path)) => inner = inner.with_context_path(&path),
-            Some(_) => return Err(type_error("contextPath must be a string")),
+            Some(other) => {
+                drop_json(other);
+                return Err(type_error("contextPath must be a string"));
+            }
         }
         Ok(LanguageService { inner })
     }
@@ -369,7 +382,10 @@ impl LanguageService {
                 jlens_core::deserialize_json::<jlens_core::reads::Reads>(reads)
                     .map_err(|e| type_error(&format!("invalid reads: {e}")))?
             }
-            _ => return Err(type_error("reads must be an object")),
+            other => {
+                drop(Owned(other));
+                return Err(type_error("reads must be an object"));
+            }
         };
         ser_to_js(&self.inner.uses(&reads))
     }
@@ -390,11 +406,19 @@ impl LanguageService {
         let offsets = Offsets::new(text);
         let expression = jlens_core::Expression::compile(text)
             .map_err(|e| crate::convert::js_error(&e, &offsets))?;
-        let Some(Value::Object(table)) = from_js(&renames, "renames")? else {
+        // Held in `Owned`, which drops it without recursion when a new path is not a string.
+        let renames = match from_js(&renames, "renames")? {
+            Some(table @ Value::Object(_)) => Owned(Some(table)),
+            other => {
+                drop(Owned(other));
+                return Err(type_error("renames must be an object"));
+            }
+        };
+        let Some(Value::Object(table)) = &renames.0 else {
             return Err(type_error("renames must be an object"));
         };
         let mut pairs = Vec::with_capacity(table.len());
-        for (old, new) in &table {
+        for (old, new) in table {
             let Some(new) = new.as_str() else {
                 return Err(type_error(&format!(
                     "the new path of `{old}` must be a string"
