@@ -12,6 +12,7 @@
 //!
 //! In recover mode errors become [`NodeKind::Error`] nodes and diagnostics instead of aborting.
 
+use crate::annotation::Annotation;
 use crate::ast::{BinaryOp, FallbackOp, LambdaDef, Param, Slot, TransformDef};
 use crate::ast::{Group, Node, NodeKind, SlotId, SortTerm, Span, Stage, TemplatePart};
 use crate::error::{Error, Result};
@@ -43,8 +44,8 @@ impl<'a> Processor<'a> {
 
     /// Processes the root of a raw tree that is the body of `steps` enclosing path steps: a
     /// parent operator may refer to the inputs of those steps.
-    pub fn process_body(&mut self, raw: Raw, steps: usize) -> Result<Node> {
-        let mut root = self.process(raw)?;
+    pub fn process_body(&mut self, mut raw: Raw, steps: usize) -> Result<Node> {
+        let mut root = self.process(&mut raw)?;
         // The ancestors the root still seeks, each with how many steps out it is.
         let sought: Vec<(SlotId, usize)> = ancestry(&root)
             .into_iter()
@@ -119,11 +120,21 @@ impl<'a> Processor<'a> {
         ))
     }
 
-    fn process_boxed(&mut self, raw: Raw) -> Result<Box<Node>> {
-        Ok(Box::new(self.process(raw)?))
+    #[inline(never)]
+    fn process_boxed(&mut self, raw: &mut Raw) -> Result<Box<Node>> {
+        // The box is made first and the node written into it: `Box::new` copies its argument
+        // (for unwinding, and as an argument on Windows) in this frame, which every level of
+        // the recursion passes.
+        let slot = Box::new_uninit();
+        match self.process(raw) {
+            Ok(node) => Ok(Box::write(slot, node)),
+            Err(err) => Err(err),
+        }
     }
 
-    fn process(&mut self, raw: Raw) -> Result<Node> {
+    /// Processes `raw`, leaving a placeholder in its place.
+    #[inline(never)]
+    fn process(&mut self, raw: &mut Raw) -> Result<Node> {
         if crate::stack::exhausted() {
             return Err(Error::new("U1001")
                 .with("message", "The expression is nested too deeply")
@@ -132,296 +143,414 @@ impl<'a> Processor<'a> {
         crate::stack::grow(|| self.process_inner(raw))
     }
 
-    fn process_inner(&mut self, mut raw: Raw) -> Result<Node> {
-        let kind = std::mem::replace(&mut raw.kind, RawKind::Placeholder);
-        let mut annotation = raw.annotation.take();
-        let Raw {
-            span,
-            pos,
-            keep_array,
-            ..
-        } = raw;
+    /// Every level of the tree passes this function's frame and that of the function its kind
+    /// is processed by, so each stays small (0.40 #40): a kind that holds others has a function
+    /// of its own, which writes its result where this one's goes and builds its node out of
+    /// line ([`node_seeking`]); where a node already holds its operands in boxes, they are
+    /// processed into them ([`process_boxed`](Processor::process_boxed)). A long sum nests a
+    /// level for each operator, and past the stack the thread has, each level costs a new
+    /// stack segment's pages to touch, which on Windows made compiling it grow faster than its
+    /// length. A long path is processed in a loop ([`path`](Processor::path)).
+    fn process_inner(&mut self, raw: &mut Raw) -> Result<Node> {
+        if raw.keep_array || raw.annotation.is_some() {
+            return self.process_marked(raw);
+        }
+        self.dispatch(raw, &mut None, &mut false)
+    }
 
-        let mut result = match kind {
-            RawKind::Binary { op, lhs, rhs } => match op {
-                "." => self.path(*lhs, *rhs, span)?,
-                "[" => self.filter(*lhs, *rhs, span, pos)?,
-                ":=" => {
-                    let lhs = self.process_boxed(*lhs)?;
-                    let rhs = self.process_boxed(*rhs)?;
-                    let seeking = ancestry(&rhs);
-                    let mut node = Node::new(NodeKind::Bind { lhs, rhs }, span, pos);
-                    node.attrs.seeking_parent = seeking;
-                    node
-                }
-                "??" | "?:" => {
-                    let op = if op == "??" {
-                        FallbackOp::Coalesce
-                    } else {
-                        FallbackOp::Default
-                    };
-                    let lhs = self.process_boxed(*lhs)?;
-                    let rhs = self.process_boxed(*rhs)?;
-                    let mut seeking = ancestry(&lhs);
-                    seeking.extend(ancestry(&rhs));
-                    let mut node = Node::new(NodeKind::Fallback { op, lhs, rhs }, span, pos);
-                    node.attrs.seeking_parent = seeking;
-                    node
-                }
-                "@" => self.focus(*lhs, *rhs, span, pos, keep_array)?,
-                "#" => self.index(*lhs, *rhs, span, pos)?,
-                "~>" => {
-                    let lhs = self.process_boxed(*lhs)?;
-                    let rhs = self.process_boxed(*rhs)?;
-                    let keep = lhs.attrs.keep_array || rhs.attrs.keep_array;
-                    let mut node = Node::new(NodeKind::Apply { lhs, rhs }, span, pos);
-                    node.attrs.keep_array = keep;
-                    node
-                }
-                _ => {
-                    let op = BinaryOp::from_symbol(op).expect("binary operator");
-                    let lhs = self.process_boxed(*lhs)?;
-                    let rhs = self.process_boxed(*rhs)?;
-                    let mut seeking = ancestry(&lhs);
-                    seeking.extend(ancestry(&rhs));
-                    let mut node = Node::new(NodeKind::Binary { op, lhs, rhs }, span, pos);
-                    node.attrs.seeking_parent = seeking;
-                    node
-                }
-            },
-            RawKind::Group { lhs, pairs } => {
-                let mut result = self.process(*lhs)?;
-                if result.attrs.group.is_some() {
-                    let err = self.error("S0210", span, pos);
-                    return self.fail(err);
-                }
-                let pairs = self.pairs(pairs, None)?;
-                result.attrs.group = Some(Box::new(Group {
-                    pairs,
-                    span: Span::new(pos.saturating_sub(1), span.end),
-                }));
-                result.span = result.span.to(span);
-                result
+    /// A node that `[]` or an annotation marks, which are set on its result: out of line, so
+    /// that the result it holds is not in [`process_inner`](Processor::process_inner)'s frame.
+    #[inline(never)]
+    fn process_marked(&mut self, raw: &mut Raw) -> Result<Node> {
+        let mut annotation = raw.annotation.take();
+        let keep_array = raw.keep_array;
+        // A refused group's error node is the result as it is.
+        let mut refused = false;
+        let mut result = self.dispatch(raw, &mut annotation, &mut refused);
+        if let Ok(result) = &mut result
+            && !refused
+        {
+            if keep_array {
+                result.attrs.keep_array = true;
             }
-            RawKind::Sort { lhs, terms } => {
-                let mut result = self.process(*lhs)?;
-                if !matches!(result.kind, NodeKind::Path { .. }) {
-                    result = Node::path(vec![result]);
-                }
-                let mut seeking = Vec::new();
-                let mut sort_terms = Vec::with_capacity(terms.len());
-                for (descending, expr) in terms {
-                    let expr = self.process(expr)?;
-                    seeking.extend(ancestry(&expr));
-                    sort_terms.push(SortTerm { descending, expr });
-                }
-                let mut sort = Node::new(
-                    NodeKind::Sort { terms: sort_terms },
-                    Span::new(pos.saturating_sub(1), span.end),
-                    pos,
-                );
-                sort.attrs.seeking_parent = seeking;
-                result.steps_mut().expect("path").push(sort);
-                self.resolve_ancestry(&mut result)?;
-                result.span = result.span.to(span);
-                result
+            if let Some(a) = annotation {
+                result.annotation = Some(a);
             }
-            RawKind::Array { items } => {
-                let mut seeking = Vec::new();
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let item = self.process(item)?;
-                    seeking.extend(ancestry(&item));
-                    out.push(item);
-                }
-                let mut node = Node::new(NodeKind::Array { items: out }, span, pos);
-                node.attrs.seeking_parent = seeking;
-                node
-            }
-            RawKind::Object { pairs } => {
-                let mut seeking = Vec::new();
-                let pairs = self.pairs(pairs, Some(&mut seeking))?;
-                let mut node = Node::new(NodeKind::Object { pairs }, span, pos);
-                node.attrs.seeking_parent = seeking;
-                node
-            }
-            RawKind::Negate { expr } => {
-                let inner = self.process(*expr)?;
-                if let NodeKind::Number { value } = inner.kind {
-                    // Fold `-number` into a negative literal.
-                    let mut node = inner;
-                    node.kind = NodeKind::Number { value: -value };
-                    node.span = span;
-                    node
-                } else {
-                    let seeking = ancestry(&inner);
-                    let mut node = Node::new(
-                        NodeKind::Negate {
-                            expr: Box::new(inner),
-                        },
-                        span,
-                        pos,
-                    );
-                    node.attrs.seeking_parent = seeking;
-                    node
-                }
-            }
+        }
+        result
+    }
+
+    /// Processes `raw` by its kind, the annotation and `[]` aside. A name takes the annotation
+    /// for its step; `refused` is set when a group is refused.
+    #[inline(always)]
+    fn dispatch(
+        &mut self,
+        raw: &mut Raw,
+        annotation: &mut Option<Box<Annotation>>,
+        refused: &mut bool,
+    ) -> Result<Node> {
+        let kind = std::mem::replace(&mut raw.kind, RawKind::Placeholder);
+        let (span, pos, keep_array) = (raw.span, raw.pos, raw.keep_array);
+        match kind {
+            RawKind::Binary { op: ".", lhs, rhs } => self.path(lhs, rhs, span),
+            RawKind::Binary { op: "[", lhs, rhs } => self.filter(lhs, rhs, span, pos),
+            RawKind::Binary { op: "@", lhs, rhs } => self.focus(lhs, rhs, span, pos, keep_array),
+            RawKind::Binary { op: "#", lhs, rhs } => self.index(lhs, rhs, span, pos),
+            RawKind::Binary { op, lhs, rhs } => self.binary(op, lhs, rhs, span, pos),
+            RawKind::Group { lhs, pairs } => self.group(lhs, pairs, span, pos, refused),
+            RawKind::Sort { lhs, terms } => self.sort(lhs, terms, span, pos),
+            RawKind::Array { items } => self.array(items, span, pos),
+            RawKind::Object { pairs } => self.object(pairs, span, pos),
+            RawKind::Negate { expr } => self.negate(expr, span, pos),
             RawKind::Function {
                 procedure,
                 args,
                 partial,
-            } => {
-                let mut seeking = Vec::new();
-                let mut out = Vec::with_capacity(args.len());
-                for arg in args {
-                    let arg = self.process(arg)?;
-                    seeking.extend(ancestry(&arg));
-                    out.push(arg);
-                }
-                let procedure = self.process_boxed(*procedure)?;
-                let kind = if partial {
-                    NodeKind::Partial {
-                        procedure,
-                        args: out,
-                    }
-                } else {
-                    NodeKind::Function {
-                        procedure,
-                        args: out,
-                    }
-                };
-                let mut node = Node::new(kind, span, pos);
-                node.attrs.seeking_parent = seeking;
-                node
-            }
-            RawKind::Placeholder => Node::new(NodeKind::Placeholder, span, pos),
+            } => self.function(procedure, args, partial, span, pos),
             RawKind::Lambda {
                 params,
                 signature,
                 body,
-            } => {
-                let params = params
-                    .into_iter()
-                    .map(
-                        |mut p| match std::mem::replace(&mut p.kind, RawKind::Placeholder) {
-                            RawKind::Variable { value } => value,
-                            _ => String::new(),
-                        },
-                    )
-                    .collect();
-                let body = self.process(*body)?;
-                Node::new(
-                    NodeKind::Lambda(Arc::new(LambdaDef {
-                        params,
-                        signature,
-                        body: tail_call_optimize(body),
-                        thunk: false,
-                    })),
-                    span,
-                    pos,
-                )
-            }
+            } => self.lambda(params, signature, body, span, pos),
             RawKind::Condition {
                 condition,
                 then,
                 otherwise,
-            } => {
-                let condition = self.process_boxed(*condition)?;
-                let mut seeking = ancestry(&condition);
-                let then = self.process_boxed(*then)?;
-                seeking.extend(ancestry(&then));
-                let otherwise = match otherwise {
-                    Some(e) => {
-                        let e = self.process_boxed(*e)?;
-                        seeking.extend(ancestry(&e));
-                        Some(e)
-                    }
-                    None => None,
-                };
-                let mut node = Node::new(
-                    NodeKind::Condition {
-                        condition,
-                        then,
-                        otherwise,
-                    },
-                    span,
-                    pos,
-                );
-                node.attrs.seeking_parent = seeking;
-                node
-            }
+            } => self.condition(condition, then, otherwise, span, pos),
             RawKind::Transform {
                 pattern,
                 update,
                 delete,
-            } => {
-                let pattern = self.process(*pattern)?;
-                let update = self.process(*update)?;
-                let delete = match delete {
-                    Some(d) => Some(self.process(*d)?),
-                    None => None,
-                };
-                Node::new(
-                    NodeKind::Transform(Arc::new(TransformDef {
-                        pattern,
-                        update,
-                        delete,
-                    })),
-                    span,
-                    pos,
-                )
+            } => self.transform(pattern, update, delete, span, pos),
+            RawKind::Block { exprs } => self.block(exprs, span, pos),
+            RawKind::Template { parts } => self.template(parts, span, pos),
+            RawKind::Error {
+                lhs: Some(mut lhs), ..
+            } => self.process(&mut lhs),
+            kind => self.leaf(kind, span, pos, keep_array, annotation),
+        }
+    }
+
+    /// A binary operator other than a path, a filter, `@` and `#`: `:=`, `??`, `?:`, `~>`,
+    /// arithmetic, comparisons, `and`, `or`, `in`, `&` and `..`.
+    #[inline(never)]
+    fn binary(
+        &mut self,
+        op: &'static str,
+        mut lhs: Box<Raw>,
+        mut rhs: Box<Raw>,
+        span: Span,
+        pos: usize,
+    ) -> Result<Node> {
+        let lhs = self.process_boxed(&mut lhs)?;
+        let rhs = self.process_boxed(&mut rhs)?;
+        Ok(binary_node(op, lhs, rhs, span, pos))
+    }
+
+    /// `lhs{pairs}`, or the error node that refuses a second group on `lhs` (`refused`).
+    #[inline(never)]
+    fn group(
+        &mut self,
+        mut lhs: Box<Raw>,
+        pairs: Vec<(Raw, Raw)>,
+        span: Span,
+        pos: usize,
+        refused: &mut bool,
+    ) -> Result<Node> {
+        let mut result = self.process(&mut lhs)?;
+        if result.attrs.group.is_some() {
+            *refused = true;
+            let err = self.error("S0210", span, pos);
+            return self.fail(err);
+        }
+        let pairs = self.pairs(pairs, None)?;
+        result.attrs.group = Some(Box::new(Group {
+            pairs,
+            span: Span::new(pos.saturating_sub(1), span.end),
+        }));
+        result.span = result.span.to(span);
+        Ok(result)
+    }
+
+    /// `lhs^(terms)`
+    #[inline(never)]
+    fn sort(
+        &mut self,
+        mut lhs: Box<Raw>,
+        mut terms: Vec<(bool, Raw)>,
+        span: Span,
+        pos: usize,
+    ) -> Result<Node> {
+        let mut result = self.process(&mut lhs)?;
+        let mut seeking = Vec::new();
+        let terms = self.sort_terms(&mut terms, &mut seeking)?;
+        self.add_sort(&mut result, terms, seeking, span, pos)?;
+        Ok(result)
+    }
+
+    /// The terms of a sort, processed.
+    #[inline(never)]
+    fn sort_terms(
+        &mut self,
+        terms: &mut [(bool, Raw)],
+        seeking: &mut Vec<SlotId>,
+    ) -> Result<Vec<SortTerm>> {
+        let mut out = Vec::with_capacity(terms.len());
+        for (descending, expr) in terms {
+            let expr = self.process(expr)?;
+            seeking.extend(ancestry(&expr));
+            out.push(SortTerm {
+                descending: *descending,
+                expr,
+            });
+        }
+        Ok(out)
+    }
+
+    /// `result^(terms)`, both processed.
+    #[inline(never)]
+    fn add_sort(
+        &mut self,
+        result: &mut Node,
+        terms: Vec<SortTerm>,
+        seeking: Vec<SlotId>,
+        span: Span,
+        pos: usize,
+    ) -> Result<()> {
+        if !matches!(result.kind, NodeKind::Path { .. }) {
+            let step = std::mem::replace(result, placeholder());
+            *result = Node::path(vec![step]);
+        }
+        let mut sort = Node::new(
+            NodeKind::Sort { terms },
+            Span::new(pos.saturating_sub(1), span.end),
+            pos,
+        );
+        sort.attrs.seeking_parent = seeking;
+        result.steps_mut().expect("path").push(sort);
+        self.resolve_ancestry(result)?;
+        result.span = result.span.to(span);
+        Ok(())
+    }
+
+    /// Processes each of `raws` into `out`, adding the parents each seeks to `seeking`.
+    #[inline(never)]
+    fn process_each(
+        &mut self,
+        raws: &mut [Raw],
+        out: &mut Vec<Node>,
+        seeking: &mut Vec<SlotId>,
+    ) -> Result<()> {
+        out.reserve_exact(raws.len());
+        for raw in raws {
+            let node = self.process(raw)?;
+            seeking.extend(ancestry(&node));
+            out.push(node);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn array(&mut self, mut items: Vec<Raw>, span: Span, pos: usize) -> Result<Node> {
+        let mut seeking = Vec::new();
+        let mut out = Vec::new();
+        self.process_each(&mut items, &mut out, &mut seeking)?;
+        Ok(node_seeking(
+            NodeKind::Array { items: out },
+            span,
+            pos,
+            seeking,
+        ))
+    }
+
+    #[inline(never)]
+    fn object(&mut self, pairs: Vec<(Raw, Raw)>, span: Span, pos: usize) -> Result<Node> {
+        let mut seeking = Vec::new();
+        let pairs = self.pairs(pairs, Some(&mut seeking))?;
+        Ok(node_seeking(NodeKind::Object { pairs }, span, pos, seeking))
+    }
+
+    #[inline(never)]
+    fn negate(&mut self, mut expr: Box<Raw>, span: Span, pos: usize) -> Result<Node> {
+        let inner = self.process(&mut expr)?;
+        if let NodeKind::Number { value } = inner.kind {
+            // Fold `-number` into a negative literal.
+            let mut node = inner;
+            node.kind = NodeKind::Number { value: -value };
+            node.span = span;
+            Ok(node)
+        } else {
+            let seeking = ancestry(&inner);
+            let kind = NodeKind::Negate {
+                expr: Box::new(inner),
+            };
+            Ok(node_seeking(kind, span, pos, seeking))
+        }
+    }
+
+    /// A call or a partial application.
+    #[inline(never)]
+    fn function(
+        &mut self,
+        mut procedure: Box<Raw>,
+        mut args: Vec<Raw>,
+        partial: bool,
+        span: Span,
+        pos: usize,
+    ) -> Result<Node> {
+        let mut seeking = Vec::new();
+        let mut out = Vec::new();
+        self.process_each(&mut args, &mut out, &mut seeking)?;
+        let procedure = self.process_boxed(&mut procedure)?;
+        let kind = if partial {
+            NodeKind::Partial {
+                procedure,
+                args: out,
             }
-            RawKind::Block { exprs } => {
-                let mut seeking = Vec::new();
-                let mut cons_array = false;
-                let mut out = Vec::with_capacity(exprs.len());
-                for expr in exprs {
-                    let part = self.process(expr)?;
-                    seeking.extend(ancestry(&part));
-                    let first_step_cons = match &part.kind {
-                        NodeKind::Path { steps, .. } => {
-                            steps.first().is_some_and(|s| s.attrs.cons_array)
-                        }
-                        _ => false,
-                    };
-                    if part.attrs.cons_array || first_step_cons {
-                        cons_array = true;
+        } else {
+            NodeKind::Function {
+                procedure,
+                args: out,
+            }
+        };
+        Ok(node_seeking(kind, span, pos, seeking))
+    }
+
+    #[inline(never)]
+    fn lambda(
+        &mut self,
+        params: Vec<Raw>,
+        signature: Option<crate::signature::Signature>,
+        mut body: Box<Raw>,
+        span: Span,
+        pos: usize,
+    ) -> Result<Node> {
+        let params = params
+            .into_iter()
+            .map(
+                |mut p| match std::mem::replace(&mut p.kind, RawKind::Placeholder) {
+                    RawKind::Variable { value } => value,
+                    _ => String::new(),
+                },
+            )
+            .collect();
+        let body = self.process(&mut body)?;
+        Ok(Node::new(
+            NodeKind::Lambda(Arc::new(LambdaDef {
+                params,
+                signature,
+                body: tail_call_optimize(body),
+                thunk: false,
+            })),
+            span,
+            pos,
+        ))
+    }
+
+    #[inline(never)]
+    fn condition(
+        &mut self,
+        mut condition: Box<Raw>,
+        mut then: Box<Raw>,
+        otherwise: Option<Box<Raw>>,
+        span: Span,
+        pos: usize,
+    ) -> Result<Node> {
+        let condition = self.process_boxed(&mut condition)?;
+        let mut seeking = ancestry(&condition);
+        let then = self.process_boxed(&mut then)?;
+        seeking.extend(ancestry(&then));
+        let otherwise = match otherwise {
+            Some(mut e) => {
+                let e = self.process_boxed(&mut e)?;
+                seeking.extend(ancestry(&e));
+                Some(e)
+            }
+            None => None,
+        };
+        let kind = NodeKind::Condition {
+            condition,
+            then,
+            otherwise,
+        };
+        Ok(node_seeking(kind, span, pos, seeking))
+    }
+
+    #[inline(never)]
+    fn transform(
+        &mut self,
+        mut pattern: Box<Raw>,
+        mut update: Box<Raw>,
+        delete: Option<Box<Raw>>,
+        span: Span,
+        pos: usize,
+    ) -> Result<Node> {
+        let pattern = self.process(&mut pattern)?;
+        let update = self.process(&mut update)?;
+        let delete = match delete {
+            Some(mut d) => Some(self.process(&mut d)?),
+            None => None,
+        };
+        Ok(Node::new(
+            NodeKind::Transform(Arc::new(TransformDef {
+                pattern,
+                update,
+                delete,
+            })),
+            span,
+            pos,
+        ))
+    }
+
+    #[inline(never)]
+    fn block(&mut self, mut exprs: Vec<Raw>, span: Span, pos: usize) -> Result<Node> {
+        let mut seeking = Vec::new();
+        let mut out = Vec::new();
+        self.process_each(&mut exprs, &mut out, &mut seeking)?;
+        Ok(block_node(out, seeking, span, pos))
+    }
+
+    #[inline(never)]
+    fn template(&mut self, parts: Vec<RawPart>, span: Span, pos: usize) -> Result<Node> {
+        let mut seeking = Vec::new();
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            out.push(match part {
+                RawPart::Text(text) => TemplatePart::Text(text),
+                RawPart::Expr {
+                    mut expression,
+                    span,
+                } => {
+                    let expression = self.process_boxed(&mut expression)?;
+                    seeking.extend(ancestry(&expression));
+                    TemplatePart::Expr {
+                        expression,
+                        span,
+                        position: 0,
                     }
-                    out.push(part);
                 }
-                let mut node = Node::new(
-                    NodeKind::Block {
-                        exprs: out,
-                        frame: true,
-                    },
-                    span,
-                    pos,
-                );
-                node.attrs.seeking_parent = seeking;
-                node.attrs.cons_array = cons_array;
-                node
-            }
-            RawKind::Template { parts } => {
-                let mut seeking = Vec::new();
-                let mut out = Vec::with_capacity(parts.len());
-                for part in parts {
-                    out.push(match part {
-                        RawPart::Text(text) => TemplatePart::Text(text),
-                        RawPart::Expr { expression, span } => {
-                            let expression = self.process_boxed(expression)?;
-                            seeking.extend(ancestry(&expression));
-                            TemplatePart::Expr {
-                                expression,
-                                span,
-                                position: 0,
-                            }
-                        }
-                    });
-                }
-                let mut node = Node::new(NodeKind::Template { parts: out }, span, pos);
-                node.attrs.seeking_parent = seeking;
-                node
-            }
+            });
+        }
+        Ok(node_seeking(
+            NodeKind::Template { parts: out },
+            span,
+            pos,
+            seeking,
+        ))
+    }
+
+    /// A kind that holds no other.
+    #[inline(never)]
+    fn leaf(
+        &mut self,
+        kind: RawKind,
+        span: Span,
+        pos: usize,
+        keep_array: bool,
+        annotation: &mut Option<Box<Annotation>>,
+    ) -> Result<Node> {
+        Ok(match kind {
+            RawKind::Placeholder => Node::new(NodeKind::Placeholder, span, pos),
             RawKind::Name { value } => {
                 let mut step = Node::new(NodeKind::Name { name: value }, span, pos);
                 step.attrs.keep_array = keep_array;
@@ -468,31 +597,24 @@ impl<'a> Processor<'a> {
                 let err = self.error("S0207", span, pos).with("token", "(end)");
                 self.fail(err)?
             }
-            RawKind::Error { error, lhs } => match (lhs, error) {
-                (Some(lhs), _) => self.process(*lhs)?,
-                (None, Some(error)) => Node::new(NodeKind::Error { error }, span, pos),
-                (None, None) => {
-                    let err = self.error("S0201", span, pos);
-                    self.fail(err)?
-                }
-            },
-        };
-        if keep_array {
-            result.attrs.keep_array = true;
-        }
-        if let Some(a) = annotation {
-            result.annotation = Some(a);
-        }
-        Ok(result)
+            RawKind::Error {
+                error: Some(error), ..
+            } => Node::new(NodeKind::Error { error }, span, pos),
+            RawKind::Error { .. } => {
+                let err = self.error("S0201", span, pos);
+                self.fail(err)?
+            }
+            _ => unreachable!("a kind that holds others"),
+        })
     }
 
     fn pairs(
         &mut self,
-        pairs: Vec<(Raw, Raw)>,
+        mut pairs: Vec<(Raw, Raw)>,
         mut seeking: Option<&mut Vec<SlotId>>,
     ) -> Result<Vec<(Node, Node)>> {
         let mut out = Vec::with_capacity(pairs.len());
-        for (key, value) in pairs {
+        for (key, value) in &mut pairs {
             let key = self.process(key)?;
             let value = self.process(value)?;
             if let Some(seeking) = seeking.as_deref_mut() {
@@ -504,10 +626,67 @@ impl<'a> Processor<'a> {
         Ok(out)
     }
 
-    /// `lhs.rhs`
-    fn path(&mut self, lhs: Raw, rhs: Raw, span: Span) -> Result<Node> {
-        let lstep = self.process(lhs)?;
-        let parent_slot = match lstep.kind {
+    /// `lhs.rhs`. A path of many steps, `a.b.c`, is a tree as deep as the path is long, each
+    /// `.` the left operand of the next: it is processed in a loop from its first step, each
+    /// step joined to the path before it, in the order a recursion would take, so that a long
+    /// path takes no stack for its length, and each join checks only the steps it adds (0.40
+    /// #40).
+    #[inline(never)]
+    fn path(&mut self, mut lhs: Box<Raw>, mut rhs: Box<Raw>, span: Span) -> Result<Node> {
+        // The `.` that `lhs` nests, from the outermost: the step each adds, its span and the
+        // marks set on the path it makes, which `process_marked` would set.
+        let mut chain = Vec::new();
+        while let RawKind::Binary { op: ".", .. } = lhs.kind {
+            let RawKind::Binary {
+                lhs: inner, rhs, ..
+            } = std::mem::replace(&mut lhs.kind, RawKind::Placeholder)
+            else {
+                unreachable!("a path")
+            };
+            chain.push((rhs, lhs.span, lhs.keep_array, lhs.annotation.take()));
+            lhs = inner;
+        }
+        let mut path = self.process(&mut lhs)?;
+        let mut joined = Joined::default();
+        for (mut step, step_span, keep_array, annotation) in chain.into_iter().rev() {
+            self.join_raw(&mut path, &mut step, step_span, &mut joined)?;
+            if keep_array {
+                path.attrs.keep_array = true;
+            }
+            if let Some(a) = annotation {
+                path.annotation = Some(a);
+            }
+        }
+        self.join_raw(&mut path, &mut rhs, span, &mut joined)?;
+        Ok(path)
+    }
+
+    /// Processes `step` and joins it to `path`, out of line: the step is in this frame, not in
+    /// that of [`path`](Processor::path).
+    #[inline(never)]
+    fn join_raw(
+        &mut self,
+        path: &mut Node,
+        step: &mut Raw,
+        span: Span,
+        joined: &mut Joined,
+    ) -> Result<()> {
+        let mut rest = self.process(step)?;
+        self.join_path(path, &mut rest, span, joined)
+    }
+
+    /// Makes `path` the path of `path.rest`, both processed; `rest` is left a placeholder or an
+    /// empty path. When `path` is the path the last join made, `joined` says what it found of
+    /// its steps, which are not checked again; it is then set for the path this join makes.
+    #[inline(never)]
+    fn join_path(
+        &mut self,
+        path: &mut Node,
+        rest: &mut Node,
+        span: Span,
+        joined: &mut Joined,
+    ) -> Result<()> {
+        let parent_slot = match path.kind {
             NodeKind::Parent { slot, .. } => Some(slot),
             _ => None,
         };
@@ -516,27 +695,17 @@ impl<'a> Processor<'a> {
         // on, which would group after them, and it is evaluated for each item of the input, as
         // a block is. A `[]` among its steps keeps its own singleton arrays, not the new
         // path's. The parents it still seeks are sought by the new path.
-        let grouped = matches!(lstep.kind, NodeKind::Path { .. }) && lstep.attrs.group.is_some();
-        let mut result = if grouped {
-            let mut lstep = lstep;
-            lstep.attrs.keep_array = false;
-            // As a block's, which takes it from an array constructor that starts its path.
-            lstep.attrs.cons_array = lstep
-                .steps_mut()
-                .is_some_and(|s| s.first().is_some_and(|f| f.attrs.cons_array));
-            let seeking = ancestry(&lstep);
-            let mut path = Node::path(vec![lstep]);
-            path.attrs.seeking_parent = seeking;
-            path
-        } else if matches!(lstep.kind, NodeKind::Path { .. }) {
-            lstep
-        } else {
-            Node::path(vec![lstep])
-        };
+        let grouped = matches!(path.kind, NodeKind::Path { .. }) && path.attrs.group.is_some();
+        if grouped || !matches!(path.kind, NodeKind::Path { .. }) {
+            // Its steps are new to the path, or it is one.
+            *joined = Joined::default();
+            let lstep = std::mem::replace(path, placeholder());
+            *path = Self::first_step(lstep, grouped);
+        }
+        let result = path;
         if let Some(slot) = parent_slot {
             result.attrs.seeking_parent = vec![slot];
         }
-        let mut rest = self.process(rhs)?;
         let steps = result.steps_mut().expect("path");
         match &mut rest.kind {
             NodeKind::Path { steps: more, .. } => steps.append(more),
@@ -544,13 +713,13 @@ impl<'a> Processor<'a> {
                 if !rest.attrs.predicate.is_empty() {
                     rest.attrs.stages = std::mem::take(&mut rest.attrs.predicate);
                 }
-                steps.push(rest);
+                steps.push(std::mem::replace(rest, placeholder()));
             }
         }
 
         // Literal steps: strings become names; numbers, booleans and null are not allowed.
         let mut bad = None;
-        for (i, step) in steps.iter_mut().enumerate() {
+        for (i, step) in steps.iter_mut().enumerate().skip(joined.checked) {
             match &step.kind {
                 NodeKind::String { value } => {
                     step.kind = NodeKind::Name {
@@ -578,7 +747,11 @@ impl<'a> Processor<'a> {
         }
 
         let steps = result.steps_mut().expect("path");
-        let keep = steps.iter().any(|s| s.attrs.keep_array);
+        let keep = joined.kept || steps[joined.checked..].iter().any(|s| s.attrs.keep_array);
+        *joined = Joined {
+            checked: steps.len(),
+            kept: keep,
+        };
         if let Some(first) = steps.first_mut()
             && matches!(first.kind, NodeKind::Array { .. })
         {
@@ -597,24 +770,63 @@ impl<'a> Processor<'a> {
         {
             *keep_singleton_array = true;
         }
-        self.resolve_ancestry(&mut result)?;
+        self.resolve_ancestry(result)?;
         result.span = result.span.to(span);
-        Ok(result)
+        Ok(())
+    }
+
+    /// The path `lstep` starts, when it is not one whose steps a path goes on with.
+    fn first_step(lstep: Node, grouped: bool) -> Node {
+        if grouped {
+            let mut lstep = lstep;
+            lstep.attrs.keep_array = false;
+            // As a block's, which takes it from an array constructor that starts its path.
+            lstep.attrs.cons_array = lstep
+                .steps_mut()
+                .is_some_and(|s| s.first().is_some_and(|f| f.attrs.cons_array));
+            let seeking = ancestry(&lstep);
+            let mut path = Node::path(vec![lstep]);
+            path.attrs.seeking_parent = seeking;
+            path
+        } else {
+            Node::path(vec![lstep])
+        }
     }
 
     /// `lhs[rhs]`
-    fn filter(&mut self, lhs: Raw, rhs: Raw, span: Span, pos: usize) -> Result<Node> {
-        let mut result = self.process(lhs)?;
+    #[inline(never)]
+    fn filter(
+        &mut self,
+        mut lhs: Box<Raw>,
+        mut rhs: Box<Raw>,
+        span: Span,
+        pos: usize,
+    ) -> Result<Node> {
+        let mut result = self.process(&mut lhs)?;
         let in_path = matches!(result.kind, NodeKind::Path { .. });
         let has_group = last_step(&mut result).attrs.group.is_some();
         if has_group {
             let err = self.error("S0209", span, pos);
             return self.fail(err);
         }
-        let predicate = self.process(rhs)?;
+        let predicate = self.process_boxed(&mut rhs)?;
+        self.add_filter(&mut result, predicate, in_path, span, pos)?;
+        Ok(result)
+    }
+
+    /// `result[predicate]`, both processed.
+    #[inline(never)]
+    fn add_filter(
+        &mut self,
+        result: &mut Node,
+        predicate: Box<Node>,
+        in_path: bool,
+        span: Span,
+        pos: usize,
+    ) -> Result<()> {
         let stage_span = Span::new(pos.saturating_sub(1), span.end);
         {
-            let step = last_step(&mut result);
+            let step = last_step(result);
             // A bare `%` is the step's parent, as `(%)` is: jsonata-js reads only the slots
             // the predicate passes up, so it leaves that one unresolved (compatibility.md).
             let seeking = ancestry(&predicate);
@@ -628,7 +840,7 @@ impl<'a> Processor<'a> {
             step.attrs.seeking_parent.extend(seeking);
             let stage = Stage::Filter {
                 constant: is_constant(&predicate),
-                expr: Box::new(predicate),
+                expr: predicate,
                 span: stage_span,
             };
             if in_path {
@@ -639,12 +851,20 @@ impl<'a> Processor<'a> {
             step.span = step.span.to(span);
         }
         result.span = result.span.to(span);
-        Ok(result)
+        Ok(())
     }
 
     /// `lhs@$var`
-    fn focus(&mut self, lhs: Raw, rhs: Raw, span: Span, pos: usize, keep: bool) -> Result<Node> {
-        let mut result = self.process(lhs)?;
+    #[inline(never)]
+    fn focus(
+        &mut self,
+        mut lhs: Box<Raw>,
+        rhs: Box<Raw>,
+        span: Span,
+        pos: usize,
+        keep: bool,
+    ) -> Result<Node> {
+        let mut result = self.process(&mut lhs)?;
         let var = variable_name(&rhs);
         let (has_predicates, is_sort) = {
             let step = last_step(&mut result);
@@ -672,8 +892,9 @@ impl<'a> Processor<'a> {
     }
 
     /// `lhs#$var`
-    fn index(&mut self, lhs: Raw, rhs: Raw, span: Span, pos: usize) -> Result<Node> {
-        let mut result = self.process(lhs)?;
+    #[inline(never)]
+    fn index(&mut self, mut lhs: Box<Raw>, rhs: Box<Raw>, span: Span, pos: usize) -> Result<Node> {
+        let mut result = self.process(&mut lhs)?;
         let var = variable_name(&rhs);
         if !matches!(result.kind, NodeKind::Path { .. }) {
             if !result.attrs.predicate.is_empty() {
@@ -775,6 +996,79 @@ impl<'a> Processor<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// What the joins of a path have found of its steps (see [`Processor::path`]).
+#[derive(Default)]
+struct Joined {
+    /// Its first steps that are checked: no literal is left among them.
+    checked: usize,
+    /// Whether one of them keeps singleton arrays (`[]`).
+    kept: bool,
+}
+
+/// The node of `kind`, seeking the parents in `seeking`. Out of line, as the other functions
+/// that build a node from its processed parts, so that the node is not in the frame of the
+/// recursive function that calls it (see [`Processor::process_inner`]).
+#[inline(never)]
+fn node_seeking(kind: NodeKind, span: Span, pos: usize, seeking: Vec<SlotId>) -> Node {
+    let mut node = Node::new(kind, span, pos);
+    node.attrs.seeking_parent = seeking;
+    node
+}
+
+/// A block of `exprs`: it constructs an array when one of them does, or a path that one of
+/// them starts.
+#[inline(never)]
+fn block_node(exprs: Vec<Node>, seeking: Vec<SlotId>, span: Span, pos: usize) -> Node {
+    let cons_array = exprs.iter().any(|part| {
+        part.attrs.cons_array
+            || match &part.kind {
+                NodeKind::Path { steps, .. } => steps.first().is_some_and(|s| s.attrs.cons_array),
+                _ => false,
+            }
+    });
+    let mut node = node_seeking(NodeKind::Block { exprs, frame: true }, span, pos, seeking);
+    node.attrs.cons_array = cons_array;
+    node
+}
+
+/// The node of a binary operator, its operands processed (see [`Processor::binary`]).
+fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos: usize) -> Node {
+    match op {
+        ":=" => {
+            let seeking = ancestry(&rhs);
+            let mut node = Node::new(NodeKind::Bind { lhs, rhs }, span, pos);
+            node.attrs.seeking_parent = seeking;
+            node
+        }
+        "??" | "?:" => {
+            let op = if op == "??" {
+                FallbackOp::Coalesce
+            } else {
+                FallbackOp::Default
+            };
+            let mut seeking = ancestry(&lhs);
+            seeking.extend(ancestry(&rhs));
+            let mut node = Node::new(NodeKind::Fallback { op, lhs, rhs }, span, pos);
+            node.attrs.seeking_parent = seeking;
+            node
+        }
+        "~>" => {
+            let keep = lhs.attrs.keep_array || rhs.attrs.keep_array;
+            let mut node = Node::new(NodeKind::Apply { lhs, rhs }, span, pos);
+            node.attrs.keep_array = keep;
+            node
+        }
+        _ => {
+            let op = BinaryOp::from_symbol(op).expect("binary operator");
+            let mut seeking = ancestry(&lhs);
+            seeking.extend(ancestry(&rhs));
+            let mut node = Node::new(NodeKind::Binary { op, lhs, rhs }, span, pos);
+            node.attrs.seeking_parent = seeking;
+            node
+        }
     }
 }
 

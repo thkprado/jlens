@@ -435,6 +435,18 @@ impl<'a> Parser<'a> {
         result
     }
 
+    /// [`expression`](Parser::expression), in a box made first: `Box::new` would copy the tree
+    /// it is given in the frame of the function that calls it, which every level of a nested
+    /// expression passes (0.40 #40).
+    #[inline(never)]
+    fn expression_boxed(&mut self, rbp: u8) -> PResult<Box<Raw>> {
+        let slot = Box::new_uninit();
+        match self.expression(rbp) {
+            Ok(raw) => Ok(Box::write(slot, raw)),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Adds a level to the tree being built, failing with `U1001` past [`MAX_NESTING`].
     fn deeper(&mut self) -> PResult<()> {
         if self.depth >= MAX_NESTING || crate::stack::exhausted() {
@@ -500,6 +512,10 @@ impl<'a> Parser<'a> {
         Span::new(start, self.prev_end.max(start))
     }
 
+    /// The node a symbol in prefix position starts. Out of line, as `led`, with the arms that
+    /// nest in functions of their own, so that the frame each level of a nested expression
+    /// passes stays small (0.40 #40).
+    #[inline(never)]
     fn nud(&mut self, t: Sym) -> PResult<Raw> {
         let start = t.span.start;
         let pos = t.span.end;
@@ -524,72 +540,17 @@ impl<'a> Parser<'a> {
                     value: op.to_owned(),
                 },
                 "-" => RawKind::Negate {
-                    expr: Box::new(self.expression(70)?),
+                    expr: self.expression_boxed(70)?,
                 },
                 "*" => RawKind::Wildcard,
                 "**" => RawKind::Descendant,
                 "%" => RawKind::Parent,
-                "(" => {
-                    let mut exprs = Vec::new();
-                    while self.node.id() != ")" {
-                        exprs.push(self.expression(0)?);
-                        if self.node.id() != ";" {
-                            break;
-                        }
-                        self.advance(Some(";"), false)?;
-                    }
-                    self.advance(Some(")"), true)?;
-                    RawKind::Block { exprs }
-                }
-                "[" => {
-                    let mut items = Vec::new();
-                    if self.node.id() != "]" {
-                        loop {
-                            let mut item = self.expression(0)?;
-                            if self.node.id() == ".." {
-                                let range_pos = self.node.span.end;
-                                self.advance(Some(".."), false)?;
-                                let rhs = self.expression(0)?;
-                                let span = item.span.to(rhs.span);
-                                item = Raw::new(
-                                    RawKind::Binary {
-                                        op: "..",
-                                        lhs: Box::new(item),
-                                        rhs: Box::new(rhs),
-                                    },
-                                    span,
-                                    range_pos,
-                                );
-                            }
-                            items.push(item);
-                            if self.node.id() != "," {
-                                break;
-                            }
-                            self.advance(Some(","), false)?;
-                        }
-                    }
-                    self.advance(Some("]"), true)?;
-                    RawKind::Array { items }
-                }
+                "(" => self.block()?,
+                "[" => self.array()?,
                 "{" => RawKind::Object {
                     pairs: self.object_pairs()?,
                 },
-                "|" => {
-                    let pattern = self.expression(0)?;
-                    self.advance(Some("|"), false)?;
-                    let update = self.expression(0)?;
-                    let mut delete = None;
-                    if self.node.id() == "," {
-                        self.advance(Some(","), false)?;
-                        delete = Some(Box::new(self.expression(0)?));
-                    }
-                    self.advance(Some("|"), false)?;
-                    RawKind::Transform {
-                        pattern: Box::new(pattern),
-                        update: Box::new(update),
-                        delete,
-                    }
-                }
+                "|" => self.transform()?,
                 _ => return self.prefix_error(&t),
             },
             // An expression starting at the error marker: reuse the error already recorded
@@ -600,6 +561,73 @@ impl<'a> Parser<'a> {
             },
         };
         Ok(Raw::new(kind, self.span_from(start), pos))
+    }
+
+    /// `(a; b)`, past its `(`.
+    #[inline(never)]
+    fn block(&mut self) -> PResult<RawKind> {
+        let mut exprs = Vec::new();
+        while self.node.id() != ")" {
+            self.push_expression(&mut exprs)?;
+            if self.node.id() != ";" {
+                break;
+            }
+            self.advance(Some(";"), false)?;
+        }
+        self.advance(Some(")"), true)?;
+        Ok(RawKind::Block { exprs })
+    }
+
+    /// `[a, b..c]`, past its `[`.
+    #[inline(never)]
+    fn array(&mut self) -> PResult<RawKind> {
+        let mut items = Vec::new();
+        if self.node.id() != "]" {
+            loop {
+                self.push_expression(&mut items)?;
+                if self.node.id() == ".." {
+                    let range_pos = self.node.span.end;
+                    self.advance(Some(".."), false)?;
+                    let rhs = self.expression_boxed(0)?;
+                    let lhs = Box::new(items.pop().expect("an item"));
+                    items.push(range(lhs, rhs, range_pos));
+                }
+                if self.node.id() != "," {
+                    break;
+                }
+                self.advance(Some(","), false)?;
+            }
+        }
+        self.advance(Some("]"), true)?;
+        Ok(RawKind::Array { items })
+    }
+
+    /// `|pattern|update, delete|`, past its first `|`.
+    #[inline(never)]
+    fn transform(&mut self) -> PResult<RawKind> {
+        let pattern = self.expression_boxed(0)?;
+        self.advance(Some("|"), false)?;
+        let update = self.expression_boxed(0)?;
+        let mut delete = None;
+        if self.node.id() == "," {
+            self.advance(Some(","), false)?;
+            delete = Some(self.expression_boxed(0)?);
+        }
+        self.advance(Some("|"), false)?;
+        Ok(RawKind::Transform {
+            pattern,
+            update,
+            delete,
+        })
+    }
+
+    /// Parses an expression onto the end of `list`: out of line, so that the expression is not
+    /// in the frame of the function that keeps the list.
+    #[inline(never)]
+    fn push_expression(&mut self, list: &mut Vec<Raw>) -> PResult<()> {
+        let raw = self.expression(0)?;
+        list.push(raw);
+        Ok(())
     }
 
     /// The parts of a template string, up to and past its closing delimiter: the lexer gives its
@@ -672,6 +700,7 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    #[inline(never)]
     fn object_pairs(&mut self) -> PResult<Vec<(Raw, Raw)>> {
         let mut pairs = Vec::new();
         if self.node.id() != "}" {
@@ -690,6 +719,8 @@ impl<'a> Parser<'a> {
         Ok(pairs)
     }
 
+    /// The node an operator makes of `left` and what follows it.
+    #[inline(never)]
     fn led(&mut self, t: Sym, left: Raw) -> PResult<Raw> {
         let start = left.span.start;
         let pos = t.span.end;
@@ -709,11 +740,11 @@ impl<'a> Parser<'a> {
             "??" | "?:" => {
                 // The right side extends as far as possible, like jsonata-js. The left side is
                 // not copied into a condition, as jsonata-js does: nesting would double the tree.
-                let rhs = self.expression(0)?;
+                let rhs = self.expression_boxed(0)?;
                 RawKind::Binary {
                     op,
                     lhs: Box::new(left),
-                    rhs: Box::new(rhs),
+                    rhs,
                 }
             }
             "(" => return self.call(t, left),
@@ -726,12 +757,12 @@ impl<'a> Parser<'a> {
                     left.span = self.span_from(start);
                     return Ok(left);
                 }
-                let rhs = self.expression(0)?;
+                let rhs = self.expression_boxed(0)?;
                 self.advance(Some("]"), true)?;
                 RawKind::Binary {
                     op: "[",
                     lhs: Box::new(left),
-                    rhs: Box::new(rhs),
+                    rhs,
                 }
             }
             "^" => {
@@ -768,15 +799,15 @@ impl<'a> Parser<'a> {
                         .located(self.src, left.span, left.pos);
                     return self.handle_error(err);
                 }
-                let rhs = self.expression(t.lbp() - 1)?;
+                let rhs = self.expression_boxed(t.lbp() - 1)?;
                 RawKind::Binary {
                     op: ":=",
                     lhs: Box::new(left),
-                    rhs: Box::new(rhs),
+                    rhs,
                 }
             }
             "@" | "#" => {
-                let rhs = self.expression(80)?;
+                let rhs = self.expression_boxed(80)?;
                 if !matches!(rhs.kind, RawKind::Variable { .. }) {
                     let err = Error::new("S0214")
                         .with("token", op)
@@ -786,29 +817,29 @@ impl<'a> Parser<'a> {
                 RawKind::Binary {
                     op,
                     lhs: Box::new(left),
-                    rhs: Box::new(rhs),
+                    rhs,
                 }
             }
             "?" => {
-                let then = self.expression(0)?;
+                let then = self.expression_boxed(0)?;
                 let mut otherwise = None;
                 if self.node.id() == ":" {
                     self.advance(Some(":"), false)?;
-                    otherwise = Some(Box::new(self.expression(0)?));
+                    otherwise = Some(self.expression_boxed(0)?);
                 }
                 RawKind::Condition {
                     condition: Box::new(left),
-                    then: Box::new(then),
+                    then,
                     otherwise,
                 }
             }
             _ => {
                 // `.`, arithmetic, comparison, `and`/`or`/`in`, `&`, `~>`
-                let rhs = self.expression(t.lbp())?;
+                let rhs = self.expression_boxed(t.lbp())?;
                 RawKind::Binary {
                     op,
                     lhs: Box::new(left),
-                    rhs: Box::new(rhs),
+                    rhs,
                 }
             }
         };
@@ -816,6 +847,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Function call, partial application or lambda definition: `left(args)`.
+    #[inline(never)]
     fn call(&mut self, t: Sym, left: Raw) -> PResult<Raw> {
         let start = left.span.start;
         let mut args = Vec::new();
@@ -831,7 +863,7 @@ impl<'a> Parser<'a> {
                     ));
                     self.advance(Some("?"), false)?;
                 } else {
-                    args.push(self.expression(0)?);
+                    self.push_expression(&mut args)?;
                 }
                 if self.node.id() != "," {
                     break;
@@ -898,13 +930,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.advance(Some("{"), false)?;
-        let body = self.expression(0)?;
+        let body = self.expression_boxed(0)?;
         self.advance(Some("}"), false)?;
         Ok(Raw::new(
             RawKind::Lambda {
                 params: args,
                 signature,
-                body: Box::new(body),
+                body,
             },
             self.span_from(start),
             t.span.end,
@@ -918,4 +950,11 @@ fn mark_keep_array(raw: &mut Raw) {
         RawKind::Binary { op: "[", lhs, .. } => mark_keep_array(lhs),
         _ => raw.keep_array = true,
     }
+}
+
+/// `lhs..rhs`, an item of an array constructor.
+#[inline(never)]
+fn range(lhs: Box<Raw>, rhs: Box<Raw>, pos: usize) -> Raw {
+    let span = lhs.span.to(rhs.span);
+    Raw::new(RawKind::Binary { op: "..", lhs, rhs }, span, pos)
 }

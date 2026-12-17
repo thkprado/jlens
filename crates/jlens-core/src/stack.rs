@@ -35,12 +35,26 @@ pub fn grow<R>(f: impl FnOnce() -> R) -> R {
     musl::map_main_stack();
     #[cfg(not(target_arch = "wasm32"))]
     {
-        stacker::maybe_grow(NATIVE_RED_ZONE, 4 * 1024 * 1024, f)
+        // As `stacker::maybe_grow`, with the new segment out of line: inlined, it puts the slot
+        // of the result it carries back in the frame of every recursive function that calls
+        // `grow`, which a deep recursion pays at each level (0.40 #40).
+        match stacker::remaining_stack() {
+            Some(left) if left >= NATIVE_RED_ZONE => f(),
+            _ => on_new_segment(f),
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
         f()
     }
+}
+
+/// Runs `f` on a new segment of the stack, for [`grow`].
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn on_new_segment<R>(f: impl FnOnce() -> R) -> R {
+    stacker::grow(4 * 1024 * 1024, f)
 }
 
 /// Stack bytes [`grow`] keeps free on native targets.
