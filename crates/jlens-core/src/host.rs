@@ -278,8 +278,12 @@ impl HostCall<'_> {
                 None
             })?;
         // What was read before the failure is not the value: the function gets none, and the
-        // call fails with the failure's error when the function returns.
-        self.caller.read_failure().ok()?;
+        // call fails with the failure's error when the function returns. It is dropped without
+        // recursion, as deep as a result can be (0.40 #32).
+        if self.caller.read_failure().is_err() {
+            crate::drop_json(json);
+            return None;
+        }
         Some(json)
     }
 

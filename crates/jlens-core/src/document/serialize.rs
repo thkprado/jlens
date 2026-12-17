@@ -31,9 +31,26 @@ pub(super) fn to_value<T: ?Sized + Serialize>(
     nest(depth, || value.serialize(Serializer { keys, depth }))
 }
 
-/// A value that only `serde_json` converts, then converted as `Document::new` would.
-fn through_json<T: ?Sized + Serialize>(value: &T) -> Result<Value<'static>> {
-    serde_json::to_value(value).map(|json| Value::from_json(&json))
+/// A value at level `depth` that only `serde_json` converts, then converted as `Document::new`
+/// would: what it makes (a `RawValue`'s JSON text, parsed) nests within [`MAX_NESTING`] levels
+/// counted from the root, as the values serialized here do, and is dropped without recursion
+/// (0.40 #32).
+fn through_json<T: ?Sized + Serialize>(value: &T, depth: usize) -> Result<Value<'static>> {
+    let json = serde_json::to_value(value)?;
+    if depth + crate::json::json_depth(&json) > MAX_NESTING {
+        crate::drop_json(json);
+        return Err(too_deep());
+    }
+    let value = Value::from_json(&json);
+    crate::drop_json(json);
+    Ok(value)
+}
+
+/// The error of a value nested more than [`MAX_NESTING`] levels deep, as `Document::new`'s.
+fn too_deep() -> Error {
+    Error::custom(format!(
+        "a value is nested more than {MAX_NESTING} levels deep"
+    ))
 }
 
 pub(super) struct Serializer<'k> {
@@ -47,9 +64,7 @@ impl<'k> Serializer<'k> {
     /// stack cannot grow, the error of a stack too small comes first.
     fn nested(depth: usize) -> Result<usize> {
         if depth >= MAX_NESTING {
-            return Err(Error::custom(format!(
-                "a value is nested more than {MAX_NESTING} levels deep"
-            )));
+            return Err(too_deep());
         }
         if crate::stack::exhausted() {
             return Err(Error::custom(
@@ -126,7 +141,7 @@ impl<'k> ser::Serializer for Serializer<'k> {
     }
 
     fn serialize_i128(self, v: i128) -> Result<Value<'static>> {
-        through_json(&v)
+        through_json(&v, self.depth)
     }
 
     fn serialize_u8(self, v: u8) -> Result<Value<'static>> {
@@ -146,7 +161,7 @@ impl<'k> ser::Serializer for Serializer<'k> {
     }
 
     fn serialize_u128(self, v: u128) -> Result<Value<'static>> {
-        through_json(&v)
+        through_json(&v, self.depth)
     }
 
     fn serialize_f32(self, v: f32) -> Result<Value<'static>> {
@@ -254,7 +269,7 @@ impl<'k> ser::Serializer for Serializer<'k> {
 
     fn serialize_struct(self, name: &'static str, len: usize) -> Result<Struct<'k>> {
         match name {
-            NUMBER_TOKEN | RAW_VALUE_TOKEN => Ok(Struct::Token(name, None)),
+            NUMBER_TOKEN | RAW_VALUE_TOKEN => Ok(Struct::Token(name, self.depth, None)),
             _ => self.map(len, None).map(Struct::Object),
         }
     }
@@ -426,10 +441,10 @@ impl ser::SerializeStructVariant for Object<'_> {
 }
 
 /// A struct being serialized, or one of `serde_json`'s private tokens, which only `serde_json`
-/// reads.
+/// reads, at its level.
 pub(super) enum Struct<'k> {
     Object(Object<'k>),
-    Token(&'static str, Option<Value<'static>>),
+    Token(&'static str, usize, Option<Value<'static>>),
 }
 
 impl ser::SerializeStruct for Struct<'_> {
@@ -446,8 +461,8 @@ impl ser::SerializeStruct for Struct<'_> {
                 let key = object.keys.get(key);
                 object.insert(key, value)
             }
-            Struct::Token(token, out) => {
-                *out = Some(through_json(&Token(token, key, value))?);
+            Struct::Token(token, depth, out) => {
+                *out = Some(through_json(&Token(token, key, value), *depth)?);
                 Ok(())
             }
         }
@@ -456,7 +471,7 @@ impl ser::SerializeStruct for Struct<'_> {
     fn end(self) -> Result<Value<'static>> {
         match self {
             Struct::Object(object) => Ok(object.finish()),
-            Struct::Token(_, out) => Ok(out.unwrap_or(Value::Null)),
+            Struct::Token(_, _, out) => Ok(out.unwrap_or(Value::Null)),
         }
     }
 }

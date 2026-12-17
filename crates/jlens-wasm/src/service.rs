@@ -63,7 +63,8 @@ fn read_samples(
     };
     let overrides = overrides
         .map(|o| {
-            serde_json::from_value(o).map_err(|e| type_error(&format!("invalid overrides: {e}")))
+            jlens_core::deserialize_json(o)
+                .map_err(|e| type_error(&format!("invalid overrides: {e}")))
         })
         .transpose()?;
     let schema = match &samples.0 {
@@ -113,7 +114,7 @@ impl Sources {
         match sources {
             None | Some(Value::Null) => Ok(Sources::default()),
             // A derived `Deserialize` would take an array for its fields in order.
-            Some(sources @ Value::Object(_)) => serde_json::from_value(sources)
+            Some(sources @ Value::Object(_)) => jlens_core::deserialize_json(sources)
                 .map_err(|e| type_error(&format!("invalid sources: {e}"))),
             Some(_) => Err(type_error("sources must be an object")),
         }
@@ -249,7 +250,7 @@ impl LanguageService {
         match options.remove("functions") {
             None | Some(Value::Null) => {}
             Some(list @ Value::Array(_)) => {
-                let list: Vec<FunctionDecl> = serde_json::from_value(list)
+                let list: Vec<FunctionDecl> = jlens_core::deserialize_json(list)
                     .map_err(|e| type_error(&format!("invalid function declaration: {e}")))?;
                 for mut decl in list {
                     if decl.name.starts_with('$') {
@@ -365,7 +366,7 @@ impl LanguageService {
         let reads = match from_js(&reads, "reads")? {
             // A derived `Deserialize` would take an array for its fields in order.
             Some(reads @ Value::Object(_)) => {
-                serde_json::from_value::<jlens_core::reads::Reads>(reads)
+                jlens_core::deserialize_json::<jlens_core::reads::Reads>(reads)
                     .map_err(|e| type_error(&format!("invalid reads: {e}")))?
             }
             _ => return Err(type_error("reads must be an object")),

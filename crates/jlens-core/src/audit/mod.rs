@@ -522,41 +522,15 @@ pub fn drop_tree(tree: AuditTree) {
 }
 
 /// The serialization of the values an audit captures and of its nodes, which nest deep: the
-/// values grow the stack every 16 levels, as the walks over values do ([`nest`]), and each node
+/// values grow the stack every 16 levels ([`crate::json::Deep`]), and each node
 /// is serialized on a stack grown as [`crate::stack::grow`] grows it, so that the derived
 /// serialization does not recurse past what the stack has left.
 mod deep {
-    use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+    use serde::ser::{Serialize, Serializer};
     use serde_json::Value as JsonValue;
 
-    use super::{AuditNode, nest};
-
-    /// A captured value at a depth below the value serialized first, serialized as `serde_json`
-    /// serializes it.
-    struct Json<'a>(&'a JsonValue, usize);
-
-    impl Serialize for Json<'_> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let Json(value, depth) = *self;
-            match value {
-                JsonValue::Array(items) => nest(depth, || {
-                    let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                    for item in items {
-                        seq.serialize_element(&Json(item, depth + 1))?;
-                    }
-                    seq.end()
-                }),
-                JsonValue::Object(fields) => nest(depth, || {
-                    let mut map = serializer.serialize_map(Some(fields.len()))?;
-                    for (key, value) in fields {
-                        map.serialize_entry(key, &Json(value, depth + 1))?;
-                    }
-                    map.end()
-                }),
-                scalar => scalar.serialize(serializer),
-            }
-        }
-    }
+    use super::AuditNode;
+    use crate::json::Deep as Json;
 
     /// A captured value as compact JSON text, as its `Display` writes it.
     pub(super) fn text(value: &JsonValue) -> String {

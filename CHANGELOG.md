@@ -181,6 +181,18 @@ All notable changes are recorded here. The format follows
   to variables reachable until it returns, not only their map; and the reader of a Java input
   catches every error, finding its reader included, and after failing to make a buffer for a
   level, asks for the size its failure needs, not again for the one that failed.
+- Values as deep as a result (1,000 levels) on the ways out of an error, on a small thread's
+  stack (0.40 #32). An error whose `value` nests 990 levels overflowed a thread of 128 KiB
+  when serialized (`serde_json::to_string(&err)`); and the JSON a host function's context, or
+  the result of a function it calls back, had converted before a level of the input failed to
+  read or the conversion passed `max_result_size` was dropped by recursion, as were the deep
+  values Python's `union_reads`, `union_read` and `Document.from_json` refused, which crashed
+  Python on a thread of 256 KiB under Linux. Each now serializes or drops without recursion.
+  In Rust, `jlens_core::deserialize_json` deserializes a type from a `serde_json::Value` and
+  drops the value so, which every binding now uses in place of `serde_json::from_value`, and
+  `cargo xtask stack-check` rejects `serde_json::from_value` in the bindings. A `RawValue`
+  given to `Document::from_serialize` counts its levels from where it is, so that a document
+  never nests past 1,000 levels.
 
 ### Changed
 

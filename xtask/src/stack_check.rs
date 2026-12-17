@@ -37,7 +37,9 @@
 //!   Listed as `wasm32: crate::path`, so that the listing leaves the check of the other targets.
 //! - In the bindings ([`BINDINGS`]), a `serde_json::Value` cloned, dropped with `drop(..)`, or
 //!   made by `serde_json::to_value` in a function that calls neither `drop_json` nor a guard:
-//!   `serde_json` clones, drops and builds one by recursion. A value dropped where it goes out
+//!   `serde_json` clones, drops and builds one by recursion. And `serde_json::from_value`, which
+//!   drops by recursion what it does not move, all of the value when it fails:
+//!   `jlens_core::deserialize_json` reads it by reference, then drops it with `drop_json`. A value dropped where it goes out
 //!   of scope is not seen: the bindings' tests on threads of 128 KiB keep those.
 //!
 //! What the check cannot see: calls through closures stored and called later, trait objects and
@@ -294,6 +296,8 @@ enum JsonUse {
     /// `serde_json::to_value(..)`, whose result is dropped by recursion unless `drop_json`
     /// drops it.
     Converts,
+    /// `serde_json::from_value(..)`, which drops its argument by recursion.
+    Reads,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -498,6 +502,10 @@ fn check(
                         JsonUse::Converts => {
                             "converts with serde_json::to_value and drops the result by \
                              recursion (drop_json)"
+                        }
+                        JsonUse::Reads => {
+                            "reads with serde_json::from_value, which drops the value by \
+                             recursion (jlens_core::deserialize_json)"
                         }
                     })
                     .collect();
@@ -1761,6 +1769,9 @@ impl<'ast> Visit<'ast> for Body<'_> {
                 "to_value" if segments.len() == 1 || segments[0].ident == "serde_json" => {
                     self.json.insert(JsonUse::Converts);
                 }
+                "from_value" if segments.len() == 1 || segments[0].ident == "serde_json" => {
+                    self.json.insert(JsonUse::Reads);
+                }
                 "drop"
                     if (segments.len() == 1 || segments.iter().any(|s| s.ident == "mem"))
                         && call
@@ -2141,6 +2152,8 @@ mod tests {
             }
             fn gone(v: Json) { drop(v) }
             fn other(v: &serde_json::Value, n: &String) { n.clone(); let w = v.as_str(); }
+            fn read(v: Json) -> u8 { let n = serde_json::from_value(v).unwrap(); jlens_core::drop_json(Json::Null); n }
+            fn read_safely(v: Json) -> u8 { jlens_core::deserialize_json(v).unwrap() }
         ";
         let report = report_in("jlens-wasm", &[("", source)], &[]);
         assert_eq!(
@@ -2148,7 +2161,9 @@ mod tests {
             "jlens-wasm: copy (lib.rs) clones a serde_json::Value by recursion\n\
              jlens-wasm: convert (lib.rs) converts with serde_json::to_value and drops the result \
              by recursion (drop_json)\n\
-             jlens-wasm: gone (lib.rs) drops a serde_json::Value by recursion (drop_json)\n"
+             jlens-wasm: gone (lib.rs) drops a serde_json::Value by recursion (drop_json)\n\
+             jlens-wasm: read (lib.rs) reads with serde_json::from_value, which drops the value \
+             by recursion (jlens_core::deserialize_json)\n"
         );
         assert_eq!(report_in("jlens-core", &[("", source)], &[]), "");
         let listed = report_in("jlens-wasm", &[("", source)], &["jlens-wasm::copy"]);

@@ -23,6 +23,7 @@ doctest = false
 [dependencies]
 jlens-core.workspace = true
 foldhash.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 pyo3.workspace = true
 # mimalloc's counters of its memory (`src/allocator.rs`); its version is the one `mimalloc` builds.

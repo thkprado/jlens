@@ -33,6 +33,8 @@ stacker.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+# `RawValue`, which `Document::from_serialize` passes to `serde_json`.
+serde_json = { workspace = true, features = ["raw_value"] }
 libtest-mimic.workspace = true
 insta.workspace = true
 criterion.workspace = true

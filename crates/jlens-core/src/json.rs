@@ -65,6 +65,70 @@ pub fn drop_json(value: JsonValue) {
     }
 }
 
+/// Deserializes `T` from a JSON value, then drops the value without recursion (see
+/// [`drop_json`]). `serde_json::from_value` drops by recursion what it does not move into `T`,
+/// all of the value when it fails, which overflows a small stack on a value as deep as a result
+/// can be; this reads the value by reference, as `T::deserialize(&value)` does.
+///
+/// ```
+/// let read: Vec<u32> = jlens_core::deserialize_json(serde_json::json!([1, 2])).unwrap();
+/// assert_eq!(read, [1, 2]);
+/// ```
+pub fn deserialize_json<T: serde::de::DeserializeOwned>(
+    value: JsonValue,
+) -> Result<T, serde_json::Error> {
+    let read = T::deserialize(&value);
+    drop_json(value);
+    read
+}
+
+/// A JSON value `depth` levels below the value serialized first, serialized as `serde_json`
+/// serializes it, growing the stack every 16 levels (see [`nest`]): `serde_json` serializes by
+/// recursion, a few frames per level, which overflows a small stack on a value as deep as a
+/// result can be.
+pub(crate) struct Deep<'a>(pub(crate) &'a JsonValue, pub(crate) usize);
+
+impl serde::Serialize for Deep<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        let Deep(value, depth) = *self;
+        match value {
+            JsonValue::Array(items) => nest(depth, || {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&Deep(item, depth + 1))?;
+                }
+                seq.end()
+            }),
+            JsonValue::Object(fields) => nest(depth, || {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, &Deep(value, depth + 1))?;
+                }
+                map.end()
+            }),
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
+/// The levels of arrays and objects a JSON value nests, itself included: 0 for a scalar.
+/// Without recursion.
+pub(crate) fn json_depth(value: &JsonValue) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(value, 1)];
+    while let Some((value, depth)) = pending.pop() {
+        let members: Box<dyn Iterator<Item = &JsonValue>> = match value {
+            JsonValue::Array(items) => Box::new(items.iter()),
+            JsonValue::Object(fields) => Box::new(fields.values()),
+            _ => continue,
+        };
+        deepest = deepest.max(depth);
+        pending.extend(members.map(|member| (member, depth + 1)));
+    }
+    deepest
+}
+
 /// Clones a JSON value as `Clone` does, growing the stack every 16 levels (see [`nest`]):
 /// `serde_json` clones by recursion, a few frames per level, which overflows a small stack on
 /// a value as deep as a result can be.

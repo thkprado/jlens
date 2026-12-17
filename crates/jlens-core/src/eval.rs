@@ -748,8 +748,14 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
                 )
             })
         })?;
-        // Converting the result reads it, as converting the arguments of a host call does.
-        ev.read_failure()?;
+        // Converting the result reads it, as converting the arguments of a host call does; what
+        // was read before a failure is dropped without recursion (0.40 #32).
+        if let Err(e) = ev.read_failure() {
+            if let Some(json) = json {
+                crate::drop_json(json);
+            }
+            return Err(e);
+        }
         Ok(json)
     }
 }

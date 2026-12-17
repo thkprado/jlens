@@ -2340,10 +2340,40 @@ fn write_number<B: Builder>(builder: &mut B, n: f64) -> B::Value {
 /// Builds `serde_json` values: the result of [`Value::to_json_within`].
 pub(crate) struct JsonBuilder;
 
+/// An array [`JsonBuilder`] is writing. Its items, as deep as a result can be, are dropped
+/// without recursion when the writing fails, as past the size limit (0.40 #32): `end_array`
+/// takes them, so a finished array leaves none to drop.
+pub(crate) struct JsonItems(Vec<JsonValue>);
+
+impl Drop for JsonItems {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            std::mem::take(&mut self.0)
+                .into_iter()
+                .for_each(crate::drop_json);
+        }
+    }
+}
+
+/// An object [`JsonBuilder`] is writing, whose fields are dropped as [`JsonItems`]'s items are.
+/// `end_object` takes the map itself: an empty one would make a hasher's keys, as
+/// `serde_json`'s `preserve_order` map does.
+pub(crate) struct JsonFields(Option<serde_json::Map<String, JsonValue>>);
+
+impl Drop for JsonFields {
+    fn drop(&mut self) {
+        if let Some(fields) = self.0.take() {
+            fields
+                .into_iter()
+                .for_each(|(_, value)| crate::drop_json(value));
+        }
+    }
+}
+
 impl Builder for JsonBuilder {
     type Value = JsonValue;
-    type Array = Vec<JsonValue>;
-    type Object = serde_json::Map<String, JsonValue>;
+    type Array = JsonItems;
+    type Object = JsonFields;
 
     fn null(&mut self) -> JsonValue {
         JsonValue::Null
@@ -2362,33 +2392,30 @@ impl Builder for JsonBuilder {
         JsonValue::String(value.to_owned())
     }
 
-    fn array(&mut self, len: usize) -> Vec<JsonValue> {
-        Vec::with_capacity(len)
+    fn array(&mut self, len: usize) -> JsonItems {
+        JsonItems(Vec::with_capacity(len))
     }
 
-    fn push(&mut self, array: &mut Vec<JsonValue>, item: JsonValue) {
-        array.push(item);
+    fn push(&mut self, array: &mut JsonItems, item: JsonValue) {
+        array.0.push(item);
     }
 
-    fn end_array(&mut self, array: Vec<JsonValue>) -> JsonValue {
-        JsonValue::Array(array)
+    fn end_array(&mut self, mut array: JsonItems) -> JsonValue {
+        JsonValue::Array(std::mem::take(&mut array.0))
     }
 
-    fn object(&mut self, len: usize) -> serde_json::Map<String, JsonValue> {
-        serde_json::Map::with_capacity(len)
+    fn object(&mut self, len: usize) -> JsonFields {
+        JsonFields(Some(serde_json::Map::with_capacity(len)))
     }
 
-    fn insert(
-        &mut self,
-        object: &mut serde_json::Map<String, JsonValue>,
-        key: &str,
-        value: JsonValue,
-    ) {
-        object.insert(key.to_owned(), value);
+    fn insert(&mut self, object: &mut JsonFields, key: &str, value: JsonValue) {
+        if let Some(fields) = &mut object.0 {
+            fields.insert(key.to_owned(), value);
+        }
     }
 
-    fn end_object(&mut self, object: serde_json::Map<String, JsonValue>) -> JsonValue {
-        JsonValue::Object(object)
+    fn end_object(&mut self, mut object: JsonFields) -> JsonValue {
+        JsonValue::Object(object.0.take().unwrap_or_default())
     }
 }
 

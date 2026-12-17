@@ -37,6 +37,7 @@ use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyString};
+use serde::Deserialize;
 use serde_json::Value as Json;
 
 use convert::{JlensError, Registered, to_py};
@@ -404,7 +405,12 @@ impl Expression {
             if host.as_deref().is_some_and(Host::failed) {
                 audit::drop_tree(tree);
                 return (
-                    result.map(|value| value.map(jlens_core::drop_json).and(None)),
+                    result.map(|value| {
+                        if let Some(value) = value {
+                            jlens_core::drop_json(value);
+                        }
+                        None
+                    }),
                     None,
                 );
             }
@@ -413,21 +419,20 @@ impl Expression {
             audit::drop_tree(tree);
             let json = json.map(|mut tree| {
                 convert::audit_spans_to_chars(source, &mut tree);
-                tree
+                convert::Owned(Some(tree))
             });
-            let lines = serde_json::to_value(&explanation);
+            let lines = serde_json::to_value(&explanation).map(|lines| convert::Owned(Some(lines)));
             (result, Some((json, lines, explanation.to_string())))
         });
+        // The result, the tree and the lines are dropped without recursion on every way out,
+        // the raised ones too (0.40 #32).
+        let result = result.map(convert::Owned);
         fatal(py, host.as_deref(), result.as_ref().err())?;
         let out = PyDict::new(py);
         match result {
             Ok(value) => {
-                let value = match value {
-                    Some(value) => {
-                        let converted = to_py(py, &value);
-                        jlens_core::drop_json(value);
-                        converted?
-                    }
+                let value = match &value.0 {
+                    Some(value) => to_py(py, value)?,
                     None => py.None().into_bound(py),
                 };
                 out.set_item("result", value)?;
@@ -439,12 +444,20 @@ impl Expression {
             }
         }
         // Built unless a host function raised an exception that is not an `Exception`.
-        let (tree, lines, text) = audit.unwrap_or((Ok(Json::Null), Ok(Json::Null), String::new()));
+        let (tree, lines, text) = audit.unwrap_or((
+            Ok(convert::Owned(None)),
+            Ok(convert::Owned(None)),
+            String::new(),
+        ));
         let tree = tree.map_err(json_error)?;
-        let converted = to_py(py, &tree);
-        jlens_core::drop_json(tree);
+        let converted = to_py(py, tree.0.as_ref().unwrap_or(&Json::Null));
+        drop(tree);
         out.set_item("audit", converted?)?;
-        out.set_item("explanation", to_py(py, &lines.map_err(json_error)?)?)?;
+        let lines = lines.map_err(json_error)?;
+        out.set_item(
+            "explanation",
+            to_py(py, lines.0.as_ref().unwrap_or(&Json::Null))?,
+        )?;
         out.set_item("explanation_text", text)?;
         Ok(out)
     }
@@ -710,7 +723,7 @@ impl Document {
     fn from_json(py: Python<'_>, text: &str, read: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let read = match read.filter(|read| !read.is_none()) {
             Some(read) => Some(
-                serde_json::from_value::<Read>(convert::to_json(read, "read")?)
+                jlens_core::deserialize_json::<Read>(convert::to_json(read, "read")?)
                     .map_err(|e| PyValueError::new_err(format!("invalid read: {e}")))?,
             ),
             None => None,
@@ -839,12 +852,14 @@ fn native_memory() -> (usize, usize) {
 /// `reads()` returns.
 #[pyfunction]
 fn union_reads<'py>(reads: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let Json::Array(items) = convert::to_json(reads, "reads")? else {
+    // Read by reference and dropped without recursion on every way out (0.40 #32).
+    let given = convert::Owned(Some(convert::to_json(reads, "reads")?));
+    let Some(Json::Array(items)) = &given.0 else {
         return Err(PyTypeError::new_err("reads must be a list"));
     };
     let mut union = jlens_core::reads::Reads::default();
     for item in items {
-        let item: jlens_core::reads::Reads = serde_json::from_value(item)
+        let item = jlens_core::reads::Reads::deserialize(item)
             .map_err(|e| PyValueError::new_err(format!("invalid reads: {e}")))?;
         union = union.union(&item);
     }
@@ -858,12 +873,14 @@ fn union_reads<'py>(reads: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 /// item is not a `Read`.
 #[pyfunction]
 fn union_read<'py>(reads: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let Json::Array(items) = convert::to_json(reads, "reads")? else {
+    // Read by reference and dropped without recursion on every way out (0.40 #32).
+    let given = convert::Owned(Some(convert::to_json(reads, "reads")?));
+    let Some(Json::Array(items)) = &given.0 else {
         return Err(PyTypeError::new_err("reads must be a list"));
     };
     let mut union = jlens_core::reads::Read::Fields(Default::default());
     for item in items {
-        let item: jlens_core::reads::Read = serde_json::from_value(item)
+        let item = jlens_core::reads::Read::deserialize(item)
             .map_err(|e| PyValueError::new_err(format!("invalid read: {e}")))?;
         union = union.union(&item);
     }

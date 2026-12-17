@@ -2181,6 +2181,24 @@ fn documents_serialized_from_rust_match_serde_json() {
     }
     assert!(Document::from_serialize(&Bytes(999)).is_ok());
     assert!(Document::from_serialize(&Bytes(1000)).is_err());
+    // A `RawValue`'s levels count from where it is (0.40 #32).
+    struct Raw<'r>(usize, &'r serde_json::value::RawValue);
+    impl serde::Serialize for Raw<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            if self.0 == 0 {
+                return self.1.serialize(s);
+            }
+            let mut seq = s.serialize_seq(Some(1))?;
+            seq.serialize_element(&Raw(self.0 - 1, self.1))?;
+            seq.end()
+        }
+    }
+    let raw = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+    let raw = serde_json::value::RawValue::from_string(raw).unwrap();
+    same(&Raw(2, &raw));
+    assert!(Document::from_serialize(&Raw(900, &raw)).is_ok());
+    assert!(Document::from_serialize(&Raw(901, &raw)).is_err());
 
     mod erased {
         use jlens_core::Document;

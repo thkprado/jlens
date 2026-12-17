@@ -21,14 +21,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub struct Error(Box<ErrorInner>);
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct ErrorInner {
     code: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     span: Option<Span>,
-    #[serde(flatten)]
     details: Map<String, JsonValue>,
 }
 
@@ -80,17 +77,24 @@ impl Serialize for Error {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Repr<'a> {
-            #[serde(flatten)]
-            inner: &'a ErrorInner,
-            message: String,
+        // The code, the position and the span when there are, the details, and the message. A
+        // detail serializes as `json::Deep` does, growing the stack: `serde_json` would recurse
+        // a few frames per level (0.40 #32).
+        use serde::ser::SerializeMap;
+        let inner = &*self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("code", &inner.code)?;
+        if let Some(position) = inner.position {
+            map.serialize_entry("position", &position)?;
         }
-        Repr {
-            inner: &self.0,
-            message: self.message(),
+        if let Some(span) = &inner.span {
+            map.serialize_entry("span", span)?;
         }
-        .serialize(serializer)
+        for (key, value) in &inner.details {
+            map.serialize_entry(key, &crate::json::Deep(value, 0))?;
+        }
+        map.serialize_entry("message", &self.message())?;
+        map.end()
     }
 }
 

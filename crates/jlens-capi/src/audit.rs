@@ -146,9 +146,10 @@ fn audit_options(bytes: &[u8]) -> Result<AuditOptions, String> {
     for (key, value) in given {
         match key.as_str() {
             "level" => {
-                options.level = serde_json::from_value::<AuditLevel>(value).map_err(|_| {
-                    "the level must be \"off\", \"decisions\" or \"full\"".to_owned()
-                })?;
+                options.level =
+                    jlens_core::deserialize_json::<AuditLevel>(value).map_err(|_| {
+                        "the level must be \"off\", \"decisions\" or \"full\"".to_owned()
+                    })?;
             }
             "limits" => options.limits = limits(value)?,
             _ => return Err(format!("unknown audit option `{key}`")),
@@ -171,7 +172,7 @@ fn limits(given: Value) -> Result<CaptureLimits, String> {
         }
         merged.insert(key, value);
     }
-    serde_json::from_value(Value::Object(merged)).map_err(|e| format!("invalid limits: {e}"))
+    jlens_core::deserialize_json(Value::Object(merged)).map_err(|e| format!("invalid limits: {e}"))
 }
 
 /// Converts the spans of the audit tree under `root` from byte offsets of `source` to UTF-16

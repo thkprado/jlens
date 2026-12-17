@@ -81,7 +81,7 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
     let sources = match sources {
         // A derived `Deserialize` would take an array for its fields in order.
         Some(sources @ Value::Object(_)) => {
-            serde_json::from_value::<Sources>(sources).map_err(|e| e.to_string())
+            jlens_core::deserialize_json::<Sources>(sources).map_err(|e| e.to_string())
         }
         Some(_) => Err("the sources must be an object".to_owned()),
         None => Ok(Sources {
@@ -201,9 +201,8 @@ fn service_text(schema: u64, declarations: u64) -> Result<Vec<u8>, Vec<u8>> {
     let declarations = declarations
         .map(|declarations| match declarations {
             // A derived `Deserialize` would take an array for its fields in order.
-            Value::Object(_) => {
-                serde_json::from_value::<Declarations>(declarations).map_err(|e| e.to_string())
-            }
+            Value::Object(_) => jlens_core::deserialize_json::<Declarations>(declarations)
+                .map_err(|e| e.to_string()),
             _ => Err("the declarations must be an object".to_owned()),
         })
         .transpose()

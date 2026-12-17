@@ -1760,7 +1760,9 @@ fn catastrophic_regexes_stop_within_the_timeout() {
             let expr = Expression::compile(&source).unwrap();
             let options = Options::new().timeout(Duration::from_millis(20));
             let started = std::time::Instant::now();
+            eprintln!("M6");
             let result = expr.evaluate_with(None, &Bindings::new(), &options);
+            eprintln!("M7");
             let code = result.err().map(|e| e.code().to_string());
             prop_assert_eq!(code.as_deref(), Some("D1012"), "{}", source);
             prop_assert!(
@@ -3445,9 +3447,10 @@ fn deep_documents_drop_on_a_small_stack() {
             assert_eq!(result, Some(json!(1)));
             drop((document, cut));
         }
-        // An array built by the evaluation, 990 levels deep, dropped in it.
+        // An object built by the evaluation, 990 levels deep, dropped in it (an array
+        // constructor would flatten `$v`, 0.40 #32).
         let result = Expression::compile(
-            "($wrap := function($v, $n) { $n = 0 ? $v : $wrap([$v], $n - 1) }; \
+            "($wrap := function($v, $n) { $n = 0 ? $v : $wrap({'a': $v}, $n - 1) }; \
              $count([$wrap(1, 990)]))",
         )
         .unwrap()
@@ -3542,6 +3545,28 @@ impl<'j> Source<'j> for BrokenRoot {
     }
 }
 
+/// An input array of two items: an array nested 985 levels deep, and [`Broken`]'s array, so
+/// that what converts it to JSON has written the first when the second fails to read.
+struct DeepThenBroken(Rc<Broken>);
+
+/// The level of [`DeepThenBroken`]'s array.
+struct DeepThenBrokenItems(Rc<Broken>);
+
+impl<'j> Source<'j> for DeepThenBroken {
+    fn read(&self, sink: &mut Sink<'_, 'j>) -> Result<(), String> {
+        sink.array(DeepThenBrokenItems(self.0.clone()));
+        Ok(())
+    }
+}
+
+impl<'j> Source<'j> for DeepThenBrokenItems {
+    fn read(&self, sink: &mut Sink<'_, 'j>) -> Result<(), String> {
+        sink.json_members(&format!("[{}1{}]", "[".repeat(985), "]".repeat(985)))?;
+        sink.array_of(&self.0, 0);
+        Ok(())
+    }
+}
+
 /// Items picked from a level that fails to read give its error, not a panic: past sixteen, too
 /// many for its length to read alone, they read the level, which left no items (0.38 #14).
 /// `$zip` counted the items its input told and then indexed past those it read (0.38 #23).
@@ -3579,6 +3604,104 @@ fn a_host_function_gets_no_context_from_a_failed_level() {
     let result = expr.evaluate_source(&input, &bindings, &Options::new());
     assert_eq!(result.unwrap_err().code(), "U1004");
     assert_eq!(*seen.lock().unwrap(), vec![None]);
+}
+
+/// A value 990 levels deep on the ways out of an error, on a thread of 128 KiB (0.40 #32):
+/// an error that carries it serializes, and the JSON a host function's context or a function
+/// it calls back converted before a level failed to read, or before it grew past the size
+/// limit, is dropped; `serde_json` does each by recursion. The host functions first take the
+/// stack down to what they are told is left (in KiB), as the C API calls one on a thread's own
+/// stack once 256 KiB are left: the evaluation of a small thread runs on a segment `grow` made,
+/// which held the drops. A value written within the limit is dropped where its level is, which
+/// `grow` keeps 128 KiB above at most 16 levels up.
+#[test]
+fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
+    /// Runs `f` with about `left` bytes of the stack left, on a segment of 1 MiB.
+    fn with_stack_left<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
+        fn down<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
+            let frame = std::hint::black_box([0u8; 1024]);
+            let result = match jlens_core::stack::remaining() {
+                Some(remaining) if remaining > left + 4096 => down(left, f),
+                _ => f(),
+            };
+            std::hint::black_box(&frame);
+            result
+        }
+        jlens_core::stack::with_headroom(1 << 20, || down(left, f)).unwrap()
+    }
+    // An object: an array constructor flattens an array that an expression gives.
+    let wrap = "$wrap := function($v, $n) { $n = 0 ? $v : $wrap({'a': $v}, $n - 1) }";
+    let run = move || {
+        let mut deep = json!(1);
+        for _ in 0..990 {
+            deep = serde_json::Value::Array(vec![deep]);
+        }
+        let error = Expression::compile("$ - 1")
+            .unwrap()
+            .evaluate(Some(&deep), &Bindings::new())
+            .unwrap_err();
+        let text = serde_json::to_string(&error).unwrap();
+        jlens_core::drop_json(deep);
+        assert!(text.starts_with(r#"{"code":"T2001","position":3,"#));
+        let end = r#"]]]],"token":"-","message":"The left side of the \"-\" operator must evaluate to a number"}"#;
+        assert!(text.ends_with(end));
+        assert_eq!(text.matches('[').count(), 990);
+        drop(error);
+
+        let kib = |arg: &Option<serde_json::Value>| {
+            arg.as_ref().and_then(serde_json::Value::as_u64).unwrap() as usize * 1024
+        };
+        let bindings = Bindings::new()
+            .function(
+                "input",
+                HostFunction::new(1, move |args, call| {
+                    Ok(with_stack_left(kib(&args[0]), &mut || call.input()))
+                }),
+            )
+            .function(
+                "call",
+                HostFunction::new(2, move |args, call| {
+                    let f = call.function(0).expect("a function");
+                    with_stack_left(kib(&args[1]), &mut || f.call(&[]))
+                }),
+            );
+        let input = DeepThenBroken(Rc::new(Broken));
+        for (source, options, code) in [
+            // The input `[deep, the broken array]`, as a context and as a lambda's result.
+            ("$input(48)".to_owned(), Options::new(), "U1004"),
+            (
+                "($b := $; $call(function() { $b }, 48))".to_owned(),
+                Options::new(),
+                "U1004",
+            ),
+            // A lambda's result whose second item, or field, is past the limit, the first
+            // written.
+            (
+                format!(
+                    "({wrap}; $call(function() {{ {{'d': $wrap(1, 985), 's': $pad('', 9000, 'x')}} }}, 136))"
+                ),
+                Options::new().max_result_size(7_000),
+                "U1001",
+            ),
+            (
+                format!(
+                    "({wrap}; $call(function() {{ [$wrap(1, 985), $pad('', 9000, 'x')] }}, 136))"
+                ),
+                Options::new().max_result_size(7_000),
+                "U1001",
+            ),
+        ] {
+            let expr = Expression::compile(&source).unwrap();
+            let result = expr.evaluate_source(&input, &bindings, &options);
+            assert_eq!(result.unwrap_err().code(), code, "{source}");
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// A host function that calls a function back and catches its error can go on calling: the

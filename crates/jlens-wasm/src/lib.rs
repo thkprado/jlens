@@ -34,6 +34,7 @@ pub use service::{LanguageService, functions, infer_schema};
 use jlens_core::audit::{self, AuditOptions, CaptureLimits};
 use jlens_core::reads::Read;
 use jlens_core::{Bindings, Offsets, Options};
+use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
@@ -420,7 +421,7 @@ impl Document {
         {
             None | Some(Value::Null) => None,
             Some(read) => Some(
-                serde_json::from_value::<Read>(read)
+                jlens_core::deserialize_json::<Read>(read)
                     .map_err(|e| type_error(&format!("invalid read: {e}")))?,
             ),
         };
@@ -478,7 +479,7 @@ fn audit_options(options: Option<&JsValue>) -> Result<AuditOptions, JsValue> {
         Ok(from_js(&value, &format!("options.{key}"))?.filter(|v| !v.is_null()))
     };
     if let Some(level) = get("level")? {
-        out.level = serde_json::from_value(level)
+        out.level = jlens_core::deserialize_json(level)
             .map_err(|_| type_error("options.level must be \"off\", \"decisions\" or \"full\""))?;
     }
     if let Some(limits) = get("limits")? {
@@ -494,7 +495,7 @@ fn audit_options(options: Option<&JsValue>) -> Result<AuditOptions, JsValue> {
                 base.insert(key, value);
             }
         }
-        out.limits = serde_json::from_value(merged)
+        out.limits = jlens_core::deserialize_json(merged)
             .map_err(|e| type_error(&format!("invalid capture limits: {e}")))?;
     }
     Ok(out)
@@ -505,13 +506,15 @@ fn audit_options(options: Option<&JsValue>) -> Result<AuditOptions, JsValue> {
 #[wasm_bindgen(js_name = unionReads, skip_typescript)]
 pub fn union_reads(reads: JsValue) -> Result<JsValue, JsValue> {
     convert::install_hooks();
-    let Some(Value::Array(items)) = from_js(&reads, "reads")? else {
+    // Read by reference and dropped without recursion on every way out (0.40 #32).
+    let given = Owned(from_js(&reads, "reads")?);
+    let Some(Value::Array(items)) = &given.0 else {
         return Err(type_error("reads must be an array"));
     };
     let mut union = jlens_core::reads::Reads::default();
     for item in items {
-        let item: jlens_core::reads::Reads =
-            serde_json::from_value(item).map_err(|e| type_error(&format!("invalid reads: {e}")))?;
+        let item = jlens_core::reads::Reads::deserialize(item)
+            .map_err(|e| type_error(&format!("invalid reads: {e}")))?;
         union = union.union(&item);
     }
     ser_to_js(&union)
@@ -523,13 +526,15 @@ pub fn union_reads(reads: JsValue) -> Result<JsValue, JsValue> {
 #[wasm_bindgen(js_name = unionRead, skip_typescript)]
 pub fn union_read(reads: JsValue) -> Result<JsValue, JsValue> {
     convert::install_hooks();
-    let Some(Value::Array(items)) = from_js(&reads, "reads")? else {
+    // Read by reference and dropped without recursion on every way out (0.40 #32).
+    let given = Owned(from_js(&reads, "reads")?);
+    let Some(Value::Array(items)) = &given.0 else {
         return Err(type_error("reads must be an array"));
     };
     let mut union = jlens_core::reads::Read::Fields(Default::default());
     for item in items {
-        let item: jlens_core::reads::Read =
-            serde_json::from_value(item).map_err(|e| type_error(&format!("invalid read: {e}")))?;
+        let item = jlens_core::reads::Read::deserialize(item)
+            .map_err(|e| type_error(&format!("invalid read: {e}")))?;
         union = union.union(&item);
     }
     ser_to_js(&union)

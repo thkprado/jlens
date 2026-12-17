@@ -326,6 +326,36 @@ def test_deep_values_cross_on_a_small_stack():
     assert seen == [990 * 2 + 1, 1]
 
 
+def test_deep_values_refused_on_a_small_stack():
+    # A deep value where a list of reads or a read is expected was dropped by recursion when it
+    # was refused: not a list, or an item `serde_json::from_value` failed on (0.40 #32). Built
+    # and freed on this thread, as in the tests above.
+    deep = deep_dict(990)
+    errors = []
+
+    def run():
+        for call in [
+            lambda: jlens.union_reads(deep),
+            lambda: jlens.union_reads([deep]),
+            lambda: jlens.union_read(deep),
+            lambda: jlens.union_read([deep_list(990)]),
+            lambda: Document.from_json("1", read=deep_list(990)),
+        ]:
+            try:
+                call()
+            except (TypeError, ValueError) as e:
+                errors.append(type(e))
+
+    previous = threading.stack_size(256 << 10)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+    assert errors == [TypeError, ValueError, TypeError, ValueError, ValueError]
+
+
 def test_deep_values_fail_cleanly():
     deep = deep_list(100_000)
     for source in ["$", "$string($)", "$count(**)"]:
