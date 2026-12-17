@@ -476,3 +476,65 @@ show is not the wrappers'; against 578fc53, plain −2.3% on that case and withi
 elsewhere, aligned −0.7% on it and slower elsewhere (`recursion` +4.2%, `filter + aggregate`
 +1.6%). Kept: the wrappers, simpler and with no method added to a public trait. Logs are in
 `~/workspaces/logs/040-32` on the M1.
+
+## #40: compiling a long sum
+
+`cargo xtask growth` (#37) found compiling and evaluating `1 + 1 + … + 1` growing by 1.73, 1.44
+and 1.33 from 100 to 800 terms on the Ryzen under Windows. A probe crate split the time: the
+parse and the processing took it all, the evaluation was linear until 800. Callgrind in WSL
+counted the instructions of one parse at 100, 200 and 400 terms: linear, about 5,500 a term. So
+the work was linear and the time was not; under Linux the same probe was linear (468 µs at 800
+terms against 1,439 under Windows), and so was Windows on a thread of 8 or 64 MiB (541 µs).
+The stack: `stack::grow` keeps 128 KiB free, and a level of the tree took 4.0 to 6.5 KiB in the
+processor (`process_inner`'s frame alone 3,656 bytes in Linux's disassembly: the locals of every
+arm of its `match`). Past about 180 levels on the 1 MiB of Windows' main thread, each compile ran
+its deeper levels on a new segment of 4 MiB that `stacker` makes (a fiber on Windows) and
+touched its pages anew, about 1.2 µs a page.
+
+The bytes a level takes were measured by a temporary probe, the lowest address `grow` saw, on
+Windows, where the frames differ from Linux's (the x64 ABI copies a by-value argument in the
+caller; `Box::new` keeps a copy of its argument for unwinding). What each change gave for a sum,
+in bytes a level: an arm per function, 4,901 → 2,500; results written where the dispatcher's go
+(no `?` on each arm), 1,991; `stack::grow`'s new segment out of line (`#[cold]`), whose result
+slot sat in every caller's frame, 1,639; `process_boxed` writing into a box made first, 1,367;
+marked nodes (`[]`, an annotation) out of line, so the common path holds no result, 1,031. A path
+became a loop, 12. Other nesting, `---1`, `(((1)))`, `[[[1]]]`, calls, objects, filters,
+conditions, lambdas: 1.0 to 1.9 KiB in the processor, 1.5 to 2.5 KiB in the parser (`nud` and
+`led` out of line, their nesting arms in functions of their own), from 4.0 to 6.5 KiB.
+
+A path also grew by its own work: each `.` checked every step of the path so far for literals and
+`[]`, quadratic in its length, as jsonata-js is (1.54 to 1.92 in #37). The loop joins each step
+to the path before it in the order the recursion took, and each join checks only the steps it
+adds.
+
+Boxing every child to keep frames small cost compile time: on the Ryzen, alternated runs of two
+probes (HEAD in a worktree, the change), the fastest of 20 compiles per sample, the median of 12
+runs, `object constructor` +11.8%, `group-by` +8.0%, `customer.name` +5.4%, an allocation and a
+free for each child a node holds by value. Children are processed by value again where the node
+holds them so (pairs, steps, a filter's and a group's left side, transforms, lambdas); against
+HEAD every case then compiles 2.1 to 4.3% faster (`shipping rule` 48.5 → 46.6 µs). Callgrind
+counts per compile, under Linux: `customer.name` 7,860 → 7,766 instructions, `object
+constructor` 28,463 → 28,867 (+1.4%), `group-by` 37,553 → 38,393 (+2.2%), the same number of
+allocations.
+
+The trees are the same: the `Debug` form of the strict and the recovering parse of 1,971
+expressions (the suite's, the repository's `.jsonata` files and 47 written for paths, marks and
+nesting), and of every prefix of each in recover mode (277 MB), is identical before and after,
+`Param`'s address aside.
+
+Under Windows, `cargo xtask growth --case compile`: `compile sums` 62.0, 122.7, 249.7 and
+684.9 µs at 100 to 800 terms (0.98, 1.03, 1.46; 1,482 µs at 800 before), `compile a long path`
+57.9, 115.3, 226.6 and 450.5 µs (0.99, 0.97, 0.99; 2,157 µs before). The sum's last step is the
+evaluation: 17 µs at 400 terms, 147 µs at 800, which runs its deeper levels on a new segment
+(`eval_inner`'s frame is 776 bytes, about 1 KiB a level with the rest), as it did before; the
+compile alone takes 507 µs at 800 terms, linear. Bracket and prefix nesting is linear through
+400 levels and runs on a segment at 800 (`(((1)))` 188 → 643 µs).
+
+On the M1 (`cargo xtask growth --case compile` at `834826b` and after), where the main thread has
+8 MiB: `compile sums` was linear already, 37.4, 77.0, 155.0 and 313.5 µs (1.04, 1.01, 1.02), now
+31.9, 67.1, 138.4 and 278.5 (1.07, 1.04, 1.01); `compile a long path` was quadratic, 38.2, 87.5,
+216.1 and 595.7 µs (1.20, 1.30, 1.46), now 24.9, 49.2, 96.5 and 192.5 (0.98, 0.97, 1.00).
+`stack::grow` is inlined into the evaluator, so `cargo xtask ab 834826b feba0c1`, 10 rounds,
+`evaluate`: every case within −0.9% and +1.6% of the median but `sort + map`, +6.5% (+0.8%
+fastest); alone in 20 rounds, +1.1% (+1.4% fastest). Logs are in `~/workspaces/logs/040-40` on the
+M1.

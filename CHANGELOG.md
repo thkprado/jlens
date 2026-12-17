@@ -219,6 +219,14 @@ All notable changes are recorded here. The format follows
   checks for a fatal exception only when the evaluation failed, bound a host function or met
   one in a read: about 12 ns less a call on Apple M1.
 
+- Compiling a long expression takes time in proportion to its length (0.40 #40). Under
+  Windows, a path of 800 steps compiled and evaluated in 2.2 ms, now 0.45 ms: a path is
+  processed in a loop, and each step is checked once, where every step was checked again at
+  each `.`. A sum of 800 terms compiled in 1.4 ms, now 0.5 ms: each level of nesting takes
+  between a fifth and a half of the stack it took (a sum about 1 KiB), so on a thread of 1 MiB,
+  as Windows' main thread is, such a sum no longer compiles on a new stack segment, whose pages
+  each compile touched anew. The syntax tree is unchanged.
+
 - On Linux and macOS, the native memory the Java and Python packages count grows in steps of
   64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB
   (0.40 #21): their allocator, mimalloc, which commits a region (an arena) whole there, is built
