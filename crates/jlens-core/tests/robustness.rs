@@ -3664,6 +3664,20 @@ fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
                     let f = call.function(0).expect("a function");
                     with_stack_left(kib(&args[1]), &mut || f.call(&[]))
                 }),
+            )
+            .function(
+                "pass",
+                HostFunction::new(2, move |args, call| {
+                    let f = call.function(0).expect("a function");
+                    let mut deep = json!(1);
+                    for _ in 0..990 {
+                        deep = serde_json::Value::Array(vec![deep]);
+                    }
+                    let passed = [Some(deep)];
+                    let result = with_stack_left(kib(&args[1]), &mut || f.call(&passed));
+                    passed.into_iter().flatten().for_each(jlens_core::drop_json);
+                    result
+                }),
             );
         let input = DeepThenBroken(Rc::new(Broken));
         for (source, options, code) in [
@@ -3695,6 +3709,11 @@ fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
             let result = expr.evaluate_source(&input, &bindings, &options);
             assert_eq!(result.unwrap_err().code(), code, "{source}");
         }
+        // The conversions of a call back, with less left than the 16 levels between two looks at
+        // the stack take: its argument, and the context above, overflowed it (0.40 #41).
+        let expr = Expression::compile("$pass(function($v) { $count($v) }, 24)").unwrap();
+        let result = expr.evaluate_source(&input, &bindings, &Options::new());
+        assert_eq!(result.unwrap(), Some(json!(1)));
     };
     std::thread::Builder::new()
         .stack_size(128 << 10)

@@ -193,6 +193,12 @@ All notable changes are recorded here. The format follows
   `cargo xtask stack-check` rejects `serde_json::from_value` in the bindings. A `RawValue`
   given to `Document::from_serialize` counts its levels from where it is, so that a document
   never nests past 1,000 levels.
+- A host function that asks for its context, or calls a function back, with little of its
+  stack left (0.40 #41). The conversions of deep values look at the stack every 16 levels,
+  counting on the room the evaluator keeps, which a host function's own stack need not have:
+  with 48 KiB left, a context or a result 990 levels deep overflowed the stack in a debug
+  build under Linux, and with 24 KiB an argument passed to the function called back.
+  `HostCall::input` and `Callable::call` now grow the stack first, as the evaluator does.
 
 ### Changed
 

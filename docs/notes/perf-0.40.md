@@ -538,3 +538,16 @@ On the M1 (`cargo xtask growth --case compile` at `834826b` and after), where th
 `evaluate`: every case within −0.9% and +1.6% of the median but `sort + map`, +6.5% (+0.8%
 fastest); alone in 20 rounds, +1.1% (+1.4% fastest). Logs are in `~/workspaces/logs/040-40` on the
 M1.
+
+## #41: a host function's calls back, with little of its stack left
+
+`HostCall::input` and `Callable::call` go through `stack::grow`; nothing changes on the path of an
+evaluation without host functions, so the run is a control of the layout. `cargo xtask ab HEAD .`
+on the M1 (`feba0c1` against it with the change), 10 rounds, `evaluate`: every case within −1.6%
+(`strings`, −0.1% fastest) and +1.4% (`regex`, +0.6% fastest) of the median. A call back reads
+`stacker`'s limit once, not measured apart: it converts its arguments and its result. The log is
+`~/workspaces/logs/m040-41.log` on the M1.
+
+Stack taken under Linux in a debug build (WSL, gdb): `Value::write_spending` about 3 KiB a level,
+so the 16 levels between two looks at the stack take the 48 KiB the test left; with 56 KiB or
+more the test passed unchanged.

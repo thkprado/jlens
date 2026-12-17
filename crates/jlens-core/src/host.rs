@@ -270,6 +270,12 @@ impl HostCall<'_> {
     /// was converted; the call then fails with that level's error, whatever the function
     /// returns.
     pub fn input(&self) -> Option<JsonValue> {
+        // On the host function's stack, which may have little left: see `Callable::call`.
+        crate::stack::grow(|| self.convert_input())
+    }
+
+    /// [`HostCall::input`], with the stack the conversion needs.
+    fn convert_input(&self) -> Option<JsonValue> {
         let json = self
             .input
             .to_json_polled(self.limit, self.caller)
@@ -348,7 +354,12 @@ impl Callable<'_> {
     /// call. Its errors come back with their codes; returning one ends the evaluation, as any
     /// error from the expression does.
     pub fn call(&self, args: &[Option<JsonValue>]) -> Result<Option<JsonValue>> {
-        self.caller.apply(self.index, args)
+        // The host function calls back on its own stack, with whatever it left of it, where the
+        // evaluator keeps 128 KiB: the walks over values look at the stack every 16 levels
+        // (`value::nest`) and count on that room for the levels between. Converting a deep
+        // context, argument or result with 48 KiB left overflowed the stack in a debug build
+        // under Linux, about 3 KiB a level (0.40 #41).
+        crate::stack::grow(|| self.caller.apply(self.index, args))
     }
 }
 
