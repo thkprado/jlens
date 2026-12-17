@@ -2629,11 +2629,12 @@ fn steps_read_nested_arrays_one_level_down() {
     let svc = LanguageService::new(Some(
         Schema::from_json_schema(&json!({
             "type": "object",
-            "required": ["m", "p"],
+            "required": ["m", "p", "rows"],
             "properties": {
                 "m": {"type": "array", "items": {"type": "array", "items": {
                     "type": "object", "required": ["x"], "properties": {"x": {"type": "number"}}
                 }}},
+                "rows": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
                 "p": {"type": "array", "items": {
                     "type": "array", "minItems": 2, "maxItems": 2,
                     "prefixItems": [{"type": "string"}, {"type": "number"}]
@@ -2642,8 +2643,17 @@ fn steps_read_nested_arrays_one_level_down() {
         }))
         .unwrap(),
     ));
-    let doc = json!({"m": [[{"x": 1}, {"x": 2}], [{"x": 3}]], "p": [["a", 1], ["b", 2]]});
+    let doc = json!({
+        "m": [[{"x": 1}, {"x": 2}], [{"x": 3}]],
+        "p": [["a", 1], ["b", 2]],
+        "rows": [[1, 2], [3]]
+    });
     for (text, expected, error) in [
+        // `$` is a row: an array that `=` compares whole, and `+` refuses.
+        ("rows.($ = [1, 2])", vec![], None),
+        ("rows[$ = [1, 2]]", vec![], None),
+        ("rows.($ + 1)", vec![("W0215", "$")], Some("T2001")),
+        ("rows[$ + 1]", vec![("W0215", "$")], Some("T2001")),
         // `$` is an inner array, whose `x` are several values.
         ("m[x > 1]", vec![("W0215", "x")], Some("T2010")),
         ("m.($.x + 1)", vec![("W0215", "$.x")], Some("T2001")),
@@ -2706,6 +2716,15 @@ fn apply_to_a_function_name_is_a_call() {
         located(&svc, "$uppercase(total)")
     );
     assert!(!located(&svc, "total ~> $uppercase").is_empty());
+    // A function that is not one, and one given too few arguments.
+    assert_eq!(
+        located(&svc, "total ~> $upprcase"),
+        [("W0202".to_owned(), "$upprcase".to_owned())]
+    );
+    assert_eq!(
+        located(&svc, "[1] ~> $append"),
+        [("W0203".to_owned(), "$append".to_owned())]
+    );
 }
 
 /// A declared variable hides the declared function of its name, in hover and in what the
@@ -2772,5 +2791,8 @@ fn hover_tells_a_type_only_where_it_is_known() {
     ));
     assert_eq!(svc.hover("r", 0).unwrap().contents, "`r`: unknown");
     assert_eq!(svc.hover("o.x", 2).unwrap().contents, "`x`: unknown");
+    let either = svc.clone().with_variable("unbound", None);
+    let text = "(true ? o : $unbound).x";
+    assert_eq!(either.hover(text, 22).unwrap().contents, "`x`: unknown");
     assert_eq!(svc.hover("s", 0).unwrap().contents, "`s`: string");
 }
