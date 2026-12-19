@@ -587,12 +587,12 @@ under a timeout or a cancellation token checks it every 1,024 steps of the backt
 - **Audit at the level you need.** Without a tracer, auditing costs nothing measurable; see
   [ADR 0004](../adr/0004-audit-tracer.md). Level `decisions` records only what explains a
   result. `full` records every node, with its input, and is for debugging.
-- **Many expressions cost more in turn.** A compiled expression keeps a tree of about 350 bytes
-  a node (17.7 KB for a rule of 229 bytes), which an evaluation finds in the processor's caches
-  when the expression ran just before, as in every table here. Thousands of rules evaluated one
-  after another do not fit: with `mimalloc` on the M1, each of 2,000 such rules takes 1.43 µs in
-  a row and 2.60 µs in turn (1.70 and 3.19 µs from Java; 3.1 and 5.2 µs on the Ryzen), and up to
-  500 rules the order costs nothing (`docs/notes/perf-0.40.md`).
+- **Many expressions cost more in turn.** A compiled expression keeps a tree of about 120 bytes
+  a node (6.0 KB for a rule of 229 bytes; 17.7 KB before 0.40), which an evaluation finds in the
+  processor's caches when the expression ran just before, as in every table here. Thousands of
+  rules evaluated one after another may not fit: with `mimalloc` on the M1, such a rule takes
+  1.40 µs in a row, the same in turn up to 2,000 rules (1.55 and 1.78 µs from Java) and 2.28 µs
+  with 16,000; on the Ryzen 3.0 µs, 3.7 in turn with 2,000 (`docs/notes/perf-0.40.md`).
 
 ### Reusing documents
 

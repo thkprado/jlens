@@ -688,3 +688,125 @@ On the M1, `--b-allocator mimalloc` also gave what the system allocator of macOS
 measured before: `path` 106 against 95 ns and the shipping rule 41.7 against 40.5 µs with a
 `Document`, 249 against 195 ns and 60.0 against 53.4 µs in `evaluate` mode. Logs:
 `~/workspaces/logs/040-43` on the M1.
+
+## #44: a node without its attributes
+
+What #43's order costs is the compiled tree, read from memory when its turn comes. A `Node` took
+288 bytes: its kind 48, its offsets 32, and 192 for its attributes (`Attrs`: the stages, the
+group, the focus and index variables, the ancestor's label, three flags), which the evaluator
+tests at every node and which most nodes leave empty. By the size of each block a compiled rule
+keeps (the probe `sizes`, a counting allocator around `Expression::compile`, on #43's rule of 229
+bytes and 51 nodes):
+
+| | Before | After |
+|---|---:|---:|
+| A node | 288 B | 104 B |
+| The nodes: 34 blocks, and the root in the expression's | 16,992 B (59 places) | 5,304 B (51 places) |
+| What one node of the 51 holds apart: its list of stages, and now its `Attrs` | 160 B | 216 B |
+| Names and literals (22 texts), the expression and its source | 525 B | 525 B |
+| The rule, 60 blocks | 17,677 B | 6,045 B |
+
+- A node holds its attributes behind a pointer, and only when it has any: `Node::attrs()` gives
+  them, those of a static empty `Attrs` for a node that holds none, and the processor allocates
+  them at the first attribute it sets (an empty list of sought parents sets none) and lets go
+  of those left empty. The evaluator passes a node that holds none with one test.
+- The place of a parameter (`Param`, 0.32 #6), which only a variable has, is a field of
+  `NodeKind::Variable`, in room the kind had (48 bytes for its largest, a regular expression's
+  two texts); `untraced` is a field of the node, in its padding. Left in the attributes, each
+  would have given a box of attributes to every variable of a lambda's body, and to every node
+  of a text `$eval` runs.
+- The fields are declared so that what every evaluation reads, the kind and the pointer to the
+  attributes, is the node's first 56 bytes, and the span and the two offsets an error reads
+  come after them (a test pins it).
+- A path reserves room for the steps its joins add, and no more: a vector that grows makes room
+  for four steps, and most paths have two or three (the rule's four paths of two steps kept
+  eight places they did not use). The lists of the attributes are trimmed once the tree is
+  processed.
+
+**On the M1** (macOS 27.2.1, idle, thermal pressure nominal; `b803fed` against `f73e649`).
+`cargo xtask ab`, ten rounds, the medians, in µs, with the system's allocator:
+
+| Mode | In a row, before | after | In turn, before | after | |
+|---|---:|---:|---:|---:|---:|
+| `document` | 1.78 | 1.78 | 3.10 | 1.87 | −39.9% |
+| `evaluate` | 2.10 | 2.10 | 3.43 | 2.17 | −36.6% |
+| `source` | 2.30 | 2.32 | 3.69 | 2.40 | −34.8% |
+
+**By the number of rules**, as #43 read it (the probe's programs of each build run alone on
+copies of `cases.json` with another `count`, `document` mode, three runs in alternation, the
+median): what "in turn" takes over "in a row", in µs. "In a row" stays at 1.78 to 1.84 µs with
+the system's allocator and 1.36 to 1.44 with mimalloc, in both builds.
+
+| Rules | Compiled, before | after | M1, system, before | after | M1, mimalloc, before | after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 125 | 2.2 MB | 0.8 MB | +0.00 | +0.00 | +0.01 | +0.03 |
+| 250 | 4.4 MB | 1.5 MB | +0.01 | +0.01 | +0.01 | +0.02 |
+| 500 | 8.8 MB | 3.0 MB | +0.06 | +0.01 | +0.05 | +0.00 |
+| 1,000 | 17.7 MB | 6.0 MB | +0.35 | −0.00 | +0.30 | −0.01 |
+| 2,000 | 35 MB | 12 MB | +1.39 | +0.10 | +1.16 | +0.07 |
+| 4,000 | 71 MB | 24 MB | +1.50 | +0.40 | +1.26 | +0.60 |
+| 8,000 | 141 MB | 48 MB | +1.50 | +0.73 | +1.33 | +0.81 |
+| 16,000 | 283 MB | 97 MB | +1.56 | +0.73 | +1.39 | +0.89 |
+
+The knee moved with the bytes: the order costs nothing up to 2,000 rules, whose trees are the
+12 MB of the cache, where it cost nothing up to 500 (8.8 MB). Past the cache it costs a half to
+two thirds of what it cost (0.7 to 0.9 µs a rule of 51 nodes, from 1.4 to 1.6), not the third
+the bytes would give: the rule keeps the 60 blocks it kept, 34 of them of nodes and 22 the text
+of a name or of a literal, and what an evaluation waits for out of the cache was not told apart
+by blocks and bytes.
+
+**On the Ryzen** (Windows 11, in use, as an indication; the same programs and counts):
+
+| Rules | Ryzen, system, before | after | Ryzen, mimalloc, before | after |
+|---:|---:|---:|---:|---:|
+| 500 | +0.47 | +0.14 | +0.25 | +0.05 |
+| 1,000 | +2.25 | +0.36 | +1.40 | +0.15 |
+| 2,000 | +3.02 | +1.33 | +2.50 | +0.70 |
+| 4,000 | +3.55 | +2.20 | +2.78 | +1.28 |
+| 8,000 | +3.82 | +2.68 | +2.83 | +1.48 |
+| 16,000 | +3.82 | +2.84 | +2.90 | +1.93 |
+
+"In a row" reads 4.8 to 4.9 µs with Windows' heap and 3.0 to 3.2 with mimalloc. `cargo xtask ab`
+there, ten rounds: "in turn" 7.57 → 5.89 µs in `document` mode (−22.3%) and 8.45 → 6.94 in
+`evaluate` mode (−17.8%). Windows' heap gains less than mimalloc past the cache: a quarter of
+the order's cost, where mimalloc loses a third to a half.
+
+**Through the Java package** (`cargo xtask java-compare rules --engines
+jlens,jlens-objects,jsonata-java` on the M1, three times, the median), in µs:
+
+| Engine | In a row, before | after | In turn, before | after |
+|---|---:|---:|---:|---:|
+| jlens 0.40.0, a `Document` | 1.70 | 1.55 | 3.19 | 1.78 |
+| jlens 0.40.0, Java objects | 3.16 | 3.07 | 4.83 | 3.67 |
+| jsonata-java 0.9.11 | 3.41 | 3.15 | 3.76 | 3.76 |
+
+In turn the package now takes 0.31 µs over the core's 1.47 with mimalloc (0.59 before), and 0.15
+in a row (0.27): #45 has what is left to tell apart.
+
+**The other cases** (`cargo xtask ab b803fed f73e649` on the M1, ten rounds): none slower but by
+placement. Plain, `document` mode: −1.9% to +1.7%; `evaluate`: −2.7% to +1.1%; `source`: −7.2%
+(`strings`) to +2.2% (`index in a variable`); `regex` apart, +5.6%, +3.1% and +3.8%. Built
+aligned (`-align-all-functions=6 -align-all-nofallthru-blocks=5`), `document`: −5.0%
+(`recursion`) to +0.5%, `regex` −0.7%; `evaluate`: −4.5% to +0.7%, `regex` −1.5%. Built
+aligned, `group-by` against a document reads 38.5 or 41.4 µs by the run, with either build: the
+aligned run had the new build at the slow level (+7.5%; 38.4 and 38.3 µs in their fastest
+rounds), and twenty rounds of five cases alone, with the same programs, had the old one there
+(41.3 against 38.5 µs), as the programs built with `5` and `4` did (41.5 against 38.7); plain,
+38.7 against 38.8 µs in those twenty rounds. The first commit (`a8b7b64`) read each attribute through the
+pointer, the static `Attrs` for a node without any: `recursion` +1.7 to +2.2% in the three
+modes, `max and min` +2.1% and `group-by` +2.9% against a document; one test for a node that
+holds none (`f73e649`) took them back (`recursion` −2.5% against `a8b7b64`, `max and min`
+−3.6%). On the Ryzen, in use, `document` and `evaluate` modes: −10.9% (`recursion`, −10.3% in
+`evaluate` mode) to +4.0% (`index into 10,000 items`, +0.3% in `evaluate` mode), `distinct
+items` +2.3% and +3.0%, which the M1 reads −0.3% and −2.6%.
+
+**Compiling** (criterion's `compile` group of each build on the M1, ten runs a side in
+alternation, the medians): `path` 0.64 → 0.50 µs (−22%), `group-by` 3.27 → 2.68 µs (−18%), the
+shipping rule 21.6 → 18.4 µs (−15%): a node is no longer made with 192 bytes of empty
+attributes, nor moved with them. A path that goes on after a filter (`a.b[x].c`) grows its list
+once more than a vector that doubles did.
+
+Left as candidates: a name's text in a block of its own (22 of the rule's 60 blocks), a node's
+two offsets as 32 bits and its annotation with its attributes (16 bytes of the 104), and the
+nodes of a tree in one block. Logs: `~/workspaces/logs/040-44` on the M1 (its first pass, of
+`a8b7b64`, under `first/`).

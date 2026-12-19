@@ -245,6 +245,20 @@ All notable changes are recorded here. The format follows
   as Windows' main thread is, such a sum no longer compiles on a new stack segment, whose pages
   each compile touched anew. The syntax tree is unchanged.
 
+- A compiled expression keeps a third of the memory it kept, and compiles faster (0.40 #44). A
+  node of its syntax tree takes 104 bytes, where it took 288, 192 of them for the attributes
+  that most nodes leave empty: a node now holds them apart, and only when it has any; a path
+  keeps room for its steps and no more. A rule of 229 bytes of text and 51 nodes keeps 6.0 KB,
+  where it kept 17.7 KB, and compiling takes 15 to 22% less time on Apple M1 (the shipping rule
+  18.4 µs, from 21.6). An application that evaluates thousands of expressions in turn gains,
+  as each one's tree has left the processor's caches when its turn comes: on Apple M1, each of
+  2,000 such rules, evaluated against a `Document`, takes 1.87 µs in turn, where it took 3.10
+  (1.78 µs in a row, before and after), and 1.78 µs through the Java package, where it took
+  3.19; each of 16,000, whose trees are larger than the cache, 2.52 µs, where it took 3.37. In
+  Rust, a node's attributes are read with `Node::attrs()`, a method where `attrs` was a field,
+  and `NodeKind::Variable` has a second field, which the evaluator reads: see the migration
+  notes below. The tree's JSON is unchanged.
+
 - On Linux and macOS, the native memory the Java and Python packages count grows in steps of
   64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB
   (0.40 #21): their allocator, mimalloc, which commits a region (an arena) whole there, is built
@@ -274,6 +288,8 @@ All notable changes are recorded here. The format follows
 | Rust, `jlens_schema::Override` | the field `label` | `title` (`hidden` and `domain` keep their names) |
 | WebAssembly, `SchemaOverride` | `label`, `hidden`, `domain` | `title`, `"x-jlens-hidden"`, `"x-jlens-domain"` |
 | Rust, a field moved out of a `jlens_core::ast::Node` (`let kind = node.kind`) | allowed | taken: `std::mem::replace(&mut node.kind, NodeKind::Placeholder)` |
+| Rust, the attributes of a `jlens_core::ast::Node` | the field `node.attrs` (`node.attrs.stages`) | the method `node.attrs()` (`node.attrs().stages`) |
+| Rust, a pattern on `jlens_core::ast::NodeKind::Variable` | `NodeKind::Variable { name }` | `NodeKind::Variable { name, .. }` |
 | Rust, `jlens_core::audit::FilterAudit` built by a struct literal | `label`, then `tested` | `check_id` between them |
 | Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
 | Java, a host function or a Java input read with less than 256 KiB of the thread's stack left (a thread of 128 KiB; past about 160 to 200 levels of recursion on a thread of 1 MiB) | called on a stack segment, which could end the JVM | `U1001` for the function, `U1004` for the input: use a thread with a larger stack |
