@@ -1552,6 +1552,51 @@ cannot allocate aborts it (*When native memory runs out* in the Java guide).
 - Evaluations, and allocations other than a document's, are not counted: the limit bounds the
   documents, not the process.
 
+## Amendment: a document read without its `null` fields (0.40 #42)
+
+### Context
+
+The engine the adoption replaces takes `null` for absent, which JSONata does not: `null > 1`
+fails with `T2010`, where a field that is not there gives nothing. The adopter therefore removed
+the object members whose value is `null` before making a `Document`, rewriting the text in Java:
+measured on documents of 17.7 to 54.8 MB (2026-12-19), that pass was 62 to 70% of preparing a
+document, where the read that cuts it was 15 to 27%, and half of the first document's text was
+such members.
+
+### Decision
+
+1. **The parser drops them, on demand.** `DocumentOptions::drop_null_fields`, read by
+   `Document::parse_with` in the core: an object's member whose value is `null` is not kept, at
+   any depth, in a part read whole or cut, as if the text did not write it. So a key the text
+   repeats keeps its last value that is not `null`, and a member dropped leaves no position
+   behind. A `null` item of an array stays, as its place counts, and so do a document that is
+   `null` and an object left with no member. Off by default: jsonata-js keeps them.
+2. **A key is shared, and counted, once its value is known.** The parser takes the key as the
+   text gives it (borrowed, unless it has an escape) and reads the value; only a member that
+   stays has its key put in the table of shared keys and counted against a `MemoryBudget`
+   (the amendment above), so a dropped member holds nothing and counts nothing, and the
+   document counts what the text without those members would.
+3. **Compiled apart.** The parser's seeds take a second constant, `DROP`, beside `COUNTED`:
+   the plain `parse` and `parse_cut`, and the counted reads without the option, run the code
+   they ran.
+4. **Chosen when the document is made, applied by each conversion.** The C API's
+   `jlens_document_new` and `jlens_document_take` take `flags` (1 drops them; another bit is
+   refused with `U2005`, after the handles are checked), which the document keeps with its
+   `Read`; every thread's conversion reads the text so. The text is kept as given: rewriting
+   it would be the pass the option replaces, and the threads' conversions need it.
+5. **Text only.** A document made from values, an input read through a host's reader, the
+   bindings and `evaluateFromJson` are read as they are; Python and WebAssembly wait for an
+   application that asks (0.40 #4's inventory).
+
+### Consequences
+
+- In Java, `DocumentOptions` (a record, `DEFAULTS` and `withDropNullFields`) and
+  `Document.fromJson(text, read, options)`, for a `String` and for UTF-8 bytes.
+- `memorySize()` and the documents' limit count the text with its `null` members, and the
+  conversions without them.
+- An expression cannot tell a field that was `null` from one that was not written: an
+  application that needs both reads the document without the option.
+
 ## Amendment: Java only on the thread's own stack (0.40 #38)
 
 ### Context

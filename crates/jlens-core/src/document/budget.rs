@@ -233,7 +233,8 @@ impl Drop for Counting {
     }
 }
 
-/// Why [`Document::parse_within`](crate::Document::parse_within) made no document.
+/// Why [`Document::parse_within`](crate::Document::parse_within) or
+/// [`Document::parse_with`](crate::Document::parse_with) made no document.
 #[derive(Debug)]
 pub enum ParseError {
     /// The text is not JSON, or nests more than 1,000 levels deep.

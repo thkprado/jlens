@@ -74,7 +74,7 @@ final class Native {
     private static final MethodHandle BUILTINS = function("jlens_builtins", U64, U64);
     private static final MethodHandle OPTIONS_NEW = function("jlens_options_new", U64, U64);
     private static final MethodHandle OPTIONS_FREE = function("jlens_options_free", U32, U64);
-    private static final MethodHandle DOCUMENT_TAKE = function("jlens_document_take", U64, U64, U64);
+    private static final MethodHandle DOCUMENT_TAKE = function("jlens_document_take", U64, U64, U64, U32);
     private static final MethodHandle DOCUMENT_FREE = function("jlens_document_free", U32, U64);
     private static final MethodHandle DOCUMENT_MEMORY = function("jlens_document_memory", U64, U64);
     private static final MethodHandle DOCUMENTS_LIMIT = function("jlens_documents_limit", U32, U64);
@@ -217,10 +217,13 @@ final class Native {
         }
     }
 
-    /** Makes a document from buffer {@code text}, which the call frees, whatever it replies. */
-    static long documentTake(long text, long read) {
+    /**
+     * Makes a document from buffer {@code text}, which the call frees, whatever it replies,
+     * read as {@code flags} say ({@link DocumentOptions#flags()}).
+     */
+    static long documentTake(long text, long read, int flags) {
         try {
-            return (long) DOCUMENT_TAKE.invokeExact(text, read);
+            return (long) DOCUMENT_TAKE.invokeExact(text, read, flags);
         } catch (Throwable e) {
             throw failed(e);
         }

@@ -245,6 +245,39 @@ fn documents() -> Result<()> {
 }
 
 #[test]
+fn documents_without_null_fields() -> Result<()> {
+    use jlens_core::{Bindings, Expression, Options};
+    use serde_json::json;
+    // ANCHOR: document_nulls
+    use jlens_core::{Document, DocumentOptions};
+
+    let text = r#"{"total": 120, "discount": null, "items": [{"sku": "a", "note": null}]}"#;
+    let discounted = Expression::compile("discount > 10")?;
+    let (bindings, options) = (Bindings::new(), Options::default());
+
+    // As written, the comparison meets a `null`.
+    let kept = Document::parse(text)?;
+    let error = discounted
+        .evaluate_document(&kept, &bindings, &options)
+        .unwrap_err();
+    assert_eq!(error.code(), "T2010");
+
+    // Read without its `null` fields, the order has no discount.
+    let no_nulls = DocumentOptions::new().drop_null_fields(true);
+    let order = Document::parse_with(text, &no_nulls)?;
+    assert_eq!(
+        discounted.evaluate_document(&order, &bindings, &options)?,
+        None
+    );
+    assert_eq!(
+        order.to_json(),
+        json!({"total": 120, "items": [{"sku": "a"}]})
+    );
+    // ANCHOR_END: document_nulls
+    Ok(())
+}
+
+#[test]
 fn documents_from_rust() -> Result<()> {
     use jlens_core::{Bindings, Document, Expression, Options};
     use serde_json::json;

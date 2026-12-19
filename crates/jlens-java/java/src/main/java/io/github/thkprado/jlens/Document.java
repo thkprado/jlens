@@ -7,6 +7,7 @@ import java.lang.ref.Cleaner;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * JSON text parsed once, for evaluating several expressions, or one several times, against it.
@@ -22,6 +23,9 @@ import java.util.Map;
  *
  * <p>A document can keep only the fields some expressions read ({@link Expression#reads()},
  * {@link Reads#union}), which saves memory and the time of converting the rest.
+ *
+ * <p>A document can leave out the fields whose value is {@code null}, for an application whose
+ * documents write {@code null} for "no value" ({@link DocumentOptions#dropNullFields()}).
  *
  * <p>A document is the value of a variable too, for an expression that reads more than one:
  * {@link Expression#evaluate(Document, Map)} binds documents by name, none of them copied.
@@ -107,10 +111,47 @@ public final class Document implements AutoCloseable {
      *     the document would pass the documents' memory limit ({@code U1001})
      */
     public static Document fromJson(byte[] text, Read read) {
+        return fromJson(text, read, DocumentOptions.DEFAULTS);
+    }
+
+    /**
+     * Parses JSON text into a document as {@code options} say, keeping only the fields {@code
+     * read} names.
+     *
+     * @param text the JSON text
+     * @param read the fields to keep, {@code null} for all
+     * @param options how the text is read, such as without the members whose value is {@code
+     *     null} ({@link DocumentOptions#dropNullFields()})
+     * @return the document
+     * @throws JlensException when the text is not JSON ({@code U2001}), or when the document
+     *     would pass the documents' memory limit ({@code U1001})
+     * @throws NullPointerException when {@code options} is {@code null}
+     */
+    public static Document fromJson(String text, Read read, DocumentOptions options) {
+        Objects.requireNonNull(options, "options");
+        return fromJson(Native.utf8(text), read, options);
+    }
+
+    /**
+     * Parses UTF-8 JSON text into a document as {@code options} say, keeping only the fields
+     * {@code read} names.
+     *
+     * @param text the JSON text, in UTF-8
+     * @param read the fields to keep, {@code null} for all
+     * @param options how the text is read, such as without the members whose value is {@code
+     *     null} ({@link DocumentOptions#dropNullFields()})
+     * @return the document
+     * @throws JlensException when the text is not JSON or not UTF-8 ({@code U2001}), or when
+     *     the document would pass the documents' memory limit ({@code U1001})
+     * @throws NullPointerException when {@code options} is {@code null}
+     */
+    public static Document fromJson(byte[] text, Read read, DocumentOptions options) {
+        int flags = options.flags();
         long readBuffer = read == null ? 0 : Native.buffer(read.toJson());
         try {
             // The document takes the buffer's bytes for its text, rather than a copy.
-            return new Document(Native.handle(Native.documentTake(Native.buffer(text), readBuffer)));
+            return new Document(
+                    Native.handle(Native.documentTake(Native.buffer(text), readBuffer, flags)));
         } finally {
             if (readBuffer != 0) Native.free(readBuffer);
         }

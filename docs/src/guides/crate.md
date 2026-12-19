@@ -184,6 +184,27 @@ against the same document, convert it once into a
 `Document::new` converts a `serde_json::Value`. A `Document` is not `Send`: use it on the thread
 that created it. [Performance](../architecture/performance.md) has measurements.
 
+### Fields that are `null`
+
+JSONata tells a field whose value is `null` from a field that is not there: `discount > 10`
+fails with `T2010` when `discount` is `null`, and gives nothing when the document has no
+`discount`. An application whose documents write `null` for "no value" can have them read
+without those fields, rather than rewrite their text first:
+
+```rust,ignore
+{{#include ../../../crates/jlens-core/tests/guide.rs:document_nulls}}
+```
+
+`Document::parse_with` reads JSON text as its `DocumentOptions` say: `cut` by what the
+expressions [read](#the-fields-an-expression-reads), as `Document::parse_cut` does, counted
+`within` a `MemoryBudget`, as `Document::parse_within` does, and with `drop_null_fields`. An
+object's member whose value is `null` is then not kept, at any depth, in a part read whole or
+cut, as if the text did not write it: `$exists(discount)` is `false`, `$keys` does not list it,
+it holds no memory, and of a key the text repeats, the last value that is not `null` is kept. A
+`null` item of an array stays, as its place counts, and so does a document that is `null`; an
+object left with no member stays, as `{}`. Only JSON text is read so: `Document::new` and
+`Document::from_serialize` keep what their values hold, as do the inputs that are not documents.
+
 ### Documents built from Rust values
 
 An application that keeps its state in Rust types and evaluates a few expressions each time it

@@ -551,3 +551,37 @@ on the M1 (`feba0c1` against it with the change), 10 rounds, `evaluate`: every c
 Stack taken under Linux in a debug build (WSL, gdb): `Value::write_spending` about 3 KiB a level,
 so the 16 levels between two looks at the stack take the 48 KiB the test left; with 56 KiB or
 more the test passed unchanged.
+
+## #42: a document read without its `null` fields
+
+The parser's seeds take a second constant, `DROP`, beside `COUNTED`: a read without the option
+runs the code it ran. With it, a member's key is taken as the text gives it and its value read;
+a member whose value is not `null` then has its key shared, and counted, and is inserted. A
+first version returned the key of a cut object's field as a `Cow`; it comes from the `Read`
+now, which names the same text and copies nothing.
+
+**Instructions**, which tell work from placement (callgrind in WSL, x86_64, rustc 1.100.1; a
+probe that parses a document like the benchmark's sparse one, 832 KB, 1,000 records of 40 fields with every
+other text field `null`, about a third of the text; five parses less none, per parse; the base
+is `c4bedbc`):
+
+| Read | Base | Change | |
+|---|---|---|---|
+| `Document::parse` | 55,814,496 | 55,669,744 | −0.3% |
+| `Document::parse_cut`, two fields of each record | 21,435,959 | 19,993,345 | −6.7% |
+| whole, `null` fields dropped | | 47,039,405 | −15.5% against the change's `parse` |
+| cut, `null` fields dropped | | 20,032,177 | +0.2% against the change's `parse_cut` |
+
+The reads without the option do no more work (the cut's fewer instructions are the compiler's
+inlining, which changed with the seeds' types). The option saves the whole read what the dropped
+members would have built, and costs a cut 39 instructions a record: a cut already skips what it
+does not read, and of its two fields only one in four records is `null`.
+
+**Timed on the Ryzen, in use, as an indication** (`cargo bench -p jlens-core --bench evaluate --
+"^document/sparse"`, new cases): whole 6.25 ms, with the option 4.77 ms (−24%); cut 1.57 ms,
+with the option 1.71 ms (+8.7%; +7.2% in a second run), and built aligned
+(`-align-all-functions=6 -align-all-nofallthru-blocks=5`) 1.97 against 1.88 ms (−4.3%): placement,
+as the instructions say.
+
+**Not timed on the M1**, which did not answer on 2026-12-19: `cargo bench -p jlens-core --bench
+evaluate -- "^document/"` at `c4bedbc` and after, in alternation, is #14's.

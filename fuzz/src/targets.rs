@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use jlens_core::ast::Span;
 use jlens_core::audit::AuditOptions;
 use jlens_core::reads::Read;
-use jlens_core::{Bindings, Document, Expression};
+use jlens_core::{Bindings, Document, DocumentOptions, Expression};
 use jlens_schema::{
     FunctionDecl, JsonType, LanguageService, ListedField, Renamed, Schema, SchemaLoader, Uses,
 };
@@ -490,6 +490,19 @@ pub fn parse_cut(data: &[u8]) {
         };
         let value = whole.to_json();
         assert_eq!(all.expect("parsed").to_json(), value);
+        // Read without its `null` members (roadmap 0.40 #42), it has none, is the same document
+        // when the text writes no `null`, and reads back as itself.
+        let drop = DocumentOptions::new().drop_null_fields(true);
+        let without = Document::parse_with(text, &drop)
+            .expect("parsed whole, so parsed without its nulls")
+            .to_json();
+        assert!(!has_null_member(&without), "{text}");
+        if !text.contains("null") {
+            assert_eq!(without, value, "{text}");
+        }
+        let again = Document::parse_with(&jlens_core::format_json(&without, false), &drop)
+            .expect("its own JSON");
+        assert_eq!(again.to_json(), without, "{text}");
         let Ok(expr) = Expression::compile(source) else {
             return;
         };
@@ -512,6 +525,25 @@ pub fn parse_cut(data: &[u8]) {
             );
         }
     });
+}
+
+/// Whether an object of `value`, at any depth, has a member whose value is `null`. It walks
+/// with a stack of its own, as a document nests 1,000 levels deep.
+fn has_null_member(value: &serde_json::Value) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Object(members) => {
+                if members.values().any(serde_json::Value::is_null) {
+                    return true;
+                }
+                pending.extend(members.values());
+            }
+            serde_json::Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A name written as a path of the rename table writes it, `None` for one it cannot hold.

@@ -1,6 +1,7 @@
 //! The exports, called as the host calls them. The host writes buffers through their address;
 //! these tests fill them with `buffers::insert`, which needs no pointer.
 
+use jlens_capi::documents::DROP_NULL_FIELDS;
 use jlens_capi::exports::*;
 use jlens_capi::source::{
     ARRAY_WITH, DECLINED, FIELD, FIELDS, INPUT, ITEM, LENGTH, OBJECT_SOME, OBJECT_WITH, READ,
@@ -84,7 +85,7 @@ fn options(json: &str) -> u64 {
 
 fn document(text: &str, read: Option<&str>) -> u64 {
     let read = read.map_or(0, buffer);
-    let made = with_buffer(text, |text| jlens_document_new(text, read));
+    let made = with_buffer(text, |text| jlens_document_new(text, read, 0));
     if read != 0 {
         assert_eq!(jlens_buffer_free(read), 1);
     }
@@ -727,19 +728,19 @@ fn the_allocators_memory_holds_a_live_document() {
 
 #[test]
 fn a_document_that_is_not_json_or_not_utf8_fails_with_u2001() {
-    let error = with_buffer("{\"a\": ", |text| jlens_document_new(text, 0));
+    let error = with_buffer("{\"a\": ", |text| jlens_document_new(text, 0, 0));
     assert_eq!(code(&error), "U2001");
     let bytes = buffers::insert(b"\"\xff\"".to_vec());
-    assert_eq!(code(&reply(jlens_document_new(bytes, 0))), "U2001");
+    assert_eq!(code(&reply(jlens_document_new(bytes, 0, 0))), "U2001");
     jlens_buffer_free(bytes);
-    assert_eq!(code(&reply(jlens_document_new(0, 0))), "U2002");
+    assert_eq!(code(&reply(jlens_document_new(0, 0, 0))), "U2002");
 }
 
 #[test]
 fn a_document_taken_from_a_buffer_frees_it_whatever_it_replies() {
     let text = buffer(r#"{"a": {"b": 1, "x": 2}}"#);
     let read = buffer(r#"{"a": {"b": true}}"#);
-    let document = handle(reply(jlens_document_take(text, read)));
+    let document = handle(reply(jlens_document_take(text, read, 0)));
     assert_eq!(jlens_buffer_free(text), 0, "the document took the buffer");
     assert_eq!(jlens_buffer_free(read), 1, "the read stays the caller's");
     assert_eq!(
@@ -749,16 +750,105 @@ fn a_document_taken_from_a_buffer_frees_it_whatever_it_replies() {
     assert_eq!(jlens_document_free(document), 1);
 
     let not_json = buffer("{\"a\": ");
-    assert_eq!(code(&reply(jlens_document_take(not_json, 0))), "U2001");
+    assert_eq!(code(&reply(jlens_document_take(not_json, 0, 0))), "U2001");
     assert_eq!(jlens_buffer_free(not_json), 0);
     let not_utf8 = buffers::insert(b"\"\xff\"".to_vec());
-    assert_eq!(code(&reply(jlens_document_take(not_utf8, 0))), "U2001");
+    assert_eq!(code(&reply(jlens_document_take(not_utf8, 0, 0))), "U2001");
     assert_eq!(jlens_buffer_free(not_utf8), 0);
     let (text, freed) = (buffer("{}"), buffer("true"));
     jlens_buffer_free(freed);
-    assert_eq!(code(&reply(jlens_document_take(text, freed))), "U2002");
+    assert_eq!(code(&reply(jlens_document_take(text, freed, 0))), "U2002");
     assert_eq!(jlens_buffer_free(text), 0);
-    assert_eq!(code(&reply(jlens_document_take(freed, 0))), "U2002");
+    assert_eq!(code(&reply(jlens_document_take(freed, 0, 0))), "U2002");
+}
+
+/// A document made with the flag reads, on every thread, as its text without the object
+/// members whose value is `null` (0.40 #42), whole or cut; its text is held as given.
+#[test]
+fn a_document_drops_its_null_fields_on_every_thread() {
+    let text = r#"{"a": null, "b": {"c": null, "d": [null, {"e": null, "f": 1}]}, "g": null, "a": 2, "a": null}"#;
+    let make = |read: Option<&str>, flags: u32| {
+        let read = read.map_or(0, buffer);
+        let made = handle(with_buffer(text, |text| {
+            jlens_document_new(text, read, flags)
+        }));
+        if read != 0 {
+            assert_eq!(jlens_buffer_free(read), 1);
+        }
+        made
+    };
+    let (kept, dropped) = (make(None, 0), make(None, DROP_NULL_FIELDS));
+    let cut = make(
+        Some(r#"{"a": true, "b": {"c": true, "d": {"e": true}}}"#),
+        DROP_NULL_FIELDS,
+    );
+    let taken = handle(reply(jlens_document_take(
+        buffer(text),
+        0,
+        DROP_NULL_FIELDS,
+    )));
+    let whole = compile("$");
+    let cases = [
+        (
+            kept,
+            r#"{"a":null,"b":{"c":null,"d":[null,{"e":null,"f":1}]},"g":null}"#,
+        ),
+        (dropped, r#"{"b":{"d":[null,{"f":1}]},"a":2}"#),
+        (taken, r#"{"b":{"d":[null,{"f":1}]},"a":2}"#),
+        (cut, r#"{"b":{"d":[null,{}]},"a":2}"#),
+    ];
+    for (document, expected) in cases {
+        assert_eq!(
+            on_document(whole, document, 0),
+            Reply::Json(expected.into())
+        );
+    }
+    // Each thread converts the text, and drops them as it does.
+    std::thread::spawn(move || {
+        for (document, expected) in cases {
+            assert_eq!(
+                on_document(whole, document, 0),
+                Reply::Json(expected.into())
+            );
+        }
+    })
+    .join()
+    .unwrap();
+    // What JSONata tells apart: a comparison with `null` fails, one with nothing gives nothing.
+    let (compares, exists) = (compile("g > 1"), compile("[$exists(g), $keys($)]"));
+    assert_eq!(code(&on_document(compares, kept, 0)), "T2010");
+    assert_eq!(on_document(compares, dropped, 0), Reply::Undefined);
+    assert_eq!(
+        on_document(exists, kept, 0),
+        Reply::Json(r#"[true,"a","b","g"]"#.into())
+    );
+    assert_eq!(
+        on_document(exists, dropped, 0),
+        Reply::Json(r#"[false,"b","a"]"#.into())
+    );
+    // The text counts as given; the conversion, without what it dropped.
+    assert!(memory(dropped) < memory(kept));
+    assert_eq!(memory(dropped), memory(taken));
+    for document in [kept, dropped, cut, taken] {
+        assert_eq!(jlens_document_free(document), 1);
+    }
+    for expression in [whole, compares, exists] {
+        assert_eq!(jlens_expression_free(expression), 1);
+    }
+}
+
+#[test]
+fn a_document_flag_there_is_not_is_refused() {
+    for flags in [2, 3, 1 << 31, u32::MAX] {
+        let error = with_buffer("{}", |text| jlens_document_new(text, 0, flags));
+        assert_eq!(code(&error), "U2005", "{flags}");
+        // A buffer taken is freed, whatever the call replies.
+        let text = buffer("{}");
+        assert_eq!(code(&reply(jlens_document_take(text, 0, flags))), "U2005");
+        assert_eq!(jlens_buffer_free(text), 0);
+    }
+    // An unknown buffer first, as for every handle.
+    assert_eq!(code(&reply(jlens_document_new(0, 0, 2))), "U2002");
 }
 
 #[test]
@@ -834,7 +924,7 @@ fn reads_not_in_their_form_fail_with_u2005() {
     }
     for given in ["false", "1", "{\"a\": 1}", "[", "\"a\""] {
         let read = buffer(given);
-        let error = with_buffer("{}", |text| jlens_document_new(text, read));
+        let error = with_buffer("{}", |text| jlens_document_new(text, read, 0));
         jlens_buffer_free(read);
         let Reply::Error(error) = error else {
             panic!("{given}")
@@ -847,7 +937,7 @@ fn reads_not_in_their_form_fail_with_u2005() {
     }
     let freed = buffer("true");
     jlens_buffer_free(freed);
-    let error = with_buffer("{}", |text| jlens_document_new(text, freed));
+    let error = with_buffer("{}", |text| jlens_document_new(text, freed, 0));
     assert_eq!(code(&error), "U2002");
 }
 

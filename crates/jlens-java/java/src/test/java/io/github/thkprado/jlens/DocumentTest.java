@@ -54,6 +54,51 @@ class DocumentTest {
     }
 
     @Test
+    void dropsItsNullFieldsWhenAsked() throws Exception {
+        String text = "{\"a\":null,\"b\":{\"c\":null,\"d\":[null,{\"e\":null,\"f\":1}]},"
+                + "\"g\":null,\"a\":2,\"a\":null}";
+        String without = "{\"b\":{\"d\":[null,{\"f\":1}]},\"a\":2}";
+        DocumentOptions drop = DocumentOptions.DEFAULTS.withDropNullFields(true);
+        assertEquals(DocumentOptions.DEFAULTS, drop.withDropNullFields(false));
+        try (Expression whole = Expression.compile("$");
+                Expression compares = Expression.compile("g > 1");
+                Expression exists = Expression.compile("[$exists(g), $keys($)]");
+                Expression parts = Expression.compile("[a, b.c, b.d.e]");
+                Document kept = Document.fromJson(text, null, DocumentOptions.DEFAULTS);
+                Document dropped = Document.fromJson(text, null, drop);
+                Document bytes = Document.fromJson(text.getBytes(StandardCharsets.UTF_8), null, drop);
+                Document cut = Document.fromJson(text, parts.reads().input(), drop)) {
+            assertEquals(
+                    "{\"a\":null,\"b\":{\"c\":null,\"d\":[null,{\"e\":null,\"f\":1}]},\"g\":null}",
+                    whole.evaluateJson(kept));
+            assertEquals(without, whole.evaluateJson(dropped));
+            assertEquals(without, whole.evaluateJson(bytes));
+            assertEquals("{\"b\":{\"d\":[null,{}]},\"a\":2}", whole.evaluateJson(cut));
+            // Each thread converts the text, and drops them as it does.
+            ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                assertEquals(without, pool.submit(() -> whole.evaluateJson(dropped)).get());
+            } finally {
+                pool.shutdown();
+            }
+            // What JSONata tells apart: `null` compared fails, nothing compared gives nothing.
+            JlensException error =
+                    assertThrows(JlensException.class, () -> compares.evaluate(kept));
+            assertEquals("T2010", error.code());
+            assertNull(compares.evaluateJson(dropped));
+            assertEquals("[true,\"a\",\"b\",\"g\"]", exists.evaluateJson(kept));
+            assertEquals("[false,\"b\",\"a\"]", exists.evaluateJson(dropped));
+            // The text counts as given; the conversion, without what it dropped.
+            assertTrue(dropped.memorySize() < kept.memorySize());
+            assertTrue(dropped.memorySize() > text.length());
+            assertThrows(NullPointerException.class, () -> Document.fromJson(text, null, null));
+            assertThrows(
+                    NullPointerException.class,
+                    () -> Document.fromJson(text.getBytes(StandardCharsets.UTF_8), null, null));
+        }
+    }
+
+    @Test
     void keepsWhatTheExpressionsReadOfItAsInputOrVariable() {
         try (Expression names = Expression.compile("items.name");
                 Expression other = Expression.compile("$count($doc.other)")) {

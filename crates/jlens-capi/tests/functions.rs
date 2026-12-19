@@ -235,7 +235,7 @@ fn bindings_hold_variables_and_host_functions() {
 fn a_document_takes_the_place_of_a_binding_of_its_name() {
     let bindings = bindings();
     let text = buffer(br#"{"x": 3}"#);
-    let document = match reply(jlens_document_new(text, 0)) {
+    let document = match reply(jlens_document_new(text, 0, 0)) {
         Reply::Handle(handle) => handle,
         other => panic!("{other:?}"),
     };

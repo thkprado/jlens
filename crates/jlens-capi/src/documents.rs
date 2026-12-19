@@ -17,6 +17,10 @@
 //! host sets fails with `U1001` on the thread that makes it, as its text is given back or its
 //! conversion dropped; a conversion gives its bytes back when its thread drops it.
 //!
+//! A document made with [`DROP_NULL_FIELDS`] among its flags is converted, on every thread,
+//! without the object members whose value is `null` (0.40 #42); its text is kept as given, and
+//! counted so.
+//!
 //! An evaluation takes documents as variables too ([`crate::api::evaluate_document_with`]), in
 //! a buffer that lists them, its numbers little-endian:
 //!
@@ -33,7 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use jlens_core::reads::Read;
-use jlens_core::{Charge, Document, Error, MemoryBudget, ParseError};
+use jlens_core::{Charge, Document, DocumentOptions, Error, MemoryBudget, ParseError};
 
 use crate::handles::Table;
 
@@ -61,6 +65,10 @@ pub(crate) fn charge_text(bytes: usize) -> Result<Charge, Error> {
     BUDGET.charge(bytes)
 }
 
+/// The flag of a document whose conversions leave out the object members whose value is `null`,
+/// at any depth, as if its text did not write them.
+pub const DROP_NULL_FIELDS: u32 = 1;
+
 /// What a document is made of, which each thread converts.
 pub(crate) struct Text {
     text: String,
@@ -68,6 +76,9 @@ pub(crate) struct Text {
     _charge: Charge,
     /// The fields the conversion keeps; `None` keeps them all.
     read: Option<Read>,
+    /// Whether the conversion leaves out the object members whose value is `null` (0.40 #42).
+    /// The text keeps them: every thread's conversion drops them as it reads.
+    drop_null_fields: bool,
     /// The bytes a conversion holds, counted the first time they are asked for.
     size: OnceLock<usize>,
     /// The number of threads that hold a conversion.
@@ -75,18 +86,31 @@ pub(crate) struct Text {
 }
 
 impl Text {
-    pub(crate) fn new(text: String, read: Option<Read>, charge: Charge) -> Self {
+    pub(crate) fn new(
+        text: String,
+        read: Option<Read>,
+        drop_null_fields: bool,
+        charge: Charge,
+    ) -> Self {
         Text {
             text,
             _charge: charge,
             read,
+            drop_null_fields,
             size: OnceLock::new(),
             threads: Arc::default(),
         }
     }
 
     fn convert(&self) -> Result<Document, ParseError> {
-        Document::parse_within(&self.text, self.read.as_ref(), &BUDGET)
+        let options = DocumentOptions::new()
+            .within(&BUDGET)
+            .drop_null_fields(self.drop_null_fields);
+        let options = match &self.read {
+            Some(read) => options.cut(read),
+            None => options,
+        };
+        Document::parse_with(&self.text, &options)
     }
 }
 

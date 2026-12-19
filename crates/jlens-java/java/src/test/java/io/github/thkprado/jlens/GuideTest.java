@@ -133,6 +133,22 @@ class GuideTest {
     }
 
     @Test
+    void documentWithoutNullFields() {
+        // ANCHOR: document_nulls
+        DocumentOptions noNulls = DocumentOptions.DEFAULTS.withDropNullFields(true);
+        try (Document order = Document.fromJson("""
+                        {"total": 120, "discount": null, "items": [{"sku": "a", "note": null}]}""",
+                        null, noNulls);
+                Expression discounted = Expression.compile("discount > 10");
+                Expression fields = Expression.compile("$keys(items[0])")) {
+            // With `"discount": null` kept, the comparison fails with T2010.
+            assertNull(discounted.evaluate(order));
+            assertEquals("sku", fields.evaluate(order));
+        }
+        // ANCHOR_END: document_nulls
+    }
+
+    @Test
     void documentMemory() {
         byte[] sampleText = "{\"items\": [{\"sku\": \"a\", \"price\": 2}]}"
                 .getBytes(StandardCharsets.UTF_8);

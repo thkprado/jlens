@@ -21,7 +21,7 @@ fn reply(reply: u64) -> Result<u64, String> {
 
 fn document(text: &str) -> Result<u64, String> {
     let buffer = buffers::insert(text.as_bytes().to_vec());
-    let made = reply(jlens_document_new(buffer, 0));
+    let made = reply(jlens_document_new(buffer, 0, 0));
     assert_eq!(
         jlens_buffer_free(buffer),
         1,
@@ -82,7 +82,7 @@ fn documents_count_against_one_limit_for_the_process() {
     assert_eq!(jlens_documents_limit(one + 100), 1);
     let buffer = buffers::insert(text.clone().into_bytes());
     assert_eq!(
-        reply(jlens_document_take(buffer, 0)),
+        reply(jlens_document_take(buffer, 0, 0)),
         Err("U1001".to_owned())
     );
     assert_eq!(

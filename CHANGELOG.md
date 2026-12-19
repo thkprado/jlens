@@ -36,6 +36,18 @@ All notable changes are recorded here. The format follows
   threads, `Document::parse_within` and `Document::new_within`, which count a conversion against
   it, `Document::charged`, and `ParseError`. The Java guide's *A limit on the documents* tells
   how to size it.
+- A document read without the fields whose value is `null`, for an application whose
+  documents write `null` for "no value", which JSONata tells from a field that is not there
+  (`null > 1` fails with `T2010`) (0.40 #42). `DocumentOptions::drop_null_fields` with
+  `Document::parse_with` in Rust, which reads JSON text whole or cut, counted against a budget
+  or not; `DocumentOptions` and `Document.fromJson(text, read, options)` in Java; a `flags`
+  argument of `jlens_document_new` and `jlens_document_take` in the C API. An object's member
+  whose value is `null` is not kept, at any depth, as if the text did not write it, and holds
+  no memory: `$exists` of it is `false`, `$keys` does not list it, and of a key the text
+  repeats the last value that is not `null` is kept; a `null` item of an array, a document that
+  is `null` and an object left empty stay. Off by default, and chosen when the document is
+  made; a Java document keeps its text as given, which counts in `memorySize()` and against
+  the documents' limit. Not in Python or WebAssembly yet.
 - An override takes an application's own keywords, whose names begin with `x-` but not with
   `x-jlens-` (`x-acme-id`): each replaces the keyword of the same name at its path, kept in
   `Shape::extensions` as a loaded schema keeps it, so the schema written carries it

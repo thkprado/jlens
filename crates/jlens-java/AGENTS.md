@@ -60,6 +60,9 @@ The system property `jlens.library` points the package at a library outside the 
   16 KiB pages of macOS on ARM, Java needs more below the caller than the core keeps. On
   Windows `upcall` commits 64 KiB of the stack below it first, as the JVM writes 32 KiB below
   its entry at once.
+- **A document's options** (`DocumentOptions`, 0.40 #42) cross as the `flags` of
+  `jlens_document_take`: the C API keeps them with the document, and each thread's conversion
+  reads the text as they say. The text is kept as given.
 - **Documents as variables** (0.35 #7): `evaluate(Document, Map<String, Document>, ...)` writes
   the names and handles as a list (`Document.listed`) at the start of the evaluation's scratch
   buffer, which the C API reads before it replies there, so that the list costs no call; a list

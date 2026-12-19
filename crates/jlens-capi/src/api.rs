@@ -231,18 +231,20 @@ pub fn options_free(options: u64) -> u32 {
 /// `read` in buffer `read` (the `input` of `reads` or `union_reads`; 0 keeps them all), and
 /// replies with its handle or the error. Both buffers stay the caller's. This thread keeps
 /// its conversion; each other thread converts the text the first time it evaluates against it.
-pub fn document_new(text: u64, read: u64) -> u64 {
-    reply(document_text(text, read, false))
+/// `flags` is 0, or [`documents::DROP_NULL_FIELDS`] for a document whose conversions leave out
+/// the object members whose value is `null` (0.40 #42); any other bit is refused (`U2005`).
+pub fn document_new(text: u64, read: u64, flags: u32) -> u64 {
+    reply(document_text(text, read, flags, false))
 }
 
 /// Parses as [`document_new`] does, taking the bytes of buffer `text` for the document's text
 /// instead of a copy: the call frees that buffer, whatever it replies. A document made from a
 /// host's buffer needs the text's memory once instead of twice at its peak (roadmap 0.36 #3).
-pub fn document_take(text: u64, read: u64) -> u64 {
-    reply(document_text(text, read, true))
+pub fn document_take(text: u64, read: u64, flags: u32) -> u64 {
+    reply(document_text(text, read, flags, true))
 }
 
-fn document_text(text: u64, read: u64, take: bool) -> Result<Vec<u8>, Vec<u8>> {
+fn document_text(text: u64, read: u64, flags: u32, take: bool) -> Result<Vec<u8>, Vec<u8>> {
     // The handles are checked before what they hold, so that an unknown one is always `U2002`.
     // A buffer taken is taken first: the call frees it, whatever it replies.
     let taken = match take {
@@ -260,6 +262,10 @@ fn document_text(text: u64, read: u64, take: bool) -> Result<Vec<u8>, Vec<u8>> {
                 .map_err(|e| invalid("read", e.to_string()))?,
         ),
     };
+    if flags & !documents::DROP_NULL_FIELDS != 0 {
+        return Err(invalid("flags", format!("no document flags {flags}")));
+    }
+    let drop_null_fields = flags & documents::DROP_NULL_FIELDS != 0;
     // The text is counted against the documents' budget before it is copied; a buffer taken,
     // as it is.
     let length = taken
@@ -273,10 +279,12 @@ fn document_text(text: u64, read: u64, take: bool) -> Result<Vec<u8>, Vec<u8>> {
     };
     let text = text.map_err(|e| not_json(e.utf8_error().to_string()))?;
     let Some(handle) =
-        documents::insert(documents::Text::new(text, read, charge)).map_err(|e| match e {
-            ParseError::Json(e) => not_json(e.to_string()),
-            ParseError::Limit(e) => failure(&e, ""),
-        })?
+        documents::insert(documents::Text::new(text, read, drop_null_fields, charge)).map_err(
+            |e| match e {
+                ParseError::Json(e) => not_json(e.to_string()),
+                ParseError::Limit(e) => failure(&e, ""),
+            },
+        )?
     else {
         return Err(full());
     };

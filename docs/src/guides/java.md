@@ -170,6 +170,34 @@ Java objects, so it is the fastest input: `items[0].name` takes under a microsec
 document ([Performance](../architecture/performance.md#java-against-the-other-implementations)).
 Evaluations never modify a document.
 
+### Fields that are `null`
+
+JSONata tells a field whose value is `null` from a field that is not there: `discount > 10`
+fails with `T2010` when `discount` is `null`, and gives nothing when the document has no
+`discount`. An application whose documents write `null` for "no value" can have a document read
+without those fields, rather than rewrite its text before making it:
+
+```java
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:document_nulls}}
+```
+
+With `dropNullFields`, an object's member whose value is `null` is not kept, at any depth, in a
+document read whole or [cut](#the-fields-an-expression-reads), as if the text did not write it:
+
+- **What changes for an expression**: `$exists(discount)` is `false`, `$keys`, `$each` and `$spread`
+  do not list the field, a path through it gives nothing, and the document written back (the
+  result of `$`) has not got it. Of a key the text repeats, the last value that is not `null`
+  is kept (`{"a": 1, "a": null}` reads as `{"a": 1}`).
+- **What stays**: a `null` item of an array, as its place counts; a document that is `null`; and
+  an object left with no member, as `{}`.
+- **It is chosen when the document is made**, and each thread's conversion applies it. The
+  conversions hold nothing of what they drop, but the document keeps its text as given, `null`
+  members included, which [counts](#what-a-document-costs) in `memorySize()` and against
+  `Document.setMemoryLimit`.
+- **Only a `Document` reads so.** An input given as Java objects, the values of `Bindings`, a
+  host function's result and the JSON text given to `evaluateJson` and `evaluateFromJson` are
+  read as they are.
+
 ### What a document costs
 
 A document keeps its conversion and its JSON text, both in **native memory**: it counts against

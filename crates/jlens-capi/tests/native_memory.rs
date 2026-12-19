@@ -28,7 +28,7 @@ fn a_small_document_holds_far_less_than_an_arena() {
     }
     text.push_str("{}]");
     let buffer = buffers::insert(text.into_bytes());
-    let reply = buffers::take(jlens_document_new(buffer, 0)).expect("a reply");
+    let reply = buffers::take(jlens_document_new(buffer, 0, 0)).expect("a reply");
     assert_eq!(jlens_buffer_free(buffer), 1);
     assert_eq!(reply[0], REPLY_HANDLE, "{reply:?}");
     let document = u64::from_le_bytes(reply[1..].try_into().unwrap());

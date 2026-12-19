@@ -11,6 +11,9 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
 - An evaluation against a document, or with no input, takes documents as variables in a list
   of names and handles (`src/documents.rs`, 0.35 #7), which may be written in the scratch
   buffer of the same call.
+- A document is made with `flags`: 1 (`documents::DROP_NULL_FIELDS`) has every thread's
+  conversion leave out the object members whose value is `null` (0.40 #42); the text is kept
+  as given.
 - Audits are replied as values (`src/audit.rs`); replies carry a status byte.
 - Schemas and language services are known by handle too. A schema is made from its text and,
   optionally, its sources: its own URI and its other documents, each a buffer's handle by

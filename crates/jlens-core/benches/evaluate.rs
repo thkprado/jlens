@@ -132,6 +132,27 @@ fn document(c: &mut Criterion) {
     group.bench_function("wide Document::parse_cut", |b| {
         b.iter(|| Document::parse_cut(black_box(&wide), &read).unwrap())
     });
+    // A document of many `null` members: the wide one's records with every other field `null`,
+    // read with them and without (0.40 #42), whole and cut to the fields of a rule.
+    let sparse = sparse_document();
+    let whole = jlens_core::DocumentOptions::new();
+    let cut = whole.cut(&read);
+    for (name, options) in [
+        ("sparse Document::parse", whole),
+        (
+            "sparse Document::parse, null fields dropped",
+            whole.drop_null_fields(true),
+        ),
+        ("sparse Document::parse_cut", cut),
+        (
+            "sparse Document::parse_cut, null fields dropped",
+            cut.drop_null_fields(true),
+        ),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| Document::parse_with(black_box(&sparse), &options).unwrap())
+        });
+    }
     group.finish();
 
     // The cases again, against a document converted once.
@@ -154,6 +175,26 @@ fn document(c: &mut Criterion) {
 }
 
 /// 1,000 records of 40 fields: strings, numbers, a nested object and an array.
+/// [`wide_document`] with every other of a record's 34 text fields `null`, and its amount in
+/// one record of four: about a third of the text is members whose value is `null`.
+fn sparse_document() -> String {
+    let mut document: Value = serde_json::from_str(&wide_document()).unwrap();
+    for (i, record) in document["records"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        for f in (i % 2..34).step_by(2) {
+            record[format!("field{f}")] = Value::Null;
+        }
+        if i % 4 == 0 {
+            record["amount"] = Value::Null;
+        }
+    }
+    serde_json::to_string(&document).unwrap()
+}
+
 fn wide_document() -> String {
     let records: Vec<Value> = (0..1000)
         .map(|i| {

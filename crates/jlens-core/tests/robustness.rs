@@ -10,8 +10,8 @@ use jlens_core::input::{Sink, Source, Sources};
 use jlens_core::output::{Builder, Member};
 use jlens_core::reads::{Read, Reads};
 use jlens_core::{
-    Bindings, CancelToken, Document, Error, Expression, HostFunction, MemoryBudget, Options,
-    ParseError,
+    Bindings, CancelToken, Document, DocumentOptions, Error, Expression, HostFunction,
+    MemoryBudget, Options, ParseError,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -768,6 +768,58 @@ proptest! {
                 prop_assert!(converted > limit);
                 prop_assert_eq!(error.code(), "U1001");
             }
+        }
+        prop_assert_eq!(budget.held(), 0);
+    }
+
+    /// A document read without its `null` members (0.40 #42) is the one read from the text
+    /// without them, whole or cut, in what it holds, in the order of its fields and in what it
+    /// counts against a budget, which refuses it as it would that text.
+    #[test]
+    fn a_document_read_without_null_fields_is_the_text_without_them(
+        written in written(),
+        read in prop::option::of(read()),
+        share in 0.0f64..1.2,
+    ) {
+        let text = written.text(false);
+        let without = written.text(true);
+        let options = match &read {
+            Some(read) => DocumentOptions::new().cut(read),
+            None => DocumentOptions::new(),
+        };
+        let dropping = options.drop_null_fields(true);
+        let expected = Document::parse_with(&without, &options).unwrap();
+        let document = Document::parse_with(&text, &dropping).unwrap();
+        // As text, which tells the order of the fields too.
+        let json = serde_json::to_string(&expected.to_json()).unwrap();
+        prop_assert_eq!(&serde_json::to_string(&document.to_json()).unwrap(), &json, "{}", text);
+        prop_assert_eq!(document.memory_size(), expected.memory_size(), "{}", text);
+        // Read again, it is the same: nothing is left to drop.
+        let again = Document::parse_with(&json, &dropping).unwrap();
+        prop_assert_eq!(&serde_json::to_string(&again.to_json()).unwrap(), &json, "{}", text);
+
+        let unlimited = Arc::new(MemoryBudget::new(usize::MAX));
+        let expected = Document::parse_with(&without, &options.within(&unlimited)).unwrap();
+        let counted = Document::parse_with(&text, &dropping.within(&unlimited)).unwrap();
+        prop_assert_eq!(&serde_json::to_string(&counted.to_json()).unwrap(), &json, "{}", text);
+        let size = counted.charged().unwrap();
+        prop_assert_eq!(Some(size), expected.charged(), "{}", text);
+        drop((counted, expected));
+        prop_assert_eq!(unlimited.held(), 0);
+
+        let limit = (size as f64 * share) as usize;
+        let budget = Arc::new(MemoryBudget::new(limit));
+        match Document::parse_with(&text, &dropping.within(&budget)) {
+            Ok(document) => {
+                prop_assert!(size <= limit);
+                prop_assert_eq!(budget.held(), size);
+                drop(document);
+            }
+            Err(ParseError::Limit(error)) => {
+                prop_assert!(size > limit);
+                prop_assert_eq!(error.code(), "U1001");
+            }
+            Err(ParseError::Json(error)) => prop_assert!(false, "{error}"),
         }
         prop_assert_eq!(budget.held(), 0);
     }
@@ -2630,6 +2682,62 @@ fn json_value() -> impl Strategy<Value = serde_json::Value> {
                         .collect(),
                 )
             }),
+        ]
+    })
+}
+
+/// JSON as a text writes it, which a `serde_json::Value` cannot hold whole: an object may
+/// repeat a key.
+#[derive(Clone, Debug)]
+enum Written {
+    Leaf(serde_json::Value),
+    Array(Vec<Written>),
+    Object(Vec<(&'static str, Written)>),
+}
+
+impl Written {
+    /// The text, with the object members whose value is `null` or, with `drop`, without them.
+    fn text(&self, drop: bool) -> String {
+        match self {
+            Written::Leaf(value) => value.to_string(),
+            Written::Array(items) => {
+                let items: Vec<String> = items.iter().map(|item| item.text(drop)).collect();
+                format!("[{}]", items.join(","))
+            }
+            Written::Object(members) => {
+                let members: Vec<String> = members
+                    .iter()
+                    .filter(|(_, value)| {
+                        !(drop && matches!(value, Written::Leaf(v) if v.is_null()))
+                    })
+                    .map(|(key, value)| format!("{}:{}", json!(key), value.text(drop)))
+                    .collect();
+                format!("{{{}}}", members.join(","))
+            }
+        }
+    }
+}
+
+/// JSON texts of many `null`s over the field names of [`read`], one it never lists and one
+/// written with an escape, in objects of up to twelve members (past eight, an object keeps an
+/// index), which repeat their keys.
+fn written() -> impl Strategy<Value = Written> {
+    let leaf = prop_oneof![
+        4 => Just(json!(null)),
+        1 => any::<bool>().prop_map(|b| json!(b)),
+        2 => (-1000i32..1000).prop_map(|n| json!(n)),
+        2 => "[a-z\"\\\\𝄞]{0,12}".prop_map(|s| json!(s)),
+    ]
+    .prop_map(Written::Leaf);
+    leaf.prop_recursive(4, 48, 12, |inner| {
+        let name = prop::sample::select(
+            &[
+                "a", "b", "items", "price", "x", "k\n", "c", "d", "e", "f", "g", "h",
+            ][..],
+        );
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..6).prop_map(Written::Array),
+            prop::collection::vec((name, inner), 0..12).prop_map(Written::Object),
         ]
     })
 }

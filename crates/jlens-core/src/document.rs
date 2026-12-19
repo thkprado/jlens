@@ -1,5 +1,6 @@
 //! Input documents converted once, for many evaluations.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -48,6 +49,77 @@ pub struct Document {
     value: Value<'static>,
     /// What the conversion counted against a budget, given back when the document is dropped.
     charge: Option<Charge>,
+}
+
+/// How [`Document::parse_with`] reads a document from JSON text. The defaults read it whole,
+/// count nothing and keep every member, as [`Document::parse`] does.
+///
+/// ```
+/// use std::sync::Arc;
+/// use jlens_core::{Document, DocumentOptions, Expression, MemoryBudget};
+///
+/// let expr = Expression::compile("items[price > 2].name").unwrap();
+/// let reads = expr.reads();
+/// let budget = Arc::new(MemoryBudget::new(1 << 20));
+/// let options = DocumentOptions::new()
+///     .cut(reads.input().unwrap())
+///     .within(&budget)
+///     .drop_null_fields(true);
+/// let text = r#"{"items": [{"name": "pen", "price": null, "notes": "…"}, {"name": "book", "price": 12}]}"#;
+/// let doc = Document::parse_with(text, &options).unwrap();
+/// assert_eq!(
+///     doc.to_json(),
+///     serde_json::json!({"items": [{"name": "pen"}, {"name": "book", "price": 12}]})
+/// );
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DocumentOptions<'a> {
+    read: Option<&'a Read>,
+    budget: Option<&'a Arc<MemoryBudget>>,
+    drop_null_fields: bool,
+}
+
+impl<'a> DocumentOptions<'a> {
+    /// The defaults: the text read whole, counted against no budget, every member kept.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cuts the document by `read`, skipping the fields it leaves out, as
+    /// [`Document::parse_cut`] does.
+    pub fn cut(mut self, read: &'a Read) -> Self {
+        self.read = Some(read);
+        self
+    }
+
+    /// Counts what the document allocates against `budget`, as [`Document::parse_within`]
+    /// does.
+    pub fn within(mut self, budget: &'a Arc<MemoryBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Whether an object's member whose value is `null` is left out of the document, at any
+    /// depth, in a part read whole or cut, as if the text did not write it. Off by default.
+    ///
+    /// JSONata tells `null` from a field that is not there: `null > 1` fails with `T2010`,
+    /// where a missing field gives nothing. An application whose documents write `null` for
+    /// "no value" reads them with this option, instead of rewriting their text, so that its
+    /// expressions find those fields absent: `$exists(discount)` is `false`, `$keys` does not
+    /// list them, and the document written back ([`Document::to_json`]) has not got them.
+    ///
+    /// A `null` that is an array's item stays, as its place counts, and so does a document
+    /// that is `null`; an object left with no member stays, as `{}`. Of a key repeated in an
+    /// object, the last value that is not `null` is kept (`{"a": 1, "a": null}` reads as
+    /// `{"a": 1}`, where it is `{"a": null}` without the option). A dropped member holds no
+    /// memory, and counts nothing against a budget.
+    ///
+    /// Only JSON text is read so: a document made from values ([`Document::new`],
+    /// [`Document::from_serialize`]) keeps what they hold.
+    pub fn drop_null_fields(mut self, drop: bool) -> Self {
+        self.drop_null_fields = drop;
+        self
+    }
 }
 
 impl Document {
@@ -133,34 +205,37 @@ impl Document {
         read: Option<&Read>,
         budget: &Arc<MemoryBudget>,
     ) -> Result<Self, ParseError> {
-        let mut keys = Keys::counted(Counting::new(budget));
-        let parsed = match read {
-            None => parse_seed(text, ValueSeed::<true>(&mut keys, 0, PhantomData)),
-            Some(read) => parse_seed(text, CutSeed::<true>(&mut keys, read, 0, PhantomData)),
-        };
-        let counting = keys.take_counting();
-        match (parsed, counting) {
-            // A root object whose index passed the limit once it was read: freed before the
-            // budget is given back, as `new_within` does.
-            (Ok(value), Some(counting)) if counting.refused() => {
-                drop(value);
-                Err(ParseError::Limit(
-                    counting.finish().err().unwrap_or_else(|| budget.refusal()),
-                ))
+        parse_counted::<false>(text, read, budget)
+    }
+
+    /// Parses JSON text as `options` say: whole or cut by a [`Read`], counted against a
+    /// [`MemoryBudget`] or not, and with the object members whose value is `null` kept or
+    /// dropped ([`DocumentOptions::drop_null_fields`]). With the options' defaults it is
+    /// [`parse`](Document::parse).
+    ///
+    /// ```
+    /// use jlens_core::{Document, DocumentOptions};
+    ///
+    /// let text = r#"{"name": "pen", "discount": null, "tags": [null, {"note": null}]}"#;
+    /// let options = DocumentOptions::new().drop_null_fields(true);
+    /// let doc = Document::parse_with(text, &options).unwrap();
+    /// assert_eq!(doc.to_json(), serde_json::json!({"name": "pen", "tags": [null, {}]}));
+    /// ```
+    pub fn parse_with(text: &str, options: &DocumentOptions<'_>) -> Result<Self, ParseError> {
+        let DocumentOptions {
+            read,
+            budget,
+            drop_null_fields,
+        } = *options;
+        match (budget, drop_null_fields) {
+            (Some(budget), false) => parse_counted::<false>(text, read, budget),
+            (Some(budget), true) => parse_counted::<true>(text, read, budget),
+            (None, true) => parse_dropping(text, read).map_err(ParseError::Json),
+            (None, false) => match read {
+                None => Document::parse(text),
+                Some(read) => Document::parse_cut(text, read),
             }
-            (Ok(value), Some(counting)) => match counting.finish() {
-                Ok(charge) => Ok(Document {
-                    value,
-                    charge: Some(charge),
-                }),
-                Err(error) => Err(ParseError::Limit(error)),
-            },
-            (Err(error), Some(counting)) if counting.refused() => match counting.finish() {
-                Err(error) => Err(ParseError::Limit(error)),
-                Ok(_) => Err(ParseError::Json(error)),
-            },
-            (Err(error), _) => Err(ParseError::Json(error)),
-            (Ok(value), None) => Ok(Document::of(value)),
+            .map_err(ParseError::Json),
         }
     }
 
@@ -331,14 +406,63 @@ pub(crate) fn parse_value_at<'a>(
 ) -> serde_json::Result<Value<'a>> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
     deserializer.disable_recursion_limit();
-    let value = ValueSeed::<false>(keys, depth, PhantomData).deserialize(&mut deserializer)?;
+    let value =
+        ValueSeed::<false, false>(keys, depth, PhantomData).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
 }
 
+/// Parses JSON text, whole or cut by `read`, without the object members whose value is `null`.
+fn parse_dropping(text: &str, read: Option<&Read>) -> serde_json::Result<Document> {
+    let keys = &mut Keys::default();
+    let value = match read {
+        None => parse_seed(text, ValueSeed::<false, true>(keys, 0, PhantomData)),
+        Some(read) => parse_seed(text, CutSeed::<false, true>(keys, read, 0, PhantomData)),
+    };
+    value.map(Document::of)
+}
+
+/// Parses JSON text, whole or cut by `read`, counting what the document allocates against
+/// `budget`; `DROP` leaves out the object members whose value is `null`.
+fn parse_counted<const DROP: bool>(
+    text: &str,
+    read: Option<&Read>,
+    budget: &Arc<MemoryBudget>,
+) -> Result<Document, ParseError> {
+    let mut keys = Keys::counted(Counting::new(budget));
+    let parsed = match read {
+        None => parse_seed(text, ValueSeed::<true, DROP>(&mut keys, 0, PhantomData)),
+        Some(read) => parse_seed(text, CutSeed::<true, DROP>(&mut keys, read, 0, PhantomData)),
+    };
+    let counting = keys.take_counting();
+    match (parsed, counting) {
+        // A root object whose index passed the limit once it was read: freed before the
+        // budget is given back, as `new_within` does.
+        (Ok(value), Some(counting)) if counting.refused() => {
+            drop(value);
+            Err(ParseError::Limit(
+                counting.finish().err().unwrap_or_else(|| budget.refusal()),
+            ))
+        }
+        (Ok(value), Some(counting)) => match counting.finish() {
+            Ok(charge) => Ok(Document {
+                value,
+                charge: Some(charge),
+            }),
+            Err(error) => Err(ParseError::Limit(error)),
+        },
+        (Err(error), Some(counting)) if counting.refused() => match counting.finish() {
+            Err(error) => Err(ParseError::Limit(error)),
+            Ok(_) => Err(ParseError::Json(error)),
+        },
+        (Err(error), _) => Err(ParseError::Json(error)),
+        (Ok(value), None) => Ok(Document::of(value)),
+    }
+}
+
 /// Parses JSON text cut by `read`, sharing the keys of its objects through `keys`.
 fn parse_cut_value<'a>(text: &str, read: &Read, keys: &mut Keys) -> serde_json::Result<Value<'a>> {
-    parse_seed(text, CutSeed::<false>(keys, read, 0, PhantomData))
+    parse_seed(text, CutSeed::<false, false>(keys, read, 0, PhantomData))
 }
 
 /// Parses JSON text with `seed`.
@@ -354,7 +478,9 @@ fn parse_seed<'a>(
 }
 
 // The seeds below take `COUNTED`, whether the conversion counts what it allocates against a
-// budget: a parse that does not is compiled without the counts, at its former speed.
+// budget: a parse that does not is compiled without the counts, at its former speed. They take
+// `DROP` too, whether an object's member whose value is `null` is left out (0.40 #42): a parse
+// that keeps them is compiled without the test.
 
 /// Counts `bytes` about to be allocated, if the conversion is counted: the error of a refusal
 /// when they would pass its limit.
@@ -433,9 +559,15 @@ fn object<'a, const COUNTED: bool>(keys: &mut Keys, map: Map<'a>) -> Value<'a> {
 }
 
 /// Deserializes a value, sharing the keys of its objects through one table.
-struct ValueSeed<'k, 'a, const COUNTED: bool>(&'k mut Keys, usize, PhantomData<Value<'a>>);
+struct ValueSeed<'k, 'a, const COUNTED: bool, const DROP: bool>(
+    &'k mut Keys,
+    usize,
+    PhantomData<Value<'a>>,
+);
 
-impl<'de, 'a, const COUNTED: bool> DeserializeSeed<'de> for ValueSeed<'_, 'a, COUNTED> {
+impl<'de, 'a, const COUNTED: bool, const DROP: bool> DeserializeSeed<'de>
+    for ValueSeed<'_, 'a, COUNTED, DROP>
+{
     type Value = Value<'a>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value<'a>, D::Error> {
@@ -443,7 +575,9 @@ impl<'de, 'a, const COUNTED: bool> DeserializeSeed<'de> for ValueSeed<'_, 'a, CO
     }
 }
 
-impl<'de, 'a, const COUNTED: bool> Visitor<'de> for ValueSeed<'_, 'a, COUNTED> {
+impl<'de, 'a, const COUNTED: bool, const DROP: bool> Visitor<'de>
+    for ValueSeed<'_, 'a, COUNTED, DROP>
+{
     type Value = Value<'a>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -485,7 +619,7 @@ impl<'de, 'a, const COUNTED: bool> Visitor<'de> for ValueSeed<'_, 'a, COUNTED> {
         counted::<COUNTED, A::Error>(self.0, || ARRAY_HELD + hint * size_of::<Value<'_>>())?;
         let mut items = Vec::with_capacity(hint);
         while let Some(item) =
-            seq.next_element_seed(ValueSeed::<COUNTED>(&mut *self.0, depth, PhantomData))?
+            seq.next_element_seed(ValueSeed::<COUNTED, DROP>(&mut *self.0, depth, PhantomData))?
         {
             push::<COUNTED, A::Error>(self.0, &mut items, item)?;
         }
@@ -497,10 +631,30 @@ impl<'de, 'a, const COUNTED: bool> Visitor<'de> for ValueSeed<'_, 'a, COUNTED> {
         let hint = access.size_hint().unwrap_or(0);
         counted::<COUNTED, A::Error>(self.0, || OBJECT_HELD + entries(hint))?;
         let mut map = Map::with_capacity(hint);
+        if DROP {
+            // A member whose value is `null` is not kept, as if the text did not write it: its
+            // key is taken as the text gives it, and shared (and counted) only once its value
+            // is known.
+            while let Some(name) = access.next_key_seed(NameSeed)? {
+                let value = access.next_value_seed(ValueSeed::<COUNTED, DROP>(
+                    &mut *self.0,
+                    depth,
+                    PhantomData,
+                ))?;
+                if !matches!(value, Value::Null) {
+                    let key = key::<COUNTED, A::Error>(self.0, &name)?;
+                    insert::<COUNTED, A::Error>(self.0, &mut map, key, value)?;
+                }
+            }
+            return Ok(object::<COUNTED>(self.0, map));
+        }
         // A repeated key keeps its first position and takes the last value, as in `JSON.parse`.
         while let Some(key) = access.next_key_seed(KeySeed::<COUNTED>(self.0))? {
-            let value =
-                access.next_value_seed(ValueSeed::<COUNTED>(&mut *self.0, depth, PhantomData))?;
+            let value = access.next_value_seed(ValueSeed::<COUNTED, DROP>(
+                &mut *self.0,
+                depth,
+                PhantomData,
+            ))?;
             insert::<COUNTED, A::Error>(self.0, &mut map, key, value)?;
         }
         Ok(object::<COUNTED>(self.0, map))
@@ -508,27 +662,31 @@ impl<'de, 'a, const COUNTED: bool> Visitor<'de> for ValueSeed<'_, 'a, COUNTED> {
 }
 
 /// Deserializes a value cut by a `Read`, skipping the fields it leaves out.
-struct CutSeed<'k, 'r, 'a, const COUNTED: bool>(
+struct CutSeed<'k, 'r, 'a, const COUNTED: bool, const DROP: bool>(
     &'k mut Keys,
     &'r Read,
     usize,
     PhantomData<Value<'a>>,
 );
 
-impl<'de, 'a, const COUNTED: bool> DeserializeSeed<'de> for CutSeed<'_, '_, 'a, COUNTED> {
+impl<'de, 'a, const COUNTED: bool, const DROP: bool> DeserializeSeed<'de>
+    for CutSeed<'_, '_, 'a, COUNTED, DROP>
+{
     type Value = Value<'a>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value<'a>, D::Error> {
         match self.1 {
             Read::Whole => {
-                ValueSeed::<COUNTED>(self.0, self.2, PhantomData).deserialize(deserializer)
+                ValueSeed::<COUNTED, DROP>(self.0, self.2, PhantomData).deserialize(deserializer)
             }
             Read::Fields(_) => nest(self.2, move || deserializer.deserialize_any(self)),
         }
     }
 }
 
-impl<'de, 'a, const COUNTED: bool> Visitor<'de> for CutSeed<'_, '_, 'a, COUNTED> {
+impl<'de, 'a, const COUNTED: bool, const DROP: bool> Visitor<'de>
+    for CutSeed<'_, '_, 'a, COUNTED, DROP>
+{
     type Value = Value<'a>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -570,9 +728,12 @@ impl<'de, 'a, const COUNTED: bool> Visitor<'de> for CutSeed<'_, '_, 'a, COUNTED>
         let hint = seq.size_hint().unwrap_or(0);
         counted::<COUNTED, A::Error>(self.0, || ARRAY_HELD + hint * size_of::<Value<'_>>())?;
         let mut items = Vec::with_capacity(hint);
-        while let Some(item) =
-            seq.next_element_seed(CutSeed::<COUNTED>(&mut *self.0, self.1, depth, PhantomData))?
-        {
+        while let Some(item) = seq.next_element_seed(CutSeed::<COUNTED, DROP>(
+            &mut *self.0,
+            self.1,
+            depth,
+            PhantomData,
+        ))? {
             push::<COUNTED, A::Error>(self.0, &mut items, item)?;
         }
         Ok(Value::array(items, 0))
@@ -580,7 +741,7 @@ impl<'de, 'a, const COUNTED: bool> Visitor<'de> for CutSeed<'_, '_, 'a, COUNTED>
 
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value<'a>, A::Error> {
         let Read::Fields(fields) = self.1 else {
-            return ValueSeed::<COUNTED>(self.0, self.2, PhantomData).visit_map(access);
+            return ValueSeed::<COUNTED, DROP>(self.0, self.2, PhantomData).visit_map(access);
         };
         let depth = deeper(self.2)?;
         // Room for the fields of the `Read`, up to eight; past them the map grows with the fields
@@ -591,10 +752,30 @@ impl<'de, 'a, const COUNTED: bool> Visitor<'de> for CutSeed<'_, '_, 'a, COUNTED>
         let room = fields.len().min(8);
         counted::<COUNTED, A::Error>(self.0, || OBJECT_HELD + entries(room))?;
         let mut map = Map::with_capacity(room);
+        if DROP {
+            // As a whole object drops them: a field read whose value is `null` is not kept.
+            while let Some(field) = access.next_key_seed(ReadNameSeed(fields))? {
+                let Some((name, read)) = field else {
+                    access.next_value::<IgnoredAny>()?;
+                    continue;
+                };
+                let value = access.next_value_seed(CutSeed::<COUNTED, DROP>(
+                    &mut *self.0,
+                    read,
+                    depth,
+                    PhantomData,
+                ))?;
+                if !matches!(value, Value::Null) {
+                    let key = key::<COUNTED, A::Error>(self.0, name)?;
+                    insert::<COUNTED, A::Error>(self.0, &mut map, key, value)?;
+                }
+            }
+            return Ok(object::<COUNTED>(self.0, map));
+        }
         while let Some(field) = access.next_key_seed(FieldSeed::<COUNTED>(&mut *self.0, fields))? {
             match field {
                 Some((key, read)) => {
-                    let value = access.next_value_seed(CutSeed::<COUNTED>(
+                    let value = access.next_value_seed(CutSeed::<COUNTED, DROP>(
                         &mut *self.0,
                         read,
                         depth,
@@ -658,6 +839,63 @@ impl<'de, const COUNTED: bool> Visitor<'de> for KeySeed<'_, COUNTED> {
 
     fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Rc<str>, E> {
         key::<COUNTED, E>(self.0, s)
+    }
+}
+
+/// Deserializes a key as the text gives it, borrowed from the text unless it has an escape (a
+/// copy then, as short-lived as the parser's own of an escaped string, and as little counted),
+/// for a read that drops `null` members: it shares a key, and counts it, only once it knows
+/// that the member stays.
+struct NameSeed;
+
+impl<'de> DeserializeSeed<'de> for NameSeed {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NameSeed {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_borrowed_str<E>(self, s: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(s))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(s.to_owned()))
+    }
+}
+
+/// [`NameSeed`] for a cut object: the key, as its `Read` names it, with that `Read`, or `None`
+/// when the field is not read. Nothing is copied, whatever the key's escapes.
+struct ReadNameSeed<'r>(&'r BTreeMap<String, Read>);
+
+impl<'de, 'r> DeserializeSeed<'de> for ReadNameSeed<'r> {
+    type Value = Option<(&'r str, &'r Read)>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, 'r> Visitor<'de> for ReadNameSeed<'r> {
+    type Value = Option<(&'r str, &'r Read)>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(self
+            .0
+            .get_key_value(s)
+            .map(|(name, read)| (name.as_str(), read)))
     }
 }
 
@@ -889,6 +1127,149 @@ mod tests {
         assert!(!counting.count(1), "refused from then on");
         assert_eq!(counting.finish().unwrap_err().code(), "U1001");
         assert_eq!(shared.held(), 0);
+    }
+
+    /// `text` read with the `null` members dropped, whole or cut by `read`.
+    fn dropped(text: &str, read: Option<&Read>) -> JsonValue {
+        let options = DocumentOptions::new().drop_null_fields(true);
+        let options = match read {
+            Some(read) => options.cut(read),
+            None => options,
+        };
+        let plain = Document::parse_with(text, &options).unwrap();
+        let unlimited = budget(usize::MAX);
+        let counted = Document::parse_with(text, &options.within(&unlimited)).unwrap();
+        assert_eq!(plain.to_json(), counted.to_json(), "{text}");
+        // A counted read gives a repeated key room that a plain one does not.
+        assert_eq!(counted.charged(), Some(counted.memory_size()), "{text}");
+        plain.to_json()
+    }
+
+    #[test]
+    fn null_members_are_dropped_at_any_depth_and_null_items_stay() {
+        let text = r#"{"a": null, "b": {"c": null, "d": [null, {"e": null, "f": 1}]}, "g": 2}"#;
+        let json: JsonValue =
+            serde_json::from_str(r#"{"b": {"d": [null, {"f": 1}]}, "g": 2}"#).unwrap();
+        assert_eq!(dropped(text, None), json);
+        assert_eq!(dropped(text, Some(&Read::Whole)), json);
+        // A document that is `null`, and an object left with no member.
+        assert_eq!(dropped("null", None), JsonValue::Null);
+        assert_eq!(
+            dropped("[null, null]", None),
+            serde_json::json!([null, null])
+        );
+        assert_eq!(dropped(r#"{"a": null}"#, None), serde_json::json!({}));
+        assert_eq!(
+            dropped(r#"{"a": {"b": null}}"#, None),
+            serde_json::json!({"a": {}})
+        );
+        // Without the option they stay, with the options' defaults too.
+        let kept = Document::parse_with(r#"{"a": null}"#, &DocumentOptions::new()).unwrap();
+        assert_eq!(kept.to_json(), serde_json::json!({"a": null}));
+    }
+
+    #[test]
+    fn null_members_are_dropped_from_a_cut_document() {
+        let read: Read = serde_json::from_str(r#"{"a": {"b": true}, "s": true}"#).unwrap();
+        let text = r#"{"a": [{"b": null, "x": 1}, {"b": {"c": null, "d": 1}}, null],
+            "s": null, "t": null, "u": {"deep": [null]}}"#;
+        assert_eq!(
+            dropped(text, Some(&read)),
+            serde_json::json!({"a": [{}, {"b": {"d": 1}}, null]})
+        );
+        // A field read in part whose value is `null`.
+        assert_eq!(
+            dropped(r#"{"a": null, "s": 1}"#, Some(&read)),
+            serde_json::json!({"s": 1})
+        );
+    }
+
+    #[test]
+    fn a_repeated_key_keeps_its_last_value_that_is_not_null() {
+        let written = |json: JsonValue| serde_json::to_string(&json).unwrap();
+        for (text, expected) in [
+            (r#"{"a": 1, "a": null}"#, r#"{"a":1}"#),
+            (r#"{"a": null, "a": 1}"#, r#"{"a":1}"#),
+            (r#"{"a": 1, "b": 2, "a": null, "a": 3}"#, r#"{"a":3,"b":2}"#),
+            // The member dropped leaves no position: the text without it starts at `b`.
+            (r#"{"a": null, "b": 2, "a": 1}"#, r#"{"b":2,"a":1}"#),
+            (r#"{"a": null, "a": null}"#, "{}"),
+        ] {
+            assert_eq!(written(dropped(text, None)), expected, "{text}");
+            let read: Read = serde_json::from_str(r#"{"a": true, "b": true}"#).unwrap();
+            assert_eq!(written(dropped(text, Some(&read))), expected, "{text}");
+        }
+        assert_eq!(
+            Document::parse(r#"{"a": 1, "a": null}"#).unwrap().to_json(),
+            serde_json::json!({"a": null})
+        );
+    }
+
+    #[test]
+    fn a_key_written_with_an_escape_is_dropped_and_kept_as_any_other() {
+        let read: Read = serde_json::from_str(r#"{"a": true, "k\n": true}"#).unwrap();
+        // The first key is `a`, written as an escape.
+        let text = concat!(
+            "{\"\\u0061\": 1, ",
+            r#""k\n": null, "x\ty": null, "a": 2, "k\n": "v", "\/": null}"#
+        );
+        let expected = serde_json::json!({"a": 2, "k\n": "v"});
+        assert_eq!(dropped(text, None), expected);
+        assert_eq!(dropped(text, Some(&read)), expected);
+        let dropped_first = "{\"a\": 1, \"\\u0061\": null}";
+        assert_eq!(dropped(dropped_first, None), serde_json::json!({"a": 1}));
+        assert_eq!(
+            dropped(dropped_first, Some(&read)),
+            serde_json::json!({"a": 1})
+        );
+    }
+
+    #[test]
+    fn a_member_dropped_holds_and_counts_nothing() {
+        let nulls = (0..2000)
+            .map(|i| format!(r#""only null {i}": null"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let text = format!(r#"{{{nulls}, "a": "kept"}}"#);
+        let options = DocumentOptions::new().drop_null_fields(true);
+        let size = Document::parse(r#"{"a": "kept"}"#).unwrap().memory_size();
+        assert_eq!(
+            Document::parse_with(&text, &options).unwrap().memory_size(),
+            size
+        );
+        // A budget of what is kept is enough, and a refusal leaves nothing counted.
+        let exact = budget(size);
+        let document = Document::parse_with(&text, &options.within(&exact)).unwrap();
+        assert_eq!(document.charged(), Some(size));
+        drop(document);
+        let short = budget(size - 1);
+        let refused = Document::parse_with(&text, &options.within(&short));
+        assert!(matches!(&refused, Err(ParseError::Limit(e)) if e.code() == "U1001"));
+        assert_eq!(short.held(), 0);
+    }
+
+    #[test]
+    fn dropped_members_are_still_checked_as_json_and_nest_as_deep_as_others() {
+        let options = DocumentOptions::new().drop_null_fields(true);
+        for text in [
+            r#"{"a": nul}"#,
+            r#"{"a": null,}"#,
+            r#"{"a": null"#,
+            r#"{a: null}"#,
+        ] {
+            assert!(
+                matches!(
+                    Document::parse_with(text, &options),
+                    Err(ParseError::Json(_))
+                ),
+                "{text}"
+            );
+        }
+        let nested =
+            |levels: usize| format!("{}null{}", r#"{"a":"#.repeat(levels), "}".repeat(levels));
+        let deepest = Document::parse_with(&nested(MAX_NESTING), &options).unwrap();
+        assert!(deepest.memory_size() > 0);
+        assert!(Document::parse_with(&nested(MAX_NESTING + 1), &options).is_err());
     }
 
     #[test]

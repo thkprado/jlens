@@ -60,7 +60,7 @@ enum Call {
     Options(usize),
     /// Makes a document from one of the buffers, pruned by another or not, taking the text's
     /// buffer (`jlens_document_take`) or copying it.
-    Document(usize, Option<usize>, bool),
+    Document(usize, Option<usize>, bool, u32),
     /// Evaluates one of the expressions against one of the buffers, or no input, with one of
     /// the options made, or none.
     Evaluate(usize, Option<usize>, Option<usize>),
@@ -109,8 +109,9 @@ fn call() -> impl Strategy<Value = Call> {
         1 => any::<u8>().prop_map(Call::Zeroed),
         3 => any::<usize>().prop_map(Call::Compile),
         2 => any::<usize>().prop_map(Call::Options),
-        2 => (any::<usize>(), any::<Option<usize>>(), any::<bool>())
-            .prop_map(|(t, r, take)| Call::Document(t, r, take)),
+        // The flags: none, `null` members dropped, and one there is not (`U2005`).
+        2 => (any::<usize>(), any::<Option<usize>>(), any::<bool>(), 0u32..3)
+            .prop_map(|(t, r, take, flags)| Call::Document(t, r, take, flags)),
         4 => (any::<usize>(), any::<Option<usize>>(), any::<Option<usize>>())
             .prop_map(|(e, i, o)| Call::Evaluate(e, i, o)),
         3 => (any::<usize>(), any::<usize>(), any::<Option<usize>>())
@@ -255,10 +256,10 @@ proptest! {
                         }
                     }
                 }
-                Call::Document(index, read, take) => {
+                Call::Document(index, read, take, flags) => {
                     let Some(&Made { handle: text, live }) = pick(&buffers_made, index) else { continue };
                     let (read, read_live) = optional(&buffers_made, read);
-                    let made = if take { jlens_document_take(text, read) } else { jlens_document_new(text, read) };
+                    let made = if take { jlens_document_take(text, read, flags) } else { jlens_document_new(text, read, flags) };
                     // Taken, the text's buffer is freed whatever the call replies, before the
                     // read is found: the same buffer as both is unknown as the read.
                     let found = live && read_live && !(take && read == text);
@@ -397,8 +398,8 @@ proptest! {
                         6 => prop_assert_eq!(reply(jlens_compile(handle))?, unknown()),
                         7 => prop_assert_eq!(reply(jlens_evaluate(handle, some, 0, 0, 0, 0))?, unknown()),
                         8 => prop_assert_eq!(reply(jlens_options_new(handle))?, unknown()),
-                        9 => prop_assert_eq!(reply(jlens_document_new(handle, 0))?, unknown()),
-                        10 => prop_assert_eq!(reply(jlens_document_new(some, handle))?, unknown()),
+                        9 => prop_assert_eq!(reply(jlens_document_new(handle, 0, 0))?, unknown()),
+                        10 => prop_assert_eq!(reply(jlens_document_new(some, handle, 0))?, unknown()),
                         11 => {
                             prop_assert_eq!(reply(jlens_reads(handle, 0))?, unknown());
                             prop_assert_eq!(reply(jlens_builtins(handle))?, unknown());
@@ -462,10 +463,10 @@ proptest! {
         reply(jlens_builtins(source))?;
         if let Replied::Handle(options) = reply(jlens_options_new(input))? {
             reply(jlens_evaluate(source, input, 0, options, 0, 0))?;
-            reply(jlens_document_new(options, options))?;
+            reply(jlens_document_new(options, options, 0))?;
             prop_assert_eq!(jlens_options_free(options), 1);
         }
-        if let Replied::Handle(document) = reply(jlens_document_new(input, 0))? {
+        if let Replied::Handle(document) = reply(jlens_document_new(input, 0, 0))? {
             reply(jlens_evaluate(document, document, 0, document, 0, 0))?;
             reply(jlens_union_reads(document))?;
             prop_assert_eq!(jlens_document_free(document), 1);
@@ -798,7 +799,7 @@ proptest! {
         prop_assert_eq!(jlens_buffer_free(functions), 1);
         let expression = compiled(source);
         let text = buffers::insert(input.to_string().into_bytes());
-        let Replied::Handle(document) = reply(jlens_document_new(text, 0))? else {
+        let Replied::Handle(document) = reply(jlens_document_new(text, 0, 0))? else {
             return Err(TestCaseError::fail("no document"));
         };
         for _ in 0..2 {

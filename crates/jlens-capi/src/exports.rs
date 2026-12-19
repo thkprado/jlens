@@ -48,11 +48,13 @@ export! {
     /// Frees options: 1 when they were live, 0 for an unknown or freed handle.
     jlens_options_free(options: u64) -> u32 = crate::api::options_free, crate::zero;
     /// Parses the JSON text in buffer `text` into a document, keeping the fields of the read in
-    /// buffer `read` (0 for all): a reply with the document's handle or the error.
-    jlens_document_new(text: u64, read: u64) -> u64 = crate::api::document_new, crate::api::panicked;
+    /// buffer `read` (0 for all): a reply with the document's handle or the error. `flags` is 0,
+    /// or 1 for a document read without the object members whose value is `null`, at any depth,
+    /// as if its text did not write them; another flag is refused (`U2005`).
+    jlens_document_new(text: u64, read: u64, flags: u32) -> u64 = crate::api::document_new, crate::api::panicked;
     /// Parses as `jlens_document_new` does, taking the bytes of buffer `text` instead of a
     /// copy: the call frees that buffer, whatever it replies.
-    jlens_document_take(text: u64, read: u64) -> u64 = crate::api::document_take, crate::api::panicked;
+    jlens_document_take(text: u64, read: u64, flags: u32) -> u64 = crate::api::document_take, crate::api::panicked;
     /// Frees a document: 1 when it was live, 0 for an unknown or freed handle.
     jlens_document_free(document: u64) -> u32 = crate::api::document_free, crate::zero;
     /// A reply with the bytes a document holds in native memory, as a JSON number: its text, and
