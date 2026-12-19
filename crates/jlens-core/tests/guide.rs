@@ -554,7 +554,7 @@ fn tooling() -> Result<()> {
     let ast = jlens_core::parse("$a + $b * $sum(items)")?;
     let mut variables = Vec::new();
     ast.root.walk(&mut |node| {
-        if let NodeKind::Variable { name } = &node.kind {
+        if let NodeKind::Variable { name, .. } = &node.kind {
             variables.push(name.clone());
         }
     });

@@ -639,7 +639,7 @@ fn chain_ast() -> &'static Ast {
     CHAIN.get_or_init(|| {
         let mut ast =
             crate::parse("function($f, $g) { function($x){ $g($f($x)) } }").expect("valid chain");
-        ast.root.walk_mut(&mut |node| node.attrs.untraced = true);
+        ast.root.walk_mut(&mut |node| node.untraced = true);
         ast
     })
 }
@@ -1491,10 +1491,10 @@ impl<'a> Evaluator<'_, 'a> {
     }
 
     /// The tracer, for an event of `node`: none for a node that is not the expression's
-    /// ([`crate::ast::Attrs::untraced`]).
+    /// (`Node::untraced`).
     fn tracer_at(&mut self, node: &Node) -> Option<&mut dyn Tracer> {
         match self.tracer.as_deref_mut() {
-            Some(t) if !node.attrs.untraced => Some(t),
+            Some(t) if !node.untraced => Some(t),
             _ => None,
         }
     }
@@ -1624,7 +1624,7 @@ impl<'a> Evaluator<'_, 'a> {
             }
             NodeKind::Bind { lhs, rhs } => {
                 let value = self.eval(rhs, input, env)?;
-                if let NodeKind::Variable { name } = &lhs.kind {
+                if let NodeKind::Variable { name, .. } = &lhs.kind {
                     if let Some(t) = self.tracer_at(expr) {
                         t.bind(expr, name, ValueRef(&value));
                     }
@@ -1638,7 +1638,7 @@ impl<'a> Evaluator<'_, 'a> {
             NodeKind::Function { procedure, args } => {
                 self.call(expr, procedure, args, input, env, None)?
             }
-            NodeKind::Variable { name } => variable(name, expr.attrs.param, input, env),
+            NodeKind::Variable { name, param } => variable(name, *param, input, env),
             NodeKind::Lambda(def) => Value::function(Function::Lambda(Lambda {
                 def: def.clone(),
                 params: None,
@@ -1660,7 +1660,7 @@ impl<'a> Evaluator<'_, 'a> {
             NodeKind::Error { .. } => return Err(Error::new("S0500").at(expr.span, 0)),
         };
 
-        let predicates = &expr.attrs.predicate;
+        let predicates = &expr.attrs().predicate;
         for (ii, stage) in predicates.iter().enumerate() {
             if let Stage::Filter {
                 expr: predicate,
@@ -1673,7 +1673,7 @@ impl<'a> Evaluator<'_, 'a> {
             }
         }
         if !matches!(expr.kind, NodeKind::Path { .. })
-            && let Some(group) = &expr.attrs.group
+            && let Some(group) = &expr.attrs().group
         {
             result = self.group(&group.pairs, expr, result, env)?;
         }
@@ -1682,7 +1682,7 @@ impl<'a> Evaluator<'_, 'a> {
             && a.is_sequence()
             && !a.is_tuple_stream()
         {
-            if expr.attrs.keep_array {
+            if expr.attrs().keep_array {
                 a.set(KEEP_SINGLETON);
             }
             if a.items().is_empty() {
@@ -1712,8 +1712,8 @@ impl<'a> Evaluator<'_, 'a> {
         // array met before the last field takes the general path, which iterates it. The
         // steps' depth is counted as if they were evaluated, and so are their steps (ADR 0018).
         let plain = !keep_singleton_array
-            && !expr.attrs.keep_array
-            && expr.attrs.group.is_none()
+            && !expr.attrs().keep_array
+            && expr.attrs().group.is_none()
             && self.tracer.is_none()
             && self.depth < self.limits.max_depth;
         // A single field, the commonest path, is tested first and on its own.
@@ -1760,10 +1760,10 @@ impl<'a> Evaluator<'_, 'a> {
         let last = steps.len() - 1;
 
         for (ii, step) in steps.iter().enumerate() {
-            if step.attrs.tuple {
+            if step.attrs().tuple {
                 is_tuple = true;
             }
-            if ii == 0 && step.attrs.cons_array {
+            if ii == 0 && step.attrs().cons_array {
                 result_seq = self.eval(step, &input_seq, env)?;
             } else if is_tuple {
                 tuple_bindings =
@@ -1772,7 +1772,7 @@ impl<'a> Evaluator<'_, 'a> {
                 // A sort or a tuple step reads the sequence; any other step only its items.
                 let items_only = steps
                     .get(ii + 1)
-                    .is_some_and(|n| !n.attrs.tuple && !matches!(n.kind, NodeKind::Sort { .. }));
+                    .is_some_and(|n| !n.attrs().tuple && !matches!(n.kind, NodeKind::Sort { .. }));
                 result_seq = self.step(step, &input_seq, env, ii == last, items_only)?;
             }
             if !is_tuple
@@ -1781,7 +1781,7 @@ impl<'a> Evaluator<'_, 'a> {
             {
                 break;
             }
-            if step.attrs.focus.is_none() {
+            if step.attrs().focus.is_none() {
                 input_seq = result_seq.clone();
             }
         }
@@ -1790,7 +1790,7 @@ impl<'a> Evaluator<'_, 'a> {
             let bindings = tuple_bindings
                 .clone()
                 .unwrap_or_else(|| Value::array(vec![], SEQUENCE | TUPLE_STREAM));
-            if expr.attrs.tuple {
+            if expr.attrs().tuple {
                 // The tuple stream carries ancestry information for an enclosing path.
                 result_seq = bindings.clone();
             } else {
@@ -1818,7 +1818,7 @@ impl<'a> Evaluator<'_, 'a> {
             }
         }
 
-        if let Some(group) = &expr.attrs.group {
+        if let Some(group) = &expr.attrs().group {
             let grouped_input = if is_tuple {
                 tuple_bindings.unwrap_or_default()
             } else {
@@ -1878,7 +1878,7 @@ impl<'a> Evaluator<'_, 'a> {
                 Some(v) => v,
                 None => self.eval(step, item, env)?,
             };
-            let stages = &step.attrs.stages;
+            let stages = &step.attrs().stages;
             for (ss, stage) in stages.iter().enumerate() {
                 if let Stage::Filter { expr, constant, .. } = stage {
                     res = self.filter(expr, *constant, res, env, ss + 1 < stages.len())?;
@@ -1925,7 +1925,7 @@ impl<'a> Evaluator<'_, 'a> {
 
     /// Applies a step's stages to the tuples it made.
     fn stages(&mut self, step: &Node, input: Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
-        let stages = &step.attrs.stages;
+        let stages = &step.attrs().stages;
         let mut result = input;
         for (ss, stage) in stages.iter().enumerate() {
             match stage {
@@ -1963,7 +1963,7 @@ impl<'a> Evaluator<'_, 'a> {
         // The keys a step gives its tuples, made once for the step and shared by each tuple,
         // where each tuple allocated its own (0.27 #14).
         let at: Rc<str> = "@".into();
-        let index = step.attrs.index.as_deref().map(Rc::<str>::from);
+        let index = step.attrs().index.as_deref().map(Rc::<str>::from);
         if let NodeKind::Sort { terms } = &step.kind {
             let result = match tuple_bindings {
                 Some(bindings) => {
@@ -2001,8 +2001,8 @@ impl<'a> Evaluator<'_, 'a> {
             };
             return self.stages(step, result, env);
         }
-        let focus = step.attrs.focus.as_deref().map(Rc::<str>::from);
-        let label = step.attrs.ancestor_label.as_deref().map(Rc::<str>::from);
+        let focus = step.attrs().focus.as_deref().map(Rc::<str>::from);
+        let label = step.attrs().ancestor_label.as_deref().map(Rc::<str>::from);
         // The fields a step adds to each tuple that is not a tuple stream.
         let adds = 1
             + usize::from(focus.is_some())
@@ -2041,7 +2041,7 @@ impl<'a> Evaluator<'_, 'a> {
             // so is an array the step constructs, unless the step filters its items
             // (`orders#$i.[items.sku]`, jsonata-js#841, in 2.3.0).
             let (items, res_is_tuple): (&[Value<'a>], bool) = match &res {
-                Value::Array(a) if !(a.has(CONS) && step.attrs.stages.is_empty()) => {
+                Value::Array(a) if !(a.has(CONS) && step.attrs().stages.is_empty()) => {
                     (a.items(), a.is_tuple_stream())
                 }
                 other => (std::slice::from_ref(other), false),
@@ -2089,8 +2089,8 @@ impl<'a> Evaluator<'_, 'a> {
     #[cold]
     #[inline(never)]
     fn note_focus(&mut self, step: &Node, predicate: &Node) {
-        if let Some(focus) = &step.attrs.focus
-            && !predicate.attrs.untraced
+        if let Some(focus) = &step.attrs().focus
+            && !predicate.untraced
             && !self.focus_of.iter().any(|(id, _)| *id == predicate.id)
         {
             self.focus_of.push((predicate.id, focus.as_str().into()));
@@ -2766,7 +2766,7 @@ impl<'a> Evaluator<'_, 'a> {
         }
         Ok(Value::array(
             out,
-            if expr.attrs.cons_array { CONS } else { 0 },
+            if expr.attrs().cons_array { CONS } else { 0 },
         ))
     }
 
@@ -3067,7 +3067,7 @@ impl<'a> Evaluator<'_, 'a> {
         apply_to: Option<Value<'a>>,
     ) -> Result<Value<'a>> {
         if apply_to.is_none()
-            && let NodeKind::Variable { name } = &procedure.kind
+            && let NodeKind::Variable { name, .. } = &procedure.kind
             && let [arg] = args
             && let NodeKind::Path { .. } = arg.kind
             && let Some(value) = self.aggregate(expr, procedure, name, arg, input, env)?
@@ -3148,7 +3148,7 @@ impl<'a> Evaluator<'_, 'a> {
             || self.depth + 4 > self.limits.max_depth
             || !is_plain_step(procedure)
             || !is_plain_step(arg)
-            || arg.attrs.keep_array
+            || arg.attrs().keep_array
         {
             return Ok(None);
         }
@@ -3195,11 +3195,11 @@ impl<'a> Evaluator<'_, 'a> {
         let (base, taken) = match prefix {
             [] => (input.clone(), 0),
             [
-                step @ Node {
-                    kind: NodeKind::Variable { name },
+                Node {
+                    kind: NodeKind::Variable { name, param },
                     ..
                 },
-            ] => (variable(name, step.attrs.param, input, env), 1),
+            ] => (variable(name, *param, input, env), 1),
             _ => match plain_fields(prefix, input, env) {
                 Some(found) => found,
                 None => return Ok(None),
@@ -3348,7 +3348,7 @@ impl<'a> Evaluator<'_, 'a> {
         field: &str,
         taken: u64,
     ) -> Result<Option<Result<Value<'a>>>> {
-        let a = &step.attrs;
+        let a = step.attrs();
         let [
             Stage::Filter {
                 expr: predicate,
@@ -3377,7 +3377,7 @@ impl<'a> Evaluator<'_, 'a> {
         else {
             return Ok(None);
         };
-        if !is_plain_step(predicate) || predicate.attrs.keep_array {
+        if !is_plain_step(predicate) || predicate.attrs().keep_array {
             return Ok(None);
         }
         // As `equals_literal` picks them.
@@ -3402,7 +3402,7 @@ impl<'a> Evaluator<'_, 'a> {
         else {
             return Ok(None);
         };
-        if !is_plain_step(other) || other.attrs.keep_array || !is_plain_step(key) {
+        if !is_plain_step(other) || other.attrs().keep_array || !is_plain_step(key) {
             return Ok(None);
         }
         // As in `aggregate_field`, nothing is read past the steps left.
@@ -4087,9 +4087,9 @@ fn thunk_of<'a>(result: &Value<'a>) -> Option<Rc<Function<'a>>> {
 
 fn procedure_name(procedure: &Node) -> Option<&str> {
     match &procedure.kind {
-        NodeKind::Variable { name } => Some(name),
+        NodeKind::Variable { name, .. } => Some(name),
         NodeKind::Path { steps, .. } => match &steps[0].kind {
-            NodeKind::Name { name } | NodeKind::Variable { name } => Some(name),
+            NodeKind::Name { name } | NodeKind::Variable { name, .. } => Some(name),
             _ => None,
         },
         _ => None,
@@ -4098,7 +4098,11 @@ fn procedure_name(procedure: &Node) -> Option<&str> {
 
 /// A path step without filters, grouping or bindings, whose value is its result as is.
 fn is_plain_step(step: &Node) -> bool {
-    let a = &step.attrs;
+    // Most steps hold no attributes.
+    if !step.has_attrs() {
+        return true;
+    }
+    let a = step.attrs();
     a.stages.is_empty()
         && a.predicate.is_empty()
         && a.group.is_none()
@@ -4129,11 +4133,7 @@ fn variable<'a>(name: &str, param: Param, input: &Value<'a>, env: &Env<'a>) -> V
 /// general path. With the value, the steps the general path would evaluate (ADR 0018).
 fn plain_fields<'a>(steps: &[Node], input: &Value<'a>, env: &Env<'a>) -> Option<(Value<'a>, u64)> {
     let (mut value, names, mut taken) = match &steps[0].kind {
-        NodeKind::Variable { name } => (
-            variable(name, steps[0].attrs.param, input, env),
-            &steps[1..],
-            1,
-        ),
+        NodeKind::Variable { name, param } => (variable(name, *param, input, env), &steps[1..], 1),
         _ => (input.clone(), steps, 0),
     };
     if value.is_array() {
@@ -4492,7 +4492,7 @@ enum Reach {
 fn reads_copy_alone(pattern: &Node) -> bool {
     let filters = |stages: &[Stage]| stages.iter().all(|s| matches!(s, Stage::Filter { .. }));
     let plain = |node: &Node| {
-        let a = &node.attrs;
+        let a = node.attrs();
         filters(&a.stages)
             && filters(&a.predicate)
             && a.group.is_none()
@@ -4506,7 +4506,7 @@ fn reads_copy_alone(pattern: &Node) -> bool {
         plain(step)
             && match &step.kind {
                 NodeKind::Name { .. } | NodeKind::Wildcard | NodeKind::Descendant => true,
-                NodeKind::Variable { name } => name.is_empty(),
+                NodeKind::Variable { name, .. } => name.is_empty(),
                 _ => false,
             }
     };

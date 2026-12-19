@@ -633,7 +633,7 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
 pub(crate) fn builtins(ast: &Ast) -> Vec<&'static str> {
     let mut names = BTreeSet::new();
     ast.root.walk(&mut |node| {
-        if let NodeKind::Variable { name } = &node.kind
+        if let NodeKind::Variable { name, .. } = &node.kind
             && let Some(native) = functions::native(name)
         {
             names.insert(native.name);
@@ -725,13 +725,13 @@ impl<'n> Analysis<'n> {
         root.walk(&mut |node| {
             nodes += 1;
             match &node.kind {
-                NodeKind::Variable { name } if name == "eval" => {
+                NodeKind::Variable { name, .. } if name == "eval" => {
                     self.everything = true;
                     self.every_binding = true;
                 }
                 NodeKind::Bind { lhs, .. } => {
                     self.assigns = true;
-                    if let NodeKind::Variable { name } = &lhs.kind {
+                    if let NodeKind::Variable { name, .. } = &lhs.kind {
                         self.locals.insert(name.as_str());
                     }
                 }
@@ -741,12 +741,12 @@ impl<'n> Analysis<'n> {
                 }
                 _ => {}
             }
-            if let NodeKind::Variable { name } | NodeKind::Name { name } = &node.kind
+            if let NodeKind::Variable { name, .. } | NodeKind::Name { name } = &node.kind
                 && let Some(native) = functions::native(name)
             {
                 self.builtins.insert(native.name);
             }
-            let attrs = &node.attrs;
+            let attrs = node.attrs();
             for name in [&attrs.focus, &attrs.index, &attrs.ancestor_label]
                 .into_iter()
                 .flatten()
@@ -1038,7 +1038,7 @@ impl<'n> Analysis<'n> {
         match &procedure.kind {
             // A variable of the expression, found or not: [`Analysis::variable`] gives up on one
             // it does not find.
-            NodeKind::Variable { name }
+            NodeKind::Variable { name, .. }
                 if is_plain(procedure) && !self.locals.contains(name.as_str()) =>
             {
                 functions::native(name)
@@ -1133,7 +1133,7 @@ impl<'n> Analysis<'n> {
         // block filtered by `%` (`(a@$x.b)[%.k]`), it has a scope of its own, which covers its
         // predicate too (0.39 #38).
         let gives_tuples = std::mem::take(&mut self.gives_tuples);
-        let scope = if node.attrs.tuple && !gives_tuples {
+        let scope = if node.attrs().tuple && !gives_tuples {
             self.new_scope(scope)
         } else {
             scope
@@ -1215,7 +1215,7 @@ impl<'n> Analysis<'n> {
                 let scope = if *frame { self.new_scope(scope) } else { scope };
                 let mut value = Vec::new();
                 for (ii, expr) in exprs.iter().enumerate() {
-                    self.gives_tuples = node.attrs.tuple && ii + 1 == exprs.len();
+                    self.gives_tuples = node.attrs().tuple && ii + 1 == exprs.len();
                     value = self.eval(expr, context, scope);
                 }
                 value
@@ -1230,7 +1230,7 @@ impl<'n> Analysis<'n> {
                 if !early {
                     seq = self.next_seq();
                 }
-                if let NodeKind::Variable { name } = &lhs.kind {
+                if let NodeKind::Variable { name, .. } = &lhs.kind {
                     let sure = self.conditional == 0;
                     self.assign(scope, name, value.clone(), seq, sure);
                 }
@@ -1250,7 +1250,7 @@ impl<'n> Analysis<'n> {
                 self.used(procedure, context, scope);
                 Vec::new()
             }
-            NodeKind::Variable { name } => self.variable(name, context, scope),
+            NodeKind::Variable { name, .. } => self.variable(name, context, scope),
             // A tail call, evaluated where it stands. A call with a predicate, a group-by or `[]`,
             // or inside an expression with one, is not one (`tail_call_optimize`), so the
             // trampoline runs what the node says.
@@ -1291,13 +1291,13 @@ impl<'n> Analysis<'n> {
         // A predicate or a group runs for each item of the value, maybe none, though the node
         // is a block, which runs what it holds (0.38 #23).
         self.conditional += 1;
-        for stage in &node.attrs.predicate {
+        for stage in &node.attrs().predicate {
             if let Stage::Filter { expr, .. } = stage {
                 self.filter(expr, &value, scope);
             }
         }
         if !matches!(node.kind, NodeKind::Path { .. })
-            && let Some(group) = &node.attrs.group
+            && let Some(group) = &node.attrs().group
         {
             self.group(&group.pairs, &value, scope);
             value = self.built();
@@ -1315,7 +1315,7 @@ impl<'n> Analysis<'n> {
     ) -> Places {
         // A path that binds `@`, `#` or `%` labels has a scope of its own, unless it gives its
         // tuples to an enclosing path, which then sees its variables.
-        let scope = if !node.attrs.tuple && steps.iter().any(|s| s.attrs.tuple) {
+        let scope = if !node.attrs().tuple && steps.iter().any(|s| s.attrs().tuple) {
             self.new_scope(scope)
         } else {
             scope
@@ -1326,7 +1326,7 @@ impl<'n> Analysis<'n> {
             let binds = self.binds(step);
             context = self.repeated(binds, |this| this.step(step, ii == 0, &context, scope));
         }
-        if let Some(group) = &node.attrs.group {
+        if let Some(group) = &node.attrs().group {
             self.group(&group.pairs, &context, scope);
             return self.built();
         }
@@ -1349,7 +1349,7 @@ impl<'n> Analysis<'n> {
                 context.to_vec()
             }
             _ => {
-                self.gives_tuples = step.attrs.tuple;
+                self.gives_tuples = step.attrs().tuple;
                 self.eval(step, context, scope)
             }
         };
@@ -1358,11 +1358,11 @@ impl<'n> Analysis<'n> {
         // and keeps its context; both are kept.
         let tuples = gives_tuple_stream(step);
         let mut next = context.to_vec();
-        if let Some(label) = &step.attrs.ancestor_label {
+        if let Some(label) = &step.attrs().ancestor_label {
             let seq = self.next_seq();
             self.assign(scope, label, next.clone(), seq, !tuples);
         }
-        match &step.attrs.focus {
+        match &step.attrs().focus {
             Some(focus) => {
                 // A tuple for each item of the value, whether its variable is used or not.
                 self.need(&value);
@@ -1374,11 +1374,11 @@ impl<'n> Analysis<'n> {
             }
             None => next = value,
         }
-        if let Some(index) = &step.attrs.index {
+        if let Some(index) = &step.attrs().index {
             let seq = self.next_seq();
             self.assign(scope, index, Vec::new(), seq, !tuples);
         }
-        for stage in &step.attrs.stages {
+        for stage in &step.attrs().stages {
             match stage {
                 Stage::Filter { expr, .. } => self.filter(expr, &next, scope),
                 Stage::Index { var, .. } => {
@@ -1547,7 +1547,7 @@ impl<'n> Analysis<'n> {
         }
         // `$name(...)`, naming a marked function that no variable hides, cannot call an escaped
         // binding.
-        let direct = matches!(&procedure.kind, NodeKind::Variable { name }
+        let direct = matches!(&procedure.kind, NodeKind::Variable { name, .. }
             if is_plain(procedure)
                 && self.marked.contains_key(name.as_str())
                 && !self.lookup(name, scope).1);
@@ -1803,19 +1803,21 @@ fn gives_tuple_stream(step: &Node) -> bool {
     let mut node = step;
     while let NodeKind::Block { exprs, .. } = &node.kind {
         match exprs.last() {
-            Some(last) if node.attrs.tuple => node = last,
+            Some(last) if node.attrs().tuple => node = last,
             _ => return false,
         }
     }
     match &node.kind {
-        NodeKind::Path { steps, .. } => node.attrs.tuple && steps.iter().any(|s| s.attrs.tuple),
+        NodeKind::Path { steps, .. } => node.attrs().tuple && steps.iter().any(|s| s.attrs().tuple),
         _ => false,
     }
 }
 
 /// A node evaluated as it is, without predicates, stages or a group.
 fn is_plain(node: &Node) -> bool {
-    node.attrs.predicate.is_empty() && node.attrs.stages.is_empty() && node.attrs.group.is_none()
+    node.attrs().predicate.is_empty()
+        && node.attrs().stages.is_empty()
+        && node.attrs().group.is_none()
 }
 
 /// A lambda written as an argument.

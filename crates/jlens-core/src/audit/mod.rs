@@ -686,19 +686,19 @@ pub(crate) fn describe(node: &Node) -> (&'static str, Option<String>) {
         NodeKind::Binary { op, .. } => Some(op.symbol().to_owned()),
         NodeKind::Function { procedure, .. } | NodeKind::Partial { procedure, .. } => {
             match &procedure.kind {
-                NodeKind::Variable { name } => Some(format!("${name}")),
+                NodeKind::Variable { name, .. } => Some(format!("${name}")),
                 NodeKind::Path { steps, .. } => match &steps[0].kind {
-                    NodeKind::Variable { name } => Some(format!("${name}")),
+                    NodeKind::Variable { name, .. } => Some(format!("${name}")),
                     NodeKind::Name { name } => Some(name.clone()),
                     _ => None,
                 },
                 _ => None,
             }
         }
-        NodeKind::Variable { name } => Some(format!("${name}")),
+        NodeKind::Variable { name, .. } => Some(format!("${name}")),
         NodeKind::Name { name } => Some(name.clone()),
         NodeKind::Bind { lhs, .. } => match &lhs.kind {
-            NodeKind::Variable { name } => Some(format!("${name}")),
+            NodeKind::Variable { name, .. } => Some(format!("${name}")),
             _ => None,
         },
         _ => None,

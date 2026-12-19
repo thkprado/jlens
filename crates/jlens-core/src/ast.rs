@@ -54,13 +54,13 @@ impl Clone for Node {
             position: self.position,
             attrs: self.attrs.clone(),
             annotation: self.annotation.clone(),
+            untraced: self.untraced,
         })
     }
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        let attrs = &mut self.attrs;
         let leaf = matches!(
             self.kind,
             NodeKind::Name { .. }
@@ -74,15 +74,13 @@ impl Drop for Node {
                 | NodeKind::Descendant
                 | NodeKind::Parent { .. }
                 | NodeKind::Placeholder
-        ) && attrs.stages.is_empty()
-            && attrs.predicate.is_empty()
-            && attrs.group.is_none();
+        ) && self.attrs.as_ref().is_none_or(|attrs| {
+            attrs.stages.is_empty() && attrs.predicate.is_empty() && attrs.group.is_none()
+        });
         if !leaf {
             let held = (
                 std::mem::replace(&mut self.kind, NodeKind::Placeholder),
-                std::mem::take(&mut attrs.stages),
-                std::mem::take(&mut attrs.predicate),
-                attrs.group.take(),
+                self.attrs.take(),
             );
             crate::stack::grow(|| drop(held));
         }
@@ -147,12 +145,18 @@ impl Slot {
 }
 
 /// A node of the processed syntax tree.
+///
+/// A compiled expression keeps its tree, and an evaluation that finds it out of the processor's
+/// caches pays for each line of it that it reads (0.40 #44), so a node holds what every node
+/// has, and what few have, its [attributes](Node::attrs), lies apart.
 #[derive(Debug)]
 pub struct Node {
-    /// Unique identifier within the tree.
-    pub id: NodeId,
     /// What kind of node this is.
     pub kind: NodeKind,
+    /// The attributes, for a node that has any ([`Node::attrs`]).
+    attrs: Option<Box<Attrs>>,
+    /// Audit annotation attached through a `/** ... */` comment.
+    pub annotation: Option<Box<Annotation>>,
     /// Byte range of the whole expression this node represents.
     pub span: Span,
     /// Byte offset just after the node's main token (operator or name). Errors raised for this
@@ -160,10 +164,12 @@ pub struct Node {
     pub pos: usize,
     /// The same point as `pos`, as a UTF-16 offset: the `position` reported by errors.
     pub position: usize,
-    /// Step and sequence attributes set by `processAST`.
-    pub attrs: Attrs,
-    /// Audit annotation attached through a `/** ... */` comment.
-    pub annotation: Option<Box<Annotation>>,
+    /// Unique identifier within the tree.
+    pub id: NodeId,
+    /// The node is not of the expression evaluated but of a text it evaluates (`$eval`'s) or of
+    /// the composition `~>` builds: a tracer is told nothing of it, since its span and its id
+    /// would be read in the expression's source (0.39 #19).
+    pub(crate) untraced: bool,
 }
 
 /// The JSON form of a [`Node`]: its kind and attributes flattened into it, without `pos` and
@@ -190,15 +196,16 @@ impl Serialize for Node {
             span,
             pos: _,
             position: _,
-            attrs,
+            attrs: _,
             annotation,
+            untraced: _,
         } = self;
         crate::stack::grow(|| {
             NodeJson {
                 id: *id,
                 kind,
                 span: *span,
-                attrs,
+                attrs: self.attrs(),
                 annotation,
             }
             .serialize(serializer)
@@ -251,6 +258,10 @@ pub enum NodeKind {
     Variable {
         /// The name without the leading `$`.
         name: String,
+        /// Where a call of the lambda the variable is read in holds it, set when the expression
+        /// is processed: the evaluator's, and no part of the tree's JSON.
+        #[serde(skip)]
+        param: Param,
     },
     /// A string literal.
     String {
@@ -573,14 +584,49 @@ pub struct Attrs {
     /// Ancestor slots that still need to be resolved by an enclosing path.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub seeking_parent: Vec<SlotId>,
-    /// For a variable read in a lambda's body, where the call of that lambda holds it.
-    #[serde(skip)]
-    pub(crate) param: Param,
-    /// The node is not of the expression evaluated but of a text it evaluates (`$eval`'s) or of
-    /// the composition `~>` builds: a tracer is told nothing of it, since its span and its id
-    /// would be read in the expression's source (0.39 #19).
-    #[serde(skip)]
-    pub(crate) untraced: bool,
+}
+
+/// The attributes of a node that has none.
+static NO_ATTRS: Attrs = Attrs {
+    keep_array: false,
+    cons_array: false,
+    tuple: false,
+    focus: None,
+    index: None,
+    stages: Vec::new(),
+    predicate: Vec::new(),
+    group: None,
+    ancestor: None,
+    ancestor_label: None,
+    seeking_parent: Vec::new(),
+};
+
+impl Attrs {
+    /// Whether no attribute is set.
+    fn is_empty(&self) -> bool {
+        let Attrs {
+            keep_array,
+            cons_array,
+            tuple,
+            focus,
+            index,
+            stages,
+            predicate,
+            group,
+            ancestor,
+            ancestor_label,
+            seeking_parent,
+        } = self;
+        !(*keep_array || *cons_array || *tuple)
+            && focus.is_none()
+            && index.is_none()
+            && stages.is_empty()
+            && predicate.is_empty()
+            && group.is_none()
+            && ancestor.is_none()
+            && ancestor_label.is_none()
+            && seeking_parent.is_empty()
+    }
 }
 
 /// Where a variable read in a lambda's body, outside any lambda or block of its own, finds its
@@ -588,17 +634,20 @@ pub struct Attrs {
 /// starts in the frame above without comparing the name with theirs (0.32 #6). Set when the
 /// expression is processed. The evaluator uses it only once the frame shows a call of that
 /// lambda, with all its parameters, so a place that does not fit is never used.
+///
+/// It is the evaluator's: a program that reads the tree matches a variable as
+/// `NodeKind::Variable { name, .. }`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Param {
+pub struct Param {
     /// The address of the lambda's [`LambdaDef`]; 0 when the read is in no lambda's body.
-    pub lambda: usize,
+    pub(crate) lambda: usize,
     /// The parameter's index, or [`Param::NONE`] when the name is none of them.
-    pub index: u32,
+    pub(crate) index: u32,
 }
 
 impl Param {
     /// The index of a name that no parameter has.
-    pub const NONE: u32 = u32::MAX;
+    pub(crate) const NONE: u32 = u32::MAX;
 }
 
 fn is_false(b: &bool) -> bool {
@@ -656,8 +705,57 @@ impl Node {
             span,
             pos,
             position: 0,
-            attrs: Attrs::default(),
+            attrs: None,
             annotation: None,
+            untraced: false,
+        }
+    }
+
+    /// The step and sequence attributes set by `processAST`. Most nodes have none: they give
+    /// attributes that are all empty.
+    #[inline]
+    pub fn attrs(&self) -> &Attrs {
+        match &self.attrs {
+            Some(attrs) => attrs,
+            None => &NO_ATTRS,
+        }
+    }
+
+    /// Whether the node holds attributes: one that holds none has them all empty.
+    #[inline]
+    pub(crate) fn has_attrs(&self) -> bool {
+        self.attrs.is_some()
+    }
+
+    /// The attributes, to set one: a node that had none now holds them.
+    pub(crate) fn attrs_mut(&mut self) -> &mut Attrs {
+        self.attrs.get_or_insert_default()
+    }
+
+    /// The attributes of a node that holds any, to change them.
+    pub(crate) fn held_attrs_mut(&mut self) -> Option<&mut Attrs> {
+        self.attrs.as_deref_mut()
+    }
+
+    /// Sets the ancestor slots the node still seeks; a node that seeks none holds nothing for
+    /// them.
+    pub(crate) fn seek(&mut self, seeking: Vec<SlotId>) {
+        if !seeking.is_empty() || self.attrs.is_some() {
+            self.attrs_mut().seeking_parent = seeking;
+        }
+    }
+
+    /// Lets go of attributes that are all empty, and of the room their lists grew past their
+    /// items, once the node is processed.
+    pub(crate) fn trim_attrs(&mut self) {
+        if let Some(attrs) = &mut self.attrs {
+            if attrs.is_empty() {
+                self.attrs = None;
+            } else {
+                attrs.stages.shrink_to_fit();
+                attrs.predicate.shrink_to_fit();
+                attrs.seeking_parent.shrink_to_fit();
+            }
         }
     }
 
@@ -782,12 +880,15 @@ impl Node {
     /// its stages and predicates, and its group-by pairs. A block's or a lambda's are evaluated
     /// in the frame around it, not in the block's or the call's.
     pub fn for_each_attr_child<'a>(&'a self, mut f: impl FnMut(&'a Node)) {
-        for stage in self.attrs.stages.iter().chain(&self.attrs.predicate) {
+        let Some(attrs) = &self.attrs else {
+            return;
+        };
+        for stage in attrs.stages.iter().chain(&attrs.predicate) {
             if let Stage::Filter { expr, .. } = stage {
                 f(expr);
             }
         }
-        if let Some(group) = &self.attrs.group {
+        if let Some(group) = &attrs.group {
             group.pairs.iter().for_each(|(k, v)| {
                 f(k);
                 f(v);
@@ -861,21 +962,60 @@ impl Node {
     /// Calls `f` for each child held by the attributes: the filters of its stages and
     /// predicates, and its group-by pairs.
     pub(crate) fn for_each_attr_child_mut(&mut self, f: &mut impl FnMut(&mut Node)) {
-        for stage in self
-            .attrs
-            .stages
-            .iter_mut()
-            .chain(&mut self.attrs.predicate)
-        {
+        let Some(attrs) = &mut self.attrs else {
+            return;
+        };
+        for stage in attrs.stages.iter_mut().chain(&mut attrs.predicate) {
             if let Stage::Filter { expr, .. } = stage {
                 f(expr);
             }
         }
-        if let Some(group) = &mut self.attrs.group {
+        if let Some(group) = &mut attrs.group {
             group.pairs.iter_mut().for_each(|(k, v)| {
                 f(k);
                 f(v);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compiled expression keeps its tree, and thousands of expressions evaluated in turn
+    /// read theirs from memory, not from the processor's caches (0.40 #44): a node was 288
+    /// bytes when it held its attributes.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_node_is_small() {
+        assert!(size_of::<Node>() <= 104, "{} bytes", size_of::<Node>());
+        assert!(
+            size_of::<NodeKind>() <= 48,
+            "{} bytes",
+            size_of::<NodeKind>()
+        );
+    }
+
+    #[test]
+    fn only_a_node_with_attributes_holds_them() {
+        let source = "($x := [1]; a.b[c > 1].d ~> $f; $x.e.f.g; h[0][]; i{j: k}; l@$m.n#$o)";
+        let ast = crate::parse(source).unwrap();
+        let (mut nodes, mut held) = (0, Vec::new());
+        ast.root.walk(&mut |node| {
+            nodes += 1;
+            if let Some(attrs) = &node.attrs {
+                assert!(!attrs.is_empty(), "{node:?}");
+                assert_eq!(attrs.stages.capacity(), attrs.stages.len());
+                assert_eq!(attrs.predicate.capacity(), attrs.predicate.len());
+                held.push(&source[node.span.start..node.span.end]);
+            }
+            // A path keeps room for its steps and no more.
+            if let NodeKind::Path { steps, .. } = &node.kind {
+                assert_eq!(steps.capacity(), steps.len(), "{node:?}");
+            }
+        });
+        assert_eq!(nodes, 32);
+        assert_eq!(held, ["b[c > 1]", "h[0][]", "h[0][]", "i{j: k}", "l", "n"]);
     }
 }

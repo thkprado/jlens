@@ -32,7 +32,7 @@ fn outline(n: &Node) -> String {
                 .join(", ")
         ),
         NodeKind::Name { name } => name.clone(),
-        NodeKind::Variable { name } => format!("${name}"),
+        NodeKind::Variable { name, .. } => format!("${name}"),
         NodeKind::String { value } => format!("{value:?}"),
         NodeKind::Template { parts } => format!(
             "«{}»",
@@ -112,13 +112,13 @@ fn outline(n: &Node) -> String {
         ),
         NodeKind::Error { error } => format!("!{}", error.code()),
     };
-    if let Some(focus) = &n.attrs.focus {
+    if let Some(focus) = &n.attrs().focus {
         s.push_str(&format!("@${focus}"));
     }
-    if let Some(index) = &n.attrs.index {
+    if let Some(index) = &n.attrs().index {
         s.push_str(&format!("#${index}"));
     }
-    for (stages, prefix) in [(&n.attrs.stages, ""), (&n.attrs.predicate, "?")] {
+    for (stages, prefix) in [(&n.attrs().stages, ""), (&n.attrs().predicate, "?")] {
         for stage in stages {
             match stage {
                 Stage::Filter { expr, .. } => s.push_str(&format!("{prefix}[{}]", outline(expr))),
@@ -126,7 +126,7 @@ fn outline(n: &Node) -> String {
             }
         }
     }
-    if let Some(group) = &n.attrs.group {
+    if let Some(group) = &n.attrs().group {
         let pairs: Vec<_> = group
             .pairs
             .iter()
@@ -134,7 +134,7 @@ fn outline(n: &Node) -> String {
             .collect();
         s.push_str(&format!("{{{}}}", pairs.join(", ")));
     }
-    if n.attrs.keep_array && !matches!(n.kind, NodeKind::Path { .. }) {
+    if n.attrs().keep_array && !matches!(n.kind, NodeKind::Path { .. }) {
         s.push_str("[]");
     }
     if let Some(a) = &n.annotation {
@@ -213,7 +213,7 @@ fn constant_filters(src: &str) -> Vec<bool> {
         NodeKind::Path { steps, .. } => steps.last().unwrap(),
         _ => &root,
     };
-    let stages = node.attrs.stages.iter().chain(&node.attrs.predicate);
+    let stages = node.attrs().stages.iter().chain(&node.attrs().predicate);
     stages
         .filter_map(|s| match s {
             Stage::Filter { constant, .. } => Some(*constant),
@@ -287,7 +287,7 @@ fn parent_operator_resolves_ancestors() {
     let ast = parse("Account.Order.Product.{ 'order': %.OrderID }").unwrap();
     let mut ancestors = Vec::new();
     ast.root.walk(&mut |n| {
-        if let Some(slot) = n.attrs.ancestor {
+        if let Some(slot) = n.attrs().ancestor {
             ancestors.push((outline(n), ast.slot_label(slot).to_owned()));
         }
     });

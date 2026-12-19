@@ -1395,7 +1395,7 @@ fn equality_diagnostics(
 /// `"a"[false]`, is not that value, nor is an array with one, `["a", "b"][0]`, those items.
 fn compared_literals(op: BinaryOp, rhs: &Node) -> Vec<&Node> {
     let plain = |node: &Node| {
-        let attrs = &node.attrs;
+        let attrs = node.attrs();
         attrs.stages.is_empty() && attrs.predicate.is_empty() && attrs.group.is_none()
     };
     let literals: Vec<&Node> = match &rhs.kind {

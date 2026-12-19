@@ -64,7 +64,7 @@ impl<'a> Processor<'a> {
         }
         let mut eval = false;
         root.walk(&mut |node| {
-            eval |= matches!(&node.kind, NodeKind::Variable { name } if name == "eval");
+            eval |= matches!(&node.kind, NodeKind::Variable { name, .. } if name == "eval");
         });
         // Final pass: ids, labels of ancestor slots, UTF-16 positions and block frames.
         let utf16 = utf16_table(self.src);
@@ -85,7 +85,10 @@ impl<'a> Processor<'a> {
                 }
                 _ => {}
             }
-            node.attrs.ancestor_label = node.attrs.ancestor.map(|s| slots[s].label.clone());
+            if let Some(attrs) = node.held_attrs_mut() {
+                attrs.ancestor_label = attrs.ancestor.map(|s| slots[s].label.clone());
+            }
+            node.trim_attrs();
             mark_frame(node, eval);
         });
         place_params(&mut root, None);
@@ -171,7 +174,7 @@ impl<'a> Processor<'a> {
             && !refused
         {
             if keep_array {
-                result.attrs.keep_array = true;
+                result.attrs_mut().keep_array = true;
             }
             if let Some(a) = annotation {
                 result.annotation = Some(a);
@@ -258,13 +261,13 @@ impl<'a> Processor<'a> {
         refused: &mut bool,
     ) -> Result<Node> {
         let mut result = self.process(&mut lhs)?;
-        if result.attrs.group.is_some() {
+        if result.attrs().group.is_some() {
             *refused = true;
             let err = self.error("S0210", span, pos);
             return self.fail(err);
         }
         let pairs = self.pairs(pairs, None)?;
-        result.attrs.group = Some(Box::new(Group {
+        result.attrs_mut().group = Some(Box::new(Group {
             pairs,
             span: Span::new(pos.saturating_sub(1), span.end),
         }));
@@ -326,7 +329,7 @@ impl<'a> Processor<'a> {
             Span::new(pos.saturating_sub(1), span.end),
             pos,
         );
-        sort.attrs.seeking_parent = seeking;
+        sort.seek(seeking);
         result.steps_mut().expect("path").push(sort);
         self.resolve_ancestry(result)?;
         result.span = result.span.to(span);
@@ -553,7 +556,9 @@ impl<'a> Processor<'a> {
             RawKind::Placeholder => Node::new(NodeKind::Placeholder, span, pos),
             RawKind::Name { value } => {
                 let mut step = Node::new(NodeKind::Name { name: value }, span, pos);
-                step.attrs.keep_array = keep_array;
+                if keep_array {
+                    step.attrs_mut().keep_array = true;
+                }
                 step.annotation = annotation.take();
                 let mut path = Node::path(vec![step]);
                 if let NodeKind::Path {
@@ -581,7 +586,14 @@ impl<'a> Processor<'a> {
                     pos,
                 )
             }
-            RawKind::Variable { value } => Node::new(NodeKind::Variable { name: value }, span, pos),
+            RawKind::Variable { value } => Node::new(
+                NodeKind::Variable {
+                    name: value,
+                    param: Param::default(),
+                },
+                span,
+                pos,
+            ),
             RawKind::String { value } => Node::new(NodeKind::String { value }, span, pos),
             RawKind::Number { value } => Node::new(NodeKind::Number { value }, span, pos),
             RawKind::Value { value } => match value {
@@ -648,15 +660,19 @@ impl<'a> Processor<'a> {
         }
         let mut path = self.process(&mut lhs)?;
         let mut joined = Joined::default();
+        let mut more = chain.len();
         for (mut step, step_span, keep_array, annotation) in chain.into_iter().rev() {
+            joined.more = more;
+            more -= 1;
             self.join_raw(&mut path, &mut step, step_span, &mut joined)?;
             if keep_array {
-                path.attrs.keep_array = true;
+                path.attrs_mut().keep_array = true;
             }
             if let Some(a) = annotation {
                 path.annotation = Some(a);
             }
         }
+        joined.more = 0;
         self.join_raw(&mut path, &mut rhs, span, &mut joined)?;
         Ok(path)
     }
@@ -695,24 +711,32 @@ impl<'a> Processor<'a> {
         // on, which would group after them, and it is evaluated for each item of the input, as
         // a block is. A `[]` among its steps keeps its own singleton arrays, not the new
         // path's. The parents it still seeks are sought by the new path.
-        let grouped = matches!(path.kind, NodeKind::Path { .. }) && path.attrs.group.is_some();
+        let grouped = matches!(path.kind, NodeKind::Path { .. }) && path.attrs().group.is_some();
         if grouped || !matches!(path.kind, NodeKind::Path { .. }) {
             // Its steps are new to the path, or it is one.
-            *joined = Joined::default();
+            *joined = Joined {
+                more: joined.more,
+                ..Joined::default()
+            };
             let lstep = std::mem::replace(path, placeholder());
             *path = Self::first_step(lstep, grouped);
         }
         let result = path;
         if let Some(slot) = parent_slot {
-            result.attrs.seeking_parent = vec![slot];
+            result.attrs_mut().seeking_parent = vec![slot];
         }
         let steps = result.steps_mut().expect("path");
+        // Room for this join's steps and one for each join to come, and no more: a compiled
+        // expression keeps its paths, most of two or three steps, where a vector that grows
+        // makes room for four (0.40 #44).
         match &mut rest.kind {
-            NodeKind::Path { steps: more, .. } => steps.append(more),
+            NodeKind::Path { steps: more, .. } => {
+                steps.reserve_exact(more.len() + joined.more);
+                steps.append(more);
+            }
             _ => {
-                if !rest.attrs.predicate.is_empty() {
-                    rest.attrs.stages = std::mem::take(&mut rest.attrs.predicate);
-                }
+                predicates_to_stages(rest);
+                steps.reserve_exact(1 + joined.more);
                 steps.push(std::mem::replace(rest, placeholder()));
             }
         }
@@ -747,20 +771,21 @@ impl<'a> Processor<'a> {
         }
 
         let steps = result.steps_mut().expect("path");
-        let keep = joined.kept || steps[joined.checked..].iter().any(|s| s.attrs.keep_array);
+        let keep = joined.kept || steps[joined.checked..].iter().any(|s| s.attrs().keep_array);
         *joined = Joined {
             checked: steps.len(),
             kept: keep,
+            more: joined.more,
         };
         if let Some(first) = steps.first_mut()
             && matches!(first.kind, NodeKind::Array { .. })
         {
-            first.attrs.cons_array = true;
+            first.attrs_mut().cons_array = true;
         }
         if let Some(last) = steps.last_mut()
             && matches!(last.kind, NodeKind::Array { .. })
         {
-            last.attrs.cons_array = true;
+            last.attrs_mut().cons_array = true;
         }
         if keep
             && let NodeKind::Path {
@@ -779,14 +804,16 @@ impl<'a> Processor<'a> {
     fn first_step(lstep: Node, grouped: bool) -> Node {
         if grouped {
             let mut lstep = lstep;
-            lstep.attrs.keep_array = false;
             // As a block's, which takes it from an array constructor that starts its path.
-            lstep.attrs.cons_array = lstep
+            let cons_array = lstep
                 .steps_mut()
-                .is_some_and(|s| s.first().is_some_and(|f| f.attrs.cons_array));
+                .is_some_and(|s| s.first().is_some_and(|f| f.attrs().cons_array));
+            let attrs = lstep.attrs_mut();
+            attrs.keep_array = false;
+            attrs.cons_array = cons_array;
             let seeking = ancestry(&lstep);
             let mut path = Node::path(vec![lstep]);
-            path.attrs.seeking_parent = seeking;
+            path.seek(seeking);
             path
         } else {
             Node::path(vec![lstep])
@@ -804,7 +831,7 @@ impl<'a> Processor<'a> {
     ) -> Result<Node> {
         let mut result = self.process(&mut lhs)?;
         let in_path = matches!(result.kind, NodeKind::Path { .. });
-        let has_group = last_step(&mut result).attrs.group.is_some();
+        let has_group = last_step(&mut result).attrs().group.is_some();
         if has_group {
             let err = self.error("S0209", span, pos);
             return self.fail(err);
@@ -837,16 +864,17 @@ impl<'a> Processor<'a> {
                     self.slots[slot].level -= 1;
                 }
             }
-            step.attrs.seeking_parent.extend(seeking);
             let stage = Stage::Filter {
                 constant: is_constant(&predicate),
                 expr: predicate,
                 span: stage_span,
             };
+            let attrs = step.attrs_mut();
+            attrs.seeking_parent.extend(seeking);
             if in_path {
-                step.attrs.stages.push(stage);
+                attrs.stages.push(stage);
             } else {
-                step.attrs.predicate.push(stage);
+                attrs.predicate.push(stage);
             }
             step.span = step.span.to(span);
         }
@@ -869,7 +897,7 @@ impl<'a> Processor<'a> {
         let (has_predicates, is_sort) = {
             let step = last_step(&mut result);
             (
-                !step.attrs.stages.is_empty() || !step.attrs.predicate.is_empty(),
+                !step.attrs().stages.is_empty() || !step.attrs().predicate.is_empty(),
                 matches!(step.kind, NodeKind::Sort { .. }),
             )
         };
@@ -881,12 +909,12 @@ impl<'a> Processor<'a> {
             let err = self.error("S0216", span, pos);
             return self.fail(err);
         }
-        let step = last_step(&mut result);
+        let attrs = last_step(&mut result).attrs_mut();
         if keep {
-            step.attrs.keep_array = true;
+            attrs.keep_array = true;
         }
-        step.attrs.focus = Some(var);
-        step.attrs.tuple = true;
+        attrs.focus = Some(var);
+        attrs.tuple = true;
         result.span = result.span.to(span);
         Ok(result)
     }
@@ -897,21 +925,19 @@ impl<'a> Processor<'a> {
         let mut result = self.process(&mut lhs)?;
         let var = variable_name(&rhs);
         if !matches!(result.kind, NodeKind::Path { .. }) {
-            if !result.attrs.predicate.is_empty() {
-                result.attrs.stages = std::mem::take(&mut result.attrs.predicate);
-            }
+            predicates_to_stages(&mut result);
             result = Node::path(vec![result]);
         }
-        let step = last_step(&mut result);
-        if step.attrs.stages.is_empty() {
-            step.attrs.index = Some(var);
+        let attrs = last_step(&mut result).attrs_mut();
+        if attrs.stages.is_empty() {
+            attrs.index = Some(var);
         } else {
-            step.attrs.stages.push(Stage::Index {
+            attrs.stages.push(Stage::Index {
                 var,
                 span: Span::new(pos.saturating_sub(1), span.end),
             });
         }
-        step.attrs.tuple = true;
+        attrs.tuple = true;
         result.span = result.span.to(span);
         Ok(result)
     }
@@ -926,24 +952,28 @@ impl<'a> Processor<'a> {
             NodeKind::Name { .. } | NodeKind::Wildcard => {
                 self.slots[slot].level -= 1;
                 if self.slots[slot].level == 0 {
-                    if let Some(existing) = node.attrs.ancestor {
+                    if let Some(existing) = node.attrs().ancestor {
                         // Reuse the label of the ancestor already bound here.
                         let label = self.slots[existing].label.clone();
                         self.slots[slot].label = label;
                     }
-                    node.attrs.ancestor = Some(slot);
-                    node.attrs.tuple = true;
+                    let attrs = node.attrs_mut();
+                    attrs.ancestor = Some(slot);
+                    attrs.tuple = true;
                 }
             }
             NodeKind::Parent { .. } => self.slots[slot].level += 1,
             NodeKind::Block { exprs, .. } => {
                 if let Some(last) = exprs.last_mut() {
-                    node.attrs.tuple = true;
                     self.seek_parent(last, slot)?;
+                    node.attrs_mut().tuple = true;
                 }
             }
-            NodeKind::Path { steps, .. } => {
-                node.attrs.tuple = true;
+            NodeKind::Path { .. } => {
+                node.attrs_mut().tuple = true;
+                let NodeKind::Path { steps, .. } = &mut node.kind else {
+                    unreachable!("a path")
+                };
                 let mut index = steps.len() as isize - 1;
                 self.seek_parent(&mut steps[index as usize], slot)?;
                 index -= 1;
@@ -964,14 +994,15 @@ impl<'a> Processor<'a> {
 
     /// Resolves the parent operators sought by the last step of `path` against earlier steps.
     fn resolve_ancestry(&mut self, path: &mut Node) -> Result<()> {
-        let Node { kind, attrs, .. } = path;
-        let NodeKind::Path { steps, .. } = kind else {
+        let NodeKind::Path { steps, .. } = &mut path.kind else {
             return Ok(());
         };
         let Some(last) = steps.last() else {
             return Ok(());
         };
-        let mut slots = last.attrs.seeking_parent.clone();
+        // The slots no step binds, which the path seeks in turn.
+        let mut unbound = Vec::new();
+        let mut slots = last.attrs().seeking_parent.clone();
         if let NodeKind::Parent { slot, .. } = last.kind {
             slots.push(slot);
         }
@@ -979,21 +1010,24 @@ impl<'a> Processor<'a> {
             let mut index = steps.len() as isize - 2;
             while self.slots[slot].level > 0 {
                 if index < 0 {
-                    attrs.seeking_parent.push(slot);
+                    unbound.push(slot);
                     break;
                 }
                 let mut i = index as usize;
                 index -= 1;
                 // Multiple contiguous steps that bind the focus are skipped together.
                 while index >= 0
-                    && steps[i].attrs.focus.is_some()
-                    && steps[index as usize].attrs.focus.is_some()
+                    && steps[i].attrs().focus.is_some()
+                    && steps[index as usize].attrs().focus.is_some()
                 {
                     i = index as usize;
                     index -= 1;
                 }
                 self.seek_parent(&mut steps[i], slot)?;
             }
+        }
+        if !unbound.is_empty() {
+            path.attrs_mut().seeking_parent.extend(unbound);
         }
         Ok(())
     }
@@ -1006,6 +1040,8 @@ struct Joined {
     checked: usize,
     /// Whether one of them keeps singleton arrays (`[]`).
     kept: bool,
+    /// The joins to come after the one under way, each of a step or more.
+    more: usize,
 }
 
 /// The node of `kind`, seeking the parents in `seeking`. Out of line, as the other functions
@@ -1014,7 +1050,7 @@ struct Joined {
 #[inline(never)]
 fn node_seeking(kind: NodeKind, span: Span, pos: usize, seeking: Vec<SlotId>) -> Node {
     let mut node = Node::new(kind, span, pos);
-    node.attrs.seeking_parent = seeking;
+    node.seek(seeking);
     node
 }
 
@@ -1023,14 +1059,16 @@ fn node_seeking(kind: NodeKind, span: Span, pos: usize, seeking: Vec<SlotId>) ->
 #[inline(never)]
 fn block_node(exprs: Vec<Node>, seeking: Vec<SlotId>, span: Span, pos: usize) -> Node {
     let cons_array = exprs.iter().any(|part| {
-        part.attrs.cons_array
+        part.attrs().cons_array
             || match &part.kind {
-                NodeKind::Path { steps, .. } => steps.first().is_some_and(|s| s.attrs.cons_array),
+                NodeKind::Path { steps, .. } => steps.first().is_some_and(|s| s.attrs().cons_array),
                 _ => false,
             }
     });
     let mut node = node_seeking(NodeKind::Block { exprs, frame: true }, span, pos, seeking);
-    node.attrs.cons_array = cons_array;
+    if cons_array {
+        node.attrs_mut().cons_array = true;
+    }
     node
 }
 
@@ -1040,7 +1078,7 @@ fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos
         ":=" => {
             let seeking = ancestry(&rhs);
             let mut node = Node::new(NodeKind::Bind { lhs, rhs }, span, pos);
-            node.attrs.seeking_parent = seeking;
+            node.seek(seeking);
             node
         }
         "??" | "?:" => {
@@ -1052,13 +1090,15 @@ fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos
             let mut seeking = ancestry(&lhs);
             seeking.extend(ancestry(&rhs));
             let mut node = Node::new(NodeKind::Fallback { op, lhs, rhs }, span, pos);
-            node.attrs.seeking_parent = seeking;
+            node.seek(seeking);
             node
         }
         "~>" => {
-            let keep = lhs.attrs.keep_array || rhs.attrs.keep_array;
+            let keep = lhs.attrs().keep_array || rhs.attrs().keep_array;
             let mut node = Node::new(NodeKind::Apply { lhs, rhs }, span, pos);
-            node.attrs.keep_array = keep;
+            if keep {
+                node.attrs_mut().keep_array = true;
+            }
             node
         }
         _ => {
@@ -1066,7 +1106,7 @@ fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos
             let mut seeking = ancestry(&lhs);
             seeking.extend(ancestry(&rhs));
             let mut node = Node::new(NodeKind::Binary { op, lhs, rhs }, span, pos);
-            node.attrs.seeking_parent = seeking;
+            node.seek(seeking);
             node
         }
     }
@@ -1074,7 +1114,7 @@ fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos
 
 /// The ancestor slots that `value` passes up to its parent node (`pushAncestry`).
 fn ancestry(value: &Node) -> Vec<SlotId> {
-    let mut slots = value.attrs.seeking_parent.clone();
+    let mut slots = value.attrs().seeking_parent.clone();
     if let NodeKind::Parent { slot, .. } = value.kind {
         slots.push(slot);
     }
@@ -1093,14 +1133,14 @@ fn is_constant(node: &Node) -> bool {
 /// variables of `#` and `@` for each item: `filter` tests those items one by one unless the
 /// predicate reads no variable.
 pub(crate) fn constant_from(node: &Node, variables: bool) -> bool {
-    let attrs = &node.attrs;
+    let attrs = node.attrs();
     if !attrs.stages.is_empty() || !attrs.predicate.is_empty() || attrs.group.is_some() {
         return false;
     }
     match &node.kind {
         NodeKind::Number { .. } | NodeKind::String { .. } | NodeKind::Bool { .. } => true,
         NodeKind::Null => true,
-        NodeKind::Variable { name } => variables && !name.is_empty(),
+        NodeKind::Variable { name, .. } => variables && !name.is_empty(),
         NodeKind::Negate { expr } => crate::stack::grow(|| constant_from(expr, variables)),
         NodeKind::Binary { lhs, rhs, .. } => {
             crate::stack::grow(|| constant_from(lhs, variables) && constant_from(rhs, variables))
@@ -1109,6 +1149,15 @@ pub(crate) fn constant_from(node: &Node, variables: bool) -> bool {
             .iter()
             .all(|i| crate::stack::grow(|| constant_from(i, variables))),
         _ => false,
+    }
+}
+
+/// The predicates of an expression that becomes a path's step are the step's stages.
+fn predicates_to_stages(node: &mut Node) {
+    if let Some(attrs) = node.held_attrs_mut()
+        && !attrs.predicate.is_empty()
+    {
+        attrs.stages = std::mem::take(&mut attrs.predicate);
     }
 }
 
@@ -1141,7 +1190,8 @@ fn tail_call_optimize(expr: Node) -> Node {
 }
 
 fn tail_call_optimize_inner(mut expr: Node) -> Node {
-    if !expr.attrs.predicate.is_empty() || expr.attrs.group.is_some() || expr.attrs.keep_array {
+    let attrs = expr.attrs();
+    if !attrs.predicate.is_empty() || attrs.group.is_some() || attrs.keep_array {
         return expr;
     }
     match &mut expr.kind {
@@ -1197,7 +1247,7 @@ fn place_params(node: &mut Node, lambda: Option<(usize, &[String])>) {
                 crate::stack::grow(|| place_params(body, Some((address, params))));
             }
         }
-        NodeKind::Variable { name } => {
+        NodeKind::Variable { name, param } => {
             if let Some((address, params)) = lambda
                 && !name.is_empty()
             {
@@ -1207,7 +1257,7 @@ fn place_params(node: &mut Node, lambda: Option<(usize, &[String])>) {
                     None => Some(Param::NONE),
                 };
                 if let Some(index) = index {
-                    node.attrs.param = Param {
+                    *param = Param {
                         lambda: address,
                         index,
                     };

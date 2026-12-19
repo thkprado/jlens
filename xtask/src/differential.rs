@@ -357,7 +357,7 @@ fn concurrent(expr: &str) -> bool {
             NodeKind::Array { items } => items.len() > 1,
             // One pair makes several groups when the input is an array.
             NodeKind::Object { .. } => true,
-            _ => node.attrs.group.is_some(),
+            _ => node.attrs().group.is_some(),
         };
     });
     found
@@ -379,7 +379,11 @@ fn concurrent_binding(expr: &str) -> bool {
             NodeKind::Array { items } => shared_name(items.iter()),
             NodeKind::Object { pairs } => values(pairs),
             _ => false,
-        } || node.attrs.group.as_ref().is_some_and(|g| values(&g.pairs));
+        } || node
+            .attrs()
+            .group
+            .as_ref()
+            .is_some_and(|g| values(&g.pairs));
     });
     found
 }
@@ -394,7 +398,7 @@ fn shared_name<'a>(items: impl Iterator<Item = &'a Node>) -> bool {
             let mut found = false;
             if i != j {
                 other.walk(&mut |n: &Node| {
-                    found |= matches!(&n.kind, NodeKind::Variable { name } if bound.contains(&name.as_str()));
+                    found |= matches!(&n.kind, NodeKind::Variable { name, .. } if bound.contains(&name.as_str()));
                 });
             }
             found
@@ -410,7 +414,7 @@ fn bound_names<'a>(node: &'a Node, names: &mut Vec<&'a str>) {
             return node.for_each_attr_child(|c| bound_names(c, names));
         }
         NodeKind::Bind { lhs, .. } => {
-            if let NodeKind::Variable { name } = &lhs.kind {
+            if let NodeKind::Variable { name, .. } = &lhs.kind {
                 names.push(name);
             }
         }
@@ -466,14 +470,14 @@ fn sequence_first(expr: &str) -> bool {
     let mut found = false;
     compiled.ast().root.walk(&mut |node: &Node| {
         if let NodeKind::Path { steps, .. } = &node.kind
-            && steps.first().is_some_and(|s| s.attrs.cons_array)
+            && steps.first().is_some_and(|s| s.attrs().cons_array)
         {
             steps[0].walk(&mut |n: &Node| {
                 found |= match &n.kind {
                     NodeKind::Wildcard => true,
                     NodeKind::Function { procedure, args } => {
                         args.is_empty()
-                            && matches!(&procedure.kind, NodeKind::Variable { name } if name == "not")
+                            && matches!(&procedure.kind, NodeKind::Variable { name, .. } if name == "not")
                     }
                     _ => false,
                 }
@@ -505,12 +509,12 @@ fn dropped_quirk(expr: &str) -> bool {
         found |= match &node.kind {
             NodeKind::Path { steps, .. } => steps.iter().enumerate().any(|(ii, step)| {
                 matches!(step.kind, NodeKind::Sort { .. })
-                    && steps[..ii].iter().any(|s| s.attrs.tuple)
-                    && step.attrs.index.is_some()
+                    && steps[..ii].iter().any(|s| s.attrs().tuple)
+                    && step.attrs().index.is_some()
             }),
             NodeKind::Apply { lhs, rhs } => gives_regex(rhs) && !string_literal(lhs),
             NodeKind::Function { procedure, args } => match &procedure.kind {
-                NodeKind::Variable { name }
+                NodeKind::Variable { name, .. }
                     if name == "substringBefore" || name == "substringAfter" =>
                 {
                     !args.get(1).is_some_and(string_literal)
@@ -518,11 +522,11 @@ fn dropped_quirk(expr: &str) -> bool {
                 // The replacement, third or, with the input as the string, second: neither a
                 // string literal nor a lambda may be missing, which jsonata-js writes as
                 // "undefined" (or fails on, given a regex) and jlens as nothing.
-                NodeKind::Variable { name } if name == "replace" => args
+                NodeKind::Variable { name, .. } if name == "replace" => args
                     .get(2)
                     .or(args.get(1).filter(|_| args.len() == 2))
                     .is_some_and(|a| !string_literal(a) && !matches!(a.kind, NodeKind::Lambda(_))),
-                NodeKind::Variable { name } if name == "fromMillis" => {
+                NodeKind::Variable { name, .. } if name == "fromMillis" => {
                     args.get(1).is_some_and(|a| !string_literal(a))
                 }
                 _ => false,
@@ -542,7 +546,7 @@ fn dropped_quirk(expr: &str) -> bool {
 /// Whether `node` reads one of `names`, other than as the target of a binding.
 fn reads_any(node: &Node, names: &[&str]) -> bool {
     match &node.kind {
-        NodeKind::Variable { name } => names.contains(&name.as_str()),
+        NodeKind::Variable { name, .. } => names.contains(&name.as_str()),
         NodeKind::Bind { rhs, .. } => reads_any(rhs, names),
         _ => {
             let mut found = false;
@@ -556,9 +560,9 @@ fn reads_any(node: &Node, names: &[&str]) -> bool {
 /// which jsonata-js turns into the text "undefined" where a quirk above reads it.
 fn string_literal(node: &Node) -> bool {
     matches!(node.kind, NodeKind::String { .. })
-        && node.attrs.stages.is_empty()
-        && node.attrs.predicate.is_empty()
-        && node.attrs.group.is_none()
+        && node.attrs().stages.is_empty()
+        && node.attrs().predicate.is_empty()
+        && node.attrs().group.is_none()
 }
 
 /// Whether `node` is a regex literal, or a block that ends with one or an array constructor of

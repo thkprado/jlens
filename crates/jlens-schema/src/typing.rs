@@ -748,7 +748,7 @@ impl<'s> Walker<'s, '_> {
                 for (i, step) in steps.iter().enumerate() {
                     // A step that a parent operator (`%`) refers to binds the item it is
                     // evaluated against, under the operator's label. The item is always there.
-                    if let Some(label) = &step.attrs.ancestor_label {
+                    if let Some(label) = &step.attrs().ancestor_label {
                         let item = if i == 0 { cur.elements() } else { cur.clone() };
                         scope.push((label.clone(), item));
                     }
@@ -756,7 +756,7 @@ impl<'s> Walker<'s, '_> {
                     if i < last && res.partial {
                         unknown_before = unknown_before.or(Some(step.span));
                     }
-                    let cons = i == 0 && step.attrs.cons_array;
+                    let cons = i == 0 && step.attrs().cons_array;
                     // An array the step may give: a shape of one, or a value built as one, such
                     // as a variable bound to an array constructor (`$p.($)`).
                     let arrays = !cons && (res.has_arrays() || res.form != Form::Value);
@@ -801,15 +801,15 @@ impl<'s> Walker<'s, '_> {
                     // several where it is an array (`matrix[0][x > 0]`).
                     let mut over_several = res.may_hold_several();
                     let mut kept_several = None;
-                    let stages = &step.attrs.stages;
+                    let stages = &step.attrs().stages;
                     // The step's position and focus are bound before its filters, which read
                     // them; a filter after a focus (`items@$v[...]`) is evaluated against the
                     // context of the step, as jsonata-js evaluates it over the tuples.
-                    if let Some(index) = &step.attrs.index {
+                    if let Some(index) = &step.attrs().index {
                         (self.visit)(Event::Bind { name: index });
                         scope.push((index.clone(), Ty::scalar()));
                     }
-                    if let Some(focus) = &step.attrs.focus {
+                    if let Some(focus) = &step.attrs().focus {
                         (self.visit)(Event::Bind { name: focus });
                         scope.push((focus.clone(), elements.clone()));
                     }
@@ -830,7 +830,7 @@ impl<'s> Walker<'s, '_> {
                                 Some(kept) => held.read(kept),
                                 None => elements.clone(),
                             };
-                            let over = if step.attrs.focus.is_some() {
+                            let over = if step.attrs().focus.is_some() {
                                 &cur
                             } else {
                                 &reads
@@ -895,7 +895,7 @@ impl<'s> Walker<'s, '_> {
                     // A filter gives the items it keeps.
                     let res = kept.unwrap_or(res);
                     // Other steps are walked whole, group-by included.
-                    if let Some(group) = &step.attrs.group
+                    if let Some(group) = &step.attrs().group
                         && Self::is_simple_step(step)
                     {
                         for (k, v) in &group.pairs {
@@ -903,14 +903,14 @@ impl<'s> Walker<'s, '_> {
                             self.walk(v, &elements, scope);
                         }
                     }
-                    if step.attrs.focus.is_some() {
+                    if step.attrs().focus.is_some() {
                         bound = true;
                     } else {
                         cur = elements;
                     }
                     result = res;
                 }
-                if let Some(group) = &node.attrs.group {
+                if let Some(group) = &node.attrs().group {
                     let elements = result.elements();
                     for (k, v) in &group.pairs {
                         self.walk(k, &elements, scope);
@@ -932,9 +932,9 @@ impl<'s> Walker<'s, '_> {
                 // A tuple stream (`@$v`, `#$i`) gives what its steps are evaluated against,
                 // which is not told here.
                 let tuples = steps.iter().any(|s| {
-                    s.attrs.focus.is_some()
-                        || s.attrs.index.is_some()
-                        || s.attrs
+                    s.attrs().focus.is_some()
+                        || s.attrs().index.is_some()
+                        || s.attrs()
                             .stages
                             .iter()
                             .any(|t| matches!(t, Stage::Index { .. }))
@@ -945,7 +945,7 @@ impl<'s> Walker<'s, '_> {
             NodeKind::Name { .. } | NodeKind::Wildcard | NodeKind::Descendant => {
                 self.step(node, ctx, scope)
             }
-            NodeKind::Variable { name } => {
+            NodeKind::Variable { name, .. } => {
                 let ty = match name.as_str() {
                     "" => ctx.clone(),
                     "$" => self.root.clone(),
@@ -1088,7 +1088,7 @@ impl<'s> Walker<'s, '_> {
             }
             NodeKind::Bind { lhs, rhs } => {
                 let ty = self.walk(rhs, ctx, scope);
-                if let NodeKind::Variable { name } = &lhs.kind {
+                if let NodeKind::Variable { name, .. } = &lhs.kind {
                     (self.visit)(Event::Bind { name });
                     scope.push((name.clone(), ty.clone()));
                 }
@@ -1099,7 +1099,7 @@ impl<'s> Walker<'s, '_> {
             }
             NodeKind::Partial { procedure, args } => {
                 self.walk(procedure, ctx, scope);
-                if let NodeKind::Variable { name } = &procedure.kind {
+                if let NodeKind::Variable { name, .. } = &procedure.kind {
                     (self.visit)(Event::Call {
                         node: procedure,
                         name,
@@ -1124,7 +1124,7 @@ impl<'s> Walker<'s, '_> {
                         scope,
                     ),
                     // `x ~> $f` is the call `$f(x)`.
-                    NodeKind::Variable { .. } if rhs.attrs.predicate.is_empty() => {
+                    NodeKind::Variable { .. } if rhs.attrs().predicate.is_empty() => {
                         self.call(rhs.span, rhs, &[], Some((lhs.span, value)), ctx, scope)
                     }
                     _ => {
@@ -1177,7 +1177,7 @@ impl<'s> Walker<'s, '_> {
         let mut held = Held::Value;
         // What a group-by reads of the value: its items, or what the last filter held.
         let mut next = Held::Value;
-        let stages = &node.attrs.predicate;
+        let stages = &node.attrs().predicate;
         for (ss, stage) in stages.iter().enumerate() {
             if let Stage::Filter {
                 expr,
@@ -1222,11 +1222,11 @@ impl<'s> Walker<'s, '_> {
         // `[]` keeps what a filter gives an array, of one item too, as in a path: `1[][0]` is
         // `[1]`, and an index that selects an array gives that array (0.35 #9). Without a
         // filter, the value is kept as it is unless it is a sequence, which it may not be.
-        if node.attrs.keep_array && stages.iter().any(|s| matches!(s, Stage::Filter { .. })) {
+        if node.attrs().keep_array && stages.iter().any(|s| matches!(s, Stage::Filter { .. })) {
             let undefined = ty.undefined;
             ty = ty.items().into_array(false).or_undefined(undefined);
         }
-        if let Some(group) = &node.attrs.group {
+        if let Some(group) = &node.attrs().group {
             for (k, v) in &group.pairs {
                 self.walk(k, &elements, scope);
                 self.walk(v, &elements, scope);
@@ -1277,13 +1277,13 @@ impl<'s> Walker<'s, '_> {
         }
     }
 
-    /// What the filters of `step` (`step.attrs.stages`) and the step after it read of `res`, the
+    /// What the filters of `step` (`step.attrs().stages`) and the step after it read of `res`, the
     /// step's result: its items, one level down. A filter that the step applies to its own value
     /// (`$v[...]`, a block's) keeps a sequence that the evaluation gives as its one value where
     /// it holds one: the step after reads the values a test kept, or the items of the one kept
     /// (`$v[$count($) > 1].$`); after a number, the items of the item it took.
     fn read_after(step: &Node, res: &Ty<'s>) -> Ty<'s> {
-        let last = step.attrs.predicate.iter().rev().find_map(|s| match s {
+        let last = step.attrs().predicate.iter().rev().find_map(|s| match s {
             Stage::Filter { expr, .. } => Some(expr),
             _ => None,
         });
@@ -1315,8 +1315,8 @@ impl<'s> Walker<'s, '_> {
                 if value >= 0.0
                     && value.fract() == 0.0
                     && value < 1e9
-                    && expr.attrs.predicate.is_empty()
-                    && expr.attrs.group.is_none() =>
+                    && expr.attrs().predicate.is_empty()
+                    && expr.attrs().group.is_none() =>
             {
                 Some(value as usize)
             }
@@ -1356,7 +1356,7 @@ impl<'s> Walker<'s, '_> {
     ) -> Ty<'s> {
         self.walk(procedure, ctx, scope);
         let name = match &procedure.kind {
-            NodeKind::Variable { name } => Some(name.as_str()),
+            NodeKind::Variable { name, .. } => Some(name.as_str()),
             _ => None,
         };
         let mut typed: Vec<(Span, Ty<'s>)> = applied.into_iter().collect();
