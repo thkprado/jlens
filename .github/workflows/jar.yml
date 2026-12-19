@@ -117,6 +117,11 @@ jobs:
           distribution: temurin
           java-version: "25"
           cache: maven
+          # CI's Java jobs share this cache's key (the runner and pom.xml) and save it: they run
+          # `verify`, which downloads everything. This job skips the tests, so a cache saved
+          # here has no Surefire provider, is never saved again while pom.xml stays, and each
+          # test run downloads the provider from Maven Central, which answers 429 at times.
+          cache-read-only: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: java-native-*
@@ -169,6 +174,9 @@ jobs:
           distribution: temurin
           java-version: "25"
           cache: maven
+          # On the runners of CI's Java jobs, they save the cache (see the JAR job): this job
+          # downloads no plugin of `package`. On the others, this job is the only one to save.
+          cache-read-only: ${{ matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest' }}
       # The Alpine container gets the runner's ~/.m2, kept between runs: without it, each run
       # downloads Maven and the plugins, and Maven Central answers 429 to a busy runner.
       - if: ${{ matrix.alpine }}
