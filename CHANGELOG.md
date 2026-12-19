@@ -259,6 +259,16 @@ All notable changes are recorded here. The format follows
   and `NodeKind::Variable` has a second field, which the evaluator reads: see the migration
   notes below. The tree's JSON is unchanged.
 
+- Java: threads that evaluate thousands of expressions in turn no longer meet at a lock
+  (0.40 #45). Each thread of the native library remembered the last 8 expressions, bindings and
+  options it had found, so a thread that went through more expressions than that looked each
+  one up again in the table all threads share, under its lock, and wrote the expression's
+  shared count. A thread now remembers every one it has used, until it is closed: about 60
+  bytes for each, in each thread. On Apple M1, 2,000 rules evaluated in turn against a
+  `Document` by 8 threads make 2.45 million evaluations a second, where they made 1.81 (+35%),
+  and 11% more by 4 threads; one thread, and threads that evaluate one expression many times
+  in a row, do as before.
+
 - On Linux and macOS, the native memory the Java and Python packages count grows in steps of
   64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB
   (0.40 #21): their allocator, mimalloc, which commits a region (an arena) whole there, is built

@@ -810,3 +810,88 @@ Left as candidates: a name's text in a block of its own (22 of the rule's 60 blo
 two offsets as 32 bits and its annotation with its attributes (16 bytes of the 104), and the
 nodes of a tree in one block. Logs: `~/workspaces/logs/040-44` on the M1 (its first pass, of
 `a8b7b64`, under `first/`).
+
+## #45: the expressions a thread of the C API remembers
+
+A thread of the C API kept the last 8 expressions, bindings and options it had found by handle
+(0.26 #10), so that threads evaluating the same expression wrote nothing they shared. A thread
+that evaluates thousands of expressions in turn found each one again in the table, under its
+lock, cloned the `Arc` (the count every thread shares), allocated the cache's entry and
+dropped the oldest. #45 measured it first, then changed it: a thread's cache holds every live
+object it found, in a hash table by handle.
+
+**The harness.** `cargo xtask java-compare rules` prints a second table: the two orders'
+evaluations per second on 1, 2, 4 and all hardware threads, each thread over all 2,000 rules
+from a rule of its own (251 apart), the compiled rules and the document shared.
+
+**On the M1** (macOS 27.2.1, idle, thermal pressure nominal; `cargo xtask java-compare ab` of
+the JAR of `8698f37` and the JAR with the change, five rounds, `rules --engines jlens`), the
+final code:
+
+| 2,000 rules against a `Document` | Before | After | |
+|---|---:|---:|---:|
+| In a row, µs | 1.579 | 1.629 | +3.2% |
+| In turn, µs | 1.799 | 1.843 | +2.5% |
+| In a row, 1 thread, evaluations a second | 610,040 | 594,395 | −2.6% |
+| In a row, 2 threads | 1,172,786 | 1,149,944 | −1.9% |
+| In a row, 4 threads | 2,245,882 | 2,179,638 | −2.9% |
+| In a row, 8 threads | 2,862,806 | 2,802,246 | −2.1% |
+| In turn, 1 thread | 534,214 | 523,155 | −2.1% |
+| In turn, 2 threads | 1,001,789 | 1,006,107 | +0.4% |
+| In turn, 4 threads | 1,642,238 | 1,824,433 | +11.1% |
+| In turn, 8 threads | 1,813,288 | 2,454,199 | +35.3% |
+
+With one thread the table was not what the order costs through Java: the 0.16 µs that the
+package adds in turn (#44) are elsewhere, not told apart (the Java objects of 2,000
+expressions, read cold as their trees are). With several threads it was: in turn, 8 threads
+made 63% of what they made in a row, and now make 88%.
+
+**Three builds, and placement.** The plain build of the final code reads 2 to 3% slower than
+the base wherever one thread runs, in a row too, where a rule is found once in 1,000
+evaluations: its placement, not its work. The two builds before it, timed the same way, did
+not: the hash table alone (in a row −1.0%, in turn −0.5%; 8 threads in turn +37.3%, 4 threads
++10.9%, 2 threads +3.8%) and with the object found last kept in front of it (−0.3%, −1.0%;
++37.5%, +15.4%, +2.7%). Both JARs built aligned (`-align-all-functions=6
+-align-all-nofallthru-blocks=5`) agree with those: in a row 1.626 → 1.607 µs (−1.2%), in turn
+1.849 → 1.836 (−0.7%); in turn on 2 threads +3.2%, on 4 +11.3%, on 8 +36.5% (1,799,347 →
+2,456,878); in a row on threads +0.5 to +1.0%.
+
+**Instructions an evaluation** (callgrind in WSL, x86_64, a probe over the C API's exports:
+`customer.name` against a document into the scratch buffer, 200,000 evaluations minus none):
+
+| Build | No options | With options |
+|---|---:|---:|
+| `8698f37` | 2,598 | 2,675 |
+| The hash table alone | 2,638 | 2,733 |
+| The object found last in front | 2,586 | 2,657 |
+| The removals' check out of the look-up (final) | 2,560 | 2,612 |
+
+The hash table alone added about 20 instructions a look-up (two an evaluation, three with
+options), which the first timing showed on the shortest case (`path` against a document 0.208
+→ 0.213 µs). An evaluation finds the same options and scratch buffer each time, so the object
+found last, kept in front, is found by one compare; and the drop of removed objects, grown with
+the list of the last removals, was no longer inlined into each look-up, which runs only its
+one atomic load now. The final code runs 38 instructions fewer than the base, 63 with options.
+
+**The other cases** (`java-compare ab … cases --engines jlens`, five rounds). Plain, final
+code: none marked, −1.5% (`distinct items`) to +4.4% (`regex` against a document, 42 µs that
+no look-up reaches), most between +1 and +2.5%, `path` 0.207 → 0.210 µs (+1.5%, spreads 3.8%
+and 3.4%): the placement above. Built aligned: −0.8% to +1.4%, `regex` +1.1%, `path` 0.211 →
+0.213 µs (+1.1%), and `index into 10,000 items` 0.389 → 0.368 µs with spreads of 7.7% and
+18.5%. The hash table alone, plain: −2.0% to +0.8% but `path` (+2.4%); one expression on JSON
+text on 1 to 8 threads and on 1,000 virtual threads, −1.7% to +0.2%, in the spread.
+
+**On the Ryzen** (Windows 11, in use, as an indication; the same command, three rounds): in a
+row 3.44 → 3.40 µs, in turn 5.05 → 5.03; in turn on 2 threads +5.3%, on 4 +3.0%, on 8 +2.1%,
+on 16 +7.1% (1,616,448 → 1,730,559 evaluations a second); in a row on threads −1.7% to +0.7%.
+The lock costs less there, where an evaluation in turn takes 5 µs.
+
+**What a thread keeps**: an entry of the hash table and a counted pointer for each object,
+about 60 bytes (57 measured over 200,000 expressions with the allocator's count), until the
+object is freed. A table remembers its last 32 removals, so that a thread that missed fewer
+drops those handles and does not check each object it holds whenever any is freed; a cache
+that lost three quarters of its objects gives the room back.
+
+Logs: `~/workspaces/logs/040-45` on the M1 (`ab-*` the hash table alone, `ab2-*` with the
+object found last, `ab3-*` the final code, `ab4-*` built aligned; scripts
+`~/workspaces/logs/m040-45{,b,c,d}.sh`).

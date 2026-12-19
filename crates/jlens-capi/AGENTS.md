@@ -5,7 +5,10 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
 
 ## Map
 
-- Buffers, expressions, options, documents and bindings are known by handle.
+- Buffers, expressions, options, documents and bindings are known by handle. A thread finds
+  again every expression, bindings, options and scratch buffer it used without their table's
+  lock, in a cache of its own with no cap (`src/handles.rs`, 0.26 #10, 0.40 #45);
+  `handles::locks()` counts the locks a thread took, for the tests.
 - The host's own values are read through a reader it calls back (`src/source.rs`); host
   functions are called back too (`src/host.rs`).
 - An evaluation against a document, or with no input, takes documents as variables in a list

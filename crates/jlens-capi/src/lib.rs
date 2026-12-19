@@ -13,7 +13,8 @@
 //! The tables of handles are global, since a virtual thread can move to another carrier thread
 //! between two calls, and they are locked only to add or remove an entry, or to find one the
 //! first time: each thread finds again the expression, document, options, bindings and scratch
-//! buffer its evaluations use without the lock, in a cache of its own ([`handles`]).
+//! buffer its evaluations use without the lock, in a cache of its own ([`handles`]), which
+//! holds every live one the thread found, however many (0.40 #45).
 //!
 //! # Replies
 //!

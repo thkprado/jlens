@@ -1,9 +1,11 @@
 //! Tables of handles: the objects the host knows only by a `u64`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::LocalKey;
 
 /// A table of objects known by handle. Its lock is held only to add or remove an entry, or to
@@ -13,7 +15,8 @@ use std::thread::LocalKey;
 /// A thread finds the objects it uses again without the lock ([`Table::cached`]): each entry's
 /// live handle is also kept where any thread reads it with one atomic load, and the thread keeps
 /// the object in a cache of its own, so that threads evaluating the same expression against the
-/// same document write nothing they share (roadmap 0.26 #10).
+/// same document write nothing they share (roadmap 0.26 #10), however many expressions each
+/// evaluates in turn (0.40 #45).
 pub struct Table<T> {
     slots: Mutex<Slots<T>>,
     /// The handle of the object in each entry, 0 when it is empty, in chunks that double in
@@ -22,12 +25,29 @@ pub struct Table<T> {
     /// The number of objects removed so far, which tells a thread's cache when to drop the
     /// objects it holds that were removed.
     removed: AtomicU64,
+    /// The handles last removed: removal `n`, counted from 0, writes entry `n % RECENT` before
+    /// `removed` counts it, under the lock. A cache that missed fewer than [`RECENT`] removals
+    /// drops those handles instead of checking every object it holds.
+    recent: [AtomicU64; RECENT],
 }
 
 /// The entries of the first chunk of `live`; chunk `k` holds `FIRST << k`.
 const FIRST: usize = 32;
 /// Enough chunks for `u32::MAX` entries.
 const CHUNKS: usize = 28;
+/// The removals a table remembers, a power of two.
+const RECENT: usize = 32;
+
+thread_local! {
+    /// The times this thread took the lock of a table.
+    static LOCKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The times this thread took the lock of a table of handles, of any, for the tests: an
+/// evaluation that finds again what it found before takes none.
+pub fn locks() -> u64 {
+    LOCKS.get()
+}
 
 struct Slots<T> {
     entries: Vec<Entry<T>>,
@@ -43,11 +63,51 @@ struct Entry<T> {
 }
 
 /// The objects of a table that a thread found, which it finds again without the table's lock:
-/// a `thread_local!` for each table that is used that way ([`Table::cached`]).
+/// a `thread_local!` for each table that is used that way ([`Table::cached`]). It holds every
+/// object its thread found that is still live, by handle: about 60 bytes each.
 pub struct Cache<T> {
     /// `Table::removed` as this cache last saw it.
     removed: u64,
-    entries: Vec<(u64, Found<T>)>,
+    /// The object found last, one of `entries`: a thread that uses one object again and again,
+    /// its scratch buffer or its options, finds it without hashing.
+    last: Option<(u64, Found<T>)>,
+    entries: HashMap<u64, Found<T>, ByHandle>,
+}
+
+/// Hashes a handle, the only key of a [`Cache`], by one multiplication: the handles of a table
+/// differ in their low bits, an entry's index, which an odd factor spreads over the hash's low
+/// bits without two of them meeting, and over its high bits.
+#[derive(Clone, Copy, Default)]
+struct ByHandle;
+
+struct HandleHasher(u64);
+
+/// 2^64 over the golden ratio, odd.
+const FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+
+impl BuildHasher for ByHandle {
+    type Hasher = HandleHasher;
+
+    fn build_hasher(&self) -> HandleHasher {
+        HandleHasher(0)
+    }
+}
+
+impl Hasher for HandleHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    /// Not what a `u64` key calls.
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(FACTOR);
+        }
+    }
+
+    fn write_u64(&mut self, handle: u64) {
+        self.0 = handle.wrapping_mul(FACTOR);
+    }
 }
 
 /// An object found by [`Table::cached`], shared with its thread's cache: cloning it writes
@@ -70,16 +130,17 @@ impl<T> std::ops::Deref for Found<T> {
     }
 }
 
-/// The objects a [`Cache`] holds: the ones an evaluation finds are few (an expression, a
-/// document, options, bindings, a scratch buffer).
-const CACHED: usize = 8;
+/// The capacity past which a [`Cache`] that lost three quarters of its objects gives the room
+/// back.
+const SHRINK: usize = 64;
 
 impl<T> Cache<T> {
     /// An empty cache.
     pub const fn new() -> Self {
         Cache {
             removed: 0,
-            entries: Vec::new(),
+            last: None,
+            entries: HashMap::with_hasher(ByHandle),
         }
     }
 }
@@ -100,14 +161,21 @@ impl<T> Table<T> {
             }),
             live: [const { OnceLock::new() }; CHUNKS],
             removed: AtomicU64::new(0),
+            recent: [const { AtomicU64::new(0) }; RECENT],
         }
+    }
+
+    /// Takes the table's lock, counted for [`locks`].
+    fn lock(&self) -> MutexGuard<'_, Slots<T>> {
+        LOCKS.set(LOCKS.get() + 1);
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Adds `value` and returns its handle, or `None` when the table is full (`u32::MAX - 1`
     /// live objects).
     pub fn insert(&self, value: T) -> Option<u64> {
         let value = Some(Arc::new(value));
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self.lock();
         let index = match slots.free.pop() {
             Some(index) => index,
             None => {
@@ -134,7 +202,7 @@ impl<T> Table<T> {
     /// The object of `handle`, if it is live.
     pub fn get(&self, handle: u64) -> Option<Arc<T>> {
         let (generation, index) = parts(handle)?;
-        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = self.lock();
         let entry = slots.entries.get(index as usize)?;
         match entry.generation == generation {
             true => entry.value.clone(),
@@ -143,9 +211,9 @@ impl<T> Table<T> {
     }
 
     /// The object of `handle`, if it is live, as [`Table::get`] finds it, but kept in this
-    /// thread's `cache` and found there again without the table's lock. A removed object stays
-    /// in the cache until the thread's next look-up in this table, and an evaluation that holds
-    /// it keeps it until it returns.
+    /// thread's `cache` and found there again without the table's lock, whatever the number of
+    /// objects the thread uses. A removed object stays in the cache until the thread's next
+    /// look-up in this table, and an evaluation that holds it keeps it until it returns.
     pub fn cached(
         &self,
         cache: &'static LocalKey<RefCell<Cache<T>>>,
@@ -158,14 +226,19 @@ impl<T> Table<T> {
             if !live {
                 return None;
             }
-            if let Some((_, value)) = cache.entries.iter().find(|&&(kept, _)| kept == handle) {
-                return Some(value.clone());
+            match &cache.last {
+                Some((last, value)) if *last == handle => return Some(value.clone()),
+                _ => {}
             }
-            let value = Found(Rc::new(self.get(handle)?));
-            if cache.entries.len() == CACHED {
-                cache.entries.remove(0);
-            }
-            cache.entries.push((handle, value.clone()));
+            let value = match cache.entries.get(&handle) {
+                Some(value) => value.clone(),
+                None => {
+                    let value = Found(Rc::new(self.get(handle)?));
+                    cache.entries.insert(handle, value.clone());
+                    value
+                }
+            };
+            cache.last = Some((handle, value.clone()));
             Some(value)
         })
     }
@@ -184,11 +257,56 @@ impl<T> Table<T> {
         cache.with_borrow(|cache| cache.entries.len())
     }
 
+    /// Drops from `cache` the objects removed since it last looked: one atomic load when none
+    /// was, which is all that each look-up runs of it.
+    #[inline]
     fn prune_in(&self, cache: &mut Cache<T>) {
         let removed = self.removed.load(Ordering::Acquire);
         if cache.removed != removed {
-            cache.removed = removed;
-            cache.entries.retain(|&(kept, _)| self.is_live(kept));
+            self.prune_missed(cache, removed);
+        }
+    }
+
+    /// Drops from `cache` the objects removed up to removal `removed`: the handles of the last
+    /// removals when it missed few, so that a thread holding thousands of objects does not
+    /// check each one whenever any is removed.
+    #[inline(never)]
+    fn prune_missed(&self, cache: &mut Cache<T>, removed: u64) {
+        let seen = std::mem::replace(&mut cache.removed, removed);
+        if cache.entries.is_empty() {
+            return;
+        }
+        let missed = removed.wrapping_sub(seen);
+        if missed < RECENT as u64 {
+            let mut handles = [0; RECENT];
+            for (n, handle) in (0..missed).zip(&mut handles) {
+                let removal = seen.wrapping_add(n) as usize;
+                *handle = self.recent[removal % RECENT].load(Ordering::Acquire);
+            }
+            // Removal `seen + RECENT`, the first to write over one of these, starts after
+            // `removed` counts the one before it: none was written over if it has not yet.
+            if self.removed.load(Ordering::Acquire).wrapping_sub(seen) < RECENT as u64 {
+                for handle in &handles[..missed as usize] {
+                    cache.entries.remove(handle);
+                }
+                return self.settle(cache);
+            }
+        }
+        cache.entries.retain(|&kept, _| self.is_live(kept));
+        self.settle(cache);
+    }
+
+    /// After objects were dropped from `cache`: forgets the one found last if it was one of
+    /// them, as only an object that is no longer live is dropped, and gives back the room of
+    /// a cache that lost most of its objects.
+    fn settle(&self, cache: &mut Cache<T>) {
+        if let Some((last, _)) = &cache.last
+            && !self.is_live(*last)
+        {
+            cache.last = None;
+        }
+        if cache.entries.capacity() > SHRINK && cache.entries.len() < cache.entries.capacity() / 4 {
+            cache.entries.shrink_to(cache.entries.len() * 2);
         }
     }
 
@@ -196,7 +314,7 @@ impl<T> Table<T> {
     /// from then on, even after the entry holds another object.
     pub fn remove(&self, handle: u64) -> Option<Arc<T>> {
         let (generation, index) = parts(handle)?;
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self.lock();
         let entry = slots.entries.get_mut(index as usize)?;
         if entry.generation != generation {
             return None;
@@ -207,7 +325,11 @@ impl<T> Table<T> {
         if let Some(live) = self.live_entry(index, false) {
             live.store(0, Ordering::Release);
         }
-        self.removed.fetch_add(1, Ordering::Release);
+        // Under the lock, so that one removal at a time writes its entry and then counts.
+        let removal = self.removed.load(Ordering::Relaxed);
+        self.recent[removal as usize % RECENT].store(handle, Ordering::Release);
+        self.removed
+            .store(removal.wrapping_add(1), Ordering::Release);
         Some(value)
     }
 
@@ -316,7 +438,12 @@ mod tests {
             assert_eq!(TABLE.cached(&CACHE, handle).as_deref().copied(), Some("x"));
             assert_eq!(TABLE.cached(&CACHE, handle).as_deref().copied(), Some("x"));
         }
-        assert!(CACHE.with_borrow(|cache| cache.entries.len()) <= CACHED);
+        assert_eq!(CACHE.with_borrow(|cache| cache.entries.len()), 100);
+        let before = locks();
+        for &handle in &handles {
+            assert_eq!(TABLE.cached(&CACHE, handle).as_deref().copied(), Some("x"));
+        }
+        assert_eq!(locks(), before, "found again without the lock");
         let kept = *handles.last().unwrap();
         let held = TABLE.cached(&CACHE, kept).unwrap();
         std::thread::spawn(move || TABLE.remove(kept).unwrap())
@@ -324,7 +451,12 @@ mod tests {
             .unwrap();
         assert!(TABLE.cached(&CACHE, kept).is_none());
         assert_eq!(*held, "x", "an object in use stays until dropped");
-        assert!(CACHE.with_borrow(|cache| cache.entries.iter().all(|&(h, _)| h != kept)));
+        assert!(
+            CACHE.with_borrow(|cache| cache.last.is_none()),
+            "found last, and removed"
+        );
+        assert!(CACHE.with_borrow(|cache| !cache.entries.contains_key(&kept)));
+        assert_eq!(CACHE.with_borrow(|cache| cache.entries.len()), 99);
         let reused = TABLE.insert("y").unwrap();
         assert_eq!(reused as u32, kept as u32, "the entry is reused");
         assert!(TABLE.cached(&CACHE, kept).is_none());
@@ -336,6 +468,67 @@ mod tests {
         );
         for handle in handles.into_iter().filter(|&h| h != kept).chain([reused]) {
             TABLE.remove(handle).unwrap();
+        }
+        // More removals than the table remembers: every object is checked.
+        assert_eq!(CACHE.with_borrow(|cache| cache.entries.len()), 100);
+        assert!(TABLE.cached(&CACHE, reused).is_none());
+        assert_eq!(CACHE.with_borrow(|cache| cache.entries.len()), 0);
+        assert!(CACHE.with_borrow(|cache| cache.entries.capacity()) <= SHRINK);
+    }
+
+    static FEW: Table<u32> = Table::new();
+    thread_local! {
+        static FOUND_FEW: RefCell<Cache<u32>> = const { RefCell::new(Cache::new()) };
+    }
+
+    #[test]
+    fn a_cache_drops_the_few_objects_removed_since_it_looked_and_no_other() {
+        let handles: Vec<u64> = (0..1_000).map(|n| FEW.insert(n).unwrap()).collect();
+        for &handle in &handles {
+            FEW.cached(&FOUND_FEW, handle).unwrap();
+        }
+        // Each number of removals between two looks, below and above what the table
+        // remembers, on another thread; then the same handles' entries used again.
+        let mut live = handles.clone();
+        for missed in [1, 2, RECENT - 1, RECENT, RECENT + 1, 3 * RECENT, 5] {
+            let gone: Vec<u64> = live.drain(..missed).collect();
+            let removed = gone.clone();
+            std::thread::spawn(move || removed.iter().for_each(|&h| drop(FEW.remove(h).unwrap())))
+                .join()
+                .unwrap();
+            FEW.sweep(&FOUND_FEW);
+            assert_eq!(Table::cached_count(&FOUND_FEW), live.len(), "{missed}");
+            for &handle in &gone {
+                assert!(FEW.cached(&FOUND_FEW, handle).is_none(), "{missed}");
+            }
+            let before = locks();
+            for &handle in &live {
+                assert!(FEW.cached(&FOUND_FEW, handle).is_some(), "{missed}");
+            }
+            assert_eq!(locks(), before, "{missed}");
+            for n in 0..missed {
+                let again = FEW.insert(n as u32).unwrap();
+                assert_eq!(*FEW.cached(&FOUND_FEW, again).unwrap(), n as u32);
+                live.push(again);
+            }
+        }
+        for handle in live {
+            FEW.remove(handle).unwrap();
+        }
+        FEW.sweep(&FOUND_FEW);
+        assert_eq!(Table::cached_count(&FOUND_FEW), 0);
+    }
+
+    #[test]
+    fn handles_spread_over_a_cache() {
+        // Sequential indices, in any generation, meet in no low bits of their hashes.
+        for generation in [0, 7] {
+            let mut low: Vec<u64> = (0..4_096)
+                .map(|index| ByHandle.hash_one(handle(generation, index)) & 4_095)
+                .collect();
+            low.sort_unstable();
+            low.dedup();
+            assert_eq!(low.len(), 4_096);
         }
     }
 }

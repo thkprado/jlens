@@ -407,6 +407,10 @@ An evaluation runs on the calling thread, the carrier thread for a virtual threa
 evaluations of one expression on several threads proceed in parallel. A virtual thread stays on
 its carrier during an evaluation, as during any native call.
 
+Each operating system thread remembers the expressions, bindings and options it has used, so
+that threads evaluating thousands of expressions in turn wait for no lock: about 60 bytes for
+each one, until it is closed.
+
 A `Document` used by several threads is converted once more on each operating system thread,
 the first time that thread evaluates against it, and a thread keeps its conversion until the
 document is closed. After that, each thread drops its conversion at its next call into jlens: a

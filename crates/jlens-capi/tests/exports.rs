@@ -1103,6 +1103,81 @@ fn the_thread_that_frees_an_expression_bindings_or_options_drops_them_at_once() 
     assert_eq!(worker.join().unwrap(), ([1, 1, 1], [0, 0, 0]));
 }
 
+#[test]
+fn a_thread_finds_again_every_expression_it_uses_without_a_lock() {
+    // A thread kept the last 8 it found: rules evaluated in turn took the expressions' lock at
+    // each evaluation and wrote each one's shared count (0.40 #45).
+    const RULES: usize = 2_000;
+    const WORKERS: usize = 4;
+    let expressions: Vec<u64> = (0..RULES).map(|n| compile(&format!("n + {n}"))).collect();
+    let doc = document(r#"{"n": 1}"#, None);
+    let bindings = handle(with_buffer("[]", |functions| {
+        jlens_bindings_new(functions, 0, None, 0)
+    }));
+    let options = options(r#"{"maxDepth": 10}"#);
+    let freed = std::sync::Barrier::new(WORKERS + 1);
+    let (live, gone) = expressions.split_at(RULES / 2);
+    // Every rule in turn, from the scratch buffer: the locks taken, and the replies' texts.
+    let pass = |rules: &[u64], scratch: u64| {
+        let before = jlens_capi::handles::locks();
+        let replies: Vec<String> = rules
+            .iter()
+            .map(|&rule| {
+                let replied = jlens_evaluate_document(rule, doc, bindings, options, 0, scratch);
+                assert_eq!(replied as u32, 0, "a length, not a handle");
+                buffers::with_cached(scratch, |bytes| {
+                    String::from_utf8(bytes[1..(replied >> 32) as usize].to_vec()).unwrap()
+                })
+                .unwrap()
+            })
+            .collect();
+        (jlens_capi::handles::locks() - before, replies)
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let scratch = jlens_buffer_new(256);
+                    let (first, replies) = pass(&expressions, scratch);
+                    assert!(first >= RULES as u64, "{first} locks to find them");
+                    assert_eq!(replies[0], "1");
+                    assert_eq!(replies[RULES - 1], RULES.to_string());
+                    let (again, replies_again) = pass(&expressions, scratch);
+                    assert_eq!(again, 0, "found again without a lock");
+                    assert_eq!(replies_again, replies);
+                    assert_eq!(jlens_capi::api::found(), [RULES, 1, 1]);
+                    freed.wait();
+                    freed.wait();
+                    // The freed ones are dropped at the thread's next call, whatever it is.
+                    assert_eq!(jlens_capi::api::found()[0], RULES);
+                    assert_eq!(jlens_buffer_len(scratch), 256);
+                    assert_eq!(jlens_capi::api::found()[0], RULES / 2);
+                    let (after, replies_after) = pass(live, scratch);
+                    assert_eq!(after, 0, "the live ones stay found");
+                    assert_eq!(replies_after, replies[..RULES / 2]);
+                    let unknown = reply(jlens_evaluate_document(gone[0], doc, 0, 0, 0, 0));
+                    assert_eq!(code(&unknown), "U2002");
+                    assert_eq!(jlens_buffer_free(scratch), 1);
+                })
+            })
+            .collect();
+        freed.wait();
+        for &expression in gone {
+            assert_eq!(jlens_expression_free(expression), 1);
+        }
+        freed.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    for &expression in live {
+        assert_eq!(jlens_expression_free(expression), 1);
+    }
+    assert_eq!(jlens_bindings_free(bindings), 1);
+    assert_eq!(jlens_options_free(options), 1);
+    assert_eq!(jlens_document_free(doc), 1);
+}
+
 /// Evaluates with the result as values: the decoded value, `None` when undefined.
 fn values_of(expression: u64, input: Option<&str>, options: u64) -> Option<Value> {
     let input = input.map_or(0, buffer);
