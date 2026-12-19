@@ -19,5 +19,11 @@
     { "name": "distinct items", "expr": "$count($distinct(items))" },
     { "name": "max and min", "expr": "$max(items.unitPrice) - $min(items.(unitPrice * quantity))" },
     { "name": "tuples", "expr": "items#$n@$i[$n % 2 = 0]{$i.type: $sum($i.(unitPrice * quantity))}" }
-  ]
+  ],
+  "rules": {
+    "name": "2,000 rules",
+    "count": 2000,
+    "input": { "items": [{ "index": 0, "product": { "code": "15007731" } }] },
+    "expr": "($first := [\"{n}\"]; $second := [\"{n}\"]; $third := [\"{n}\"]; [items[$substring(product.code, 0, 4) in $first or $substring(product.code, 2, 4) in $second or $substring(product.code, 4, 4) in $third].{\"id\": index, \"rule\": {n}}])"
+  }
 }

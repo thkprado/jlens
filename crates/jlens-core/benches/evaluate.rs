@@ -9,7 +9,9 @@
 //! - `document`: converting that document (with and without dropping it), parsing it cut by
 //!   what the cases read, and parsing a wide document whole and cut; and
 //!   `evaluate_document`: the cases against it converted once;
-//! - `audit`: the shipping rule without a tracer, and with audits at each level.
+//! - `audit`: the shipping rule without a tracer, and with audits at each level;
+//! - `rules`: the workload's `rules`, some thousands of expressions of one shape against one
+//!   small document, each evaluated many times in a row, then one evaluation each in turn.
 
 use std::fs;
 use std::hint::black_box;
@@ -241,6 +243,42 @@ fn audit(c: &mut Criterion) {
     group.finish();
 }
 
+/// The workload's `rules`: `count` expressions that differ in their literals (`{n}` is 1,000 plus
+/// the rule's number), evaluated as `cargo xtask ab`'s probe evaluates them (`ab_probe.rs`): each
+/// 1,000 times before the next, which finds its compiled expression in the processor's caches,
+/// then each once before the next, as an application with thousands of rules evaluates them.
+fn rules(c: &mut Criterion) {
+    const ROW: usize = 1_000;
+    // The order of the evaluations is not that of the compilations: see the probe's `STRIDE`.
+    const STRIDE: usize = 787;
+    let dir = benches_dir();
+    let spec: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("cases.json")).unwrap()).unwrap();
+    let rules = &spec["rules"];
+    let count = rules["count"].as_u64().unwrap() as usize;
+    assert!(!count.is_multiple_of(STRIDE));
+    let template = rules["expr"].as_str().unwrap();
+    let exprs: Vec<Expression> = (0..count)
+        .map(|n| Expression::compile(&template.replace("{n}", &(1000 + n).to_string())).unwrap())
+        .collect();
+    let doc = Document::new(&rules["input"]);
+    let bindings = Bindings::new();
+    let options = Options::default();
+    let mut group = c.benchmark_group("rules");
+    for (name, row) in [("in a row", ROW), ("in turn", 1)] {
+        let mut call = 0;
+        group.bench_function(format!("{} {name}", rules["name"].as_str().unwrap()), |b| {
+            b.iter(|| {
+                let expr = &exprs[call / row * STRIDE % count];
+                call += 1;
+                expr.evaluate_document(black_box(&doc), &bindings, &options)
+                    .unwrap()
+            })
+        });
+    }
+    group.finish();
+}
+
 fn config() -> Criterion {
     Criterion::default()
         .warm_up_time(Duration::from_millis(500))
@@ -250,6 +288,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = compile, evaluate, document, audit
+    targets = compile, evaluate, document, audit, rules
 }
 criterion_main!(benches);

@@ -6,8 +6,15 @@
 //! cases of `cases.json` (those named, or all of them) and prints, for each, its name, a tab and
 //! the fastest time of one evaluation in nanoseconds, over five samples of about `sample ms`
 //! each.
+//!
+//! After the cases come the two of `cases.json`'s `rules`: `count` expressions of one shape that
+//! differ in their literals (`{n}` in `expr` is 1,000 plus the rule's number), all compiled
+//! first. "In a row" evaluates each rule [`ROW`] times before the next, so that an evaluation
+//! finds its compiled expression in the processor's caches, as every case above does; "in turn"
+//! evaluates each rule once before the next, as an application with thousands of rules does, so
+//! that each evaluation finds its expression after all the others were read (roadmap 0.40 #43).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -23,6 +30,14 @@ use serde_json::Value;
 
 const SAMPLES: usize = 5;
 const WARM_UP: Duration = Duration::from_millis(20);
+
+/// How many times "in a row" evaluates a rule before the next.
+const ROW: usize = 1_000;
+
+/// The step from a rule to the one evaluated after it, so that the order of the evaluations is
+/// not that of the compilations, which the addresses of the compiled expressions follow. A
+/// prime: every rule has its turn unless their number divides by it.
+const STRIDE: usize = 787;
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -75,18 +90,67 @@ pub fn main() {
             (input, doc)
         });
         let expr = Expression::compile(&source).unwrap_or_else(|e| fail(&format!("{name}: {e}")));
+        let run = || evaluate(mode, &expr, input, doc, &bindings, &options, name);
+        println!("{name}\t{}", fastest(run, sample));
+    }
+
+    let rules = &spec["rules"];
+    let (Some(name), Some(template)) = (rules["name"].as_str(), rules["expr"].as_str()) else {
+        return;
+    };
+    let orders = [
+        (format!("{name} in a row"), ROW),
+        (format!("{name} in turn"), 1),
+    ];
+    if !wanted.is_empty() && !orders.iter().any(|(name, _)| wanted.contains(name)) {
+        return;
+    }
+    let count = rules["count"].as_u64().unwrap_or(0) as usize;
+    if count.is_multiple_of(STRIDE) {
+        fail(&format!("{name}: a count of {count} rules"));
+    }
+    let input = &rules["input"];
+    let doc = Document::new(input);
+    let exprs: Vec<Expression> = (0..count)
+        .map(|n| {
+            let source = template.replace("{n}", &(1000 + n).to_string());
+            Expression::compile(&source).unwrap_or_else(|e| fail(&format!("{name}: {e}")))
+        })
+        .collect();
+    for (name, row) in &orders {
+        if !wanted.is_empty() && !wanted.contains(name) {
+            continue;
+        }
+        // Both orders find their rule the same way, so that they differ in the order alone.
+        let calls = Cell::new(0);
         let run = || {
-            let result = match mode {
-                Mode::Evaluate => expr.evaluate_with(Some(black_box(input)), &bindings, &options),
-                Mode::Document => expr.evaluate_document(black_box(doc), &bindings, &options),
-                Mode::Source => expr.evaluate_source(&Input(black_box(input)), &bindings, &options),
-            };
-            // Every case must succeed, or the probe measures an error path.
-            if let Err(e) = result {
-                fail(&format!("{name}: {e}"));
-            }
+            let call = calls.replace(calls.get() + 1);
+            let expr = &exprs[call / row * STRIDE % count];
+            evaluate(mode, expr, input, &doc, &bindings, &options, name);
         };
         println!("{name}\t{}", fastest(run, sample));
+    }
+}
+
+/// Evaluates `expr` as `mode` reads its input. Every case must succeed, or the probe measures an
+/// error path.
+#[inline(always)]
+fn evaluate(
+    mode: Mode,
+    expr: &Expression,
+    input: &Value,
+    doc: &Document,
+    bindings: &Bindings,
+    options: &Options,
+    name: &str,
+) {
+    let result = match mode {
+        Mode::Evaluate => expr.evaluate_with(Some(black_box(input)), bindings, options),
+        Mode::Document => expr.evaluate_document(black_box(doc), bindings, options),
+        Mode::Source => expr.evaluate_source(&Input(black_box(input)), bindings, options),
+    };
+    if let Err(e) = result {
+        fail(&format!("{name}: {e}"));
     }
 }
 

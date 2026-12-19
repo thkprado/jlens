@@ -102,6 +102,13 @@ The parts (the first three when none is given):
   bound in `Bindings`, of which each evaluation converts what the expression reads, and then as
   a `Document` (`evaluate(input, Map.of("table", document))`), which no evaluation converts. It
   needs the package from 0.35 on, so `java-compare ab` against an older JAR cannot name it.
+- `rules`, run only when named: the `rules` of `../cases.json`, 2,000 expressions of one shape
+  that differ in their literals, all compiled first and evaluated against one small document,
+  converted once. Each is evaluated 1,000 times in a row, which finds its compiled expression
+  in the processor's caches, as every other part's evaluation does; then each once in turn, as
+  an application with thousands of rules evaluates them. `cargo xtask ab` times the same two
+  orders natively. jsonata-jvm-compiler is left out, as it would compile a class for each rule
+  with `javac`.
 
 `documents` and `cases` print microseconds per evaluation, the best of five runs of 0.3 s after
 a second of warm-up, with two columns per engine: on the input converted once, and on JSON text
