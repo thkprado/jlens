@@ -607,3 +607,84 @@ head head base; the median of the runs' estimates, in µs, and the runs' lowest 
 No read without the option is slower (`serde_json::from_str` runs no code of jlens: its −3.5% is
 what placement moves here). With the option, the whole read is 18.8% faster and the cut costs
 +0.3%, within the runs' spread, as the instructions say: the Ryzen's +7 to +9% was placement.
+
+## #43: rules evaluated in a row and in turn
+
+The adoption's reproduction (2026-12-19): many expressions of one shape evaluated one after
+another cost more than the same evaluations of one expression at a time, which no case of the
+benchmark showed, as each evaluates one expression in a loop. `benches/cases.json` now has
+`rules`: 2,000 expressions that differ in their literals (`{n}` is 1,000 plus the rule's number),
+a block of three lists and a filter of three tests of a code's prefixes that gives an object,
+against a document of one item. Each rule is 229 bytes of text and 51 nodes, and keeps 17,677
+bytes compiled (a counting allocator around `Expression::compile`): 35 MB for the 2,000. All are
+compiled first; "in a row" evaluates each 1,000 times before the next, "in turn" each once before
+the next, one rule 787 after the other in both, so that the order is not that of the
+compilations, which the trees' addresses follow. `cargo xtask ab`'s probe runs the two as its
+last cases, `cargo bench -p jlens-core -- rules` as a group, and `cargo xtask java-compare rules`
+through the Java package, beside jsonata-java.
+
+**On the M1** (macOS 27.2.1, idle, thermal pressure nominal; `main` at `6346ac5`). `cargo xtask
+ab HEAD HEAD --b-allocator mimalloc`, ten rounds, the medians, in µs:
+
+| Mode | Allocator | In a row | In turn | |
+|---|---|---:|---:|---:|
+| `document` | system | 1.80 | 3.14 | +1.34 |
+| `document` | mimalloc | 1.43 | 2.60 | +1.17 |
+| `evaluate` | system | 2.12 | 3.50 | +1.38 |
+| `evaluate` | mimalloc | 1.61 | 2.77 | +1.16 |
+| `source` | system | 2.37 | 3.87 | +1.50 |
+| `source` | mimalloc | 1.77 | 2.95 | +1.18 |
+
+**On the Ryzen** (Windows 11, in use, as an indication; the same command):
+
+| Mode | Allocator | In a row | In turn | |
+|---|---|---:|---:|---:|
+| `document` | system | 4.70 | 7.15 | +2.45 |
+| `document` | mimalloc | 3.06 | 5.22 | +2.16 |
+| `evaluate` | system | 5.60 | 8.01 | +2.41 |
+| `evaluate` | mimalloc | 3.36 | 5.49 | +2.13 |
+
+The first reproduction in the core (2026-12-19, 1,854 of the adoption's rules, mimalloc, the
+Ryzen) read 3.1 and 5.6 µs. What the order costs does not follow how the input is read, nor much
+the allocator: it is the tree's.
+
+**By the number of rules**: the probe's two programs run alone on copies of `cases.json` with
+another `count` (`probe <dir> document 50 …`, three runs, the median), what "in turn" takes over
+"in a row", in µs. "In a row" stays where it is at every count (the M1 1.79 to 1.83 and 1.39 to
+1.46 µs, the Ryzen 4.65 to 4.71 and 2.93 to 3.03 µs).
+
+| Rules | Compiled | M1, system | M1, mimalloc | Ryzen, system | Ryzen, mimalloc |
+|---:|---:|---:|---:|---:|---:|
+| 125 | 2.2 MB | +0.01 | +0.00 | +0.07 | +0.05 |
+| 250 | 4.4 MB | +0.04 | +0.03 | +0.11 | +0.05 |
+| 500 | 8.8 MB | +0.05 | +0.07 | +0.11 | +0.09 |
+| 1,000 | 17.7 MB | +0.35 | +0.31 | +0.84 | +0.49 |
+| 2,000 | 35 MB | +1.26 | +1.17 | +2.37 | +2.04 |
+| 4,000 | 71 MB | +1.32 | +1.27 | +2.83 | +2.23 |
+| 8,000 | 141 MB | +1.49 | +1.34 | +3.25 | +2.54 |
+| 16,000 | 283 MB | +1.52 | +1.38 | +3.30 | +2.69 |
+
+Nothing while the trees fit the last cache an evaluation's core reaches (12 MB of L2 for the M1's
+four performance cores, 16 MB of L3 on the Ryzen), most of the cost by twice that, and a slow
+growth after it. At 2,000 rules a smaller tree may fit again where it does not today: #44 reads
+this table, not the case alone.
+
+**Through the Java package** (`cargo xtask java-compare rules --engines
+jlens,jlens-objects,jsonata-java`; the M1 three times, the median; the Ryzen once, in use), in µs:
+
+| Engine | M1, in a row | M1, in turn | Ryzen, in a row | Ryzen, in turn |
+|---|---:|---:|---:|---:|
+| jlens 0.40.0, a `Document` | 1.70 | 3.19 | 3.26 | 6.08 |
+| jlens 0.40.0, Java objects | 3.16 | 4.83 | 5.73 | 8.65 |
+| jsonata-java 0.9.11 | 3.41 | 3.76 | 4.51 | 6.11 |
+
+The package adds 0.27 µs to the core's evaluation in a row on the M1 (1.43 with mimalloc, which
+it uses) and 0.59 µs in turn: 0.3 µs more of its own in turn, which #45 has to tell apart (the
+table of handles, the Java objects of 2,000 expressions). jsonata-java pays for the order too,
+0.2 to 0.6 µs on the M1 and 1.6 on the Ryzen, less than jlens; in turn jlens is still ahead of
+it on the M1, and level with it on the Ryzen.
+
+On the M1, `--b-allocator mimalloc` also gave what the system allocator of macOS costs, not
+measured before: `path` 106 against 95 ns and the shipping rule 41.7 against 40.5 µs with a
+`Document`, 249 against 195 ns and 60.0 against 53.4 µs in `evaluate` mode. Logs:
+`~/workspaces/logs/040-43` on the M1.

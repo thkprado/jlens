@@ -40,7 +40,8 @@ implementations:
   items, filters with aggregation, grouping, sorting, string and regex functions, number
   formatting, an object constructor, a transform, a recursive function, the shipping rule from
   the guides, two indexes into a long array (one of them held in a variable), a regex over a
-  20 KB text, `$distinct` over the items, `$max` and `$min`, and a path with tuples.
+  20 KB text, `$distinct` over the items, `$max` and `$min`, and a path with tuples. Its `rules`,
+  2,000 expressions of one shape, are timed in a row and in turn ([below](#using-the-api-efficiently)).
 - `benches/orders-200.json` is a 24 KB store order with 200 items, the input of most cases.
 - `benches/items-10000.json` is an array of 10,000 small items, the input of the two index
   cases, `items[0].code` and `($i := 0; items[$i].code)`: they cost little only when an index
@@ -153,11 +154,9 @@ against a [`Document`](#reusing-documents) converted beforehand. With macOS's sy
 | max and min (`$max(…) - $min(…)`) | 19.3 µs | 12.9 µs |
 | tuples (`items#$n@$i[...]`) | 75 µs | 68 µs |
 
-Three copies, which agreed within 2.6% (`regex`), but `path` against a `Document`, 116 ns in
-each: run alone, it takes 109 and 107 ns, and 0.38.0's build 107 and 113 ns. On Windows, the system
-allocator makes some cases draw one of two times for each process (`recursion` against a
-`Document` 776 or 890 µs on the Ryzen); `mimalloc`, which the command and the packages use, does
-not draw.
+Three copies, which agreed within 2.6% (`regex`). On Windows, the system allocator makes some
+cases draw one of two times for each process (`recursion` against a `Document` 776 or 890 µs on
+the Ryzen); `mimalloc`, which the command and the packages use, does not draw.
 
 | Other measurements | Time |
 |---|---:|
@@ -178,24 +177,21 @@ The path case reads one field of the input, `customer`, and one of that object, 
 only the field it looks up
 ([ADR 0010, amended](../adr/0010-lazy-input.md#amendment-one-field-at-a-time-017)), so
 `names over items` reads one field of each item and takes 7.0 µs. An expression that reads whole
-items pays for converting them, and the allocator sets much of that cost; an application that
-calls `evaluate` on whole documents can set a faster global allocator, as the `jlens` command
-does.
+items pays for converting them, and the allocator sets much of that cost.
 
 ### The allocator of the command
 
-Evaluation allocates for most of its work, so the allocator sets much of its speed. The `jlens`
+Evaluation allocates for most of its work, so the allocator sets much of its speed, and an
+application that calls `evaluate` on whole documents can set a faster global one. The `jlens`
 command uses [mimalloc](https://github.com/microsoft/mimalloc) as its global allocator on every
 release target, and so do the Python and Java packages. `cargo xtask ab . . --b-allocator mimalloc`
-measures the allocator alone (B is the same revision with `mimalloc`), and `--target
-x86_64-unknown-linux-musl` builds both programs for musl, as the Linux release binaries are.
-Measured for 0.17 on the Ryzen with `evaluate`: musl's own allocator is the slowest of the three, up to 5.6
-times a glibc build, and `mimalloc` makes it 28 to 67% faster; on Windows, `mimalloc` saves 17 to
-52% (the transform 1.18 ms against 604 µs); glibc's allocator is the fastest, and `mimalloc` still
-saves 3 to 20% on ten cases of twelve. On macOS, the system allocator was not compared with it.
-Until 0.26, every evaluation on musl's main thread ran on a new stack segment
-([stacker#155](https://github.com/rust-lang/stacker/issues/155)); jlens works around it, and
-`path` takes 339 ns there with `mimalloc`.
+measures the allocator alone, and `--target x86_64-unknown-linux-musl` builds both programs for
+musl, as the Linux release binaries are. Measured for 0.17 on the Ryzen: musl's own allocator is
+the slowest of the three, up to 5.6 times a glibc build, and `mimalloc` makes it 28 to 67% faster;
+on Windows, `mimalloc` saves 17 to 52% (the transform 1.18 ms against 604 µs); glibc's allocator is
+the fastest, and `mimalloc` still saves 3 to 20% on ten cases of twelve. On the M1 under macOS, it
+saves 3 to 26% on four cases (0.40). On musl, `path` takes 339 ns with it, since 0.26 works around
+[stacker#155](https://github.com/rust-lang/stacker/issues/155).
 
 ### WebAssembly against the other engines (Node.js)
 
@@ -591,6 +587,12 @@ under a timeout or a cancellation token checks it every 1,024 steps of the backt
 - **Audit at the level you need.** Without a tracer, auditing costs nothing measurable; see
   [ADR 0004](../adr/0004-audit-tracer.md). Level `decisions` records only what explains a
   result. `full` records every node, with its input, and is for debugging.
+- **Many expressions cost more in turn.** A compiled expression keeps a tree of about 350 bytes
+  a node (17.7 KB for a rule of 229 bytes), which an evaluation finds in the processor's caches
+  when the expression ran just before, as in every table here. Thousands of rules evaluated one
+  after another do not fit: with `mimalloc` on the M1, each of 2,000 such rules takes 1.43 µs in
+  a row and 2.60 µs in turn (1.70 and 3.19 µs from Java; 3.1 and 5.2 µs on the Ryzen), and up to
+  500 rules the order costs nothing (`docs/notes/perf-0.40.md`).
 
 ### Reusing documents
 
