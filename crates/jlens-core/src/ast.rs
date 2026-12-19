@@ -727,6 +727,12 @@ impl Node {
         self.attrs.is_some()
     }
 
+    /// The attributes of a node that holds any.
+    #[inline]
+    pub(crate) fn held_attrs(&self) -> Option<&Attrs> {
+        self.attrs.as_deref()
+    }
+
     /// The attributes, to set one: a node that had none now holds them.
     pub(crate) fn attrs_mut(&mut self) -> &mut Attrs {
         self.attrs.get_or_insert_default()
@@ -981,6 +987,8 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
+
     use super::*;
 
     /// A compiled expression keeps its tree, and thousands of expressions evaluated in turn
@@ -990,6 +998,11 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn a_node_is_small() {
         assert!(size_of::<Node>() <= 104, "{} bytes", size_of::<Node>());
+        // What every evaluation reads of a node, its kind and its attributes, comes first and
+        // fits a line of the cache; the offsets an error reads come after.
+        assert!(offset_of!(Node, kind) + size_of::<NodeKind>() <= 64);
+        assert!(offset_of!(Node, attrs) + size_of::<usize>() <= 64);
+        assert!(offset_of!(Node, span) >= 64 && offset_of!(Node, position) >= 64);
         assert!(
             size_of::<NodeKind>() <= 48,
             "{} bytes",

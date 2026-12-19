@@ -1660,22 +1660,25 @@ impl<'a> Evaluator<'_, 'a> {
             NodeKind::Error { .. } => return Err(Error::new("S0500").at(expr.span, 0)),
         };
 
-        let predicates = &expr.attrs().predicate;
-        for (ii, stage) in predicates.iter().enumerate() {
-            if let Stage::Filter {
-                expr: predicate,
-                constant,
-                ..
-            } = stage
-            {
-                let chained = ii + 1 < predicates.len();
-                result = self.filter(predicate, *constant, result, env, chained)?;
+        // Few nodes hold attributes, so one test passes most of them (0.40 #44).
+        if let Some(attrs) = expr.held_attrs() {
+            let predicates = &attrs.predicate;
+            for (ii, stage) in predicates.iter().enumerate() {
+                if let Stage::Filter {
+                    expr: predicate,
+                    constant,
+                    ..
+                } = stage
+                {
+                    let chained = ii + 1 < predicates.len();
+                    result = self.filter(predicate, *constant, result, env, chained)?;
+                }
             }
-        }
-        if !matches!(expr.kind, NodeKind::Path { .. })
-            && let Some(group) = &expr.attrs().group
-        {
-            result = self.group(&group.pairs, expr, result, env)?;
+            if !matches!(expr.kind, NodeKind::Path { .. })
+                && let Some(group) = &attrs.group
+            {
+                result = self.group(&group.pairs, expr, result, env)?;
+            }
         }
 
         if let Value::Array(a) = &result
@@ -1712,8 +1715,9 @@ impl<'a> Evaluator<'_, 'a> {
         // array met before the last field takes the general path, which iterates it. The
         // steps' depth is counted as if they were evaluated, and so are their steps (ADR 0018).
         let plain = !keep_singleton_array
-            && !expr.attrs().keep_array
-            && expr.attrs().group.is_none()
+            && expr
+                .held_attrs()
+                .is_none_or(|attrs| !attrs.keep_array && attrs.group.is_none())
             && self.tracer.is_none()
             && self.depth < self.limits.max_depth;
         // A single field, the commonest path, is tested first and on its own.
