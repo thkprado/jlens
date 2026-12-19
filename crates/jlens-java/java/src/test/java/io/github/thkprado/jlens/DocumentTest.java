@@ -74,6 +74,10 @@ class DocumentTest {
             assertEquals(without, whole.evaluateJson(dropped));
             assertEquals(without, whole.evaluateJson(bytes));
             assertEquals("{\"b\":{\"d\":[null,{}]},\"a\":2}", whole.evaluateJson(cut));
+            // The text counts as given; the conversion, without what it dropped. Compared while
+            // this thread alone holds one: another keeps its own until its OS thread exits.
+            assertTrue(dropped.memorySize() < kept.memorySize());
+            assertTrue(dropped.memorySize() > text.length());
             // Each thread converts the text, and drops them as it does.
             ExecutorService pool = Executors.newSingleThreadExecutor();
             try {
@@ -88,9 +92,6 @@ class DocumentTest {
             assertNull(compares.evaluateJson(dropped));
             assertEquals("[true,\"a\",\"b\",\"g\"]", exists.evaluateJson(kept));
             assertEquals("[false,\"b\",\"a\"]", exists.evaluateJson(dropped));
-            // The text counts as given; the conversion, without what it dropped.
-            assertTrue(dropped.memorySize() < kept.memorySize());
-            assertTrue(dropped.memorySize() > text.length());
             assertThrows(NullPointerException.class, () -> Document.fromJson(text, null, null));
             assertThrows(
                     NullPointerException.class,
