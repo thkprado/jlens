@@ -2,7 +2,9 @@ package compare;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The part {@code rules} of {@link Compare}, run only when named: the {@code rules} of {@code
@@ -12,7 +14,8 @@ import java.util.List;
  * #ROW} times before the next, so that an evaluation finds its compiled expression in the
  * processor's caches, as every other part's does; "in turn" evaluates each rule once before the
  * next, as an application with thousands of rules does (roadmap 0.40 #43). {@code cargo xtask
- * ab}'s probe times the same two orders natively.
+ * ab}'s probe times the same two orders natively. A second table gives the two orders'
+ * evaluations per second on several threads ({@link #threads}).
  *
  * <p>jsonata-jvm-compiler is left out: it would compile a class for each rule with {@code
  * javac}.
@@ -29,6 +32,9 @@ final class Rules {
      */
     static final int STRIDE = 787;
 
+    /** How many rules apart two threads start, so that they do not walk the rules together. */
+    static final int APART = 251;
+
     static void run(List<Engine> engines) throws Exception {
         JsonNode rules = Engine.JACKSON.readTree(Compare.BENCHES.resolve("cases.json").toFile())
             .get("rules");
@@ -42,15 +48,13 @@ final class Rules {
         System.out.println("| Engine | In a row | In turn |");
         System.out.println("|---|---:|---:|");
         List<String> expected = null;
+        List<Engine> agreed = new ArrayList<>();
         for (Engine e : engines) {
             if (e.key().equals("jsonata-jvm-compiler")) continue;
             Object input = e.convert(json);
-            Engine.Compiled[] compiled = new Engine.Compiled[count];
+            Engine.Compiled[] compiled = compile(e, template, count);
             List<String> got = new ArrayList<>();
-            for (int n = 0; n < count; n++) {
-                compiled[n] = e.compile(template.replace("{n}", String.valueOf(1000 + n)));
-                got.add(e.json(compiled[n].evaluate(input)));
-            }
+            for (int n = 0; n < count; n++) got.add(e.json(compiled[n].evaluate(input)));
             if (expected == null) expected = got;
             int differs = -1;
             for (int n = 0; n < count && differs < 0; n++)
@@ -63,17 +67,74 @@ final class Rules {
                 continue;
             }
             System.out.println("| " + e.title() + " | "
-                + Compare.microseconds(Compare.measure(order(compiled, input, ROW))) + " | "
-                + Compare.microseconds(Compare.measure(order(compiled, input, 1))) + " |");
+                + Compare.microseconds(Compare.measure(order(compiled, input, ROW, 0))) + " | "
+                + Compare.microseconds(Compare.measure(order(compiled, input, 1, 0))) + " |");
+            agreed.add(e);
         }
+        threads(agreed, template, count, json);
     }
 
     /**
-     * Evaluates the rules {@code row} times each, one rule {@link #STRIDE} after the other. Both
-     * orders find their rule the same way, so that they differ in the order alone.
+     * The second table: the same two orders on several threads at once, each thread over all the
+     * rules, from a rule of its own (roadmap 0.40 #45). The threads share the compiled rules of
+     * an engine whose expressions are thread-safe, and the converted input.
      */
-    static Compare.Op order(Engine.Compiled[] compiled, Object input, int row) {
+    static void threads(List<Engine> engines, String template, int count, String json)
+            throws Exception {
+        int cores = Runtime.getRuntime().availableProcessors();
+        int[] counts = Arrays.stream(new int[] {1, 2, 4, cores / 2, cores})
+            .filter(c -> c >= 1).distinct().sorted().toArray();
+        System.out.println();
+        System.out.println("Evaluations per second of the same rules on several threads, each "
+            + "thread over all of them:");
+        System.out.println();
+        StringBuilder header = new StringBuilder("| Engine and order |");
+        for (int c : counts) header.append(" ").append(c).append(c == 1 ? " thread |" : " threads |");
+        System.out.println(header);
+        System.out.println("|---|" + "---:|".repeat(counts.length));
+        for (Engine e : engines) {
+            Object input = e.convert(json);
+            Engine.Compiled[] shared = e.threadSafe() ? compile(e, template, count) : null;
+            for (int row : new int[] {ROW, 1}) {
+                AtomicInteger started = new AtomicInteger();
+                ThreadLocal<Compare.Op> local = ThreadLocal.withInitial(() -> {
+                    try {
+                        Engine.Compiled[] compiled =
+                            shared != null ? shared : compile(e, template, count);
+                        return order(compiled, input, row, started.getAndIncrement() * APART);
+                    } catch (Exception x) {
+                        throw new RuntimeException(x);
+                    }
+                });
+                Compare.Op op = () -> local.get().run();
+                StringBuilder line = new StringBuilder(
+                    "| " + e.title() + (row == 1 ? ", in turn |" : ", in a row |"));
+                double single = 0;
+                for (int c : counts) {
+                    double r = Compare.rate(op, c, false);
+                    if (c == 1) single = r;
+                    line.append(" ").append(Compare.perSecond(r, single)).append(" |");
+                }
+                System.out.println(line);
+            }
+        }
+    }
+
+    static Engine.Compiled[] compile(Engine e, String template, int count) throws Exception {
+        Engine.Compiled[] compiled = new Engine.Compiled[count];
+        for (int n = 0; n < count; n++)
+            compiled[n] = e.compile(template.replace("{n}", String.valueOf(1000 + n)));
+        return compiled;
+    }
+
+    /**
+     * Evaluates the rules {@code row} times each, one rule {@link #STRIDE} after the other, from
+     * rule {@code first}. Both orders find their rule the same way, so that they differ in the
+     * order alone.
+     */
+    static Compare.Op order(Engine.Compiled[] compiled, Object input, int row, int first) {
         long[] calls = {0};
-        return () -> compiled[(int) (calls[0]++ / row * STRIDE % compiled.length)].evaluate(input);
+        return () -> compiled[(int) ((first + calls[0]++ / row * STRIDE) % compiled.length)]
+            .evaluate(input);
     }
 }
