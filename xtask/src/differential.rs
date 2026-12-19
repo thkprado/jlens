@@ -187,6 +187,7 @@ pub fn run(args: &[String]) -> Result<()> {
             exact += 1;
         } else if overflowed_in_js(&actual, expected)
             || rounded_past_infinity(expr, &actual, expected)
+            || no_date_written(expr, &actual, expected)
         {
             // jlens raises D1001 where a number overflows to infinity (`1 / 0`), which
             // jsonata-js passes on: to its result, where JSON writes `null`, or to an operator
@@ -194,7 +195,8 @@ pub fn run(args: &[String]) -> Result<()> {
             // `$toMillis` given a date that does not exist) and for a date beyond JavaScript's
             // range, which jsonata-js writes as "NaN". `$round` to a precision whose shift
             // overflows (`$round(3, 1e3)`) gives NaN in jsonata-js, `null` in JSON, and the
-            // number unchanged in jlens (compatibility.md).
+            // number unchanged in jlens (compatibility.md). A picture of `$fromMillis` that
+            // writes no part of the date shows no "NaN" in jsonata-js's text.
             overflowed += 1;
         } else if timezone_nan(expr, &actual, expected) {
             // jlens raises D3150 where `$fromMillis` or `$now` is given a timezone that is not a
@@ -629,6 +631,54 @@ fn overflowed_in_js(actual: &JsonValue, expected: &JsonValue) -> bool {
             || expected
                 .get("value")
                 .is_some_and(|v| holds(v, &|v| v.is_null() || nan_text(v))))
+}
+
+/// Whether jlens raised D1001 where jsonata-js gave a text, from an expression that calls
+/// `$fromMillis` with a picture that writes no part of the date: a NaN or a date out of range,
+/// which jsonata-js writes as "NaN" in every component (`overflowed_in_js`), shows nowhere in
+/// the "+00:00" or "GMT-03:30" of `'[Z01:01]'` or `'[z]'`, nor in a picture without markers
+/// (0.40 #46).
+fn no_date_written(expr: &str, actual: &JsonValue, expected: &JsonValue) -> bool {
+    if actual["error"] != "D1001"
+        || !expected
+            .get("value")
+            .is_some_and(|v| holds(v, &|v| v.is_string()))
+    {
+        return false;
+    }
+    let Ok(compiled) = Expression::compile(expr) else {
+        return false;
+    };
+    let mut found = false;
+    compiled.ast().root.walk(&mut |node: &Node| {
+        if let NodeKind::Function { procedure, args } = &node.kind
+            && matches!(&procedure.kind, NodeKind::Variable { name, .. } if name == "fromMillis")
+            && let Some(NodeKind::String { value }) = args.get(1).map(|picture| &picture.kind)
+        {
+            found |= zone_markers_alone(value);
+        }
+    });
+    found
+}
+
+/// Whether every marker of a date picture is the time zone's, `[Z…]` or `[z…]`; `[[` is a
+/// bracket of the text.
+fn zone_markers_alone(picture: &str) -> bool {
+    let mut chars = picture.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '[' {
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            continue;
+        }
+        let marker: String = chars.by_ref().take_while(|&c| c != ']').collect();
+        if !matches!(marker.trim_start().chars().next(), Some('Z' | 'z')) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether jlens raised D3150 for a timezone that is not a number, from an expression that calls
@@ -1165,6 +1215,40 @@ mod tests {
         assert!(!overflowed_in_js(
             &json!({"error": "D3150"}),
             &json!({"value": null})
+        ));
+
+        // A picture that writes the time zone alone, or no marker, shows no NaN (0.40 #46).
+        let zone = "$fromMillis($parseInteger($formatInteger(-42, 'i'), 'i'), '[Z01:01]', '-0330')";
+        assert!(!overflowed_in_js(&d1001, &json!({"value": "-03:30"})));
+        assert!(no_date_written(zone, &d1001, &json!({"value": "-03:30"})));
+        for (expr, js) in [
+            (
+                "[$fromMillis(1e17, 'in [z ]'), 1]",
+                json!(["in GMT+00:00", 1]),
+            ),
+            ("$fromMillis(1e17, '[[a]]')", json!("[a]")),
+        ] {
+            assert!(
+                no_date_written(expr, &d1001, &json!({"value": js})),
+                "{expr}"
+            );
+        }
+        for (expr, js) in [
+            ("$fromMillis(1e17, '[Z01:01] [Y]')", json!("+00:00 1")),
+            ("$fromMillis(1e17, '[Y]') & $now('[Z]')", json!("1+00:00")),
+            ("$fromMillis(1e17) & 'a'", json!("a")),
+            ("$fromMillis(1e17, $p)", json!("a")),
+            (zone, json!(42)),
+        ] {
+            assert!(
+                !no_date_written(expr, &d1001, &json!({"value": js})),
+                "{expr}"
+            );
+        }
+        assert!(!no_date_written(
+            zone,
+            &json!({"error": "D3150"}),
+            &json!({"value": "-03:30"})
         ));
 
         let d3150 = json!({"error": "D3150"});
