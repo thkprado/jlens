@@ -1560,8 +1560,9 @@ The engine the adoption replaces takes `null` for absent, which JSONata does not
 fails with `T2010`, where a field that is not there gives nothing. The adopter therefore removed
 the object members whose value is `null` before making a `Document`, rewriting the text in Java:
 measured on documents of 17.7 to 54.8 MB (2026-12-19), that pass was 62 to 70% of preparing a
-document, where the read that cuts it was 15 to 27%, and half of the first document's text was
-such members.
+document, where the read that cuts it was 15 to 27%. The documents measured had no such member
+(what the pass took from the first, half of its text, was indentation): the pass costs that on
+any document, as it rewrites the whole text.
 
 ### Decision
 
