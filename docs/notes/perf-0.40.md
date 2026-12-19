@@ -583,5 +583,27 @@ with the option 1.71 ms (+8.7%; +7.2% in a second run), and built aligned
 (`-align-all-functions=6 -align-all-nofallthru-blocks=5`) 1.97 against 1.88 ms (−4.3%): placement,
 as the instructions say.
 
-**Not timed on the M1**, which did not answer on 2026-12-19: `cargo bench -p jlens-core --bench
-evaluate -- "^document/"` at `c4bedbc` and after, in alternation, is #14's.
+**Timed on the M1** (macOS 27.2.1, rustc 1.100.1, idle; the benchmark's program built at
+`c4bedbc` and at `c40ff00`, each run with `--bench "^document/"` ten times, in alternation, base
+head head base; the median of the runs' estimates, in µs, and the runs' lowest and highest):
+
+| Case | Base | Change | |
+|---|---|---|---|
+| `Document::parse` | 66.32 (66.19 to 67.55) | 66.35 (66.19 to 66.94) | +0.0% |
+| `Document::new` | 39.46 (39.40 to 40.40) | 39.19 (39.08 to 39.99) | −0.7% |
+| `Document::parse_within` | 68.01 (67.72 to 69.35) | 68.01 (67.87 to 69.65) | −0.0% |
+| `Document::new_within` | 40.04 (39.91 to 40.80) | 40.10 (40.00 to 40.75) | +0.1% |
+| `Document::new without drop` | 27.40 (27.36 to 27.91) | 27.08 (27.02 to 27.20) | −1.2% |
+| `serde_json::from_str` | 111.27 (106.62 to 113.49) | 107.36 (107.12 to 109.46) | −3.5% |
+| `Document::parse_cut names over items` | 38.40 (38.22 to 39.14) | 37.99 (37.85 to 38.60) | −1.1% |
+| `Document::parse_cut union` | 67.26 (66.40 to 68.51) | 66.11 (65.97 to 67.37) | −1.7% |
+| `wide Document::parse` | 3,283.40 (3,272.70 to 3,374.90) | 3,263.45 (3,253.20 to 3,312.20) | −0.6% |
+| `wide Document::parse_cut` | 1,180.90 (1,179.60 to 1,196.30) | 1,182.80 (1,176.10 to 1,187.20) | +0.2% |
+| `sparse Document::parse` | | 2,965.85 (2,953.30 to 3,012.00) | |
+| `sparse Document::parse, null fields dropped` | | 2,406.75 (2,398.40 to 2,451.10) | −18.8% against the line above |
+| `sparse Document::parse_cut` | | 1,040.90 (1,028.10 to 1,050.50) | |
+| `sparse Document::parse_cut, null fields dropped` | | 1,043.95 (1,042.20 to 1,062.30) | +0.3% against the line above |
+
+No read without the option is slower (`serde_json::from_str` runs no code of jlens: its −3.5% is
+what placement moves here). With the option, the whole read is 18.8% faster and the cut costs
++0.3%, within the runs' spread, as the instructions say: the Ryzen's +7 to +9% was placement.
