@@ -11,6 +11,12 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
   `handles::locks()` counts the locks a thread took, for the tests.
 - The host's own values are read through a reader it calls back (`src/source.rs`); host
   functions are called back too (`src/host.rs`).
+- A host function's call has an area, bytes of Rust's that its thread finds by the call's
+  frame, with no table: the arguments are at its start, the reply is written there, and so are
+  the arguments and the reply of a function the host function calls (`jlens_call`);
+  `jlens_area` makes it larger. Nothing a call reads or writes is a buffer by handle, so a call
+  takes no lock that threads share (0.40 #47). A host written in Rust, as the tests' is,
+  reaches the area with `host::with_area`, since it cannot use an address.
 - An evaluation against a document, or with no input, takes documents as variables in a list
   of names and handles (`src/documents.rs`, 0.35 #7), which may be written in the scratch
   buffer of the same call.

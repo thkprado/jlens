@@ -1,11 +1,14 @@
 //! Bindings and host functions, called as the host calls them (0.25 #7). The host's function
-//! is a Rust `extern "C"` function here, which reads and writes buffers by handle.
+//! is a Rust `extern "C"` function here, which reads and writes its call's area through
+//! `host::with_area`, as it cannot use an address without `unsafe` (0.40 #47).
 
 use std::cell::Cell;
 
 use jlens_capi::exports::*;
 use jlens_capi::values::{ARRAY, Encoder, UNDEFINED};
-use jlens_capi::{REPLY_ERROR, REPLY_HANDLE, REPLY_JSON, REPLY_UNDEFINED, REPLY_VALUES, buffers};
+use jlens_capi::{
+    REPLY_ERROR, REPLY_HANDLE, REPLY_JSON, REPLY_UNDEFINED, REPLY_VALUES, buffers, host,
+};
 use serde_json::{Value, json};
 
 mod values;
@@ -19,7 +22,10 @@ const FUNCTIONS: &str = r#"[
     {"name": "keep", "arity": 1},
     {"name": "args"},
     {"name": "nest", "arity": 1},
-    {"name": "reach"}
+    {"name": "reach"},
+    {"name": "long", "arity": 1},
+    {"name": "lie", "arity": 1},
+    {"name": "probe", "arity": 1}
 ]"#;
 
 /// The context the bindings are made with, which `function` checks.
@@ -34,9 +40,24 @@ thread_local! {
     static INNER: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) };
 }
 
-extern "C" fn function(context: u64, index: u32, frame: u64, arguments: u64) -> u64 {
+extern "C" fn function(
+    context: u64,
+    index: u32,
+    frame: u64,
+    area: usize,
+    room: usize,
+    arguments: usize,
+) -> u64 {
     assert_eq!(context, CONTEXT);
-    let args = buffers::with(arguments, |bytes| values::decode(bytes)).expect("the arguments");
+    assert!(
+        area != 0 && arguments <= room,
+        "the arguments are in the area"
+    );
+    let args = host::with_area(frame, |area| {
+        assert_eq!(area.len(), room);
+        values::decode(&area[..arguments])
+    })
+    .expect("the call's area");
     let args = args.as_array().expect("an array").clone();
     let reply = match index {
         // $add($a, $b)
@@ -65,16 +86,52 @@ extern "C" fn function(context: u64, index: u32, frame: u64, arguments: u64) -> 
             error(json!({"code": inner["code"], "failure": NESTED.get().2}))
         }
         // $reach(): calls the function of $nest, and lets its failure through
-        _ => {
+        7 => {
             let (bindings, outer, _) = NESTED.get();
-            let reply = buffers::take(jlens_call(outer, 0, 0)).expect("a reply");
+            let reply = called(outer, jlens_call(outer, 0, 0));
             let envelope: Value = serde_json::from_slice(&reply[1..]).unwrap();
             let failure = envelope["failure"].as_u64().unwrap();
             NESTED.set((bindings, outer, failure));
             error(json!({"code": "Inner", "failure": failure}))
         }
+        // $long($n): a text of $n characters
+        8 => values(&json!("x".repeat(args[0].as_f64().unwrap() as usize))),
+        // $lie($n): says its reply has $n bytes, and writes none
+        9 => return args[0].as_f64().unwrap() as u64,
+        // $probe($f): what the exports answer that are given what they should not be
+        _ => {
+            // An area of a call that is not there, and one that cannot be made.
+            let no_frame = jlens_area(frame ^ (1 << 40), 16);
+            let no_room = jlens_area(frame, usize::MAX);
+            // Arguments said longer than the area that holds them.
+            let past = called(frame, jlens_call(frame, 0, room as u64 + 1));
+            let past: Value = serde_json::from_slice(&past[1..]).unwrap();
+            values(&json!([no_frame, no_room, past["code"], past["token"]]))
+        }
     };
-    buffers::insert(reply)
+    write(frame, &reply)
+}
+
+/// Writes `bytes` at the start of the area of call `frame`, made larger first when they do not
+/// fit, and returns their length.
+fn write(frame: u64, bytes: &[u8]) -> u64 {
+    let room = host::with_area(frame, |area| area.len()).expect("the call's area");
+    if room < bytes.len() {
+        assert_ne!(jlens_area(frame, bytes.len()), 0);
+    }
+    host::with_area(frame, |area| area[..bytes.len()].copy_from_slice(bytes))
+        .expect("the call's area");
+    bytes.len() as u64
+}
+
+/// The reply of a `jlens_call` of call `frame`, which returned `replied`: at the start of the
+/// call's area, or in a buffer of its own.
+fn called(frame: u64, replied: u64) -> Vec<u8> {
+    match replied as u32 {
+        0 => host::with_area(frame, |area| area[..(replied >> 32) as usize].to_vec())
+            .expect("the call's area"),
+        _ => buffers::take(replied).expect("a reply"),
+    }
 }
 
 /// Calls argument 0 of call `frame`, with `argument` when it is given, and replies with what
@@ -92,9 +149,8 @@ fn apply(frame: u64, argument: Option<&Value>) -> Vec<u8> {
         }
         None => encoder.count(0),
     }
-    let arguments = buffers::insert(encoder.out);
-    let reply = buffers::take(jlens_call(frame, 0, arguments)).expect("a reply");
-    assert_eq!(jlens_buffer_free(arguments), 1);
+    let arguments = write(frame, &encoder.out);
+    let reply = called(frame, jlens_call(frame, 0, arguments));
     match reply[0] {
         REPLY_ERROR => {
             let envelope: Value = serde_json::from_slice(&reply[1..]).unwrap();
@@ -477,6 +533,78 @@ fn host_functions_call_the_functions_they_receive() {
     );
     assert!(matches!(deep, Reply::Error(e) if e["code"] == "D1011"));
     assert_eq!(jlens_options_free(shallow), 1);
+    assert_eq!(jlens_bindings_free(bindings), 1);
+}
+
+/// A call of a host function, and a call of a function it received, take no lock of a table of
+/// handles: before, the arguments and the reply were buffers by handle, seven locks of their
+/// table a call, which every thread shares (0.40 #47).
+#[test]
+fn a_host_function_s_call_takes_no_lock_that_threads_share() {
+    let bindings = bindings();
+    let scratch = jlens_buffer_new(256);
+    let compile = |source: &str| {
+        let text = buffer(source.as_bytes());
+        let Reply::Handle(expression) = reply(jlens_compile(text)) else {
+            panic!("{source}")
+        };
+        assert_eq!(jlens_buffer_free(text), 1);
+        expression
+    };
+    let calls = compile("$sum([1..50].$add($, 1))");
+    let through = compile("$sum([1..50].$apply(function($x) { $add($x, 1) }, $))");
+    // Past what the area holds at first, both ways, and past what a thread keeps of it.
+    let large = compile("$length($apply($long, 100000)) + $length($args($long(5000))[0])");
+    let run = |expression: u64| {
+        let before = jlens_capi::handles::locks();
+        let replied = jlens_evaluate(expression, 0, bindings, 0, 0, scratch);
+        assert_eq!(replied as u32, 0, "a length, not a handle");
+        let text = buffers::with_cached(scratch, |bytes| {
+            String::from_utf8(bytes[1..(replied >> 32) as usize].to_vec()).unwrap()
+        });
+        (jlens_capi::handles::locks() - before, text.unwrap())
+    };
+    for (expression, result) in [(calls, "1325"), (through, "1325"), (large, "105000")] {
+        assert_eq!(
+            run(expression).1,
+            result,
+            "found, with the locks that takes"
+        );
+        assert_eq!(run(expression), (0, result.to_owned()));
+    }
+    for expression in [calls, through, large] {
+        assert_eq!(jlens_expression_free(expression), 1);
+    }
+    assert_eq!(jlens_buffer_free(scratch), 1);
+    assert_eq!(jlens_bindings_free(bindings), 1);
+}
+
+#[test]
+fn a_reply_or_arguments_past_the_call_s_area_fail_cleanly() {
+    let bindings = bindings();
+    // A length past the area, of any size, and none.
+    for said in ["5000", "1e15", "18446744073709551615"] {
+        let error = failed(&format!("$lie({said})"), bindings);
+        assert_eq!(
+            (&error["code"], &error["token"]),
+            (&json!("U2005"), &json!("reply")),
+            "{said}"
+        );
+    }
+    let none = failed("$lie(0)", bindings);
+    assert_eq!(
+        (&none["code"], &none["token"]),
+        (&json!("U2005"), &json!("reply"))
+    );
+    // Within the area, the bytes there are read as the reply: the arguments, here, an array.
+    let stale = failed("$lie(3)", bindings);
+    assert_eq!(stale["code"], json!("U2005"));
+    assert_eq!(
+        ok("$probe(function() { 1 })", bindings),
+        json!([0, 0, "U2005", "values"])
+    );
+    // The calls after it find their areas as before.
+    assert_eq!(ok("$add(1, 2)", bindings), json!(3));
     assert_eq!(jlens_bindings_free(bindings), 1);
 }
 

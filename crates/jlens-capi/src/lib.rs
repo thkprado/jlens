@@ -3,7 +3,9 @@
 //!
 //! No Rust code dereferences a pointer it is given. Memory crosses the boundary in buffers
 //! owned by Rust and known by handle ([`buffers`]): the host asks for a buffer of `n` bytes,
-//! writes into it through the address Rust exposes, and passes the handle.
+//! writes into it through the address Rust exposes, and passes the handle. A call back gets an
+//! address too, of bytes that are Rust's and valid during the call: a key of the input
+//! ([`source`]), the area of a host function's call ([`host`]).
 //!
 //! # Handles
 //!
@@ -64,7 +66,9 @@
 //! reaches them, through a function of the host that Rust calls back ([`source`]).
 //!
 //! Bindings hold variables and host functions, which Rust calls back too, and which can call
-//! the functions they receive ([`host`]). An evaluation takes their handle, or 0 for none. An
+//! the functions they receive ([`host`]). A call's arguments and its reply cross in an area
+//! of the call's own, at an address, not in buffers by handle, so that a call takes the lock
+//! of no table (0.40 #47). An evaluation takes the bindings' handle, or 0 for none. An
 //! error a host function failed with carries the number the host gave its exception, as
 //! `hostException` in the envelope.
 //!

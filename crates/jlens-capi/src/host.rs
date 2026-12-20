@@ -5,14 +5,17 @@
 //! handle. A host function is a call back into the host:
 //!
 //! ```text
-//! function(context, index, frame, arguments) -> reply
+//! function(context, index, frame, area, area_len, arguments_len) -> reply_len
 //! ```
 //!
 //! with `context` as the bindings were given it, `index` the function's place in the bindings'
-//! list, `frame` the number of this call, and `arguments` the handle of a buffer that Rust frees
-//! once the function returns: an `ARRAY` of values, in which an undefined argument is
-//! `UNDEFINED` and a function `FUNCTION` with its arity. The reply is the handle of a buffer the
-//! host made, which Rust frees:
+//! list, `frame` the number of this call, and `area` the address of the call's area, `area_len`
+//! bytes that are Rust's and that the host reads and writes until the function returns. The
+//! area's first `arguments_len` bytes are the arguments: an `ARRAY` of values, in which an
+//! undefined argument is `UNDEFINED` and a function `FUNCTION` with its arity. The host writes
+//! its reply at the start of the area and returns the reply's length, 0 for none; for a reply
+//! longer than the area, [`area`] makes the area larger first, and tells where it is then. The
+//! reply:
 //!
 //! - [`REPLY_UNDEFINED`]: the result is undefined;
 //! - [`REPLY_VALUES`] then one value: the result;
@@ -31,9 +34,16 @@
 //! `frame` and the argument's index, from the same thread only: the core's handle borrows the
 //! call (ADR 0011), so each call is published in a frame of a scoped thread-local, found by its
 //! number. Once the function has returned, or from another thread, the frame is gone, and the
-//! call fails with `U1005`.
+//! call fails with `U1005`. The arguments of such a call, and its reply, go at the start of
+//! the area too.
+//!
+//! A call's area is its thread's: nothing a host function's call reads or writes goes through
+//! the table of buffers, whose lock every thread shares, and the host crosses into Rust only
+//! for what does not fit the area (0.40 #47). Before, the arguments and the reply were each a
+//! buffer by handle, made and freed at each call: seven locks of that table a call, at which
+//! more threads than processors waited for one another.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,7 +58,27 @@ use crate::values::{Decoder, Encoder, FUNCTION, OBJECT, UNDEFINED, drop_argument
 use crate::{REPLY_ERROR, REPLY_UNDEFINED, REPLY_VALUES, buffers};
 
 /// The host's function that runs its host functions (see the [module](self) documentation).
-pub type Function = extern "C" fn(context: u64, index: u32, frame: u64, arguments: u64) -> u64;
+pub type Function = extern "C" fn(
+    context: u64,
+    index: u32,
+    frame: u64,
+    area: usize,
+    area_len: usize,
+    arguments_len: usize,
+) -> u64;
+
+/// The bytes of a call's area, when its arguments need no more: a reply of a few values fits.
+const AREA: usize = 4096;
+
+/// The most bytes of an area, or of the arguments as written, that a thread keeps for its next
+/// call.
+const KEPT: usize = 64 * 1024;
+
+thread_local! {
+    /// What this thread's last call of a host function wrote its arguments in, and its area,
+    /// for the next call: a call inside a call finds none, and makes its own.
+    static SPARE: Cell<(Vec<u8>, Vec<u8>)> = const { Cell::new((Vec::new(), Vec::new())) };
+}
 
 /// The live bindings. `Bindings` is `Send` and `Sync`: one serves every thread.
 pub(crate) static BINDINGS: Table<Bound> = Table::new();
@@ -173,6 +203,8 @@ pub fn bindings_free(bindings: u64) -> u32 {
 struct Frame<'a> {
     id: u64,
     call: &'a HostCall<'a>,
+    /// The call's area (see the [module](self) documentation).
+    area: &'a RefCell<Vec<u8>>,
     /// The evaluation the call is made in.
     evaluation: Evaluation<'a>,
     /// The call this one runs in, if any: a function of an outer call may still be called.
@@ -216,7 +248,9 @@ fn run(
     args: &[Option<Value>],
     call: &HostCall<'_>,
 ) -> jlens_core::Result<Option<Value>> {
-    let mut encoder = Encoder::new(Vec::new());
+    let (mut written, mut area) = SPARE.take();
+    written.clear();
+    let mut encoder = Encoder::new(written);
     let mut array = jlens_core::output::Builder::array(&mut encoder, args.len());
     for (i, arg) in args.iter().enumerate() {
         match (call.function(i), arg) {
@@ -230,22 +264,35 @@ fn run(
         jlens_core::output::Builder::push(&mut encoder, &mut array, ());
     }
     jlens_core::output::Builder::end_array(&mut encoder, array);
-    let arguments = buffers::insert(encoder.out);
-    if arguments == 0 {
-        return Err(Error::new("U1001").with("message", "Too many live objects in the C API"));
+    let written = encoder.out;
+    let arguments = written.len();
+    if area.len() < arguments.max(AREA) {
+        area.resize(arguments.max(AREA), 0);
     }
+    area[..arguments].copy_from_slice(&written);
+    let area = RefCell::new(area);
+    let (address, room) = {
+        let mut bytes = area.borrow_mut();
+        (bytes.as_mut_ptr().expose_provenance(), bytes.len())
+    };
     let id = NUMBERS.fetch_add(1, Ordering::Relaxed);
-    let reply = framed(id, call, || {
-        crate::upcall(|| function(context, index, id, arguments))
+    let replied = framed(id, call, &area, || {
+        crate::upcall(|| function(context, index, id, address, room, arguments))
     });
-    buffers::free(arguments);
-    let result = match reply {
-        Some(reply) => read_reply(reply, name),
+    let area = area.into_inner();
+    let result = match replied {
+        Some(len) => {
+            let reply = usize::try_from(len).ok().and_then(|len| area.get(..len));
+            read_reply(reply, name)
+        }
         None => Err(Error::new("U1001").with(
             "message",
             crate::no_room(&format!("to call the host function ${name}")),
         )),
     };
+    if written.capacity() <= KEPT && area.capacity() <= KEPT {
+        SPARE.set((written, area));
+    }
     if !FRAME.is_set() {
         // The outermost host call returned: no failure can come back any more.
         FAILURES.with_borrow_mut(Vec::clear);
@@ -253,13 +300,14 @@ fn run(
     result
 }
 
-/// Runs `f` with the frame of call `id` published.
-fn framed<R>(id: u64, call: &HostCall<'_>, f: impl FnOnce() -> R) -> R {
+/// Runs `f` with the frame of call `id`, whose area is `area`, published.
+fn framed<R>(id: u64, call: &HostCall<'_>, area: &RefCell<Vec<u8>>, f: impl FnOnce() -> R) -> R {
     let in_evaluation = |evaluation: &Evaluation<'_>| {
         let enter = |parent: Option<&Frame<'_>>| {
             let frame = Frame {
                 id,
                 call,
+                area,
                 evaluation: *evaluation,
                 parent,
             };
@@ -278,15 +326,17 @@ fn framed<R>(id: u64, call: &HostCall<'_>, f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// The result of a host function, in buffer `reply`.
-fn read_reply(reply: u64, name: &str) -> jlens_core::Result<Option<Value>> {
+/// The result of a host function, from its `reply`: none when it gave a length past its call's
+/// area.
+fn read_reply(reply: Option<&[u8]>, name: &str) -> jlens_core::Result<Option<Value>> {
     let invalid = |message: &str| {
         Error::new("U2005")
             .with("token", "reply")
             .with("message", format!("the host function ${name} {message}"))
     };
-    let bytes = buffers::take(reply).ok_or_else(|| invalid("gave no reply"))?;
+    let bytes = reply.ok_or_else(|| invalid("gave a reply longer than its call's area"))?;
     match bytes.split_first() {
+        None => Err(invalid("gave no reply")),
         Some((&REPLY_UNDEFINED, [])) => Ok(None),
         Some((&REPLY_VALUES, values)) => Decoder::new(values).last_value().map(Some),
         Some((&REPLY_ERROR, envelope)) => {
@@ -329,32 +379,97 @@ fn host_error(envelope: &Value) -> Error {
     error
 }
 
+/// Runs `f` on the area of the host function's call `frame`, while that call runs on this
+/// thread: what a host written in Rust reads and writes it through, as the tests' is, which
+/// has the area's address and no way to use it without `unsafe`. `None` for a call that is not
+/// in progress on this thread, or whose area `f` itself is running on.
+pub fn with_area<R>(frame: u64, f: impl FnOnce(&mut Vec<u8>) -> R) -> Option<R> {
+    if !FRAME.is_set() {
+        return None;
+    }
+    FRAME.with(|mut found| {
+        while found.id != frame {
+            found = found.parent?;
+        }
+        found
+            .area
+            .try_borrow_mut()
+            .ok()
+            .map(|mut area| f(&mut area))
+    })
+}
+
+/// Makes `area` at least `len` bytes, the bytes it holds kept: `false` when it cannot be.
+fn grown(area: &mut Vec<u8>, len: usize) -> bool {
+    if area.len() < len {
+        if area.try_reserve_exact(len - area.len()).is_err() {
+            return false;
+        }
+        area.resize(len, 0);
+    }
+    true
+}
+
+/// The address of the area of the host function's call `frame`, made at least `len` bytes
+/// first, the bytes it held kept: where the host writes a reply, or the arguments of a
+/// [`call`], that the area was too small for, and where it reads a call's reply that was. The
+/// address is valid until the next call of this function or of [`call`] for the frame, or
+/// until the host function returns. 0 for a call that is not in progress on this thread, or
+/// when the area cannot be made that large.
+pub fn area(frame: u64, len: usize) -> usize {
+    with_area(frame, |area| match grown(area, len) {
+        true => area.as_mut_ptr().expose_provenance(),
+        false => 0,
+    })
+    .unwrap_or(0)
+}
+
 /// Calls argument `index`, a function, of the host function's call `frame`, with the arguments
-/// in buffer `arguments` (0 for none), an `ARRAY` of values and `UNDEFINED`s, which stays the
-/// caller's. Replies with the result as values, or the error, whose envelope has a `failure`,
-/// the number to reply with when the host function lets the error through. A call after the
-/// host function returned, or from another thread, fails with `U1005`, and an argument that is
-/// not a function with `U2005`.
+/// in the first `arguments` bytes of that call's area (0 for none), an `ARRAY` of values and
+/// `UNDEFINED`s. Replies with the result as values, or the error, whose envelope has a
+/// `failure`, the number to reply with when the host function lets the error through. The
+/// reply is written at the start of the call's area, made larger when the reply needs it
+/// ([`area`] tells where it is then), and its length returned in the high 32 bits, the low 32
+/// bits 0, which no handle has, as an evaluation replies into its scratch buffer. A call after
+/// the host function returned, or from another thread, fails with `U1005`, in a buffer of its
+/// own, by handle, as there is no area; an argument that is not a function fails with `U2005`.
 pub fn call(frame: u64, index: u32, arguments: u64) -> u64 {
-    reply(call_in(frame, index, arguments))
+    let replied = call_in(frame, index, arguments).unwrap_or_else(|error| error);
+    let written = u32::try_from(replied.len()).ok().filter(|_| {
+        with_area(frame, |area| {
+            let fits = grown(area, replied.len());
+            if fits {
+                area[..replied.len()].copy_from_slice(&replied);
+            }
+            fits
+        }) == Some(true)
+    });
+    match written {
+        Some(len) => u64::from(len) << 32,
+        None => reply(Ok(replied)),
+    }
 }
 
 fn call_in(frame: u64, index: u32, arguments: u64) -> Result<Vec<u8>, Vec<u8>> {
-    let args = arguments_in(arguments)?;
+    let args = arguments_in(frame, arguments)?;
     let reply = call_with(frame, index, &args);
     // Each nests up to 1,000 levels (0.39 #40).
     drop_arguments(args);
     reply
 }
 
-/// The arguments in buffer `arguments`, none for 0.
-fn arguments_in(arguments: u64) -> Result<Vec<Option<Value>>, Vec<u8>> {
-    Ok(match arguments {
-        0 => Vec::new(),
-        arguments => buffers::with(arguments, |bytes| Decoder::new(bytes).last_arguments())
-            .ok_or_else(|| unknown("buffer", arguments))?
-            .map_err(|e| failure(&e, ""))?,
+/// The arguments in the first `len` bytes of the area of call `frame`, none for 0.
+fn arguments_in(frame: u64, len: u64) -> Result<Vec<Option<Value>>, Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    with_area(frame, |area| {
+        let bytes = usize::try_from(len).ok().and_then(|len| area.get(..len));
+        bytes.map(|bytes| Decoder::new(bytes).last_arguments())
     })
+    .ok_or_else(|| failure(&Error::new("U1005"), ""))?
+    .ok_or_else(|| invalid("values", "arguments longer than the call's area".into()))?
+    .map_err(|e| failure(&e, ""))
 }
 
 fn call_with(frame: u64, index: u32, args: &[Option<Value>]) -> Result<Vec<u8>, Vec<u8>> {

@@ -79,9 +79,13 @@ export! {
     /// Frees bindings: 1 when they were live, 0 for an unknown or freed handle.
     jlens_bindings_free(bindings: u64) -> u32 = crate::host::bindings_free, crate::zero;
     /// Calls argument `index`, a function, of the host function's call `frame`, with the
-    /// arguments in buffer `arguments` (values, 0 for none): a reply with the result as values,
-    /// or the error.
+    /// arguments in the first `arguments` bytes of that call's area (values, 0 for none): a
+    /// reply with the result as values, or the error, at the start of the area, its length in
+    /// the high 32 bits and the low 32 bits 0; by handle when there is no such call.
     jlens_call(frame: u64, index: u32, arguments: u64) -> u64 = crate::host::call, crate::api::panicked;
+    /// The address of the area of the host function's call `frame`, made at least `len` bytes
+    /// first, its bytes kept: 0 when no such call runs on this thread, or it cannot be made.
+    jlens_area(frame: u64, len: usize) -> usize = crate::host::area, crate::zero;
     /// Evaluates an expression against the JSON text in buffer `input` (0 for no input), with
     /// bindings `bindings` (0 for none) and options `options` (0 for the defaults): a reply with
     /// the result, as JSON text (`result` 0) or values (`result` 1), or the error, in buffer

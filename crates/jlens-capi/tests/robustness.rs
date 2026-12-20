@@ -715,27 +715,74 @@ thread_local! {
 }
 
 /// A host function: function 0 replies with [`GARBAGE`]; function 1 calls its argument 0, in its own frame and
-/// in one that is not, with [`GARBAGE`] as the arguments, then replies undefined. It cannot
-/// assert: a panic in an `extern "C"` function aborts.
-extern "C" fn replying(_context: u64, index: u32, frame: u64, _arguments: u64) -> u64 {
+/// in one that is not, with [`GARBAGE`] as the arguments, and with arguments of a length it
+/// read there, then replies undefined; function 2 replies with a length it read there, and
+/// writes nothing. It cannot assert: a panic in an `extern "C"` function aborts.
+extern "C" fn replying(
+    _context: u64,
+    index: u32,
+    frame: u64,
+    _area: usize,
+    _room: usize,
+    _arguments: usize,
+) -> u64 {
     let bytes = GARBAGE.with_borrow(Clone::clone);
-    if index == 0 {
-        return buffers::insert(bytes);
+    let said = bytes.iter().fold(0u64, |n, &b| (n << 8) | u64::from(b));
+    match index {
+        0 => return write(frame, &bytes),
+        2 => return said,
+        _ => {}
     }
-    let arguments = buffers::insert(bytes.clone());
-    for (frame, index) in [(frame, 0), (frame ^ 1, 0), (frame, bytes.len() as u32 % 3)] {
-        let called = jlens_call(frame, index, arguments);
+    let calls = [
+        (frame, 0, None),
+        (frame ^ 1, 0, None),
+        (frame, bytes.len() as u32 % 3, None),
+        (frame, 0, Some(said)),
+    ];
+    for (of, index, said) in calls {
+        // Written again each time: a call's reply is written over its arguments.
+        let arguments = write(frame, &bytes);
+        let called = jlens_call(of, index, said.unwrap_or(arguments));
+        // A reply in the area, in a buffer of its own for `CALLED`.
+        let called = match called as u32 {
+            0 => jlens_capi::host::with_area(of, |area| {
+                let reply = area.get(..(called >> 32) as usize).unwrap_or_default();
+                buffers::insert(reply.to_vec())
+            })
+            .unwrap_or(0),
+            _ => called,
+        };
         CALLED.with_borrow_mut(|called_| called_.push(called));
     }
-    jlens_buffer_free(arguments);
-    buffers::insert(vec![REPLY_UNDEFINED])
+    write(frame, &[REPLY_UNDEFINED])
+}
+
+/// Writes `bytes` at the start of the area of call `frame`, made larger first when they do not
+/// fit, and returns their length: 0 when there is no such area.
+fn write(frame: u64, bytes: &[u8]) -> u64 {
+    jlens_area(frame, bytes.len());
+    jlens_capi::host::with_area(frame, |area| match area.get_mut(..bytes.len()) {
+        Some(start) => {
+            start.copy_from_slice(bytes);
+            bytes.len() as u64
+        }
+        None => 0,
+    })
+    .unwrap_or(0)
 }
 
 /// A host function that replies with its arguments, as an array.
-extern "C" fn echoing(_context: u64, _index: u32, _frame: u64, arguments: u64) -> u64 {
+extern "C" fn echoing(
+    _context: u64,
+    _index: u32,
+    frame: u64,
+    _area: usize,
+    _room: usize,
+    arguments: usize,
+) -> u64 {
     let mut reply = vec![REPLY_VALUES];
-    buffers::with(arguments, |bytes| reply.extend_from_slice(bytes));
-    buffers::insert(reply)
+    jlens_capi::host::with_area(frame, |area| reply.extend_from_slice(&area[..arguments]));
+    write(frame, &reply)
 }
 
 proptest! {
@@ -761,13 +808,19 @@ proptest! {
         result in 0u32..2,
     ) {
         GARBAGE.with_borrow_mut(|bytes| *bytes = garbage);
-        let functions = buffers::insert(br#"[{"name": "f"}, {"name": "g", "arity": 1}]"#.to_vec());
+        let functions = buffers::insert(
+            br#"[{"name": "f"}, {"name": "g", "arity": 1}, {"name": "h"}]"#.to_vec(),
+        );
         let Replied::Handle(bindings) = reply(jlens_bindings_new(functions, 0, Some(replying), 0))?
         else {
             return Err(TestCaseError::fail("no bindings"));
         };
         prop_assert_eq!(jlens_buffer_free(functions), 1);
-        for source in ["$f()", "$f(1, 'a')", "[$f(), $f()]", "$g(function($x) { $x })", "$g($f)"] {
+        let sources = [
+            "$f()", "$f(1, 'a')", "[$f(), $f()]", "$g(function($x) { $x })", "$g($f)", "$h()",
+            "$g($h)", "[$h(1), $f()]",
+        ];
+        for source in sources {
             let expression = compiled(source);
             reply(jlens_evaluate(expression, 0, bindings, 0, result, 0))?;
             for called in CALLED.with_borrow_mut(std::mem::take) {

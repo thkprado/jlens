@@ -77,7 +77,11 @@ The system property `jlens.library` points the package at a library outside the 
   throws the same object again. A `JsonataFunction` works on its thread while its call runs.
   A nested evaluation's `Host` shares the outer one's exceptions and failures, so that a number
   means one thing at every level; the C API takes a failure only in the evaluation it belongs
-  to (0.39 #26).
+  to (0.39 #26). The bytes of a call cross in its area (`Host.Area`), the C API's and the
+  thread's: the arguments are read at its address, the reply is written there, and a
+  `JsonataFunction`'s arguments and reply too, with no buffer by handle and no downcall but
+  `jlens_call` itself, and `jlens_area` for what does not fit; whichever side makes the area
+  larger, Java asks where it is then (0.40 #47).
 - **Audits** (0.25 #8) are records, decoded from one reply of values; the input is written
   whole, as the core audits JSON values. An error, a host function's exception included (as the
   cause), is the result's, never thrown. Spans are UTF-16, converted by the C API. Trees nest as

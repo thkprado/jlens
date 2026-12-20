@@ -544,6 +544,48 @@ class HostFunctionTest {
                 () -> evaluate("($f := function($n) { $apply($f, $n + 1) }; $f(0))", CALLING, shallow)).code());
     }
 
+    /**
+     * What a call's area does not hold at first (0.40 #47): arguments, a reply, and the
+     * arguments and the reply of a function the host function calls, each past its 4 KiB; the
+     * area of an outer call made larger from a host function of an evaluation inside it, and
+     * used by the outer call afterwards.
+     */
+    @Test
+    void argumentsAndRepliesLargerThanACallsAreaCross() {
+        JsonataFunction[] kept = new JsonataFunction[1];
+        Bindings[] own = new Bindings[1];
+        try (Bindings bindings = Bindings.builder()
+                .function("long", 1, args -> "x".repeat(((Number) args.get(0)).intValue()))
+                .function("size", 1, args -> ((String) args.get(0)).length())
+                .function("apply", "<fx:x>",
+                        args -> ((JsonataFunction) args.get(0)).call(args.get(1)))
+                .function("grow", 1, args -> {
+                    JsonataFunction f = (JsonataFunction) args.get(0);
+                    String large = (String) f.call("a".repeat(5_000));
+                    String small = (String) f.call("b".repeat(100));
+                    return large.length() + small.length();
+                })
+                .function("outer", 1, args -> {
+                    kept[0] = (JsonataFunction) args.get(0);
+                    try (Expression nested = Expression.compile("$length($inner())")) {
+                        Object inside = nested.evaluateFromJson((String) null, own[0]);
+                        return ((Number) inside).longValue() + ((String) kept[0].call("d")).length();
+                    }
+                })
+                .function("inner", 0, args -> kept[0].call("c".repeat(6_000)))
+                .build()) {
+            own[0] = bindings;
+            assertEquals(100_000L, evaluate("$length($long(100000))", bindings));
+            assertEquals(100_000L, evaluate("$size($long(100000))", bindings));
+            assertEquals(200_000L, evaluate(
+                    "$length($apply(function($n) { $long($n) & $long($n) }, 100000))", bindings));
+            assertEquals(10_200L, evaluate("$grow(function($s) { $s & $s })", bindings));
+            assertEquals(12_002L, evaluate("$outer(function($s) { $s & $s })", bindings));
+            // And a small call after them.
+            assertEquals(3L, evaluate("$size('abc')", bindings));
+        }
+    }
+
     @Test
     void aFunctionCalledOutsideItsHostFunctionFailsWithU1005() {
         List<JsonataFunction> kept = new ArrayList<>();

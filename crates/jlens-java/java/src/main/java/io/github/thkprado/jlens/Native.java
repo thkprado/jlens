@@ -85,6 +85,7 @@ final class Native {
             function("jlens_bindings_new", U64, U64, U64, ValueLayout.ADDRESS, U64);
     private static final MethodHandle BINDINGS_FREE = function("jlens_bindings_free", U32, U64);
     private static final MethodHandle CALL = function("jlens_call", U64, U64, U32, U64);
+    private static final MethodHandle AREA = function("jlens_area", USIZE, U64, USIZE);
     private static final MethodHandle EVALUATE =
             function("jlens_evaluate", U64, U64, U64, U64, U64, U32, U64);
     private static final MethodHandle EVALUATE_DOCUMENT =
@@ -126,9 +127,10 @@ final class Native {
             READER = Linker.nativeLinker().upcallStub(read,
                     FunctionDescriptor.of(U64, U64, U32, U32, U64, USIZE, USIZE), Arena.global());
             MethodHandle call = MethodHandles.lookup().findStatic(Host.class, "call",
-                    MethodType.methodType(long.class, long.class, int.class, long.class, long.class));
+                    MethodType.methodType(long.class, long.class, int.class, long.class, long.class,
+                            long.class, long.class));
             HOST = Linker.nativeLinker().upcallStub(call,
-                    FunctionDescriptor.of(U64, U64, U32, U64, U64), Arena.global());
+                    FunctionDescriptor.of(U64, U64, U32, U64, USIZE, USIZE, USIZE), Arena.global());
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -305,10 +307,30 @@ final class Native {
         }
     }
 
-    /** Calls argument {@code index}, a function, of host function call {@code frame}: a reply. */
+    /**
+     * Calls argument {@code index}, a function, of host function call {@code frame}, with the
+     * arguments in the first {@code arguments} bytes of that call's area. The reply is at the
+     * start of the area when the low half of what it returns is 0, the high half its length; in
+     * a buffer of its own otherwise ({@link #take}).
+     */
     static long call(long frame, int index, long arguments) {
         try {
             return (long) CALL.invokeExact(frame, index, arguments);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    /**
+     * The address of the area of host function call {@code frame}, made at least {@code size}
+     * bytes first, with the bytes it held: valid until the next such call, or the next {@link
+     * #call}, for the frame.
+     */
+    static long area(long frame, long size) {
+        try {
+            long address = (long) AREA.invokeExact(frame, size);
+            if (address == 0) throw new OutOfMemoryError("jlens: no area of " + size + " bytes");
+            return address;
         } catch (Throwable e) {
             throw failed(e);
         }
@@ -599,6 +621,12 @@ final class Native {
         return MemorySegment.ofAddress(address).reinterpret(length).toArray(ValueLayout.JAVA_BYTE);
     }
 
+    /** Copies {@code bytes} to {@code address}, which the C API gave with room for them. */
+    static void write(long address, byte[] bytes) {
+        MemorySegment.copy(bytes, 0, MemorySegment.ofAddress(address).reinterpret(bytes.length),
+                ValueLayout.JAVA_BYTE, 0, bytes.length);
+    }
+
     /** A new buffer holding {@code bytes}: its handle, which the caller frees. */
     static long buffer(byte[] bytes) {
         try {
@@ -746,7 +774,7 @@ final class Native {
     }
 
     /** A copy of the bytes of reply {@code reply}, which is freed, even when the copy fails. */
-    private static byte[] take(long reply) {
+    static byte[] take(long reply) {
         if (reply == 0) throw new OutOfMemoryError("jlens: no buffer for a reply");
         try {
             return bytes(reply);
