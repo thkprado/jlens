@@ -116,8 +116,9 @@ The parts (the first three when none is given):
   times one rule's evaluation on one thread against lists of 1, 19 and 141 items, which gives
   what a call costs. A second runs the group as an application does: each task of a pool makes
   a document, evaluates the 49 rules against it and closes it, 140 tasks a round over lists of
-  1, 1, 1, 1, 1, 19 and 141 items in turn, on one thread, on as many as the processors and on
-  five times as many. It gives an evaluation of the group against a list of one item at its
+  1, 1, 1, 1, 1, 19 and 141 items in turn, on one thread, on as many as the processors, on
+  five times as many, on a pool of 200 threads, an application server's, and on virtual
+  threads, one a task. It gives an evaluation of the group against a list of one item at its
   median and at its 95th percentile, where threads that wait for one another show, and a
   round's time (20 rounds after 5), and the same for the rules without the call evaluated
   against Java objects, which are read through a call back too, and against the JSON text,

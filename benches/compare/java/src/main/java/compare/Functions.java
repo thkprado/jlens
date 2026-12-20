@@ -10,9 +10,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * The part {@code functions} of {@link Compare}, run only when named, jlens alone: a small group
@@ -22,7 +24,11 @@ import java.util.concurrent.Future;
  * application does: each task of a pool makes a document, evaluates every rule against it and
  * closes it, on one thread, on as many as the processors and on five times as many, and gives an
  * evaluation of the group at its median and at its 95th percentile, where threads that wait for
- * one another show, and the time of a round of tasks. A third form evaluates, against a
+ * one another show, and the time of a round of tasks; then on a pool of 200 threads, an
+ * application server's, more than the package's 64 slots of scratch buffers, and on virtual
+ * threads, one a task, both with their numbers apart, as an application's threads have them
+ * when it makes others meanwhile: a pool's threads numbered in a row run their tasks on slots
+ * in a row, and seldom meet on one (roadmap 0.40 #50). A third form evaluates, against a
  * document, rules that give a text of 5 KiB: a reply longer than the 4 KiB of a new scratch
  * buffer (roadmap 0.40 #49). A fourth evaluates the rules without the call against Java objects,
  * which the C API reads through a call back too, and a fifth against the JSON text itself, parsed
@@ -42,6 +48,10 @@ final class Functions {
     static final int TASKS = 140;
     static final int ROUNDS = 20;
     static final int WARM_UP = 5;
+
+    /** The threads of an application server's pool, and the count that stands for virtual ones. */
+    static final int SERVER = 200;
+    static final int VIRTUAL = 0;
 
     /** The characters of the text a rule of the fifth form gives: the document's note. */
     static final int NOTE = 5_000;
@@ -102,6 +112,30 @@ final class Functions {
         return s.append("]}").toString();
     }
 
+    /**
+     * A factory that leaves up to 63 numbers between its threads and the next, so that each
+     * falls on any of the package's slots: a thread takes its number when it is made, started
+     * or not.
+     */
+    static ThreadFactory apart(ThreadFactory factory) {
+        Random random = new Random(50);
+        return task -> {
+            synchronized (random) {
+                for (int skip = random.nextInt(64); skip > 0; skip--)
+                    Thread.ofVirtual().unstarted(() -> {});
+                return factory.newThread(task);
+            }
+        };
+    }
+
+    static ExecutorService executor(int threads) {
+        if (threads == VIRTUAL)
+            return Executors.newThreadPerTaskExecutor(apart(Thread.ofVirtual().factory()));
+        if (threads == SERVER)
+            return Executors.newFixedThreadPool(threads, apart(Executors.defaultThreadFactory()));
+        return Executors.newFixedThreadPool(threads);
+    }
+
     static void run() throws Exception {
         try (Bindings functions = Bindings.builder()
                 .function("digits", 1, args -> digitsOf(args.getFirst())).build()) {
@@ -158,7 +192,8 @@ final class Functions {
     /** The second table: the group evaluated by the tasks of a pool. */
     static void pool(Expression[][] forms, Read[] cuts, Bindings functions) throws Exception {
         int cores = Runtime.getRuntime().availableProcessors();
-        int[] counts = Arrays.stream(new int[] {1, cores, 5 * cores}).distinct().toArray();
+        int[] counts = Arrays.stream(new int[] {1, cores, 5 * cores, SERVER, VIRTUAL}).distinct()
+            .toArray();
         byte[][] plain = Arrays.stream(MIX)
             .mapToObj(n -> document(n).getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
         byte[][] noted = Arrays.stream(MIX)
@@ -187,7 +222,7 @@ final class Functions {
             for (int threads : counts) {
                 List<Long> small = new ArrayList<>();
                 List<Long> rounds = new ArrayList<>();
-                try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+                try (ExecutorService pool = executor(threads)) {
                     for (int round = -WARM_UP; round < ROUNDS; round++) {
                         List<Future<Long>> tasks = new ArrayList<>(TASKS);
                         long start = System.nanoTime();
@@ -232,7 +267,8 @@ final class Functions {
                         if (round >= 0) rounds.add(System.nanoTime() - start);
                     }
                 }
-                System.out.println("| " + names[form] + ", " + threads
+                System.out.println("| " + names[form] + ", "
+                    + (threads == VIRTUAL ? "virtual" : threads)
                     + (threads == 1 ? " thread | " : " threads | ")
                     + Compare.microseconds(at(small, 0.50) / 1e3) + " | "
                     + Compare.microseconds(at(small, 0.95) / 1e3) + " | "
