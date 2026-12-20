@@ -1292,3 +1292,159 @@ evaluation, makes a buffer and frees one, three locks, which the harness's pools
 at most on the M1, each on a slot of its own, never meet (#50). Logs: `~/workspaces/logs/040-49` on the M1 (scripts
 `m040-49b.sh` and `m040-49c.sh` there; `functions-9.log` has the nine rounds), `~/g1-filter-49`
 in WSL.
+
+## #50: threads that meet on a slot of scratch buffers
+
+#49 read in `Native` that the Java package keeps its scratch buffers in 64 slots, chosen by the
+thread's number, one buffer a slot: an evaluation that finds its slot empty, another thread of
+the slot being in an evaluation, makes a buffer of 4 KiB, and the release that finds the slot
+filled frees one, three locks of the table of buffers. A reply past 4 KiB does not fit the new
+buffer: it comes in a buffer of its own (four more) and `Native.fitting` makes a larger scratch
+buffer (three more). The harness's pools, 40 threads at most on the M1 and numbered in a row,
+have a slot each.
+
+**Counted first.** `Native.scratchesMade()` counts the scratch buffers made, for the tests. A
+probe with the harness's tasks (a document made, 49 evaluations of a rule against it, the
+document closed; 140 and 400 tasks a round, 25 rounds), the buffers made in 171,500 and in
+490,000 evaluations:
+
+| | 140 tasks a round | 400 tasks a round |
+|---|---:|---:|
+| The M1: a pool of 200 threads | 88 | 51 |
+| virtual threads, one a task | 2 | 21 |
+| The Ryzen (Windows, 16 processors): a pool of 80 threads | 473 | 1,209 |
+| a pool of 200 threads | 286 | 877 |
+| virtual threads | 59 | 294 |
+| Linux on four processors (WSL): a pool of 200 threads | 39 | 604 |
+| virtual threads | 1 | 30 |
+
+Less than three evaluations in a thousand make a buffer. A pool's threads are numbered in a row
+and take their tasks in turn, so the threads that run at one moment are neighbours, on slots
+beside one another; virtual threads made one a task are numbered in a row too.
+
+**The harness.** `cargo xtask java-compare functions` gains two pools in its second table: 200
+threads, an application server's, and virtual threads, one a task. Numbered in a row, as they
+first were, they showed nothing on the M1 (`java-compare ab`, five rounds, the package against
+the same with 1,024 slots, where no two threads of a pool share one): every row of the two
+pools within −4.6% and +1.7%, none marked. Both now take their numbers apart: the factory
+leaves up to 63 numbers before each thread, as an application does that makes other threads
+meanwhile, so each falls on any slot. The same comparison then (the M1, five rounds): the rules
+that give 5 KiB on 200 threads read 181.0 → 175.5 µs at the median (−3.1%) and 500.7 → 475.1 µs
+at the 95th percentile (−5.1%, marked: no run of one JAR reaches the other's), the first run
+having read −4.6% there; the other rows of the two pools within −2.3% and +2.1%, and the rounds
+within −1.4% and +1.3%. The count with numbers apart is still small (the M1: 110 and 302 for
+the pool of 200 threads, 326 and 1,060 for virtual threads): the tasks are short, and few of
+those that run at one moment fall on one slot.
+
+**Threads on one slot.** What two threads of a slot cost when they do evaluate at once, the
+harness does not say, so a probe makes threads until their numbers fall on one slot and has
+each evaluate one expression against a `Document` 400,000 times, beside as many threads on
+slots of their own (`SlotProbeTest.java`, kept with the notes; three runs each, the median).
+On the M1, with one buffer a slot:
+
+| Result, threads | Evaluations that make a buffer | On one slot | On slots of their own | |
+|---|---:|---:|---:|---:|
+| A boolean, 2 | 0.2 to 0.4% | 335 ms | 323 ms | +4% |
+| 4 | 0.4 to 0.5% | 346 ms | 334 ms | +4% |
+| 8 | 7% | 895 ms | 519 ms | ×1.7 |
+| 5 KiB, 2 | 31% | 858 ms | 778 ms | +10% |
+| 4 | 64% | 1,516 ms | 856 ms | ×1.8 |
+| 8 | 48% | 5,665 ms | 1,347 ms | ×4.2 |
+
+It is the lock, and the reply past 4 KiB is where it costs: each buffer made for a taken slot
+is too small for the reply, ten locks where a short result takes three. A buffer is freed when
+two threads of the slot are outside an evaluation at once, and made again when both are in
+one: with a short result each is in an evaluation nearly all the time and keeps its buffer,
+and the Java string of 5,000 characters made after each evaluation, it seems, is what leaves
+the two outside more often.
+
+Two threads share a slot when their numbers are a multiple of 64 apart. Up to 64 threads
+numbered in a row never do. Threads numbered as chance has it do: each of 8 that evaluate at
+once has another on its slot 10 times in 100, each of 16, 21 times, each of 64, 63 times. An
+evaluation inside a host function always found its thread's slot empty.
+
+**The change.** A slot keeps up to four buffers, in four entries beside one another of the
+pool's array, the slots 32 entries apart (ADR 0021's amendment). An evaluation takes the
+buffer of its slot's first place, as before, one of the three others when that is empty, and
+makes one only when the four are; its release puts the buffer in the first empty place and
+frees it only when the four are filled. Two threads of a slot so keep a buffer each, and an
+evaluation inside a host function keeps its own beside the outer one's. The look in the other
+places and the search for an empty one are methods apart from `acquire` and `release`: with
+the loop inside `release`, the rows against Java objects read 2 to 7% more at the median in a
+first run of five rounds (rounds unchanged, none marked).
+
+The probe again, the M1, the same threads on one slot before and after, and on slots of their
+own:
+
+| Result, threads | Buffers made | One place a slot | Four places | On slots of their own |
+|---|---:|---:|---:|---:|
+| A boolean, 2 | 2 | 335 ms | 334 ms | 323 ms |
+| 4 | 4 | 346 ms | 346 ms | 335 ms |
+| 8 | 0.2% of the evaluations | 895 ms | 594 ms | 503 ms |
+| 5 KiB, 2 | 4 | 858 ms | 801 ms | 775 ms |
+| 4 | 7 | 1,516 ms | 939 ms | 842 ms |
+| 8 | 8% of the evaluations | 5,665 ms | 1,931 ms | 1,318 ms |
+
+Up to four threads of a slot make a buffer each, and one more each when it grows to the reply.
+What they still take above slots of their own, 3 to 12%, is the cache line they share: each
+evaluation writes the slot's entries twice. Eight threads on one slot, which chance does not
+give, are more than its places, and make buffers still. With the harness's tasks and numbers
+apart, the M1 counts 11 and 0 buffers made for the pool of 200 threads, 42 and 23 for virtual
+threads, where it counted 110 and 302, 326 and 1,060.
+
+Under Linux (WSL on the Ryzen, in use, 16 processors), the probe with results of 5 KiB: two
+threads on one slot 1,224 → 1,136 ms (1,137 on slots of their own), four 1,543 → 1,339 (1,339),
+eight 3,594 → 2,196 (1,925); with a short result eight read 953 → 838 (815). The lock costs
+less there, as #48 and #49 found, and the same buffers were made: 57% of the evaluations for
+four threads with 5 KiB, 7 buffers after.
+
+**The harness on the M1** (macOS 27.2.1, idle, thermal pressure nominal; `java-compare ab` of
+the package with one place a slot and of the package as committed, `functions --engines
+jlens`, nine rounds), the two new pools, an evaluation of the 49 rules against a list of one
+item in µs and a round in ms:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| A result of 5 KiB, 200 threads: median | 178.4 | 179.5 | +0.6% |
+| 95th percentile | 497.9 | 492.5 | −1.1% |
+| a round | 32.57 | 32.62 | +0.2% |
+| virtual threads: median | 151.1 | 154.9 | +2.5% |
+| 95th percentile | 391.8 | 381.8 | −2.6% |
+| a round | 32.83 | 32.83 | +0.0% |
+| With the host function, 200 threads: median | 160.6 | 160.6 | −0.0% |
+| 95th percentile | 489.6 | 496.0 | +1.3% |
+| a round | 51.88 | 52.44 | +1.1% |
+| Java objects, 200 threads: median | 131.9 | 134.1 | +1.7% |
+| virtual threads: median | 131.6 | 138.0 | +4.8% |
+| a round | 35.57 | 35.79 | +0.6% |
+
+No row is marked, of the 75 of that table or the six of the first. The harness's tasks seldom meet on a slot, so what
+1,024 slots showed at the 95th percentile of the rules that give 5 KiB on 200 threads (−4.6%
+and −5.1%) reads −1.1% here and −3.2% in the first run of five rounds: within what the runs
+spread (6 and 10%). The rows against Java objects read +0.4% to +1.7% at the median on the
+fixed pools and +4.8% on virtual threads, with 95th percentiles within −0.9% and +0.9% and
+rounds within −0.2% and +0.6%; the runs of the new package spread 6 to 8% there, those of the
+old 2 to 3%.
+
+**The other cases** (the M1, the same two packages, five rounds each): `rules --engines jlens`,
+the 2,000 rules in a row and in turn on one thread within −0.3% and +0.1%, and on 1 to 8
+threads within −0.5% and +1.1%; `cases --engines jlens`, the 36 rows of `benches/cases.json`
+within −1.4% (`path` against a `Document`, 0.202 → 0.199 µs) and +1.7% (`index into 10,000
+items`, 0.357 → 0.363 µs); `cases --engines jlens,jlens-objects`, the same against Java
+objects, 36 rows within −1.9% (`object constructor`, 99.9 → 98.1 µs) and +2.1% (`index in a
+variable`, 1.126 → 1.150 µs). None marked.
+
+**Under Linux on four processors** (WSL on the Ryzen, in use; `taskset -c 8,10,12,14`, eight
+rounds, `functions --engines jlens`): no row marked; the medians of the second table within
+−1.0% and +0.3%, its rounds within −1.8% and +2.8%, the first table within −0.7% and +0.4%.
+The 95th percentiles read −9.4% to +3.0%, their runs spreading up to 496% on that machine.
+
+**Left.** Threads of one slot that evaluate at once write one cache line, 3 to 12% on the M1
+for up to four of them, and more than four of a slot at once still make buffers; a place for
+each thread of a slot would need the slot to know its threads. The buffers kept may now be
+16 MiB (64 slots of four buffers of up to 64 KiB), where they were at most 4 MiB: a slot has a
+second only once two of its threads were in evaluations at once. Logs: `~/workspaces/logs` on
+the M1, `040-50` (in a row, against 1,024 slots), `040-50b` (numbers apart, against 1,024
+slots, and the probe with one place), `040-50c` (four places, the loop inside `release`) and
+`040-50d` (as committed), with the scripts `m040-50{,b,c,d,f}.sh`; `~/g1-filter-50` (in a
+row) and `~/g1-filter-50c` (as committed) in WSL.
