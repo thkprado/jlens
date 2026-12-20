@@ -1,0 +1,200 @@
+package compare;
+
+import io.github.thkprado.jlens.Bindings;
+import io.github.thkprado.jlens.Document;
+import io.github.thkprado.jlens.Expression;
+import io.github.thkprado.jlens.Options;
+import io.github.thkprado.jlens.Read;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+/**
+ * The part {@code functions} of {@link Compare}, run only when named, jlens alone: a small group
+ * of rules whose filter calls a host function for each item of a list, beside the same rules
+ * without the call (roadmap 0.40 #47). The first table times one rule's evaluation on one
+ * thread, by the list's length, which gives what a call costs. The second runs the group as an
+ * application does: each task of a pool makes a document, evaluates every rule against it and
+ * closes it, on one thread, on as many as the processors and on five times as many, and gives an
+ * evaluation of the group at its median and at its 95th percentile, where threads that wait for
+ * one another show, and the time of a round of tasks. A third form evaluates the rules without
+ * the call against Java objects, which the C API reads through a call back too.
+ */
+final class Functions {
+    private Functions() {}
+
+    /** The rules of the group. */
+    static final int RULES = 49;
+
+    /** The items of the lists: of the first table's rows, and of a round's documents in turn. */
+    static final int[] ITEMS = {1, 19, 141};
+    static final int[] MIX = {1, 1, 1, 1, 1, 19, 141};
+
+    /** The tasks of a round, the rounds timed, and those run first. */
+    static final int TASKS = 140;
+    static final int ROUNDS = 20;
+    static final int WARM_UP = 5;
+
+    /** The lengths of the prefixes a rule tests. */
+    static final int[] PREFIXES = {5, 4, 2};
+
+    /** {@code n} digits that start with 9, which no code of the documents does. */
+    static String digits(int seed, int n) {
+        int below = (int) Math.pow(10, n - 1);
+        return "9" + String.format("%0" + (n - 1) + "d", Math.floorMod(seed * 7919, below));
+    }
+
+    /** Rule {@code m}: whether an item's code starts with one of three prefixes. */
+    static String rule(int m, boolean host) {
+        StringBuilder s = new StringBuilder("(\n");
+        for (int p = 0; p < PREFIXES.length; p++)
+            s.append("  $p").append(p).append(" := [\"").append(digits(m * 3 + p, PREFIXES[p]))
+                .append("\"];\n");
+        s.append("  $exists(items[(\n    $id := ").append(host ? "$digits(code)" : "code")
+            .append(";\n    ");
+        for (int p = 0; p < PREFIXES.length; p++)
+            s.append(p == 0 ? "" : " or ").append("$substring($id, 0, ").append(PREFIXES[p])
+                .append(") in $p").append(p);
+        return s.append("\n  )])\n)").toString();
+    }
+
+    /** The host function: the digits of a text, padded to eight. */
+    static String digitsOf(Object value) {
+        if (value == null) return null;
+        StringBuilder s = new StringBuilder(8);
+        String text = value.toString();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= '0' && c <= '9') s.append(c);
+        }
+        while (s.length() < 8) s.append('0');
+        return s.toString();
+    }
+
+    static String document(int items) {
+        StringBuilder s = new StringBuilder("{\"unit\":\"0000001\",\"items\":[");
+        for (int i = 0; i < items; i++)
+            s.append(i == 0 ? "" : ",").append("{\"index\":").append(i)
+                .append(",\"code\":\"12-345-678\",\"description\":\"an item of the list\",")
+                .append("\"quantity\":").append(i + 1).append('}');
+        return s.append("]}").toString();
+    }
+
+    static void run() throws Exception {
+        try (Bindings functions = Bindings.builder()
+                .function("digits", 1, args -> digitsOf(args.getFirst())).build()) {
+            Expression[][] forms = new Expression[2][RULES];
+            Read[] cuts = new Read[2];
+            for (int form = 0; form < 2; form++) {
+                List<Read> reads = new ArrayList<>();
+                for (int m = 0; m < RULES; m++) {
+                    forms[form][m] = Expression.compile(rule(m, form == 0));
+                    reads.add(forms[form][m].reads(functions).input());
+                }
+                cuts[form] = Read.union(reads);
+            }
+            single(forms, cuts, functions);
+            pool(forms, cuts, functions);
+        }
+    }
+
+    /** The first table: one rule's evaluation, the rules in turn, on one thread. */
+    static void single(Expression[][] forms, Read[] cuts, Bindings functions) throws Exception {
+        System.out.println();
+        System.out.printf("Microseconds per evaluation of one of %d rules whose filter tests each "
+            + "item of a list, with a host function called for each item and without it:%n%n", RULES);
+        System.out.println("| Items | With the host function | Without it |");
+        System.out.println("|---|---:|---:|");
+        for (int items : ITEMS) {
+            StringBuilder row = new StringBuilder("| " + items + " |");
+            for (int form = 0; form < 2; form++) {
+                Expression[] rules = forms[form];
+                try (Document doc = Document.fromJson(document(items), cuts[form])) {
+                    for (Expression rule : rules) check(rule, doc, functions);
+                    int[] next = {0};
+                    Compare.Op op = () -> rules[next[0]++ % RULES]
+                        .evaluate(doc, Map.of(), functions, Options.DEFAULTS);
+                    row.append(" ").append(Compare.microseconds(Compare.measure(op))).append(" |");
+                }
+            }
+            System.out.println(row);
+        }
+    }
+
+    static void check(Expression rule, Document doc, Bindings functions) {
+        Object result = rule.evaluate(doc, Map.of(), functions, Options.DEFAULTS);
+        if (result != Boolean.FALSE) throw new IllegalStateException("a rule gave " + result);
+    }
+
+    /** The second table: the group evaluated by the tasks of a pool. */
+    static void pool(Expression[][] forms, Read[] cuts, Bindings functions) throws Exception {
+        int cores = Runtime.getRuntime().availableProcessors();
+        int[] counts = Arrays.stream(new int[] {1, cores, 5 * cores}).distinct().toArray();
+        byte[][] texts = Arrays.stream(MIX)
+            .mapToObj(n -> document(n).getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
+        System.out.println();
+        System.out.printf("The %d rules evaluated against a document by each task of a pool, %d "
+            + "tasks a round over lists of %s items in turn: microseconds of an evaluation of the "
+            + "rules against a list of 1 item, and milliseconds of a round:%n%n",
+            RULES, TASKS, Arrays.toString(MIX));
+        System.out.println("| Form and threads | Median | 95th percentile | A round |");
+        System.out.println("|---|---:|---:|---:|");
+        String[] names = {"With the host function", "Without it", "Without it, Java objects"};
+        for (int form = 0; form < 3; form++) {
+            boolean objects = form == 2;
+            Expression[] rules = forms[Math.min(form, 1)];
+            Read cut = cuts[Math.min(form, 1)];
+            for (int threads : counts) {
+                List<Long> small = new ArrayList<>();
+                List<Long> rounds = new ArrayList<>();
+                try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+                    for (int round = -WARM_UP; round < ROUNDS; round++) {
+                        List<Future<Long>> tasks = new ArrayList<>(TASKS);
+                        long start = System.nanoTime();
+                        for (int k = 0; k < TASKS; k++) {
+                            byte[] text = texts[k % texts.length];
+                            tasks.add(pool.submit(() -> {
+                                if (objects) {
+                                    Object input = Engine.JACKSON.readValue(text, Object.class);
+                                    long from = System.nanoTime();
+                                    for (Expression rule : rules) {
+                                        Object result = rule.evaluate(input);
+                                        if (result != Boolean.FALSE)
+                                            throw new IllegalStateException("a rule gave " + result);
+                                    }
+                                    return System.nanoTime() - from;
+                                }
+                                try (Document doc = Document.fromJson(text, cut)) {
+                                    long from = System.nanoTime();
+                                    for (Expression rule : rules) check(rule, doc, functions);
+                                    return System.nanoTime() - from;
+                                }
+                            }));
+                        }
+                        for (int k = 0; k < TASKS; k++) {
+                            long time = tasks.get(k).get();
+                            if (round >= 0 && MIX[k % MIX.length] == 1) small.add(time);
+                        }
+                        if (round >= 0) rounds.add(System.nanoTime() - start);
+                    }
+                }
+                System.out.println("| " + names[form] + ", " + threads
+                    + (threads == 1 ? " thread | " : " threads | ")
+                    + Compare.microseconds(at(small, 0.50) / 1e3) + " | "
+                    + Compare.microseconds(at(small, 0.95) / 1e3) + " | "
+                    + Compare.microseconds(at(rounds, 0.50) / 1e6) + " |");
+            }
+        }
+        for (Expression[] rules : forms) for (Expression rule : rules) rule.close();
+    }
+
+    static double at(List<Long> values, double q) {
+        long[] sorted = values.stream().mapToLong(Long::longValue).sorted().toArray();
+        return sorted[(int) Math.min(sorted.length - 1, Math.round(q * (sorted.length - 1)))];
+    }
+}

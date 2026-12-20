@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.LongAdder;
  * microseconds per evaluation and in evaluations per second on many threads. Run by
  * {@code cargo xtask java-compare}, in this project's directory; the arguments are the parts to
  * run ({@code documents}, {@code cases}, {@code threads}, all three when none is given,
- * {@code limits}, {@code variables} and {@code rules}), then optionally {@code --engines
+ * {@code limits}, {@code variables}, {@code rules} and {@code functions}), then optionally {@code --engines
  * jlens,jsonata-java,...} and {@code --sizes 1000,100000}. With {@code --exact}, as {@code cargo xtask java-compare ab} runs it, the tables
  * hold the numbers alone, to the tenth of a nanosecond.
  *
@@ -33,6 +33,8 @@ import java.util.concurrent.atomic.LongAdder;
  *       Document} ({@link Variables}).
  *   <li>{@code rules}: some thousands of expressions of one shape, each evaluated many times in
  *       a row, then one evaluation each in turn ({@link Rules}).
+ *   <li>{@code functions}: jlens alone, a group of rules that call a host function for each item
+ *       of a list, on one thread and by the tasks of a pool ({@link Functions}).
  * </ul>
  *
  * <p>Each engine is timed on an input converted once and on JSON text parsed at each call,
@@ -60,8 +62,8 @@ public final class Compare {
                 case "--sizes" ->
                     sizes = Arrays.stream(args[++i].split(",")).mapToInt(Integer::parseInt).toArray();
                 case "--exact" -> exact = true;
-                case "documents", "cases", "threads", "limits", "variables", "rules" ->
-                    parts.add(args[i]);
+                case "documents", "cases", "threads", "limits", "variables", "rules",
+                        "functions" -> parts.add(args[i]);
                 default -> throw new IllegalArgumentException("unknown argument " + args[i]);
             }
         }
@@ -77,6 +79,7 @@ public final class Compare {
                 case "limits" -> Limits.run(engines);
                 case "variables" -> Variables.run(sizes);
                 case "rules" -> Rules.run(engines);
+                case "functions" -> Functions.run();
                 default -> threads(engines);
             }
         }
