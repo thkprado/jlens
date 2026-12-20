@@ -1286,6 +1286,9 @@ are within −2.3% and +2.3%, none marked.
 (`group-by` against a `Document`), none marked.
 
 **Left.** A reply past 64 KiB still comes in a buffer of its own, four locks, as an input past
-it has its own; not measured at that size. Logs: `~/workspaces/logs/040-49` on the M1 (scripts
+it has its own; not measured at that size. Read in `Native` while looking for what hid the
+wait: an evaluation that finds its slot empty, a thread of the same slot being in an
+evaluation, makes a buffer and frees one, three locks, which the harness's pools, of 40 threads
+at most on the M1, each on a slot of its own, never meet (#50). Logs: `~/workspaces/logs/040-49` on the M1 (scripts
 `m040-49b.sh` and `m040-49c.sh` there; `functions-9.log` has the nine rounds), `~/g1-filter-49`
 in WSL.
