@@ -1908,6 +1908,96 @@ fn an_evaluation_whose_input_is_in_a_buffer_its_thread_keeps_takes_no_lock() {
 }
 
 #[test]
+fn a_reply_longer_than_its_scratch_buffer_takes_the_buffers_lock_four_times() {
+    // A reply that does not fit the scratch buffer comes in a buffer of its own, which the host
+    // reads and frees: the buffer made, its address and its length asked, and freed, four locks
+    // of the table every thread shares, whatever the input. With a scratch buffer as long as the
+    // reply the same evaluation takes none, so the Java package's grows to its replies (0.40 #49).
+    use jlens_capi::handles::locks;
+    /// A kind of input: its name, what the host writes first, and the evaluation.
+    type Kind<'a> = (&'a str, &'a dyn Fn(), &'a dyn Fn() -> u64);
+    let text = r#"{"unit": "1", "items": [{"code": "12", "n": 1}]}"#;
+    let input: Value = serde_json::from_str(text).unwrap();
+    let expression = compile("$pad(items[0].code, 600, 'x')");
+    let constant = compile("$pad('12', 600, 'x')");
+    let doc = document(text, None);
+    let expected = format!("\"12{}\"", "x".repeat(598));
+    // The reply as the Java package reads it: from the scratch buffer, or from its own buffer,
+    // whose address and length it asks before it frees it.
+    let read = |scratch: u64, replied: u64| {
+        let reply = match replied as u32 {
+            0 => in_scratch(scratch, replied),
+            _ => {
+                assert_ne!(jlens_buffer_address(replied), 0);
+                assert_eq!(jlens_buffer_len(replied), expected.len() + 1);
+                buffers::take(replied).unwrap()
+            }
+        };
+        assert_eq!(reply[0], REPLY_JSON);
+        String::from_utf8(reply[1..].to_vec()).unwrap()
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                host::Host::know(&["unit", "items", "code", "n"]);
+                for (size, taken) in [(256, 4), (1024, 0)] {
+                    let scratch = jlens_buffer_new(size);
+                    // What the host writes before each evaluation, outside the count.
+                    let write_text = || fill(scratch, text.as_bytes());
+                    let write_level = || {
+                        let level = host::Host::start_into(&input, host::PLAIN, scratch);
+                        assert_eq!(level, scratch, "the input's level fits");
+                    };
+                    let on_text =
+                        || jlens_evaluate(expression, scratch, text.len(), 0, 0, 0, scratch);
+                    let on_values = || {
+                        jlens_evaluate_source(
+                            expression,
+                            scratch,
+                            Some(host::READER),
+                            host::PLAIN,
+                            0,
+                            0,
+                            0,
+                            scratch,
+                        )
+                    };
+                    let on_document = || jlens_evaluate_document(expression, doc, 0, 0, 0, scratch);
+                    let on_nothing = || jlens_evaluate(constant, 0, 0, 0, 0, 0, scratch);
+                    let kinds: [Kind; 4] = [
+                        ("JSON text", &write_text, &on_text),
+                        ("the host's values", &write_level, &on_values),
+                        ("a document", &|| (), &on_document),
+                        ("no input", &|| (), &on_nothing),
+                    ];
+                    for (kind, write, evaluate) in kinds {
+                        let counted = || {
+                            write();
+                            let before = locks();
+                            let reply = read(scratch, evaluate());
+                            let taken = locks() - before;
+                            host::Host::finish();
+                            (taken, reply)
+                        };
+                        counted();
+                        assert_eq!(
+                            counted(),
+                            (taken, expected.clone()),
+                            "{kind}, a scratch buffer of {size} bytes"
+                        );
+                    }
+                    assert_eq!(jlens_buffer_free(scratch), 1);
+                }
+            });
+        }
+    });
+    assert_eq!(jlens_document_free(doc), 1);
+    for expression in [expression, constant] {
+        assert_eq!(jlens_expression_free(expression), 1);
+    }
+}
+
+#[test]
 fn json_text_is_the_first_bytes_of_its_buffer() {
     let expression = compile("a");
     let buffer = buffer(r#"{"a": 1}xx"#);

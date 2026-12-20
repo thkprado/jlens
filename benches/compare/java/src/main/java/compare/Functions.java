@@ -22,9 +22,11 @@ import java.util.concurrent.Future;
  * application does: each task of a pool makes a document, evaluates every rule against it and
  * closes it, on one thread, on as many as the processors and on five times as many, and gives an
  * evaluation of the group at its median and at its 95th percentile, where threads that wait for
- * one another show, and the time of a round of tasks. A third form evaluates the rules without
- * the call against Java objects, which the C API reads through a call back too, and a fourth
- * against the JSON text itself, parsed by each evaluation (roadmap 0.40 #48).
+ * one another show, and the time of a round of tasks. A third form evaluates, against a
+ * document, rules that give a text of 5 KiB: a reply longer than the 4 KiB of a new scratch
+ * buffer (roadmap 0.40 #49). A fourth evaluates the rules without the call against Java objects,
+ * which the C API reads through a call back too, and a fifth against the JSON text itself, parsed
+ * by each evaluation (roadmap 0.40 #48).
  */
 final class Functions {
     private Functions() {}
@@ -41,6 +43,9 @@ final class Functions {
     static final int ROUNDS = 20;
     static final int WARM_UP = 5;
 
+    /** The characters of the text a rule of the fifth form gives: the document's note. */
+    static final int NOTE = 5_000;
+
     /** The lengths of the prefixes a rule tests. */
     static final int[] PREFIXES = {5, 4, 2};
 
@@ -50,8 +55,12 @@ final class Functions {
         return "9" + String.format("%0" + (n - 1) + "d", Math.floorMod(seed * 7919, below));
     }
 
-    /** Rule {@code m}: whether an item's code starts with one of three prefixes. */
-    static String rule(int m, boolean host) {
+    /**
+     * Rule {@code m}: whether an item's code starts with one of three prefixes; with {@code
+     * note}, the document's unit when one does and its note otherwise, which every document
+     * gives.
+     */
+    static String rule(int m, boolean host, boolean note) {
         StringBuilder s = new StringBuilder("(\n");
         for (int p = 0; p < PREFIXES.length; p++)
             s.append("  $p").append(p).append(" := [\"").append(digits(m * 3 + p, PREFIXES[p]))
@@ -61,7 +70,7 @@ final class Functions {
         for (int p = 0; p < PREFIXES.length; p++)
             s.append(p == 0 ? "" : " or ").append("$substring($id, 0, ").append(PREFIXES[p])
                 .append(") in $p").append(p);
-        return s.append("\n  )])\n)").toString();
+        return s.append("\n  )])").append(note ? " ? unit : note" : "").append("\n)").toString();
     }
 
     /** The host function: the digits of a text, padded to eight. */
@@ -78,7 +87,14 @@ final class Functions {
     }
 
     static String document(int items) {
-        StringBuilder s = new StringBuilder("{\"unit\":\"0000001\",\"items\":[");
+        return document(items, 0);
+    }
+
+    /** A document of {@code items} items, with a note of {@code note} characters, or none. */
+    static String document(int items, int note) {
+        StringBuilder s = new StringBuilder("{\"unit\":\"0000001\",");
+        if (note > 0) s.append("\"note\":\"").append("n".repeat(note)).append("\",");
+        s.append("\"items\":[");
         for (int i = 0; i < items; i++)
             s.append(i == 0 ? "" : ",").append("{\"index\":").append(i)
                 .append(",\"code\":\"12-345-678\",\"description\":\"an item of the list\",")
@@ -89,12 +105,12 @@ final class Functions {
     static void run() throws Exception {
         try (Bindings functions = Bindings.builder()
                 .function("digits", 1, args -> digitsOf(args.getFirst())).build()) {
-            Expression[][] forms = new Expression[2][RULES];
-            Read[] cuts = new Read[2];
-            for (int form = 0; form < 2; form++) {
+            Expression[][] forms = new Expression[3][RULES];
+            Read[] cuts = new Read[3];
+            for (int form = 0; form < 3; form++) {
                 List<Read> reads = new ArrayList<>();
                 for (int m = 0; m < RULES; m++) {
-                    forms[form][m] = Expression.compile(rule(m, form == 0));
+                    forms[form][m] = Expression.compile(rule(m, form == 0, form == 2));
                     reads.add(forms[form][m].reads(functions).input());
                 }
                 cuts[form] = Read.union(reads);
@@ -132,12 +148,22 @@ final class Functions {
         if (result != Boolean.FALSE) throw new IllegalStateException("a rule gave " + result);
     }
 
+    /** Evaluates a rule that gives the document's note. */
+    static void checkNote(Expression rule, Document doc) {
+        Object result = rule.evaluate(doc);
+        if (!(result instanceof String note) || note.length() != NOTE)
+            throw new IllegalStateException("a rule gave " + result);
+    }
+
     /** The second table: the group evaluated by the tasks of a pool. */
     static void pool(Expression[][] forms, Read[] cuts, Bindings functions) throws Exception {
         int cores = Runtime.getRuntime().availableProcessors();
         int[] counts = Arrays.stream(new int[] {1, cores, 5 * cores}).distinct().toArray();
-        byte[][] texts = Arrays.stream(MIX)
+        byte[][] plain = Arrays.stream(MIX)
             .mapToObj(n -> document(n).getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
+        byte[][] noted = Arrays.stream(MIX)
+            .mapToObj(n -> document(n, NOTE).getBytes(StandardCharsets.UTF_8))
+            .toArray(byte[][]::new);
         System.out.println();
         System.out.printf("The %d rules evaluated against a document by each task of a pool, %d "
             + "tasks a round over lists of %s items in turn: microseconds of an evaluation of the "
@@ -145,13 +171,19 @@ final class Functions {
             RULES, TASKS, Arrays.toString(MIX));
         System.out.println("| Form and threads | Median | 95th percentile | A round |");
         System.out.println("|---|---:|---:|---:|");
-        String[] names = {"With the host function", "Without it", "Without it, Java objects",
-            "Without it, JSON text"};
+        // The long results come before the forms whose inputs are written in the scratch
+        // buffers: those grow to a list of 141 items, 16 KiB, and a thread of a later pool
+        // finds one of them in its slot, where a reply of 5 KiB fits.
+        String[] names = {"With the host function", "Without it", "Without it, a result of 5 KiB",
+            "Without it, Java objects", "Without it, JSON text"};
+        int[] sets = {0, 1, 2, 1, 1};
         for (int form = 0; form < names.length; form++) {
-            boolean objects = form == 2;
-            boolean parsed = form == 3;
-            Expression[] rules = forms[Math.min(form, 1)];
-            Read cut = cuts[Math.min(form, 1)];
+            boolean noteForm = form == 2;
+            boolean objects = form == 3;
+            boolean parsed = form == 4;
+            Expression[] rules = forms[sets[form]];
+            Read cut = cuts[sets[form]];
+            byte[][] texts = noteForm ? noted : plain;
             for (int threads : counts) {
                 List<Long> small = new ArrayList<>();
                 List<Long> rounds = new ArrayList<>();
@@ -184,7 +216,11 @@ final class Functions {
                                 }
                                 try (Document doc = Document.fromJson(text, cut)) {
                                     long from = System.nanoTime();
-                                    for (Expression rule : rules) check(rule, doc, functions);
+                                    if (noteForm) {
+                                        for (Expression rule : rules) checkNote(rule, doc);
+                                    } else {
+                                        for (Expression rule : rules) check(rule, doc, functions);
+                                    }
                                     return System.nanoTime() - from;
                                 }
                             }));

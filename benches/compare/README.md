@@ -121,8 +121,9 @@ The parts (the first three when none is given):
   median and at its 95th percentile, where threads that wait for one another show, and a
   round's time (20 rounds after 5), and the same for the rules without the call evaluated
   against Java objects, which are read through a call back too, and against the JSON text,
-  parsed by each evaluation. Run it on fewer processors than threads to see the tail
-  (`taskset -c 0-3` under Linux).
+  parsed by each evaluation; and for rules that give a text of 5 KiB, a note of the document,
+  whose reply is longer than the 4 KiB of a new scratch buffer. Run it on fewer processors
+  than threads to see the tail (`taskset -c 0-3` under Linux).
 
 `documents` and `cases` print microseconds per evaluation, the best of five runs of 0.3 s after
 a second of warm-up, with two columns per engine: on the input converted once, and on JSON text
