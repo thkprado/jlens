@@ -896,6 +896,132 @@ Logs: `~/workspaces/logs/040-45` on the M1 (`ab-*` the hash table alone, `ab2-*`
 object found last, `ab3-*` the final code, `ab4-*` built aligned; scripts
 `~/workspaces/logs/m040-45{,b,c,d}.sh`).
 
+## #47: a host function's call without the buffers' lock
+
+A host function's call in the C API made a buffer by handle for its arguments and took one for
+its reply: seven locks of the table of buffers a call (Rust adds the arguments' buffer; Java
+asks its address, then its length; Java makes the reply's buffer and asks its address; Rust
+removes both). #47 gives a call an area of its thread's own, at an address (ADR 0021's
+amendment): no lock, and one crossing a call, the call back, where Java called Rust four
+times inside it.
+
+**The harness.** `cargo xtask java-compare functions`, jlens alone: 49 rules whose filter
+calls a host function for each item of a list (`$exists(items[($id := $digits(code); …)])`,
+three prefix tests on the function's result), and the same rules reading the field itself. A
+first table times one rule's evaluation on one thread against lists of 1, 19 and 141 items. A
+second runs the group by the tasks of a pool: each task makes a `Document` from its text,
+evaluates the 49 rules against it and closes it, 140 tasks a round over lists of 1, 1, 1, 1, 1,
+19 and 141 items in turn, 20 rounds after 5, on one thread, on as many as the processors and
+on five times as many; it gives an evaluation of the 49 rules against a list of one item, at
+the median and at the 95th percentile, and a round's time. A third form evaluates the rules
+without the call against Java objects (Jackson's maps and lists), which the C API reads
+through a call back too.
+
+**On the M1** (macOS 27.2.1, idle; `java-compare ab` of the JAR of `c92a300` and of `ca3e055`,
+five rounds, `functions --engines jlens`):
+
+| One rule on one thread, µs | Before | After | |
+|---|---:|---:|---:|
+| 1 item, with the host function | 2.956 | 2.502 | −15.4% |
+| 1 item, without it | 1.923 | 1.829 | −4.9% |
+| 19 items, with | 35.72 | 28.99 | −18.8% |
+| 19 items, without | 17.41 | 17.01 | −2.3% |
+| 141 items, with | 257.2 | 206.1 | −19.9% |
+| 141 items, without | 128.3 | 121.2 | −5.6% |
+
+A call costs 0.91 µs before and 0.60 after (the two forms' difference over 141 items; 0.96 and
+0.63 over 19).
+
+| The 49 rules by a pool's tasks | Before | After | |
+|---|---:|---:|---:|
+| With the host function, 1 thread: median, µs | 150.3 | 127.7 | −15.0% |
+| 95th percentile, µs | 154.6 | 132.1 | −14.6% |
+| a round, ms | 305.5 | 243.6 | −20.3% |
+| 8 threads: median | 1,614 | 147.8 | −90.8% |
+| 95th percentile | 2,112 | 426.9 | −79.8% |
+| a round | 548.7 | 52.3 | −90.5% |
+| 40 threads: median | 3,067 | 150.0 | −95.1% |
+| 95th percentile | 16,085 | 453.1 | −97.2% |
+| a round | 623.8 | 50.9 | −91.8% |
+| Without it, 1 thread: median | 99.8 | 96.7 | −3.1% |
+| a round | 151.6 | 146.4 | −3.5% |
+| 8 threads: median | 107.2 | 103.8 | −3.2% |
+| 95th percentile | 305.6 | 303.2 | −0.8% |
+| a round | 31.97 | 30.86 | −3.5% |
+| 40 threads: median | 110.4 | 106.8 | −3.2% |
+| 95th percentile | 324.4 | 318.5 | −1.8% |
+| a round | 31.37 | 30.54 | −2.6% |
+| Without it, Java objects, 1 thread: median | 136.9 | 135.2 | −1.2% |
+| a round | 174.3 | 169.6 | −2.7% |
+| 8 threads: median | 485.8 | 530.8 | +9.3% |
+| 95th percentile | 1,008 | 1,070 | +6.2% |
+| a round | 40.82 | 40.79 | −0.1% |
+| 40 threads: median | 1,122 | 1,310 | +16.8% |
+| 95th percentile | 13,715 | 13,595 | −0.9% |
+| a round | 39.55 | 39.03 | −1.3% |
+
+Before, eight threads took longer over a round than one (549 against 306 ms): macOS parks a
+thread that finds the lock taken, and 49 × 7 locks an evaluation of one item left few of them
+free. After, the rules that call the function scale as those that do not (a round 4.7 times
+faster on 8 threads, 4.7 without the call; the 95th percentile of the two, three times the
+median, is the four efficiency cores). The rows without the call read 3% faster after, in
+every column: placement, as no code of theirs changed.
+
+**Java objects.** The third form waits too, and the same lock is on its path, where #47 did
+not look for it: an evaluation against Java objects takes the buffers' lock five times, whatever the input's size
+(read in the code, not counted: the `Reader` makes its buffer and asks its address; Rust finds
+it for the root, then once for the levels; the `Reader` frees it), so 49 evaluations of one
+item take 245, where a `Document` takes none. On 8 threads they take 486 to 531 µs at the median, 3.6 to 3.9 times one
+thread's, where a `Document`'s take 1.07 times; the medians moved between the two JARs (+9.3%,
++16.8%, the second with spreads of 86% and 55%) and the rounds did not. That the wait is the
+lock is not shown: each task's Java objects are new, and the collector and the reader's own
+work were not told apart. It is 0.40 #48.
+
+**Under Linux on four processors** (WSL 2 on the Ryzen, in use; `taskset -c 8,10,12,14`, so the
+pool's 20 threads are five times the processors; rustc 1.100.1, OpenJDK 25.0.5; the same two
+commits, eight rounds):
+
+| | Before | After | |
+|---|---:|---:|---:|
+| 141 items on one thread, with the host function, µs | 340.9 | 301.2 | −11.6% |
+| without it | 201.1 | 204.1 | +1.5% |
+| With the host function, 1 thread: median, µs | 232.3 | 219.1 | −5.7% |
+| a round, ms | 417.8 | 375.6 | −10.1% |
+| 4 threads: median | 288.4 | 218.4 | −24.3% |
+| 95th percentile | 457.7 | 374.6 | −18.2% |
+| a round | 157.0 | 110.0 | −29.9% |
+| 20 threads: median | 283.4 | 217.9 | −23.1% |
+| 95th percentile | 6,546 | 417.7 | −93.6% |
+| a round | 151.7 | 105.7 | −30.3% |
+| Without it, 20 threads: median | 169.1 | 172.4 | +1.9% |
+| 95th percentile | 289.4 | 293.0 | +1.3% |
+| a round | 71.04 | 71.74 | +1.0% |
+| Without it, Java objects, 20 threads: median | 237.1 | 238.2 | +0.5% |
+| 95th percentile | 419.8 | 414.0 | −1.4% |
+| a round | 81.89 | 84.50 | +3.2% |
+
+A call costs 0.99 µs before and 0.69 after. Linux's lock spins before it sleeps, so the
+median grew little before (283 against 232 µs) and the wait showed in the slowest evaluations,
+as the adoption's reproduction had: 6.5 ms at the 95th percentile on 20 threads, now 0.42, and
+one run of the eight after still read above 2 ms (a spread of 421%). A first comparison of
+four rounds, with the machine busier, read 8.2 → 1.07 ms there, and Java objects on 20 threads
+at 4.3 and 3.3 ms (spreads of 195% and 790%), where the eight rounds read 0.42: under Linux
+the five locks of an evaluation of Java objects show now and then.
+
+**The other cases, on the M1** (`rules cases --engines jlens`, five rounds, the same JARs):
+none marked. 2,000 rules against a `Document` on one thread, 1.628 → 1.574 µs in a row (−3.3%)
+and 1.837 → 1.786 in turn (−2.8%); on 1 to 8 threads +1.2 to +3.4% evaluations a second in a
+row and +1.3 to +1.9% in turn; the 18 cases of `benches/cases.json`, converted and from JSON
+text, within −3.5% and +1.2% (`group-by` converted +1.2%, `path` converted +0.5%, the rest at
+or below +0.2%). The plain build reads 1 to 3% faster after on most rows, on code the item did
+not change: placement again (#45's JAR read 2 to 3% slower the same way).
+
+What a call still costs on one thread, 0.60 µs on the M1, was not told apart: the arguments
+converted on each side, the call back's crossing, the Java objects of a call, the result
+converted back. Logs: `~/workspaces/logs/040-47` on the M1 (script
+`~/workspaces/logs/m040-47b.sh`; `m040-47.sh` built the second JAR from a stale branch, its
+table not used), `~/g1-filter-47` in WSL.
+
 ## #39: mimalloc 2 on Windows
 
 **The fault first.** With `ThreadsTest`'s loop of fresh threads back at 300, the Java suite on

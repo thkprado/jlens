@@ -1715,3 +1715,73 @@ count equal to the commit, but JSON text and conversions take 11 to 43% longer.
 - Every target can move back to mimalloc 3 once crates.io has a `libmimalloc-sys` whose
   mimalloc passes the three regression tests: the two that load the library on a thread that
   ends, and the 300 fresh threads.
+
+## Amendment: a host function's call in an area of its own (0.40 #47)
+
+### Context
+
+A host function's call crossed in two buffers by handle, as every other byte does ([host
+functions](#host-functions-025-7)): Rust wrote the arguments in a new buffer and gave its handle to the call
+back; Java asked that buffer's address, then its length, made a buffer for the reply and asked
+its address; Rust took the reply's buffer and freed both. Each step finds the buffer in the
+table of buffers, under the lock every thread shares: seven locks a call, and four crossings
+from Java into Rust inside the call back. What a thread remembers of the objects it found
+([0.26 #10](#results-a-reply-in-one-call-and-handles-found-without-a-lock-026-10), 0.40 #45)
+cannot find them, as both buffers are new at each call.
+
+The adoption's reproduction showed it (2026-12-19): rules whose filter calls a host function
+for each item of a list, evaluated by a pool of 20 threads on four processors, took ten times
+longer at the 95th percentile than on one thread, where the same rules without the call took
+twice. A thread that loses its processor while it holds the lock keeps the others asleep
+until it runs again.
+
+### Decision
+
+A call has an **area**: bytes of Rust's, on the calling thread, which the call's frame holds
+(the frame of a scoped thread-local that `jlens_call` already found a call by). The call back
+is
+
+```text
+function(context, index, frame, area, area_len, arguments_len) -> reply_len
+```
+
+The arguments are the first `arguments_len` bytes at `area`; the host writes its reply at the
+area's start and returns the reply's length. `jlens_call` takes the arguments of the function
+it calls from the start of the same area, by their length, and writes its reply there, the
+length returned as an evaluation returns the length of a reply in its scratch buffer.
+`jlens_area(frame, len)`, new, makes the area at least `len` bytes, the bytes it held kept,
+and tells its address: for a reply, or a call's arguments, that the area is too small for.
+Rust makes the area as large as the arguments need, 4 KiB at least, and larger for a call's
+reply that needs it; Java then asks where it is. A thread keeps the area of its last call for
+its next, up to 64 KiB.
+
+It is the boundary's rule in the form the reader's key already had: the host gets an address
+of bytes that are Rust's, valid during the call, and Rust reads no pointer it is given. The
+tests' host functions, written in Rust, cannot use an address without `unsafe`; they reach
+the area with `host::with_area`.
+
+Set aside: buffers by handle kept in a table of the thread's own (two kinds of handle, and the
+crossings stay); the reply in a buffer by handle when it does not fit the area (the lock back
+for the calls with large results).
+
+### Consequences
+
+- A call takes no lock of any table, and neither does a call of a function received: a test of
+  the C API counts them (`handles::locks()`). A call is one crossing, the call back itself,
+  where Java called Rust four times inside it.
+- On the M1 (`cargo xtask java-compare ab`, five rounds, `functions`, added by this item: 49
+  rules that call a host function for each item, by the tasks of a pool, each making a
+  document, evaluating the rules and closing it): an evaluation of the 49 rules against a list
+  of one item on 8 threads, 1,614 → 148 µs at the median and 2,112 → 427 µs at the 95th
+  percentile; a round of 140 documents 549 → 52 ms, where one thread took 306 and takes 244;
+  on 40 threads the 95th percentile 16.1 → 0.45 ms. One call on one thread 0.91 → 0.60 µs.
+- Under Linux on four processors (WSL on the Ryzen, in use; eight rounds), 20 threads: the
+  95th percentile 6.5 → 0.42 ms, the median 283 → 218 µs, a round 152 → 106 ms; one call 0.99 →
+  0.69 µs.
+- The same rules without the call, against a `Document`, are as they were on both, and so are
+  the comparison's other cases on the M1 (within −3.5% and +1.2%). Measured beside them, an
+  evaluation against Java objects still takes the lock five times, as read in the code (the
+  reader's buffer made, found and freed), and on eight threads it takes 3.6 to 3.9 times what
+  it takes on one, the lock's part in it not shown: 0.40 #48.
+- The C API's call back and `jlens_call` changed their arguments; the C API is not published,
+  and the Java package's API is unchanged. `docs/notes/perf-0.40.md` has the tables.

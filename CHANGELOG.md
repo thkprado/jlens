@@ -275,6 +275,23 @@ All notable changes are recorded here. The format follows
   `Document` by 8 threads make 2.45 million evaluations a second, where they made 1.81 (+35%),
   and 11% more by 4 threads; one thread, and threads that evaluate one expression many times
   in a row, do as before.
+- Java: a host function's call takes no lock that the threads share, and costs a third less
+  (0.40 #47). The arguments of a call and its result crossed in two buffers of the native
+  library, made and freed at each call through the table every thread shares: its lock was
+  taken seven times a call, so threads that called host functions waited there for one
+  another, and with more threads than processors a thread that lost its processor while it
+  held the lock kept the others asleep. They now cross in memory of the call's own thread. On
+  Apple M1, 49 rules whose filter calls a host function for each item of a list, evaluated by
+  the tasks of a pool of 8 threads, each task against a document of its own: the 49 against a
+  list of one item take 0.15 ms at the median, where they took 1.61, and a round of 140
+  documents 52 ms, where it took 549 (306 on one thread); on 40 threads the 95th percentile
+  is 0.45 ms, where it was 16.1. Under Linux on four processors, with 20 threads, the 95th
+  percentile is 0.42 ms, where it was 6.5, and a round takes 30% less. On one thread a call
+  costs about 0.60 µs, where it cost 0.91 (0.69 and 0.99 under Linux on x86-64). The Java API
+  is unchanged. In the C API, the call back that runs the host functions takes its call's
+  area (an address, its length and the length of the arguments there) and returns the length
+  of its reply, `jlens_call` takes the length of the arguments in that area, and `jlens_area`
+  is new.
 
 - On Linux and macOS, the native memory the Java and Python packages count grows in steps of
   64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB
