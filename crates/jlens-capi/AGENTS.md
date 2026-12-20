@@ -9,6 +9,12 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
   again every expression, bindings, options and scratch buffer it used without their table's
   lock, in a cache of its own with no cap (`src/handles.rs`, 0.26 #10, 0.40 #45);
   `handles::locks()` counts the locks a thread took, for the tests.
+- An evaluation finds the buffers of its input in its thread's cache too (`src/buffers.rs`,
+  0.40 #48), and `jlens_evaluate` takes its text's length: the JSON text, the levels of the
+  host's values and the list of documents may be in the evaluation's scratch buffer, each read
+  before the reply is written there. A host that keeps its scratch buffer on a thread has its
+  evaluations make no buffer and take no table's lock; making a buffer and freeing it always
+  take the buffers'.
 - The host's own values are read through a reader it calls back (`src/source.rs`); host
   functions are called back too (`src/host.rs`).
 - A host function's call has an area, bytes of Rust's that its thread finds by the call's

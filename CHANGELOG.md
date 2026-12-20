@@ -292,6 +292,22 @@ All notable changes are recorded here. The format follows
   area (an address, its length and the length of the arguments there) and returns the length
   of its reply, `jlens_call` takes the length of the arguments in that area, and `jlens_area`
   is new.
+- Java: an evaluation against JSON text or Java objects takes no lock that the threads share
+  (0.40 #48). `evaluateJson`, `evaluateFromJson` and `evaluate(Object)` each made a buffer of
+  the native library for their input and freed it, through the table every thread shares: its
+  lock was taken four times an evaluation of JSON text and six of Java objects, so threads
+  that evaluated small inputs waited there for one another, as host functions' calls did. The
+  input now crosses in the buffer the package keeps for the evaluating thread, which already
+  held the reply. On Apple M1, 49 rules evaluated against the Java objects of one item by the
+  tasks of a pool of 8 threads take 0.13 ms at the median, where they took 0.52, and against
+  its JSON text 0.11 ms, where they took 0.17; on 40 threads the 95th percentile is 0.42 and
+  0.35 ms, where it was 12.2 and 10.6. On one thread
+  both take 6 to 7% less, and so they do under Linux on four processors with 20 threads (4 to
+  7%), where the threads did not wait at that lock. The buffers kept grow to the inputs written in them, up to 64 KiB
+  each: 4 MiB at most, where they were 256 KiB; a longer input has memory of its own, as
+  before. Evaluations against a `Document` took no lock already. The Java API is unchanged.
+  In the C API, `jlens_evaluate` takes the length of its text, which may be in the scratch
+  buffer, as the levels of the host's values may.
 
 - On Linux and macOS, the native memory the Java and Python packages count grows in steps of
   64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB

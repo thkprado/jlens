@@ -1080,3 +1080,115 @@ the cycles, but on a probe of eleven timings (the wheel, six alternated rounds) 
 11 to 43% longer, a conversion 38%, and three of four evaluations against a document 2 to 12%,
 where plain mimalloc 2 is within −1.2% and +3.8% of mimalloc 3.
 
+## #48: an evaluation's input without the buffers' lock
+
+An evaluation against JSON text, or against Java objects, made a buffer by handle for its input
+and freed it, through the table of buffers every thread shares. Counted first, on `cb8d7f1`
+(`handles::locks()` around the exports, called as the Java package calls them):
+
+| An evaluation against | Locks | Which |
+|---|---:|---|
+| JSON text | 4 | Java makes the text's buffer and asks its address; Rust finds it; Java frees it |
+| Java objects | 5, and 6 once the reader is called back | Java makes the reader's buffer and asks its address; Rust checks the handle, finds the buffer for the input's level, and once more for the levels the reader returns; Java frees it |
+| a `Document` | 0 | |
+| nothing, audited | 5 | the expression found in its table, which an audit does not look up in the thread's cache; the reply made, its address and length asked, and freed |
+
+A `Document` made from JSON text takes 8 (12 with a `Read`) and 1 when it is closed, once a
+document: the text's buffer made, its address asked, the buffer taken, the document added, and
+the reply made, asked twice and freed. #47's notes read five for Java objects in the code; the
+check of the input's handle was the sixth.
+
+#48 puts the input in the evaluation's scratch buffer, which a thread of the Java package keeps
+for its replies (ADR 0021's amendment): the C API finds an input's buffer in its thread's cache,
+`jlens_evaluate` takes its text's length, and the text, the levels and the list of documents
+are read there before the reply is written. A thread's scratch buffer grows to the inputs
+written in it, up to 64 KiB. An evaluation of either kind then takes no lock, and crosses into
+Rust once, where it crossed four times.
+
+**The harness.** `cargo xtask java-compare functions` gains a fourth form in its second table:
+the rules without the call evaluated against the JSON text itself (`evaluateFromJson`), parsed
+by each evaluation.
+
+**On the M1** (macOS 27.2.1, idle; `java-compare ab` of the JAR of `cb8d7f1` and of `801f4ef`,
+five rounds, `functions --engines jlens`), the 49 rules by a pool's tasks, an evaluation of the
+49 against a list of one item in µs and a round in ms:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| Java objects, 1 thread: median | 134.0 | 125.7 | −6.2% |
+| 95th percentile | 138.6 | 128.3 | −7.4% |
+| a round | 170.0 | 168.0 | −1.1% |
+| 8 threads: median | 522.1 | 131.7 | −74.8% |
+| 95th percentile | 1,065 | 391.3 | −63.3% |
+| a round | 40.57 | 35.88 | −11.6% |
+| 40 threads: median | 1,170 | 132.0 | −88.7% |
+| 95th percentile | 12,202 | 415.1 | −96.6% |
+| a round | 39.03 | 34.84 | −10.7% |
+| JSON text, 1 thread: median | 113.2 | 105.8 | −6.6% |
+| 95th percentile | 115.2 | 107.5 | −6.7% |
+| a round | 169.1 | 168.1 | −0.6% |
+| 8 threads: median | 167.2 | 110.5 | −33.9% |
+| 95th percentile | 680.4 | 329.5 | −51.6% |
+| a round | 36.97 | 35.52 | −3.9% |
+| 40 threads: median | 604.8 | 110.7 | −81.7% |
+| 95th percentile | 10,636 | 349.0 | −96.7% |
+| a round | 36.38 | 34.74 | −4.5% |
+| A `Document`, without the host function, 8 threads: median | 104.1 | 104.0 | −0.1% |
+| 95th percentile | 304.5 | 305.6 | +0.4% |
+| a round | 31.00 | 30.93 | −0.2% |
+| With the host function, 8 threads: median | 147.5 | 147.9 | +0.3% |
+| 95th percentile | 431.8 | 432.9 | +0.3% |
+| a round | 52.44 | 52.37 | −0.1% |
+
+The wait was the lock. On 8 threads an evaluation of the 49 rules against Java objects took
+3.9 times what it took on one, and takes 1.05 times; against JSON text 1.48 and 1.04 times; a
+`Document`'s takes 1.07. The 95th percentile that is left, three times the median in every
+form, is the four efficiency cores. On one thread both forms take 6 to 7% less: three
+crossings into Rust fewer, and no buffer of 4 KiB made, zeroed and freed. The rows against a
+`Document`, on 1 and 40 threads too, and the first table's rows (one rule on one thread, with
+the host function and without it), are within −2.7% and +1.2%, none marked. A round gains less
+than its small evaluations (−11% and −4% on 8 threads): the tasks against 19 and 141 items make
+most of it, their evaluations longer for the same locks, and each task's parse by Jackson is
+in it.
+
+What a `Document` made and closed takes is left as it is: thirteen locks a task in this
+harness, where the 49 evaluations of the other two forms took 294 and 196, and its rounds on 8
+threads are 4.7 times faster than on one, as theirs now are.
+
+**Under Linux on four processors** (WSL on the Ryzen, in use; `taskset -c 8,10,12,14`, eight
+rounds; the JAR of `ca3e055`, whose code is `cb8d7f1`'s, against that of `801f4ef`):
+
+| | Before | After | |
+|---|---:|---:|---:|
+| Java objects, 1 thread: median | 236.6 | 223.8 | −5.4% |
+| 20 threads: median | 238.8 | 222.8 | −6.7% |
+| 95th percentile | 416.5 | 401.4 | −3.6% |
+| a round | 83.51 | 81.90 | −1.9% |
+| JSON text, 1 thread: median | 204.7 | 196.5 | −4.0% |
+| 20 threads: median | 206.0 | 195.3 | −5.2% |
+| 95th percentile | 339.8 | 330.1 | −2.8% |
+| a round | 81.92 | 80.03 | −2.3% |
+
+The wait does not show there: before the change, 20 threads on four processors took at the
+median what one thread took (239 and 237 µs against Java objects), and both gain what one
+thread gains. The slowest round's 95th percentile on 20 threads was 12 times the fastest's
+before and is 1.2 times after (2.1 and 1.1 times for JSON text), but the rows with the host
+function, whose code did not change, spread ten times on both JARs: on a machine in use that
+says nothing certain. The other rows are within −3.0% and +1.9%, none marked. Why the M1's
+threads waited at a lock that Linux's did not was not looked into; #47's lock, taken seven
+times for each item of each rule, showed on both.
+
+**The other cases** (the M1, `rules cases --engines jlens`, five rounds): the 2,000 rules in a
+row and in turn, on 1 to 8 threads, within −1.3% and +0.2%; the 36 rows of `benches/cases.json`
+within −1.9% and +3.0%, but for `recursion` from JSON text, 261.1 → 273.1 µs (+4.6%, below the
+mark). `cases` run again with seven rounds gave that row 284.8 → 270.5 µs (−5.0%, marked) and
+the others within −3.2% and +1.8%: the case reads near 261 or near 285 µs from one run to the
+next with either JAR, and near 271 with the new one both times. It is not this change's, which
+an evaluation of JSON text of 24 KB meets only where its text is copied and found.
+
+**Left.** A reply longer than the scratch buffer comes in a buffer of its own, four locks (made,
+its address and length asked, freed), for any input; an evaluation inside a host function finds
+its thread's scratch buffer taken by the outer one and makes another, freed when the outer one
+ends, three locks an outer evaluation; an audited evaluation makes its reply's buffer, and its
+input's. None was measured. Logs: `~/workspaces/logs/040-48` on the M1 (script
+`~/workspaces/logs/m040-48.sh`), `~/g1-filter-48` in WSL.

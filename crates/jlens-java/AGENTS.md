@@ -42,6 +42,12 @@ The system property `jlens.library` points the package at a library outside the 
   runs: every export may drop the conversions of a closed document, and most lock or free
   (0.37 #4).
 - **A buffer is freed in a `finally`**, its copy and the call it feeds inside the `try`.
+- **An evaluation makes no buffer** (0.40 #48): making one, asking its address and freeing it
+  are three locks of the table every thread shares, at which threads waited for one another.
+  What the C API reads first goes at the start of the evaluation's scratch buffer
+  (`Native.acquire`), where the reply is written afterwards: the JSON text, the levels of Java
+  objects, the list of documents. The buffer is its thread's slot's; it grows to the inputs
+  written there, up to 64 KiB, and only an input past that has a buffer of its own.
 - **Offsets in `JlensException` are UTF-16**, as the C API gives them: no conversion in Java.
 - **Results are Java objects or JSON text** (ADR 0021, results of 0.25 #5). `evaluate` and
   `evaluateFromJson` decode the C API's values (`Values`): `LinkedHashMap`, `ArrayList`,
@@ -52,7 +58,10 @@ The system property `jlens.library` points the package at a library outside the 
 - **Java objects as input** (`evaluate(Object)`, 0.25 #6) are read by `Reader`, called back by
   the C API on the evaluating thread, which finds it in a `ScopedValue`. An upcall must never
   throw: every failure becomes a level the evaluation fails with (`U1004`). A map or list of the
-  input that the result holds unchanged comes back as itself (`INPUT` in `Values`).
+  input that the result holds unchanged comes back as itself (`INPUT` in `Values`). The levels
+  are copied into the evaluation's scratch buffer, one after the other; a level that does not
+  fit goes in a buffer of the reader's own, which `Native.evaluateSource` keeps as the thread's
+  scratch buffer or frees (0.40 #48).
 - **Every call back into Java goes through `upcall` in `jlens-capi`**, which runs it only on the
   thread's own stack with 256 KiB left below it, and refuses it otherwise (0.40 #38): Java on a
   stack segment the JVM does not know of throws `StackOverflowError` where the VM calls into

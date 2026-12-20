@@ -1785,3 +1785,79 @@ for the calls with large results).
   it takes on one, the lock's part in it not shown: 0.40 #48.
 - The C API's call back and `jlens_call` changed their arguments; the C API is not published,
   and the Java package's API is unchanged. `docs/notes/perf-0.40.md` has the tables.
+
+## Amendment: an evaluation's input in its scratch buffer (0.40 #48)
+
+### Context
+
+#47's measure met the same lock on another path. An evaluation against JSON text copied the
+text into a new buffer and freed it afterwards: Java made the buffer and asked its address,
+Rust found it, Java freed it, four locks of the table of buffers. One against Java objects
+made a buffer for the reader's levels the same way, which Rust checked, found for the input's
+level and found again for the levels the reader returned: six, five when the reader was not
+called back. An evaluation against a `Document` takes none
+([0.26 #10](#results-a-reply-in-one-call-and-handles-found-without-a-lock-026-10), 0.40 #45).
+
+On the M1, 49 rules evaluated against the Java objects of a small input by the tasks of a pool
+of 8 threads took 3.9 times what they took on one thread, and against its JSON text 1.5 times,
+where against a `Document` they took 1.07 times; with 40 threads the 95th percentile was 12 and
+11 ms, against 0.3 for a `Document`.
+
+### Decision
+
+The **scratch buffer** of an evaluation, which the host keeps on a thread from one evaluation
+to the next and which the C API finds in that thread's cache, holds what the evaluation reads
+first as well as its reply:
+
+- `jlens_evaluate(expression, input, input_len, bindings, options, result, scratch)` reads its
+  JSON text in the first `input_len` bytes of buffer `input`, which may be `scratch`;
+- the input's level given to `jlens_evaluate_source`, and the levels its reader returns, may
+  be `scratch`: a level says its own length;
+- the list of the documents bound to variables already could (0.35 #7).
+
+Each is read before the next thing is written there: the text is parsed before the evaluation
+starts, a level is decoded before the reader is called again, and the reply is written once
+the evaluation is over. The C API finds any buffer of an input in its thread's cache
+(`buffers::get`, `buffers::with_cached`), not the scratch buffer alone, so a host that keeps
+another buffer for its inputs takes no lock either.
+
+The Java package writes them in the scratch buffer of its thread's slot (`Native.evaluate`,
+`Native.evaluateSource`, `Reader`). That buffer is 4 KiB when made and grows to the inputs
+written in it, up to 64 KiB: a longer text has it replaced by one of the next power of two
+before the evaluation; a level that does not fit goes in a buffer of the reader's own, at least
+twice as large, which takes the scratch buffer's place once the evaluation is over. A text or
+a level past 64 KiB has a buffer of its own, made and freed by its evaluation, as before.
+
+Set aside: an area at an address for the reader's levels, as a host function's call has (the
+input's level is written before the evaluation starts, where no call back carries an address;
+written by a call back of its own, it would be refused on a thread with less than 256 KiB of
+stack, where a small input written with its contents is read today); the text read at an
+address of Java's (Rust reads no pointer it is given); a second buffer kept by each thread for
+its inputs (twice the memory kept, for what one buffer does in turn).
+
+### Consequences
+
+- An evaluation against JSON text or Java objects whose input fits its thread's scratch buffer
+  makes no buffer and takes no lock of any table, which a test of the C API counts
+  (`handles::locks()`), each kind of level and the text in the scratch buffer or in another
+  buffer the thread keeps. It is one crossing from Java, where it was four.
+- On the M1 (`cargo xtask java-compare ab`, five rounds, `functions`, which gains the rules
+  against JSON text): an evaluation of the 49 rules against the Java objects of one item on 8
+  threads, 522 → 132 µs at the median and 1,065 → 391 µs at the 95th percentile, and against
+  its JSON text 167 → 111 µs and 680 → 329 µs; on 40 threads the 95th percentile 12.2 → 0.42 ms
+  and 10.6 → 0.35 ms. On one thread 134 → 126 µs and 113 → 106 µs. The rows against a
+  `Document`, and those of the host function's call, are as they were.
+- Under Linux on four processors (WSL on the Ryzen, in use; eight rounds), 20 threads took
+  what one thread took before the change, and both take 4 to 7% less: 239 → 223 µs at the
+  median against Java objects, 206 → 195 µs against JSON text. The wait at the lock was the
+  M1's.
+- The scratch buffers the Java package keeps for the life of the process are at most 4 MiB
+  (64 slots of up to 64 KiB), where they were 256 KiB.
+- The table's lock is still taken where a buffer is made: a `Document` made from JSON text and
+  closed (eight locks and one, twelve and one with a `Read`, once a document), a reply longer
+  than the scratch buffer (four), an evaluation inside a host function, whose thread's scratch
+  buffer the outer evaluation holds (three an outer evaluation), and an audited evaluation.
+  None showed in a measure; they are among the roadmap's candidates.
+- `jlens_evaluate` takes a new argument, and a length past the buffer's fails with `U2005`
+  (`input`); the C API is not published, and the Java package's API is unchanged.
+  `docs/notes/perf-0.40.md` has the tables.
