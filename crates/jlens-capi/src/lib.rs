@@ -16,7 +16,8 @@
 //! between two calls, and they are locked only to add or remove an entry, or to find one the
 //! first time: each thread finds again the expression, document, options, bindings and scratch
 //! buffer its evaluations use without the lock, in a cache of its own ([`handles`]), which
-//! holds every live one the thread found, however many (0.40 #45).
+//! holds every live one the thread found, however many (0.40 #45), and the buffers of an
+//! evaluation's input as well (0.40 #48).
 //!
 //! # Replies
 //!
@@ -38,7 +39,7 @@
 //! `U2002` for an unknown or freed handle, `U2003` for an expression that is not UTF-8,
 //! `U2004` for a panic, `U2005` for an argument that is not in its form (its `token` says
 //! which: `options`, `read`, `reads`, `result`, `reader`, `functions`, `variables`, `values`,
-//! `function`, `reply`, `audit`, `schema`, `sources`, `service`, `uses`, `renames` or
+//! `function`, `reply`, `audit`, `schema`, `sources`, `service`, `uses`, `renames`, `input` or
 //! `documents`), and `U1001` when a table of handles is full. An unknown handle is reported
 //! before anything wrong with what the other handles hold. A reply handle of 0 means that no
 //! buffer could be made for the reply. A reader that fails, or writes a level not in its form,
@@ -50,6 +51,14 @@
 //! has: the host reads it with no further call, and frees nothing. A reply that does not fit, or
 //! any reply when the scratch is 0 or unknown, comes in a buffer of its own, as above; so does
 //! the reply of a panic (roadmap 0.26 #10).
+//!
+//! The scratch buffer may hold the evaluation's input too, which is read before the reply is
+//! written: the JSON text ([`api::evaluate_into`], which takes the text's length), the levels
+//! of the host's own values ([`source`]) or the list of the documents bound to variables
+//! ([`api::evaluate_document_with`]). An evaluation whose input is there, or in another buffer
+//! its thread found before, makes no buffer and takes the lock of no table; before, a buffer
+//! made and freed for each input was four to six locks of the table of buffers an evaluation,
+//! at which threads waited for one another (0.40 #48).
 //!
 //! # Objects
 //!

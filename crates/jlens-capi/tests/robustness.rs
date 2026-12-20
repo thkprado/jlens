@@ -281,7 +281,7 @@ proptest! {
                     let Some(expression) = pick(&expressions, expression) else { continue };
                     let (input, input_live) = optional(&buffers_made, input);
                     let (given, given_live) = optional(&options, given);
-                    let replied = reply(jlens_evaluate(expression.handle, input, 0, given, 0, 0))?;
+                    let replied = reply(jlens_evaluate(expression.handle, input, jlens_buffer_len(input), 0, given, 0, 0))?;
                     if !expression.live || !input_live || !given_live {
                         prop_assert_eq!(replied, unknown());
                     }
@@ -396,7 +396,7 @@ proptest! {
                         4 => prop_assert_eq!(jlens_options_free(handle), 0),
                         5 => prop_assert_eq!(jlens_document_free(handle), 0),
                         6 => prop_assert_eq!(reply(jlens_compile(handle))?, unknown()),
-                        7 => prop_assert_eq!(reply(jlens_evaluate(handle, some, 0, 0, 0, 0))?, unknown()),
+                        7 => prop_assert_eq!(reply(jlens_evaluate(handle, some, jlens_buffer_len(some), 0, 0, 0, 0))?, unknown()),
                         8 => prop_assert_eq!(reply(jlens_options_new(handle))?, unknown()),
                         9 => prop_assert_eq!(reply(jlens_document_new(handle, 0, 0))?, unknown()),
                         10 => prop_assert_eq!(reply(jlens_document_new(some, handle, 0))?, unknown()),
@@ -412,7 +412,7 @@ proptest! {
                         }
                         14 => {
                             let Some(expression) = expression else { continue };
-                            prop_assert_eq!(reply(jlens_evaluate(expression, handle, 0, 0, 0, 0))?, unknown());
+                            prop_assert_eq!(reply(jlens_evaluate(expression, handle, jlens_buffer_len(handle), 0, 0, 0, 0))?, unknown());
                             let replied = reply(jlens_evaluate_document(expression, handle, 0, 0, 0, 0))?;
                             prop_assert_eq!(replied, unknown());
                             let replied = reply(jlens_evaluate_document_with(expression, handle, 0, 0, 0, 0, 0))?;
@@ -424,7 +424,7 @@ proptest! {
                         }
                         _ => {
                             let Some(expression) = expression else { continue };
-                            prop_assert_eq!(reply(jlens_evaluate(expression, 0, 0, handle, 0, 0))?, unknown());
+                            prop_assert_eq!(reply(jlens_evaluate(expression, 0, 0, 0, handle, 0, 0))?, unknown());
                         }
                     }
                 }
@@ -451,10 +451,10 @@ proptest! {
         // the tables are separate. Whatever it names, the call does not panic.
         let source = buffers::insert(source);
         let input = buffers::insert(input);
-        reply(jlens_evaluate(source, input, 0, input, 0, 0))?;
-        reply(jlens_evaluate(source, input, 0, 0, 1, 0))?;
-        reply(jlens_evaluate(source, input, 0, 0, u32::MAX, 0))?;
-        reply(jlens_evaluate(input, 0, 0, source, 0, 0))?;
+        reply(jlens_evaluate(source, input, jlens_buffer_len(input), 0, input, 0, 0))?;
+        reply(jlens_evaluate(source, input, jlens_buffer_len(input), 0, 0, 1, 0))?;
+        reply(jlens_evaluate(source, input, jlens_buffer_len(input), 0, 0, u32::MAX, 0))?;
+        reply(jlens_evaluate(input, 0, 0, 0, source, 0, 0))?;
         reply(jlens_evaluate_document(source, input, 0, 0, 0, 0))?;
         reply(jlens_evaluate_document_with(source, input, input, input, input, 0, input))?;
         reply(jlens_evaluate_audited(source, input, 0, 0, input))?;
@@ -462,19 +462,19 @@ proptest! {
         reply(jlens_reads(source, input))?;
         reply(jlens_builtins(source))?;
         if let Replied::Handle(options) = reply(jlens_options_new(input))? {
-            reply(jlens_evaluate(source, input, 0, options, 0, 0))?;
+            reply(jlens_evaluate(source, input, jlens_buffer_len(input), 0, options, 0, 0))?;
             reply(jlens_document_new(options, options, 0))?;
             prop_assert_eq!(jlens_options_free(options), 1);
         }
         if let Replied::Handle(document) = reply(jlens_document_new(input, 0, 0))? {
-            reply(jlens_evaluate(document, document, 0, document, 0, 0))?;
+            reply(jlens_evaluate(document, document, jlens_buffer_len(document), 0, document, 0, 0))?;
             reply(jlens_union_reads(document))?;
             prop_assert_eq!(jlens_document_free(document), 1);
         }
         if let Replied::Handle(expression) = reply(jlens_compile(source))? {
             reply(jlens_compile(expression))?;
-            reply(jlens_evaluate(expression, expression, 0, expression, 0, 0))?;
-            reply(jlens_evaluate(expression, 0, 0, 0, 1, 0))?;
+            reply(jlens_evaluate(expression, expression, jlens_buffer_len(expression), 0, expression, 0, 0))?;
+            reply(jlens_evaluate(expression, 0, 0, 0, 0, 1, 0))?;
             reply(jlens_evaluate_document(expression, expression, 0, expression, 0, 0))?;
             reply(jlens_evaluate_document_with(expression, 0, input, 0, 0, 0, input))?;
             reply(jlens_evaluate_document_with(expression, 0, source, 0, 0, 1, 0))?;
@@ -502,8 +502,8 @@ proptest! {
             handle
         };
         let buffer = buffers::insert(text.into_bytes());
-        let as_json = buffers::take(jlens_evaluate(expression, buffer, 0, 0, 0, 0)).unwrap();
-        let as_values = buffers::take(jlens_evaluate(expression, buffer, 0, 0, 1, 0)).unwrap();
+        let as_json = buffers::take(jlens_evaluate(expression, buffer, jlens_buffer_len(buffer), 0, 0, 0, 0)).unwrap();
+        let as_values = buffers::take(jlens_evaluate(expression, buffer, jlens_buffer_len(buffer), 0, 0, 1, 0)).unwrap();
         match (as_json[0], as_values[0]) {
             (REPLY_JSON, REPLY_VALUES) => {
                 let json: Value = serde_json::from_slice(&as_json[1..]).unwrap();
@@ -534,7 +534,7 @@ proptest! {
         };
         let audit = format!(r#"{{"level":"{level}","limits":{{"maxItems":{max_items},"maxNodes":{max_nodes}}}}}"#);
         let audit = buffers::insert(audit.into_bytes());
-        let evaluated = buffers::take(jlens_evaluate(expression, text, 0, 0, 0, 0)).unwrap();
+        let evaluated = buffers::take(jlens_evaluate(expression, text, jlens_buffer_len(text), 0, 0, 0, 0)).unwrap();
         let audited = buffers::take(jlens_evaluate_audited(expression, values, 0, 0, audit)).unwrap();
         prop_assert_eq!(audited[0], REPLY_VALUES);
         let audited = values::decode(&audited[1..]);
@@ -609,6 +609,46 @@ fn on_host(expression: u64, input: &Value, context: u64, result: u32) -> (Vec<u8
     (buffers::take(reply).expect("a reply"), nodes)
 }
 
+/// As [`on_host`], with the levels that fit, the input's first, and the reply in one buffer
+/// of `size` bytes, as the Java package keeps its evaluation's scratch buffer.
+fn on_host_kept(
+    expression: u64,
+    input: &Value,
+    context: u64,
+    result: u32,
+    size: usize,
+) -> (Vec<u8>, Vec<Value>) {
+    let scratch = jlens_buffer_new(size);
+    let level = host::Host::start_into(input, context, scratch);
+    let replied = jlens_evaluate_source(
+        expression,
+        level,
+        Some(host::READER),
+        context,
+        0,
+        0,
+        result,
+        scratch,
+    );
+    host::Host::finish();
+    if level != scratch {
+        assert_eq!(jlens_buffer_free(level), 1);
+    }
+    let reply = kept_reply(scratch, replied);
+    assert_eq!(jlens_buffer_free(scratch), 1);
+    let nodes = host::HOST.with_borrow_mut(|host| std::mem::take(&mut host.nodes));
+    (reply, nodes)
+}
+
+/// The reply of an evaluation given `scratch`: at its start, or in a buffer of its own.
+fn kept_reply(scratch: u64, replied: u64) -> Vec<u8> {
+    match replied as u32 {
+        0 => buffers::with(scratch, |bytes| bytes[..(replied >> 32) as usize].to_vec())
+            .expect("the scratch"),
+        _ => buffers::take(replied).expect("a reply"),
+    }
+}
+
 fn compiled(source: &str) -> u64 {
     let buffer = buffers::insert(source.as_bytes().to_vec());
     let reply = buffers::take(jlens_compile(buffer)).unwrap();
@@ -641,20 +681,35 @@ const EXPRESSIONS: &[&str] = &[
 
 proptest! {
     /// The host's values give what their JSON text gives, as JSON text or as values, whether
-    /// the reader reads one field or item alone or not.
+    /// the reader reads one field or item alone or not, and whether each level and the reply
+    /// have a buffer of their own or share one, of any size, that the text may be in too.
     #[test]
     fn the_hosts_values_give_what_their_json_text_gives(
         input in json(),
         expression in prop::sample::select(EXPRESSIONS),
+        size in 0usize..200,
     ) {
         host::Host::know(&["a", "b", "x", "v"]);
         let expression = compiled(expression);
         let text = buffers::insert(input.to_string().into_bytes());
-        let as_text = buffers::take(jlens_evaluate(expression, text, 0, 0, 0, 0)).unwrap();
+        let as_text = buffers::take(jlens_evaluate(expression, text, jlens_buffer_len(text), 0, 0, 0, 0)).unwrap();
         prop_assert_eq!(jlens_buffer_free(text), 1);
+        // The text at the start of a longer buffer, which the reply is written into.
+        let text = input.to_string().into_bytes();
+        let mut longer = text.clone();
+        longer.resize(text.len() + size, b'x');
+        let shared = buffers::insert(longer);
+        let replied = jlens_evaluate(expression, shared, text.len(), 0, 0, 0, shared);
+        prop_assert_eq!(&kept_reply(shared, replied), &as_text);
+        prop_assert_eq!(jlens_buffer_free(shared), 1);
         for context in [host::PLAIN, host::WHOLE, host::WITH, host::SOME] {
             let (as_json, _) = on_host(expression, &input, context, 0);
             prop_assert_eq!(&as_json, &as_text);
+            let (kept, _) = on_host_kept(expression, &input, context, 0, size);
+            prop_assert_eq!(&kept, &as_text);
+            let (kept, _) = on_host_kept(expression, &input, context, 1, size);
+            let (apart, _) = on_host(expression, &input, context, 1);
+            prop_assert_eq!(&kept, &apart);
             let (as_values, nodes) = on_host(expression, &input, context, 1);
             match (as_text[0], as_values[0]) {
                 (REPLY_JSON, REPLY_VALUES) => {
@@ -822,7 +877,7 @@ proptest! {
         ];
         for source in sources {
             let expression = compiled(source);
-            reply(jlens_evaluate(expression, 0, bindings, 0, result, 0))?;
+            reply(jlens_evaluate(expression, 0, 0, bindings, 0, result, 0))?;
             for called in CALLED.with_borrow_mut(std::mem::take) {
                 reply(called)?;
             }
@@ -856,7 +911,7 @@ proptest! {
             return Err(TestCaseError::fail("no document"));
         };
         for _ in 0..2 {
-            let cut = buffers::take(jlens_evaluate(expression, text, bindings, 0, 0, 0)).unwrap();
+            let cut = buffers::take(jlens_evaluate(expression, text, jlens_buffer_len(text), bindings, 0, 0, 0)).unwrap();
             let whole =
                 buffers::take(jlens_evaluate_document(expression, document, bindings, 0, 0, 0)).unwrap();
             prop_assert_eq!(cut[0], whole[0], "the same kind of reply");

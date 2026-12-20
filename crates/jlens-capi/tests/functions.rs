@@ -234,7 +234,7 @@ fn evaluate(source: &str, bindings: u64, options: u64) -> Reply {
         other => panic!("{source}: {other:?}"),
     };
     assert_eq!(jlens_buffer_free(text), 1);
-    let result = reply(jlens_evaluate(expression, 0, bindings, options, 0, 0));
+    let result = reply(jlens_evaluate(expression, 0, 0, bindings, options, 0, 0));
     assert_eq!(jlens_expression_free(expression), 1);
     result
 }
@@ -396,7 +396,17 @@ fn json_text_is_cut_by_what_the_bindings_host_functions_read() {
         };
         assert_eq!(jlens_buffer_free(text), 1);
         // Twice: the second evaluation finds the reads the first worked out.
-        let replies = [0, 1].map(|_| reply(jlens_evaluate(expression, input, bindings, 0, 0, 0)));
+        let replies = [0, 1].map(|_| {
+            reply(jlens_evaluate(
+                expression,
+                input,
+                jlens_buffer_len(input),
+                bindings,
+                0,
+                0,
+                0,
+            ))
+        });
         assert_eq!(replies[0], replies[1], "{source}");
         assert_eq!(jlens_expression_free(expression), 1);
         let [first, _] = replies;
@@ -446,7 +456,17 @@ fn json_text_is_cut_by_what_the_bindings_host_functions_read() {
             with(&format!(r#"{list}, {{"name": "f{n}"}}]"#))
         })
         .collect();
-    let evaluate = |bindings: u64| reply(jlens_evaluate(expression, input, bindings, 0, 0, 0));
+    let evaluate = |bindings: u64| {
+        reply(jlens_evaluate(
+            expression,
+            input,
+            jlens_buffer_len(input),
+            bindings,
+            0,
+            0,
+            0,
+        ))
+    };
     for _ in 0..2 {
         not_json(evaluate(fewer));
         for &known in others.iter().chain([&bindings, &same]) {
@@ -479,7 +499,15 @@ fn json_text_is_not_cut_by_a_built_in_a_host_function_hides() {
         panic!("compiles")
     };
     for _ in 0..2 {
-        let result = reply(jlens_evaluate(expression, input, bindings, 0, 0, 0));
+        let result = reply(jlens_evaluate(
+            expression,
+            input,
+            jlens_buffer_len(input),
+            bindings,
+            0,
+            0,
+            0,
+        ));
         assert_eq!(result, Reply::Json(json!(42)));
     }
     assert_eq!(jlens_expression_free(expression), 1);
@@ -557,7 +585,7 @@ fn a_host_function_s_call_takes_no_lock_that_threads_share() {
     let large = compile("$length($apply($long, 100000)) + $length($args($long(5000))[0])");
     let run = |expression: u64| {
         let before = jlens_capi::handles::locks();
-        let replied = jlens_evaluate(expression, 0, bindings, 0, 0, scratch);
+        let replied = jlens_evaluate(expression, 0, 0, bindings, 0, 0, scratch);
         assert_eq!(replied as u32, 0, "a length, not a handle");
         let text = buffers::with_cached(scratch, |bytes| {
             String::from_utf8(bytes[1..(replied >> 32) as usize].to_vec()).unwrap()

@@ -23,7 +23,8 @@ import java.util.concurrent.Future;
  * closes it, on one thread, on as many as the processors and on five times as many, and gives an
  * evaluation of the group at its median and at its 95th percentile, where threads that wait for
  * one another show, and the time of a round of tasks. A third form evaluates the rules without
- * the call against Java objects, which the C API reads through a call back too.
+ * the call against Java objects, which the C API reads through a call back too, and a fourth
+ * against the JSON text itself, parsed by each evaluation (roadmap 0.40 #48).
  */
 final class Functions {
     private Functions() {}
@@ -144,9 +145,11 @@ final class Functions {
             RULES, TASKS, Arrays.toString(MIX));
         System.out.println("| Form and threads | Median | 95th percentile | A round |");
         System.out.println("|---|---:|---:|---:|");
-        String[] names = {"With the host function", "Without it", "Without it, Java objects"};
-        for (int form = 0; form < 3; form++) {
+        String[] names = {"With the host function", "Without it", "Without it, Java objects",
+            "Without it, JSON text"};
+        for (int form = 0; form < names.length; form++) {
             boolean objects = form == 2;
+            boolean parsed = form == 3;
             Expression[] rules = forms[Math.min(form, 1)];
             Read cut = cuts[Math.min(form, 1)];
             for (int threads : counts) {
@@ -164,6 +167,16 @@ final class Functions {
                                     long from = System.nanoTime();
                                     for (Expression rule : rules) {
                                         Object result = rule.evaluate(input);
+                                        if (result != Boolean.FALSE)
+                                            throw new IllegalStateException("a rule gave " + result);
+                                    }
+                                    return System.nanoTime() - from;
+                                }
+                                if (parsed) {
+                                    long from = System.nanoTime();
+                                    for (Expression rule : rules) {
+                                        Object result = rule.evaluateFromJson(text,
+                                            Bindings.NONE, Options.DEFAULTS);
                                         if (result != Boolean.FALSE)
                                             throw new IllegalStateException("a rule gave " + result);
                                     }

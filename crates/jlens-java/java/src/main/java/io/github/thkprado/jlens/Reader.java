@@ -30,8 +30,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>A reader serves one evaluation, on the thread that runs it: the C API calls back on that
  * thread, which finds its reader in {@link #CURRENT}, or among the readers it runs inside, by its
  * number. {@link Native#READER} is the function the C API calls, {@link #read}.
+ *
+ * <p>The levels are copied into the evaluation's scratch buffer, which the C API reads each
+ * from before it asks for the next, and replies into last: a buffer its thread keeps, so that
+ * reading the input makes none and takes the lock of no table (0.40 #48). A level that does not
+ * fit goes in a buffer of the reader's own, which {@link Native#evaluateSource} keeps as the
+ * thread's scratch buffer, or frees.
  */
-final class Reader implements AutoCloseable {
+final class Reader {
     /** The reader of the evaluation running on this thread. */
     static final ScopedValue<Reader> CURRENT = ScopedValue.newInstance();
 
@@ -76,9 +82,16 @@ final class Reader implements AutoCloseable {
     private byte[] out = new byte[256];
     private int at;
 
-    /** The C API's buffer the levels are copied into, reused from one level to the next. */
-    private long buffer;
-    private MemorySegment bytes;
+    /** The evaluation's scratch buffer, which the levels that fit are copied into. */
+    private long scratch;
+    private MemorySegment scratchBytes;
+
+    /**
+     * A buffer of the reader's own, larger, made when a level did not fit: the levels are
+     * copied into it from then on. 0 for none.
+     */
+    private long own;
+    private MemorySegment ownBytes;
 
     private static final AtomicLong NUMBERS = new AtomicLong();
 
@@ -102,8 +115,13 @@ final class Reader implements AutoCloseable {
         return nodes;
     }
 
-    /** Writes the input, a level of one value, and returns the buffer that holds it. */
-    long input(Object input) {
+    /**
+     * Writes the input, a level of one value, and returns the buffer that holds it: {@code
+     * scratch}, the evaluation's scratch buffer, whose bytes are {@code bytes}, when it fits.
+     */
+    long input(Object input, long scratch, MemorySegment bytes) {
+        this.scratch = scratch;
+        this.scratchBytes = bytes;
         try {
             start(VALUES, 1);
             value(input, -1, this.input, true);
@@ -366,39 +384,45 @@ final class Reader implements AutoCloseable {
     }
 
     /**
-     * Copies the level into the C API's buffer, made larger when it does not fit. A buffer that
-     * could not be made leaves none: the failure published next, a short level, asks for the
-     * size it needs, not the one that failed (0.40 #31).
+     * Copies the level into the scratch buffer, or into the reader's own buffer once it has
+     * one, made, or made larger, when the level does not fit. A buffer that could not be made
+     * leaves the reader none of its own: the failure published next, a short level, goes in the
+     * scratch buffer, or asks for the size it needs, not the one that failed (0.40 #31).
      */
     private long publish() {
         I32.set(out, 0, at - 4);
-        if (buffer == 0 || bytes.byteSize() < at) {
-            long size = Math.max(at, Math.max(4096, bytes == null ? 0 : bytes.byteSize() * 2));
-            if (buffer != 0) Native.free(buffer);
-            buffer = 0;
-            bytes = null;
+        MemorySegment bytes = own == 0 ? scratchBytes : ownBytes;
+        if (bytes.byteSize() < at) {
+            long size = Math.max(at, bytes.byteSize() * 2);
+            if (own != 0) Native.free(own);
+            own = 0;
+            ownBytes = null;
             long made = Native.bufferNew(size);
             try {
-                bytes = Native.bufferBytes(made, size);
+                ownBytes = Native.bufferBytes(made, size);
             } catch (Throwable e) {
                 Native.free(made);
                 throw e;
             }
-            buffer = made;
+            own = made;
+            bytes = ownBytes;
         }
         MemorySegment.copy(out, 0, bytes, ValueLayout.JAVA_BYTE, 0, at);
-        return buffer;
+        return own == 0 ? scratch : own;
+    }
+
+    /** The reader's own buffer, 0 when every level fit the scratch buffer. */
+    long own() {
+        return own;
+    }
+
+    /** The bytes of the reader's own buffer, {@code null} for none. */
+    MemorySegment ownBytes() {
+        return ownBytes;
     }
 
     private static String typeName(Object value) {
         return value == null ? "null" : value.getClass().getName();
-    }
-
-    /** Frees the buffer. */
-    @Override
-    public void close() {
-        if (buffer != 0) Native.free(buffer);
-        buffer = 0;
     }
 
     /**

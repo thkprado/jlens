@@ -87,7 +87,7 @@ final class Native {
     private static final MethodHandle CALL = function("jlens_call", U64, U64, U32, U64);
     private static final MethodHandle AREA = function("jlens_area", USIZE, U64, USIZE);
     private static final MethodHandle EVALUATE =
-            function("jlens_evaluate", U64, U64, U64, U64, U64, U32, U64);
+            function("jlens_evaluate", U64, U64, U64, USIZE, U64, U64, U32, U64);
     private static final MethodHandle EVALUATE_DOCUMENT =
             function("jlens_evaluate_document", U64, U64, U64, U64, U64, U32, U64);
     private static final MethodHandle EVALUATE_DOCUMENT_WITH =
@@ -336,16 +336,34 @@ final class Native {
         }
     }
 
-    /** Evaluates against JSON text in buffer {@code input} (0 for none): the reply's bytes. */
-    static byte[] evaluate(long expression, long input, long bindings, long options, int format) {
+    /**
+     * Evaluates against the JSON text {@code input} ({@code null} for none): the reply's bytes.
+     * The text goes at the start of the scratch buffer, which the C API reads before it replies
+     * there, so that an evaluation makes no buffer and takes the lock of no table (0.40 #48);
+     * a text longer than the scratch buffer a thread keeps goes in a buffer of its own.
+     */
+    static byte[] evaluate(long expression, byte[] input, long bindings, long options, int format) {
         int slot = slot();
-        Scratch scratch = acquire(slot);
+        Scratch scratch = acquire(slot, input == null ? 0 : input.length);
+        long own = 0;
         try {
-            return reply((long) EVALUATE.invokeExact(expression, input, bindings, options, format,
-                    scratch.handle()), scratch);
+            long text = 0;
+            long length = 0;
+            if (input != null) {
+                length = input.length;
+                if (length > scratch.bytes().byteSize()) {
+                    own = buffer(input);
+                } else {
+                    MemorySegment.copy(input, 0, scratch.bytes(), ValueLayout.JAVA_BYTE, 0, input.length);
+                }
+                text = own == 0 ? scratch.handle() : own;
+            }
+            return reply((long) EVALUATE.invokeExact(expression, text, length, bindings, options,
+                    format, scratch.handle()), scratch);
         } catch (Throwable e) {
             throw failed(e);
         } finally {
+            if (own != 0) free(own);
             release(slot, scratch);
         }
     }
@@ -354,7 +372,7 @@ final class Native {
     static byte[] evaluateDocument(long expression, long document, long bindings, long options,
             int format) {
         int slot = slot();
-        Scratch scratch = acquire(slot);
+        Scratch scratch = acquire(slot, 0);
         try {
             return reply((long) EVALUATE_DOCUMENT.invokeExact(expression, document, bindings,
                     options, format, scratch.handle()), scratch);
@@ -374,10 +392,10 @@ final class Native {
     static byte[] evaluateDocumentWith(long expression, long document, byte[] list,
             long bindings, long options, int format) {
         int slot = slot();
-        Scratch scratch = acquire(slot);
+        Scratch scratch = acquire(slot, list.length);
         long own = 0;
         try {
-            if (list.length > SCRATCH) {
+            if (list.length > scratch.bytes().byteSize()) {
                 own = buffer(list);
             } else {
                 MemorySegment.copy(list, 0, scratch.bytes(), ValueLayout.JAVA_BYTE, 0, list.length);
@@ -394,32 +412,55 @@ final class Native {
     }
 
     /**
-     * Evaluates against Java objects: {@code input} is the buffer of the input's level, and the C
-     * API reads the rest through {@link #READER}, which it gives {@code context}, the reader's
-     * number. The reply's bytes.
+     * Evaluates against the Java objects {@code input}, which {@code reader} reads: it writes
+     * the input's level, and the C API reads the rest through {@link #READER}, which it gives
+     * the reader's number. The reply's bytes. The levels go in the scratch buffer too, each
+     * read before the next is written and all before the reply, so that an evaluation makes no
+     * buffer and takes the lock of no table (0.40 #48). A level that does not fit goes in a
+     * buffer of the reader's own, which takes the scratch buffer's place on this thread once
+     * the evaluation is over, when it is no larger than a thread keeps.
      */
-    static byte[] evaluateSource(long expression, long input, long context, long bindings,
+    static byte[] evaluateSource(long expression, Reader reader, Object input, long bindings,
             long options, int format) {
         int slot = slot();
-        Scratch scratch = acquire(slot);
+        Scratch scratch = acquire(slot, 0);
         try {
-            return reply((long) EVALUATE_SOURCE.invokeExact(expression, input, READER, context,
+            long level = reader.input(input, scratch.handle(), scratch.bytes());
+            return reply((long) EVALUATE_SOURCE.invokeExact(expression, level, READER, reader.id,
                     bindings, options, format, scratch.handle()), scratch);
         } catch (Throwable e) {
             throw failed(e);
         } finally {
-            release(slot, scratch);
+            long own = reader.own();
+            if (own == 0) {
+                release(slot, scratch);
+            } else if (reader.ownBytes().byteSize() > KEPT) {
+                free(own);
+                release(slot, scratch);
+            } else {
+                free(scratch.handle());
+                release(slot, new Scratch(own, reader.ownBytes()));
+            }
         }
     }
 
     /**
      * A buffer the evaluations reply into when the reply fits, so that reading it takes no call
-     * (roadmap 0.26 #10); one evaluation uses it at a time.
+     * (roadmap 0.26 #10), and that holds what they read first: the JSON text, the levels of
+     * Java objects, the list of the documents bound to variables (0.40 #48). One evaluation
+     * uses it at a time.
      */
     private record Scratch(long handle, MemorySegment bytes) {}
 
-    /** The bytes of a scratch buffer. Larger replies come in a buffer of their own. */
+    /** The bytes of a new scratch buffer. Larger replies come in a buffer of their own. */
     private static final int SCRATCH = 4096;
+
+    /**
+     * The most bytes of a scratch buffer a thread keeps: one grows to the inputs its thread's
+     * evaluations wrote there, and an input past this goes in a buffer of its own, made and
+     * freed by its evaluation.
+     */
+    private static final int KEPT = 64 * 1024;
 
     /** The slots of the pool of scratch buffers, by thread. */
     private static final int SLOTS = 64;
@@ -431,7 +472,8 @@ final class Native {
      * The scratch buffers not in use. An evaluation takes its thread's slot's, or makes one when
      * the slot is empty (another thread on it, or an evaluation of a host function's on this
      * one), and puts it back, or frees it when the slot was filled meanwhile. The buffers kept,
-     * at most 256 KiB, live as long as the process.
+     * 4 KiB each or as large as an input written there, at most 4 MiB in all, live as long as
+     * the process.
      */
     private static final AtomicReferenceArray<Scratch> POOL = new AtomicReferenceArray<>(SLOTS * STRIDE);
 
@@ -439,11 +481,31 @@ final class Native {
         return ((int) Thread.currentThread().threadId() & (SLOTS - 1)) * STRIDE;
     }
 
-    private static Scratch acquire(int slot) {
+    /**
+     * The scratch buffer of an evaluation that writes {@code need} bytes of input there: the
+     * slot's, or a new one when the slot is empty or its buffer too small for an input a thread
+     * keeps room for, of the next power of two.
+     */
+    private static Scratch acquire(int slot, long need) {
         Scratch scratch = POOL.getAndSet(slot, null);
-        if (scratch != null) return scratch;
-        long handle = bufferNew(SCRATCH);
-        return new Scratch(handle, bufferBytes(handle, SCRATCH));
+        long size = need > SCRATCH && need <= KEPT ? Long.highestOneBit(need - 1) << 1 : SCRATCH;
+        if (scratch != null) {
+            if (scratch.bytes().byteSize() >= size) return scratch;
+            free(scratch.handle());
+        }
+        long handle = bufferNew(size);
+        try {
+            return new Scratch(handle, bufferBytes(handle, size));
+        } catch (Throwable e) {
+            free(handle);
+            throw e;
+        }
+    }
+
+    /** The bytes of the scratch buffer this thread's slot holds now, 0 for none: for the tests. */
+    static long scratchSize() {
+        Scratch scratch = POOL.get(slot());
+        return scratch == null ? 0 : scratch.bytes().byteSize();
     }
 
     private static void release(int slot, Scratch scratch) {

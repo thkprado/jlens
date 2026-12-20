@@ -279,11 +279,11 @@ public final class Expression implements AutoCloseable {
         }
         long expression = live();
         long bound = bindings.live();
-        try (Reader reader = new Reader(inputShape())) {
-            long level = reader.input(input);
+        Reader reader = new Reader(inputShape());
+        try {
             return run(bindings,
                     () -> ScopedValue.where(Reader.CURRENT, reader).call(() -> options.evaluate(
-                            o -> Native.evaluateSource(expression, level, reader.id, bound, o,
+                            o -> Native.evaluateSource(expression, reader, input, bound, o,
                                     Native.VALUES))),
                     reply -> Native.values(reply, reader.nodes()));
         } finally {
@@ -725,13 +725,11 @@ public final class Expression implements AutoCloseable {
             Function<byte[], T> decode) {
         long expression = live();
         long bound = bindings.live();
-        long buffer = input == null ? 0 : Native.buffer(input);
         try {
             return run(bindings,
-                    () -> options.evaluate(o -> Native.evaluate(expression, buffer, bound, o, format)),
+                    () -> options.evaluate(o -> Native.evaluate(expression, input, bound, o, format)),
                     decode);
         } finally {
-            if (buffer != 0) Native.free(buffer);
             Reference.reachabilityFence(this);
             Reference.reachabilityFence(bindings);
         }

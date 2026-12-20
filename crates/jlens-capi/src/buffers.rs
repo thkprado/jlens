@@ -1,10 +1,16 @@
 //! Buffers owned by Rust. The host gets a handle and the buffer's address, writes into it or
 //! reads from it, and Rust finds the buffer again by its handle.
+//!
+//! Finding a buffer takes the lock of their table, which every thread shares, unless the thread
+//! found it before ([`with_cached`], [`get`]): an evaluation finds so the buffers of its input
+//! and its scratch buffer, so that a host that keeps them from one evaluation to the next, each
+//! on one thread at a time, has its evaluations take no lock (0.40 #48). Making and freeing a
+//! buffer always take it.
 
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
-use crate::handles::{Cache, Table};
+use crate::handles::{Cache, Found, Table};
 
 /// The live buffers, each with a lock of its own: the table's lock is held only to find one.
 static BUFFERS: Table<Mutex<Vec<u8>>> = Table::new();
@@ -12,6 +18,16 @@ static BUFFERS: Table<Mutex<Vec<u8>>> = Table::new();
 thread_local! {
     /// The buffers this thread found with [`with_cached`].
     static FOUND: RefCell<Cache<Mutex<Vec<u8>>>> = const { RefCell::new(Cache::new()) };
+}
+
+/// The number of buffers this thread keeps found, for the tests.
+pub fn found() -> usize {
+    Table::cached_count(&FOUND)
+}
+
+/// Whether `handle` names a live buffer: one atomic load, with no lock.
+pub fn is_live(handle: u64) -> bool {
+    BUFFERS.is_live(handle)
 }
 
 /// Creates a buffer of `len` zero bytes and returns its handle, or 0 when it cannot be
@@ -61,22 +77,23 @@ pub fn with<R>(handle: u64, f: impl FnOnce(&mut Vec<u8>) -> R) -> Option<R> {
 }
 
 /// Runs `f` on a buffer's bytes as [`with`] does, for a buffer this thread uses again and
-/// again, such as the scratch buffer an evaluation replies into: found without the table's lock
-/// after the first time ([`Table::cached`]).
+/// again, such as the scratch buffer an evaluation replies into and the buffer of its input:
+/// found without the table's lock after the first time ([`Table::cached`]). A buffer freed
+/// since stays in the thread's cache, empty, until the thread next looks one up.
 pub fn with_cached<R>(handle: u64, f: impl FnOnce(&mut Vec<u8>) -> R) -> Option<R> {
     let buffer = BUFFERS.cached(&FOUND, handle)?;
     let mut bytes = buffer.lock().unwrap_or_else(PoisonError::into_inner);
     Some(f(&mut bytes))
 }
 
-/// A buffer, for a caller that uses it many times: finding it again by its handle takes the
-/// table's lock. Once freed, it holds no bytes.
+/// A buffer, for a caller that uses it many times without looking it up again, found as
+/// [`with_cached`] finds it. Once freed, it holds no bytes.
 pub fn get(handle: u64) -> Option<Buffer> {
-    BUFFERS.get(handle).map(Buffer)
+    BUFFERS.cached(&FOUND, handle).map(Buffer)
 }
 
-/// A buffer found by [`get`].
-pub struct Buffer(Arc<Mutex<Vec<u8>>>);
+/// A buffer found by [`get`], which stays on its thread.
+pub struct Buffer(Found<Mutex<Vec<u8>>>);
 
 impl Buffer {
     /// Runs `f` on the buffer's bytes, holding its lock.

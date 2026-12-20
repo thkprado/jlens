@@ -216,4 +216,43 @@ class ExpressionTest {
         assertEquals("😀x�x�",
                 Expression.compile("$").evaluate("😀x\uD83Dx\uDE00"));
     }
+
+    @Test
+    void jsonTextOfAnySizeGoesInTheScratchBufferOrInABufferOfItsOwn() throws Exception {
+        // Roadmap 0.40 #48: the text is copied into the evaluation's scratch buffer, which its
+        // thread keeps and which grows to the texts evaluated, up to 64 KiB, where each
+        // evaluation made a buffer for its text and freed it; a longer text still has its own.
+        try (Expression length = Expression.compile("$length(a) + b");
+                Expression echo = Expression.compile("$");
+                java.util.concurrent.ExecutorService executor =
+                        java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            executor.submit(() -> {
+                int[] sizes = {0, 1, 4_000, 4_081, 4_082, 4_083, 10_000, 65_521, 65_522, 65_523,
+                    300_000, 20, 5_000};
+                for (int size : sizes) {
+                    String text = "{\"a\":\"" + "x".repeat(size) + "\",\"b\":1}";
+                    assertEquals(size + 14, text.length());
+                    long before = Native.scratchSize();
+                    assertEquals(size + 1L, length.evaluateFromJson(text), "" + size);
+                    assertEquals(Long.toString(size + 1L), length.evaluateJson(text), "" + size);
+                    // The reply is written where the text was.
+                    assertEquals(text, echo.evaluateJson(text), "" + size);
+                    long after = Native.scratchSize();
+                    if (text.length() <= 65_536) {
+                        assertTrue(after >= text.length() && after <= 65_536, size + ": " + after);
+                    } else {
+                        assertEquals(before, after, "a text longer than a thread keeps");
+                    }
+                }
+                assertEquals(65_536, Native.scratchSize());
+                // Text that is not JSON, and no text.
+                assertEquals("U2001", assertThrows(JlensException.class,
+                        () -> length.evaluateJson("{\"a\":")).code());
+                assertEquals("U2001", assertThrows(JlensException.class,
+                        () -> length.evaluateJson("")).code());
+                assertNull(length.evaluateJson((String) null));
+                return null;
+            }).get();
+        }
+    }
 }

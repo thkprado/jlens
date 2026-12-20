@@ -9,6 +9,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -278,5 +280,38 @@ class ThreadsTest {
         String stderr = new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
         assertEquals(0, process.waitFor(), stderr);
         return stderr;
+    }
+
+    @Test
+    void threadsEvaluateInputsOfEverySizeEachFromItsOwnScratchBuffer() throws Exception {
+        // Roadmap 0.40 #48: JSON text and the levels of Java objects go in the evaluation's
+        // scratch buffer, one a thread at a time, or in a buffer of their own past what it
+        // holds: the sizes on both sides of each, on threads that share the expression.
+        int threads = 8;
+        int[] counts = {1, 150, 400, 2_500, 9_000};
+        try (Expression sum = Expression.compile("$sum(items.n)");
+                ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+            List<Future<Integer>> tasks = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int seed = t;
+                tasks.add(executor.submit(() -> {
+                    Random random = new Random(seed);
+                    for (int round = 0; round < 200; round++) {
+                        int count = counts[random.nextInt(counts.length)];
+                        List<Object> items = new ArrayList<>(count);
+                        StringBuilder text = new StringBuilder("{\"items\":[");
+                        for (int n = 0; n < count; n++) {
+                            items.add(Map.of("n", n));
+                            text.append(n == 0 ? "" : ",").append("{\"n\":").append(n).append('}');
+                        }
+                        long expected = (long) count * (count - 1) / 2;
+                        assertEquals(expected, sum.evaluate(Map.of("items", items)));
+                        assertEquals(expected, sum.evaluateFromJson(text.append("]}").toString()));
+                    }
+                    return 0;
+                }));
+            }
+            for (Future<Integer> task : tasks) task.get();
+        }
     }
 }

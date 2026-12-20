@@ -336,20 +336,31 @@ impl Format {
     }
 }
 
-/// Evaluates expression `expression` against the JSON text in buffer `input` (0 for no
-/// input), which stays the caller's, with bindings `bindings` (0 for none) and options
-/// `options` (0 for the defaults), and replies with the result as JSON text (`result` 0) or as
-/// values (`result` 1), or with the error. The fields of the input that the expression does not
-/// read are skipped while parsing.
-pub fn evaluate(expression: u64, input: u64, bindings: u64, options: u64, result: u32) -> u64 {
-    evaluate_into(expression, input, bindings, options, result, 0)
+/// Evaluates expression `expression` against the JSON text in the first `len` bytes of buffer
+/// `input` (0 for no input), which stays the caller's, with bindings `bindings` (0 for none)
+/// and options `options` (0 for the defaults), and replies with the result as JSON text
+/// (`result` 0) or as values (`result` 1), or with the error. The fields of the input that the
+/// expression does not read are skipped while parsing. A `len` past the buffer's length fails
+/// with `U2005`.
+pub fn evaluate(
+    expression: u64,
+    input: u64,
+    len: usize,
+    bindings: u64,
+    options: u64,
+    result: u32,
+) -> u64 {
+    evaluate_into(expression, input, len, bindings, options, result, 0)
 }
 
 /// Evaluates as [`evaluate`] does, and replies into buffer `scratch` when the reply fits
-/// (see [Replies](crate#replies)).
+/// (see [Replies](crate#replies)). `input` may be `scratch`: the text is read before the reply
+/// is written. The buffer is found as the scratch is, without the table's lock once its thread
+/// found it, so that a host that keeps a buffer for its texts takes none (0.40 #48).
 pub fn evaluate_into(
     expression: u64,
     input: u64,
+    len: usize,
     bindings: u64,
     options: u64,
     result: u32,
@@ -357,7 +368,7 @@ pub fn evaluate_into(
 ) -> u64 {
     reply_into(
         Format::named(result)
-            .and_then(|format| evaluate_text(expression, input, bindings, options, format)),
+            .and_then(|format| evaluate_text(expression, input, len, bindings, options, format)),
         scratch,
     )
 }
@@ -365,6 +376,7 @@ pub fn evaluate_into(
 fn evaluate_text(
     expression: u64,
     input: u64,
+    len: usize,
     bindings: u64,
     options: u64,
     format: Format,
@@ -387,8 +399,14 @@ fn evaluate_text(
             };
             let read = bound.as_deref().unwrap_or(&compiled.read);
             Some(
-                buffers::with(input, |bytes| parse(bytes, read))
-                    .ok_or_else(|| unknown("buffer", input))??,
+                buffers::with_cached(input, |bytes| match bytes.get(..len) {
+                    Some(text) => parse(text, read),
+                    None => Err(invalid(
+                        "input",
+                        format!("{len} bytes of a buffer of {}", bytes.len()),
+                    )),
+                })
+                .ok_or_else(|| unknown("buffer", input))??,
             )
         }
     };
@@ -570,6 +588,10 @@ thread_local! {
 /// the input as a level of one value, and stays the caller's; `reader` is given `context` at
 /// each call. In values, an array or object of the input that the result holds unchanged is
 /// written as its number. A `reader` of 0 fails with `U2005`.
+///
+/// `input` may be the scratch buffer of [`evaluate_source_into`], and so may the levels the
+/// reader returns: each is read before the reader is called again, and the reply is written
+/// last ([`source`]).
 pub fn evaluate_source(
     expression: u64,
     input: u64,
@@ -602,7 +624,9 @@ pub fn evaluate_source_into(
             let compiled = find_expression(expression)?;
             let bindings = find_bindings(bindings)?;
             let options = find_options(options)?;
-            buffers::with(input, |_| ()).ok_or_else(|| unknown("buffer", input))?;
+            if !buffers::is_live(input) {
+                return Err(unknown("buffer", input));
+            }
             let reader = reader.ok_or_else(|| invalid("reader", "no reader".into()))?;
             let host = Host::new(reader, context);
             run(

@@ -20,7 +20,11 @@
 //!
 //! The key's bytes are valid during the call only. A level is the handle of a buffer, which
 //! stays the host's: Rust reads it before it calls the reader again, so one buffer can serve
-//! every call. Its bytes, integers little-endian:
+//! every call, the input's level too. It can be the evaluation's scratch buffer, which the reply
+//! is written into only once the evaluation has read its last level; a thread finds again a
+//! buffer it found before without the lock of the table of buffers ([`buffers::get`]), so an
+//! evaluation whose levels are all in a buffer its thread keeps takes none (0.40 #48). Its
+//! bytes, integers little-endian:
 //!
 //! - a `u32`: the number of bytes that follow, which may be fewer than the buffer holds;
 //! - a kind byte, and what the kind says follows:
@@ -107,8 +111,8 @@ pub struct Host {
     context: u64,
     /// The host itself, for the members its levels write.
     this: Weak<Host>,
-    /// The buffer of the last level and its handle: a host reuses its buffer, and finding it
-    /// again by its handle would take the lock of the table of buffers at each call.
+    /// The buffer of the last level and its handle: a host reuses its buffer, which is then
+    /// not looked up at each call.
     last: RefCell<Option<(u64, Buffer)>>,
     held: RefCell<Held>,
     depths: RefCell<Depths>,
@@ -481,7 +485,7 @@ pub struct Input<'h> {
 
 impl Source<'_> for Input<'_> {
     fn read(&self, sink: &mut Sink<'_, '_>) -> Result<(), String> {
-        buffers::with(self.input, |bytes| self.host.write(bytes, false, 1, sink))
+        buffers::with_cached(self.input, |bytes| self.host.write(bytes, false, 1, sink))
             .ok_or_else(|| no_level(self.input))?
             .map(drop)
     }

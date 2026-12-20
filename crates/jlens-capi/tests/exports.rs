@@ -57,7 +57,15 @@ fn evaluate(expression: u64, input: Option<&str>) -> Reply {
 
 fn evaluate_with(expression: u64, input: Option<&str>, options: u64) -> Reply {
     let input = input.map_or(0, buffer);
-    let result = reply(jlens_evaluate(expression, input, 0, options, 0, 0));
+    let result = reply(jlens_evaluate(
+        expression,
+        input,
+        jlens_buffer_len(input),
+        0,
+        options,
+        0,
+        0,
+    ));
     if input != 0 {
         assert_eq!(jlens_buffer_free(input), 1);
     }
@@ -211,7 +219,15 @@ fn input_that_is_not_json_or_not_utf8_fails_with_u2001() {
     assert_eq!(code(&evaluate(expression, Some("{\"a\": "))), "U2001");
     let bytes = buffers::insert(b"{\"a\": \"\xff\"}".to_vec());
     assert_eq!(
-        code(&reply(jlens_evaluate(expression, bytes, 0, 0, 0, 0))),
+        code(&reply(jlens_evaluate(
+            expression,
+            bytes,
+            jlens_buffer_len(bytes),
+            0,
+            0,
+            0,
+            0
+        ))),
         "U2001"
     );
     jlens_buffer_free(bytes);
@@ -240,12 +256,20 @@ fn unknown_and_freed_handles_fail_with_u2002() {
     let input = buffer("{}");
     jlens_buffer_free(input);
     assert_eq!(
-        code(&reply(jlens_evaluate(expression, input, 0, 0, 0, 0))),
+        code(&reply(jlens_evaluate(
+            expression,
+            input,
+            jlens_buffer_len(input),
+            0,
+            0,
+            0,
+            0
+        ))),
         "U2002"
     );
     assert_eq!(code(&reply(jlens_compile(input))), "U2002");
     assert_eq!(
-        code(&reply(jlens_evaluate(u64::MAX, 0, 0, 0, 0, 0))),
+        code(&reply(jlens_evaluate(u64::MAX, 0, 0, 0, 0, 0, 0))),
         "U2002"
     );
     assert_eq!(code(&reply(jlens_compile(0))), "U2002");
@@ -1062,7 +1086,7 @@ fn a_thread_drops_the_freed_expressions_bindings_and_options_it_found_at_its_nex
     let (found, found_rx) = std::sync::mpsc::channel();
     let (freed, freed_rx) = std::sync::mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
-        let result = reply(jlens_evaluate(expression, 0, bindings, options, 0, 0));
+        let result = reply(jlens_evaluate(expression, 0, 0, bindings, options, 0, 0));
         assert_eq!(result, Reply::Json("1".into()));
         found.send(jlens_capi::api::found()).unwrap();
         freed_rx.recv().unwrap();
@@ -1092,7 +1116,7 @@ fn the_thread_that_frees_an_expression_bindings_or_options_drops_them_at_once() 
             jlens_bindings_new(functions, 0, None, 0)
         }));
         let options = options(r#"{"maxDepth": 10}"#);
-        let result = reply(jlens_evaluate(expression, 0, bindings, options, 0, 0));
+        let result = reply(jlens_evaluate(expression, 0, 0, bindings, options, 0, 0));
         assert_eq!(result, Reply::Json("1".into()));
         let found = jlens_capi::api::found();
         assert_eq!(jlens_expression_free(expression), 1);
@@ -1181,7 +1205,15 @@ fn a_thread_finds_again_every_expression_it_uses_without_a_lock() {
 /// Evaluates with the result as values: the decoded value, `None` when undefined.
 fn values_of(expression: u64, input: Option<&str>, options: u64) -> Option<Value> {
     let input = input.map_or(0, buffer);
-    let replied = reply(jlens_evaluate(expression, input, 0, options, 1, 0));
+    let replied = reply(jlens_evaluate(
+        expression,
+        input,
+        jlens_buffer_len(input),
+        0,
+        options,
+        1,
+        0,
+    ));
     if input != 0 {
         assert_eq!(jlens_buffer_free(input), 1);
     }
@@ -1227,7 +1259,7 @@ fn values_hold_each_kind_of_value() {
 fn values_write_each_key_once() {
     use jlens_capi::values::{ARRAY, INTEGER, OBJECT, STRING};
     let expression = compile(r#"[{"a": 1}, {"a": "b"}]"#);
-    let bytes = match reply(jlens_evaluate(expression, 0, 0, 0, 1, 0)) {
+    let bytes = match reply(jlens_evaluate(expression, 0, 0, 0, 0, 1, 0)) {
         Reply::Values(bytes) => bytes,
         other => panic!("not values: {other:?}"),
     };
@@ -1259,10 +1291,13 @@ fn a_reply_that_fits_is_written_into_the_scratch_buffer() {
     assert_eq!(start(exact, evaluate(exact)), whole);
     // From text, as values, and an error.
     let input = buffer(r#"{"items": [{"name": "z"}]}"#);
-    let values = start(scratch, jlens_evaluate(expression, input, 0, 0, 1, scratch));
+    let values = start(
+        scratch,
+        jlens_evaluate(expression, input, jlens_buffer_len(input), 0, 0, 1, scratch),
+    );
     assert_eq!(values[0], REPLY_VALUES);
     let failing = compile("$x()");
-    let error = start(scratch, jlens_evaluate(failing, 0, 0, 0, 1, scratch));
+    let error = start(scratch, jlens_evaluate(failing, 0, 0, 0, 0, 1, scratch));
     assert_eq!(error[0], REPLY_ERROR);
 
     // Too small, or unknown: a buffer of its own.
@@ -1305,12 +1340,12 @@ fn values_come_from_text_documents_and_no_input_within_the_limits() {
         "U2005"
     );
     assert_eq!(
-        code(&reply(jlens_evaluate(expression, 0, 0, 0, 7, 0))),
+        code(&reply(jlens_evaluate(expression, 0, 0, 0, 0, 7, 0))),
         "U2005"
     );
     let failing = compile("$x()");
     assert_eq!(
-        code(&reply(jlens_evaluate(failing, 0, 0, 0, 1, 0))),
+        code(&reply(jlens_evaluate(failing, 0, 0, 0, 0, 1, 0))),
         "T1006"
     );
     assert_eq!(jlens_options_free(small), 1);
@@ -1758,5 +1793,156 @@ fn a_node_inside_itself_stops_the_evaluation() {
             "a result" | "U1001" | "U1004" => {}
             _ => panic!("level {level}, {text}, result {result}: {outcome}"),
         }
+    }
+}
+
+/// The reply an evaluation wrote at the start of `scratch`.
+fn in_scratch(scratch: u64, replied: u64) -> Vec<u8> {
+    assert_eq!(replied as u32, 0, "a length, not a handle");
+    buffers::with_cached(scratch, |bytes| bytes[..(replied >> 32) as usize].to_vec()).unwrap()
+}
+
+/// Writes `bytes` at the start of buffer `buffer`, as a host does at its address.
+fn fill(buffer: u64, bytes: &[u8]) {
+    buffers::with_cached(buffer, |all| all[..bytes.len()].copy_from_slice(bytes)).unwrap()
+}
+
+#[test]
+fn an_evaluation_whose_input_is_in_a_buffer_its_thread_keeps_takes_no_lock() {
+    // The Java package made a buffer for each evaluation's input and freed it: four locks of
+    // the table of buffers an evaluation of JSON text, six of its own values once the reader
+    // was called back, at which threads waited for one another (0.40 #48).
+    use jlens_capi::handles::locks;
+    let text = r#"{"unit": "1", "items": [{"code": "12", "n": 1}, {"code": "34", "n": 2}]}"#;
+    let input: Value = serde_json::from_str(text).unwrap();
+    let expression = compile("items[n > 1].code");
+    let expected = match evaluate(expression, Some(text)) {
+        Reply::Json(json) => json,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(expected, r#""34""#);
+    let reply_of = |scratch, replied| {
+        let reply = in_scratch(scratch, replied);
+        assert_eq!(reply[0], REPLY_JSON);
+        String::from_utf8(reply[1..].to_vec()).unwrap()
+    };
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let (input, expected) = (input.clone(), expected.clone());
+            std::thread::spawn(move || {
+                host::Host::know(&["items", "code", "n"]);
+                // The text and the reply in one buffer, which is longer than the text.
+                let scratch = jlens_buffer_new(256);
+                let on_text = || {
+                    fill(scratch, text.as_bytes());
+                    let before = locks();
+                    let replied = jlens_evaluate(expression, scratch, text.len(), 0, 0, 0, scratch);
+                    (locks() - before, reply_of(scratch, replied))
+                };
+                on_text();
+                assert_eq!(on_text(), (0, expected.clone()));
+                // The text in a buffer of its own that the thread keeps.
+                let kept = jlens_buffer_new(text.len() + 7);
+                let apart = || {
+                    fill(kept, text.as_bytes());
+                    let before = locks();
+                    let replied = jlens_evaluate(expression, kept, text.len(), 0, 0, 0, scratch);
+                    (locks() - before, reply_of(scratch, replied))
+                };
+                apart();
+                assert_eq!(apart(), (0, expected.clone()));
+                // The host's values: the input's level, the levels the reader returns and the
+                // reply in one buffer.
+                for context in [host::PLAIN, host::WHOLE, host::WITH, host::SOME] {
+                    let on_values = || {
+                        let level = host::Host::start_into(&input, context, scratch);
+                        assert_eq!(level, scratch, "the input's level fits");
+                        let before = locks();
+                        let replied = jlens_evaluate_source(
+                            expression,
+                            level,
+                            Some(host::READER),
+                            context,
+                            0,
+                            0,
+                            0,
+                            scratch,
+                        );
+                        let taken = locks() - before;
+                        host::Host::finish();
+                        let (own, calls) =
+                            host::HOST.with_borrow(|host| (host.own_locks, host.calls.len()));
+                        assert_eq!(own, 0, "the host's writing takes none either");
+                        (taken, calls > 0, reply_of(scratch, replied))
+                    };
+                    on_values();
+                    assert_eq!(on_values(), (0, true, expected.clone()), "{context}");
+                }
+                assert_eq!(buffers::found(), 2, "the two buffers, and no other");
+                // A level that does not fit goes in a buffer of its own, found by its handle.
+                let small = jlens_buffer_new(48);
+                let level = host::Host::start_into(&input, host::PLAIN, small);
+                assert_eq!(level, small);
+                let replied = jlens_evaluate_source(
+                    expression,
+                    level,
+                    Some(host::READER),
+                    host::PLAIN,
+                    0,
+                    0,
+                    0,
+                    scratch,
+                );
+                host::Host::finish();
+                assert_eq!(reply_of(scratch, replied), expected);
+                for buffer in [small, kept, scratch] {
+                    assert_eq!(jlens_buffer_free(buffer), 1);
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(jlens_expression_free(expression), 1);
+}
+
+#[test]
+fn json_text_is_the_first_bytes_of_its_buffer() {
+    let expression = compile("a");
+    let buffer = buffer(r#"{"a": 1}xx"#);
+    let on = |len| reply(jlens_evaluate(expression, buffer, len, 0, 0, 0, 0));
+    assert_eq!(on(8), Reply::Json("1".into()));
+    // The whole buffer, and less than the text: not JSON.
+    assert_eq!(code(&on(10)), "U2001");
+    assert_eq!(code(&on(7)), "U2001");
+    assert_eq!(code(&on(0)), "U2001");
+    // More than the buffer holds.
+    for len in [11, usize::MAX] {
+        let past = on(len);
+        assert_eq!(code(&past), "U2005");
+        let Reply::Error(error) = past else {
+            unreachable!()
+        };
+        assert_eq!(error["token"], "input");
+    }
+    // No input has no length to read.
+    let constant = compile("1");
+    assert_eq!(
+        reply(jlens_evaluate(constant, 0, usize::MAX, 0, 0, 0, 0)),
+        Reply::Json("1".into())
+    );
+    // The text and the reply in one buffer: the text is read before the reply is written.
+    let echo = compile("$");
+    let text = r#"{"a":[1,2,3]}"#;
+    let scratch = jlens_buffer_new(64);
+    fill(scratch, text.as_bytes());
+    let replied = jlens_evaluate(echo, scratch, text.len(), 0, 0, 0, scratch);
+    assert_eq!(in_scratch(scratch, replied)[1..], *text.as_bytes());
+    for buffer in [buffer, scratch] {
+        assert_eq!(jlens_buffer_free(buffer), 1);
+    }
+    for expression in [expression, constant, echo] {
+        assert_eq!(jlens_expression_free(expression), 1);
     }
 }

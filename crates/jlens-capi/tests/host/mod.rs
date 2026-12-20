@@ -56,6 +56,13 @@ pub struct Host {
     with: bool,
     /// Whether levels write objects with some of their fields ([`SOME`]).
     some: bool,
+    /// The buffer every level is written into, when it fits: a host that keeps one buffer for
+    /// its levels, as the Java package keeps its evaluation's scratch buffer. 0 for a new
+    /// buffer each level.
+    into: u64,
+    /// The locks of the tables that writing into [`Host::into`] took, which a host that writes
+    /// at the buffer's address does not take.
+    pub own_locks: u64,
 }
 
 thread_local! {
@@ -75,7 +82,7 @@ extern "C" fn reader(
 ) -> u64 {
     HOST.with_borrow_mut(|host| {
         host.calls.push((op, node));
-        if host.level != 0 {
+        if host.level != 0 && host.level != host.into {
             buffers::free(host.level);
             host.level = 0;
         }
@@ -89,7 +96,7 @@ extern "C" fn reader(
             GARBAGE => host.garbage.clone(),
             _ => host.answer(context, op, node, index, key_len),
         };
-        host.level = buffers::insert(level);
+        host.level = host.publish(level);
         host.level
     })
 }
@@ -120,6 +127,40 @@ impl Host {
         })
     }
 
+    /// Resets the host as [`Host::start_in`] does, for a host that writes every level that fits
+    /// into buffer `into`, the input's first, as the Java package writes them into its
+    /// evaluation's scratch buffer: the buffer that holds the input's level, `into` when it
+    /// fits, and one the caller frees otherwise.
+    pub fn start_into(input: &Value, context: u64, into: u64) -> u64 {
+        let level = Host::start_in(input, context);
+        let bytes = buffers::take(level).unwrap();
+        HOST.with_borrow_mut(|host| {
+            host.into = into;
+            let level = host.publish(bytes);
+            host.own_locks = 0;
+            level
+        })
+    }
+
+    /// The buffer that holds `level`: the one the host keeps when it fits there, a new one
+    /// otherwise.
+    fn publish(&mut self, level: Vec<u8>) -> u64 {
+        if self.into != 0 {
+            let before = jlens_capi::handles::locks();
+            let fits = buffers::with_cached(self.into, |bytes| {
+                bytes
+                    .get_mut(..level.len())
+                    .map(|start| start.copy_from_slice(&level))
+                    .is_some()
+            });
+            self.own_locks += jlens_capi::handles::locks() - before;
+            if fits == Some(true) {
+                return self.into;
+            }
+        }
+        buffers::insert(level)
+    }
+
     /// Sets `keys`, which the expressions name, as keys the reader knows.
     pub fn know(keys: &[&str]) {
         HOST.with_borrow_mut(|host| host.named = keys.iter().map(|&key| key.to_owned()).collect())
@@ -128,10 +169,10 @@ impl Host {
     /// Frees the last level.
     pub fn finish() {
         HOST.with_borrow_mut(|host| {
-            if host.level != 0 {
+            if host.level != 0 && host.level != host.into {
                 buffers::free(host.level);
-                host.level = 0;
             }
+            host.level = 0;
         })
     }
 

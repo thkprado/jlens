@@ -472,6 +472,66 @@ class SourceTest {
         return out.toString();
     }
 
+    /** {@code count} items numbered from 0, and the count. */
+    private static Map<String, Object> numbered(int count) {
+        List<Object> items = new ArrayList<>(count);
+        for (int n = 0; n < count; n++) items.add(Map.of("n", n, "name", "item " + n));
+        return Map.of("items", items, "last", Map.of("n", count));
+    }
+
+    @Test
+    void aLevelOfAnySizeGoesInTheScratchBufferOrInABufferOfTheReaders() throws Exception {
+        // Roadmap 0.40 #48: the levels are copied into the evaluation's scratch buffer, which
+        // its thread keeps, where the reader made a buffer and freed it at each evaluation. A
+        // level that does not fit goes in a buffer of the reader's own, which the thread keeps
+        // in the scratch buffer's place when it is no larger than 64 KiB.
+        try (Expression sum = Expression.compile("$sum(items.n) + last.n");
+                ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            executor.submit(() -> {
+                assertEquals(10L * 9 / 2 + 10, sum.evaluate(numbered(10)));
+                assertTrue(Native.scratchSize() >= 4_096);
+                // A level of 2,000 items, 23 bytes each.
+                assertEquals(2_000L * 1_999 / 2 + 2_000, sum.evaluate(numbered(2_000)));
+                long grown = Native.scratchSize();
+                assertTrue(grown >= 46_000 && grown <= 65_536, "kept: " + grown);
+                assertEquals(2_000L * 1_999 / 2 + 2_000, sum.evaluate(numbered(2_000)));
+                assertEquals(10L * 9 / 2 + 10, sum.evaluate(numbered(10)));
+                assertEquals(grown, Native.scratchSize());
+                // A level larger than a thread keeps, then small ones again.
+                assertEquals(20_000L * 19_999 / 2 + 20_000, sum.evaluate(numbered(20_000)));
+                assertEquals(grown, Native.scratchSize());
+                assertEquals(10L * 9 / 2 + 10, sum.evaluate(numbered(10)));
+                // A level that fails after a larger one was written.
+                Map<String, Object> unreadable = new LinkedHashMap<>(numbered(3_000));
+                unreadable.put("last", Map.of("n", new Date()));
+                assertEquals("U1004",
+                        assertThrows(JlensException.class, () -> sum.evaluate(unreadable)).code());
+                assertEquals(10L * 9 / 2 + 10, sum.evaluate(numbered(10)));
+                return null;
+            }).get();
+        }
+    }
+
+    @Test
+    void anEvaluationInsideAHostFunctionLeavesTheOuterOnesLevels() {
+        // Roadmap 0.40 #48: each evaluation writes its levels in a scratch buffer of its own,
+        // the outer one's kept while a host function evaluates again on the same thread.
+        try (Expression inner = Expression.compile("$sum(items.n)");
+                Bindings bindings = Bindings.builder()
+                        .function("inner", 1, args -> inner.evaluate(numbered(
+                                ((Number) args.getFirst()).intValue())))
+                        .build();
+                Expression outer = Expression.compile(
+                        "$sum(items[n < 40].$inner(n)) + $sum(items.n) + last.n")) {
+            long inside = 0;
+            for (int n = 0; n < 40; n++) inside += (long) n * (n - 1) / 2;
+            for (int count : new int[] {50, 2_000, 50}) {
+                assertEquals(inside + (long) count * (count - 1) / 2 + count,
+                        outer.evaluate(numbered(count), bindings), "" + count);
+            }
+        }
+    }
+
     private static void json(Object value, StringBuilder out) {
         switch (value) {
             case null -> out.append("null");

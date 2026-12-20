@@ -120,8 +120,9 @@ The parts (the first three when none is given):
   five times as many. It gives an evaluation of the group against a list of one item at its
   median and at its 95th percentile, where threads that wait for one another show, and a
   round's time (20 rounds after 5), and the same for the rules without the call evaluated
-  against Java objects, which are read through a call back too. Run it on fewer processors
-  than threads to see the tail (`taskset -c 0-3` under Linux).
+  against Java objects, which are read through a call back too, and against the JSON text,
+  parsed by each evaluation. Run it on fewer processors than threads to see the tail
+  (`taskset -c 0-3` under Linux).
 
 `documents` and `cases` print microseconds per evaluation, the best of five runs of 0.3 s after
 a second of warm-up, with two columns per engine: on the input converted once, and on JSON text

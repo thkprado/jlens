@@ -86,11 +86,12 @@ export! {
     /// The address of the area of the host function's call `frame`, made at least `len` bytes
     /// first, its bytes kept: 0 when no such call runs on this thread, or it cannot be made.
     jlens_area(frame: u64, len: usize) -> usize = crate::host::area, crate::zero;
-    /// Evaluates an expression against the JSON text in buffer `input` (0 for no input), with
-    /// bindings `bindings` (0 for none) and options `options` (0 for the defaults): a reply with
-    /// the result, as JSON text (`result` 0) or values (`result` 1), or the error, in buffer
-    /// `scratch` when it fits (0 for none; see the crate's Replies).
-    jlens_evaluate(expression: u64, input: u64, bindings: u64, options: u64, result: u32, scratch: u64) -> u64 = crate::api::evaluate_into, crate::api::panicked;
+    /// Evaluates an expression against the JSON text in the first `input_len` bytes of buffer
+    /// `input` (0 for no input), with bindings `bindings` (0 for none) and options `options` (0
+    /// for the defaults): a reply with the result, as JSON text (`result` 0) or values (`result`
+    /// 1), or the error, in buffer `scratch` when it fits (0 for none; see the crate's Replies);
+    /// `input` may be `scratch`.
+    jlens_evaluate(expression: u64, input: u64, input_len: usize, bindings: u64, options: u64, result: u32, scratch: u64) -> u64 = crate::api::evaluate_into, crate::api::panicked;
     /// Evaluates an expression against a document, with bindings `bindings` (0 for none) and
     /// options `options` (0 for the defaults): a reply with the result, as JSON text (`result`
     /// 0) or values (`result` 1), or the error, in buffer `scratch` when it fits.
@@ -105,7 +106,8 @@ export! {
     /// as a level, and `reader`, given `context`, writes the levels of its arrays and objects
     /// (the `source` module). With bindings `bindings` (0 for none) and options `options` (0
     /// for the defaults): a reply with the result, as JSON text (`result` 0) or values
-    /// (`result` 1), or the error, in buffer `scratch` when it fits.
+    /// (`result` 1), or the error, in buffer `scratch` when it fits; `input` and the levels may
+    /// be `scratch`.
     jlens_evaluate_source(expression: u64, input: u64, reader: Option<crate::source::Reader>, context: u64, bindings: u64, options: u64, result: u32, scratch: u64) -> u64 = crate::api::evaluate_source_into, crate::api::panicked;
     /// Evaluates an expression against the values in buffer `input` (0 for no input), with
     /// bindings `bindings` (0 for none), options `options` (0 for the defaults) and the audit
