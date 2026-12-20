@@ -33,6 +33,10 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
   macOS mimalloc is built with arenas of 64 MiB (`CFLAGS_<target>` in `.cargo/config.toml`,
   0.40 #21), so that the count follows what the library holds; on Windows it is read by
   `mi_stats_get`, since `mi_process_info` reads the whole process's commit there (0.40 #23).
+  Every target builds mimalloc 2 (0.40 #39): the mimalloc 3.3.2 that `libmimalloc-sys` bundles
+  crashes on glibc after the loading thread ends, and on Windows at a new thread's first
+  allocation. On Windows its count moves 32 MiB at a time and may read below the process's
+  commit once memory is freed.
 
 ## Rules
 

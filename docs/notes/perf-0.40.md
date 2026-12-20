@@ -895,3 +895,62 @@ that lost three quarters of its objects gives the room back.
 Logs: `~/workspaces/logs/040-45` on the M1 (`ab-*` the hash table alone, `ab2-*` with the
 object found last, `ab3-*` the final code, `ab4-*` built aligned; scripts
 `~/workspaces/logs/m040-45{,b,c,d}.sh`).
+
+## #39: mimalloc 2 on Windows
+
+**The fault first.** With `ThreadsTest`'s loop of fresh threads back at 300, the Java suite on
+mimalloc 3.3.2 ended the JVM in two runs of two (`EXCEPTION_ACCESS_VIOLATION` in
+`jlens_capi.dll`, at the same address both times); on mimalloc 2.3.2 it passed twelve runs of
+twelve. The Python package with the same mimalloc 3.3.2 did not show it: 240,000 short-lived
+threads, one after another with a host function, in bursts of 16, and each starting while the
+ones before it end, with evaluations detached from the interpreter.
+
+**Time.** The Ryzen (Windows 11, left idle), the JAR and the wheel of `09fd7e6` against the
+same code with mimalloc 2; `python.py ab` and `cargo xtask java-compare ab`, five rounds, then
+`java-compare ab … rules --engines jlens`:
+
+| Part | mimalloc 2 against 3.3.2 |
+|---|---|
+| Python, 36 numbers | −3.9% to +5.6%, none marked; the two index cases with Python values +4.4% and +5.6% (1.58 → 1.65 and 1.84 → 1.94 µs); spreads of 5 to 15% on both sides |
+| Java, a `Document` | the spike's documents −4.8% to +3.9%; the cases −2.5% to +3.6%, but `path` −7.1%, marked (0.388 → 0.361 µs), and `regex over a long text` +5.1%, marked with a spread of 21% on mimalloc 2's side |
+| Java, Java objects in | −4.6% to +4.6%, none marked |
+| Java, JSON text, the spike's documents | −1.6% to +4.9%, none marked: the short paths over the text of 1,000 and of 100,000 items +3.7% to +4.9%, `$` over 100,000 items +3.1% |
+| Java, JSON text, the cases | marked: `names over items` +13.8% (66.4 → 75.6 µs), the two index cases +11.9% and +12.2% (1.61 → 1.80 ms), `regex` +9.9%, `number formatting` +8.0%, `object constructor` +5.6%, `strings` +5.4%, `filter + aggregate` +5.2%; the others −4.3% to +4.7% |
+| Java, one expression on JSON text, threads | −3.4% to −3.2% on 1 to 4 threads, −1.1% to −0.3% on 8, on 16 and on 1,000 virtual threads; with Java objects in, −0.5% to +2.2% |
+| Java, 2,000 rules, one thread | in a row 3.16 → 3.05 µs (−3.5%), in turn 3.66 → 3.59 µs (−2.0%) |
+| Java, 2,000 rules, threads | in a row +2.1% to +3.8% on 1 to 4, +8.6% on 8 and +7.2% on 16, marked; in turn −0.8% to −0.5% on 1 to 4, +4.3% on 8, +9.5% on 16, marked (2.13 → 2.33 million evaluations a second) |
+
+ADR 0021 measured mimalloc 2 up to 18% slower on JSON text and 8% on `$` over a `Document` in
+0.25: it is at most 14% on JSON text now, and nothing against a document.
+
+**What it commits.** Read by `jlens.native_memory()` beside the process's own commit
+(`GetProcessMemoryInfo`), each line a new process:
+
+| | mimalloc 3.3.2 | mimalloc 2.3.2 |
+|---|---|---|
+| After the import | 2.7 MiB | 32.0 MiB |
+| 16 threads after a small evaluation each | 8.5 MiB | 39.2 MiB |
+| The guide's document (22.6 MB of text, counted 114.7 MB, 5.07 times) | 122.7 MiB, 1.12 times the count | 128.0 MiB, 1.17 times |
+| The same held by four threads (counted 391.1 MB) | 410.5 MiB, 1.10 times | 416.0 MiB, 1.12 times |
+| Five threads converting 15 MB of text (200,000 items), the peak | 572 MiB | 640 MiB |
+| After four of those threads ended | 564 MiB, the process's | 384 MiB, with 640 committed |
+| Then the document dropped and a small one made | 564 MiB | 81 MiB, the process's |
+| Forty cycles of six threads converting a document and ending, at each tenth | 214 to 256 MiB, the process's | 64 MiB, with 190 committed |
+| A call of `native_memory()` | 1.50 µs | 0.44 µs |
+
+mimalloc 2 commits a segment of 32 MiB whole, but a thread's first while other threads live, and
+takes a segment freed while partly committed out of the count at once (`_mi_arena_free`), though
+it is decommitted at a later purge: until then the count reads below what the process has
+committed for the package, and a process that allocates no new segment does not reach the purge.
+mimalloc 3's count is the process's at every step, and does not lower until later conversions.
+
+**Two settings tried and left.** Segments committed as their pages are used
+(`MI_DEFAULT_EAGER_COMMIT=0`, given as `CXXFLAGS_x86_64_pc_windows_msvc`, since the crate
+compiles mimalloc as C++ with MSVC): 0.5 MiB after the import and a peak of 539 MiB, but the
+count drifts above the commit, 393 MiB counted with 140 MiB committed by the whole process after
+a document was made and dropped five times. Memory returned at once (`MIMALLOC_PURGE_DELAY=0`,
+which no default of the build sets): the count is the process's at every step, 1.7 MiB between
+the cycles, but on a probe of eleven timings (the wheel, six alternated rounds) JSON text takes
+11 to 43% longer, a conversion 38%, and three of four evaluations against a document 2 to 12%,
+where plain mimalloc 2 is within −1.2% and +3.8% of mimalloc 3.
+

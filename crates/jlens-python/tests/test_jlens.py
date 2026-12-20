@@ -678,9 +678,11 @@ def test_document_memory_size():
 
 def test_native_memory():
     document = Document({"items": [{"id": i, "name": f"item {i}"} for i in range(20_000)]})
+    # Its size first: the first call converts the document on this thread.
+    size = document.memory_size()
     memory = jlens.native_memory()
     assert isinstance(memory, jlens.NativeMemory)
-    assert memory.current >= document.memory_size()
+    assert memory.current >= size
     assert memory.peak >= memory.current
 
 
@@ -754,6 +756,55 @@ def test_loaded_on_a_thread_that_ends():
     # mimalloc 3 crashed here on glibc, at a later thread's first allocation (roadmap 0.25 #11).
     # In a new interpreter, since this one has the package loaded already.
     run = subprocess.run([sys.executable, "-c", LOADED_ON_A_THREAD_THAT_ENDS], capture_output=True)
+    assert run.returncode == 0, run.stderr.decode(errors="replace")
+
+
+MANY_SHORT_LIVED_THREADS = """
+import platform
+import threading
+import jlens
+
+# A host function on another thread needs a large enough stack on musl (the Python guide).
+if platform.libc_ver()[0] == "musl":
+    threading.stack_size(8 << 20)
+expr =jlens.Expression("$sum(items.$twice($))")
+expr.register_function("twice", lambda n: n * 2, "<n:n>")
+plain = jlens.Expression("$sum(items)")
+document = jlens.Document({"items": [1, 2]})
+results = []
+
+def work(i):
+    if i % 3 == 0:
+        results.append(expr.evaluate({"items": [1, 2]}))
+    elif i % 3 == 1:
+        results.append(plain.evaluate_document(document) * 2)
+    else:
+        results.append(int(plain.evaluate_json('{"items": [1, 2]}')) * 2)
+
+# One after another, then each starting while the ones before it end.
+for i in range(300):
+    thread = threading.Thread(target=work, args=(i,))
+    thread.start()
+    thread.join()
+window = []
+for i in range(300):
+    thread = threading.Thread(target=work, args=(i,))
+    thread.start()
+    window.append(thread)
+    if len(window) == 8:
+        window.pop(0).join()
+for thread in window:
+    thread.join()
+assert results == [6] * 600, results
+"""
+
+
+def test_many_short_lived_threads():
+    # Each thread's first allocation in the package is its first use of the allocator. In the
+    # Java package, mimalloc 3.3.2 now and then ended the process there on Windows, among 300
+    # such threads (roadmap 0.40 #39); the fault never showed here, where the same mimalloc
+    # was built, so this guards the allocator the package builds. In a new interpreter.
+    run = subprocess.run([sys.executable, "-c", MANY_SHORT_LIVED_THREADS], capture_output=True)
     assert run.returncode == 0, run.stderr.decode(errors="replace")
 
 

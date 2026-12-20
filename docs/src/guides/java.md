@@ -319,8 +319,8 @@ heap and everything else. Two counters of jlens's own tell it apart:
   memory, not at each allocation, so reading it costs the evaluations nothing. Memory it keeps
   for reuse still counts. On Linux and macOS it is mimalloc's count of the memory it made
   writable, which the kernel backs page by page as it is written, so the resident size may be
-  less. On Windows, where mimalloc commits memory as it allocates, it is mimalloc's count too,
-  jlens's alone, not the commit of the process, which the JVM's heap fills.
+  less. On Windows it is mimalloc's count too, jlens's alone, not the commit of the process,
+  which the JVM's heap fills.
 
 On Linux and macOS mimalloc makes memory writable a region (an arena) at a time, whole, so
 that the kernel can back it with huge pages. jlens builds it with arenas of 64 MiB, where
@@ -333,11 +333,20 @@ when the library loads: `MIMALLOC_ARENA_RESERVE=1GiB` brings back mimalloc's are
 without the huge pages: converting a large document then took 20 to 40% longer, and
 evaluating against it 7 to 15%.
 
-On a document like the table's (80,000 items of the same eight fields, 19.7 MB of text, whole),
-`memorySize()` counted 5.4 times the text and the commit grew by 5.9 times (Windows): the
-allocator's share, about a tenth more, is the margin a budget adds to the count. On Linux the
-same document, counted 5.2 times its 20.8 MB, took the count from 64 to 128 MiB: one arena
-more. A budget
+On Windows mimalloc commits memory a region of 32 MiB at a time: the count starts at 32 MiB
+when the library loads and grows in such steps, as each thread fills its regions (a later
+thread's first is committed as it fills). A region freed leaves the count at once,
+while the system gets it back when mimalloc next returns memory: after six threads that had
+converted a document ended, the count read 64 MiB with 190 MiB still committed for jlens, which
+the next conversions used again. To watch the process there, read its own commit beside the
+count.
+
+On a document like the table's (80,000 items of the same eight fields, 22.6 MB of text, whole),
+`memorySize()` counted 5.1 times the text, and on Windows the count went from 32 to 128 MiB,
+1.17 times what `memorySize()` counted, then to 416 MiB with four threads holding their
+conversions, 1.12 times: the allocator's share, a tenth to a sixth more, is the margin a budget
+adds to the count. On Linux a document like it, counted 5.2 times its 20.8 MB, took the count
+from 64 to 128 MiB: one arena more. A budget
 calibrated once on documents like the application's, checked against `NativeMemory` under the
 application's own load:
 

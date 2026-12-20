@@ -4,8 +4,9 @@
 //! Where the system overcommits (Linux, macOS), mimalloc commits each arena whole when it
 //! reserves it, so with its arenas of 1 GiB the count read 1 GiB from the first allocation on;
 //! the workspace's `.cargo/config.toml` builds it with arenas of 64 MiB there. On Windows,
-//! where mimalloc commits as it goes, its count is read by `mi_stats_get` (0.40 #23), since
-//! `mi_process_info` gives the operating system's commit of the whole process there.
+//! where mimalloc 2 commits a segment of 32 MiB at a time (0.40 #39), its count is read by
+//! `mi_stats_get` (0.40 #23), since `mi_process_info` gives the operating system's commit of
+//! the whole process there.
 
 use jlens_capi::buffers;
 use jlens_capi::exports::*;

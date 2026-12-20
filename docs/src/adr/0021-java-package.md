@@ -1052,6 +1052,8 @@ smaller.
   version.
 - macOS takes mimalloc 2 too, unmeasured here: whether 3.3.2 has the fault there was not
   tested, and mimalloc 2 is the version known to pass.
+- Windows takes mimalloc 2 too since 0.40 #39, where 3.3.2 has a fault of its own
+  ([amendment](#amendment-mimalloc-2-on-windows-too-040-39)).
 
 ### The JAR (0.25 #12)
 
@@ -1652,3 +1654,64 @@ leaves less room than the JVM needs, as the core moves to a segment with 128 KiB
   or `Document` input is read without calling back.
 - The note costs each export one thread-local read and a compare; the refusal's check, each call
   back a few instructions, and on Windows a probe of 16 pages already committed.
+
+## Amendment: mimalloc 2 on Windows too (0.40 #39)
+
+### Context
+
+#38's test, 300 fresh threads that each call a host function, ended the JVM on Windows in two
+full runs of the Java suite out of two: an access violation in `mi_thread_init`, at the thread's
+first allocation, a thread-local heap whose thread data was still null (mimalloc#1324 and
+#1356, fixed in mimalloc 3.4.4 and 3.4.5). `libmimalloc-sys` 0.1.49, the newest on crates.io,
+bundles 3.3.2, which Windows had kept ([the allocator outside
+Windows](#the-allocator-outside-windows-025-11)) for being up to 18% faster there on JSON text.
+The maintainer waited for upstream's own crate until the plan's measure (2026-12-16); on
+2026-12-19 it was not published (upstream's `contrib/rust` on `dev3` holds crates of the names
+jlens already uses, at 3.7.3).
+
+### Decision
+
+Decided by the maintainer (2026-12-19): mimalloc 2 (2.3.2, the crate's `v2` feature) on Windows
+too, in `jlens-capi` and `jlens-python`, so that every target builds the same allocator: one
+dependency in each `Cargo.toml`, where there were two by target. A git dependency on upstream's
+crates was set aside: they have the names of the crates the `jlens` command uses, and mimalloc
+3.7 never ran the glibc regression tests. The `jlens` command keeps mimalloc 3, as before.
+
+The count of native memory on Windows is still read by `mi_stats_get` (#23), into mimalloc 2's
+`mi_stats_t`: `MI_STAT_VERSION` 4, 4,168 bytes, the commit's count at offset 64 as in mimalloc
+3's. mimalloc 2's defaults are kept there. Two settings that change what the count reads were
+measured and left (`docs/notes/perf-0.40.md`): segments committed as their pages are used
+(`MI_DEFAULT_EAGER_COMMIT=0`, a default of the build) make the count drift above what is
+committed, 393 MiB counted with 140 MiB committed by the whole process; and memory returned at
+once (`MIMALLOC_PURGE_DELAY=0`, which only the environment or a call to mimalloc sets) keeps the
+count equal to the commit, but JSON text and conversions take 11 to 43% longer.
+
+### Consequences
+
+- The fault is gone: with the test's loop back at 300 threads, the Java suite ended the JVM in
+  two runs of two with mimalloc 3.3.2 and passed twelve of twelve with mimalloc 2. The Python
+  package, which built the same mimalloc 3.3.2, never showed it (240,000 short-lived threads in
+  three shapes); `test_many_short_lived_threads` guards it all the same.
+- Time on Windows, the packages before and after (`python.py ab`, `cargo xtask java-compare
+  ab`, five rounds, the Ryzen left idle): against a `Document`, and with Java objects or Python
+  values in, nothing slower that the runs settle (within 5%; `path` 7% faster in Java). With
+  JSON text in, Java's evaluations take up to 5% longer on documents of 1,000 and 100,000
+  items and 5 to 14% on eight of the benchmark's cases, below what 0.25 measured. On several threads
+  mimalloc 2 does better: 2,000 rules evaluated by 8 and 16 threads make 7 to 10% more
+  evaluations a second.
+- On Windows mimalloc 2 commits a segment of 32 MiB at a time, whole (a later thread's first as
+  it fills):
+  `NativeMemory` and `jlens.native_memory()` read 32 MiB once the library is loaded (2.7 MiB
+  with mimalloc 3) and move in such steps; a document counted at 115 MB took the count to 128
+  MiB (123 with mimalloc 3), and five threads converting 15 MB of text made a peak of 640 MiB
+  (572).
+- The count there may read below what the process has committed for jlens: mimalloc 2 takes a
+  segment freed while partly committed out of the count at once and decommits it at a later
+  purge, which a quiet process may not reach. After six threads that had converted a document
+  ended, it read 64 MiB with 190 MiB committed, in every cycle of forty; mimalloc 3's count was
+  the process's commit at every step, and never lowered. The guides say so, and to read the
+  process's own counters beside it on Windows. Reading the count takes 0.44 µs from Python,
+  where mimalloc 3's took 1.5.
+- Every target can move back to mimalloc 3 once crates.io has a `libmimalloc-sys` whose
+  mimalloc passes the three regression tests: the two that load the library on a thread that
+  ends, and the 300 fresh threads.

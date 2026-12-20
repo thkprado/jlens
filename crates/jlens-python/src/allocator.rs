@@ -16,6 +16,14 @@
 //! system, not at each allocation, so it costs the evaluation nothing. Memory that mimalloc
 //! keeps for its next allocations, freed by jlens but not yet returned, still counts. It is the
 //! memory mimalloc made writable, which the kernel may not have backed yet.
+//!
+//! Every target builds mimalloc 2 (0.40 #39). On Windows it commits a segment of 32 MiB whole
+//! (a later thread's first as it fills), so the count starts at 32 MiB and grows in such steps;
+//! and it takes a segment freed while partly committed out of the count at once, though it
+//! decommits it only at a later purge, so the count may read below what the process still has
+//! committed for the library (measured: 64 MiB counted with 190 MiB committed, after threads
+//! that converted a document ended). With segments committed as their pages are used
+//! (`eager_commit` 0) the count drifts above the process's, so that default is not changed.
 
 /// The native memory the library's allocator holds, in bytes: committed now, and at most.
 #[cfg(not(windows))]
@@ -39,8 +47,9 @@ pub(crate) fn native_memory() -> (usize, usize) {
     (current, peak)
 }
 
-/// mimalloc 3's `mi_stats_t` (`mimalloc-stats.h`, `MI_STAT_VERSION` 5), which Windows builds:
-/// its header, the counts before `committed`, `committed`, and the rest as words.
+/// mimalloc 2's `mi_stats_t` (`mimalloc-stats.h`, `MI_STAT_VERSION` 4), which every target
+/// builds (0.40 #39): its header, the counts before `committed`, `committed`, and the rest as
+/// words.
 #[cfg(windows)]
 #[repr(C)]
 #[allow(dead_code, reason = "laid out as mimalloc's; only `committed` is read")]
@@ -67,15 +76,15 @@ struct Count {
 #[cfg(windows)]
 impl Stats {
     /// The version of the structure, which mimalloc checks with its size.
-    const VERSION: usize = 5;
-    /// The structure's words after `committed`: 15 counts and 21 counters, 4 + 4 reserved,
-    /// and 74 + 74 + 6 counts by size, less the three counts declared.
-    const REST: usize = (15 * 3 + 21 + 4 * 3 + 4 + (74 + 74 + 6) * 3) - 3 * 3;
+    const VERSION: usize = 4;
+    /// The structure's words after `committed`: 13 counts and 20 counters, 4 + 4 reserved,
+    /// and 74 + 74 counts by size, less the three counts declared.
+    const REST: usize = (13 * 3 + 20 + 4 * 3 + 4 + (74 + 74) * 3) - 3 * 3;
 }
 
 #[cfg(windows)]
 unsafe extern "C" {
-    /// mimalloc's statistics of the current subprocess and its heaps, copied into `stats`;
+    /// mimalloc's statistics of the process, copied into `stats`;
     /// false, with nothing written, when its size or version is not mimalloc's.
     fn mi_stats_get(stats: *mut Stats) -> bool;
 }

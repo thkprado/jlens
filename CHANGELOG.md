@@ -175,6 +175,13 @@ All notable changes are recorded here. The format follows
   1.0 s now; the nodes evaluated at once are bounded at `max_nodes` or 10,000, whichever is
   more, past which a node is not recorded and `truncated` is set. A comparison the audit does
   not record, as inside a predicate at level `decisions`, no longer captures its operands.
+- The Java package on Windows, at a new thread's first use of jlens (0.40 #39). mimalloc
+  3.3.2, the allocator the Java and Python packages built on Windows, now and then ended the
+  process with an access violation at a new thread's first allocation: among 300 short-lived
+  threads that each called a host function, the JVM ended in two runs of two. The Python
+  package built the same allocator, though the fault never showed in it. Both now build
+  mimalloc 2 on Windows, as on every other system since 0.24.1 and 0.25
+  ([ADR 0021, amendment](docs/src/adr/0021-java-package.md#amendment-mimalloc-2-on-windows-too-040-39)).
 - Java on a stack the JVM does not know of (0.40 #38). Where less than 256 KiB of the thread's
   stack was left, on a small thread or in an evaluation deep enough to move onto a stack segment
   of its own, the C API ran a host function, or the reader of a Java input, on such a segment.
@@ -275,6 +282,14 @@ All notable changes are recorded here. The format follows
   with arenas of 64 MiB, not its own 1 GiB. The transparent huge pages a whole arena gets are
   kept, and the time with them. `MIMALLOC_ARENA_RESERVE` in the environment still sets the
   size; the Java guide's *Measuring it* tells how the count grows.
+- On Windows the Java and Python packages build mimalloc 2, not mimalloc 3 (0.40 #39, under
+  *Fixed*). Measured there against mimalloc 3: evaluations against a `Document`, and with Java
+  objects or Python values in, take the same time within 5%; with JSON text in, Java's take up
+  to 5% longer on large documents and 5 to 14% on eight of the benchmark's cases; 2,000 rules
+  evaluated by 8 and 16 threads make 7 to 10% more evaluations a second. `NativeMemory` and
+  `jlens.native_memory()` read 32 MiB there once the library is loaded and grow 32 MiB at a
+  time, and may read below what the process still holds after threads end or documents close:
+  the Java guide's *Measuring it* says how to read them.
 
 ### Step counts
 

@@ -13,7 +13,10 @@ class NativeMemory(NamedTuple):
     keeps for reuse still counts. On Linux and macOS it is the allocator's count of the memory it
     made writable, which the kernel backs page by page as it is written, an arena at a time: it
     grows in steps of 64 MiB, larger past eight arenas. On Windows the allocator commits memory
-    as it allocates, so the count grows with what the package allocates."""
+    a region of 32 MiB at a time, so the count starts at 32 MiB and grows in such steps; a
+    region it frees leaves the count at once, while the system gets it back when the allocator
+    next returns memory, so after threads end or documents are dropped the process may hold
+    more than `current` for a while."""
 
     current: int
     """The bytes held now."""

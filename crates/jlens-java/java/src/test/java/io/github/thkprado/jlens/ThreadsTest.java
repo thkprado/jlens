@@ -167,8 +167,10 @@ class ThreadsTest {
             assertFalse(LOADED.get());
             assertEquals("17", onThread(1 << 20, deep.formatted(10), null, bindings));
             assertTrue(LOADED.get());
-            // Some of such threads crashed, more once the JIT compiled the calls.
-            for (int i = 0; i < 30; i++) {
+            // Some of such threads crashed, more once the JIT compiled the calls: 300 of them,
+            // as 30 no longer met it. Among 300, mimalloc 3.3.2 also ended the JVM at a thread's
+            // first allocation, on Windows, in every run (0.40 #39).
+            for (int i = 0; i < 300; i++) {
                 assertEquals("17", onThread(1 << 20, deep.formatted(10), null, bindings));
             }
         }

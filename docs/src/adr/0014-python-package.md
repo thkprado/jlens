@@ -257,3 +257,14 @@ On Windows `jlens.native_memory()` reads mimalloc's own count with `mi_stats_get
 ([ADR 0021](0021-java-package.md#amendment-mimallocs-own-count-on-windows-040-23)). The module
 declares the function and the layout of its statistics, which mimalloc checks by size and
 version; the test that reads the count in a subprocess runs on Windows too.
+
+## Amendment: mimalloc 2 on Windows too (0.40 #39)
+
+The package builds mimalloc 2 on every target, Windows included: mimalloc 3.3.2, which Windows
+had kept, now and then ended the Java package's JVM there at a new thread's first allocation,
+and the package built the same allocator, though the fault never showed in it
+([ADR 0021](0021-java-package.md#amendment-mimalloc-2-on-windows-too-040-39), decided by the
+maintainer on 2026-12-19). `python.py ab` on Windows marks no case (−3.9% to +5.6% over 36
+numbers). `jlens.native_memory()` there reads mimalloc 2's statistics: it starts at 32 MiB and
+moves 32 MiB at a time, and may read below what the process holds once threads end or
+documents are dropped. `test_many_short_lived_threads` runs 600 threads in a new interpreter.

@@ -15,9 +15,12 @@ package io.github.thkprado.jlens;
  * On Linux and macOS it is the allocator's count of the memory it has made writable, which the
  * kernel backs page by page as it is written, so the resident size may be less; it makes
  * memory writable an arena at a time, so the count grows in steps of 64 MiB, larger past eight
- * arenas. On Windows the allocator commits memory as it allocates, so the count grows with what
- * jlens allocates. Reading it costs no evaluation anything: the allocator
- * counts when it asks the operating system for memory, not at each allocation.
+ * arenas. On Windows the allocator commits memory a region of 32 MiB at a time, so the count
+ * starts at 32 MiB and grows in such steps; a region it frees leaves the count at once, while
+ * the system gets it back when the allocator next returns memory, so after threads end or
+ * documents close the process may hold more than {@code current} for a while. Reading it costs
+ * no evaluation anything: the allocator counts when it asks the operating system for memory,
+ * not at each allocation.
  *
  * @param current the bytes held now
  * @param peak the most bytes held since the library was loaded
