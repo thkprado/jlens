@@ -34,6 +34,7 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.stream.Stream;
 
 /**
@@ -479,17 +480,31 @@ final class Native {
     private static final int KEPT = 64 * 1024;
 
     /** The slots of the pool of scratch buffers, by thread. */
-    private static final int SLOTS = 64;
-
-    /** Slots this many entries apart, so that threads on different slots share no cache line. */
-    private static final int STRIDE = 16;
+    static final int SLOTS = 64;
 
     /**
-     * The scratch buffers not in use. An evaluation takes its thread's slot's, or makes one when
-     * the slot is empty (another thread on it, or an evaluation of a host function's on this
-     * one), and puts it back, or frees it when the slot was filled meanwhile. The buffers kept,
-     * 4 KiB each or as large as an input written there or a reply, at most 4 MiB in all, live
-     * as long as the process.
+     * The buffers a slot keeps, one beside the other: as many of its threads evaluate at once
+     * and each finds one (0.40 #50).
+     */
+    static final int PLACES = 4;
+
+    /**
+     * Slots this many entries apart, so that threads on different slots share no cache line,
+     * whichever of a slot's places they use and wherever the array's lines start.
+     */
+    private static final int STRIDE = 32;
+
+    /**
+     * The scratch buffers not in use. An evaluation takes one of its thread's slot's, the first
+     * place's when it is there, or makes one when the slot's places are all empty (more threads
+     * of the slot in evaluations than it has buffers, or an evaluation of a host function's on
+     * this thread), and puts it back in the slot's first empty place, or frees it when there is
+     * none. Two threads of a slot that evaluate at once so keep a buffer each: with one place
+     * a slot, each kept making a buffer the other's release then freed, three locks of the
+     * table of buffers and seven more for a reply that the new buffer was too small for (0.40
+     * #50). The buffers kept, 4 KiB each or as large as an input written there or a reply, at
+     * most 16 MiB in all, live as long as the process; a slot has as many as its threads that
+     * were in evaluations at once.
      */
     private static final AtomicReferenceArray<Scratch> POOL = new AtomicReferenceArray<>(SLOTS * STRIDE);
 
@@ -498,12 +513,13 @@ final class Native {
     }
 
     /**
-     * The scratch buffer of an evaluation that writes {@code need} bytes of input there: the
-     * slot's, or a new one when the slot is empty or its buffer too small for an input a thread
-     * keeps room for, of the next power of two.
+     * The scratch buffer of an evaluation that writes {@code need} bytes of input there: one of
+     * the slot's, or a new one when the slot is empty or its buffer too small for an input a
+     * thread keeps room for, of the next power of two.
      */
     private static Scratch acquire(int slot, long need) {
         Scratch scratch = POOL.getAndSet(slot, null);
+        if (scratch == null) scratch = beside(slot);
         long size = need > SCRATCH && need <= KEPT ? Long.highestOneBit(need - 1) << 1 : SCRATCH;
         if (scratch != null) {
             if (scratch.bytes().byteSize() >= size) return scratch;
@@ -512,9 +528,38 @@ final class Native {
         return scratch(size);
     }
 
+    /** The scratch buffers made since the package was loaded. */
+    private static final LongAdder MADE = new LongAdder();
+
+    /**
+     * The scratch buffers made so far, each of them two locks of the table of buffers, and one
+     * more when a buffer is freed for it: for the tests (0.40 #50).
+     */
+    static long scratchesMade() {
+        return MADE.sum();
+    }
+
+    /**
+     * A buffer of the places beside the slot's first, which another thread of the slot has
+     * emptied; {@code null} when they hold none.
+     */
+    private static Scratch beside(int slot) {
+        for (int place = slot + 1; place < slot + PLACES; place++) {
+            if (POOL.get(place) == null) continue;
+            Scratch scratch = POOL.getAndSet(place, null);
+            if (scratch != null) return scratch;
+        }
+        return null;
+    }
+
     /** A new scratch buffer of {@code size} bytes. */
     private static Scratch scratch(long size) {
-        long handle = bufferNew(size);
+        return held(bufferNew(size), size);
+    }
+
+    /** The scratch buffer that the new buffer {@code handle}, of {@code size} bytes, is. */
+    private static Scratch held(long handle, long size) {
+        MADE.increment();
         try {
             return new Scratch(handle, bufferBytes(handle, size));
         } catch (Throwable e) {
@@ -527,29 +572,44 @@ final class Native {
      * The scratch buffer a thread keeps after an evaluation that used {@code scratch} replied
      * {@code length} bytes: {@code scratch}, or, when the reply did not fit it and is no longer
      * than a thread keeps, a new one of the next power of two in its place, so that the next
-     * such reply is written there. A buffer that cannot be made leaves {@code scratch}: the
-     * evaluation has its reply.
+     * such reply is written there. A buffer that the C API cannot make, which it tells by no
+     * handle, leaves {@code scratch}: the evaluation has its reply. Nothing is caught for it,
+     * an {@code OutOfMemoryError} of Java's heap least of all (0.40 #50).
      */
     private static Scratch fitting(Scratch scratch, int length) {
         if (length <= scratch.bytes().byteSize() || length > KEPT) return scratch;
-        Scratch larger;
-        try {
-            larger = scratch(Long.highestOneBit(length - 1) << 1);
-        } catch (OutOfMemoryError e) {
-            return scratch;
-        }
+        long size = Long.highestOneBit(length - 1) << 1;
+        long handle = bufferOrNone(size);
+        if (handle == 0) return scratch;
+        Scratch larger = held(handle, size);
         free(scratch.handle());
         return larger;
     }
 
-    /** The bytes of the scratch buffer this thread's slot holds now, 0 for none: for the tests. */
+    /**
+     * The bytes of the scratch buffer this thread's slot holds in its first place now, 0 for
+     * none: for the tests.
+     */
     static long scratchSize() {
         Scratch scratch = POOL.get(slot());
         return scratch == null ? 0 : scratch.bytes().byteSize();
     }
 
+    /** Puts the buffer in the slot's first empty place, or frees it when the slot is full. */
     private static void release(int slot, Scratch scratch) {
-        if (!POOL.compareAndSet(slot, null, scratch)) free(scratch.handle());
+        if (!POOL.compareAndSet(slot, null, scratch)) rest(slot, scratch);
+    }
+
+    /**
+     * Puts the buffer in an empty place beside the slot's first, or frees it when there is
+     * none: apart from {@link #release}, which every evaluation runs, as {@link #beside} is
+     * from {@link #acquire}.
+     */
+    private static void rest(int slot, Scratch scratch) {
+        for (int place = slot + 1; place < slot + PLACES; place++) {
+            if (POOL.compareAndSet(place, null, scratch)) return;
+        }
+        free(scratch.handle());
     }
 
     /**
@@ -688,10 +748,15 @@ final class Native {
 
     /** A new buffer of {@code size} bytes: its handle, which the caller frees. */
     static long bufferNew(long size) {
+        long buffer = bufferOrNone(size);
+        if (buffer == 0) throw new OutOfMemoryError("jlens: no buffer of " + size + " bytes");
+        return buffer;
+    }
+
+    /** A new buffer of {@code size} bytes, or 0 when the C API cannot make it. */
+    private static long bufferOrNone(long size) {
         try {
-            long buffer = (long) BUFFER_NEW.invokeExact(size);
-            if (buffer == 0) throw new OutOfMemoryError("jlens: no buffer of " + size + " bytes");
-            return buffer;
+            return (long) BUFFER_NEW.invokeExact(size);
         } catch (Throwable e) {
             throw failed(e);
         }

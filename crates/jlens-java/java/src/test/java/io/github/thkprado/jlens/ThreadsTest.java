@@ -11,9 +11,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -346,5 +349,162 @@ class ThreadsTest {
             }
             for (Future<Integer> task : tasks) task.get();
         }
+    }
+
+    @Test
+    void threadsOfOneSlotThatEvaluateAtOnceKeepAScratchBufferEach() throws Exception {
+        // Roadmap 0.40 #50: the scratch buffers are kept in slots, by the thread's number, and
+        // two threads of a slot that evaluated at once kept making a buffer that the other's
+        // release freed, three locks of the table of buffers each time and seven more for a
+        // reply of 5 KiB, which the new buffer was too small for: on the M1 four such threads
+        // took 1.8 times what they take on slots of their own. A slot now keeps a buffer for
+        // each of four threads: they make one each at most, and each grows once to its reply.
+        int threads = Native.PLACES;
+        int evaluations = 20_000;
+        String note = "n".repeat(5_000);
+        try (Expression rule = Expression.compile("flag ? 1 : note");
+                Document document = Document.fromJson("{\"flag\":false,\"note\":\"" + note + "\"}")) {
+            AtomicReference<Throwable> failed = new AtomicReference<>();
+            CyclicBarrier together = new CyclicBarrier(threads);
+            Runnable work = () -> {
+                try {
+                    together.await(60, TimeUnit.SECONDS);
+                    for (int n = 0; n < evaluations; n++) assertEquals(note, rule.evaluate(document));
+                } catch (Throwable e) {
+                    failed.compareAndSet(null, e);
+                }
+            };
+            // A thread's number is given when it is made: those that fall on the first's slot.
+            List<Thread> list = new ArrayList<>();
+            while (list.size() < threads) {
+                Thread thread = Thread.ofPlatform().unstarted(work);
+                if (list.isEmpty()
+                        || (thread.threadId() - list.getFirst().threadId()) % Native.SLOTS == 0) {
+                    list.add(thread);
+                }
+            }
+            long before = Native.scratchesMade();
+            for (Thread thread : list) thread.start();
+            for (Thread thread : list) thread.join();
+            if (failed.get() != null) throw new AssertionError(failed.get());
+            long made = Native.scratchesMade() - before;
+            assertTrue(made <= 2 * threads, made + " scratch buffers made by " + threads
+                    + " threads in " + threads * evaluations + " evaluations");
+        }
+    }
+
+    @Test
+    void aThreadWhoseSlotIsInALongEvaluationMakesOneScratchBufferAtMost() throws Exception {
+        // Roadmap 0.40 #50: while a thread's evaluation waits in a host function, with its
+        // slot's buffer, another thread of the slot evaluates with one from the slot's other
+        // places, or makes it once; both stay in the slot afterwards.
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch leave = new CountDownLatch(1);
+        try (Bindings bindings = Bindings.builder().function("wait", 0, args -> {
+                    entered.countDown();
+                    try {
+                        leave.await();
+                    } catch (InterruptedException e) {
+                        throw new IllegalStateException(e);
+                    }
+                    return 1;
+                }).build();
+                Expression waits = Expression.compile("$wait()");
+                Expression sum = Expression.compile("1 + 1")) {
+            AtomicReference<Throwable> failed = new AtomicReference<>();
+            long[] made = new long[3];
+            Thread first = Thread.ofPlatform().unstarted(() -> {
+                try {
+                    assertEquals(1L, waits.evaluate(null, bindings));
+                } catch (Throwable e) {
+                    failed.compareAndSet(null, e);
+                }
+            });
+            Runnable evaluations = () -> {
+                try {
+                    assertTrue(entered.await(60, TimeUnit.SECONDS), "the first thread's call");
+                    long before = Native.scratchesMade();
+                    assertEquals(2L, sum.evaluate());
+                    made[0] = Native.scratchesMade() - before;
+                    for (int n = 0; n < 100; n++) assertEquals(2L, sum.evaluate());
+                    made[1] = Native.scratchesMade() - before;
+                    leave.countDown();
+                    first.join();
+                    for (int n = 0; n < 100; n++) assertEquals(2L, sum.evaluate());
+                    made[2] = Native.scratchesMade() - before;
+                } catch (Throwable e) {
+                    failed.compareAndSet(null, e);
+                } finally {
+                    leave.countDown();
+                }
+            };
+            Thread second;
+            do {
+                second = Thread.ofPlatform().unstarted(evaluations);
+            } while ((second.threadId() - first.threadId()) % Native.SLOTS != 0);
+            first.start();
+            second.start();
+            second.join();
+            first.join();
+            if (failed.get() != null) throw new AssertionError(failed.get());
+            assertTrue(made[0] <= 1, "made at first: " + made[0]);
+            assertEquals(made[0], made[1], "the buffer stays in the slot");
+            assertEquals(made[0], made[2], "and after the first thread's evaluation");
+        }
+    }
+
+    @Test
+    void anEvaluationInsideAHostFunctionKeepsAScratchBufferToo() throws Exception {
+        // Roadmap 0.40 #50: the outer evaluation has its thread's slot's buffer, so the one
+        // inside made a buffer and the outer's release freed it, three locks an outer
+        // evaluation (0.40 #48 left them). The slot keeps both.
+        try (Expression inner = Expression.compile("1 + 1");
+                Bindings bindings = Bindings.builder()
+                        .function("inner", 0, args -> inner.evaluate()).build();
+                Expression outer = Expression.compile("$inner() + 1");
+                ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            executor.submit(() -> {
+                assertEquals(3L, outer.evaluate(null, bindings));
+                long before = Native.scratchesMade();
+                for (int n = 0; n < 1_000; n++) assertEquals(3L, outer.evaluate(null, bindings));
+                assertEquals(before, Native.scratchesMade());
+                return null;
+            }).get();
+        }
+    }
+
+    @Test
+    void moreThreadsThanSlotsEachReadTheirOwnReply() throws Exception {
+        // Roadmap 0.40 #50: a pool of 200 threads, several a slot of scratch buffers, and
+        // virtual threads, one a task, which fall on any slot: each evaluation reads its own
+        // text and its own reply, whichever buffer it found or made.
+        try (Expression echo = Expression.compile("$")) {
+            for (boolean virtual : new boolean[] {false, true}) {
+                try (ExecutorService executor = virtual
+                        ? Executors.newVirtualThreadPerTaskExecutor()
+                        : Executors.newFixedThreadPool(200)) {
+                    List<Future<Integer>> tasks = new ArrayList<>();
+                    for (int k = 0; k < 2_000; k++) {
+                        int task = k;
+                        tasks.add(executor.submit(() -> {
+                            for (int n = 0; n < 20; n++) {
+                                // A text of its own length, 5 KiB now and then.
+                                String text = "\"" + task + "-" + n
+                                        + "x".repeat((task + n) % 50 == 0 ? 5_000 : task % 300) + "\"";
+                                assertEquals(text, echo.evaluateJson(text));
+                                assertEquals(text.length() - 2L,
+                                        length(echo.evaluateFromJson(text)));
+                            }
+                            return 0;
+                        }));
+                    }
+                    for (Future<Integer> task : tasks) task.get();
+                }
+            }
+        }
+    }
+
+    private static long length(Object text) {
+        return ((String) text).length();
     }
 }

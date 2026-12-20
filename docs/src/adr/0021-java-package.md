@@ -1913,3 +1913,78 @@ are long).
 - The scratch buffers kept are still at most 4 MiB (64 slots of up to 64 KiB).
 - The table's lock is still taken for a reply, or an input, past 64 KiB (four an evaluation),
   and where #48 left it. `docs/notes/perf-0.40.md` has the tables.
+
+## Amendment: a slot of scratch buffers keeps four (0.40 #50)
+
+### Context
+
+The Java package keeps its scratch buffers in 64 slots, chosen by the thread's number, and a
+slot kept one buffer. An evaluation that found its slot empty, another thread of the slot
+being in an evaluation, made a buffer of 4 KiB, and the release that found the slot filled
+freed one: three locks of the table of buffers. A reply past 4 KiB did not fit the new buffer,
+so it came in a buffer of its own (four more) and `Native.fitting` made a larger scratch
+buffer (three more), which a release then freed as often. #49 read it in the code, and no
+harness met it: a pool's threads, numbered in a row, have a slot each, up to 64 of them.
+
+Two threads share a slot when their numbers are a multiple of 64 apart. Threads that an
+application makes at different moments are numbered as chance has it: of 8 that evaluate at
+once, each has another on its slot 10 times in 100; of 64, 63 times. An evaluation inside a
+host function always found its slot empty, the thread's buffer being the outer evaluation's.
+
+On the M1, a probe made threads until their numbers fell on one slot and had each evaluate
+one expression against a `Document` 400,000 times, beside as many threads on slots of their
+own. With a result of 5 KiB, two threads of a slot made a buffer in 31% of their evaluations
+and took 10% more time than apart; four, in 64%, and 1.8 times the time; eight, 4.2 times.
+With a result of one boolean they seldom made one (under 0.5% of the evaluations, and 4% more
+time, up to four threads; 7% and 1.7 times with eight). `cargo xtask java-compare functions`,
+which gained a pool of 200 threads and virtual threads, one a task, their numbers apart, met
+it seldom, as its tasks are short: against the same package with 1,024 slots, only the 95th
+percentile of the rules that give 5 KiB, on 200 threads, was marked (501 → 475 µs).
+
+### Decision
+
+A slot keeps up to four buffers (`PLACES`), in entries of the pool's array beside one another;
+the slots are 32 entries apart, so that no two share a cache line wherever the array's lines
+start. An evaluation takes the buffer of its slot's first place, as before; when that is
+empty, one from the three others; and makes one only when the four are empty. Its release
+puts the buffer in the slot's first empty place, and frees it only when the four are filled.
+A slot so has as many buffers as its threads that were in evaluations at once, four at most,
+and they stay. The look in the other places and the search for an empty one are methods apart
+from `acquire` and `release`, which every evaluation runs.
+
+`Native.fitting` tells a buffer that the C API could not make by its handle, 0, and catches
+nothing: the `OutOfMemoryError` it caught since #49 was also one of Java's heap.
+
+Set aside: a buffer looked for in the next slots (it is another thread's, which then finds
+its own slot empty, and two processors write one cache line); more slots (with 1,024, the
+measure's other side, threads numbered by chance meet sixteen times less often, not never,
+and virtual threads leave a buffer in each); 256 slots whose threads look in three others
+(threads 64 numbers apart would share no cache line, but a slot would keep a buffer for every
+thread that fell on it, whether or not they evaluate at once); one buffer a thread
+(`ThreadLocal`), set aside in 0.26 for virtual threads and for the evaluations inside host
+functions.
+
+### Consequences
+
+- Up to four threads of a slot that evaluate at once make a buffer each at most, and a second
+  when it grows to its replies, which a JUnit test counts (`Native.scratchesMade`): with one
+  place a slot, four threads made 63,150 in 80,000 evaluations with a result of 5 KiB (the
+  Ryzen).
+- On the M1, the same probe: two threads on a slot with results of 5 KiB take 801 ms where
+  they took 858 (775 on slots of their own), four 939 ms where they took 1,516 (842), eight
+  1,931 ms where they took 5,665 (1,318); with a result of one boolean, eight take 594 ms
+  where they took 895 (503), and two and four take what they took. Under Linux (WSL on the
+  Ryzen, in use), where the lock costs less, eight threads on a slot with results of 5 KiB
+  take 2,196 ms where they took 3,594 (1,925 apart), and four take what they take apart
+  (1,339 ms), where they took 8% more.
+- `java-compare functions` on the M1, nine rounds: no row marked, the two new pools within
+  −2.6% and +4.8%, their rounds within −0.3% and +1.1%.
+- An evaluation inside a host function takes no lock either: its buffer stays in the slot
+  beside the outer evaluation's, where one was made and one freed at each outer evaluation.
+- The scratch buffers kept are at most 16 MiB (64 slots of four buffers of up to 64 KiB),
+  where they were at most 4 MiB. A slot has more than one only once two of its threads were
+  in evaluations at once, so a pool whose threads have a slot each keeps what it kept.
+- Left: threads of one slot that evaluate at once still write one cache line, which on the M1
+  costs four of them 3 to 12% against slots of their own; and more than four of a slot at
+  once still make buffers (eight on one slot, with results of 5 KiB, in 8% of their
+  evaluations). `docs/notes/perf-0.40.md` has the tables.

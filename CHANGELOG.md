@@ -319,6 +319,20 @@ All notable changes are recorded here. The format follows
   thread they take what they took. Under Linux on four processors with 20 threads, where the
   threads did not wait at that lock, they take 3 to 4% less. A result past 64 KiB has memory
   of its own, as before. The Java API and the C API are unchanged.
+- Java: threads that meet on one of the package's buffers take no lock that the threads
+  share (0.40 #50). The package keeps the buffers of its evaluations in 64 slots, by the
+  thread's number, and a slot kept one: two threads of a slot that evaluated at once each made
+  a buffer that the other's release freed, through the table every thread shares, and a
+  result past 4 KiB took more locks still. A pool's threads numbered in a row have a slot
+  each, up to 64 of them; threads made at different moments meet as chance has it, each of 8
+  that evaluate at once 10 times in 100, each of 64, 63 times. A slot now keeps up to four
+  buffers, as many as its threads that evaluated at once. On Apple M1, four threads on one
+  slot that each get results of 5 KiB take 1.1 times what they take on slots of their own,
+  where they took 1.8 times, and eight 1.5 times, where they took 4.2; with a short result,
+  eight take 1.2 times, where they took 1.7. An evaluation inside a host function, which made
+  a buffer and freed one at each outer evaluation, takes no lock either. The buffers kept are
+  16 MiB at the very most, where they were 4 MiB at most; a pool whose threads have a slot
+  each keeps what it kept. The Java API and the C API are unchanged.
 
 - On Linux and macOS, the native memory the Java and Python packages count grows in steps of
   64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB

@@ -422,9 +422,11 @@ each one, until it is closed.
 
 JSON text and Java objects cross into the native library in a buffer the package keeps for the
 evaluating thread, and the result comes back in it, so that threads evaluating small inputs
-wait for no lock either, and allocate no native memory for them. The package keeps up to 64
-such buffers for the life of the process, each 4 KiB at first and as large as the inputs
-written in it and the results read from it, up to 64 KiB: 4 MiB at most. A longer text, a
+wait for no lock either, and allocate no native memory for them. The package keeps these
+buffers for the life of the process: up to 64 of them, and up to three more beside each
+where threads that share one evaluate at the same time. Each is 4 KiB at first and as large
+as the inputs written in it and the results read from it, up to 64 KiB, so they hold 4 MiB
+at most as a rule, and 16 MiB at the very most. A longer text, a
 longer level of Java objects or a longer result has native memory of its own while its
 evaluation runs, made and freed through a table the threads share: many threads that evaluate
 such inputs, or get such results, at once may wait there for one another.
