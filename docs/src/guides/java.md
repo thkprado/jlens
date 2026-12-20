@@ -421,11 +421,13 @@ that threads evaluating thousands of expressions in turn wait for no lock: about
 each one, until it is closed.
 
 JSON text and Java objects cross into the native library in a buffer the package keeps for the
-evaluating thread, so that threads evaluating small inputs wait for no lock either, and
-allocate no native memory for them. The package keeps up to 64 such buffers for the life of
-the process, each 4 KiB at first and as large as the inputs written in it, up to 64 KiB: 4 MiB
-at most. A longer text, or a longer level of Java objects, has native memory of its own while
-its evaluation runs.
+evaluating thread, and the result comes back in it, so that threads evaluating small inputs
+wait for no lock either, and allocate no native memory for them. The package keeps up to 64
+such buffers for the life of the process, each 4 KiB at first and as large as the inputs
+written in it and the results read from it, up to 64 KiB: 4 MiB at most. A longer text, a
+longer level of Java objects or a longer result has native memory of its own while its
+evaluation runs, made and freed through a table the threads share: many threads that evaluate
+such inputs, or get such results, at once may wait there for one another.
 
 A `Document` used by several threads is converted once more on each operating system thread,
 the first time that thread evaluates against it, and a thread keeps its conversion until the

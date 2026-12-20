@@ -47,7 +47,10 @@ The system property `jlens.library` points the package at a library outside the 
   What the C API reads first goes at the start of the evaluation's scratch buffer
   (`Native.acquire`), where the reply is written afterwards: the JSON text, the levels of Java
   objects, the list of documents. The buffer is its thread's slot's; it grows to the inputs
-  written there, up to 64 KiB, and only an input past that has a buffer of its own.
+  written there, up to 64 KiB, and only an input past that has a buffer of its own. It grows
+  to the replies too (0.40 #49): one that did not fit came in a buffer of its own, four locks
+  an evaluation, so `Native.fitting` puts a scratch buffer of the next power of two in its
+  place, and only a reply past 64 KiB still comes in a buffer of its own.
 - **Offsets in `JlensException` are UTF-16**, as the C API gives them: no conversion in Java.
 - **Results are Java objects or JSON text** (ADR 0021, results of 0.25 #5). `evaluate` and
   `evaluateFromJson` decode the C API's values (`Values`): `LinkedHashMap`, `ArrayList`,

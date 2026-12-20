@@ -14,7 +14,9 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
   host's values and the list of documents may be in the evaluation's scratch buffer, each read
   before the reply is written there. A host that keeps its scratch buffer on a thread has its
   evaluations make no buffer and take no table's lock; making a buffer and freeing it always
-  take the buffers'.
+  take the buffers'. A reply that does not fit the scratch buffer comes in a buffer of its
+  own, which the host reads and frees: four locks, whatever the input, which a test counts
+  (0.40 #49); the Java package's scratch buffer grows to its replies.
 - The host's own values are read through a reader it calls back (`src/source.rs`); host
   functions are called back too (`src/host.rs`).
 - A host function's call has an area, bytes of Rust's that its thread finds by the call's

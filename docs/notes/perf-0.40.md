@@ -1192,3 +1192,100 @@ its thread's scratch buffer taken by the outer one and makes another, freed when
 ends, three locks an outer evaluation; an audited evaluation makes its reply's buffer, and its
 input's. None was measured. Logs: `~/workspaces/logs/040-48` on the M1 (script
 `~/workspaces/logs/m040-48.sh`), `~/g1-filter-48` in WSL.
+
+## #49: a reply longer than the scratch buffer
+
+#48 left a reply that does not fit its thread's scratch buffer in a buffer of its own. Counted
+first, on `bc27428`, by a test of the C API that reads the reply as the Java package does
+(`handles::locks()` around the evaluation and the reading of its reply):
+
+| An evaluation against | A reply longer than the scratch buffer | A reply that fits |
+|---|---:|---:|
+| JSON text | 4 | 0 |
+| the host's values | 4 | 0 |
+| a `Document` | 4 | 0 |
+| nothing | 4 | 0 |
+
+The four are the reply's buffer made by Rust, its address and its length asked by Java, and the
+buffer freed. The Java package's scratch buffers are 4 KiB when made and, since #48, grow to
+the inputs written in them: an evaluation against a `Document` writes nothing there, so each of
+its results past 4 KiB took the four locks, while a thread that had evaluated a JSON text of
+12 KB had room for a reply that long.
+
+**The harness.** `cargo xtask java-compare functions` gains a form in its second table: the 49
+rules without the call give the document's `note`, a text of 5,000 characters, when no item
+matches (`$exists(items[…]) ? unit : note`), against a `Document`, so the reply is 5 KiB
+whatever the list's length. It runs third, before the forms against Java objects and JSON
+text. Run last, as it first was, it showed nothing: on the M1 both JARs read 144 µs on one
+thread, 151 on 8 and 160 on 40. A pool's threads take their scratch buffers from 64 slots, by
+thread number, where the buffers stay for the life of the process, and the two forms before had
+made them grow to their lists of 141 items, 16 KiB, in which a reply of 5 KiB fits with the old
+JAR too (logs in `~/workspaces/logs/040-49-order` on the M1).
+
+#49 makes a thread's scratch buffer grow to its replies (ADR 0021's amendment): when a reply
+came in a buffer of its own and is no longer than 64 KiB, `Native.fitting` puts a scratch
+buffer of the next power of two in the slot's place (three locks more, once: the new one made,
+its address asked, the old one freed), and the next reply that long is written there.
+
+**On the M1** (macOS 27.2.1, idle; `java-compare ab` of the JAR of `6e72a95`, whose package is
+`bc27428`'s, and of `8a05b93`, five rounds, `functions --engines jlens`), the 49 rules that
+give 5 KiB by a pool's tasks, an evaluation of the 49 against a list of one item in µs and a
+round in ms:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| 1 thread: median | 145.8 | 145.0 | −0.5% |
+| 95th percentile | 150.3 | 149.9 | −0.3% |
+| a round | 154.5 | 154.3 | −0.2% |
+| 8 threads: median | 399.7 | 151.6 | −62.1% |
+| 95th percentile | 818.1 | 368.3 | −55.0% |
+| a round | 34.93 | 32.46 | −7.1% |
+| 40 threads: median | 1,169 | 159.3 | −86.4% |
+| 95th percentile | 12,766 | 416.6 | −96.7% |
+| a round | 34.65 | 32.27 | −6.9% |
+| The rules with a short result, 8 threads: median | 104.3 | 104.6 | +0.3% |
+| 95th percentile | 303.4 | 306.4 | +1.0% |
+| a round | 31.05 | 30.98 | −0.2% |
+
+The wait was the lock. On 8 threads an evaluation of the 49 rules took 2.7 times what it took
+on one thread, and takes 1.05 times, as the rules with a short result do (1.08). Nine more
+rounds gave the same: 398 → 152 µs at the median on 8 threads, 12.3 → 0.43 ms at the 95th
+percentile on 40. One thread takes what it took: it crosses into Rust three times fewer, and
+its reply is copied once more, into the scratch buffer, where Rust moved it into a buffer of
+its own.
+
+The other rows of the second table, in both runs: within −4.3% and +1.8%, none marked. The
+first table's rows (one rule on one thread, a result of one boolean) against lists of 19 and
+141 items read −13.6% to +23.8% in five rounds and −5.9% to +2.9% in nine, never marked: in
+the nine their runs spread 10 to 47% with either JAR (17.2 and 17.7 µs at the median for 19
+items without the call, spreads of 36 and 31%), as the rows of 141 items already did in #48's
+run (15 and 23%). The native code those rows run is the same in both JARs. The row of 19 items
+without the call spread 2% in #48's run, before the harness compiled a third set of rules: not
+looked into, and to keep in mind when #14 reads that table.
+
+**Under Linux on four processors** (WSL on the Ryzen, in use; `taskset -c 8,10,12,14`, eight
+rounds, the same commits), the rules that give 5 KiB:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| 1 thread: median | 235.9 | 228.7 | −3.1% |
+| 4 threads: median | 240.8 | 230.1 | −4.5% |
+| 20 threads: median | 245.7 | 235.7 | −4.1% |
+| 95th percentile | 3,959 | 1,014 | −74.4% |
+| a round | 84.99 | 85.12 | +0.2% |
+
+As with #48, the wait does not show at the median there: before the change 20 threads took
+1.04 times what one took, and each count gains 3 to 5%. The 95th percentile on 20 threads fell
+to a quarter, but its rounds spread 460% and 690% with the two JARs, and the same percentile of
+the rows with the host function, whose code did not change, reads +29% with spreads of 590%
+and 420%: on a machine in use that says nothing certain. The other rows' medians and rounds
+are within −2.3% and +2.3%, none marked.
+
+**The other cases** (the M1, `cases --engines jlens`, five rounds): the 36 rows of
+`benches/cases.json` within −3.3% (`index into 10,000 items`, 0.367 → 0.355 µs) and +3.0%
+(`group-by` against a `Document`), none marked.
+
+**Left.** A reply past 64 KiB still comes in a buffer of its own, four locks, as an input past
+it has its own; not measured at that size. Logs: `~/workspaces/logs/040-49` on the M1 (scripts
+`m040-49b.sh` and `m040-49c.sh` there; `functions-9.log` has the nine rounds), `~/g1-filter-49`
+in WSL.

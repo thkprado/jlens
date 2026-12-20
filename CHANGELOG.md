@@ -308,6 +308,17 @@ All notable changes are recorded here. The format follows
   before. Evaluations against a `Document` took no lock already. The Java API is unchanged.
   In the C API, `jlens_evaluate` takes the length of its text, which may be in the scratch
   buffer, as the levels of the host's values may.
+- Java: a result longer than 4 KiB takes no lock that the threads share either (0.40 #49). A
+  reply that did not fit the buffer the package keeps for the evaluating thread came in a
+  buffer of its own, made and freed through the table every thread shares, four locks an
+  evaluation; the buffer grew only to the inputs written in it, so an evaluation against a
+  `Document`, which writes none, took them for each such result. The buffer now grows to the
+  replies too, up to 64 KiB. On Apple M1, 49 rules that each give a text of 5 KiB, evaluated
+  against a `Document` by the tasks of a pool of 8 threads, take 0.15 ms at the median, where
+  they took 0.40, and on 40 threads the 95th percentile is 0.42 ms, where it was 12.8; on one
+  thread they take what they took. Under Linux on four processors with 20 threads, where the
+  threads did not wait at that lock, they take 3 to 4% less. A result past 64 KiB has memory
+  of its own, as before. The Java API and the C API are unchanged.
 
 - On Linux and macOS, the native memory the Java and Python packages count grows in steps of
   64 MiB, where it read 1 GiB from the first allocation on and moved in steps of 1 GiB

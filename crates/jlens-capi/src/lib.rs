@@ -50,7 +50,9 @@
 //! the export returns its length in the high 32 bits with the low 32 bits 0, which no handle
 //! has: the host reads it with no further call, and frees nothing. A reply that does not fit, or
 //! any reply when the scratch is 0 or unknown, comes in a buffer of its own, as above; so does
-//! the reply of a panic (roadmap 0.26 #10).
+//! the reply of a panic (roadmap 0.26 #10). Such a reply takes the lock of the table of buffers
+//! four times, made, asked its address and its length, and freed, where threads wait for one
+//! another: a host whose replies are long keeps a scratch buffer as long as they are (0.40 #49).
 //!
 //! The scratch buffer may hold the evaluation's input too, which is read before the reply is
 //! written: the JSON text ([`api::evaluate_into`], which takes the text's length), the levels

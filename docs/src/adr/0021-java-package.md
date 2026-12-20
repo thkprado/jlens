@@ -1861,3 +1861,55 @@ its inputs (twice the memory kept, for what one buffer does in turn).
 - `jlens_evaluate` takes a new argument, and a length past the buffer's fails with `U2005`
   (`input`); the C API is not published, and the Java package's API is unchanged.
   `docs/notes/perf-0.40.md` has the tables.
+
+## Amendment: the scratch buffer grows to its replies (0.40 #49)
+
+### Context
+
+#48 left a reply longer than its thread's scratch buffer in a buffer of its own: Rust makes
+it, Java asks its address and its length and frees it, four locks of the table of buffers
+for any input, which a test of the C API now counts. The Java package's scratch buffers were
+4 KiB and grew only to the inputs written in them, so an evaluation against a `Document`,
+which writes nothing there, took those locks for each result past 4 KiB.
+
+On the M1, 49 rules that each give a text of 5 KiB, evaluated against a `Document` by the
+tasks of a pool of 8 threads, took 2.7 times what they took on one thread, where the same
+rules with a short result took 1.08 times; with 40 threads the 95th percentile was 12.8 ms.
+
+### Decision
+
+A thread's scratch buffer grows to its replies as it grows to its inputs. When a reply came in
+a buffer of its own and is no longer than 64 KiB, the Java package (`Native.fitting`) makes a
+scratch buffer of the next power of two and frees the old one, once it has copied the reply:
+the thread's next reply that long is written in the scratch buffer. After an evaluation
+against Java objects, the reader's own buffer takes the scratch buffer's place only when it is
+the larger of the two. A buffer that cannot be made leaves the old one, as the evaluation has
+its reply. A reply past 64 KiB comes in a buffer of its own, as before. The C API does not
+change: a host chooses the length of the scratch buffer it gives.
+
+Set aside: the reply's own buffer kept as the scratch buffer (no lock more when it grows, but
+a buffer exactly as long as that reply, which the next longer one does not fit); a reply's
+buffer made larger by Rust for that use (the host would need the reply's length apart from
+the buffer's); scratch buffers of 64 KiB from the start (4 MiB kept whether or not the replies
+are long).
+
+### Consequences
+
+- An evaluation whose reply fits what its thread's scratch buffer grew to takes no lock,
+  whatever its input. The growth takes three more, once for each doubling of a slot's buffer:
+  the new buffer made, its address asked, the old one freed.
+- On the M1 (`cargo xtask java-compare ab`, five rounds, `functions`, which gains the rules
+  that give 5 KiB against a `Document`): an evaluation of the 49 rules on 8 threads, 400 → 152
+  µs at the median and 818 → 368 µs at the 95th percentile; on 40 threads 1,169 → 159 µs and
+  12.8 → 0.42 ms; on one thread 146 → 145 µs. The other rows are as they were.
+- Under Linux on four processors (WSL on the Ryzen, in use; eight rounds), 20 threads took
+  what one thread took before the change, as with #48, and both take 3 to 4% less: 246 → 236
+  µs at the median.
+- The harness's order hid the wait at first: run after the forms against Java objects and
+  JSON text, whose inputs had made the slots' buffers grow to 16 KiB, the replies of 5 KiB fit
+  with the old JAR too. An application whose inputs are longer than its results, and are not
+  documents, did not meet the lock; one that evaluates against `Document`s met it for each
+  result past 4 KiB.
+- The scratch buffers kept are still at most 4 MiB (64 slots of up to 64 KiB).
+- The table's lock is still taken for a reply, or an input, past 64 KiB (four an evaluation),
+  and where #48 left it. `docs/notes/perf-0.40.md` has the tables.
