@@ -345,6 +345,7 @@ final class Native {
     static byte[] evaluate(long expression, byte[] input, long bindings, long options, int format) {
         int slot = slot();
         Scratch scratch = acquire(slot, input == null ? 0 : input.length);
+        Scratch kept = scratch;
         long own = 0;
         try {
             long text = 0;
@@ -358,13 +359,15 @@ final class Native {
                 }
                 text = own == 0 ? scratch.handle() : own;
             }
-            return reply((long) EVALUATE.invokeExact(expression, text, length, bindings, options,
-                    format, scratch.handle()), scratch);
+            byte[] reply = reply((long) EVALUATE.invokeExact(expression, text, length, bindings,
+                    options, format, scratch.handle()), scratch);
+            kept = fitting(scratch, reply.length);
+            return reply;
         } catch (Throwable e) {
             throw failed(e);
         } finally {
             if (own != 0) free(own);
-            release(slot, scratch);
+            release(slot, kept);
         }
     }
 
@@ -373,13 +376,16 @@ final class Native {
             int format) {
         int slot = slot();
         Scratch scratch = acquire(slot, 0);
+        Scratch kept = scratch;
         try {
-            return reply((long) EVALUATE_DOCUMENT.invokeExact(expression, document, bindings,
-                    options, format, scratch.handle()), scratch);
+            byte[] reply = reply((long) EVALUATE_DOCUMENT.invokeExact(expression, document,
+                    bindings, options, format, scratch.handle()), scratch);
+            kept = fitting(scratch, reply.length);
+            return reply;
         } catch (Throwable e) {
             throw failed(e);
         } finally {
-            release(slot, scratch);
+            release(slot, kept);
         }
     }
 
@@ -393,6 +399,7 @@ final class Native {
             long bindings, long options, int format) {
         int slot = slot();
         Scratch scratch = acquire(slot, list.length);
+        Scratch kept = scratch;
         long own = 0;
         try {
             if (list.length > scratch.bytes().byteSize()) {
@@ -401,13 +408,15 @@ final class Native {
                 MemorySegment.copy(list, 0, scratch.bytes(), ValueLayout.JAVA_BYTE, 0, list.length);
             }
             long listed = own == 0 ? scratch.handle() : own;
-            return reply((long) EVALUATE_DOCUMENT_WITH.invokeExact(expression, document, listed,
-                    bindings, options, format, scratch.handle()), scratch);
+            byte[] reply = reply((long) EVALUATE_DOCUMENT_WITH.invokeExact(expression, document,
+                    listed, bindings, options, format, scratch.handle()), scratch);
+            kept = fitting(scratch, reply.length);
+            return reply;
         } catch (Throwable e) {
             throw failed(e);
         } finally {
             if (own != 0) free(own);
-            release(slot, scratch);
+            release(slot, kept);
         }
     }
 
@@ -418,27 +427,32 @@ final class Native {
      * read before the next is written and all before the reply, so that an evaluation makes no
      * buffer and takes the lock of no table (0.40 #48). A level that does not fit goes in a
      * buffer of the reader's own, which takes the scratch buffer's place on this thread once
-     * the evaluation is over, when it is no larger than a thread keeps.
+     * the evaluation is over, when it is no larger than a thread keeps and larger than the one
+     * the reply left there.
      */
     static byte[] evaluateSource(long expression, Reader reader, Object input, long bindings,
             long options, int format) {
         int slot = slot();
         Scratch scratch = acquire(slot, 0);
+        Scratch kept = scratch;
         try {
             long level = reader.input(input, scratch.handle(), scratch.bytes());
-            return reply((long) EVALUATE_SOURCE.invokeExact(expression, level, READER, reader.id,
-                    bindings, options, format, scratch.handle()), scratch);
+            byte[] reply = reply((long) EVALUATE_SOURCE.invokeExact(expression, level, READER,
+                    reader.id, bindings, options, format, scratch.handle()), scratch);
+            kept = fitting(scratch, reply.length);
+            return reply;
         } catch (Throwable e) {
             throw failed(e);
         } finally {
             long own = reader.own();
             if (own == 0) {
-                release(slot, scratch);
-            } else if (reader.ownBytes().byteSize() > KEPT) {
+                release(slot, kept);
+            } else if (reader.ownBytes().byteSize() > KEPT
+                    || reader.ownBytes().byteSize() <= kept.bytes().byteSize()) {
                 free(own);
-                release(slot, scratch);
+                release(slot, kept);
             } else {
-                free(scratch.handle());
+                free(kept.handle());
                 release(slot, new Scratch(own, reader.ownBytes()));
             }
         }
@@ -448,7 +462,9 @@ final class Native {
      * A buffer the evaluations reply into when the reply fits, so that reading it takes no call
      * (roadmap 0.26 #10), and that holds what they read first: the JSON text, the levels of
      * Java objects, the list of the documents bound to variables (0.40 #48). One evaluation
-     * uses it at a time.
+     * uses it at a time. A reply that does not fit comes in a buffer of its own: made, asked
+     * its address and its length, and freed, four locks of the table of buffers, at which
+     * threads wait for one another, so the scratch buffer grows to the replies too (0.40 #49).
      */
     private record Scratch(long handle, MemorySegment bytes) {}
 
@@ -457,8 +473,8 @@ final class Native {
 
     /**
      * The most bytes of a scratch buffer a thread keeps: one grows to the inputs its thread's
-     * evaluations wrote there, and an input past this goes in a buffer of its own, made and
-     * freed by its evaluation.
+     * evaluations wrote there and to their replies, and an input or a reply past this goes in a
+     * buffer of its own, made and freed by its evaluation.
      */
     private static final int KEPT = 64 * 1024;
 
@@ -472,8 +488,8 @@ final class Native {
      * The scratch buffers not in use. An evaluation takes its thread's slot's, or makes one when
      * the slot is empty (another thread on it, or an evaluation of a host function's on this
      * one), and puts it back, or frees it when the slot was filled meanwhile. The buffers kept,
-     * 4 KiB each or as large as an input written there, at most 4 MiB in all, live as long as
-     * the process.
+     * 4 KiB each or as large as an input written there or a reply, at most 4 MiB in all, live
+     * as long as the process.
      */
     private static final AtomicReferenceArray<Scratch> POOL = new AtomicReferenceArray<>(SLOTS * STRIDE);
 
@@ -493,6 +509,11 @@ final class Native {
             if (scratch.bytes().byteSize() >= size) return scratch;
             free(scratch.handle());
         }
+        return scratch(size);
+    }
+
+    /** A new scratch buffer of {@code size} bytes. */
+    private static Scratch scratch(long size) {
         long handle = bufferNew(size);
         try {
             return new Scratch(handle, bufferBytes(handle, size));
@@ -500,6 +521,25 @@ final class Native {
             free(handle);
             throw e;
         }
+    }
+
+    /**
+     * The scratch buffer a thread keeps after an evaluation that used {@code scratch} replied
+     * {@code length} bytes: {@code scratch}, or, when the reply did not fit it and is no longer
+     * than a thread keeps, a new one of the next power of two in its place, so that the next
+     * such reply is written there. A buffer that cannot be made leaves {@code scratch}: the
+     * evaluation has its reply.
+     */
+    private static Scratch fitting(Scratch scratch, int length) {
+        if (length <= scratch.bytes().byteSize() || length > KEPT) return scratch;
+        Scratch larger;
+        try {
+            larger = scratch(Long.highestOneBit(length - 1) << 1);
+        } catch (OutOfMemoryError e) {
+            return scratch;
+        }
+        free(scratch.handle());
+        return larger;
     }
 
     /** The bytes of the scratch buffer this thread's slot holds now, 0 for none: for the tests. */

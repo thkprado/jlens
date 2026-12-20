@@ -513,6 +513,35 @@ class SourceTest {
     }
 
     @Test
+    void aLongReplyAndALongLevelLeaveTheLargerBufferOnTheThread() throws Exception {
+        // Roadmap 0.40 #49: the scratch buffer grows to a reply that did not fit it, and the
+        // reader's own buffer takes its place only when it is the larger of the two.
+        try (Expression both = Expression.compile("[$sum(items.n), $pad('', pad, 'x')]");
+                ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            executor.submit(() -> {
+                int[][] cases = {{10, 10}, {2_000, 5_000}, {10, 5_000}, {2_000, 60_000},
+                    {3_000, 60_000}, {10, 10}, {20_000, 70_000}, {10, 300}};
+                for (int[] sizes : cases) {
+                    int count = sizes[0];
+                    Map<String, Object> input = new LinkedHashMap<>(numbered(count));
+                    input.put("pad", sizes[1]);
+                    long before = Native.scratchSize();
+                    assertEquals(List.of((long) count * (count - 1) / 2, "x".repeat(sizes[1])),
+                            both.evaluate(input), count + ", " + sizes[1]);
+                    long after = Native.scratchSize();
+                    // A level of 23 bytes an item, and the reply: what a thread keeps of them.
+                    long need = Math.max(count <= 2_800 ? count * 23L : 0,
+                            sizes[1] <= 65_000 ? sizes[1] : 0);
+                    assertTrue(after >= Math.max(before, need) && after <= 65_536,
+                            count + ", " + sizes[1] + ": " + before + " to " + after);
+                }
+                assertEquals(65_536, Native.scratchSize());
+                return null;
+            }).get();
+        }
+    }
+
+    @Test
     void anEvaluationInsideAHostFunctionLeavesTheOuterOnesLevels() {
         // Roadmap 0.40 #48: each evaluation writes its levels in a scratch buffer of its own,
         // the outer one's kept while a host function evaluates again on the same thread.

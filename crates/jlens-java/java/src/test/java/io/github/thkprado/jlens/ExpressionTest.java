@@ -217,6 +217,90 @@ class ExpressionTest {
                 Expression.compile("$").evaluate("😀x\uD83Dx\uDE00"));
     }
 
+    /**
+     * After an evaluation that replied about {@code size} bytes on a thread whose scratch
+     * buffer was {@code before} bytes long: it grew to the reply, kept its size, or was left
+     * for a reply longer than a thread keeps.
+     */
+    private static void checkScratch(String kind, int size, long before) {
+        long after = Native.scratchSize();
+        String what = kind + ", " + size + ": " + before + " to " + after;
+        if (size > 65_536 || size + 256 <= before) {
+            assertEquals(before, after, what);
+        } else if (size > before && size + 256 <= 65_536) {
+            assertTrue(after >= size && after <= 65_536 && Long.bitCount(after) == 1, what);
+        } else {
+            assertTrue(after >= before && after <= 65_536, what);
+        }
+    }
+
+    @Test
+    void aReplyOfAnySizeIsReadFromTheScratchBufferOrFromABufferOfItsOwn() throws Exception {
+        // Roadmap 0.40 #49: a reply that does not fit the scratch buffer comes in a buffer of
+        // its own, four locks of the table every thread shares; its thread's scratch buffer
+        // then grows to it, up to 64 KiB, so that the next such reply is written there. For
+        // each kind of input, and for an error.
+        int[] sizes = {10, 3_000, 5_000, 5_000, 9_000, 3_000, 60_000, 100, 70_000, 300_000, 20,
+            60_000};
+        try (Expression pad = Expression.compile("$pad('', n, 'x')");
+                Expression ofVariable = Expression.compile("$pad('', $d.n, 'x')");
+                Expression error = Expression.compile("$error($pad('', n, 'x'))")) {
+            Map<String, java.util.function.IntFunction<Object>> kinds = new LinkedHashMap<>();
+            kinds.put("JSON text", size -> pad.evaluateFromJson("{\"n\":" + size + "}"));
+            kinds.put("JSON text to JSON text", size -> {
+                String json = pad.evaluateJson("{\"n\":" + size + "}");
+                return json.substring(1, json.length() - 1);
+            });
+            kinds.put("Java objects", size -> pad.evaluate(Map.of("n", size)));
+            kinds.put("a document", size -> {
+                try (Document document = Document.fromJson("{\"n\":" + size + "}")) {
+                    return pad.evaluate(document);
+                }
+            });
+            kinds.put("a document as a variable", size -> {
+                try (Document document = Document.fromJson("{\"n\":" + size + "}")) {
+                    return ofVariable.evaluate(null, Map.of("d", document));
+                }
+            });
+            kinds.put("no input", size -> {
+                try (Expression constant = Expression.compile("$pad('', " + size + ", 'x')")) {
+                    return constant.evaluate();
+                }
+            });
+            kinds.put("an error", size -> {
+                JlensException thrown = assertThrows(JlensException.class,
+                        () -> error.evaluate(Map.of("n", size)));
+                assertEquals("D3137", thrown.code());
+                assertTrue(thrown.getMessage().contains("x".repeat(size)));
+                return "x".repeat(size);
+            });
+            for (var kind : kinds.entrySet()) {
+                // A thread of its own, whose slot holds what the thread before it left.
+                try (java.util.concurrent.ExecutorService executor =
+                        java.util.concurrent.Executors.newSingleThreadExecutor()) {
+                    executor.submit(() -> {
+                        for (int size : sizes) {
+                            long before = Native.scratchSize();
+                            assertEquals("x".repeat(size), kind.getValue().apply(size),
+                                    kind.getKey() + ", " + size);
+                            checkScratch(kind.getKey(), size, before);
+                        }
+                        assertEquals(65_536, Native.scratchSize(), kind.getKey());
+                        // The sizes around the two limits.
+                        for (int size = 4_070; size <= 4_100; size++) {
+                            assertEquals("x".repeat(size), kind.getValue().apply(size));
+                        }
+                        for (int size = 65_500; size <= 65_540; size++) {
+                            assertEquals("x".repeat(size), kind.getValue().apply(size));
+                        }
+                        assertEquals(65_536, Native.scratchSize(), kind.getKey());
+                        return null;
+                    }).get();
+                }
+            }
+        }
+    }
+
     @Test
     void jsonTextOfAnySizeGoesInTheScratchBufferOrInABufferOfItsOwn() throws Exception {
         // Roadmap 0.40 #48: the text is copied into the evaluation's scratch buffer, which its

@@ -283,6 +283,39 @@ class ThreadsTest {
     }
 
     @Test
+    void threadsReadRepliesOfEverySizeEachFromItsOwnScratchBuffer() throws Exception {
+        // Roadmap 0.40 #49: a reply is written in its thread's scratch buffer, which grows to
+        // it, or comes in a buffer of its own past what a thread keeps: the sizes on both
+        // sides of each, for each kind of input, on threads that share the expression and
+        // the documents.
+        int threads = 8;
+        int[] sizes = {1, 3_000, 5_000, 20_000, 70_000};
+        try (Expression pad = Expression.compile("$pad('', n, 'x')");
+                ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+            List<Document> documents = new ArrayList<>();
+            for (int size : sizes) documents.add(Document.fromJson("{\"n\":" + size + "}"));
+            List<Future<Integer>> tasks = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int seed = t;
+                tasks.add(executor.submit(() -> {
+                    Random random = new Random(seed);
+                    for (int round = 0; round < 300; round++) {
+                        int which = random.nextInt(sizes.length);
+                        String expected = "x".repeat(sizes[which]);
+                        assertEquals(expected, pad.evaluate(documents.get(which)));
+                        assertEquals(expected, pad.evaluate(Map.of("n", sizes[which])));
+                        assertEquals(expected,
+                                pad.evaluateFromJson("{\"n\":" + sizes[which] + "}"));
+                    }
+                    return 0;
+                }));
+            }
+            for (Future<Integer> task : tasks) task.get();
+            for (Document document : documents) document.close();
+        }
+    }
+
+    @Test
     void threadsEvaluateInputsOfEverySizeEachFromItsOwnScratchBuffer() throws Exception {
         // Roadmap 0.40 #48: JSON text and the levels of Java objects go in the evaluation's
         // scratch buffer, one a thread at a time, or in a buffer of their own past what it
