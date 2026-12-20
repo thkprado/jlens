@@ -1710,7 +1710,7 @@ count equal to the commit, but JSON text and conversions take 11 to 43% longer.
   purge, which a quiet process may not reach. After six threads that had converted a document
   ended, it read 64 MiB with 190 MiB committed, in every cycle of forty; mimalloc 3's count was
   the process's commit at every step, and never lowered. The guides say so, and to read the
-  process's own counters beside it on Windows. Reading the count takes 0.44 µs from Python,
+  process's own counters beside it on Windows; the maintainer kept the count so (2026-12-19). Reading the count takes 0.44 µs from Python,
   where mimalloc 3's took 1.5.
 - Every target can move back to mimalloc 3 once crates.io has a `libmimalloc-sys` whose
   mimalloc passes the three regression tests: the two that load the library on a thread that
