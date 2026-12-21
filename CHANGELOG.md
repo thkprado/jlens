@@ -221,6 +221,10 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- `$base64decode` ignores a character outside Latin-1 as it ignores any other that is not a
+  Base64 digit, as jsonata-js does on Node 22.24.0, 24.24.0 and 26, whose `Buffer` changed:
+  `$base64decode("QUĴJD")` is `"ABC"`. It read the low byte of each UTF-16 code unit, as Node
+  did before, so `Ĵ` (U+0134) counted as the digit `4`. `$base64encode` is unchanged.
 - An override is a fragment of JSON Schema, with the keywords of the schema it writes, so that
   an override and the schema written from it say the same (0.40 #16): a display name is
   `title`, where it was `label`, and `hidden` and `domain` are `x-jlens-hidden` and

@@ -887,22 +887,25 @@ pub(super) fn base64decode<'a>(
     let Some(s) = text(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    // Node reads each UTF-16 code unit as its low byte: `Ĵ` (U+0134) is the digit `4`. Each
-    // four sextets are decoded as they are read: kept a byte each, they took the text's length
-    // past the limit (0.40 #28); four bytes each, four times the text (0.38 #31). Each byte
-    // becomes a character of up to two bytes, the result checked as it grows.
+    // Every character that is not a Base64 digit is ignored, as Node (22.24, 24.24, 26) does:
+    // the digits are ASCII, so the text's UTF-8 bytes are read, and those of a character
+    // outside ASCII match none. Node before them read each UTF-16 code unit as its low byte, so
+    // `Ĵ` (U+0134) was the digit `4`. Each four sextets are decoded as they are read: kept a
+    // byte each, they took the text's length past the limit (0.40 #28); four bytes each, four
+    // times the text (0.38 #31). Each byte becomes a character of up to two bytes, the result
+    // checked as it grows.
     let max = ev.max_string_length();
     let mut out = String::new();
     let mut chunk = [0u8; 4];
     let mut held = 0;
-    for c in s.encode_utf16().map(|u| u as u8 as char) {
+    for c in s.bytes() {
         let v = match c {
-            'A'..='Z' => c as u8 - b'A',
-            'a'..='z' => c as u8 - b'a' + 26,
-            '0'..='9' => c as u8 - b'0' + 52,
-            '+' | '-' => 62,
-            '/' | '_' => 63,
-            '=' => break,
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
             _ => continue,
         };
         chunk[held] = v;

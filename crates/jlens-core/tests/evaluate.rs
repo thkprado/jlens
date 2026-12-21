@@ -1193,11 +1193,14 @@ fn to_millis_reads_names_in_any_case() {
 
 #[test]
 fn quirks_found_by_the_differential_tests_match_jsonata_js() {
-    // `$base64decode` reads each UTF-16 code unit as its low byte, as Node's `Buffer` does:
-    // `𝄞` is U+D834 U+DD1E, read as the digit `4` and an ignored byte.
+    // `$base64decode` ignores every character that is not a Base64 digit, outside Latin-1 too,
+    // as Node's `Buffer` does since 22.24: before, `𝄞` (U+D834 U+DD1E) was read as the digit
+    // `4` and an ignored byte, `Ł` (U+0141) as `A`.
     let decoded = |s: &str| eval(&format!("$base64decode('{s}')"), json!(null));
-    assert_eq!(decoded("hello 𝄞"), decoded("hello4"));
-    assert_eq!(decoded("helloŁ"), decoded("helloA"));
+    assert_eq!(decoded("hello 𝄞"), decoded("hello"));
+    assert_eq!(decoded("helloŁ"), decoded("hello"));
+    assert_eq!(decoded("QUĴJD"), Some(json!("ABC")));
+    assert_eq!(decoded("QUÿJD"), Some(json!("ABC")));
     assert_eq!(decoded("aĀb"), Some(json!("i")));
 }
 
