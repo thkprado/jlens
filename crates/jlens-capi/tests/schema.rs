@@ -803,3 +803,112 @@ fn renames_fail_with_the_codes_of_the_c_api() {
     );
     assert_eq!(jlens_service_free(renaming), 1);
 }
+
+/// The levels of the values a schema keeps that a test on a thread of `kib` takes: 64, the most
+/// it keeps. The derived clone of a type that holds one takes 31 KiB of the stack for them in a
+/// release build, and 160 in a debug one.
+fn kept_levels(kib: usize) -> usize {
+    match cfg!(debug_assertions) && kib < 256 {
+        true => 16,
+        false => 64,
+    }
+}
+
+/// JSON text as deep as `serde_json` reads it, 127 levels, where each member of what the C API
+/// reads as JSON text takes something else, and in the values a schema keeps, on the threads of
+/// a host with small stacks: what is refused was dropped by recursion, and the text itself was
+/// read by one that a debug build of 128 KiB had no room for (0.40 #57).
+#[test]
+fn deep_text_is_read_and_refused_on_a_small_stack() {
+    fn run(kept: usize) {
+        let text = |levels: usize, open: &str, close: &str| {
+            format!("{}1{}", open.repeat(levels), close.repeat(levels))
+        };
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            let deep = |levels: usize| text(levels, open, close);
+            let refused = |reply: Reply| {
+                let (code, _) = error(reply);
+                assert!(["U2001", "U2005"].contains(&code.as_str()), "{code}");
+            };
+            let empty = schema(&json!({}));
+            let expression = handle(with_buffer(b"$", |buffer| jlens_compile(buffer)));
+            let nothing = handle(service(0, None));
+            for member in ["level", "limits", "other"] {
+                let options = format!("{{\"{member}\": {}}}", deep(126));
+                refused(with_buffer(options.as_bytes(), |audit| {
+                    jlens_evaluate_audited(expression, 0, 0, 0, audit)
+                }));
+                let options = format!("{{\"limits\": {{\"maxItems\": {}}}}}", deep(125));
+                refused(with_buffer(options.as_bytes(), |audit| {
+                    jlens_evaluate_audited(expression, 0, 0, 0, audit)
+                }));
+            }
+            for member in [
+                "variables",
+                "functions",
+                "resultType",
+                "contextPath",
+                "other",
+            ] {
+                let given = format!("{{\"{member}\": {}}}", deep(126));
+                refused(with_buffer(given.as_bytes(), |buffer| {
+                    jlens_service_new(empty, buffer)
+                }));
+                let given = format!("{{\"variables\": {{\"v\": {}}}}}", deep(125));
+                refused(with_buffer(given.as_bytes(), |buffer| {
+                    jlens_service_new(empty, buffer)
+                }));
+            }
+            for member in ["uri", "documents", "other"] {
+                let given = format!("{{\"{member}\": {}}}", deep(126));
+                refused(with_buffer(given.as_bytes(), |sources| {
+                    let text = buffers::insert(b"{}".to_vec());
+                    let reply = jlens_schema_new(text, sources);
+                    assert_eq!(jlens_buffer_free(text), 1);
+                    reply
+                }));
+            }
+            // A new path that is not a string, and answers that are not in their form.
+            let table = format!("{{\"a\": {}}}", deep(126));
+            refused(with_buffer(table.as_bytes(), |table| {
+                jlens_service_rename(nothing, expression, table)
+            }));
+            let answer = format!("{{\"input\": {{\"a\": {{\"enum\": [{}]}}}}}}", deep(120));
+            refused(with_buffer(answer.as_bytes(), |old| {
+                jlens_uses_changes(old, old)
+            }));
+            // The values a schema keeps nest at most 64 levels (`jlens-schema`'s `kept`), and the
+            // text of a schema up to 127, in a keyword that is not read.
+            for keyword in ["const", "x-acme"] {
+                let document = format!("{{\"{keyword}\": {}}}", deep(126));
+                refused(with_buffer(document.as_bytes(), |buffer| {
+                    jlens_schema_new(buffer, 0)
+                }));
+                let document = format!("{{\"{keyword}\": {}}}", deep(kept));
+                let kept = handle(with_buffer(document.as_bytes(), |buffer| {
+                    jlens_schema_new(buffer, 0)
+                }));
+                let service = handle(service(kept, None));
+                // Not read here, by the recursion of a debug build.
+                let fields = buffers::take(jlens_service_fields(service)).unwrap();
+                assert_eq!(fields[0], REPLY_JSON);
+                assert_eq!(jlens_service_free(service), 1);
+                assert_eq!(jlens_schema_free(kept), 1);
+            }
+            let document = format!("{{\"default\": {}}}", deep(126));
+            let kept = with_buffer(document.as_bytes(), |buffer| jlens_schema_new(buffer, 0));
+            assert_eq!(jlens_schema_free(handle(kept)), 1);
+            assert_eq!(jlens_service_free(nothing), 1);
+            assert_eq!(jlens_schema_free(empty), 1);
+            assert_eq!(jlens_expression_free(expression), 1);
+        }
+    }
+    for kib in [128, 256] {
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(move || run(kept_levels(kib)))
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| panic!("failed on a stack of {kib} KiB"));
+    }
+}

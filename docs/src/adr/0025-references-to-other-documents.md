@@ -59,7 +59,10 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
 
 - `Schema::from_json_schema` no longer fails for a `$ref` it cannot follow; it loads with no
   other document and drops the report. The two failures left are a document that is not a
-  schema and one nested more than 64 levels deep.
+  schema and one nested more than 64 levels deep. (Since 0.40, also a value the schema keeps, one
+  of `enum`, `const`, `examples` or an application's keyword, nested more than 64 levels deep: a
+  schema is cloned, compared and written by code the compiler derives, which recurses by the
+  value's depth.)
 - A `$ref` inside a schema with its own `$id` is now resolved against that `$id`: a pointer
   starts at that schema, not at the document's root. Bundled schemas, which embed each document
   with its `$id`, depend on it.

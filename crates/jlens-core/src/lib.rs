@@ -64,7 +64,7 @@ pub use document::{Charge, Document, DocumentOptions, MemoryBudget, ParseError};
 pub use error::{Diagnostic, Error, Result, Severity};
 pub use functions::{Category, FunctionInfo, catalog as function_catalog};
 pub use host::{Callable, HostCall, HostFunction};
-pub use json::{deserialize_json, drop_json, format_json};
+pub use json::{clone_json, deserialize_json, drop_json, format_json};
 pub use offsets::Offsets;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -668,10 +668,14 @@ impl Bindings {
 
 impl FromIterator<(String, JsonValue)> for Bindings {
     fn from_iter<T: IntoIterator<Item = (String, JsonValue)>>(iter: T) -> Self {
-        Bindings {
-            vars: iter.into_iter().collect(),
-            functions: None,
+        let mut bindings = Bindings::new();
+        for (name, value) in iter {
+            // Of two of the same name, the last counts.
+            if let Some(replaced) = bindings.vars.insert(name, value) {
+                drop_json(replaced);
+            }
         }
+        bindings
     }
 }
 

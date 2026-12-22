@@ -87,7 +87,9 @@ is completed or warned about under it, and the rest of the schema is checked as 
 report beside the schema lists each one: where it is written, what it resolves to, and the
 document that was not given (`report.documents()` lists them, each once). What an expression
 uses marks such a place `unknown`, so a document given later shows as a change. Only a
-document that is not a schema, or one nested more than 64 levels deep, fails to load.
+document that is not a schema, or one nested more than 64 levels deep, fails to load; so does a
+value the schema keeps (one of `enum` or `examples`, `const`, or a keyword of the application's
+own) nested more than 64 levels deep, in an override too.
 
 `Schema::from_json_schema` is that load with no other document and without the report.
 

@@ -18,9 +18,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use indexmap::{IndexMap, IndexSet};
+use jlens_core::clone_json;
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue, json};
 
+use crate::kept::{keep, keyword_copies, value_copies};
 use crate::shape::{Definitions, Field, JsonType, OtherFields, Schema, Shape};
 use crate::uri::{is_file, is_relative_path, percent_decode, relative, resolve, split_fragment};
 
@@ -193,7 +195,8 @@ impl<'d> SchemaLoader<'d> {
     /// reference to another document is taken as written (`common.json#/$defs/person` is a
     /// place of the document given as `common.json`).
     ///
-    /// Fails for a document that is not a schema, or one nested more than 64 levels deep.
+    /// Fails for a document that is not a schema, one nested more than 64 levels deep, or one
+    /// with a value it keeps (of `enum`, `const`, `examples` or an `x-` keyword) as deep.
     pub fn load(&self, document: &JsonValue) -> Result<(Schema, LoadReport), String> {
         self.load_at("", document)
     }
@@ -279,17 +282,25 @@ impl<'d> SchemaLoader<'d> {
             Some(id) => resolve(uri, split_fragment(id).0),
             None => uri.to_owned(),
         };
-        let mut given: Vec<(String, JsonValue)> = Vec::new();
+        /// The documents given, as deep as they are: dropped without recursion (0.40 #57).
+        struct Given(Vec<(String, JsonValue)>);
+        impl Drop for Given {
+            fn drop(&mut self) {
+                let documents = self.0.drain(..).map(|(_, document)| document);
+                documents.for_each(jlens_core::drop_json);
+            }
+        }
+        let mut given = Given(Vec::new());
         let mut asked: Vec<String> = Vec::new();
         loop {
             let (schema, report) = {
                 let mut loader: SchemaLoader<'_> = self.clone();
-                for (uri, document) in &given {
+                for (uri, document) in &given.0 {
                     loader = loader.document(uri, document);
                 }
                 loader.load_at(uri, document)?
             };
-            let before = given.len();
+            let before = given.0.len();
             for missing in report.documents() {
                 if asked.len() == ASKED || asked.iter().any(|uri| uri == missing) {
                     continue;
@@ -302,10 +313,10 @@ impl<'d> SchemaLoader<'d> {
                         .any(|u| u.document.as_deref() == Some(missing) && u.by_path);
                 let relative = beside.then(|| relative(&base, missing)).flatten();
                 if let Some(document) = give(missing, relative.as_deref())? {
-                    given.push((missing.to_owned(), document));
+                    given.0.push((missing.to_owned(), document));
                 }
             }
-            if given.len() == before {
+            if given.0.len() == before {
                 return Ok((schema, report));
             }
         }
@@ -644,7 +655,7 @@ fn export_inner<'a>(shape: &'a Shape, to: &Written<'a>) -> JsonValue {
         out.insert("format".into(), f.clone().into());
     }
     if let Some(e) = &shape.enumeration {
-        out.insert("enum".into(), e.clone().into());
+        out.insert("enum".into(), value_copies(e).into());
         if shape.enumeration_inferred {
             out.insert("x-jlens-enum-inferred".into(), true.into());
         }
@@ -665,7 +676,7 @@ fn export_inner<'a>(shape: &'a Shape, to: &Written<'a>) -> JsonValue {
         }
     }
     if !shape.examples.is_empty() {
-        out.insert("examples".into(), shape.examples.clone().into());
+        out.insert("examples".into(), value_copies(&shape.examples).into());
     }
     if !shape.fields.is_empty() {
         let mut props = Map::new();
@@ -738,7 +749,8 @@ fn export_inner<'a>(shape: &'a Shape, to: &Written<'a>) -> JsonValue {
         out.insert("x-jlens-hidden".into(), true.into());
     }
     for (keyword, value) in &shape.extensions {
-        out.entry(keyword.clone()).or_insert_with(|| value.clone());
+        out.entry(keyword.clone())
+            .or_insert_with(|| clone_json(value));
     }
     if shape.references.is_empty() || shape.types.is_empty() {
         return out.into();
@@ -1764,18 +1776,19 @@ impl<'d> Importer<'d> {
                 .get("x-jlens-enum-inferred")
                 .and_then(JsonValue::as_bool)
                 == Some(true);
-            narrow_enumeration(&mut shape, values.clone(), inferred);
+            let values = values.iter().map(|value| keep("enum", value));
+            narrow_enumeration(&mut shape, values.collect::<Result<_, _>>()?, inferred);
         }
         if let Some(value) = map.get("const") {
-            narrow_enumeration(&mut shape, vec![value.clone()], false);
+            narrow_enumeration(&mut shape, vec![keep("const", value)?], false);
         }
         // A value is one of those listed: where nothing gives a type, theirs are its types, as
         // for a branch of `anyOf` (see `either`).
         if shape.types.is_empty()
-            && let Some(values) = shape.enumeration.clone()
+            && let Some(values) = &shape.enumeration
         {
-            for value in &values {
-                add_type(&mut shape, value_type(value));
+            for value_type in values.iter().map(value_type).collect::<IndexSet<_>>() {
+                add_type(&mut shape, value_type);
             }
         }
         if let Some(f) = map.get("format").and_then(JsonValue::as_str) {
@@ -1813,7 +1826,8 @@ impl<'d> Importer<'d> {
             shape.description = Some(d.to_owned());
         }
         if let Some(JsonValue::Array(examples)) = map.get("examples") {
-            shape.examples = examples.clone();
+            let examples = examples.iter().map(|value| keep("examples", value));
+            shape.examples = examples.collect::<Result<_, _>>()?;
         }
         if let Some(d) = map.get("x-jlens-domain").and_then(JsonValue::as_str) {
             shape.domain = Some(d.to_owned());
@@ -1826,7 +1840,7 @@ impl<'d> Importer<'d> {
             .iter()
             .filter(|(k, _)| k.starts_with("x-") && !READ_EXTENSIONS.contains(&k.as_str()));
         let mut extensions: IndexMap<String, JsonValue> =
-            own.map(|(k, v)| (k.clone(), v.clone())).collect();
+            (own.map(|(k, v)| Ok((k.clone(), keep(k, v)?)))).collect::<Result<_, String>>()?;
         if !extensions.is_empty() {
             for (k, v) in std::mem::take(&mut shape.extensions) {
                 extensions.entry(k).or_insert(v);
@@ -2228,7 +2242,7 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     let mut out = Shape::default();
     for mut branch in branches {
         if branch.types.is_empty() {
-            match branch.enumeration.clone() {
+            match branch.enumeration.as_deref().map(value_copies) {
                 Some(values) => {
                     for value in &values {
                         add_type(&mut branch, value_type(value));
@@ -2690,14 +2704,14 @@ impl Shape {
             minimum: self.minimum,
             maximum: self.maximum,
             format: self.format.clone(),
-            enumeration: self.enumeration.clone(),
+            enumeration: self.enumeration.as_deref().map(value_copies),
             enumeration_inferred: self.enumeration_inferred,
             min_items: self.min_items,
             min_items_inferred: self.min_items_inferred,
             max_items: self.max_items,
-            extensions: self.extensions.clone(),
+            extensions: keyword_copies(&self.extensions),
             domain: self.domain.clone(),
-            examples: self.examples.clone(),
+            examples: value_copies(&self.examples),
             description: self.description.clone(),
             label: self.label.clone(),
             hidden: self.hidden,

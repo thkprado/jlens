@@ -261,20 +261,20 @@ fn audit_options_not_in_their_form_fail_with_u2005() {
 #[test]
 fn deep_results_are_audited_on_a_small_stack() {
     // Near the deepest result the core writes (1,000 levels): the audit was encoded and dropped
-    // by recursion, which overflowed a small stack, at every level (0.39 #20). The stack is the
-    // Java suite's smallest; unoptimized, the evaluator needs more between its growths.
-    const STACK: usize = if cfg!(debug_assertions) {
-        1 << 20
-    } else {
-        128 << 10
-    };
+    // by recursion, which overflowed a small stack, at every level (0.39 #20). The first stack
+    // is the Java suite's smallest; on the second the evaluation starts on the thread's own.
     let deep = r#"($f := function($n) { $n = 0 ? 0 : {"a": $f($n - 1)} }; $f(990))"#;
-    for level in ["off", "decisions", "full"] {
+    let stacks = [128, 256].map(|kib: usize| kib << 10);
+    let levels = ["off", "decisions", "full"];
+    for (level, stack) in levels
+        .iter()
+        .flat_map(|level| stacks.map(|stack| (level, stack)))
+    {
         for max_depth in [4, 1000] {
             let options =
                 format!(r#"{{"level": "{level}", "limits": {{"maxDepth": {max_depth}}}}}"#);
             let reply = std::thread::Builder::new()
-                .stack_size(STACK)
+                .stack_size(stack)
                 .spawn(move || {
                     let expression = compiled(deep);
                     let audit = buffers::insert(options.into_bytes());

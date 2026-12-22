@@ -63,24 +63,37 @@ struct Frame {
     start: usize,
 }
 
-impl Frame {
-    /// Drops what the frame captured without recursion (see [`crate::drop_json`]), for a frame
-    /// that is not recorded: its values are as deep as [`super::CaptureLimits::max_depth`] lets them.
-    fn discard(self) {
-        let operands = self.operands.into_iter().flatten().flatten();
-        let rejected = self.filters.into_iter().flat_map(|filter| filter.rejected);
-        self.input
-            .into_iter()
+/// Drops what the frame captured without recursion (see [`crate::drop_json`]): its values are as
+/// deep as [`super::CaptureLimits::max_depth`] lets them. [`AuditCollector::record`] takes those
+/// of a frame that is recorded.
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let operands = self.operands.take().into_iter().flatten().flatten();
+        let filters = std::mem::take(&mut self.filters).into_iter();
+        (self.input.take().into_iter())
             .chain(operands)
-            .chain(rejected)
+            .chain(filters.flat_map(|filter| filter.rejected))
             .for_each(crate::drop_json);
+    }
+}
+
+/// Drops what a collector that did not finish recorded without recursion, as
+/// [`super::drop_tree`] drops a tree: [`AuditCollector::finish`] takes it all.
+impl Drop for AuditCollector {
+    fn drop(&mut self) {
+        if let Some(result) = self.result.take() {
+            crate::drop_json(result);
+        }
+        let mut nodes = std::mem::take(&mut self.pending);
+        nodes.extend(self.root.take());
+        super::drop_nodes(nodes);
     }
 }
 
 impl AuditCollector {
     /// A collector for an evaluation of `input` (used for the header's input hash).
     pub fn new(options: AuditOptions, input: Option<&JsonValue>) -> Self {
-        let input_text = input.map(super::deep::text).unwrap_or_default();
+        let input_text = input.map(crate::json::json_text).unwrap_or_default();
         AuditCollector {
             options,
             source: String::new(),
@@ -101,22 +114,22 @@ impl AuditCollector {
     }
 
     /// The finished audit.
-    pub fn finish(self) -> AuditTree {
+    pub fn finish(mut self) -> AuditTree {
         AuditTree {
             header: AuditHeader {
                 engine: concat!("jlens-core ", env!("CARGO_PKG_VERSION")).into(),
                 expression_hash: fnv1a(&self.source),
-                input_hash: self.input_hash,
+                input_hash: std::mem::take(&mut self.input_hash),
                 timestamp: crate::datetime::iso_instant(self.timestamp).unwrap_or_default(),
                 duration_ms: self
                     .started
                     .map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0),
                 steps: self.steps,
                 level: self.options.level,
-                result: self.result,
-                error: self.error,
+                result: self.result.take(),
+                error: self.error.take(),
             },
-            root: self.root,
+            root: self.root.take(),
             node_count: self.node_count,
             truncated: self.truncated,
         }
@@ -158,7 +171,7 @@ impl AuditCollector {
     fn record(
         &mut self,
         node: &Node,
-        frame: Frame,
+        mut frame: Frame,
         outcome: OutcomeKind,
         output: Option<JsonValue>,
         error: Option<AuditError>,
@@ -174,15 +187,15 @@ impl AuditCollector {
             label: annotation.and_then(|a| a.label.clone()),
             message: annotation.and_then(|a| a.message.clone()),
             check_id: annotation.and_then(|a| a.id.clone()),
-            input: frame.input,
+            input: frame.input.take(),
             output,
             outcome,
             error,
-            operands: frame.operands,
+            operands: frame.operands.take(),
             short_circuited: frame.short_circuited,
             branch: frame.branch,
-            binding: frame.binding,
-            filters: frame.filters,
+            binding: frame.binding.take(),
+            filters: std::mem::take(&mut frame.filters),
             children: self.pending.split_off(frame.start),
         }
     }
@@ -291,7 +304,6 @@ impl Tracer for AuditCollector {
             return;
         };
         if frame.suppressed {
-            frame.discard();
             return;
         }
         let limits = self.options.limits;
@@ -366,9 +378,6 @@ impl Tracer for AuditCollector {
                 }
             }
             parent.below = parent.below.max(frame.below);
-            frame.discard();
-        } else {
-            frame.discard();
         }
     }
 

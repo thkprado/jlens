@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use jlens_schema::{CompletionKind, JsonType, LanguageService, Override, Schema, Shape};
+use jlens_schema::{
+    CompletionKind, JsonType, LanguageService, Override, Schema, SchemaLoader, Shape,
+};
 use serde_json::{Value, json};
 
 fn load(document: Value) -> Schema {
@@ -339,17 +341,19 @@ fn override_paths_take_at_most_1000_steps() {
         );
     }
     // The chain of 1,000 shapes compares, serializes and drops on a small stack (0.40 #9).
-    let copy = schema.clone();
-    std::thread::Builder::new()
-        .stack_size(128 << 10)
-        .spawn(move || {
-            assert!(schema == copy);
-            assert!(serde_json::to_string(&schema).unwrap().contains("deep"));
-            drop((schema, copy));
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    for kib in [128, 256] {
+        let (schema, copy) = (schema.clone(), schema.clone());
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(move || {
+                assert!(schema == copy);
+                assert!(serde_json::to_string(&schema).unwrap().contains("deep"));
+                drop((schema, copy));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[test]
@@ -393,4 +397,172 @@ fn a_schema_as_deep_as_the_reader_allows_loads_within_the_stack() {
             .unwrap()
     });
     assert_eq!(loaded, (true, true, true), "{loaded:?}");
+}
+
+/// A value `levels` deep: arrays, or objects of one field.
+fn nested(levels: usize, object: bool) -> Value {
+    let mut value = Value::from(1);
+    for _ in 0..levels {
+        value = match object {
+            true => [("a".to_owned(), value)].into_iter().collect(),
+            false => Value::Array(vec![value]),
+        };
+    }
+    value
+}
+
+/// An object of one member, moved into it: `json!` would copy the value by recursion.
+fn holding(name: &str, value: Value) -> Value {
+    [(name.to_owned(), value)].into_iter().collect()
+}
+
+/// The keywords whose values a schema keeps as written, each with a value of `levels`.
+fn kept_values(levels: usize, object: bool) -> [(&'static str, Value); 4] {
+    let listed = |value| Value::Array(vec![value]);
+    [
+        ("enum", listed(nested(levels, object))),
+        ("const", nested(levels, object)),
+        ("examples", listed(nested(levels, object))),
+        ("x-acme", nested(levels, object)),
+    ]
+}
+
+/// The levels of the values a schema keeps that a test on a thread of `kib` takes: 64, the most
+/// it keeps. The derived clone of a type that holds one takes 31 KiB of the stack for them in a
+/// release build, and 160 in a debug one.
+fn kept_levels(kib: usize) -> usize {
+    match cfg!(debug_assertions) && kib < 256 {
+        true => 16,
+        false => 64,
+    }
+}
+
+/// The values a schema keeps nest at most 64 levels: a schema or an override with one deeper is
+/// refused, and what is kept clones, compares, serializes and drops on a thread of 128 KiB. An
+/// override whose `title` was 990 levels deep overflowed one of 512 KiB as it was refused, and
+/// a schema with such an `example` one of 128 KiB as it was dropped (0.40 #57).
+#[test]
+fn the_values_a_schema_keeps_are_bounded() {
+    fn run(kept: usize) {
+        for object in [false, true] {
+            for (keyword, value) in kept_values(kept, object) {
+                let field = holding("f", holding(keyword, value));
+                let doc = holding("properties", field);
+                let schema = Schema::from_json_schema(&doc).unwrap();
+                let copy = schema.clone();
+                assert!(copy == schema, "{keyword}");
+                let text = serde_json::to_string(&schema).unwrap();
+                assert!(text.len() > 2 * kept, "{keyword}");
+                let written = schema.to_json_schema();
+                let kept = if keyword == "const" { "enum" } else { keyword };
+                assert!(written["properties"]["f"].get(kept).is_some(), "{keyword}");
+                let fields = LanguageService::new(Some(schema)).fields();
+                assert!(fields.clone() == fields);
+                assert_eq!(fields.last().map(|f| f.path.as_str()), Some("f"));
+                assert!(!serde_json::to_string(&fields).unwrap().is_empty());
+                drop((copy, fields));
+                jlens_core::drop_json(written);
+                jlens_core::drop_json(doc);
+            }
+            for levels in [65, 990] {
+                for (keyword, value) in kept_values(levels, object) {
+                    let doc = holding(keyword, value);
+                    let refused = Schema::from_json_schema(&doc).unwrap_err();
+                    assert!(refused.contains(&format!("`{keyword}`")), "{refused}");
+                    jlens_core::drop_json(doc);
+                }
+            }
+            // An override, given as JSON values to a binding: read, and refused.
+            let read = |keyword: &str, value: Value| {
+                jlens_core::deserialize_json::<Override>(holding(keyword, value))
+            };
+            for (keyword, value) in kept_values(kept, object) {
+                if keyword != "const" {
+                    let given = read(keyword, value).unwrap();
+                    let copy = given.clone();
+                    assert!(copy == given, "{keyword}");
+                    assert!(serde_json::to_string(&copy).unwrap().len() > 2 * kept);
+                }
+            }
+            for keyword in [
+                "title",
+                "description",
+                "type",
+                "enum",
+                "format",
+                "examples",
+                "x-jlens-hidden",
+                "x-jlens-domain",
+                "x-acme",
+                "label",
+                "other",
+            ] {
+                assert!(read(keyword, nested(990, object)).is_err(), "{keyword}");
+                let listed = Value::Array(vec![nested(990, object)]);
+                assert!(read(keyword, listed).is_err(), "{keyword}");
+            }
+            // A literal the caller gives, as deep as it is.
+            let literal = nested(990, object);
+            assert!(jlens_schema::value_literal(&literal, '"').len() > 990);
+            // A document given to the load, which reads what the `$ref` leads to.
+            let schema = json!({"$ref": "https://example.org/b.json#/a"});
+            let mut given = Some(holding("b", literal));
+            let loaded = SchemaLoader::new().load_asking("", &schema, |_, _| Ok(given.take()));
+            assert_eq!(loaded.unwrap().1.unresolved.len(), 1);
+        }
+    }
+    for kib in [128, 256] {
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(move || run(kept_levels(kib)))
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| panic!("failed on a stack of {kib} KiB"));
+    }
+}
+
+/// What an override refuses, by keyword, and what it reads, as when each of its members was read
+/// as a JSON value first (0.40 #57).
+#[test]
+fn an_override_reads_its_members_one_by_one() {
+    let read = |doc: Value| serde_json::from_value::<Override>(doc);
+    let whole = read(json!({
+        "title": "T", "description": null, "type": ["integer", "number", "null"],
+        "enum": [1, 1.5, "a", null, true, {"b": [-2]}], "examples": [], "format": null,
+        "x-jlens-hidden": false, "x-acme": {}
+    }))
+    .unwrap();
+    assert_eq!(whole.title.as_deref(), Some("T"));
+    assert_eq!(whole.description, None);
+    assert_eq!(whole.types, Some(vec![JsonType::Null, JsonType::Number]));
+    let listed = vec![
+        json!(1),
+        json!(1.5),
+        json!("a"),
+        json!(null),
+        json!(true),
+        json!({"b": [-2]}),
+    ];
+    assert_eq!(whole.enumeration, Some(listed));
+    assert_eq!(whole.examples, Some(Vec::new()));
+    assert_eq!(whole.hidden, Some(false));
+    assert_eq!(whole.extensions["x-acme"], json!({}));
+    assert_eq!(read(json!({"type": null})).unwrap().types, None);
+    for doc in [
+        json!({"title": 1}),
+        json!({"type": []}),
+        json!({"type": "text"}),
+        json!({"enum": "a"}),
+        json!({"x-jlens-hidden": "yes"}),
+        json!({"x-jlens-presence": 1}),
+        json!({"unknown": 1}),
+        json!([]),
+        json!(null),
+    ] {
+        assert!(read(doc.clone()).is_err(), "{doc}");
+    }
+    // JSON text tells where, once.
+    let error = serde_json::from_str::<Override>("{\n\"title\": 1}").unwrap_err();
+    assert_eq!((error.line(), error.column()), (2, 10), "{error}");
+    assert_eq!(error.to_string().matches("at line").count(), 1, "{error}");
 }

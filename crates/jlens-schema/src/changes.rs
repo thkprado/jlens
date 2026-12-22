@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::kept;
 use crate::shape::JsonType;
 use crate::uses::{Use, Uses};
 
@@ -180,16 +181,32 @@ impl<T: PartialEq> Change<T> {
 #[serde(deny_unknown_fields)]
 pub struct EnumChange {
     /// The values the old schema listed; `None` when it had no enumeration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "kept::optional_values"
+    )]
     pub old: Option<Vec<JsonValue>>,
     /// The values the new schema lists; `None` when it has no enumeration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "kept::optional_values"
+    )]
     pub new: Option<Vec<JsonValue>>,
     /// The values that only the new schema lists, in its order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "kept::values"
+    )]
     pub added: Vec<JsonValue>,
     /// The values that only the old schema listed, in its order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "kept::values"
+    )]
     pub removed: Vec<JsonValue>,
 }
 
@@ -252,7 +269,7 @@ fn missing(list: &[JsonValue], other: &[JsonValue]) -> Vec<JsonValue> {
     let mut seen = Values::default();
     list.iter()
         .filter(|value| !theirs.contains(value) && seen.insert(value))
-        .cloned()
+        .map(jlens_core::clone_json)
         .collect()
 }
 

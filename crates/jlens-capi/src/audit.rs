@@ -15,12 +15,14 @@
 
 use jlens_core::audit::{self, AuditLevel, AuditNode, AuditOptions, CaptureLimits};
 use jlens_core::{Bindings, drop_json};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::api::{
     DEFAULTS, EXPRESSIONS, NO_BINDINGS, envelope, failure, find_bindings, find_options, invalid,
     reply, unknown,
 };
+use crate::owned::Owned;
 use crate::values::{Decoder, Encoder};
 use crate::{REPLY_VALUES, buffers, host};
 
@@ -139,17 +141,17 @@ fn audited(
 /// Reads audit options from JSON text: a `level` and `limits`, each optional, the limits not
 /// given keeping their defaults.
 fn audit_options(bytes: &[u8]) -> Result<AuditOptions, String> {
-    let Value::Object(given) = serde_json::from_slice(bytes).map_err(|e| e.to_string())? else {
+    let given = Owned::read(bytes).map_err(|e| e.to_string())?;
+    let Value::Object(given) = &given.0 else {
         return Err("audit options must be an object".into());
     };
     let mut options = AuditOptions::default();
     for (key, value) in given {
         match key.as_str() {
             "level" => {
-                options.level =
-                    jlens_core::deserialize_json::<AuditLevel>(value).map_err(|_| {
-                        "the level must be \"off\", \"decisions\" or \"full\"".to_owned()
-                    })?;
+                options.level = AuditLevel::deserialize(value).map_err(|_| {
+                    "the level must be \"off\", \"decisions\" or \"full\"".to_owned()
+                })?;
             }
             "limits" => options.limits = limits(value)?,
             _ => return Err(format!("unknown audit option `{key}`")),
@@ -159,22 +161,22 @@ fn audit_options(bytes: &[u8]) -> Result<AuditOptions, String> {
 }
 
 /// Capture limits from a JSON object, the limits it does not give keeping their defaults.
-fn limits(given: Value) -> Result<CaptureLimits, String> {
-    let given = match given {
-        Value::Object(given) => given,
-        other => {
-            jlens_core::drop_json(other);
-            return Err("the limits must be an object".into());
-        }
+fn limits(given: &Value) -> Result<CaptureLimits, String> {
+    let Value::Object(given) = given else {
+        return Err("the limits must be an object".into());
     };
     let Ok(Value::Object(mut merged)) = serde_json::to_value(CaptureLimits::default()) else {
         return Err("no default limits".into());
     };
     for (key, value) in given {
-        if !merged.contains_key(&key) {
+        let Some(limit) = merged.get_mut(key) else {
             return Err(format!("unknown capture limit `{key}`"));
+        };
+        // Each limit is a number: anything else is refused before it is copied.
+        if !value.is_number() {
+            return Err(format!("invalid limits: `{key}` must be a number"));
         }
-        merged.insert(key, value);
+        *limit = value.clone();
     }
     jlens_core::deserialize_json(Value::Object(merged)).map_err(|e| format!("invalid limits: {e}"))
 }

@@ -6,8 +6,11 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
+use jlens_core::clone_json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+
+use crate::kept::{self, Kept};
 
 /// Maximum number of distinct values tracked as enumeration candidates.
 const MAX_ENUM: usize = 10;
@@ -86,6 +89,12 @@ impl JsonType {
 }
 
 /// The structure of the values found at one place in the documents.
+///
+/// The values it keeps as written ([`Shape::enumeration`], [`Shape::examples`] and
+/// [`Shape::extensions`]) nest at most 64 levels when they come from a JSON Schema, an
+/// [`Override`] or a shape deserialized, which are refused past them. One set in code should
+/// too: a shape copies, compares, serializes and drops its values as `serde_json` does, by
+/// recursion.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shape {
@@ -140,7 +149,12 @@ pub struct Shape {
     pub format: Option<String>,
     /// The allowed values, when known (from an override, a JSON Schema, or inferred from a small
     /// set of repeated values).
-    #[serde(rename = "enum", skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        rename = "enum",
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "kept::optional_values"
+    )]
     pub enumeration: Option<Vec<JsonValue>>,
     /// The enumeration was inferred from samples, not declared by a JSON Schema or an override:
     /// a guess, so a value outside it is not warned about.
@@ -152,7 +166,11 @@ pub struct Shape {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub domain: Option<String>,
     /// A few example values.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        deserialize_with = "kept::values"
+    )]
     pub examples: Vec<JsonValue>,
     /// What the value means.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -184,7 +202,11 @@ pub struct Shape {
     /// The keywords of a JSON Schema whose names begin with `x-` and that jlens does not read
     /// (all but the `x-jlens-*` of [`Schema::to_json_schema`]), as written: an application's
     /// own, such as a stable key for a field. Kept and written back; nothing else reads them.
-    #[serde(skip_serializing_if = "IndexMap::is_empty", default)]
+    #[serde(
+        skip_serializing_if = "IndexMap::is_empty",
+        default,
+        deserialize_with = "kept::keywords"
+    )]
     pub extensions: IndexMap<String, JsonValue>,
 
     // Inference state.
@@ -285,16 +307,16 @@ impl Clone for Shape {
             min_items_inferred: self.min_items_inferred,
             max_items: self.max_items,
             format: self.format.clone(),
-            enumeration: self.enumeration.clone(),
+            enumeration: self.enumeration.as_deref().map(kept::value_copies),
             enumeration_inferred: self.enumeration_inferred,
             domain: self.domain.clone(),
-            examples: self.examples.clone(),
+            examples: kept::value_copies(&self.examples),
             description: self.description.clone(),
             label: self.label.clone(),
             hidden: self.hidden,
             references: self.references.clone(),
             other_fields: self.other_fields.clone(),
-            extensions: self.extensions.clone(),
+            extensions: kept::keyword_copies(&self.extensions),
             count: self.count,
             objects: self.objects,
             strings: self.strings,
@@ -1098,7 +1120,9 @@ pub struct MissingPath {
 /// and `x-jlens-domain`, and an application's own `x-` keywords outside `x-jlens-`
 /// ([`Override::extensions`]). Any other key is refused: the names of before 0.40 (`label`,
 /// `hidden`, `domain`) with an error that names the keyword that replaced them, and the other
-/// `x-jlens-` keywords, which are jlens's (the marks inference writes among them).
+/// `x-jlens-` keywords, which are jlens's (the marks inference writes among them). A value of
+/// `enum` or `examples`, or of a keyword of its own, that nests more than 64 levels is refused
+/// too.
 ///
 /// ```
 /// use jlens_schema::Override;
@@ -1157,50 +1181,67 @@ const OVERRIDE_KEYS: &[&str] = &[
 
 impl<'de> Deserialize<'de> for Override {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Members)
+    }
+}
+
+/// Reads the members of an [`Override`], each as what its key gives: none is read as a JSON
+/// value first, which nests as deep as it is given (a `title` of 990 levels overflowed a
+/// thread of 512 KiB as it was refused, 0.40 #57).
+struct Members;
+
+impl<'de> serde::de::Visitor<'de> for Members {
+    type Value = Override;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object of an override's keywords")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Override, A::Error> {
         use serde::de::Error;
-        fn read<T: serde::de::DeserializeOwned, E: Error>(
+        fn read<'de, T: Deserialize<'de>, A: serde::de::MapAccess<'de>>(
             key: &str,
-            value: JsonValue,
-        ) -> Result<T, E> {
-            serde_json::from_value(value).map_err(|e| E::custom(format_args!("`{key}`: {e}")))
+            map: &mut A,
+        ) -> Result<T, A::Error> {
+            map.next_value()
+                .map_err(|e| A::Error::custom(format_args!("`{key}`: {e}")))
         }
-        let members = serde_json::Map::<String, JsonValue>::deserialize(deserializer)?;
+        let values = |kept: Option<Vec<Kept>>| -> Option<Vec<JsonValue>> {
+            kept.map(|values| values.into_iter().map(|kept| kept.0).collect())
+        };
         let mut o = Override::default();
-        for (key, value) in members {
+        while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
-                "title" => o.title = read(&key, value)?,
-                "description" => o.description = read(&key, value)?,
-                "enum" => o.enumeration = read(&key, value)?,
-                "format" => o.format = read(&key, value)?,
-                "examples" => o.examples = read(&key, value)?,
-                "x-jlens-hidden" => o.hidden = read(&key, value)?,
-                "x-jlens-domain" => o.domain = read(&key, value)?,
-                "type" if value.is_null() => o.types = None,
-                "type" => {
-                    o.types = one_or_more_types(value)
-                        .map_err(|e| D::Error::custom(format_args!("`type`: {e}")))?;
-                }
+                "title" => o.title = read(&key, &mut map)?,
+                "description" => o.description = read(&key, &mut map)?,
+                "enum" => o.enumeration = values(read(&key, &mut map)?),
+                "format" => o.format = read(&key, &mut map)?,
+                "examples" => o.examples = values(read(&key, &mut map)?),
+                "x-jlens-hidden" => o.hidden = read(&key, &mut map)?,
+                "x-jlens-domain" => o.domain = read(&key, &mut map)?,
+                "type" => o.types = read::<Option<Types>, _>(&key, &mut map)?.map(|types| types.0),
                 "label" | "hidden" | "domain" => {
                     let new = match key.as_str() {
                         "label" => "title",
                         "hidden" => "x-jlens-hidden",
                         _ => "x-jlens-domain",
                     };
-                    return Err(D::Error::custom(format_args!(
+                    return Err(A::Error::custom(format_args!(
                         "unknown key `{key}`: since 0.40 an override writes it `{new}`, \
                          as JSON Schema does"
                     )));
                 }
                 _ if key.starts_with("x-jlens-") => {
-                    return Err(D::Error::custom(format_args!(
+                    return Err(A::Error::custom(format_args!(
                         "unknown key `{key}`: an override takes no `x-jlens-` keyword but \
                          `x-jlens-hidden` and `x-jlens-domain`"
                     )));
                 }
                 _ if key.starts_with("x-") => {
-                    o.extensions.insert(key, value);
+                    let kept: Kept = read(&key, &mut map)?;
+                    o.extensions.insert(key, kept.0);
                 }
-                _ => return Err(D::Error::unknown_field(&key, OVERRIDE_KEYS)),
+                _ => return Err(A::Error::unknown_field(&key, OVERRIDE_KEYS)),
             }
         }
         Ok(o)
@@ -1217,13 +1258,13 @@ impl Override {
             shape.label = Some(t.clone());
         }
         for (keyword, value) in &self.extensions {
-            shape.extensions.insert(keyword.clone(), value.clone());
+            shape.extensions.insert(keyword.clone(), clone_json(value));
         }
         if let Some(h) = self.hidden {
             shape.hidden = h;
         }
         if let Some(e) = &self.enumeration {
-            shape.enumeration = Some(e.clone());
+            shape.enumeration = Some(kept::value_copies(e));
             shape.enumeration_inferred = false;
         }
         if let Some(d) = &self.domain {
@@ -1236,7 +1277,7 @@ impl Override {
             shape.types = kept_types(types);
         }
         if let Some(examples) = &self.examples {
-            shape.examples = examples.clone();
+            shape.examples = kept::value_copies(examples);
         }
     }
 }
@@ -1251,36 +1292,37 @@ fn kept_types(types: &[JsonType]) -> Vec<JsonType> {
     std::mem::take(&mut shape.types)
 }
 
-/// Reads `type` as JSON Schema writes it, `"integer"` or `["string", "null"]`, and keeps
-/// it as a shape does ([`kept_types`]). An empty list is refused, as in JSON Schema.
-fn one_or_more_types<'de, D>(deserializer: D) -> Result<Option<Vec<JsonType>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct Types;
-    impl<'de> serde::de::Visitor<'de> for Types {
-        type Value = Vec<JsonType>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a type name or a non-empty list of type names")
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            JsonType::deserialize(serde::de::value::StrDeserializer::new(v)).map(|t| vec![t])
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut types = Vec::new();
-            while let Some(t) = seq.next_element()? {
-                types.push(t);
+/// `type` as JSON Schema writes it, `"integer"` or `["string", "null"]`, kept as a shape keeps
+/// it ([`kept_types`]). An empty list is refused, as in JSON Schema.
+struct Types(Vec<JsonType>);
+
+impl<'de> Deserialize<'de> for Types {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OneOrMore;
+        impl<'de> serde::de::Visitor<'de> for OneOrMore {
+            type Value = Vec<JsonType>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a type name or a non-empty list of type names")
             }
-            if types.is_empty() {
-                return Err(serde::de::Error::invalid_length(0, &self));
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                JsonType::deserialize(serde::de::value::StrDeserializer::new(v)).map(|t| vec![t])
             }
-            Ok(kept_types(&types))
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut types = Vec::new();
+                while let Some(t) = seq.next_element()? {
+                    types.push(t);
+                }
+                if types.is_empty() {
+                    return Err(serde::de::Error::invalid_length(0, &self));
+                }
+                Ok(kept_types(&types))
+            }
         }
+        deserializer.deserialize_any(OneOrMore).map(Types)
     }
-    deserializer.deserialize_any(Types).map(Some)
 }
 
 /// Writes `type` as [`Schema::to_json_schema`] does: one name alone, several as a list.

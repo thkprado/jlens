@@ -88,8 +88,11 @@ pub fn value_literal(value: JsValue, quote: Option<JsValue>) -> Result<String, J
         Some("'") => '\'',
         Some(_) => return Err(type_error("quote must be \" or '")),
     };
-    let value = from_js(&value, "value")?.ok_or_else(|| type_error("value has no JSON form"))?;
-    Ok(jlens_schema::value_literal(&value, quote))
+    let value = Owned(from_js(&value, "value")?);
+    match &value.0 {
+        Some(value) => Ok(jlens_schema::value_literal(value, quote)),
+        None => Err(type_error("value has no JSON form")),
+    }
 }
 
 /// The built-in functions: name, signature, parameters, category and summary.
@@ -99,31 +102,53 @@ pub fn functions() -> Result<JsValue, JsValue> {
 }
 
 /// Where the `$ref`s of a schema lead, as the application gives it: nothing is fetched.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default)]
 struct Sources {
     /// The URI of the schema itself, which its `$ref`s are resolved against where no `$id`
     /// says otherwise.
-    #[serde(default)]
     uri: Option<String>,
     /// The other documents, by URI.
-    #[serde(default)]
     documents: Option<serde_json::Map<String, Value>>,
 }
 
+// Each document nests up to 1,000 levels (0.40 #57).
+impl Drop for Sources {
+    fn drop(&mut self) {
+        let documents = self.documents.take().into_iter().flatten();
+        documents.for_each(|(_, document)| drop_json(document));
+    }
+}
+
 impl Sources {
-    /// The sources in `sources`, as JSON: none in `null`, or in none at all.
+    /// The sources in `sources`, as JSON: none in `null`, or in none at all. Its members are
+    /// moved out of it, not deserialized: that would copy each document by recursion.
     fn read(sources: Option<Value>) -> Result<Sources, JsValue> {
-        match sources {
-            None | Some(Value::Null) => Ok(Sources::default()),
-            // A derived `Deserialize` would take an array for its fields in order.
-            Some(sources @ Value::Object(_)) => jlens_core::deserialize_json(sources)
-                .map_err(|e| type_error(&format!("invalid sources: {e}"))),
-            Some(other) => {
-                drop_json(other);
-                Err(type_error("sources must be an object"))
+        let mut given = Owned(sources);
+        let mut sources = Sources::default();
+        let members = match &mut given.0 {
+            None | Some(Value::Null) => return Ok(sources),
+            Some(Value::Object(members)) => members,
+            Some(_) => return Err(type_error("sources must be an object")),
+        };
+        for (name, member) in members {
+            match (name.as_str(), member) {
+                ("uri" | "documents", Value::Null) => {}
+                ("uri", Value::String(uri)) => sources.uri = Some(std::mem::take(uri)),
+                ("uri", _) => return Err(type_error("invalid sources: uri must be a string")),
+                ("documents", Value::Object(documents)) => {
+                    sources.documents = Some(std::mem::take(documents));
+                }
+                ("documents", _) => {
+                    return Err(type_error("invalid sources: documents must be an object"));
+                }
+                _ => {
+                    return Err(type_error(&format!(
+                        "invalid sources: unknown member `{name}`, expected `uri` or `documents`"
+                    )));
+                }
             }
         }
+        Ok(sources)
     }
 
     /// Reads `doc` with these documents; `located` says whether it is the schema that `uri`
@@ -164,20 +189,22 @@ const OPTIONS_FORM: &str = "{schema, variables, functions, sources, resultType, 
 /// The options of a `LanguageService`, as JSON: an object with members of `OPTIONS` only, empty
 /// for no options or `null`. A JSON Schema given in their place, as the constructor took it
 /// before 0.35, is an object too: its keywords are refused here, as any other name is.
-fn read_options(options: &JsValue) -> Result<serde_json::Map<String, Value>, JsValue> {
-    let options = match from_js(options, "options")? {
-        None | Some(Value::Null) => return Ok(serde_json::Map::new()),
-        Some(Value::Object(options)) => options,
-        Some(other) => {
-            drop_json(other);
+///
+/// The options are dropped without recursion on every way out, the constructor's too: a schema
+/// among them nests up to 1,000 levels (0.40 #57).
+fn read_options(options: &JsValue) -> Result<Owned, JsValue> {
+    let options = Owned(from_js(options, "options")?);
+    let unknown = match &options.0 {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(options)) => {
+            (options.keys()).find(|name| !OPTIONS.contains(&name.as_str()))
+        }
+        Some(_) => {
             return Err(type_error(&format!(
                 "LanguageService takes one object, {OPTIONS_FORM}"
             )));
         }
     };
-    let unknown = options
-        .keys()
-        .find(|name| !OPTIONS.contains(&name.as_str()));
     match unknown {
         Some(name) => Err(type_error(&format!(
             "LanguageService has no option `{name}`: it takes one object, {OPTIONS_FORM}, \
@@ -198,8 +225,9 @@ pub fn schema_report(schema: JsValue, sources: Option<JsValue>) -> Result<JsValu
         Some(sources) => Sources::read(from_js(sources, "sources")?)?,
         None => Sources::default(),
     };
-    let doc = from_js(&schema, "schema")?.ok_or_else(|| type_error("schema has no JSON form"))?;
-    let (_, report) = sources.load(&doc, true, "schema")?;
+    let doc = Owned(from_js(&schema, "schema")?);
+    let doc = (doc.0.as_ref()).ok_or_else(|| type_error("schema has no JSON form"))?;
+    let (_, report) = sources.load(doc, true, "schema")?;
     ser_to_js(&report)
 }
 
@@ -231,36 +259,36 @@ impl LanguageService {
             )));
         }
         let mut options = read_options(&options)?;
-        let sources = Sources::read(options.remove("sources"))?;
-        let schema = match options.remove("schema") {
-            None | Some(Value::Null) => None,
-            Some(doc) => Some(sources.load(&doc, true, "schema")?.0),
+        let sources = (options.0.as_mut()).and_then(|options| options.get_mut("sources"));
+        let sources = Sources::read(sources.map(Value::take))?;
+        // An option given as `null` is as one not given.
+        let given = |name| options.0.as_ref()?.get(name).filter(|v| !v.is_null());
+        let schema = match given("schema") {
+            None => None,
+            Some(doc) => Some(sources.load(doc, true, "schema")?.0),
         };
         let mut inner = jlens_schema::LanguageService::new(schema);
-        match options.remove("variables") {
-            None | Some(Value::Null) => {}
+        match given("variables") {
+            None => {}
             Some(Value::Object(map)) => {
                 for (name, doc) in map {
-                    let name = name.strip_prefix('$').unwrap_or(&name).to_owned();
+                    let name = name.strip_prefix('$').unwrap_or(name).to_owned();
                     inner = match doc {
                         Value::Null => inner.with_variable(name, None),
                         doc => {
                             let what = format!("variable ${name}");
-                            let schema = sources.load(&doc, false, &what)?.0;
+                            let schema = sources.load(doc, false, &what)?.0;
                             inner.with_variable_schema(name, schema)
                         }
                     };
                 }
             }
-            Some(other) => {
-                drop_json(other);
-                return Err(type_error("variables must be an object"));
-            }
+            Some(_) => return Err(type_error("variables must be an object")),
         }
-        match options.remove("functions") {
-            None | Some(Value::Null) => {}
+        match given("functions") {
+            None => {}
             Some(list @ Value::Array(_)) => {
-                let list: Vec<FunctionDecl> = jlens_core::deserialize_json(list)
+                let list = Vec::<FunctionDecl>::deserialize(list)
                     .map_err(|e| type_error(&format!("invalid function declaration: {e}")))?;
                 for mut decl in list {
                     if decl.name.starts_with('$') {
@@ -269,26 +297,17 @@ impl LanguageService {
                     inner = inner.with_function(decl);
                 }
             }
-            Some(other) => {
-                drop_json(other);
-                return Err(type_error("functions must be an array"));
-            }
+            Some(_) => return Err(type_error("functions must be an array")),
         }
-        match options.remove("resultType") {
-            None | Some(Value::Null) => {}
-            Some(types) => {
-                let types = JsonType::one_or_more(&types)
-                    .map_err(|e| type_error(&format!("resultType {e}")))?;
-                inner = inner.with_result_type(types);
-            }
+        if let Some(types) = given("resultType") {
+            let types =
+                JsonType::one_or_more(types).map_err(|e| type_error(&format!("resultType {e}")))?;
+            inner = inner.with_result_type(types);
         }
-        match options.remove("contextPath") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(path)) => inner = inner.with_context_path(&path),
-            Some(other) => {
-                drop_json(other);
-                return Err(type_error("contextPath must be a string"));
-            }
+        match given("contextPath") {
+            None => {}
+            Some(Value::String(path)) => inner = inner.with_context_path(path),
+            Some(_) => return Err(type_error("contextPath must be a string")),
         }
         Ok(LanguageService { inner })
     }
@@ -446,8 +465,8 @@ impl LanguageService {
 pub fn uses_changes(old: JsValue, new: JsValue) -> Result<JsValue, JsValue> {
     crate::convert::install_hooks();
     let read = |value: &JsValue, what: &str| {
-        let json = from_js(value, what)?.unwrap_or_default();
-        jlens_schema::Uses::from_json(&json)
+        let json = Owned(from_js(value, what)?);
+        jlens_schema::Uses::from_json(json.0.as_ref().unwrap_or(&Value::Null))
             .map_err(|e| type_error(&format!("invalid {what}: {e}")))
     };
     ser_to_js(&read(&old, "old")?.changes(&read(&new, "new")?))

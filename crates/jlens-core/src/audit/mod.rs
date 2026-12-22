@@ -42,6 +42,7 @@ use serde_json::Value as JsonValue;
 
 use crate::ast::{Node, NodeId, Span};
 use crate::error::Error;
+use crate::json::clone_json;
 use crate::value::{Inspect, MAX_NESTING, Value, nest};
 
 /// Receives evaluation events. Every method has an empty default implementation.
@@ -275,7 +276,7 @@ pub struct AuditTree {
 }
 
 /// The header of an [`AuditTree`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditHeader {
     /// `jlens-core` and its version.
@@ -304,6 +305,35 @@ pub struct AuditHeader {
     /// The error, if the evaluation failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<AuditError>,
+}
+
+// The result nests up to 1,000 levels, which `serde_json` clones by recursion (0.40 #57). Its
+// drop is the compiler's, as an [`AuditNode`]'s: [`drop_tree`] avoids it.
+impl Clone for AuditHeader {
+    fn clone(&self) -> Self {
+        let AuditHeader {
+            engine,
+            expression_hash,
+            input_hash,
+            timestamp,
+            duration_ms,
+            steps,
+            level,
+            result,
+            error,
+        } = self;
+        AuditHeader {
+            engine: engine.clone(),
+            expression_hash: expression_hash.clone(),
+            input_hash: input_hash.clone(),
+            timestamp: timestamp.clone(),
+            duration_ms: *duration_ms,
+            steps: *steps,
+            level: *level,
+            result: result.as_ref().map(clone_json),
+            error: error.clone(),
+        }
+    }
 }
 
 /// An error recorded in an audit.
@@ -411,7 +441,8 @@ pub struct AuditNode {
 
 // The clone of a node follows the nodes it holds by recursion, [`MAX_TREE_DEPTH`] levels deep:
 // deeper than a small thread's stack holds (a thread of 128 KiB overflowed, 0.40 #9). Each node
-// clones its children on a stack `grow` makes room on. Its drop is the compiler's, which
+// clones its children on a stack `grow` makes room on, and the values it captured as
+// `clone_json` does. Its drop is the compiler's, which
 // [`drop_tree`] avoids, so that a node's fields can still be moved out of it.
 impl Clone for AuditNode {
     fn clone(&self) -> Self {
@@ -444,11 +475,12 @@ impl Clone for AuditNode {
             label: label.clone(),
             message: message.clone(),
             check_id: check_id.clone(),
-            input: input.clone(),
-            output: output.clone(),
+            input: input.as_ref().map(clone_json),
+            output: output.as_ref().map(clone_json),
             outcome: *outcome,
             error: error.clone(),
-            operands: operands.clone(),
+            operands: (operands.as_ref())
+                .map(|[lhs, rhs]| [lhs, rhs].map(|value| value.as_ref().map(clone_json))),
             short_circuited: *short_circuited,
             branch: *branch,
             binding: binding.clone(),
@@ -471,7 +503,7 @@ impl AuditNode {
 }
 
 /// Statistics of a predicate filter (`items[price > 10]`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterAudit {
     /// The predicate node.
@@ -498,6 +530,30 @@ pub struct FilterAudit {
     pub rejected: Vec<JsonValue>,
 }
 
+// Its sample is as deep as [`CaptureLimits::max_depth`] lets it be (see [`AuditHeader`]'s).
+impl Clone for FilterAudit {
+    fn clone(&self) -> Self {
+        let FilterAudit {
+            node,
+            source,
+            label,
+            check_id,
+            tested,
+            passed,
+            rejected,
+        } = self;
+        FilterAudit {
+            node: *node,
+            source: source.clone(),
+            label: label.clone(),
+            check_id: check_id.clone(),
+            tested: *tested,
+            passed: *passed,
+            rejected: rejected.iter().map(clone_json).collect(),
+        }
+    }
+}
+
 /// Drops an audit tree without recursion: its nodes nest up to [`MAX_TREE_DEPTH`] levels, and
 /// the values they capture up to [`CaptureLimits::max_depth`] levels below each, as the result
 /// does up to 1,000; dropped by `serde_json` and the compiler's drop glue, a level at a time
@@ -507,7 +563,11 @@ pub fn drop_tree(tree: AuditTree) {
     if let Some(result) = tree.header.result {
         crate::drop_json(result);
     }
-    let mut pending: Vec<AuditNode> = tree.root.into_iter().collect();
+    drop_nodes(tree.root.into_iter().collect());
+}
+
+/// Drops nodes, and the nodes and values they hold, without recursion.
+fn drop_nodes(mut pending: Vec<AuditNode>) {
     while let Some(mut node) = pending.pop() {
         pending.append(&mut node.children);
         let operands = node.operands.into_iter().flatten().flatten();
@@ -532,15 +592,10 @@ mod deep {
     use super::AuditNode;
     use crate::json::Deep as Json;
 
-    /// A captured value as compact JSON text, as its `Display` writes it.
-    pub(super) fn text(value: &JsonValue) -> String {
-        serde_json::to_string(&Json(value, 0)).unwrap_or_default()
-    }
-
     /// A captured value as compact JSON text, then dropped (see [`crate::drop_json`]).
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     pub(super) fn into_text(value: JsonValue) -> String {
-        let text = text(&value);
+        let text = crate::json::json_text(&value);
         crate::drop_json(value);
         text
     }

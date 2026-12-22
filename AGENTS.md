@@ -71,16 +71,22 @@ cargo xtask java                                  # after touching jlens-java, j
     function of it guards (calling `grow`, `exhausted` or `above`, or a helper such as
     `value::nest`), unless `xtask/stack-check.txt` lists it with why it is bounded or false. It
     also fails on the drop of a type that holds itself and on its derived `Clone`, `PartialEq`,
-    `Hash` or `Serialize`, when no manual impl guards them; in the crates built for wasm32, on a
-    cycle only `grow` guards (it does nothing there: `exhausted` or `above` stops it); and in
-    the bindings, on a `serde_json::Value` cloned, `drop`ped or made by `to_value` without
-    `drop_json`, on `serde_json::from_value` (use `jlens_core::deserialize_json`), and on one it owns
-    that a `match` arm leaves unbound (`Some(_)`) or a `let … else` refuses with no `drop_json`. It
+    `Hash`, `Serialize` or `Deserialize`, when no manual impl guards them; in the crates built for
+    wasm32, on a cycle only `grow` guards (it does nothing there: `exhausted` or `above` stops it);
+    and in the libraries (not the CLI and the language server), on a `serde_json::Value`, which may
+    be 1,000 levels deep, cloned, compared, `drop`ped, written as text, made by `json!` or
+    `to_value`, or read by `from_value`, by a function or by a derived impl: use
+    `jlens_core::{clone_json, drop_json, format_json, deserialize_json}`, or list it with what bounds
+    the value; and on one a function owns that a `match` arm leaves unbound (`Some(_)`) or a
+    `let … else` refuses with no `drop_json`. The values a schema keeps are read by
+    `jlens-schema`'s `kept` module alone, which refuses more than 64 levels. It
     matches calls and types by name and by the types it can tell, so it does not see calls
     through closures or function pointers held in values, trait objects it cannot type, macros
     whose arguments are not expressions, a standard-library method name (`len`, `clone`) on a
     value of unknown type, a derived `Debug`, a `serde_json::Value` dropped where it goes out of
-    scope, or test code: review those.
+    scope (`?` included), or test code: review those, and run what takes a deep value on threads of
+    128 and 256 KiB (`on_small_stacks` in `jlens-core`'s `robustness.rs`): on the first the
+    evaluation moves to a stack of its own, on the second it stays on the thread's.
   - The parser caps nesting at 1,000 levels.
   - New features need cases in the property tests (`crates/*/tests/robustness.rs`). Run them
     longer with `PROPTEST_CASES=100000`.

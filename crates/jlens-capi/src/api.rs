@@ -17,6 +17,7 @@ use crate::documents::{self, DOCUMENTS, Named, NotNamed};
 use crate::handles::{Cache, Found, Table};
 use crate::host::{self, BINDINGS, Bound};
 use crate::options::{self, OPTIONS};
+use crate::owned::Owned;
 use crate::source::{self, Host, Reader};
 use crate::values::Encoder;
 use crate::{REPLY_ERROR, REPLY_HANDLE, REPLY_JSON, REPLY_UNDEFINED, REPLY_VALUES, buffers};
@@ -135,15 +136,15 @@ fn reads_text(expression: u64, bindings: u64) -> Result<Vec<u8>, Vec<u8>> {
         .get(expression)
         .ok_or_else(|| unknown("expression", expression))?;
     let reads = match bindings {
-        0 => serde_json::to_value(&compiled.reads),
+        0 => Owned::of(&compiled.reads),
         bindings => {
             let bound = BINDINGS
                 .get(bindings)
                 .ok_or_else(|| unknown("bindings", bindings))?;
-            serde_json::to_value(compiled.expression.reads_with(&bound.bindings))
+            Owned::of(&compiled.expression.reads_with(&bound.bindings))
         }
     };
-    Ok(json_reply(&reads.unwrap_or_default()))
+    Ok(json_reply(&reads.0))
 }
 
 /// Replies with the built-in functions expression `expression` names, as
@@ -177,9 +178,7 @@ fn union_text(reads: u64) -> Result<Vec<u8>, Vec<u8>> {
     let union = all
         .iter()
         .fold(Reads::default(), |union, reads| union.union(reads));
-    Ok(json_reply(
-        &serde_json::to_value(&union).unwrap_or_default(),
-    ))
+    Ok(json_reply(&Owned::of(&union).0))
 }
 
 /// Replies with the union of the reads in buffer `reads`, a JSON array of `Read`s (`true` or an
@@ -199,9 +198,7 @@ fn union_read_text(reads: u64) -> Result<Vec<u8>, Vec<u8>> {
         .fold(Read::Fields(Default::default()), |union, read| {
             union.union(read)
         });
-    Ok(json_reply(
-        &serde_json::to_value(&union).unwrap_or_default(),
-    ))
+    Ok(json_reply(&Owned::of(&union).0))
 }
 
 /// Makes options from the JSON text in buffer `options`, which stays the caller's, and replies

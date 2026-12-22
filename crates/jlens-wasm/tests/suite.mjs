@@ -484,6 +484,31 @@ export const cases = [
     const call = (f, v) => [f(v)];
     equal(new j.Expression("$count($call(function($v) { $v }, $x))").evaluate(null, { x: deepInput, call }), 1,
       "a callback");
+    // Refused where another value is expected, and written in a message: each was dropped, copied
+    // or written by recursion (0.40 #57). A schema keeps values of 64 levels at most.
+    const refused = (call, name) => throws(call, (e) => ok(e instanceof TypeError, `${name}: ${e}`));
+    for (const option of ["level", "limits"]) {
+      refused(() => new j.Expression("$").evaluateWithAudit(1, null, { [option]: deepInput }), option);
+      refused(() => new j.Expression("$").evaluateWithAudit(1, null, { limits: { maxItems: deepInput } }), option);
+    }
+    ok(new j.LanguageService({ schema: { default: deepInput }, variables: { x: { default: deepInput } } }), "kept out");
+    for (const option of ["functions", "resultType", "contextPath", "other"]) {
+      refused(() => new j.LanguageService({ schema: { default: deepInput }, [option]: deepInput }), option);
+    }
+    for (const sources of [deepInput, { uri: deepInput }, { documents: { a: deepInput }, other: deepInput }]) {
+      refused(() => j.schemaReport({}, sources), "sources");
+    }
+    equal(j.schemaReport({}, { documents: { a: { default: deepInput } } }), {}, "a deep document");
+    for (const keyword of ["const", "x-acme"]) {
+      refused(() => j.schemaReport({ [keyword]: deepInput }), keyword);
+      refused(() => j.inferSchema([1], { a: { [keyword === "const" ? "title" : keyword]: deepInput } }), keyword);
+    }
+    refused(() => j.usesChanges({}, { input: { a: { enum: [deepInput] } } }), "uses");
+    equal(j.valueLiteral(deepInput).length, 990 * 6 + 1, "a deep literal");
+    throws(() => new j.Expression(`(${build}; -$build(990, 1))`).evaluate(), (e) => {
+      equal(e.code, "D1002");
+      ok(e.message.length > 990 * 6, "a deep message");
+    });
     // Closures and partial applications chained by a tail-recursive function are dropped
     // without recursion, and an audit tree nests at most 250 levels (0.38 #14): 10,000 closures
     // overflowed the stack.

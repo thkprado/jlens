@@ -9,10 +9,11 @@ use std::collections::{BTreeMap, HashSet};
 
 use indexmap::IndexMap;
 use jlens_core::reads::{Read, Reads};
-use jlens_core::{Bindings, Expression, HostFunction};
+use jlens_core::{Bindings, Expression, HostFunction, clone_json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::kept;
 use crate::service::{LanguageService, field_insert};
 use crate::shape::{Definitions, JsonType, Schema, Sh, Shape, members, members_of, summary};
 
@@ -98,7 +99,12 @@ pub struct Use {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<JsonType>,
     /// The values the schema lists for it.
-    #[serde(rename = "enum", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "enum",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "kept::optional_values"
+    )]
     pub enumeration: Option<Vec<JsonValue>>,
     /// The enumeration is closed: declared, not inferred from samples, and with no open
     /// domain, so that a value outside it is warned about (`W0206`).
@@ -138,7 +144,7 @@ impl Use {
                 let values = enumeration.get_or_insert_with(Vec::new);
                 for value in listed {
                     if shapes.len() == 1 || !values.contains(value) {
-                        values.push(value.clone());
+                        values.push(clone_json(value));
                     }
                 }
             }
@@ -478,7 +484,12 @@ pub struct ListedField {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// The values the schema lists for it.
-    #[serde(rename = "enum", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "enum",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "kept::optional_values"
+    )]
     pub enumeration: Option<Vec<JsonValue>>,
     /// The enumeration is closed, as [`Use::closed`] tells.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -491,7 +502,11 @@ pub struct ListedField {
     pub format: Option<String>,
     /// Its own `x-` keywords, as written ([`Shape::extensions`]): those of its place first,
     /// then those of the definitions it refers to.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "IndexMap::is_empty",
+        deserialize_with = "kept::keywords"
+    )]
     pub extensions: IndexMap<String, JsonValue>,
 }
 
@@ -522,7 +537,7 @@ impl ListedField {
                 field
                     .extensions
                     .entry(keyword.clone())
-                    .or_insert_with(|| value.clone());
+                    .or_insert_with(|| clone_json(value));
             }
         }
         field.type_summary = match shapes {

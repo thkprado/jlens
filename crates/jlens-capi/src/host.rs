@@ -54,6 +54,7 @@ use serde_json::Value;
 
 use crate::api::{envelope, failure, handle_reply, invalid, reply, unknown};
 use crate::handles::Table;
+use crate::owned::Owned;
 use crate::values::{Decoder, Encoder, FUNCTION, OBJECT, UNDEFINED, drop_arguments};
 use crate::{REPLY_ERROR, REPLY_UNDEFINED, REPLY_VALUES, buffers};
 
@@ -340,9 +341,9 @@ fn read_reply(reply: Option<&[u8]>, name: &str) -> jlens_core::Result<Option<Val
         Some((&REPLY_UNDEFINED, [])) => Ok(None),
         Some((&REPLY_VALUES, values)) => Decoder::new(values).last_value().map(Some),
         Some((&REPLY_ERROR, envelope)) => {
-            let envelope: Value = serde_json::from_slice(envelope)
+            let envelope = Owned::read(envelope)
                 .map_err(|e| invalid(&format!("failed with an error not in its form: {e}")))?;
-            Err(host_error(&envelope))
+            Err(host_error(&envelope.0))
         }
         _ => Err(invalid("gave a reply not in its form")),
     }

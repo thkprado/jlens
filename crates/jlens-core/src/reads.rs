@@ -146,7 +146,8 @@ impl Read {
             (Read::Fields(_), JsonValue::Array(items)) => {
                 JsonValue::Array(items.iter().map(|item| self.cut(item)).collect())
             }
-            (_, value) => value.clone(),
+            // As deep as the value given.
+            (_, value) => crate::json::clone_json(value),
         })
     }
 }

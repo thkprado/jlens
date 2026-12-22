@@ -3598,7 +3598,8 @@ fn values_held_twice_drop_within_the_stack() {
 
 /// An error that carries a value 990 levels deep is cloned, compared and dropped, and the
 /// values an audit captures that deep but does not keep are dropped and written, on a thread of
-/// 128 KiB (0.39 #39): `serde_json` does each by recursion, a few frames per level.
+/// 128 KiB (0.39 #39): `serde_json` does each by recursion, a few frames per level. The log
+/// overflowed 512 KiB in a debug build under macOS and Linux (0.40 #57).
 #[test]
 fn deep_details_drop_on_a_small_stack() {
     use jlens_core::audit::{AuditLevel, CaptureLimits, JsonlTracer, drop_tree, explain};
@@ -3684,12 +3685,164 @@ fn deep_details_drop_on_a_small_stack() {
         jlens_core::drop_json(result.unwrap());
         jlens_core::drop_json(input_array);
     };
-    std::thread::Builder::new()
-        .stack_size(128 << 10)
-        .spawn(run)
-        .unwrap()
-        .join()
-        .unwrap();
+    on_small_stacks(run);
+}
+
+/// Runs `run` on threads of 128 and 256 KiB. On the first, `grow` moves an evaluation to a
+/// segment of its own, of megabytes, which hides a recursion of the tracers and of the drops
+/// inside it; on the second it stays on the thread's stack (0.40 #57).
+fn on_small_stacks(run: impl Fn() + Clone + Send + 'static) {
+    for kib in [128, 256] {
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(run.clone())
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| panic!("failed on a stack of {kib} KiB"));
+    }
+}
+
+/// A value `levels` deep: arrays, or objects of one field. `json!([value])` would copy `value`
+/// by serializing it, by recursion.
+fn nested(levels: usize, object: bool) -> serde_json::Value {
+    let mut value = json!(1);
+    for _ in 0..levels {
+        value = match object {
+            true => [("a".to_owned(), value)].into_iter().collect(),
+            false => serde_json::Value::Array(vec![value]),
+        };
+    }
+    value
+}
+
+/// A log of an evaluation keeps the values as deep as the limits say, whether it writes them or
+/// its writer failed: `json!` copied the outcome of each node by recursion (0.40 #57).
+#[test]
+fn deep_values_are_logged_on_a_small_stack() {
+    use jlens_core::audit::{CaptureLimits, JsonlTracer};
+    fn run() {
+        let limits = CaptureLimits {
+            max_depth: 1_000,
+            ..CaptureLimits::default()
+        };
+        for object in [false, true] {
+            let input = nested(990, object);
+            let mut log = JsonlTracer::new(Vec::new(), limits);
+            let result = Expression::compile("($v := $; $v)")
+                .unwrap()
+                .evaluate_traced(Some(&input), &Bindings::new(), &Options::new(), &mut log)
+                .unwrap();
+            result.into_iter().for_each(jlens_core::drop_json);
+            jlens_core::drop_json(input);
+            let log = String::from_utf8(log.into_inner()).unwrap();
+            let last = log.lines().last().unwrap();
+            let opening = if object { r#"{"a":"# } else { "[" };
+            assert!(last.starts_with(r#"{"event":"end","outcome":{"value":"#));
+            assert!(last.matches(opening).count() >= 990, "{object}");
+        }
+    }
+    on_small_stacks(run);
+}
+
+/// An error whose message, or whose token, writes a detail 990 levels deep: `D1002` writes the
+/// operand of a unary minus (0.40 #57).
+#[test]
+fn deep_details_are_written_on_a_small_stack() {
+    fn run() {
+        for object in [false, true] {
+            let input = nested(990, object);
+            let error = Expression::compile("-$")
+                .unwrap()
+                .evaluate(Some(&input), &Bindings::new())
+                .unwrap_err();
+            assert_eq!(error.code(), "D1002");
+            assert!(error.message().len() > 990);
+            assert!(error.to_string().len() > 990);
+            assert!(serde_json::to_string(&error).unwrap().len() > 990);
+            // A detail replaced, or a variable given twice, drops the value before.
+            let error = error.with("token", nested(990, object)).with("value", 1);
+            assert!(error.token().is_some_and(|token| token.len() > 990));
+            let twice = || ("v".to_owned(), nested(990, object));
+            assert!(
+                [twice(), twice()]
+                    .into_iter()
+                    .collect::<Bindings>()
+                    .get("v")
+                    .is_some()
+            );
+            jlens_core::drop_json(input);
+        }
+    }
+    on_small_stacks(run);
+}
+
+/// The values an audit captured, 990 levels deep, in its header, its nodes and its filters are
+/// cloned, and dropped with a collector that did not finish (0.40 #57).
+#[test]
+fn deep_audits_clone_and_drop_on_a_small_stack() {
+    use jlens_core::audit::{
+        AuditCollector, AuditLevel, AuditOptions, CaptureLimits, Tracer, drop_tree,
+    };
+    fn run() {
+        let options = AuditOptions {
+            level: AuditLevel::Full,
+            limits: CaptureLimits {
+                max_depth: 1_000,
+                ..CaptureLimits::default()
+            },
+        };
+        for object in [false, true] {
+            let input = serde_json::Value::Array(vec![nested(989, object)]);
+            let expr = Expression::compile("($[$ = 0]; $ = 1 ? 1 : $)").unwrap();
+            let (result, tree) =
+                expr.evaluate_audited(Some(&input), &Bindings::new(), &Options::new(), &options);
+            result.unwrap().into_iter().for_each(jlens_core::drop_json);
+            let copy = tree.clone();
+            assert!(copy.header.result.is_some());
+            drop_tree(tree);
+            drop_tree(copy);
+            // A tracer of its own, which forwards to a collector it never finishes.
+            struct Unfinished(AuditCollector);
+            impl Tracer for Unfinished {
+                fn begin(&mut self, info: &jlens_core::audit::EvalInfo) {
+                    self.0.begin(info);
+                }
+                fn enter(
+                    &mut self,
+                    node: &jlens_core::ast::Node,
+                    input: jlens_core::audit::ValueRef<'_>,
+                ) {
+                    self.0.enter(node, input);
+                }
+            }
+            let mut log = Unfinished(AuditCollector::new(options, None));
+            expr.evaluate_traced(Some(&input), &Bindings::new(), &Options::new(), &mut log)
+                .unwrap()
+                .into_iter()
+                .for_each(jlens_core::drop_json);
+            drop(log);
+            jlens_core::drop_json(input);
+        }
+    }
+    on_small_stacks(run);
+}
+
+/// The parts of a deep value that a `Read` takes whole are copied without a recursion of
+/// `serde_json`'s (0.40 #57).
+#[test]
+fn deep_values_are_cut_on_a_small_stack() {
+    fn run() {
+        for object in [false, true] {
+            let value = nested(990, object);
+            let cut = jlens_core::reads::Read::Whole.cut(&value);
+            assert_eq!(jlens_core::format_json(&cut, false).len(), {
+                jlens_core::format_json(&value, false).len()
+            });
+            jlens_core::drop_json(cut);
+            jlens_core::drop_json(value);
+        }
+    }
+    on_small_stacks(run);
 }
 
 /// A variable's value, and the arguments and results that cross a host function's boundary,
@@ -3729,8 +3882,10 @@ fn bindings_and_host_values_drop_on_a_small_stack() {
         let echo = HostFunction::new(2, |args, call| {
             assert_eq!(args[0].as_ref().map(depth), Some(990));
             let lambda = call.function(1).expect("a function");
-            let back = lambda.call(&[Some(deep())])?.expect("a result");
+            let given = [Some(deep())];
+            let back = lambda.call(&given)?.expect("a result");
             assert_eq!(depth(&back), 990);
+            given.into_iter().flatten().for_each(jlens_core::drop_json);
             jlens_core::drop_json(back);
             Ok(Some(deep()))
         });
@@ -3742,12 +3897,7 @@ fn bindings_and_host_values_drop_on_a_small_stack() {
         assert_eq!(result, Some(json!(1)));
         drop(bindings);
     };
-    std::thread::Builder::new()
-        .stack_size(128 << 10)
-        .spawn(run)
-        .unwrap()
-        .join()
-        .unwrap();
+    on_small_stacks(run);
 }
 
 /// A document nests up to 1,000 levels, and so does a value an evaluation builds: their drops
@@ -3782,12 +3932,7 @@ fn deep_documents_drop_on_a_small_stack() {
         .unwrap();
         assert_eq!(result, Some(json!(1)));
     };
-    std::thread::Builder::new()
-        .stack_size(128 << 10)
-        .spawn(run)
-        .unwrap()
-        .join()
-        .unwrap();
+    on_small_stacks(run);
 }
 
 /// Expressions as deep as the parser allows compile, and their syntax trees clone and drop, on a
@@ -3805,18 +3950,11 @@ fn deep_syntax_trees_compile_clone_and_drop_on_a_small_stack() {
     ];
     for source in sources {
         let compiled = Expression::compile(&source).unwrap();
-        let run = move || {
+        on_small_stacks(move || {
             let again = Expression::compile(&source).unwrap();
             let json = serde_json::to_string(compiled.ast()).unwrap();
             drop((compiled.ast().clone(), json, again));
-            drop(compiled);
-        };
-        std::thread::Builder::new()
-            .stack_size(128 << 10)
-            .spawn(run)
-            .unwrap()
-            .join()
-            .unwrap();
+        });
     }
 }
 
@@ -3834,16 +3972,10 @@ fn deep_audit_trees_clone_on_a_small_stack() {
     );
     assert_eq!(result.unwrap(), Some(json!(1000)));
     assert!(tree.truncated);
-    std::thread::Builder::new()
-        .stack_size(128 << 10)
-        .spawn(move || {
-            let copy = tree.clone();
-            jlens_core::audit::drop_tree(copy);
-            jlens_core::audit::drop_tree(tree);
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    let tree = std::sync::Arc::new(tree);
+    let shared = tree.clone();
+    on_small_stacks(move || jlens_core::audit::drop_tree((*shared).clone()));
+    jlens_core::audit::drop_tree(std::sync::Arc::into_inner(tree).unwrap());
 }
 
 /// An array of a hundred items whose level fails to read.
@@ -4041,12 +4173,7 @@ fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
         let result = expr.evaluate_source(&input, &bindings, &Options::new());
         assert_eq!(result.unwrap(), Some(json!(1)));
     };
-    std::thread::Builder::new()
-        .stack_size(128 << 10)
-        .spawn(run)
-        .unwrap()
-        .join()
-        .unwrap();
+    on_small_stacks(run);
 }
 
 /// A function called back recurses as deep as the evaluation may, whatever stack the host

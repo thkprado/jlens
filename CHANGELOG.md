@@ -283,9 +283,27 @@ All notable changes are recorded here. The format follows
 - `$clone(?)` of a text, which reads it as JSON as in jsonata-js, stays within the limits and the
   steps (0.40 #54): a million items passed `max_array_length` 10, held in 176 MB. A text nested
   from 128 to 1,000 levels, which failed with `D3141`, is read.
+- Values nested up to 1,000 levels deep on a small stack, where the process ended (0.40 #57).
+  On a thread of 128 or 256 KiB: the log of `JsonlTracer`, the message of an error that writes
+  such a value (`-$x` of an array, `D1002`), a detail of an error replaced, a variable given
+  twice, a deep value cut to the fields read, an audit cloned, and one dropped before it ended.
+  In the C API, options, declarations, sources and messages of a host function refused with a
+  deep value in them, and the replies about a schema; in WebAssembly, `LanguageService`,
+  `schemaReport`, `usesChanges` and `valueLiteral` given one. `cargo xtask stack-check` reports
+  these forms, and CI runs the tests on macOS too.
 
 ### Changed
 
+- A schema refuses a value it keeps (one of `enum` or `examples`, `const`, or a keyword of the
+  application's own) that is nested more than 64 levels deep, the levels a schema itself may
+  have (0.40 #57), as do an override and a `Uses` read from JSON. Such a value was copied by
+  recursion each time the schema was cloned, compared or written, which ended the process on a
+  small stack. The message names the keyword.
+- A limit of an audit that is not a number is refused in the C API with the limit's name, and an
+  array or an object that `jlens_schema::value_literal` writes has its numbers as JavaScript
+  writes them (`1`, not `1.0`) (0.40 #57).
+- In Rust, `jlens_core::clone_json` clones a `serde_json::Value` of any depth on a small stack,
+  as `drop_json` drops one, and `AuditCollector` implements `Drop` (0.40 #57).
 - Formatting and reading dates with a picture is faster, as the picture is read without copies
   (0.40 #54): on a Ryzen, `$fromMillis` takes half the time (8.3 → 3.7 µs with the default
   picture) and `$toMillis` with a picture 19% less.

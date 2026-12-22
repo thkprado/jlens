@@ -111,7 +111,9 @@ impl Error {
 
     /// Adds a detail used by the message template (for example `token` or `value`).
     pub fn with(mut self, key: &str, value: impl Into<JsonValue>) -> Self {
-        self.0.details.insert(key.to_owned(), value.into());
+        if let Some(replaced) = self.0.details.insert(key.to_owned(), value.into()) {
+            crate::drop_json(replaced);
+        }
         self
     }
 
@@ -135,7 +137,9 @@ impl Error {
     pub(crate) fn unlocated(mut self) -> Self {
         self.0.position = None;
         self.0.span = None;
-        self.0.details.remove("token");
+        if let Some(token) = self.0.details.remove("token") {
+            crate::drop_json(token);
+        }
         self
     }
 
@@ -202,7 +206,7 @@ impl Error {
     pub fn token(&self) -> Option<String> {
         self.0.details.get("token").map(|t| match t {
             JsonValue::String(s) => s.clone(),
-            other => other.to_string(),
+            other => crate::json::json_text(other),
         })
     }
 
@@ -253,7 +257,7 @@ fn populate(template: &str, details: &Map<String, JsonValue>) -> String {
         let key = &rest[start + open..start + open + len];
         match (details.get(key), triple) {
             (Some(JsonValue::String(s)), true) => out.push_str(s),
-            (Some(v), _) => out.push_str(&v.to_string()),
+            (Some(v), _) => out.push_str(&crate::json::json_text(v)),
             (None, _) => out.push_str("undefined"),
         }
         rest = &rest[start + open + len + close.len()..];

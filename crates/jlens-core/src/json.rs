@@ -112,6 +112,12 @@ impl serde::Serialize for Deep<'_> {
     }
 }
 
+/// A JSON value as compact text, as its `Display` writes it, on a stack that grows (see
+/// [`Deep`]).
+pub(crate) fn json_text(value: &JsonValue) -> String {
+    serde_json::to_string(&Deep(value, 0)).unwrap_or_default()
+}
+
 /// The levels of arrays and objects a JSON value nests, itself included: 0 for a scalar.
 /// Without recursion.
 pub(crate) fn json_depth(value: &JsonValue) -> usize {
@@ -129,10 +135,15 @@ pub(crate) fn json_depth(value: &JsonValue) -> usize {
     deepest
 }
 
-/// Clones a JSON value as `Clone` does, growing the stack every 16 levels (see [`nest`]):
-/// `serde_json` clones by recursion, a few frames per level, which overflows a small stack on
-/// a value as deep as a result can be.
-pub(crate) fn clone_json(value: &JsonValue) -> JsonValue {
+/// Clones a JSON value as `Clone` does, on a stack that grows: `serde_json` clones by recursion,
+/// a few frames per level, which overflows a small stack, such as a thread of 128 KiB, on a
+/// value as deep as a result can be (1,000 levels). See [`drop_json`] for its drop.
+///
+/// ```
+/// let value = serde_json::json!({"items": [1, 2]});
+/// assert_eq!(jlens_core::clone_json(&value), value);
+/// ```
+pub fn clone_json(value: &JsonValue) -> JsonValue {
     fn clone_at(value: &JsonValue, depth: usize) -> JsonValue {
         match value {
             JsonValue::Array(items) => nest(depth, || {

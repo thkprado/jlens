@@ -345,6 +345,11 @@ def test_deep_values_refused_on_a_small_stack():
                 call()
             except (TypeError, ValueError) as e:
                 errors.append(type(e))
+        # The message of `D1002` writes the operand (0.40 #57).
+        try:
+            Expression("($count(**); -$)").evaluate(deep)
+        except JlensError as e:
+            errors.append((e.code, len(str(e)) > 990))
 
     previous = threading.stack_size(256 << 10)
     try:
@@ -353,7 +358,8 @@ def test_deep_values_refused_on_a_small_stack():
         thread.join()
     finally:
         threading.stack_size(previous)
-    assert errors == [TypeError, ValueError, TypeError, ValueError, ValueError]
+    refused = [TypeError, ValueError, TypeError, ValueError, ValueError]
+    assert errors == [*refused, ("D1002", True)]
 
 
 def test_deep_values_fail_cleanly():

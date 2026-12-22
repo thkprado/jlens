@@ -47,6 +47,7 @@
 
 mod changes;
 mod jsonschema;
+mod kept;
 mod rename;
 mod service;
 mod shape;

@@ -54,10 +54,13 @@ impl<W: Write> JsonlTracer<W> {
 }
 
 fn outcome_json(outcome: Outcome<'_>, limits: &CaptureLimits) -> JsonValue {
-    match outcome {
-        Outcome::Value(v) => json!({"value": v.capture(limits)}),
-        Outcome::Error(e) => json!({"error": {"code": e.code(), "message": e.message()}}),
-    }
+    // The value is moved into the object: `json!` would copy it by serializing it, a recursion
+    // as deep as `max_depth` lets the value be (0.40 #57).
+    let (kind, given) = match outcome {
+        Outcome::Value(v) => ("value", v.capture(limits).unwrap_or_default()),
+        Outcome::Error(e) => ("error", json!({"code": e.code(), "message": e.message()})),
+    };
+    [(kind.to_owned(), given)].into_iter().collect()
 }
 
 impl<W: Write> Tracer for JsonlTracer<W> {

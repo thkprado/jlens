@@ -1418,7 +1418,11 @@ fn compared_literals(op: BinaryOp, rhs: &Node) -> Vec<&Node> {
 /// assert_eq!(jlens_schema::value_literal(&json!([1, null]), '"'), "[1,null]");
 /// ```
 pub fn value_literal(value: &JsonValue, quote: char) -> String {
-    let json = value.to_string();
+    let json = match value {
+        // As deep as the caller gives it: written without `serde_json`'s recursion.
+        JsonValue::Array(_) | JsonValue::Object(_) => return jlens_core::format_json(value, false),
+        scalar => scalar.to_string(),
+    };
     match value {
         // JSONata has no `\'` escape: a string with `'` keeps the double quotes.
         JsonValue::String(s) if quote == '\'' && !s.contains('\'') => {

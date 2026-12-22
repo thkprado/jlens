@@ -10,7 +10,7 @@
 //! service copies the schemas it is made from, so freeing one does not affect it; the copy
 //! costs about a sixth of the schema's load (roadmap 0.33 #3).
 
-use jlens_core::{Error, Offsets};
+use jlens_core::{Error, Offsets, drop_json};
 use jlens_schema::{
     FunctionDecl, JsonType, LanguageService, LoadReport, Schema, SchemaLoader, Uses,
 };
@@ -22,6 +22,7 @@ use crate::api::{
 };
 use crate::buffers;
 use crate::handles::Table;
+use crate::owned::Owned;
 
 /// A schema with what its load did not read.
 struct Loaded {
@@ -40,7 +41,7 @@ type ServiceRef = std::sync::Arc<LanguageService>;
 
 /// Where the `$ref`s of a schema lead, as JSON text gives it. A member that is absent or
 /// `null` gives nothing; an unknown one is an error.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sources {
     /// The URI of the schema itself, which its `$ref`s are resolved against where no `$id`
@@ -50,6 +51,14 @@ struct Sources {
     /// From the URI of each other document to the handle of the buffer holding its JSON text.
     #[serde(default)]
     documents: Option<Map<String, Value>>,
+}
+
+// What is given in place of a handle nests as deep as the text (see `Owned`).
+impl Drop for Sources {
+    fn drop(&mut self) {
+        let documents = self.documents.take().into_iter().flatten();
+        documents.for_each(|(_, given)| drop_json(given));
+    }
 }
 
 /// Reads the JSON Schema text in buffer `text`, with the other documents its `$ref`s lead to
@@ -70,28 +79,24 @@ pub fn schema_new(text: u64, sources: u64) -> u64 {
 
 fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
     let json = |buffer: u64| {
-        buffers::with(buffer, |bytes| serde_json::from_slice::<Value>(bytes))
-            .ok_or_else(|| unknown("buffer", buffer))
+        buffers::with(buffer, |bytes| Owned::read(bytes)).ok_or_else(|| unknown("buffer", buffer))
     };
     let document = json(text)?.map_err(|e| not_json(e.to_string()))?;
     let sources = match sources {
         0 => None,
         sources => Some(json(sources)?.map_err(|e| not_json(e.to_string()))?),
     };
-    let sources = match sources {
+    let sources = match &sources {
         // A derived `Deserialize` would take an array for its fields in order.
-        Some(sources @ Value::Object(_)) => {
-            jlens_core::deserialize_json::<Sources>(sources).map_err(|e| e.to_string())
+        Some(sources) if sources.0.is_object() => {
+            sources.to::<Sources>().map_err(|e| e.to_string())
         }
         Some(_) => Err("the sources must be an object".to_owned()),
-        None => Ok(Sources {
-            uri: None,
-            documents: None,
-        }),
+        None => Ok(Sources::default()),
     }
     .map_err(|message| invalid("sources", message))?;
     let mut documents = Vec::new();
-    for (uri, buffer) in sources.documents.unwrap_or_default() {
+    for (uri, buffer) in sources.documents.iter().flatten() {
         let buffer = buffer.as_u64().ok_or_else(|| {
             invalid(
                 "sources",
@@ -104,10 +109,10 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
     let loader = documents
         .iter()
         .fold(SchemaLoader::new(), |loader, (uri, document)| {
-            loader.document(uri, document)
+            loader.document(uri, &document.0)
         });
     let (schema, report) = loader
-        .load_at(sources.uri.as_deref().unwrap_or(""), &document)
+        .load_at(sources.uri.as_deref().unwrap_or(""), &document.0)
         .map_err(|e| invalid("schema", e))?;
     handle_reply(SCHEMAS.insert(Loaded { schema, report }))
 }
@@ -131,9 +136,7 @@ fn report_text(schema: u64) -> Result<Vec<u8>, Vec<u8>> {
     let loaded = SCHEMAS
         .get(schema)
         .ok_or_else(|| unknown("schema", schema))?;
-    Ok(json_reply(
-        &serde_json::to_value(&loaded.report).unwrap_or_default(),
-    ))
+    Ok(json_reply(&Owned::of(&loaded.report).0))
 }
 
 /// Frees a schema: 1 when it was live, 0 for an unknown or freed handle. The services made
@@ -160,6 +163,17 @@ struct Declarations {
     /// The path whose items the expressions are evaluated against.
     #[serde(default)]
     context_path: Option<String>,
+}
+
+// What is given in place of a handle, or of a type's name, nests as deep as the text.
+impl Drop for Declarations {
+    fn drop(&mut self) {
+        let variables = self.variables.take().into_iter().flatten();
+        variables.for_each(|(_, given)| drop_json(given));
+        if let Some(types) = self.result_type.take() {
+            drop_json(types);
+        }
+    }
 }
 
 /// Makes a language service for expressions over the documents that schema `schema` describes
@@ -193,27 +207,26 @@ fn service_text(schema: u64, declarations: u64) -> Result<Vec<u8>, Vec<u8>> {
     let declarations = match declarations {
         0 => None,
         declarations => Some(
-            buffers::with(declarations, |bytes| serde_json::from_slice::<Value>(bytes))
+            buffers::with(declarations, |bytes| Owned::read(bytes))
                 .ok_or_else(|| unknown("buffer", declarations))?
                 .map_err(|e| not_json(e.to_string()))?,
         ),
     };
     let declarations = declarations
-        .map(|declarations| match declarations {
+        .map(|declarations| match &declarations.0 {
             // A derived `Deserialize` would take an array for its fields in order.
-            Value::Object(_) => jlens_core::deserialize_json::<Declarations>(declarations)
-                .map_err(|e| e.to_string()),
+            Value::Object(_) => declarations.to::<Declarations>().map_err(|e| e.to_string()),
             _ => Err("the declarations must be an object".to_owned()),
         })
         .transpose()
         .map_err(|message| invalid("service", message))?;
     let mut service = LanguageService::new(schema.map(|loaded| loaded.schema.clone()));
-    let Some(declarations) = declarations else {
+    let Some(mut declarations) = declarations else {
         return handle_reply(SERVICES.insert(service));
     };
-    for (name, value) in declarations.variables.unwrap_or_default() {
-        let name = name.strip_prefix('$').unwrap_or(&name);
-        service = match &value {
+    for (name, value) in declarations.variables.iter().flatten() {
+        let name = name.strip_prefix('$').unwrap_or(name);
+        service = match value {
             Value::Null => service.with_variable(name, None),
             value => {
                 let handle = value.as_u64().ok_or_else(|| {
@@ -229,16 +242,16 @@ fn service_text(schema: u64, declarations: u64) -> Result<Vec<u8>, Vec<u8>> {
             }
         };
     }
-    for mut function in declarations.functions.unwrap_or_default() {
+    for mut function in declarations.functions.take().unwrap_or_default() {
         if function.name.starts_with('$') {
             function.name.remove(0);
         }
         service = service.with_function(function);
     }
-    match declarations.result_type {
+    match &declarations.result_type {
         None | Some(Value::Null) => {}
         Some(types) => {
-            let types = JsonType::one_or_more(&types)
+            let types = JsonType::one_or_more(types)
                 .map_err(|e| invalid("service", format!("resultType {e}")))?;
             service = service.with_result_type(types);
         }
@@ -266,14 +279,14 @@ pub fn service_diagnostics(service: u64, text: u64) -> u64 {
 
 fn diagnostics_text(service: u64, text: u64) -> Result<Vec<u8>, Vec<u8>> {
     let (service, text) = service_and_text(service, text)?;
-    let mut diagnostics = serde_json::to_value(service.diagnostics(&text)).unwrap_or_default();
+    let mut diagnostics = Owned::of(&service.diagnostics(&text));
     let offsets = Offsets::new(&text);
-    if let Value::Array(diagnostics) = &mut diagnostics {
+    if let Value::Array(diagnostics) = &mut diagnostics.0 {
         for diagnostic in diagnostics {
             to_utf16(&offsets, diagnostic.get_mut("span"));
         }
     }
-    Ok(json_reply(&diagnostics))
+    Ok(json_reply(&diagnostics.0))
 }
 
 /// The service of handle `service` and a copy of the UTF-8 text in buffer `text`, so that the
@@ -317,17 +330,16 @@ pub fn service_result_type(service: u64, text: u64) -> u64 {
 fn result_type_text(service: u64, text: u64) -> Result<Vec<u8>, Vec<u8>> {
     let (service, text) = service_and_text(service, text)?;
     let result = service.result_type(&text);
-    let mut json = serde_json::to_value(&result).unwrap_or_default();
+    let mut json = Owned::of(&result);
     let offsets = Offsets::new(&text);
-    if let Value::Object(object) = &mut json {
+    if let Value::Object(object) = &mut json.0 {
         to_utf16(&offsets, object.get_mut("undefined"));
         to_utf16(&offsets, object.get_mut("sequence"));
         if let Some(expected) = service.expected_result_type() {
-            let check = serde_json::to_value(result.check(expected)).unwrap_or_default();
-            object.insert("check".into(), check);
+            object.insert("check".into(), Owned::of(&result.check(expected)).0.take());
         }
     }
-    Ok(json_reply(&json))
+    Ok(json_reply(&json.0))
 }
 
 /// Replies with what expression `expression` uses of the schemas of service `service`
@@ -348,7 +360,7 @@ fn uses_text(service: u64, expression: u64) -> Result<Vec<u8>, Vec<u8>> {
         .get(expression)
         .ok_or_else(|| unknown("expression", expression))?;
     let uses = service.uses_of(&compiled.expression);
-    Ok(json_reply(&serde_json::to_value(uses).unwrap_or_default()))
+    Ok(json_reply(&Owned::of(&uses).0))
 }
 
 /// Replies with the fields of the schema of service `service`'s input (roadmap 0.37 #9), as
@@ -363,9 +375,7 @@ fn fields_text(service: u64) -> Result<Vec<u8>, Vec<u8>> {
     let service = SERVICES
         .get(service)
         .ok_or_else(|| unknown("service", service))?;
-    Ok(json_reply(
-        &serde_json::to_value(service.fields()).unwrap_or_default(),
-    ))
+    Ok(json_reply(&Owned::of(&service.fields()).0))
 }
 
 /// Replies with expression `expression` with fields of its input renamed (roadmap 0.37 #13), as
@@ -386,14 +396,14 @@ fn rename_text(service: u64, expression: u64, renames: u64) -> Result<Vec<u8>, V
     let compiled = EXPRESSIONS
         .get(expression)
         .ok_or_else(|| unknown("expression", expression))?;
-    let table = buffers::with(renames, |bytes| serde_json::from_slice::<Value>(bytes))
+    let table = buffers::with(renames, |bytes| Owned::read(bytes))
         .ok_or_else(|| unknown("buffer", renames))?
         .map_err(|e| not_json(e.to_string()))?;
-    let Value::Object(table) = table else {
+    let Value::Object(table) = &table.0 else {
         return Err(invalid("renames", "the table must be an object".to_owned()));
     };
     let mut pairs = Vec::with_capacity(table.len());
-    for (old, new) in &table {
+    for (old, new) in table {
         let Some(new) = new.as_str() else {
             return Err(invalid(
                 "renames",
@@ -406,16 +416,16 @@ fn rename_text(service: u64, expression: u64, renames: u64) -> Result<Vec<u8>, V
     let renamed = service
         .rename(expression, pairs)
         .map_err(|message| invalid("renames", message))?;
-    let mut json = serde_json::to_value(&renamed).unwrap_or_default();
+    let mut json = Owned::of(&renamed);
     let offsets = Offsets::new(expression.source());
     for list in ["edits", "unsure"] {
-        if let Some(Value::Array(items)) = json.get_mut(list) {
+        if let Some(Value::Array(items)) = json.0.get_mut(list) {
             for item in items {
                 to_utf16(&offsets, item.get_mut("span"));
             }
         }
     }
-    Ok(json_reply(&json))
+    Ok(json_reply(&json.0))
 }
 
 /// Replies with what changed between two answers of `service_uses`, the JSON texts in buffers
@@ -429,13 +439,11 @@ pub fn uses_changes(old: u64, new: u64) -> u64 {
 
 fn changes_text(old: u64, new: u64) -> Result<Vec<u8>, Vec<u8>> {
     let read = |buffer: u64| {
-        let value = buffers::with(buffer, |bytes| serde_json::from_slice::<Value>(bytes))
+        let value = buffers::with(buffer, |bytes| Owned::read(bytes))
             .ok_or_else(|| unknown("buffer", buffer))?
             .map_err(|e| not_json(e.to_string()))?;
-        Uses::from_json(&value).map_err(|message| invalid("uses", message))
+        Uses::from_json(&value.0).map_err(|message| invalid("uses", message))
     };
     let changes = read(old)?.changes(&read(new)?);
-    Ok(json_reply(
-        &serde_json::to_value(changes).unwrap_or_default(),
-    ))
+    Ok(json_reply(&Owned::of(&changes).0))
 }

@@ -33,7 +33,7 @@ use std::rc::Rc;
 
 pub use service::{LanguageService, functions, infer_schema};
 
-use jlens_core::audit::{self, AuditOptions, CaptureLimits};
+use jlens_core::audit::{self, AuditLevel, AuditOptions, CaptureLimits};
 use jlens_core::reads::Read;
 use jlens_core::{Bindings, Offsets, Options};
 use serde::Deserialize;
@@ -477,26 +477,31 @@ fn audit_options(options: Option<&JsValue>) -> Result<AuditOptions, JsValue> {
     let Some(options) = options else {
         return Ok(out);
     };
-    let get = |key: &str| -> Result<Option<Value>, JsValue> {
+    // Read by reference, and dropped without recursion on every way out (0.40 #57).
+    let get = |key: &str| -> Result<Owned, JsValue> {
         let value = js_sys::Reflect::get(options, &JsValue::from_str(key))?;
-        Ok(from_js(&value, &format!("options.{key}"))?.filter(|v| !v.is_null()))
+        from_js(&value, &format!("options.{key}")).map(Owned)
     };
-    if let Some(level) = get("level")? {
-        out.level = jlens_core::deserialize_json(level)
+    if let Some(level) = get("level")?.0.as_ref().filter(|v| !v.is_null()) {
+        out.level = AuditLevel::deserialize(level)
             .map_err(|_| type_error("options.level must be \"off\", \"decisions\" or \"full\""))?;
     }
-    if let Some(limits) = get("limits")? {
+    if let Some(limits) = get("limits")?.0.as_ref().filter(|v| !v.is_null()) {
         let Value::Object(given) = limits else {
             return Err(type_error("options.limits must be an object"));
         };
         let mut merged = serde_json::to_value(CaptureLimits::default()).expect("serializable");
-        if let Value::Object(base) = &mut merged {
-            for (key, value) in given {
-                if !base.contains_key(&key) {
-                    return Err(type_error(&format!("unknown capture limit `{key}`")));
-                }
-                base.insert(key, value);
+        for (key, value) in given {
+            let Some(limit) = merged.get_mut(key) else {
+                return Err(type_error(&format!("unknown capture limit `{key}`")));
+            };
+            // Each limit is a number: anything else is refused before it is copied.
+            if !value.is_number() {
+                return Err(type_error(&format!(
+                    "invalid capture limits: `{key}` must be a number"
+                )));
             }
+            *limit = value.clone();
         }
         out.limits = jlens_core::deserialize_json(merged)
             .map_err(|e| type_error(&format!("invalid capture limits: {e}")))?;
@@ -550,10 +555,15 @@ pub fn parse_recover(source: &str) -> Result<JsValue, JsValue> {
     convert::install_hooks();
     let offsets = Offsets::new(source);
     let ast = jlens_core::parse_recover(source);
-    let mut out = serde_json::json!({
-        "ast": ast.root,
-        "diagnostics": ast.diagnostics,
-    });
+    // The tree is as deep as the parser lets it be, 1,000 levels of several JSON ones each.
+    let mut out = serde_json::Map::new();
+    let tree = serde_json::to_value(&ast.root).expect("serializable");
+    out.insert("ast".into(), tree);
+    let diagnostics = serde_json::to_value(&ast.diagnostics).expect("serializable");
+    out.insert("diagnostics".into(), diagnostics);
+    let mut out = Value::Object(out);
     convert_spans(&offsets, &mut out);
-    to_js(&out)
+    let js = to_js(&out);
+    jlens_core::drop_json(out);
+    js
 }
