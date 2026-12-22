@@ -8,6 +8,7 @@
 
 mod collections;
 mod numeric;
+mod parse;
 mod strings;
 
 pub(crate) use numeric::{Decimal, Picture};
@@ -188,7 +189,7 @@ natives! {
     "formatBase" "<n-n?:s>" ["value", "radix"] 2 Numeric "Formats a number in another base (2 to 36)" => n::format_base;
     "formatInteger" "<n-s:s>" ["value", "picture"] 2 Numeric "Formats an integer with an XPath picture string (words, roman, letters, digits)" => |ev, a, _| match num(&a, 0) {
         None => Ok(Value::Undefined),
-        Some(v) => crate::datetime::format_integer(v, &text(&a, 1).unwrap_or_default(), ev.max_string_length()).map(Value::string),
+        Some(v) => crate::datetime::format_integer(v, &text(&a, 1).unwrap_or_default(), ev.max_string_length(), ev).map(Value::string),
     };
     "parseInteger" "<s-s:n>" ["value", "picture"] 2 Numeric "Parses an integer written according to an XPath picture string" => |_, a, _| match text(&a, 0) {
         None => Ok(Value::Undefined),
@@ -246,7 +247,7 @@ natives! {
     "assert" "<bs?:x>" ["condition", "message"] 2 Misc "Raises an error (D3141) when a condition is false" => c::assert;
     "type" "<x:s>" ["value"] 1 Misc "The type of a value: null, number, string, boolean, array, object or function" => c::type_;
     "eval" "<sx?:x>" ["expr", "focus"] 2 Misc "Parses and evaluates a JSONata expression given as a string" => c::eval;
-    "clone" "<(oa)-:o>" ["arg"] 1 Misc "A deep copy of a value" => |ev, a, _| clone(&arg(&a, 0), ev.max_string_length(), &mut ev.visits());
+    "clone" "<(oa)-:o>" ["arg"] 1 Misc "A deep copy of a value" => |ev, a, _| clone(&arg(&a, 0), ev.max_string_length(), ev.max_array_length(), &mut ev.visits());
 
     // Encoding
     "base64encode" "<s-:s>" ["str"] 1 Encoding "Encodes a string as Base64 (each character taken as a byte)" => s::base64encode;
@@ -258,12 +259,12 @@ natives! {
 
     // Date/time
     "now" "<s?s?:s>" ["picture", "timezone"] 2 DateTime "The evaluation's timestamp as an ISO 8601 string, or formatted with a picture" => |ev, a, _| {
-        crate::datetime::from_millis(ev.timestamp(), text(&a, 0).as_deref(), text(&a, 1).as_deref(), ev.max_string_length()).map(Value::string)
+        crate::datetime::from_millis(ev.timestamp(), text(&a, 0).as_deref(), text(&a, 1).as_deref(), ev.max_string_length(), ev).map(Value::string)
     };
     "millis" "<:n>" [] 0 DateTime "The evaluation's timestamp in milliseconds since the epoch" => |ev, _, _| Ok(Value::Number(ev.timestamp()));
     "fromMillis" "<n-s?s?:s>" ["millis", "picture", "timezone"] 3 DateTime "Formats milliseconds since the epoch as a timestamp string" => |ev, a, _| match num(&a, 0) {
         None => Ok(Value::Undefined),
-        Some(ms) => crate::datetime::from_millis(ms, text(&a, 1).as_deref(), text(&a, 2).as_deref(), ev.max_string_length()).map(Value::string),
+        Some(ms) => crate::datetime::from_millis(ms, text(&a, 1).as_deref(), text(&a, 2).as_deref(), ev.max_string_length(), ev).map(Value::string),
     };
     "toMillis" "<s-s?:n>" ["timestamp", "picture"] 2 DateTime "Parses a timestamp string into milliseconds since the epoch" => |ev, a, _| match text(&a, 0) {
         None => Ok(Value::Undefined),
@@ -532,17 +533,23 @@ pub(crate) fn mean<'a, I: Iterator<Item = f64>>(
 
 /// `$clone`: a deep copy with the values jsonata-js gets by serializing and parsing, made
 /// without the text for an array or an object ([`value::deep_copy`]). The text is limited to
-/// `limit` bytes, like a string.
-pub(crate) fn clone<'a>(v: &Value<'a>, limit: usize, visits: &mut Visits<'_>) -> Result<Value<'a>> {
-    if let Value::Array(_) | Value::Object(_) = v {
-        return value::deep_copy(v, limit, visits);
+/// `limit` bytes, like a string. A string is its own text, which a partial application
+/// (`$clone(?)`), whose arguments no signature checks, reads as JSON: the arrays it makes hold
+/// at most `max_array` items (0.40 #54).
+pub(crate) fn clone<'a>(
+    v: &Value<'a>,
+    limit: usize,
+    max_array: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Value<'a>> {
+    match v {
+        Value::Array(_) | Value::Object(_) => value::deep_copy(v, limit, visits),
+        Value::String(text) => parse::parse(text, limit, max_array, visits),
+        scalar => match to_string(scalar, false, limit, visits)? {
+            Some(text) => parse::parse(&text, limit, max_array, visits),
+            None => Ok(Value::Undefined),
+        },
     }
-    let Some(text) = to_string(v, false, limit, visits)? else {
-        return Ok(Value::Undefined);
-    };
-    let json: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| Error::new("D3141").with("message", e.to_string()))?;
-    Ok(Value::from_json(&json))
 }
 
 /// The stable merge sort of jsonata-js: `swap(a, b)` returns true when `b` must come first.

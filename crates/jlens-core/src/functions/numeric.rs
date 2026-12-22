@@ -1,12 +1,12 @@
 //! Numeric functions, including `$formatNumber` (XPath F&O 3.1 `fn:format-number`).
 
-use std::borrow::Cow;
+use std::ops::Range;
 use std::rc::Rc;
 
 use super::{Call, arg, num, text};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
-use crate::value::{Value, is_js_space, js_number};
+use crate::value::{Poll, Unpolled, Value, is_js_space, js_number};
 
 type R<'a> = Result<Value<'a>>;
 
@@ -445,15 +445,16 @@ impl Decimal {
     }
 }
 
-/// Settings of a picture string (`$formatNumber`'s third argument overrides them).
+/// Settings of a picture string (`$formatNumber`'s third argument overrides them). The strings
+/// are the option's own, shared, or none for the default one.
 #[derive(PartialEq)]
 struct Props {
     decimal: char,
     grouping: char,
     exponent: char,
-    minus: Cow<'static, str>,
-    infinity: Cow<'static, str>,
-    nan: Cow<'static, str>,
+    minus: Option<Rc<str>>,
+    infinity: Option<Rc<str>>,
+    nan: Option<Rc<str>>,
     percent: char,
     per_mille: char,
     zero: char,
@@ -467,9 +468,9 @@ impl Default for Props {
             decimal: '.',
             grouping: ',',
             exponent: 'e',
-            minus: Cow::Borrowed("-"),
-            infinity: Cow::Borrowed("Infinity"),
-            nan: Cow::Borrowed("NaN"),
+            minus: None,
+            infinity: None,
+            nan: None,
             percent: '%',
             per_mille: '\u{2030}',
             zero: '0',
@@ -479,13 +480,52 @@ impl Default for Props {
     }
 }
 
+impl Props {
+    fn minus(&self) -> &str {
+        self.minus.as_deref().unwrap_or("-")
+    }
+
+    fn infinity(&self) -> &str {
+        self.infinity.as_deref().unwrap_or("Infinity")
+    }
+
+    fn nan(&self) -> &str {
+        self.nan.as_deref().unwrap_or("NaN")
+    }
+
+    /// The bytes of the strings the options give.
+    fn weight(&self) -> usize {
+        let strings = [&self.minus, &self.infinity, &self.nan];
+        strings.into_iter().flatten().map(|s| s.len()).sum()
+    }
+
+    /// Whether `c` is one of the ten digits from the zero digit, or what stands for those that
+    /// are no character ([`Props::family`]).
+    fn is_digit(&self, c: char) -> bool {
+        let zero = self.zero as u32;
+        (c as u32).wrapping_sub(zero) < 10
+            || (c == '\u{FFFD}' && (0..10).any(|i| char::from_u32(zero + i).is_none()))
+    }
+
+    /// Whether `c` stands for a digit, one that can be left out too.
+    fn counts(&self, c: char) -> bool {
+        c == self.digit || self.is_digit(c)
+    }
+
+    /// The ten digits, from the zero digit. One that would be a lone surrogate, or past
+    /// U+10FFFF, becomes U+FFFD.
+    fn family(&self) -> [char; 10] {
+        let zero = self.zero as u32;
+        std::array::from_fn(|i| char::from_u32(zero + i as u32).unwrap_or('\u{FFFD}'))
+    }
+}
+
 /// A picture string of `$formatNumber`, parsed and validated. An evaluation keeps the last few
 /// (`Evaluator::pictures`), so that a call in a loop parses its picture once.
 pub(crate) struct Picture {
     source: Rc<str>,
     props: Props,
-    /// The ten digits, from the zero digit.
-    family: Vec<char>,
+    family: [char; 10],
     /// The sub-pictures for positive and for negative values.
     variables: [Analysis; 2],
 }
@@ -493,95 +533,53 @@ pub(crate) struct Picture {
 /// How many parsed pictures an evaluation keeps.
 pub(crate) const PICTURES: usize = 8;
 
-/// The longest picture an evaluation keeps parsed: a longer one is parsed at each call, so
-/// that a picture of 50 MB is not held after its call (0.40 #28).
+/// The longest picture an evaluation keeps parsed, with the strings of its options: a longer
+/// one is parsed at each call, so that a picture of 50 MB is not held after its call
+/// (0.40 #28), nor are its signs (0.40 #54).
 const KEPT_PICTURE: usize = 1024;
 
 /// The parts of a sub-picture, each a run of its characters.
-struct Parts<'p, T> {
-    prefix: &'p [T],
-    suffix: &'p [T],
-    active: &'p [T],
-    mantissa: &'p [T],
-    exponent: Option<&'p [T]>,
-    integer: &'p [T],
-    fractional: &'p [T],
-    sub: &'p [T],
+struct Parts<'p> {
+    prefix: &'p str,
+    suffix: &'p str,
+    active: &'p str,
+    mantissa: &'p str,
+    exponent: Option<&'p str>,
+    integer: &'p str,
+    fractional: &'p str,
+    sub: &'p str,
 }
 
-/// A character of a picture: a byte of an ASCII picture, read in place, or a `char` of one
-/// copied into an array. Their copies took 20 times a picture of 50 MB (0.40 #28).
-trait Unit: Copy {
-    fn ch(self) -> char;
-}
-
-impl Unit for u8 {
-    fn ch(self) -> char {
-        char::from(self)
-    }
-}
-
-impl Unit for char {
-    fn ch(self) -> char {
-        self
-    }
-}
-
+/// A sub-picture, analysed. The runs of the picture it writes, or reads its separators from,
+/// stay where they are, as ranges of its bytes: each copied, and an index kept for each
+/// separator, they took many times the picture's length before the result was checked against
+/// the size limit (0.40 #28, #54).
 #[derive(Clone)]
 struct Analysis {
-    integer_grouping: Vec<usize>,
+    /// The digits between two separators of the integer part, 0 when they are not regular.
     regular_grouping: usize,
+    /// Whether the integer part has separators that are not regular.
+    integer_grouped: bool,
+    /// The digits the integer part stands for, those that can be left out too.
+    integer_digits: usize,
     min_integer: usize,
     scaling: usize,
-    prefix: String,
-    fractional_grouping: Vec<usize>,
+    /// Whether the minus sign goes before the prefix: in a negative value of a picture that has
+    /// one sub-picture.
+    minus: bool,
+    prefix: Range<usize>,
+    integer: Range<usize>,
+    fractional: Range<usize>,
+    /// Whether the fraction has separators.
+    fractional_grouped: bool,
     min_fraction: usize,
     max_fraction: usize,
     min_exponent: usize,
-    suffix: String,
+    suffix: Range<usize>,
     /// Whether the sub-picture holds the percent sign, which scales the number by 100.
     percent: bool,
     /// Whether it holds the per-mille sign, which scales it by 1000.
     per_mille: bool,
-}
-
-fn index_of<T: Unit>(hay: &[T], c: char, from: usize) -> Option<usize> {
-    hay.iter()
-        .skip(from)
-        .position(|&x| x.ch() == c)
-        .map(|i| i + from)
-}
-
-fn last_index_of<T: Unit>(hay: &[T], c: char) -> Option<usize> {
-    hay.iter().rposition(|&x| x.ch() == c)
-}
-
-fn holds<T: Unit>(hay: &[T], c: char) -> bool {
-    hay.iter().any(|&x| x.ch() == c)
-}
-
-fn gcd(a: usize, b: usize) -> usize {
-    if b == 0 { a } else { gcd(b, a % b) }
-}
-
-fn regular(indexes: &[usize]) -> usize {
-    if indexes.is_empty() {
-        return 0;
-    }
-    let factor = indexes.iter().copied().reduce(gcd).unwrap_or(0);
-    if factor == 0 {
-        return 0;
-    }
-    // Each of `factor`, `2 * factor` … `len * factor` is one of the `len` indexes, as
-    // jsonata-js checks it, so the indexes are those multiples, each once. Sorted, not searched
-    // for each multiple, which made a long grouped picture quadratic (0.36 #23).
-    let mut sorted = indexes.to_vec();
-    sorted.sort_unstable();
-    let multiples = sorted
-        .iter()
-        .enumerate()
-        .all(|(i, &n)| n == (i + 1) * factor);
-    if multiples { factor } else { 0 }
 }
 
 /// Inserts `separator` at each index of `at`, an index of the text as it is when that separator
@@ -601,26 +599,16 @@ fn insert_all(s: &mut Vec<char>, separator: char, at: impl Iterator<Item = usize
 
 /// [`insert_all`] in one pass, for indexes that never decrease.
 fn insert_sorted(s: &mut Vec<char>, separator: char, at: impl Iterator<Item = usize>) {
-    // The separators that go before each character of `s`, and after the last one.
-    let mut before = vec![0usize; s.len() + 1];
-    // The character the next index falls at or before, and the index of the first separator
-    // before it, in the text as it is then.
-    let (mut i, mut start) = (0, 0);
-    let mut count = 0;
+    let mut out = Vec::with_capacity(s.len());
+    let mut chars = s.iter().copied();
     for index in at {
-        count += 1;
-        while i < s.len() && index > start + before[i] {
-            start += before[i] + 1;
-            i += 1;
-        }
-        before[i] += 1;
+        // What is before the index is written: the next separator goes there or after. At the
+        // index of the last one, it goes next to it, on either side the same.
+        let missing = index.saturating_sub(out.len());
+        out.extend(chars.by_ref().take(missing));
+        out.push(separator);
     }
-    let mut out = Vec::with_capacity(s.len() + count);
-    for (&c, &n) in s.iter().zip(&before) {
-        out.extend(std::iter::repeat_n(separator, n));
-        out.push(c);
-    }
-    out.extend(std::iter::repeat_n(separator, before[s.len()]));
+    out.extend(chars);
     *s = out;
 }
 
@@ -635,16 +623,25 @@ pub(super) fn format_number<'a>(
     let picture = text(&a, 1).unwrap_or_default().into_rc();
     let mut p = Props::default();
     if let Value::Object(options) = arg(&a, 2) {
-        for (key, v) in options.borrow().iter() {
-            let Some(s) = v.as_str() else { continue };
+        let options = options.borrow();
+        // Each option is a visit, and so are the bytes of the strings taken whole: neither
+        // counted, they passed any step limit (0.40 #54).
+        ev.visit(options.len())?;
+        for (key, v) in options.iter() {
+            let Value::String(s) = v else { continue };
             // The strings are taken whole, an empty one too (no sign), as in jsonata-js. The
             // characters take the first of the string and keep the default for an empty one,
             // where jsonata-js takes the string (compatibility.md).
-            match key.as_ref() {
-                "infinity" => p.infinity = Cow::Owned(s.to_owned()),
-                "NaN" => p.nan = Cow::Owned(s.to_owned()),
-                "minus-sign" => p.minus = Cow::Owned(s.to_owned()),
-                _ => {}
+            let whole = match key.as_ref() {
+                "infinity" => Some(&mut p.infinity),
+                "NaN" => Some(&mut p.nan),
+                "minus-sign" => Some(&mut p.minus),
+                _ => None,
+            };
+            if let Some(whole) = whole {
+                ev.visit_bytes(s.len())?;
+                *whole = Some(s.clone().into_rc());
+                continue;
             }
             let Some(c) = s.chars().next() else { continue };
             match key.as_ref() {
@@ -660,12 +657,11 @@ pub(super) fn format_number<'a>(
             }
         }
     }
-    // The result holds the prefix and the suffix of its sub-picture, checked before it is made.
     let max = ev.max_string_length();
-    if picture.len() > KEPT_PICTURE {
-        let parsed = Picture::parse(picture, p)?;
-        check_affixes(&parsed, value, max)?;
-        return Ok(Value::string(format_picture(&parsed, value)));
+    if picture.len().saturating_add(p.weight()) > KEPT_PICTURE {
+        // Each pass over a long picture reads the clock.
+        let parsed = Picture::parse(picture, p, &*ev)?;
+        return format_picture(&parsed, value, max, &*ev).map(Value::string);
     }
     let pictures = ev.pictures();
     let i = match pictures
@@ -674,7 +670,7 @@ pub(super) fn format_number<'a>(
     {
         Some(i) => i,
         None => {
-            let parsed = Picture::parse(picture, p)?;
+            let parsed = Picture::parse(picture, p, &Unpolled)?;
             if pictures.len() == PICTURES {
                 pictures.remove(0);
             }
@@ -682,271 +678,308 @@ pub(super) fn format_number<'a>(
             pictures.len() - 1
         }
     };
-    check_affixes(&pictures[i], value, max)?;
-    Ok(Value::string(format_picture(&pictures[i], value)))
-}
-
-/// Fails with `U1001` when the prefix and suffix of the sub-picture that formats `value` are
-/// longer than `max` bytes together.
-fn check_affixes(picture: &Picture, value: f64, max: usize) -> Result<()> {
-    if value.is_nan() {
-        return Ok(());
-    }
-    let pic = &picture.variables[usize::from(value < 0.0)];
-    if pic.prefix.len().saturating_add(pic.suffix.len()) > max {
-        return Err(crate::value::string_too_long(max));
-    }
-    Ok(())
+    format_picture(&pictures[i], value, max, &Unpolled).map(Value::string)
 }
 
 impl Picture {
-    fn parse(source: Rc<str>, p: Props) -> Result<Picture> {
-        let (family, variables) = analyse_picture(&source, &p)?;
+    /// Parses a picture, polling `poll` between the passes over it, for no steps.
+    fn parse(source: Rc<str>, props: Props, poll: &dyn Poll) -> Result<Picture> {
+        let variables = analyse_picture(&source, &props, poll)?;
         Ok(Picture {
             source,
-            props: p,
-            family,
+            family: props.family(),
+            props,
             variables,
+        })
+    }
+
+    /// The indexes the separators of `pic`'s integer part go in at, when they are not regular,
+    /// for a number whose integer part has `digits` digits.
+    ///
+    /// A separator needs a digit on its left. jsonata-js inserts one anyway, counting a negative
+    /// index from the end (`$formatNumber(1234, '#,##,##0')` is "12,34,"); jlens skips it
+    /// (compatibility.md).
+    fn integer_separators(
+        &self,
+        pic: &Analysis,
+        digits: usize,
+    ) -> impl Iterator<Item = usize> + Clone {
+        let p = &self.props;
+        let mut left = pic.integer_digits;
+        let mut end = digits;
+        self.source[pic.integer.clone()]
+            .chars()
+            .filter_map(move |c| {
+                // The digits from here to the end of the integer part.
+                let position = left;
+                if p.counts(c) {
+                    left -= 1;
+                }
+                if c != p.grouping || position >= end {
+                    return None;
+                }
+                end += 1;
+                Some(end - 1 - position)
+            })
+    }
+
+    /// The digits of `pic`'s fraction before each of its separators: the first where the
+    /// fraction has one, the next ones where the integer part has one after that index, as
+    /// jsonata-js searches for them.
+    fn fraction_separators(&self, pic: &Analysis) -> impl Iterator<Item = usize> + Clone {
+        let p = &self.props;
+        let fraction = &self.source[pic.fractional.clone()];
+        let first = fraction.chars().position(|c| c == p.grouping);
+        let integer = &self.source[pic.integer.clone()];
+        let integer = if first.is_some() { integer } else { "" };
+        let next = integer
+            .chars()
+            .enumerate()
+            .skip(first.map_or(0, |first| first + 1))
+            .filter(|&(_, c)| c == p.grouping)
+            .map(|(i, _)| i);
+        let mut rest = fraction.chars();
+        let (mut read, mut digits) = (0, 0);
+        first.into_iter().chain(next).map(move |index| {
+            let missing = index - read;
+            digits += rest.by_ref().take(missing).filter(|&c| p.counts(c)).count();
+            read = index;
+            digits
         })
     }
 }
 
-fn analyse_picture(picture: &str, p: &Props) -> Result<(Vec<char>, [Analysis; 2])> {
-    let zero_code = p.zero as u32;
-    // A digit that would be a lone surrogate, or past U+10FFFF, becomes U+FFFD.
-    let family: Vec<char> = (0..10)
-        .map(|i| char::from_u32(zero_code + i).unwrap_or('\u{FFFD}'))
-        .collect();
-    let variables = if picture.is_ascii() {
-        analyse_units(picture.as_bytes(), p, &family)?
-    } else {
-        let pic: Vec<char> = picture.chars().collect();
-        analyse_units(&pic, p, &family)?
+/// The sub-pictures of `picture` for positive and for negative values, analysed.
+fn analyse_picture(picture: &str, p: &Props, poll: &dyn Poll) -> Result<[Analysis; 2]> {
+    let mut separators = picture.match_indices(p.pattern).map(|(i, _)| i);
+    let (first, second) = match (separators.next(), separators.next()) {
+        (None, _) => (picture, None),
+        (Some(i), None) => (&picture[..i], Some(&picture[i + p.pattern.len_utf8()..])),
+        (Some(_), Some(_)) => return Err(Error::new("D3080")),
     };
-    Ok((family, variables))
+    poll.poll(0)?;
+    let first = split_parts(first, p);
+    let second = second.map(|sub| split_parts(sub, p));
+    validate_parts(&first, p, poll)?;
+    if let Some(second) = &second {
+        validate_parts(second, p, poll)?;
+    }
+    let positive = analyse_parts(&first, picture, p, poll)?;
+    let negative = match second {
+        Some(second) => analyse_parts(&second, picture, p, poll)?,
+        None => Analysis {
+            minus: true,
+            ..positive.clone()
+        },
+    };
+    Ok([positive, negative])
 }
 
-/// The sub-pictures of `pic` for positive and for negative values, analysed, `family` its ten
-/// digits.
-fn analyse_units<'p, T: Unit>(pic: &'p [T], p: &Props, family: &[char]) -> Result<[Analysis; 2]> {
-    let is_digit = |c: char| family.contains(&c);
-    let is_active = |c: char| {
-        is_digit(c) || [p.decimal, p.exponent, p.grouping, p.digit, p.pattern].contains(&c)
-    };
+/// Whether `c` is one of the characters that make the active part of a sub-picture.
+fn is_active(c: char, p: &Props) -> bool {
+    p.is_digit(c) || [p.decimal, p.exponent, p.grouping, p.digit, p.pattern].contains(&c)
+}
 
-    let sub_pictures: Vec<&'p [T]> = pic.split(|&c| c.ch() == p.pattern).take(3).collect();
-    if sub_pictures.len() > 2 {
-        return Err(Error::new("D3080"));
+fn split_parts<'p>(sub: &'p str, p: &Props) -> Parts<'p> {
+    let is_mark = |c: char| is_active(c, p) && c != p.exponent;
+    let prefix = &sub[..sub.find(is_mark).unwrap_or(0)];
+    let suffix = match sub.char_indices().rev().find(|&(_, c)| is_mark(c)) {
+        Some((i, c)) => &sub[i + c.len_utf8()..],
+        None => "",
+    };
+    let active = &sub[prefix.len()..sub.len() - suffix.len()];
+    // An index of its characters, or its end.
+    let index = |n: usize| {
+        active
+            .char_indices()
+            .nth(n)
+            .map_or(active.len(), |(i, _)| i)
+    };
+    let (mantissa, exponent) = match sub[prefix.len()..].find(p.exponent) {
+        Some(at) if at <= active.len() => {
+            // jsonata-js indexes the active part with a position taken from the whole
+            // sub-picture; reproduced as is.
+            let position = sub[..prefix.len() + at].chars().count();
+            (
+                &active[..index(position)],
+                Some(&active[index(position + 1)..]),
+            )
+        }
+        _ => (active, None),
+    };
+    let (integer, fractional) = mantissa.split_once(p.decimal).unwrap_or((mantissa, suffix));
+    Parts {
+        prefix,
+        suffix,
+        active,
+        mantissa,
+        exponent,
+        integer,
+        fractional,
+        sub,
     }
+}
 
-    let split_parts = |sub: &'p [T]| -> Parts<'p, T> {
-        let is_mark = |c: &T| is_active(c.ch()) && c.ch() != p.exponent;
-        let prefix_len = sub.iter().position(is_mark).unwrap_or(0);
-        let prefix = &sub[..prefix_len];
-        let suffix = match sub.iter().rposition(is_mark) {
-            Some(i) => &sub[i + 1..],
-            None => &sub[sub.len()..],
-        };
-        let active_part = &sub[prefix.len()..sub.len() - suffix.len()];
-        let exponent_position = index_of(sub, p.exponent, prefix.len());
-        let (mantissa, exponent) = match exponent_position {
-            Some(e) if e <= sub.len() - suffix.len() => {
-                // jsonata-js indexes the active part with a position taken from the whole
-                // sub-picture; reproduced as is.
-                let len = active_part.len();
-                (
-                    &active_part[..e.min(len)],
-                    Some(&active_part[(e + 1).min(len)..]),
-                )
+/// The first rule, the last one checked, that a sub-picture breaks.
+fn validate_parts(parts: &Parts<'_>, p: &Props, poll: &dyn Poll) -> Result<()> {
+    let is_digit = |c: char| p.is_digit(c);
+    let sub = parts.sub;
+    let mut error = None;
+    let decimal_pos = sub.find(p.decimal);
+    if decimal_pos != sub.rfind(p.decimal) {
+        error = Some("D3081");
+    }
+    if sub.find(p.percent) != sub.rfind(p.percent) {
+        error = Some("D3082");
+    }
+    if sub.find(p.per_mille) != sub.rfind(p.per_mille) {
+        error = Some("D3083");
+    }
+    if sub.contains(p.percent) && sub.contains(p.per_mille) {
+        error = Some("D3084");
+    }
+    if !parts.mantissa.contains(|c| p.counts(c)) {
+        error = Some("D3085");
+    }
+    poll.poll(0)?;
+    if parts.active.contains(|c| !is_active(c, p)) {
+        error = Some("D3086");
+    }
+    poll.poll(0)?;
+    match decimal_pos {
+        Some(d) => {
+            if sub[..d].ends_with(p.grouping)
+                || sub[d + p.decimal.len_utf8()..].starts_with(p.grouping)
+            {
+                error = Some("D3087");
             }
-            _ => (active_part, None),
-        };
-        let (integer, fractional) = match index_of(mantissa, p.decimal, 0) {
-            None => (mantissa, suffix),
-            Some(d) => (&mantissa[..d], &mantissa[d + 1..]),
-        };
-        Parts {
-            prefix,
-            suffix,
-            active: active_part,
-            mantissa,
-            exponent,
-            integer,
-            fractional,
-            sub,
         }
-    };
+        None => {
+            if parts.integer.ends_with(p.grouping) {
+                error = Some("D3088");
+            }
+        }
+    }
+    let mut grouped = false;
+    if sub
+        .chars()
+        .any(|c| std::mem::replace(&mut grouped, c == p.grouping) && grouped)
+    {
+        error = Some("D3089");
+    }
+    poll.poll(0)?;
+    if let Some(pos) = parts.integer.find(p.digit)
+        && parts.integer[..pos].contains(is_digit)
+    {
+        error = Some("D3090");
+    }
+    if let Some(pos) = parts.fractional.rfind(p.digit)
+        && parts.fractional[pos..].contains(is_digit)
+    {
+        error = Some("D3091");
+    }
+    if let Some(exponent) = parts.exponent {
+        if !exponent.is_empty() && (sub.contains(p.percent) || sub.contains(p.per_mille)) {
+            error = Some("D3092");
+        }
+        if exponent.is_empty() || exponent.contains(|c| !is_digit(c)) {
+            error = Some("D3093");
+        }
+    }
+    poll.poll(0)?;
+    match error {
+        Some(code) => Err(Error::new(code)),
+        None => Ok(()),
+    }
+}
 
-    let validate = |parts: &Parts<'p, T>| -> Result<()> {
-        let mut error = None;
-        let sub = parts.sub;
-        let decimal_pos = index_of(sub, p.decimal, 0);
-        if decimal_pos != last_index_of(sub, p.decimal) {
-            error = Some("D3081");
-        }
-        if index_of(sub, p.percent, 0) != last_index_of(sub, p.percent) {
-            error = Some("D3082");
-        }
-        if index_of(sub, p.per_mille, 0) != last_index_of(sub, p.per_mille) {
-            error = Some("D3083");
-        }
-        if holds(sub, p.percent) && holds(sub, p.per_mille) {
-            error = Some("D3084");
-        }
-        if !parts
-            .mantissa
-            .iter()
-            .any(|&c| is_digit(c.ch()) || c.ch() == p.digit)
-        {
-            error = Some("D3085");
-        }
-        if parts.active.iter().any(|&c| !is_active(c.ch())) {
-            error = Some("D3086");
-        }
-        let at = |i: usize| sub.get(i).map(|&c| c.ch());
-        match decimal_pos {
-            Some(d) => {
-                let before = d.checked_sub(1).and_then(at);
-                if before == Some(p.grouping) || at(d + 1) == Some(p.grouping) {
-                    error = Some("D3087");
-                }
+/// Analyses a sub-picture of `picture`.
+fn analyse_parts(parts: &Parts<'_>, picture: &str, p: &Props, poll: &dyn Poll) -> Result<Analysis> {
+    let digits = |part: &str| part.chars().filter(|&c| p.is_digit(c)).count();
+    let counts = |part: &str| part.chars().filter(|&c| p.counts(c)).count();
+    // The integer part's separators from the right, each with the digits from it to the end:
+    // regular when they are the multiples of the first one's, each once.
+    let (mut integer_digits, mut separators, mut step, mut regular) = (0, 0, 0, true);
+    for c in parts.integer.chars().rev() {
+        integer_digits += usize::from(p.counts(c));
+        if c == p.grouping {
+            separators += 1;
+            if separators == 1 {
+                step = integer_digits;
             }
-            None => {
-                if parts.integer.last().map(|&c| c.ch()) == Some(p.grouping) {
-                    error = Some("D3088");
-                }
-            }
+            regular &= integer_digits == separators * step;
         }
-        if sub
-            .windows(2)
-            .any(|w| w[0].ch() == p.grouping && w[1].ch() == p.grouping)
-        {
-            error = Some("D3089");
-        }
-        if let Some(pos) = index_of(parts.integer, p.digit, 0)
-            && parts.integer[..pos].iter().any(|&c| is_digit(c.ch()))
-        {
-            error = Some("D3090");
-        }
-        if let Some(pos) = last_index_of(parts.fractional, p.digit)
-            && parts.fractional[pos..].iter().any(|&c| is_digit(c.ch()))
-        {
-            error = Some("D3091");
-        }
-        if let Some(exp) = parts.exponent {
-            if !exp.is_empty() && (holds(sub, p.percent) || holds(sub, p.per_mille)) {
-                error = Some("D3092");
-            }
-            if exp.is_empty() || exp.iter().any(|&c| !is_digit(c.ch())) {
-                error = Some("D3093");
-            }
-        }
-        match error {
-            Some(code) => Err(Error::new(code)),
-            None => Ok(()),
-        }
-    };
-
-    let analyse = |parts: &Parts<'p, T>| -> Analysis {
-        let counts = |c: &T| is_digit(c.ch()) || c.ch() == p.digit;
-        let grouping_positions = |part: &[T], to_left: bool| -> Vec<usize> {
-            // The separators' indexes: the first in `part`, the next ones searched for in the
-            // integer part, as jsonata-js does even for the fraction. Each is past the one
-            // before, so that the digits before each are counted in one pass, rather than for
-            // each separator, which made a long grouped picture quadratic (0.36 #23), or kept
-            // for each index of the part, which took eight bytes per character (0.40 #28).
-            let mut at = Vec::new();
-            let mut gp = index_of(part, p.grouping, 0);
-            while let Some(g) = gp {
-                at.push(g.min(part.len()));
-                gp = index_of(parts.integer, p.grouping, g + 1);
-            }
-            let total = part.iter().filter(|&c| counts(c)).count();
-            let mut before = 0;
-            let mut read = 0;
-            for g in &mut at {
-                before += part[read..*g].iter().filter(|&c| counts(c)).count();
-                read = *g;
-                *g = if to_left { before } else { total - before };
-            }
-            at
-        };
-        let integer_grouping = grouping_positions(parts.integer, false);
-        let regular_grouping = regular(&integer_grouping);
-        let fractional_grouping = grouping_positions(parts.fractional, true);
-        let mut min_integer = parts.integer.iter().filter(|&&c| is_digit(c.ch())).count();
-        let scaling = min_integer;
-        let mut min_fraction = parts
-            .fractional
-            .iter()
-            .filter(|&&c| is_digit(c.ch()))
-            .count();
-        let mut max_fraction = parts.fractional.iter().filter(|&c| counts(c)).count();
-        let exponent_present = parts.exponent.is_some();
-        if min_integer == 0 && max_fraction == 0 {
-            if exponent_present {
-                min_fraction = 1;
-                max_fraction = 1;
-            } else {
-                min_integer = 1;
-            }
-        }
-        if exponent_present && min_integer == 0 && holds(parts.integer, p.digit) {
+    }
+    let regular_grouping = if regular { step } else { 0 };
+    poll.poll(0)?;
+    let mut min_integer = digits(parts.integer);
+    let scaling = min_integer;
+    let mut min_fraction = digits(parts.fractional);
+    let mut max_fraction = counts(parts.fractional);
+    if min_integer == 0 && max_fraction == 0 {
+        if parts.exponent.is_some() {
+            min_fraction = 1;
+            max_fraction = 1;
+        } else {
             min_integer = 1;
         }
-        if min_integer == 0 && min_fraction == 0 {
-            min_fraction = 1;
-        }
-        let min_exponent = parts
-            .exponent
-            .map_or(0, |e| e.iter().filter(|&&c| is_digit(c.ch())).count());
-        Analysis {
-            integer_grouping,
-            regular_grouping,
-            min_integer,
-            scaling,
-            prefix: parts.prefix.iter().map(|&c| c.ch()).collect(),
-            fractional_grouping,
-            min_fraction,
-            max_fraction,
-            min_exponent,
-            suffix: parts.suffix.iter().map(|&c| c.ch()).collect(),
-            percent: holds(parts.sub, p.percent),
-            per_mille: holds(parts.sub, p.per_mille),
+    }
+    if parts.exponent.is_some() && min_integer == 0 && parts.integer.contains(p.digit) {
+        min_integer = 1;
+    }
+    if min_integer == 0 && min_fraction == 0 {
+        min_fraction = 1;
+    }
+    let min_exponent = parts.exponent.map_or(0, digits);
+    poll.poll(0)?;
+    // Every part is a slice of the picture, or empty.
+    let range = |part: &str| {
+        let start = (part.as_ptr() as usize).wrapping_sub(picture.as_ptr() as usize);
+        if part.is_empty() {
+            0..0
+        } else {
+            start..start + part.len()
         }
     };
-
-    let parts: Vec<Parts<'p, T>> = sub_pictures.into_iter().map(split_parts).collect();
-    for part in &parts {
-        validate(part)?;
-    }
-    let mut variables: Vec<Analysis> = parts.iter().map(analyse).collect();
-    if variables.len() == 1 {
-        let mut negative = variables[0].clone();
-        negative.prefix = format!("{}{}", p.minus, negative.prefix);
-        variables.push(negative);
-    }
-    let negative = variables.pop();
-    let positive = variables.pop();
-    match (positive, negative) {
-        (Some(positive), Some(negative)) => Ok([positive, negative]),
-        _ => Err(Error::new("D3080")),
-    }
+    Ok(Analysis {
+        regular_grouping,
+        integer_grouped: separators > 0 && regular_grouping == 0,
+        integer_digits,
+        min_integer,
+        scaling,
+        minus: false,
+        prefix: range(parts.prefix),
+        integer: range(parts.integer),
+        fractional: range(parts.fractional),
+        fractional_grouped: parts.fractional.contains(p.grouping),
+        min_fraction,
+        max_fraction,
+        min_exponent,
+        suffix: range(parts.suffix),
+        percent: parts.sub.contains(p.percent),
+        per_mille: parts.sub.contains(p.per_mille),
+    })
 }
 
-fn format_picture(picture: &Picture, value: f64) -> String {
+/// Formats `value`, failing with `U1001` when the text would be longer than `max` bytes, before
+/// the digits and the separators the picture asks for are written.
+fn format_picture(picture: &Picture, value: f64, max: usize, poll: &dyn Poll) -> Result<String> {
     let p = &picture.props;
     let family = &picture.family;
-    let variables = &picture.variables;
+    let check = |len: usize| match len > max {
+        true => Err(crate::value::string_too_long(max)),
+        false => Ok(()),
+    };
     // JSON has no NaN, but a host can bind one.
     if value.is_nan() {
-        return p.nan.to_string();
+        check(p.nan().len())?;
+        return Ok(p.nan().to_owned());
     }
-    let pic = if value >= 0.0 {
-        &variables[0]
-    } else {
-        &variables[1]
-    };
+    let pic = &picture.variables[usize::from(value < 0.0)];
+    let minus = if pic.minus { p.minus() } else { "" };
+    let prefix = &picture.source[pic.prefix.clone()];
+    let suffix = &picture.source[pic.suffix.clone()];
+    let affixes = minus.len() + prefix.len() + suffix.len();
     let adjusted = if pic.percent {
         value * 100.0
     } else if pic.per_mille {
@@ -956,7 +989,8 @@ fn format_picture(picture: &Picture, value: f64) -> String {
     };
     // A number that `%` or `‰` scales past the largest double.
     if !adjusted.is_finite() {
-        return format!("{}{}{}", pic.prefix, p.infinity, pic.suffix);
+        check(affixes + p.infinity().len())?;
+        return Ok([minus, prefix, p.infinity(), suffix].concat());
     }
 
     // The mantissa and the exponent are scaled and rounded on the number's decimal digits.
@@ -983,8 +1017,18 @@ fn format_picture(picture: &Picture, value: f64) -> String {
         mantissa.round(dp);
         *e += 1;
     }
+    // What goes around the mantissa: a digit takes a byte at least.
+    let around = match exponent {
+        Some(e) if e < 0 => affixes + p.exponent.len_utf8() + p.minus().len() + pic.min_exponent,
+        Some(_) => affixes + p.exponent.len_utf8() + pic.min_exponent,
+        None => affixes,
+    };
+    check(around + pic.min_integer + pic.min_fraction)?;
     let mut s = Vec::with_capacity(32);
-    mantissa.write(pic.max_fraction, family, &mut s);
+    // The zeros at the end are taken off below: those past the number's own digits, which the
+    // optional digits of the picture ask for, are not written, but for the decimal point.
+    let places = usize::try_from(-mantissa.exponent).unwrap_or(0);
+    mantissa.write(places.max(pic.max_fraction.min(1)), family, &mut s);
     match s.iter().position(|&c| c == '.') {
         None => s.push(p.decimal),
         Some(i) => s[i] = p.decimal,
@@ -994,7 +1038,8 @@ fn format_picture(picture: &Picture, value: f64) -> String {
     while s.last() == Some(&p.zero) {
         s.pop();
     }
-    let mut decimal_pos = index_of(&s, p.decimal, 0).unwrap_or(s.len());
+    let decimal_index = |s: &[char]| s.iter().position(|&c| c == p.decimal).unwrap_or(s.len());
+    let mut decimal_pos = decimal_index(&s);
     let pad_left = pic.min_integer as isize - decimal_pos as isize;
     let pad_right = pic.min_fraction as isize - (s.len() as isize - decimal_pos as isize - 1);
     if pad_left > 0 {
@@ -1003,46 +1048,52 @@ fn format_picture(picture: &Picture, value: f64) -> String {
     if pad_right > 0 {
         s.extend(std::iter::repeat_n(p.zero, pad_right as usize));
     }
-    decimal_pos = index_of(&s, p.decimal, 0).unwrap_or(s.len());
+    decimal_pos = decimal_index(&s);
+    poll.poll(0)?;
+    // The separators, counted before they are written. The decimal point may go.
+    let groups = decimal_pos
+        .saturating_sub(1)
+        .checked_div(pic.regular_grouping);
+    let mut separators = groups.unwrap_or(0);
+    if pic.integer_grouped {
+        separators += picture.integer_separators(pic, decimal_pos).count();
+    }
+    if pic.fractional_grouped {
+        separators += picture.fraction_separators(pic).count();
+    }
+    check(around + s.len() - 1 + separators.saturating_mul(p.grouping.len_utf8()))?;
+    poll.poll(0)?;
     // The indexes each separator goes in at, as one inserted at a time sees the text.
-    if let Some(group_count) =
-        ((decimal_pos as isize - 1).max(0) as usize).checked_div(pic.regular_grouping)
-    {
+    if let Some(groups) = groups {
         // From the left, each after the ones already in, where jsonata-js goes from the right.
         let group = pic.regular_grouping;
-        let at = (1..=group_count)
+        let at = (1..=groups)
             .rev()
             .enumerate()
             .map(move |(done, n)| decimal_pos - n * group + done);
         insert_all(&mut s, p.grouping, at);
-    } else {
-        // A separator needs a digit on its left. jsonata-js inserts one anyway, counting a
-        // negative index from the end (`$formatNumber(1234, '#,##,##0')` is "12,34,");
-        // jlens skips it (compatibility.md).
-        let at = pic.integer_grouping.iter().scan(decimal_pos, |dp, &pos| {
-            Some((pos < *dp).then(|| {
-                *dp += 1;
-                *dp - 1 - pos
-            }))
-        });
-        insert_all(&mut s, p.grouping, at.flatten());
+    } else if pic.integer_grouped {
+        let at = picture.integer_separators(pic, decimal_pos);
+        insert_all(&mut s, p.grouping, at);
     }
-    decimal_pos = index_of(&s, p.decimal, 0).unwrap_or(s.len());
-    let len = s.len();
-    let at = pic
-        .fractional_grouping
-        .iter()
-        .enumerate()
-        .map(move |(done, &pos)| (pos + decimal_pos + 1).min(len + done));
-    insert_all(&mut s, p.grouping, at);
-    decimal_pos = index_of(&s, p.decimal, 0).unwrap_or(s.len());
+    if pic.fractional_grouped {
+        decimal_pos = decimal_index(&s);
+        let len = s.len();
+        let at = picture
+            .fraction_separators(pic)
+            .enumerate()
+            .map(move |(done, digits)| (digits + decimal_pos + 1).min(len + done));
+        insert_all(&mut s, p.grouping, at);
+    }
+    decimal_pos = decimal_index(&s);
     // Only a separator with no digit after it: an exponent picture with no separator, such as
     // `#e0`, still has a fractional digit (jsonata-js #896, after 2.3.3).
     if decimal_pos + 1 == s.len() {
         s.pop();
     }
-    let mut out = String::with_capacity(pic.prefix.len() + s.len() + pic.suffix.len() + 8);
-    out.push_str(&pic.prefix);
+    let mut out = String::with_capacity(around + s.len() + 8);
+    out.push_str(minus);
+    out.push_str(prefix);
     out.extend(s);
     if let Some(e) = exponent {
         let mut digits = Vec::new();
@@ -1053,7 +1104,7 @@ fn format_picture(picture: &Picture, value: f64) -> String {
         .write(0, family, &mut digits);
         out.push(p.exponent);
         if e < 0 {
-            out.push_str(&p.minus);
+            out.push_str(p.minus());
         }
         out.extend(std::iter::repeat_n(
             p.zero,
@@ -1061,19 +1112,21 @@ fn format_picture(picture: &Picture, value: f64) -> String {
         ));
         out.extend(digits);
     }
-    out.push_str(&pic.suffix);
-    out
+    out.push_str(suffix);
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn fmt_with(v: f64, picture: &str, props: Props) -> String {
+        let picture = Picture::parse(picture.into(), props, &Unpolled).unwrap();
+        format_picture(&picture, v, usize::MAX, &Unpolled).unwrap()
+    }
+
     fn fmt(v: f64, picture: &str) -> String {
-        format_picture(
-            &Picture::parse(picture.into(), Props::default()).unwrap(),
-            v,
-        )
+        fmt_with(v, picture, Props::default())
     }
 
     #[test]
@@ -1091,8 +1144,7 @@ mod tests {
             zero: '\u{D7FF}',
             ..Props::default()
         };
-        let picture = Picture::parse("\u{D7FF}".into(), p).unwrap();
-        assert_eq!(format_picture(&picture, 5.0), "\u{FFFD}");
+        assert_eq!(fmt_with(5.0, "\u{D7FF}", p), "\u{FFFD}");
     }
 
     #[test]
@@ -1187,14 +1239,13 @@ mod tests {
         assert_eq!(fmt(f64::NEG_INFINITY, "#,##0.00;(#,##0.00)"), "(Infinity)");
         assert_eq!(fmt(f64::INFINITY, "0.0e0"), "Infinity");
         assert_eq!(fmt(1e308, "0%"), "Infinity%");
-        let p = Props {
-            nan: Cow::Borrowed("not a number"),
-            infinity: Cow::Borrowed("∞"),
+        let props = || Props {
+            nan: Some("not a number".into()),
+            infinity: Some("∞".into()),
             ..Props::default()
         };
-        let picture = Picture::parse("0.00".into(), p).unwrap();
-        assert_eq!(format_picture(&picture, f64::NAN), "not a number");
-        assert_eq!(format_picture(&picture, f64::INFINITY), "∞");
+        assert_eq!(fmt_with(f64::NAN, "0.00", props()), "not a number");
+        assert_eq!(fmt_with(f64::INFINITY, "0.00", props()), "∞");
     }
 
     #[test]

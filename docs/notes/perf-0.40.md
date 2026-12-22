@@ -1563,3 +1563,56 @@ two at +3.6%, read +0.5 and +0.1% in a second run. An evaluation has two more ce
 nothing else on its way without a timeout.
 
 **Size.** 755 KiB gzipped, 1.9 more than before, of a budget of 760.
+
+## #54: pictures and `$clone` of a text, within the limits
+
+**Long texts** (the release CLI on the Ryzen under Windows, one run each; texts of 10 MB,
+`--max-string-length 10` unless said; the peak of the memory committed, the input alone taking
+29 MB, and the time of the whole process, which reads the input in 25 to 50 ms):
+
+| | Before | After |
+|---|---:|---:|
+| `$formatNumber(1, "0,0,…0")` | 297 MB, 337 ms | 29 MB, 93 ms |
+| The same under `--timeout 50` | `U1001` after 340 ms | `D1012` after 82 ms |
+| `$formatNumber(1, "#,#,…0")`, which gives "1" | 219 MB, 362 ms | 29 MB, 91 ms |
+| `$formatNumber` of eight pictures whose options give three signs of 10 MB | 368 MB, 139 ms | 29 MB, 26 ms |
+| `$formatInteger(1, "aa…0")` | 757 MB, 492 ms | 29 MB, 41 ms |
+| `$parseInteger("1", "aa…0")`, which gives 1 | 799 MB, 570 ms | 29 MB, 159 ms |
+| `$fromMillis(120, "[f::…0]")` | 1,395 MB, 982 ms | 29 MB, 109 ms |
+| The same under `--timeout 50` | `U1001` after 982 ms | `D1012` after 82 ms |
+| `$fromMillis(120, "[Y][Y]…")` | 1,481 MB, 743 ms | 29 MB, 240 ms |
+| `$fromMillis(120, "[ Y][ Y]…")` | 1,481 MB, 630 ms | 51 MB, 219 ms |
+| `$toMillis("2018", "[Y][Y]…")`, which gives nothing | 1,481 MB, 742 ms | 29 MB, 232 ms |
+| `$clone(?)` of a million items (2 MB), `--max-array-length 10` | 176 MB, passed | 14 MB, `U1001` |
+| The same without a limit | 176 MB, 92 ms | 77 MB, 59 ms |
+
+**Short pictures** (a probe that links both cores, `$map` over 5,000 numbers, the fastest of 60
+rounds taken in turn, on the Ryzen under Windows; ns a call, the lambda's call among them):
+
+| | Before | After | |
+|---|---:|---:|---:|
+| `$formatInteger(…, '#,##0')` | 1,382 | 1,167 | −15.5% |
+| `$formatInteger(…, 'w')` | 1,698 | 1,754 | +3.3% |
+| `$fromMillis(…)` | 8,283 | 3,734 | −54.9% |
+| `$fromMillis(…, '[D1o] [MNn] [Y]')` | 3,431 | 2,019 | −41.2% |
+| `$toMillis('2018-03-23', '[Y0001]-[M01]-[D01]')` | 5,595 | 4,508 | −19.4% |
+| `$parseInteger('1,234', '#,##0')` | 1,406 | 1,171 | −16.7% |
+
+`$formatNumber` read from −0.4 to +4.1% with `'#,##0.00'` in five runs of the same code or of one
+that changed only the dates, so it was built again with its functions and blocks aligned, in two
+runs that agree within 1%:
+
+| Aligned | Before | After | |
+|---|---:|---:|---:|
+| `$formatNumber(…, '#,##0.00')` | 1,295 | 1,291 | −0.3% |
+| `$formatNumber(…, '#,##,##0.00')`, irregular groups | 1,302 | 1,352 | +3.9% |
+| `$formatNumber(…, '#,##0.0%')`, negative | 1,245 | 1,248 | +0.2% |
+| The same with a `minus-sign` | 1,372 | 1,300 | −5.3% |
+| Ten pictures in turn, more than are kept | 2,805 | 2,501 | −10.8% |
+
+**The same texts.** Both cores, linked in one program, gave the same value or the same error for
+36 million random calls of the five functions, half of them under a limit of 0 to 39 bytes, with
+options that share characters with the digits among them, but for the `U1001`s that were false
+before: a marker whose text is shorter than its digits, and an invalid one.
+
+**Size.** 757 KiB gzipped, 2 more than before, of a budget of 760.

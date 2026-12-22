@@ -250,9 +250,24 @@ All notable changes are recorded here. The format follows
   16,384 items is now read in parts under a timeout, looking at the clock between them, and one of
   more than 67,108,864 items fails with `U1004`. In Rust, `Sink::check_limits` lets a `Source` do
   the same.
+- Pictures within `max_string_length` and the timeout (0.40 #54). `$formatNumber`,
+  `$formatInteger` and `$fromMillis` counted a picture's separators only once written, and kept
+  a list of its characters, separators and markers: under a limit of 10 bytes, a picture of
+  10 MB took up to 1.5 GB before it failed, and up to a second whatever the timeout. It now
+  takes little besides its text, in these functions, `$parseInteger` and `$toMillis`. The
+  strings of `$formatNumber`'s options are counted, and an evaluation no longer keeps long ones
+  with its pictures (eight results of a few digits held 348 MB). A marker whose text is short
+  no longer fails for its digits (`[Z0000:00t]` is "Z" under a limit of 1), and an invalid
+  marker fails with its own code whatever the limit.
+- `$clone(?)` of a text, which reads it as JSON as in jsonata-js, stays within the limits and the
+  steps (0.40 #54): a million items passed `max_array_length` 10, held in 176 MB. A text nested
+  from 128 to 1,000 levels, which failed with `D3141`, is read.
 
 ### Changed
 
+- Formatting and reading dates with a picture is faster, as the picture is read without copies
+  (0.40 #54): on a Ryzen, `$fromMillis` takes half the time (8.3 → 3.7 µs with the default
+  picture) and `$toMillis` with a picture 19% less.
 - `$base64decode` ignores a character outside Latin-1 as it ignores any other that is not a
   Base64 digit, as jsonata-js does on Node 22.24.0, 24.24.0 and 26, whose `Buffer` changed:
   `$base64decode("QUĴJD")` is `"ABC"`. It read the low byte of each UTF-16 code unit, as Node
@@ -398,6 +413,9 @@ All notable changes are recorded here. The format follows
   one more than before from 1,022 values, and about two more for each 1,024 after (`$sum(items.p)`
   over 2,048 items takes 2,056 steps, 2,052 before); `$count(items[c = 'x'])` one more for each
   1,024 items that pass.
+- The options of `$formatNumber` count a visit each, and its `minus-sign`, `infinity` and `NaN`
+  one for each 16 bytes; a text given to `$clone(?)` one for each 16 bytes and one for each item
+  and field it holds (0.40 #54). Only thousands of such calls, or long texts, take more steps.
 
 ### Migration from 0.39
 

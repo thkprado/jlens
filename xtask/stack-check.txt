@@ -30,8 +30,6 @@ jlens-cli::eval::<Tee as Tracer>::*  A Tee holds the two tracers the CLI builds 
 
 # jlens-core: bounded
 jlens-core::datetime::number_to_words::lookup  Recurses on the part of the number above a power of a thousand: a few levels for any double.
-jlens-core::datetime::regular_repeat::gcd  Euclid's algorithm: logarithmic depth.
-jlens-core::functions::numeric::gcd  Euclid's algorithm: logarithmic depth.
 jlens-core::functions::merge_sort  Halves its input: logarithmic depth.
 jlens-core::functions::boolean  any_true calls it on the leaves of an array only, never on an array: two levels.
 jlens-core::functions::strings::substring_range  Calls itself once, with a start of 0, which does not recurse again.

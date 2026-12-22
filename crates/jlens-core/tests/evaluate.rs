@@ -1933,6 +1933,144 @@ fn text_functions_check_the_limit_before_they_copy() {
     }
 }
 
+/// 0.40 #54: `$clone(?)`, which checks no signature, reads a text as JSON, as jsonata-js gives it
+/// to `JSON.parse`, within the limits and the steps: a million items passed an array limit of 10,
+/// and a text nested past 127 levels failed.
+#[test]
+fn a_text_cloned_stays_within_the_limits() {
+    let clone = |text: &str, options: Options| {
+        Expression::compile("$clone(?)($)")
+            .unwrap()
+            .evaluate_with(Some(&json!(text)), &Bindings::new(), &options)
+            .map_err(|e| e.code().to_owned())
+    };
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    // As jsonata-js 2.3.3 gives them.
+    for (text, want) in [
+        (
+            r#" {"a": [1, "x"], "b": null} "#,
+            r#"{"a":[1,"x"],"b":null}"#,
+        ),
+        (r#"{"a": 1, "b": 2, "a": 3}"#, r#"{"a":3,"b":2}"#),
+        (
+            "[0.1234567890123456789, -0, 1e3]",
+            "[0.12345678901234568,0,1000]",
+        ),
+        (r#""\ud83d\ude00""#, r#""😀""#),
+        ("true", "true"),
+        ("[[], {}]", "[[],{}]"),
+        (&nested(1_000), &nested(1_000)),
+    ] {
+        let got = clone(text, Options::new()).unwrap().unwrap();
+        assert_eq!(jlens_core::format_json(&got, false), want, "{text}");
+    }
+    for text in ["", "x", "[1,]", "[1] 2", "\u{feff}[1]", "{\"a\"}"] {
+        assert_eq!(clone(text, Options::new()), Err("D3141".into()), "{text}");
+    }
+    assert_eq!(clone(&nested(1_001), Options::new()), Err("U1001".into()));
+    let arrays = |max| Options::new().max_array_length(max);
+    let text = r#"{"a": {"b": [1, 2, 3]}, "c": [[]]}"#;
+    assert!(clone(text, arrays(3)).is_ok());
+    assert_eq!(clone(text, arrays(2)), Err("U1001".into()));
+    // A text not longer than the limit has no string that is.
+    let strings = |max| Options::new().max_string_length(max);
+    assert!(clone(text, strings(text.len())).is_ok());
+    assert_eq!(clone(text, strings(text.len() - 1)), Err("U1001".into()));
+    // Its bytes are visits, and so is each item: 100,000 of two bytes.
+    let long = format!("[{}0]", "0,".repeat(99_999));
+    let count = |max| {
+        Expression::compile("$count($clone(?)($))")
+            .unwrap()
+            .evaluate_with(
+                Some(&json!(long)),
+                &Bindings::new(),
+                &Options::new().max_steps(max),
+            )
+            .map_err(|e| e.code().to_owned())
+    };
+    assert_eq!(count(105), Err("U1006".into()));
+    assert_eq!(count(120), Ok(Some(json!(100_000))));
+    // A read that fails deep inside a value gives the evaluation's error, not the parser's.
+    let deep = format!("{}[1, 2, 3]{}", r#"{"a": "#.repeat(900), "}".repeat(900));
+    std::thread::scope(|scope| {
+        let small = std::thread::Builder::new().stack_size(256 * 1024);
+        let read = || clone(&deep, arrays(2));
+        let got = small.spawn_scoped(scope, read).unwrap().join().unwrap();
+        assert_eq!(got, Err("U1001".into()));
+    });
+}
+
+/// 0.40 #54: a picture fails a limit only for what it writes, and one that is not valid fails
+/// with its own code. The strings of `$formatNumber`'s options are counted, and a long picture
+/// reads the clock.
+#[test]
+fn pictures_are_limited_by_what_they_write() {
+    let evaluate = |source: &str, input: serde_json::Value, options: Options| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(Some(&input), &Bindings::new(), &options)
+            .map(|v| v.unwrap_or(json!(null)))
+            .map_err(|e| e.code().to_owned())
+    };
+    let ten = || Options::new().max_string_length(10);
+    let long = |before: &str, unit: &str, after: &str| {
+        json!(format!("{before}{}{after}", unit.repeat(100_000)))
+    };
+    for (source, input, want) in [
+        ("$formatNumber(1, $)", long("", "0,", "0"), Err("U1001")),
+        ("$formatNumber(1, $)", long("", "00,0,", "0"), Err("U1001")),
+        ("$formatNumber(1, $)", long("0.0", ",0", ""), Err("U1001")),
+        ("$formatNumber(1, $)", long("0e", "0", ""), Err("U1001")),
+        ("$formatInteger(1, $)", long("", "a", "0"), Err("U1001")),
+        ("$formatInteger(1, $)", long("", "ab", "0"), Err("U1001")),
+        ("$fromMillis(120, $)", long("[f", ":", "0]"), Err("U1001")),
+        ("$fromMillis(120, $)", long("[Y", ":", "0]"), Err("U1001")),
+        ("$fromMillis(120, $)", long("", "[Y]", ""), Err("U1001")),
+        // Digits and separators that are not written.
+        ("$formatNumber(1, $)", long("", "#,", "0"), Ok("1")),
+        ("$formatNumber(1.5, $)", long("0.", "#", ""), Ok("1.5")),
+        ("$formatInteger(1, $)", long("", "#", "0"), Ok("1")),
+        ("$formatInteger(1, $)", long("", "###,", "##0"), Ok("1")),
+        ("$fromMillis(120, $)", long("[f0", ":", "]"), Ok("1")),
+        ("$fromMillis(0, $)", json!("[Z0000:00t]"), Ok("Z")),
+        (
+            "$formatNumber(1, '0', {'minus-sign': $})",
+            long("", "-", ""),
+            Ok("1"),
+        ),
+        (
+            "$formatNumber(-1, '0', {'minus-sign': $})",
+            long("", "-", ""),
+            Err("U1001"),
+        ),
+        // An invalid part, after what passes the limit.
+        ("$fromMillis(0, $)", long("", "[Y]", "[q]"), Err("D3132")),
+        ("$fromMillis(0, $)", long("", "[Y]", "[Y"), Err("D3135")),
+    ] {
+        let got = evaluate(source, input, ten());
+        assert_eq!(
+            got,
+            want.map(|v| json!(v)).map_err(str::to_owned),
+            "{source}"
+        );
+    }
+    let signs = "$formatNumber(1, '0', {'minus-sign': $, 'NaN': $})";
+    let steps = |max| Options::new().max_steps(max);
+    // Two strings of 1.6 MB, a visit for each 16 bytes.
+    let sign = || json!("-".repeat(1_600_000));
+    assert_eq!(evaluate(signs, sign(), steps(190)), Err("U1006".into()));
+    assert_eq!(evaluate(signs, sign(), steps(210)), Ok(json!("1")));
+    let timeout = Options::new().timeout(std::time::Duration::from_millis(5));
+    for (source, unit) in [
+        ("$formatNumber(1, $ & '0')", "0,"),
+        ("$fromMillis(0, $)", "[Y]"),
+        ("$toMillis('2018', $)", "[Y]"),
+    ] {
+        let got = evaluate(source, json!(unit.repeat(1_000_000)), timeout.clone());
+        assert_eq!(got, Err("D1012".into()), "{source}");
+    }
+}
+
 #[test]
 fn the_result_size_cap_counts_shared_values() {
     let code = |source: &str, options: &Options| {

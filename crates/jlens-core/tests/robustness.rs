@@ -2029,6 +2029,115 @@ proptest! {
     }
 }
 
+/// Pieces of `$formatNumber`'s pictures, and strings for its options: some share a character
+/// with the digits or with each other.
+const NUMBER_PARTS: &[&str] = &[
+    "0", "0", "00", "#", "#", "#,##0", "0,", "#,", "0,00,0", ".", ".0", ".0,0", "e0", "e", ";",
+    "%", "‰", "x", "é", "-", "(", "1", "0", "\u{FFFD}",
+];
+const OPTION_PARTS: &[&str] = &[
+    "0", "0", ".", ",", "#", "%", "x", "é", "ab", "\u{D7FF}", "\u{7FB}",
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    /// A picture gives under a size limit the text it gives without one, or `U1001` when the
+    /// text is longer than the limit: what is checked before the text is written is no more
+    /// than what is written (0.40 #54). One that fails without a limit fails with its own code,
+    /// or with `U1001` for the parts before.
+    #[test]
+    fn a_picture_fails_a_limit_only_when_its_text_passes_it(
+        date in pieces(PICTURE_PARTS, 8),
+        number in pieces(NUMBER_PARTS, 8),
+        options in prop::collection::vec(
+            (
+                prop::sample::select(&[
+                    "decimal-separator", "grouping-separator", "exponent-separator", "zero-digit",
+                    "digit", "minus-sign", "infinity", "percent",
+                ][..]),
+                pieces(OPTION_PARTS, 3),
+            ),
+            0..3,
+        ),
+        value in prop_oneof![
+            Just(0.0), Just(1e308), Just(-1e308), Just(5e-324), -1e7..1e7, -2.0..2.0,
+        ],
+        limit in 0usize..30,
+    ) {
+        let options: serde_json::Map<_, _> =
+            options.into_iter().map(|(k, v)| (k.to_owned(), json!(v))).collect();
+        let bindings = Bindings::new()
+            .var("d", json!(date))
+            .var("n", json!(number))
+            .var("o", json!(options))
+            .var("v", json!(value));
+        for source in [
+            "$formatNumber($v, $n, $o)",
+            "$formatInteger($v, $d)",
+            "$formatInteger($v, $n)",
+            "$fromMillis(1544450400120, $d)",
+            "$fromMillis(1544450400000, $d, '-0330')",
+        ] {
+            let expr = Expression::compile(source).unwrap();
+            let under = |options: &Options| {
+                let result = expr.evaluate_with(None, &bindings, options);
+                result.map_err(|e| e.code().to_owned())
+            };
+            let whole = under(&Options::new());
+            let limited = under(&Options::new().max_string_length(limit));
+            let passes = match &whole {
+                Ok(text) => text.as_ref().and_then(|t| t.as_str()).unwrap().len() > limit,
+                Err(_) => limited.as_ref().is_err_and(|code| code == "U1001"),
+            };
+            let want = if passes { Err("U1001".to_owned()) } else { whole };
+            prop_assert_eq!(limited, want, "{} {:?} {:?}", source, date, number);
+        }
+    }
+
+    /// `$clone(?)` of a text is the value the text writes, within a limit on the items of an
+    /// array when none of its arrays has more, and in an audit as outside one (0.40 #54).
+    #[test]
+    fn a_text_cloned_is_the_value_it_writes(value in json_value(), limit in 1usize..5) {
+        fn longest(value: &serde_json::Value) -> usize {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter().map(longest).max().unwrap_or(0).max(items.len())
+                }
+                serde_json::Value::Object(fields) => {
+                    fields.values().map(longest).max().unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }
+        let expr = Expression::compile("{'v': $clone(?)($)}").unwrap();
+        let text = json!(value.to_string());
+        let bindings = Bindings::new();
+        let options = Options::new().max_array_length(limit);
+        let plain = expr.evaluate_with(Some(&text), &bindings, &options);
+        let (audited, _) =
+            expr.evaluate_audited(Some(&text), &bindings, &options, &AuditOptions::full());
+        for result in [plain, audited] {
+            match result {
+                Ok(got) => {
+                    prop_assert!(longest(&value) <= limit);
+                    let want = js_text(&json!({"v": value}));
+                    prop_assert_eq!(js_text(&got.unwrap()), want);
+                }
+                Err(e) => {
+                    prop_assert_eq!(e.code(), "U1001");
+                    prop_assert!(longest(&value) > limit);
+                }
+            }
+        }
+    }
+}
+
+/// The text of a value, its numbers as JavaScript writes them: `1.0` and `1` are one.
+fn js_text(value: &serde_json::Value) -> String {
+    jlens_core::format_json(value, false)
+}
+
 #[test]
 fn fuzz_crashes_stay_fixed() {
     let cases: &[(&str, Result<serde_json::Value, &str>)] = &[

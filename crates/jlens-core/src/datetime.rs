@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use crate::error::{Error, Result};
 use crate::functions::Decimal;
-use crate::value::{Visits, is_js_space, js_number};
+use crate::value::{Poll, Visits, is_js_space, js_number};
 
 const FEW: [&str; 20] = [
     "Zero",
@@ -324,29 +324,38 @@ enum Case {
     Title,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Separator {
+    /// The digits after it, those that can be left out too.
     position: usize,
     character: char,
 }
 
-#[derive(Debug, Clone)]
-struct IntegerFormat {
+/// An integer picture, analysed. Its separators are read from the picture where they are
+/// needed: a list of them took 16 times a picture of 10 MB (0.40 #54).
+#[derive(Debug, Clone, Copy)]
+struct IntegerFormat<'p> {
+    /// The picture without its modifier.
+    picture: &'p str,
     primary: Primary,
     case: Case,
     ordinal: bool,
     zero_code: u32,
     mandatory_digits: usize,
     optional_digits: usize,
-    regular: bool,
-    /// One separator (repeated every `position` digits) when `regular`, otherwise each one.
-    separators: Vec<Separator>,
-    token: String,
+    /// The separator repeated every `position` digits, when those of the picture are regular.
+    regular: Option<Separator>,
+    /// The digits of the picture, those that can be left out too: what a width modifier asks
+    /// for is not among them.
+    positions: usize,
+    /// The bytes of the separators.
+    separators_len: usize,
     /// The exact number of digits to read, when another number follows with no literal between;
     /// 0 or none for any number, and a negative one (`[Y,1--2]`) reads nothing.
     parse_width: Option<i64>,
 }
 
+/// The zero digit of each family of digits, in order.
 const DECIMAL_GROUPS: [u32; 37] = [
     0x30, 0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
     0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80,
@@ -354,141 +363,186 @@ const DECIMAL_GROUPS: [u32; 37] = [
     0xFF10,
 ];
 
-fn analyse_integer_picture(picture: &str) -> Result<IntegerFormat> {
+/// Whether `c` is a digit of the family of `zero`.
+fn in_family(c: char, zero: u32) -> bool {
+    (c as u32).wrapping_sub(zero) < 10
+}
+
+/// The zero digit of the family `c` is a digit of.
+fn digit_family(c: char) -> Option<u32> {
+    if c.is_ascii() {
+        return c.is_ascii_digit().then_some(0x30);
+    }
+    let after = DECIMAL_GROUPS.partition_point(|&zero| zero <= c as u32);
+    let zero = DECIMAL_GROUPS[after.checked_sub(1)?];
+    in_family(c, zero).then_some(zero)
+}
+
+/// Analyses an integer picture and its modifier, `;o` for an ordinal number.
+fn analyse_integer_picture(picture: &str) -> Result<IntegerFormat<'_>> {
+    match picture.rsplit_once(';') {
+        None => analyse_primary(picture, false),
+        Some((primary, modifier)) => analyse_primary(primary, modifier.starts_with('o')),
+    }
+}
+
+/// Analyses an integer picture without its modifier.
+fn analyse_primary(picture: &str, ordinal: bool) -> Result<IntegerFormat<'_>> {
+    let (primary, case) = match picture {
+        "A" => (Primary::Letters, Case::Upper),
+        "a" => (Primary::Letters, Case::Lower),
+        "I" => (Primary::Roman, Case::Upper),
+        "i" => (Primary::Roman, Case::Lower),
+        "W" => (Primary::Words, Case::Upper),
+        "Ww" => (Primary::Words, Case::Title),
+        "w" => (Primary::Words, Case::Lower),
+        _ => (Primary::Sequence, Case::Lower),
+    };
     let mut format = IntegerFormat {
-        primary: Primary::Decimal,
-        case: Case::Lower,
-        ordinal: false,
+        picture,
+        primary,
+        case,
+        ordinal,
         zero_code: 0x30,
         mandatory_digits: 0,
         optional_digits: 0,
-        regular: false,
-        separators: Vec::new(),
-        token: String::new(),
+        regular: None,
+        positions: 0,
+        separators_len: 0,
         parse_width: None,
     };
-    let primary = match picture.rfind(';') {
-        None => picture,
-        Some(i) => {
-            if picture[i + 1..].starts_with('o') {
-                format.ordinal = true;
+    if primary != Primary::Sequence {
+        return Ok(format);
+    }
+    let mut family = None;
+    // The separators from the right: regular when they are one character, at the multiples of
+    // the first one's position, each once.
+    let mut first: Option<Separator> = None;
+    let mut separators = 0;
+    let mut regular = true;
+    for c in picture.chars().rev() {
+        if let Some(zero) = digit_family(c) {
+            format.mandatory_digits += 1;
+            format.positions += 1;
+            if *family.get_or_insert(zero) != zero {
+                return Err(Error::new("D3131"));
             }
-            &picture[..i]
+        } else if c == '#' {
+            format.optional_digits += 1;
+            format.positions += 1;
+        } else {
+            let position = format.positions;
+            let first = first.get_or_insert(Separator {
+                position,
+                character: c,
+            });
+            separators += 1;
+            regular &= position == separators * first.position && c == first.character;
+            format.separators_len += c.len_utf8();
         }
-    };
-    match primary {
-        "A" => {
-            format.case = Case::Upper;
-            format.primary = Primary::Letters;
-        }
-        "a" => format.primary = Primary::Letters,
-        "I" => {
-            format.case = Case::Upper;
-            format.primary = Primary::Roman;
-        }
-        "i" => format.primary = Primary::Roman,
-        "W" => {
-            format.case = Case::Upper;
-            format.primary = Primary::Words;
-        }
-        "Ww" => {
-            format.case = Case::Title;
-            format.primary = Primary::Words;
-        }
-        "w" => format.primary = Primary::Words,
-        _ => {
-            let mut zero: Option<u32> = None;
-            let mut mandatory = 0;
-            let mut optional = 0;
-            let mut separators = Vec::new();
-            let mut position = 0;
-            for c in primary.chars().rev() {
-                let cp = c as u32;
-                if let Some(&group) = DECIMAL_GROUPS.iter().find(|&&g| cp >= g && cp <= g + 9) {
-                    mandatory += 1;
-                    position += 1;
-                    match zero {
-                        None => zero = Some(group),
-                        Some(z) if z != group => return Err(Error::new("D3131")),
-                        _ => {}
-                    }
-                } else if c == '#' {
-                    position += 1;
-                    optional += 1;
-                } else {
-                    separators.push(Separator {
-                        position,
-                        character: c,
-                    });
-                }
-            }
-            if mandatory > 0 {
-                format.primary = Primary::Decimal;
-                format.zero_code = zero.unwrap_or(0x30);
-                format.mandatory_digits = mandatory;
-                format.optional_digits = optional;
-                let regular = regular_repeat(&separators);
-                if regular > 0 {
-                    format.regular = true;
-                    format.separators = vec![Separator {
-                        position: regular,
-                        character: separators[0].character,
-                    }];
-                } else {
-                    format.separators = separators;
-                }
-            } else {
-                format.primary = Primary::Sequence;
-                format.token = primary.to_owned();
-            }
-        }
+    }
+    if let Some(zero) = family {
+        format.primary = Primary::Decimal;
+        format.zero_code = zero;
+        format.regular = first.filter(|first| regular && first.position > 0);
     }
     Ok(format)
 }
 
-fn regular_repeat(separators: &[Separator]) -> usize {
-    let Some(first) = separators.first() else {
-        return 0;
-    };
-    if separators.iter().any(|s| s.character != first.character) {
-        return 0;
+impl<'p> IntegerFormat<'p> {
+    /// The separators of a decimal picture, from the left.
+    fn separators(&self) -> impl Iterator<Item = Separator> + use<'p> {
+        let zero = self.zero_code;
+        let mut position = self.positions;
+        self.picture.chars().filter_map(move |character| {
+            if character == '#' || in_family(character, zero) {
+                position -= 1;
+                return None;
+            }
+            Some(Separator {
+                position,
+                character,
+            })
+        })
     }
-    let indexes: Vec<usize> = separators.iter().map(|s| s.position).collect();
-    fn gcd(a: usize, b: usize) -> usize {
-        if b == 0 { a } else { gcd(b, a % b) }
+
+    /// The error of a picture that is not one jlens formats.
+    fn unsupported(&self) -> Error {
+        Error::new("D3130").with("value", self.picture)
     }
-    let factor = indexes.iter().copied().reduce(gcd).unwrap_or(0);
-    if factor == 0 {
-        return 0;
-    }
-    // A set, as jsonata-js since its pull request #869: a picture can have a million separators.
-    let positions: std::collections::HashSet<usize> = indexes.iter().copied().collect();
-    for i in 1..=indexes.len() {
-        if !positions.contains(&(i * factor)) {
-            return 0;
-        }
-    }
-    factor
 }
 
-fn format_integer_with(value: f64, format: &IntegerFormat) -> Result<String> {
+/// A text written within a size limit: what would pass it fails with `U1001` before it is
+/// written.
+struct Bounded {
+    text: String,
+    max: usize,
+}
+
+impl Bounded {
+    fn new(max: usize) -> Bounded {
+        Bounded {
+            text: String::new(),
+            max,
+        }
+    }
+
+    /// Fails when `bytes` more would pass the limit.
+    fn check(&self, bytes: usize) -> Result<()> {
+        if self.text.len().saturating_add(bytes) > self.max {
+            return Err(crate::value::string_too_long(self.max));
+        }
+        Ok(())
+    }
+
+    fn push_str(&mut self, s: &str) -> Result<()> {
+        self.check(s.len())?;
+        self.text.push_str(s);
+        Ok(())
+    }
+
+    fn push(&mut self, c: char) -> Result<()> {
+        self.check(c.len_utf8())?;
+        self.text.push(c);
+        Ok(())
+    }
+}
+
+/// The bytes read of a picture, which read the clock (and the cancellation token) once every
+/// 64 KiB, for no steps: the call counted them. A part of a picture longer than that is read a
+/// few times between two reads of the clock.
+struct Watch<'p> {
+    poll: &'p dyn Poll,
+    read: usize,
+}
+
+impl Watch<'_> {
+    fn read(&mut self, bytes: usize) -> Result<()> {
+        self.read += bytes;
+        if self.read < 64 * 1024 {
+            return Ok(());
+        }
+        self.read = 0;
+        self.poll.poll(0)
+    }
+}
+
+/// Writes an integer in `format`.
+fn write_integer(out: &mut Bounded, value: f64, format: &IntegerFormat<'_>) -> Result<()> {
     let negative = value < 0.0;
     let value = value.abs();
-    let int = value as u64;
-    let mut out = match format.primary {
-        Primary::Letters => {
-            decimal_to_letters(value, if format.case == Case::Upper { 'A' } else { 'a' })
-        }
+    let upper = format.case == Case::Upper;
+    let text = match format.primary {
+        Primary::Sequence => return Err(format.unsupported()),
+        Primary::Letters => decimal_to_letters(value, if upper { 'A' } else { 'a' }),
         // There is no numeral above M, so a larger number would be a long run of them: §4.6.1
         // allows an upper bound, and above it the token `1` (jsonata-js pull request #869).
         Primary::Roman if value > MAX_ROMAN => integer_digits(value).into_iter().collect(),
         Primary::Roman => {
-            let r = decimal_to_roman(int);
-            if format.case == Case::Upper {
-                r.to_uppercase()
-            } else {
-                r
-            }
+            // An `M` per thousand, ten thousand of them at most.
+            out.check((value / 1000.0) as usize)?;
+            let r = decimal_to_roman(value as u64);
+            if upper { r.to_uppercase() } else { r }
         }
         Primary::Words => {
             let w = number_to_words(value.floor(), format.ordinal);
@@ -498,40 +552,61 @@ fn format_integer_with(value: f64, format: &IntegerFormat) -> Result<String> {
                 Case::Title => w,
             }
         }
-        Primary::Decimal => {
-            let mut digits = integer_digits(value);
-            if digits.len() < format.mandatory_digits {
-                let pad = format.mandatory_digits - digits.len();
-                digits.splice(0..0, std::iter::repeat_n('0', pad));
-            }
-            if format.zero_code != 0x30 {
-                for d in &mut digits {
-                    *d = char::from_u32(*d as u32 + format.zero_code - 0x30).unwrap_or(*d);
-                }
-            }
-            let mut s: String = group_digits(&digits, format).into_iter().collect();
-            if format.ordinal {
-                let chars: Vec<char> = s.chars().collect();
-                let last = chars.last().copied();
-                let tens = chars.len() > 1 && chars[chars.len() - 2] == '1';
-                let suffix = match last {
-                    Some('1') if !tens => "st",
-                    Some('2') if !tens => "nd",
-                    Some('3') if !tens => "rd",
-                    _ => "th",
-                };
-                s.push_str(suffix);
-            }
-            s
-        }
-        Primary::Sequence => {
-            return Err(Error::new("D3130").with("value", format.token.as_str()));
-        }
+        Primary::Decimal => return write_decimal(out, value, negative, format),
     };
     if negative {
-        out.insert(0, '-');
+        out.push('-')?;
+    } else if out.text.is_empty() {
+        // The whole result of `$formatInteger`, without a copy.
+        out.check(text.len())?;
+        out.text = text;
+        return Ok(());
     }
-    Ok(out)
+    out.push_str(&text)
+}
+
+/// Writes an integer in a decimal `format`: its digits, zeros before them up to the mandatory
+/// ones, the grouping separators and the suffix of an ordinal number. A picture of millions of
+/// digits or separators made them all, then their copies, before the result was checked
+/// (0.40 #28, #54): their length is checked first.
+fn write_decimal(
+    out: &mut Bounded,
+    value: f64,
+    negative: bool,
+    format: &IntegerFormat<'_>,
+) -> Result<()> {
+    let digits = integer_digits(value);
+    let count = digits.len().max(format.mandatory_digits);
+    let zero = char::from_u32(format.zero_code).map_or(1, char::len_utf8);
+    let separators = match format.regular {
+        // A separator before each group of `position` digits, counted from the right.
+        Some(sep) => ((count - 1) / sep.position).saturating_mul(sep.character.len_utf8()),
+        None => format.separators_len,
+    };
+    out.check(count.saturating_mul(zero).saturating_add(separators))?;
+    if negative {
+        out.push('-')?;
+    }
+    let start = out.text.len();
+    let padded = std::iter::repeat_n('0', count - digits.len()).chain(digits);
+    let shown = padded.map(|d| match format.zero_code {
+        0x30 => d,
+        zero => char::from_u32(d as u32 + zero - 0x30).unwrap_or(d),
+    });
+    group_digits(&mut out.text, shown, count, format);
+    if format.ordinal {
+        let mut last = out.text[start..].chars().rev();
+        let (last, before) = (last.next(), last.next());
+        let suffix = match last {
+            _ if before == Some('1') => "th",
+            Some('1') => "st",
+            Some('2') => "nd",
+            Some('3') => "rd",
+            _ => "th",
+        };
+        out.push_str(suffix)?;
+    }
+    out.check(0)
 }
 
 /// The decimal digits of a whole, non-negative `value`: the shortest decimal that converts back
@@ -550,84 +625,76 @@ fn integer_digits(value: f64) -> Vec<char> {
 
 const ASCII_DIGITS: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
-/// `$formatInteger`.
-/// Fails with `U1001` when the result would exceed `max_len` bytes.
-pub(crate) fn format_integer(value: f64, picture: &str, max_len: usize) -> Result<String> {
+/// `$formatInteger`. Fails with `U1001` when the result would exceed `max_len` bytes; a long
+/// picture polls `poll`, for no steps.
+pub(crate) fn format_integer(
+    value: f64,
+    picture: &str,
+    max_len: usize,
+    poll: &dyn Poll,
+) -> Result<String> {
+    let mut watch = Watch { poll, read: 0 };
     let format = analyse_integer_picture(picture)?;
-    // A Roman numeral takes an `M` per thousand, ten thousand of them at most.
-    if format.primary == Primary::Roman
-        && value.abs() <= MAX_ROMAN
-        && value.abs() / 1000.0 > max_len as f64
-    {
-        return Err(crate::value::string_too_long(max_len));
-    }
-    // A decimal takes its mandatory digits at least: a picture of millions of them made the
-    // digits, then their copies, before the result was checked (0.40 #28).
-    if format.primary == Primary::Decimal {
-        let zero = char::from_u32(format.zero_code).map_or(3, char::len_utf8);
-        if format.mandatory_digits.saturating_mul(zero) > max_len {
-            return Err(crate::value::string_too_long(max_len));
-        }
-    }
-    format_integer_with(value.floor(), &format)
+    watch.read(picture.len())?;
+    let mut out = Bounded::new(max_len);
+    write_integer(&mut out, value.floor(), &format)?;
+    Ok(out.text)
 }
 
-/// Inserts the grouping separators of `format` into `digits`, in one pass: a width modifier can
+/// Writes `n` digits with the grouping separators of `format`, in one pass: a width modifier can
 /// ask for millions of digits, which inserting each separator in place made quadratic.
-fn group_digits(digits: &[char], format: &IntegerFormat) -> Vec<char> {
-    let n = digits.len();
-    if format.regular {
-        // A separator before each group of `position` digits, counted from the right.
-        let sep = &format.separators[0];
-        let mut out = Vec::with_capacity(n + n / sep.position);
-        for (i, &d) in digits.iter().enumerate() {
+fn group_digits(
+    out: &mut String,
+    digits: impl Iterator<Item = char>,
+    n: usize,
+    format: &IntegerFormat<'_>,
+) {
+    if let Some(sep) = format.regular {
+        for (i, d) in digits.enumerate() {
             if i > 0 && (n - i).is_multiple_of(sep.position) {
                 out.push(sep.character);
             }
             out.push(d);
         }
-        return out;
+        return;
+    }
+    if format.separators_len == 0 {
+        out.extend(digits);
+        return;
     }
     // jsonata-js inserts the separators from the leftmost, each where `position` characters
-    // follow it. Those with more positions than digits pile up in front; the others end up with
-    // exactly `position` digits on their right. The front is built around a cursor at the place
-    // of the next insertion, `left` before it and `right` after it (reversed): as the positions
-    // fall from left to right, the cursor only moves right, so inserting each in place, which
-    // made a long picture quadratic, becomes linear.
+    // follow it. Those with more positions than digits, the first ones, pile up in front; the
+    // others end up with exactly `position` digits on their right. The front is built around a
+    // cursor at the place of the next insertion, `left` before it and `right` after it
+    // (reversed): as the positions fall from left to right, the cursor only moves right, so
+    // inserting each in place, which made a long picture quadratic, becomes linear.
+    let mut separators = format.separators().peekable();
     let mut left = Vec::new();
     let mut right = Vec::new();
-    let mut anchored = Vec::new();
-    for sep in format.separators.iter().rev() {
-        if sep.position > n {
-            let at = (n + left.len() + right.len()).saturating_sub(sep.position);
-            while left.len() < at {
-                left.extend(right.pop());
-            }
-            while left.len() > at {
-                right.extend(left.pop());
-            }
-            right.push(sep.character);
-        } else {
-            anchored.push(sep);
+    while let Some(sep) = separators.next_if(|sep| sep.position > n) {
+        let at = (n + left.len() + right.len()).saturating_sub(sep.position);
+        while left.len() < at {
+            left.extend(right.pop());
         }
+        while left.len() > at {
+            right.extend(left.pop());
+        }
+        right.push(sep.character);
     }
-    let mut out = Vec::with_capacity(left.len() + right.len() + n + anchored.len());
     out.extend(left);
     out.extend(right.into_iter().rev());
-    let mut anchored = anchored.into_iter().peekable();
-    for (i, &d) in digits.iter().enumerate() {
-        while let Some(sep) = anchored.next_if(|s| s.position == n - i) {
+    for (i, d) in digits.enumerate() {
+        while let Some(sep) = separators.next_if(|sep| sep.position == n - i) {
             out.push(sep.character);
         }
         out.push(d);
     }
-    out.extend(anchored.map(|s| s.character));
-    out
+    out.extend(separators.map(|sep| sep.character));
 }
 
 /// Reads the text a part of a picture matched; `None` where jsonata-js gives `undefined` (a name
 /// it does not know).
-type Parser = Box<dyn Fn(&str) -> Option<f64>>;
+type Parser<'p> = Box<dyn Fn(&str) -> Option<f64> + 'p>;
 
 /// A set of characters a part of a timestamp can be a run of, in upper case: timestamps are
 /// matched case-insensitively.
@@ -668,7 +735,7 @@ struct MatchPart {
 }
 
 /// The matcher and parser for one integer picture.
-fn integer_matcher(format: &IntegerFormat) -> Result<(MatchPart, Parser)> {
+fn integer_matcher<'p>(format: &IntegerFormat<'p>) -> Result<(MatchPart, Parser<'p>)> {
     let upper = format.case == Case::Upper;
     Ok(match format.primary {
         Primary::Letters => (
@@ -693,7 +760,7 @@ fn integer_matcher(format: &IntegerFormat) -> Result<(MatchPart, Parser)> {
             Box::new(|v: &str| Some(words_to_number(&v.to_lowercase()))),
         ),
         Primary::Decimal => {
-            let f = format.clone();
+            let f = *format;
             (
                 MatchPart {
                     chars: Some(CharSet::Digits),
@@ -704,9 +771,7 @@ fn integer_matcher(format: &IntegerFormat) -> Result<(MatchPart, Parser)> {
                 Box::new(move |v: &str| Some(parse_decimal(v, &f))),
             )
         }
-        Primary::Sequence => {
-            return Err(Error::new("D3130").with("value", format.token.as_str()));
-        }
+        Primary::Sequence => return Err(format.unsupported()),
     })
 }
 
@@ -714,13 +779,12 @@ fn integer_matcher(format: &IntegerFormat) -> Result<(MatchPart, Parser)> {
 /// pass, and its digits of the picture's family made ASCII, leaving other characters for
 /// `parseInt` to stop at (jsonata-js since its pull request #869; before it, a regular separator
 /// other than a comma was kept, and a character below the family made the number NaN).
-fn parse_decimal(v: &str, f: &IntegerFormat) -> f64 {
+fn parse_decimal(v: &str, f: &IntegerFormat<'_>) -> f64 {
     let mut chars: Vec<char> = v.chars().collect();
     if f.ordinal {
         chars.truncate(chars.len().saturating_sub(2));
     }
-    let separators: std::collections::HashSet<char> =
-        f.separators.iter().map(|s| s.character).collect();
+    let separators: std::collections::HashSet<char> = f.separators().map(|s| s.character).collect();
     let digits: String = chars
         .into_iter()
         .filter(|c| !separators.contains(c))
@@ -1022,7 +1086,7 @@ fn fragment(date: &Fields, component: char) -> Component {
 // Date/time pictures
 
 /// A width modifier, as jsonata-js's `parseInt` reads it: it can be negative (`[Y,1--2]`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Width {
     min: Option<i64>,
     max: Option<i64>,
@@ -1041,21 +1105,124 @@ fn js_length(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
-#[derive(Debug, Clone)]
-struct Marker {
+#[derive(Debug, Clone, Copy)]
+struct Marker<'p> {
     component: char,
     width: Option<Width>,
-    presentation1: String,
+    presentation1: &'p str,
     presentation2: Option<char>,
     names: Option<Case>,
-    integer_format: Option<IntegerFormat>,
+    integer_format: Option<IntegerFormat<'p>>,
     n: i64,
 }
 
-#[derive(Debug, Clone)]
-enum Part {
-    Literal(String),
-    Marker(Marker),
+/// A part of a date/time picture. The parts are read from the picture one at a time, and slices
+/// of it: a list of them took 60 times a picture of short markers, whose timestamp passed the
+/// size limit at once (0.40 #54).
+#[derive(Debug, Clone, Copy)]
+enum Part<'p> {
+    /// Text, as the picture writes it: with a `]` doubled ([`literal`]).
+    Literal(&'p str),
+    Marker(Marker<'p>),
+}
+
+/// The text a literal part of a picture stands for, in runs: `]]` is a `]`.
+fn literal(text: &str) -> impl Iterator<Item = &str> {
+    // The first `]` of each two stays at the end of its run.
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let (run, after) = match text.find("]]") {
+            Some(i) => (&text[..=i], Some(&text[i + 2..])),
+            None => (text, None),
+        };
+        rest = after;
+        Some(run)
+    })
+}
+
+/// The texts between the markers of a picture and those of the markers, as the picture writes
+/// them, or the error of a marker that does not end, the last one.
+#[derive(Clone)]
+struct Pieces<'p>(&'p str);
+
+enum Piece<'p> {
+    Literal(&'p str),
+    Marker(&'p str),
+}
+
+impl<'p> Iterator for Pieces<'p> {
+    type Item = Result<Piece<'p>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = self.0;
+        let open = text.find('[').unwrap_or(text.len());
+        let (piece, rest) = match open {
+            0 if text.is_empty() => return None,
+            0 if text[1..].starts_with('[') => (Piece::Literal(&text[..1]), &text[2..]),
+            0 => match text.find(']') {
+                Some(end) => (Piece::Marker(&text[1..end]), &text[end + 1..]),
+                None => {
+                    self.0 = "";
+                    return Some(Err(Error::new("D3135")));
+                }
+            },
+            start => (Piece::Literal(&text[..start]), &text[start..]),
+        };
+        self.0 = rest;
+        Some(Ok(piece))
+    }
+}
+
+/// The parts of a picture. `spaced` is what [`without_space`] gives for it.
+struct Parts<'p> {
+    pieces: Pieces<'p>,
+    spaced: &'p str,
+}
+
+/// The markers of a picture that have white space, without it, one after the other: it has no
+/// meaning in a marker, and the others are read from the picture.
+fn without_space(picture: &str) -> String {
+    let markers = Pieces(picture).filter_map(|piece| match piece {
+        Ok(Piece::Marker(marker)) if marker.contains(is_js_space) => Some(marker),
+        _ => None,
+    });
+    // `split(/\s+/)`: JavaScript's white space, with U+FEFF and without U+0085.
+    markers
+        .flat_map(|marker| marker.split(is_js_space))
+        .collect()
+}
+
+impl<'p> Iterator for Parts<'p> {
+    type Item = Result<Part<'p>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(match self.pieces.next()? {
+            Err(e) => Err(e),
+            Ok(Piece::Literal(text)) => Ok(Part::Literal(text)),
+            Ok(Piece::Marker(marker)) => {
+                let marker = if marker.contains(is_js_space) {
+                    let len = marker.split(is_js_space).map(str::len).sum();
+                    let (marker, rest) = self.spaced.split_at(len);
+                    self.spaced = rest;
+                    marker
+                } else {
+                    marker
+                };
+                analyse_marker(marker).map(Part::Marker)
+            }
+        })
+    }
+}
+
+impl Part<'_> {
+    /// The bytes of the picture it takes, but for its brackets, to count it by.
+    fn len(&self) -> usize {
+        match self {
+            Part::Literal(text) => text.len(),
+            Part::Marker(marker) => marker.presentation1.len(),
+        }
+    }
 }
 
 fn default_presentation(component: char) -> Option<&'static str> {
@@ -1068,163 +1235,129 @@ fn default_presentation(component: char) -> Option<&'static str> {
     })
 }
 
-/// Analyses a date/time picture, and the least number of UTF-16 code units a timestamp needs
-/// to match it: each literal whole, and a character for each marker. The whole picture is read,
-/// so that an invalid one is an error however short the timestamp.
-fn analyse_datetime_picture(picture: &str) -> Result<(Vec<Part>, usize)> {
-    let chars: Vec<char> = picture.chars().collect();
-    let mut spec: Vec<Part> = Vec::new();
-    let mut min_length = 0;
-    let add_literal = |spec: &mut Vec<Part>, min_length: &mut usize, start: usize, end: usize| {
-        if end > start {
-            let literal: String = chars[start..end].iter().collect();
-            let literal = literal.replace("]]", "]");
-            *min_length += js_length(&literal);
-            spec.push(Part::Literal(literal));
-        }
-    };
-    let (mut start, mut pos) = (0, 0);
-    while pos < chars.len() {
-        if chars[pos] == '[' {
-            if chars.get(pos + 1) == Some(&'[') {
-                add_literal(&mut spec, &mut min_length, start, pos);
-                spec.push(Part::Literal("[".into()));
-                min_length += 1;
-                pos += 2;
-                start = pos;
-                continue;
-            }
-            add_literal(&mut spec, &mut min_length, start, pos);
-            start = pos;
-            let Some(close) = chars[start..].iter().position(|&c| c == ']') else {
-                return Err(Error::new("D3135"));
-            };
-            pos = start + close;
-            let marker: String = chars[start + 1..pos]
-                .iter()
-                // `split(/\s+/)`: JavaScript's white space, with U+FEFF and without U+0085.
-                .filter(|&&c| !is_js_space(c))
-                .collect();
-            let marker: Vec<char> = marker.chars().collect();
-            let component = marker.first().copied().unwrap_or(' ');
-            let mut def = Marker {
-                component,
-                width: None,
-                presentation1: String::new(),
-                presentation2: None,
-                names: None,
-                integer_format: None,
-                n: -1,
-            };
-            let pres_mod: String = match marker.iter().rposition(|&c| c == ',') {
-                Some(comma) => {
-                    let width_mod: String = marker[comma + 1..].iter().collect();
-                    let parse_width = |w: Option<&str>| -> Result<Option<i64>> {
-                        Ok(match w {
-                            None | Some("*") => None,
-                            Some(w) => {
-                                let v = js_parse_int(w);
-                                if v > MAX_WIDTH_MODIFIER {
-                                    return Err(Error::new("D3142").with("value", w));
-                                }
-                                (!v.is_nan()).then_some(v as i64)
-                            }
-                        })
-                    };
-                    let (min, max) = match width_mod.find('-') {
-                        None => (Some(width_mod.as_str()), None),
-                        Some(d) => (Some(&width_mod[..d]), Some(&width_mod[d + 1..])),
-                    };
-                    def.width = Some(Width {
-                        min: parse_width(min)?,
-                        max: parse_width(max)?,
-                    });
-                    // `substring(1, comma)` swaps its arguments when the marker starts
-                    // with the comma: the presentation is then the comma itself.
-                    marker[comma.min(1)..comma.max(1)].iter().collect()
-                }
-                None => marker.iter().skip(1).collect(),
-            };
-            let pres_chars: Vec<char> = pres_mod.chars().collect();
-            if pres_chars.len() == 1 {
-                def.presentation1 = pres_mod.clone();
-            } else if pres_chars.len() > 1 {
-                let last = *pres_chars.last().unwrap_or(&' ');
-                if "atco".contains(last) {
-                    def.presentation2 = Some(last);
-                    def.presentation1 = pres_chars[..pres_chars.len() - 1].iter().collect();
-                } else {
-                    def.presentation1 = pres_mod.clone();
-                }
-            } else {
-                match default_presentation(component) {
-                    Some(p) => def.presentation1 = p.into(),
-                    None => return Err(Error::new("D3132").with("value", component.to_string())),
-                }
-            }
-            let p1: Vec<char> = def.presentation1.chars().collect();
-            if p1.first() == Some(&'n') {
-                def.names = Some(Case::Lower);
-            } else if p1.first() == Some(&'N') {
-                def.names = Some(if p1.get(1) == Some(&'n') {
-                    Case::Title
-                } else {
-                    Case::Upper
-                });
-            } else if "YMDdFWwXxHhmsf".contains(component) {
-                let mut pattern = def.presentation1.clone();
-                if let Some(p2) = def.presentation2 {
-                    pattern.push(';');
-                    pattern.push(p2);
-                }
-                let mut format = analyse_integer_picture(&pattern)?;
-                if let Some(min) = def.width.as_ref().and_then(|w| w.min)
-                    && (format.mandatory_digits as i64) < min
-                {
-                    format.mandatory_digits = min as usize;
-                }
-                if component == 'Y' {
-                    def.n = -1;
-                    if let Some(max) = def.width.as_ref().and_then(|w| w.max) {
-                        def.n = max;
-                        format.mandatory_digits = max.max(0) as usize;
-                    } else {
-                        let w = format
-                            .mandatory_digits
-                            .saturating_add(format.optional_digits);
-                        if w >= 2 {
-                            def.n = w as i64;
-                        }
-                    }
-                }
-                // A number directly after another needs a precise width to be parsed, unless this
-                // one cannot start with a digit (words, roman numerals, letters), so there is no
-                // doubt where the other ends; fractional seconds are always read as digits
-                // (jsonata-js since its pull request #869).
-                if (format.primary == Primary::Decimal || component == 'f')
-                    && let Some(Part::Marker(prev)) = spec.last_mut()
-                    && let Some(prev_format) = &mut prev.integer_format
-                {
-                    // A year's maximum width, even a negative one, as jsonata-js keeps it.
-                    let width = match prev.width.as_ref().and_then(|w| w.max) {
-                        Some(max) if prev.component == 'Y' => max,
-                        _ => prev_format.mandatory_digits as i64,
-                    };
-                    prev_format.parse_width = Some(width);
-                }
-                def.integer_format = Some(format);
-            }
-            if component == 'Z' || component == 'z' {
-                def.integer_format = Some(analyse_integer_picture(&def.presentation1)?);
-            }
-            spec.push(Part::Marker(def));
-            min_length += 1;
-            start = pos + 1;
-        }
-        pos += 1;
+/// One side of a width modifier.
+fn parse_width(width: &str) -> Result<Option<i64>> {
+    if width == "*" {
+        return Ok(None);
     }
-    add_literal(&mut spec, &mut min_length, start, pos.min(chars.len()));
-    Ok((spec, min_length))
+    let v = js_parse_int(width);
+    if v > MAX_WIDTH_MODIFIER {
+        return Err(Error::new("D3142").with("value", width));
+    }
+    Ok((!v.is_nan()).then_some(v as i64))
+}
+
+/// Analyses a marker, given without its brackets and its white space.
+fn analyse_marker(marker: &str) -> Result<Marker<'_>> {
+    let mut chars = marker.chars();
+    let component = chars.next().unwrap_or(' ');
+    let after_component = chars.as_str();
+    let (presentation, width) = match marker.rfind(',') {
+        Some(comma) => {
+            let width = &marker[comma + 1..];
+            let width = match width.split_once('-') {
+                None => Width {
+                    min: parse_width(width)?,
+                    max: None,
+                },
+                Some((min, max)) => Width {
+                    min: parse_width(min)?,
+                    max: parse_width(max)?,
+                },
+            };
+            // `substring(1, comma)` swaps its arguments when the marker starts with the comma:
+            // the presentation is then the comma itself.
+            let presentation = match comma {
+                0 => &marker[..1],
+                _ => &marker[marker.len() - after_component.len()..comma],
+            };
+            (presentation, Some(width))
+        }
+        None => (after_component, None),
+    };
+    let mut chars = presentation.chars();
+    let (presentation1, presentation2) = match (chars.next(), chars.next_back()) {
+        (None, _) => match default_presentation(component) {
+            Some(presentation) => (presentation, None),
+            None => return Err(Error::new("D3132").with("value", component.to_string())),
+        },
+        (Some(_), Some(last)) if "atco".contains(last) => {
+            (&presentation[..presentation.len() - 1], Some(last))
+        }
+        _ => (presentation, None),
+    };
+    let mut def = Marker {
+        component,
+        width,
+        presentation1,
+        presentation2,
+        names: None,
+        integer_format: None,
+        n: -1,
+    };
+    if presentation1.starts_with('n') {
+        def.names = Some(Case::Lower);
+    } else if presentation1.starts_with('N') {
+        def.names = Some(match presentation1.starts_with("Nn") {
+            true => Case::Title,
+            false => Case::Upper,
+        });
+    } else if "YMDdFWwXxHhmsf".contains(component) {
+        // The second modifier is the integer picture's.
+        let mut format = match presentation2 {
+            Some(modifier) => analyse_primary(presentation1, modifier == 'o')?,
+            None => analyse_integer_picture(presentation1)?,
+        };
+        if let Some(min) = width.and_then(|w| w.min)
+            && (format.mandatory_digits as i64) < min
+        {
+            format.mandatory_digits = min as usize;
+        }
+        if component == 'Y' {
+            if let Some(max) = width.and_then(|w| w.max) {
+                def.n = max;
+                format.mandatory_digits = max.max(0) as usize;
+            } else {
+                let w = format
+                    .mandatory_digits
+                    .saturating_add(format.optional_digits);
+                if w >= 2 {
+                    def.n = w as i64;
+                }
+            }
+        }
+        def.integer_format = Some(format);
+    }
+    if component == 'Z' || component == 'z' {
+        def.integer_format = Some(analyse_integer_picture(presentation1)?);
+    }
+    Ok(def)
+}
+
+/// Gives each number followed by another a precise width to be parsed with, unless the other
+/// cannot start with a digit (words, roman numerals, letters), so there is no doubt where the
+/// first ends; fractional seconds are always read as digits (jsonata-js since its pull request
+/// #869).
+fn fix_parse_widths(spec: &mut [Part<'_>]) {
+    for i in 1..spec.len() {
+        let (before, after) = spec.split_at_mut(i);
+        let (Some(Part::Marker(prev)), Part::Marker(m)) = (before.last_mut(), &after[0]) else {
+            continue;
+        };
+        let number = matches!(&m.integer_format, Some(f) if f.primary == Primary::Decimal
+            || m.component == 'f');
+        if !number || matches!(m.component, 'Z' | 'z') {
+            continue;
+        }
+        if let Some(prev_format) = &mut prev.integer_format {
+            // A year's maximum width, even a negative one, as jsonata-js keeps it.
+            let width = match prev.width.and_then(|w| w.max) {
+                Some(max) if prev.component == 'Y' => max,
+                _ => prev_format.mandatory_digits as i64,
+            };
+            prev_format.parse_width = Some(width);
+        }
+    }
 }
 
 fn apply_case(s: &str, case: Option<Case>) -> String {
@@ -1235,15 +1368,16 @@ fn apply_case(s: &str, case: Option<Case>) -> String {
     }
 }
 
-/// `$fromMillis` / `$now`: formats a timestamp. Fails with `U1001` when a width modifier
-/// (`[Y,1000000000]`) asks for more than `max_len` digits, with `D3150` when the timezone
-/// does not start with a number, and with `D1001` for NaN or a date beyond the range
-/// (jsonata-js writes every component as "NaN" in these cases).
+/// `$fromMillis` / `$now`: formats a timestamp. Fails with `U1001` when the text would be longer
+/// than `max_len` bytes, with `D3150` when the timezone does not start with a number, and with
+/// `D1001` for NaN or a date beyond the range (jsonata-js writes every component as "NaN" in
+/// these cases). A long picture polls `poll`, for no steps.
 pub(crate) fn from_millis(
     millis: f64,
     picture: Option<&str>,
     timezone: Option<&str>,
     max_len: usize,
+    poll: &dyn Poll,
 ) -> Result<String> {
     let (mut offset_hours, mut offset_minutes) = (0.0, 0.0);
     if let Some(tz) = timezone {
@@ -1256,52 +1390,57 @@ pub(crate) fn from_millis(
         offset_minutes = offset % 100.0;
         offset_hours = (offset - offset_minutes) / 100.0;
     }
-    let (spec, _) = analyse_datetime_picture(
-        picture.unwrap_or("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01].[f001][Z01:01t]"),
-    )?;
+    let picture = picture.unwrap_or("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01].[f001][Z01:01t]");
     let offset_millis = (60.0 * offset_hours + offset_minutes) * 60_000.0;
     // jsonata-js writes every component of NaN, which `$toMillis` gives for a date that does
     // not exist, or of a date beyond the range as "NaN".
     let local = millis + offset_millis;
-    if local.is_nan() || local.abs() > MAX_MILLIS {
-        return Err(Error::new("D1001").with("value", crate::value::json_number(millis)));
-    }
-    let date = fields(local);
-
-    // The text is checked against the size limit as it grows: each marker writes up to 100
-    // characters (`[Y,100]`), many times its own length.
-    let mut out = String::new();
-    for part in &spec {
-        let piece = match part {
-            Part::Literal(s) => std::borrow::Cow::Borrowed(s.as_str()),
-            Part::Marker(m) => {
-                if m.integer_format
-                    .as_ref()
-                    .is_some_and(|f| f.mandatory_digits > max_len)
-                {
-                    return Err(crate::value::string_too_long(max_len));
-                }
-                format_component(&date, m, offset_hours, offset_minutes)?.into()
-            }
-        };
-        if out.len() + piece.len() > max_len {
-            return Err(crate::value::string_too_long(max_len));
+    let mut out = Bounded::new(max_len);
+    let (date, mut failure) = if local.is_nan() || local.abs() > MAX_MILLIS {
+        let error = Error::new("D1001").with("value", crate::value::json_number(millis));
+        (fields(0.0), Some(error))
+    } else {
+        (fields(local), None)
+    };
+    let spaced = without_space(picture);
+    let parts = Parts {
+        pieces: Pieces(picture),
+        spaced: &spaced,
+    };
+    let mut watch = Watch { poll, read: 0 };
+    // Each part is written as it is read. Past the first that fails, the others are only read:
+    // an invalid picture is an error of its own, whatever the date and the limit.
+    for part in parts {
+        let part = part?;
+        // A short part takes about as long as this many bytes of a long one.
+        watch.read(part.len() + 32)?;
+        if failure.is_some() {
+            continue;
         }
-        out.push_str(&piece);
+        let written = match &part {
+            Part::Literal(text) => literal(text).try_for_each(|run| out.push_str(run)),
+            Part::Marker(m) => write_component(&mut out, &date, m, offset_hours, offset_minutes),
+        };
+        failure = written.err();
+        watch.read(part.len())?;
     }
-    Ok(out)
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(out.text),
+    }
 }
 
-fn format_component(
+fn write_component(
+    out: &mut Bounded,
     date: &Fields,
-    m: &Marker,
+    m: &Marker<'_>,
     offset_hours: f64,
     offset_minutes: f64,
-) -> Result<String> {
+) -> Result<()> {
     let value = fragment(date, m.component);
     if "YMDdFWwXxHhms".contains(m.component) {
         let Component::Number(mut v) = value else {
-            return Ok(String::new());
+            return Ok(());
         };
         if m.component == 'Y' && m.n != -1 {
             // `Math.pow(10, n)`: a width past 32 bits stays itself (`[Y,1--4294967294]` is
@@ -1315,67 +1454,59 @@ fn format_component(
                 _ => return Err(Error::new("D3133").with("value", m.component.to_string())),
             };
             let mut name = apply_case(name, Some(names));
-            if let Some(max) = m.width.as_ref().and_then(|w| w.max)
+            if let Some(max) = m.width.and_then(|w| w.max)
                 && name.chars().count() as i64 > max
             {
                 name = name.chars().take(max.max(0) as usize).collect();
             }
-            return Ok(name);
+            return out.push_str(&name);
         }
-        return format_integer_with(v, m.integer_format.as_ref().expect("integer format"));
+        return write_integer(out, v, m.integer_format.as_ref().expect("integer format"));
     }
     match m.component {
         'f' => match (value, &m.integer_format) {
             (Component::Number(v), Some(format)) if format.primary == Primary::Decimal => {
-                format_fraction(v, m)
+                write_fraction(out, v, m)
             }
-            (Component::Number(v), Some(format)) => format_integer_with(v, format),
+            (Component::Number(v), Some(format)) => write_integer(out, v, format),
             // A name presentation (`[fn]`) leaves no integer format; jsonata-js then throws a
             // TypeError.
             (Component::Number(_), None) => Err(Error::new("D3133").with("value", "f")),
-            _ => Ok(String::new()),
+            _ => Ok(()),
         },
         'Z' | 'z' => {
             // The sign is written once, before the hours and the minutes it applies to
             // (jsonata-js#852): jsonata-js 2.2.2 writes "-0030" as "-1:-30" with `[Z0]`.
             let offset = offset_hours * 100.0 + offset_minutes;
             let format = m.integer_format.as_ref().expect("integer format");
-            let mut s = if format.regular {
-                format_integer_with(offset.abs(), format)?
-            } else {
-                match format.mandatory_digits {
-                    1 | 2 => {
-                        let mut s = format_integer_with(offset_hours.abs(), format)?;
-                        if offset_minutes != 0.0 {
-                            s.push(':');
-                            s.push_str(&format_integer(offset_minutes.abs(), "00", usize::MAX)?);
-                        }
-                        s
-                    }
-                    3 | 4 => format_integer_with(offset.abs(), format)?,
-                    n => return Err(Error::new("D3134").with("value", n)),
-                }
-            };
-            s.insert(0, if offset < 0.0 { '-' } else { '+' });
-            if m.component == 'z' {
-                s.insert_str(0, "GMT");
+            let hours_alone = format.regular.is_none() && format.mandatory_digits <= 2;
+            if format.regular.is_none() && !(1..=4).contains(&format.mandatory_digits) {
+                return Err(Error::new("D3134").with("value", format.mandatory_digits));
             }
             if offset == 0.0 && m.presentation2 == Some('t') {
-                s = "Z".into();
+                return out.push('Z');
             }
-            Ok(s)
+            if m.component == 'z' {
+                out.push_str("GMT")?;
+            }
+            out.push(if offset < 0.0 { '-' } else { '+' })?;
+            if !hours_alone {
+                return write_integer(out, offset.abs(), format);
+            }
+            write_integer(out, offset_hours.abs(), format)?;
+            if offset_minutes != 0.0 {
+                out.push_str(&format!(":{:02}", offset_minutes.abs() as u32))?;
+            }
+            Ok(())
         }
         'P' => match value {
-            Component::Text(t) => Ok(if m.names == Some(Case::Upper) {
-                t.to_uppercase()
-            } else {
-                t
-            }),
-            _ => Ok(String::new()),
+            Component::Text(t) if m.names == Some(Case::Upper) => out.push_str(&t.to_uppercase()),
+            Component::Text(t) => out.push_str(&t),
+            _ => Ok(()),
         },
         _ => match value {
-            Component::Text(t) => Ok(t),
-            Component::Number(n) => Ok(js_number(n)),
+            Component::Text(t) => out.push_str(&t),
+            Component::Number(n) => out.push_str(&js_number(n)),
             // jsonata-js writes "undefined" for an unknown component given a presentation.
             Component::None => Err(Error::new("D3132").with("value", m.component.to_string())),
         },
@@ -1388,49 +1519,48 @@ fn format_component(
 /// out down to the mandatory digits, and the separators of the picture count from the left.
 /// jsonata-js 2.2.2 writes the milliseconds as an integer ("33"); this follows its fix
 /// (jsonata-js#853, pull request #855).
-fn format_fraction(ms: f64, m: &Marker) -> Result<String> {
-    let picture: Vec<char> = m.presentation1.chars().collect();
+fn write_fraction(out: &mut Bounded, ms: f64, m: &Marker<'_>) -> Result<()> {
+    let picture = m.presentation1;
     let (format, min, max) = fraction_format(m)?;
-    // `ms` is a whole number below 1,000.
-    let mut fraction: Vec<u8> = format!("{:03}", ms as u32).into_bytes();
-    while fraction.last() == Some(&b'0') {
-        fraction.pop();
-    }
-    fraction.resize(fraction.len().max(min), b'0');
-    fraction.truncate(max);
     let zero = format.zero_code;
-    let mut digits = fraction
-        .iter()
-        .map(|&d| char::from_u32(zero + u32::from(d - b'0')).unwrap_or('\u{FFFD}'));
+    let digit = |d: u8| char::from_u32(zero + u32::from(d - b'0')).unwrap_or('\u{FFFD}');
+    // `ms` is a whole number below 1,000.
+    let fraction = format!("{:03}", ms as u32);
+    let fraction = fraction.trim_end_matches('0').as_bytes();
+    let count = fraction.len().max(min).min(max);
+    // Checked before the digits are written, as an integer's are.
+    out.check(count.saturating_mul(digit(b'0').len_utf8()))?;
+    let digits = fraction.iter().copied().chain(std::iter::repeat(b'0'));
+    let mut digits = digits.take(count).map(digit);
     // Each separator goes before the digit at its position, as jsonata-js prepends it, so the
     // separators in a row come out in reverse order; those past the last digit are dropped. They
     // are written in one pass: prepending each made a long picture quadratic.
-    let mut out = String::new();
-    let mut pending = Vec::new();
-    for &c in &picture {
-        if c == '#' || (zero..=zero + 9).contains(&(c as u32)) {
+    let mut write = |separators: &str, digit: char| -> Result<()> {
+        out.check(separators.len())?;
+        out.text.extend(separators.chars().rev());
+        out.push(digit)
+    };
+    let mut start = 0;
+    for (i, c) in picture.char_indices() {
+        if c == '#' || in_family(c, zero) {
             let Some(d) = digits.next() else {
-                return Ok(out);
+                return Ok(());
             };
-            out.extend(pending.drain(..).rev());
-            out.push(d);
-        } else {
-            pending.push(c);
+            write(&picture[start..i], d)?;
+            start = i + c.len_utf8();
         }
     }
     if let Some(d) = digits.next() {
-        out.extend(pending.drain(..).rev());
-        out.push(d);
+        write(&picture[start..], d)?;
     }
-    out.extend(digits);
-    Ok(out)
+    digits.try_for_each(|d| out.push(d))
 }
 
 /// The format of fractional seconds (§9.8.4.5), and the least and most digits they are written
 /// with (jsonata-js's `fractionalSecondsFormat`).
-fn fraction_format(m: &Marker) -> Result<(IntegerFormat, usize, usize)> {
-    // An empty modifier keeps a semicolon of the picture a separator.
-    let format = analyse_integer_picture(&format!("{};", m.presentation1))?;
+fn fraction_format<'p>(m: &Marker<'p>) -> Result<(IntegerFormat<'p>, usize, usize)> {
+    // A semicolon of the picture is a separator: jsonata-js adds an empty modifier.
+    let format = analyse_primary(m.presentation1, false)?;
     let mut min = format.mandatory_digits as i64;
     let mut max = min + format.optional_digits as i64;
     if let Some(width) = &m.width {
@@ -1441,7 +1571,7 @@ fn fraction_format(m: &Marker) -> Result<(IntegerFormat, usize, usize)> {
         if let Some(w) = width.max {
             max = max.max(w);
         }
-    } else if m.presentation1.chars().count() == 1 {
+    } else if m.presentation1.chars().nth(1).is_none() {
         max = 3;
     }
     Ok((format, min.max(0) as usize, max.max(0) as usize))
@@ -1876,23 +2006,23 @@ fn match_parts(
 }
 
 /// The component a part of a picture gives and its parser; none for a literal.
-type ComponentParser = Option<(char, Parser)>;
+type ComponentParser<'p> = Option<(char, Parser<'p>)>;
 
 /// The matcher and parser of each part of a date/time picture (jsonata-js's `generateMatcher`).
-fn datetime_matcher(spec: &[Part]) -> Result<Vec<(MatchPart, ComponentParser)>> {
+fn datetime_matcher<'p>(spec: &[Part<'p>]) -> Result<Vec<(MatchPart, ComponentParser<'p>)>> {
     let mut out = Vec::with_capacity(spec.len());
     for part in spec {
         out.push(match part {
             Part::Literal(s) => (
                 MatchPart {
-                    literal: Some(canonicalize(s)),
+                    literal: Some(literal(s).flat_map(str::chars).map(canonical).collect()),
                     ..MatchPart::default()
                 },
                 None,
             ),
             Part::Marker(m) if m.component == 'Z' || m.component == 'z' => {
                 let format = m.integer_format.as_ref().expect("integer format");
-                let separator = format.regular.then(|| format.separators[0].clone());
+                let separator = format.regular;
                 let mut matcher = MatchPart {
                     prefix: if m.component == 'z' {
                         &["G", "M", "T", "-+"]
@@ -1920,7 +2050,7 @@ fn datetime_matcher(spec: &[Part]) -> Result<Vec<(MatchPart, ComponentParser)>> 
                 // minutes are the last two digits of "-0330" or "-330". jsonata-js 2.2.2 reads
                 // the sign with the hours only and takes the first three characters as hours
                 // (jsonata-js#852, pull request #856).
-                let parse: Parser = Box::new(move |v: &str| {
+                let parse: Parser<'p> = Box::new(move |v: &str| {
                     let v = if is_z { &v[3.min(v.len())..] } else { v };
                     let sign = if v.starts_with('-') { -1.0 } else { 1.0 };
                     let v = v.get(1..).unwrap_or_default();
@@ -1960,7 +2090,7 @@ fn datetime_matcher(spec: &[Part]) -> Result<Vec<(MatchPart, ComponentParser)>> 
                         matcher.width = min as i64;
                     }
                 }
-                let parse: Parser = Box::new(|v: &str| {
+                let parse: Parser<'p> = Box::new(|v: &str| {
                     let digits: String = v.chars().take(3).collect();
                     Some(format!("0.{digits}").parse::<f64>().unwrap_or(f64::NAN) * 1000.0)
                 });
@@ -1997,7 +2127,7 @@ fn datetime_matcher(spec: &[Part]) -> Result<Vec<(MatchPart, ComponentParser)>> 
                         'P' => vec![(canonicalize("am"), 0.0), (canonicalize("pm"), 1.0)],
                         c => return Err(Error::new("D3133").with("value", c.to_string())),
                     };
-                    let parse: Parser = Box::new(move |v: &str| {
+                    let parse: Parser<'p> = Box::new(move |v: &str| {
                         let v = canonicalize(v);
                         lookup.iter().find(|(k, _)| *k == v).map(|(_, n)| *n)
                     });
@@ -2021,13 +2151,41 @@ fn parse_datetime(
     now: f64,
     visits: &mut Visits<'_>,
 ) -> Result<Option<f64>> {
-    let (spec, min_length) = analyse_datetime_picture(picture)?;
-    // Too short a timestamp cannot match, and too long a one would take too long to match.
+    let spaced = without_space(picture);
+    let parts = Parts {
+        pieces: Pieces(picture),
+        spaced: &spaced,
+    };
+    let mut watch = Watch {
+        poll: visits.poll(),
+        read: 0,
+    };
+    // Too short a timestamp cannot match (each literal takes its length, and each marker a
+    // character), and too long a one would take too long to match. The whole picture is read
+    // even so, as an invalid one is an error, but its parts are not kept.
     let max_length = js_length(timestamp);
-    if min_length > max_length || spec.len().saturating_mul(max_length + 1) > MAX_MATCH_SIZE {
+    let (mut min_length, mut count) = (0usize, 0usize);
+    let mut matches = true;
+    let mut spec = Vec::new();
+    for part in parts {
+        let part = part?;
+        watch.read(part.len() + 32)?;
+        count += 1;
+        min_length += match &part {
+            Part::Literal(text) => literal(text).map(js_length).sum(),
+            Part::Marker(_) => 1,
+        };
+        matches =
+            min_length <= max_length && count.saturating_mul(max_length + 1) <= MAX_MATCH_SIZE;
+        if matches {
+            spec.push(part);
+        }
+    }
+    if !matches {
         return Ok(None);
     }
-    let (parts, parsers): (Vec<MatchPart>, Vec<ComponentParser>) =
+    fix_parse_widths(&mut spec);
+    let (parts, parsers): (Vec<MatchPart>, Vec<ComponentParser<'_>>) =
         datetime_matcher(&spec)?.into_iter().unzip();
     let Some(info) = match_parts(&parts, timestamp, visits)? else {
         return Ok(None);
@@ -2147,19 +2305,27 @@ fn parse_datetime(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::Unpolled;
+
+    fn format_integer(value: f64, picture: &str) -> Result<String> {
+        super::format_integer(value, picture, usize::MAX, &Unpolled)
+    }
+
+    fn from_millis(millis: f64, picture: Option<&str>) -> Result<String> {
+        super::from_millis(millis, picture, None, usize::MAX, &Unpolled)
+    }
 
     /// The separators inserted one by one, as jsonata-js does.
     fn group_by_inserting(digits: &[char], format: &IntegerFormat) -> Vec<char> {
         let mut digits = digits.to_vec();
-        if format.regular {
-            let sep = &format.separators[0];
+        if let Some(sep) = format.regular {
             let n = (digits.len() - 1) / sep.position;
             for ii in (1..=n).rev() {
                 let pos = digits.len() - ii * sep.position;
                 digits.insert(pos, sep.character);
             }
         } else {
-            for sep in format.separators.iter().rev() {
+            for sep in format.separators() {
                 let pos = digits.len().saturating_sub(sep.position);
                 digits.insert(pos, sep.character);
             }
@@ -2199,9 +2365,13 @@ mod tests {
             let format = analyse_integer_picture(picture).unwrap();
             for len in 1..12 {
                 let digits: Vec<char> = "123456789012".chars().take(len).collect();
+                let mut grouped = String::new();
+                group_digits(&mut grouped, digits.iter().copied(), len, &format);
                 assert_eq!(
-                    group_digits(&digits, &format),
-                    group_by_inserting(&digits, &format),
+                    grouped,
+                    group_by_inserting(&digits, &format)
+                        .iter()
+                        .collect::<String>(),
                     "{picture} on {len} digits"
                 );
             }
@@ -2214,13 +2384,13 @@ mod tests {
     fn long_pictures_take_linear_time() {
         let started = std::time::Instant::now();
         let picture = format!("{}{}0", "a".repeat(200_000), "#".repeat(200_000));
-        let out = format_integer(1.0, &picture, usize::MAX).unwrap();
+        let out = format_integer(1.0, &picture).unwrap();
         assert_eq!(out, format!("{}1", "a".repeat(200_000)));
         let picture = format!("{}{}0", "#a".repeat(100_000), "b".repeat(100_000));
-        let out = format_integer(1.0, &picture, usize::MAX).unwrap();
+        let out = format_integer(1.0, &picture).unwrap();
         assert_eq!(out.len(), 200_001);
         let picture = format!("[f{}0{}0]", ":".repeat(200_000), ";".repeat(200_000));
-        let out = from_millis(120.0, Some(&picture), None, usize::MAX).unwrap();
+        let out = from_millis(120.0, Some(&picture)).unwrap();
         assert_eq!(
             out,
             format!("{}1{}2", ":".repeat(200_000), ";".repeat(200_000))
@@ -2241,36 +2411,23 @@ mod tests {
             ("[f0:]", 123.0, "1"),
         ];
         for (picture, ms, want) in cases {
-            assert_eq!(
-                from_millis(ms, Some(picture), None, usize::MAX).unwrap(),
-                want,
-                "{picture}"
-            );
+            assert_eq!(from_millis(ms, Some(picture)).unwrap(), want, "{picture}");
         }
     }
 
     #[test]
     fn integers_in_words_roman_and_letters() {
         assert_eq!(
-            format_integer(123.0, "w", usize::MAX).unwrap(),
+            format_integer(123.0, "w").unwrap(),
             "one hundred and twenty-three"
         );
-        assert_eq!(
-            format_integer(21.0, "Ww;o", usize::MAX).unwrap(),
-            "Twenty-First"
-        );
-        assert_eq!(format_integer(1999.0, "I", usize::MAX).unwrap(), "MCMXCIX");
-        assert_eq!(format_integer(28.0, "A", usize::MAX).unwrap(), "AB");
+        assert_eq!(format_integer(21.0, "Ww;o").unwrap(), "Twenty-First");
+        assert_eq!(format_integer(1999.0, "I").unwrap(), "MCMXCIX");
+        assert_eq!(format_integer(28.0, "A").unwrap(), "AB");
         // jsonata-js's floating-point arithmetic, past u64::MAX.
-        assert_eq!(
-            format_integer(1e21, "a", usize::MAX).unwrap(),
-            "olzyyselzqowgem"
-        );
-        assert_eq!(
-            format_integer(1234567.0, "#,##0", usize::MAX).unwrap(),
-            "1,234,567"
-        );
-        assert_eq!(format_integer(3.0, "1;o", usize::MAX).unwrap(), "3rd");
+        assert_eq!(format_integer(1e21, "a").unwrap(), "olzyyselzqowgem");
+        assert_eq!(format_integer(1234567.0, "#,##0").unwrap(), "1,234,567");
+        assert_eq!(format_integer(3.0, "1;o").unwrap(), "3rd");
         // From 1e21, JavaScript's exponent notation written out, as jsonata-js#864 does.
         for (value, picture, digits) in [
             (1e21, "#,##0", "1,000,000,000,000,000,000,000"),
@@ -2279,24 +2436,17 @@ mod tests {
             (12345678901234567000.0, "0", "12345678901234567000"),
             (2e22, "1;o", "20000000000000000000000th"),
         ] {
-            assert_eq!(
-                format_integer(value, picture, usize::MAX).unwrap(),
-                digits,
-                "{value}"
-            );
+            assert_eq!(format_integer(value, picture).unwrap(), digits, "{value}");
         }
         assert_eq!(
-            format_integer(1.5e21, "\u{660}", usize::MAX).unwrap(),
+            format_integer(1.5e21, "\u{660}").unwrap(),
             format!("\u{661}\u{665}{}", "\u{660}".repeat(20))
         );
         assert_eq!(
-            format_integer(1e300, "0", usize::MAX).unwrap(),
+            format_integer(1e300, "0").unwrap(),
             format!("1{}", "0".repeat(300))
         );
-        assert_eq!(
-            format_integer(f64::INFINITY, "0", usize::MAX).unwrap(),
-            "Infinity"
-        );
+        assert_eq!(format_integer(f64::INFINITY, "0").unwrap(), "Infinity");
         assert_eq!(
             parse_integer("one hundred and twenty-three", "w").unwrap(),
             123.0
@@ -2320,17 +2470,11 @@ mod tests {
     #[test]
     fn formats_and_parses_timestamps() {
         assert_eq!(
-            from_millis(1_514_764_800_000.0, None, None, usize::MAX).unwrap(),
+            from_millis(1_514_764_800_000.0, None).unwrap(),
             "2018-01-01T00:00:00.000Z"
         );
         assert_eq!(
-            from_millis(
-                1_521_801_216_617.0,
-                Some("[D1o] [MNn] [Y]"),
-                None,
-                usize::MAX
-            )
-            .unwrap(),
+            from_millis(1_521_801_216_617.0, Some("[D1o] [MNn] [Y]")).unwrap(),
             "23rd March 2018"
         );
         assert_eq!(
