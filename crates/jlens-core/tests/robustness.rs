@@ -3758,6 +3758,21 @@ fn a_host_function_gets_no_context_from_a_failed_level() {
     assert_eq!(*seen.lock().unwrap(), vec![None]);
 }
 
+/// Runs `f` with about `left` bytes of the stack left, on a segment of 1 MiB when the thread's
+/// stack has less.
+fn with_stack_left<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
+    fn down<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
+        let frame = std::hint::black_box([0u8; 1024]);
+        let result = match jlens_core::stack::remaining() {
+            Some(remaining) if remaining > left + 4096 => down(left, f),
+            _ => f(),
+        };
+        std::hint::black_box(&frame);
+        result
+    }
+    jlens_core::stack::with_headroom(1 << 20, || down(left, f)).unwrap()
+}
+
 /// A value 990 levels deep on the ways out of an error, on a thread of 128 KiB (0.40 #32):
 /// an error that carries it serializes, and the JSON a host function's context or a function
 /// it calls back converted before a level failed to read, or before it grew past the size
@@ -3768,19 +3783,6 @@ fn a_host_function_gets_no_context_from_a_failed_level() {
 /// `grow` keeps 128 KiB above at most 16 levels up.
 #[test]
 fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
-    /// Runs `f` with about `left` bytes of the stack left, on a segment of 1 MiB.
-    fn with_stack_left<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
-        fn down<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
-            let frame = std::hint::black_box([0u8; 1024]);
-            let result = match jlens_core::stack::remaining() {
-                Some(remaining) if remaining > left + 4096 => down(left, f),
-                _ => f(),
-            };
-            std::hint::black_box(&frame);
-            result
-        }
-        jlens_core::stack::with_headroom(1 << 20, || down(left, f)).unwrap()
-    }
     // An object: an array constructor flattens an array that an expression gives.
     let wrap = "$wrap := function($v, $n) { $n = 0 ? $v : $wrap({'a': $v}, $n - 1) }";
     let run = move || {
@@ -3875,23 +3877,150 @@ fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
         .unwrap();
 }
 
+/// A function called back recurses as deep as the evaluation may, whatever stack the host
+/// function calls it on (0.40 #52). The evaluator compares addresses with the floor of the
+/// segment it runs on; a call back made with little of the stack left runs on a new segment, and
+/// a host function may have moved to one of its own, while the floor stayed the one of the stack
+/// the evaluation had left: on a segment above it no node looked for room again, and 12,000
+/// levels ended the process. The floor of the stack the host function was called on comes back
+/// however the call back ends: with its result, an error or a panic the host function catches.
+#[test]
+fn a_function_called_back_recurses_on_any_stack() {
+    let kib = |arg: &Option<serde_json::Value>| {
+        arg.as_ref().and_then(serde_json::Value::as_u64).unwrap() as usize * 1024
+    };
+    let run = move || {
+        let bindings = Bindings::new()
+            // `$call($f, $left)`: what `$f` gives, called with `$left` KiB of the stack left.
+            .function(
+                "call",
+                HostFunction::new(2, move |args, call| {
+                    let f = call.function(0).expect("a function");
+                    with_stack_left(kib(&args[1]), &mut || f.call(&[]))
+                }),
+            )
+            // `$caught($f, $left)`: how that call ended, whatever it was.
+            .function(
+                "caught",
+                HostFunction::new(2, move |args, call| {
+                    let f = call.function(0).expect("a function");
+                    let ended = with_stack_left(kib(&args[1]), &mut || {
+                        let call = std::panic::AssertUnwindSafe(|| f.call(&[]));
+                        std::panic::catch_unwind(call)
+                    });
+                    Ok(Some(match ended {
+                        Ok(Ok(_)) => json!("result"),
+                        Ok(Err(e)) => json!(e.code()),
+                        Err(_) => json!("panic"),
+                    }))
+                }),
+            )
+            // Without the message of a panic nobody expected.
+            .function(
+                "panic",
+                HostFunction::new(0, |_, _| std::panic::resume_unwind(Box::new("expected"))),
+            );
+        let deep = "$deep := function($n, $end) { $n = 0 ? $end() : 1 + $deep($n - 1, $end) }; \
+                    $zero := function() { 0 }";
+        // With 512 KiB left the call back runs on the host function's stack, with 32 on a new
+        // segment.
+        for left in [32, 512] {
+            for (source, expected) in [
+                (
+                    format!("$call(function() {{ $deep(12000, $zero) }}, {left})"),
+                    json!(12_000),
+                ),
+                // The evaluation goes on recursing on the stack it had, after each ending.
+                (
+                    format!(
+                        "[$caught($zero, {left}), $deep(12000, $zero), \
+                         $caught(function() {{ $deep(100, function() {{ $error('no') }}) }}, {left}), \
+                         $deep(12000, $zero), \
+                         $caught(function() {{ $deep(100, $panic) }}, {left}), \
+                         $deep(12000, $zero)]"
+                    ),
+                    json!(["result", 12_000, "D3137", 12_000, "panic", 12_000]),
+                ),
+                // A call back at the bottom of another's recursion, which goes on after it.
+                (
+                    format!(
+                        "$call(function() {{ \
+                             $deep(3000, function() {{ \
+                                 $call(function() {{ $deep(4000, $zero) }}, {left}) \
+                             }}) + $deep(6000, $zero) \
+                         }}, {left})"
+                    ),
+                    json!(13_000),
+                ),
+            ] {
+                let expr = Expression::compile(&format!("({deep}; {source})")).unwrap();
+                let result = expr.evaluate(None, &bindings);
+                assert_eq!(result.unwrap(), Some(expected), "{source}");
+            }
+        }
+    };
+    // The segments of the first two threads are on one side of their stacks, above on Windows and
+    // below under Linux, whose systems give the lowest and the highest room that fits. Those of
+    // the third are on the other, in the room of a thread as large, made before it and ended (at
+    // 48 MiB, glibc keeps no stack for the next thread). A floor not taken fails above the
+    // stack, and one not put back below it.
+    let thread = |stack: usize| std::thread::Builder::new().stack_size(stack);
+    for (stack, room_left) in [(256 << 10, false), (8 << 20, false), (48 << 20, true)] {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let before = room_left.then(|| thread(stack).spawn(move || ended.recv()).unwrap());
+        let step = Arc::new(std::sync::Barrier::new(2));
+        let evaluation = thread(stack)
+            .spawn({
+                let step = Arc::clone(&step);
+                move || {
+                    step.wait();
+                    step.wait();
+                    run();
+                }
+            })
+            .unwrap();
+        // The thread has what it needs to run before the room is given back.
+        step.wait();
+        drop(end);
+        if let Some(before) = before {
+            before.join().unwrap().unwrap_err();
+        }
+        step.wait();
+        evaluation.join().unwrap();
+    }
+}
+
 /// A host function that calls a function back and catches its error can go on calling: the
 /// error gave back no depth, so a false `D1011` came at the 197th call under `max_depth(200)`
-/// (0.38 #23).
+/// (0.38 #23). So does a panic it catches (0.40 #52).
 #[test]
 fn a_caught_error_gives_its_depth_back() {
-    let bindings = Bindings::new().function(
-        "try",
-        HostFunction::new(1, |_, call| match call.function(0) {
-            Some(f) => Ok(Some(json!(f.call(&[]).is_ok()))),
-            None => Ok(None),
-        }),
-    );
-    let source = "$count([1..1000].$try(function() { 1 + $undefined() })[$ = false])";
-    let expr = Expression::compile(source).unwrap();
-    let options = Options::new().max_depth(200);
-    let result = expr.evaluate_with(None, &bindings, &options);
-    assert_eq!(result.unwrap(), Some(json!(1000)));
+    let bindings = Bindings::new()
+        .function(
+            "try",
+            HostFunction::new(1, |_, call| match call.function(0) {
+                Some(f) => {
+                    let call = std::panic::AssertUnwindSafe(|| f.call(&[]));
+                    Ok(Some(match std::panic::catch_unwind(call) {
+                        Ok(Ok(_)) => json!("result"),
+                        Ok(Err(e)) => json!(e.code()),
+                        Err(_) => json!("panic"),
+                    }))
+                }
+                None => Ok(None),
+            }),
+        )
+        .function(
+            "panic",
+            HostFunction::new(0, |_, _| std::panic::resume_unwind(Box::new("expected"))),
+        );
+    for (fails, ending) in [("$undefined()", "T1006"), ("$panic()", "panic")] {
+        let source = format!("[1..1000].$try(function() {{ 1 + {fails} }}){{$: $count($)}}");
+        let expr = Expression::compile(&source).unwrap();
+        let options = Options::new().max_depth(200);
+        let result = expr.evaluate_with(None, &bindings, &options);
+        assert_eq!(result.unwrap(), Some(json!({ending: 1000})), "{fails}");
+    }
 }
 
 /// The fields a result leaves out, functions and undefined, count against the limits as its

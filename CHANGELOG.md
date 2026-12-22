@@ -225,6 +225,12 @@ All notable changes are recorded here. The format follows
   with 48 KiB left, a context or a result 990 levels deep overflowed the stack in a debug
   build under Linux, and with 24 KiB an argument passed to the function called back.
   `HostCall::input` and `Callable::call` now grow the stack first, as the evaluator does.
+- A function called back by a host function recurses as deep as any other, whatever stack the
+  host function calls it on (0.40 #52). The evaluator kept the limit of the stack it had called
+  the host function on: when that function had moved to a stack segment of its own, as one in
+  Rust can with `stacker`, a call back that recursed 12,000 levels ran past the segment's end and
+  ended the process. A panic in a call back that the host function catches also gives back the
+  depth it had reached, which made the calls after it fail with a false `D1011`.
 
 ### Changed
 

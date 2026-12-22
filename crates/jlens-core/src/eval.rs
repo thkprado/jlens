@@ -733,6 +733,10 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
         args: &[Option<serde_json::Value>],
     ) -> Result<Option<serde_json::Value>> {
         let mut ev = self.ev.try_borrow_mut().map_err(|_| evaluator_busy())?;
+        // The call back may run on another stack than the call did: on the segment
+        // `Callable::call` made, or on one the host function moved to. `call_host` puts the floor
+        // of the evaluation's back (0.40 #52).
+        ev.stack_floor = crate::stack::floor();
         let func = self.args.get(index).cloned().unwrap_or_default();
         let args = args
             .iter()
@@ -3777,7 +3781,14 @@ impl<'a> Evaluator<'_, 'a> {
         env: &Env<'a>,
     ) -> Result<Value<'a>> {
         let limit = self.limits.max_result_size;
-        host.call(args, input, limit, &HostCaller::new(self, args, env))
+        // A call back leaves the floor of the stack it ran on, with which no node after the call
+        // would look for room on a stack above it, and a panic in one the depth it had reached.
+        // Both are put back here, where every way out of a call back comes, one the host
+        // function catches included (0.40 #52).
+        let (floor, depth) = (self.stack_floor, self.depth);
+        let result = host.call(args, input, limit, &HostCaller::new(self, args, env));
+        (self.stack_floor, self.depth) = (floor, depth);
+        result
     }
 
     fn apply_lambda(

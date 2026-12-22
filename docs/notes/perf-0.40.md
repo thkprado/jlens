@@ -1448,3 +1448,31 @@ the M1, `040-50` (in a row, against 1,024 slots), `040-50b` (numbers apart, agai
 slots, and the probe with one place), `040-50c` (four places, the loop inside `release`) and
 `040-50d` (as committed), with the scripts `m040-50{,b,c,d,f}.sh`; `~/g1-filter-50` (in a
 row) and `~/g1-filter-50c` (as committed) in WSL.
+
+## #52: the stack's floor in a host function's call back
+
+`HostCaller::apply` reads the floor of the stack the call back runs on, `stacker`'s limit once
+more after `Callable::call`'s own look at it, and `call_host` puts back the floor and the depth it
+found, a load and a store each for every host call.
+
+`cargo xtask java-compare functions` has no rule whose host function calls back, so it reads the
+second alone. A probe in Rust reads both (`callback_probe.rs`: `[1..100000].(…)`, the fastest of
+15 evaluations, 20 runs of each build in alternation on the M1, macOS 27.2.1, idle), the median in
+ns:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| A host function that calls a lambda back | 144.9 | 149.0 | +2.8% |
+| A host function that gives a number | 75.6 | 75.9 | +0.3% |
+| A lambda, no host function | 49.3 | 49.3 | +0.1% |
+
+A call back takes 4 ns more, on the smallest one there is.
+
+**The other cases**, on the M1, before `call_host` put the depth back too (the floor alone).
+`java-compare ab … functions --engines jlens`, five rounds: no row marked. The rules that call the
+host function read −4.1% to −0.2%, with medians and rounds alike; the others −7.1% to +5.2%, the
+ends of runs that spread 31% and 7%, on a path that did not change (the medians against Java
+objects +4.2% to +5.2%, their rounds −3.2% to −1.7%). `cargo xtask ab HEAD .`, ten rounds,
+`evaluate`: every case within −2.8% (`path`, −0.4% fastest) and +1.3% (`strings`, −0.2% fastest).
+Logs: `~/workspaces/logs` on the M1, `040-52` and `040-52b`, with the scripts `m040-52{,b}.sh` and
+the probe.
