@@ -1706,3 +1706,28 @@ over case takes some 0.18 ms. It is #64.
 reviews left fixes in every part of the module and the items left add more. A map of the same type as the
 emitter's where a set was, and paths as indexes where they were counted references, took 0.9 KB
 back.
+
+## #58: the text of an audit's nodes, and a function called back in Java
+
+On the M1, `f867a55` against the change.
+
+**A long text under parentheses** (a string of 1 MB in 240 of them; `jlens eval --audit json
+--audit-level full`, the whole process, the last two of three runs alternated): 320 and 330 ms
+before, 10 and 10 after, at the same 26.2 MiB. At `decisions`, which records one node, 10 ms both.
+
+**The shipping rule** (`cargo bench -p jlens-core -- audit`, four seconds each):
+
+| | Before | After | |
+|---|---:|---:|---:|
+| No tracer | 58.9 µs | 57.9 µs | −1.8% |
+| `decisions` | 391.5 µs | 383.0 µs | −2.1% |
+| `full` | 4.04 ms | 3.87 ms | −4.1% |
+
+No code of an evaluation without a tracer changed, so its −1.8% is the code's placement, and about as
+much of the others may be. The text is made once an evaluation, from the comments the lexer
+kept, where each node made its own.
+
+**A function called back** (a host function that calls the function it was given 20,000 times, the
+median of 60 evaluations, four runs alternated): 187 to 188 ns a call before, 183 to 189 after. One
+of the outer evaluation, called from a host function of an evaluation nested in it: 190 to 191 ns
+before, 223 to 246 after, as it runs with the outer evaluation's host, bound for the call.

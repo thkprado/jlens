@@ -44,7 +44,9 @@ result: {"action":"REGULAR_FEE","code":"SHIP_FEE_402","delivery":"SLOW"}
 The explanation follows only the decisions that mattered. The `and` chain failed, so it shows
 only the operand that failed, with its business message. The checks that passed are left out.
 An operand need not be a boolean: it decides by the value `$boolean` gives it, so `items and …`
-with no items shows `items → []` as the operand that failed.
+with no items shows `✘ items → []` as the operand that failed, with its `@label` and its
+`@message` when it is annotated. In parentheses, or in the branch a conditional took, the
+annotated part that gave the operand its value takes the same mark.
 For an approved order, every check is listed with `✔`.
 
 ## In Rust

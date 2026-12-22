@@ -59,7 +59,10 @@ pub fn tokens(source: &str) -> Result<Vec<TokenInfo>> {
 
 /// The raw parse tree (before post-processing) as JSON, together with any recovered errors.
 pub fn raw_tree(source: &str, recover: bool) -> Result<(JsonValue, Vec<Error>)> {
-    let (raw, errors, _warnings) = crate::parser::parse(source, recover);
-    let raw = raw?;
-    Ok((serde_json::to_value(&raw).unwrap_or_default(), errors))
+    let parsed = crate::parser::parse(source, recover);
+    let raw = parsed.raw?;
+    Ok((
+        serde_json::to_value(&raw).unwrap_or_default(),
+        parsed.errors,
+    ))
 }

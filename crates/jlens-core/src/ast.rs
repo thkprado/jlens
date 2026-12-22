@@ -107,6 +107,9 @@ pub struct Ast {
     /// The source text.
     #[serde(skip)]
     pub source: String,
+    /// Where the comments are in the source, in order.
+    #[serde(skip)]
+    pub(crate) comments: Vec<Span>,
 }
 
 impl Ast {

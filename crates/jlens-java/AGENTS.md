@@ -91,9 +91,10 @@ The system property `jlens.library` points the package at a library outside the 
   it leaves them (0.37 #4).
   The upcall never throws: an exception becomes an error reply with its number, and `evaluate`
   throws the same object again. A `JsonataFunction` works on its thread while its call runs.
-  A nested evaluation's `Host` shares the outer one's exceptions and failures, so that a number
-  means one thing at every level; the C API takes a failure only in the evaluation it belongs
-  to (0.39 #26). The bytes of a call cross in its area (`Host.Area`), the C API's and the
+  Each evaluation's `Host` keeps its own exceptions and failures, as the C API takes a failure
+  only in the evaluation it belongs to (0.39 #26); a `JsonataFunction` runs with the `Host` of
+  the evaluation its call is made in, though a nested evaluation's host function calls it
+  (0.40 #58). The bytes of a call cross in its area (`Host.Area`), the C API's and the
   thread's: the arguments are read at its address, the reply is written there, and a
   `JsonataFunction`'s arguments and reply too, with no buffer by handle and no downcall but
   `jlens_call` itself, and `jlens_area` for what does not fit; whichever side makes the area

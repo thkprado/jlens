@@ -78,15 +78,16 @@ use serde_json::Value as JsonValue;
 ///
 /// Warnings (such as misplaced annotations) are returned in [`Ast::diagnostics`].
 pub fn parse(source: &str) -> Result<Ast> {
-    let (raw, errors, warnings) = parser::parse(source, false);
-    debug_assert!(errors.is_empty());
+    let parsed = parser::parse(source, false);
+    debug_assert!(parsed.errors.is_empty());
     let mut processor = process::Processor::new(source, false);
-    let root = processor.process_root(raw?)?;
+    let root = processor.process_root(parsed.raw?)?;
     Ok(Ast {
         root,
         slots: processor.slots,
-        diagnostics: warnings,
+        diagnostics: parsed.warnings,
         source: source.to_owned(),
+        comments: parsed.comments,
     })
 }
 
@@ -113,9 +114,10 @@ pub fn parse_recover(source: &str) -> Ast {
 /// assert!(jlens_core::parse_recover_as_body("%.%.name", 1).has_errors());
 /// ```
 pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
-    let (raw, parse_errors, warnings) = parser::parse(source, true);
+    let parsed = parser::parse(source, true);
     let mut processor = process::Processor::new(source, true);
-    let root = raw
+    let root = parsed
+        .raw
         .and_then(|raw| processor.process_body(raw, steps))
         .unwrap_or_else(|err| {
             let span = err.span().unwrap_or_default();
@@ -128,18 +130,20 @@ pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
                 span.end,
             )
         });
-    let mut diagnostics: Vec<Diagnostic> = parse_errors
+    let mut diagnostics: Vec<Diagnostic> = parsed
+        .errors
         .iter()
         .chain(&processor.errors)
         .map(Diagnostic::from)
         .collect();
-    diagnostics.extend(warnings);
+    diagnostics.extend(parsed.warnings);
     diagnostics.sort_by_key(|d| d.span.start);
     Ast {
         root,
         slots: processor.slots,
         diagnostics,
         source: source.to_owned(),
+        comments: parsed.comments,
     }
 }
 

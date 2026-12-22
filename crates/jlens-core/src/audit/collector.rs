@@ -3,9 +3,10 @@
 use serde_json::Value as JsonValue;
 use web_time::Instant;
 
+use super::source::SourceText;
 use super::{
     AuditError, AuditHeader, AuditLevel, AuditNode, AuditOptions, AuditTree, Branch, EvalInfo,
-    FilterAudit, MAX_TREE_DEPTH, Outcome, OutcomeKind, Tracer, ValueRef, describe, fnv1a, snippet,
+    FilterAudit, MAX_TREE_DEPTH, Outcome, OutcomeKind, Tracer, ValueRef, describe, fnv1a,
 };
 use crate::ast::{BinaryOp, Node, NodeKind};
 
@@ -15,7 +16,9 @@ use crate::ast::{BinaryOp, Node, NodeKind};
 /// auditing with your own tracer.
 pub struct AuditCollector {
     options: AuditOptions,
-    source: String,
+    /// The expression's text, which each node recorded takes its own from.
+    source: SourceText,
+    expression_hash: String,
     input_hash: String,
     timestamp: f64,
     started: Option<Instant>,
@@ -96,7 +99,8 @@ impl AuditCollector {
         let input_text = input.map(crate::json::json_text).unwrap_or_default();
         AuditCollector {
             options,
-            source: String::new(),
+            source: SourceText::default(),
+            expression_hash: fnv1a(""),
             input_hash: fnv1a(&input_text),
             timestamp: 0.0,
             started: None,
@@ -118,7 +122,7 @@ impl AuditCollector {
         AuditTree {
             header: AuditHeader {
                 engine: concat!("jlens-core ", env!("CARGO_PKG_VERSION")).into(),
-                expression_hash: fnv1a(&self.source),
+                expression_hash: std::mem::take(&mut self.expression_hash),
                 input_hash: std::mem::take(&mut self.input_hash),
                 timestamp: crate::datetime::iso_instant(self.timestamp).unwrap_or_default(),
                 duration_ms: self
@@ -183,7 +187,7 @@ impl AuditCollector {
             kind: kind.to_owned(),
             op,
             span: node.span,
-            source: snippet(&self.source, node.span, self.options.limits.max_source),
+            source: self.source.at(node.span, self.options.limits.max_source),
             label: annotation.and_then(|a| a.label.clone()),
             message: annotation.and_then(|a| a.message.clone()),
             check_id: annotation.and_then(|a| a.id.clone()),
@@ -238,7 +242,10 @@ fn is_decision(node: &Node) -> bool {
 
 impl Tracer for AuditCollector {
     fn begin(&mut self, info: &EvalInfo) {
-        self.source = info.source.to_owned();
+        self.expression_hash = fnv1a(info.source);
+        if self.level() != AuditLevel::Off {
+            self.source = SourceText::new(info.source, info.comments);
+        }
         self.timestamp = info.timestamp;
         self.started = Some(Instant::now());
     }
@@ -415,7 +422,9 @@ impl Tracer for AuditCollector {
         if !self.counts_filters() {
             return;
         }
-        let source = snippet(&self.source, predicate.span, self.options.limits.max_source);
+        let source = self
+            .source
+            .at(predicate.span, self.options.limits.max_source);
         let annotation = predicate_annotation(predicate);
         let label = annotation.and_then(|a| a.label.clone());
         let check_id = annotation.and_then(|a| a.id.clone());

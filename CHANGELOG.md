@@ -291,6 +291,20 @@ All notable changes are recorded here. The format follows
   deep value in them, and the replies about a schema; in WebAssembly, `LanguageService`,
   `schemaReport`, `usesChanges` and `valueLiteral` given one. `cargo xtask stack-check` reports
   these forms, and CI runs the tests on macOS too.
+- The explanation of an annotated operand of `and` or `or` that is no boolean, such as `null`,
+  `""` or an empty array (0.40 #58): `/** @label "Customer" @message "Required" */ (customer) and
+  …` was shown with `•` and without its message; it takes the `✘` or the `✔` of the result it
+  decided, and its message when it failed. A bare field (`/** … */ customer and …`) took two
+  lines, the second with the label, and takes one. What gave an operand in parentheses its value
+  is marked with it (`(/** … */ customer) and …`).
+- The text of an audit's nodes (`source`) keeps a `/*` in a string, a quoted name, a template
+  or a regular expression: `type = "image/*" and size > 1` was shown as `type = "image`, as if a
+  comment started there. It is made once for the evaluation: a text of 1 MB under 240
+  parentheses took 320 ms to audit at the level `full`, and takes 10 (0.40 #58).
+- In Java, `evaluateWithAudit` reports the error where it was raised when a host function
+  catches it, evaluates another expression whose host function throws the same exception, and
+  throws it again: it reported the call of the first host function, with the exception as the
+  cause (0.40 #58). `evaluate` threw the right exception.
 
 ### Changed
 
@@ -474,6 +488,7 @@ All notable changes are recorded here. The format follows
 | Rust, the attributes of a `jlens_core::ast::Node` | the field `node.attrs` (`node.attrs.stages`) | the method `node.attrs()` (`node.attrs().stages`) |
 | Rust, a pattern on `jlens_core::ast::NodeKind::Variable` | `NodeKind::Variable { name }` | `NodeKind::Variable { name, .. }` |
 | Rust, `jlens_core::audit::FilterAudit` built by a struct literal | `label`, then `tested` | `check_id` between them |
+| Rust, `jlens_core::Ast` and `jlens_core::audit::EvalInfo` built by a struct literal | allowed | not outside the crate: each has a private field, where the comments of the source are |
 | Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
 | Java, a host function or a Java input read with less than 256 KiB of the thread's stack left (a thread of 128 KiB; past about 160 to 200 levels of recursion on a thread of 1 MiB) | called on a stack segment, which could end the JVM | `U1001` for the function, `U1004` for the input: use a thread with a larger stack |
 

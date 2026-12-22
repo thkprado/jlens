@@ -88,6 +88,9 @@ pub(crate) struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     docs: Vec<DocComment>,
+    /// Where the comments read so far are, in order: only the lexer, told by the parser where a
+    /// `/` starts a regular expression, knows a comment from a `/*` in a string or a pattern.
+    pub comments: Vec<Span>,
     /// The template strings open at this point, innermost last.
     templates: Vec<OpenTemplate>,
 }
@@ -98,6 +101,7 @@ impl<'a> Lexer<'a> {
             src,
             pos: 0,
             docs: Vec::new(),
+            comments: Vec::new(),
             templates: Vec::new(),
         }
     }
@@ -154,6 +158,7 @@ impl<'a> Lexer<'a> {
                     return Err(self.error("S0106", start, start));
                 };
                 let end = start + 2 + close + 2;
+                self.comments.push(Span::new(start, end));
                 let text = &self.src[start..end];
                 if text.starts_with("/**") && text != "/**/" {
                     self.docs.push(DocComment {

@@ -281,8 +281,18 @@ pub(crate) struct Parser<'a> {
     pub warnings: Vec<Diagnostic>,
 }
 
+/// What [`parse`] gives.
+pub(crate) struct Parsed {
+    pub raw: Result<Raw>,
+    /// The errors recovered from.
+    pub errors: Vec<Error>,
+    pub warnings: Vec<Diagnostic>,
+    /// Where the comments are, in order.
+    pub comments: Vec<Span>,
+}
+
 /// Parses `src` into a raw tree.
-pub(crate) fn parse(src: &str, recover: bool) -> (PResult<Raw>, Vec<Error>, Vec<Diagnostic>) {
+pub(crate) fn parse(src: &str, recover: bool) -> Parsed {
     let mut parser = Parser {
         src,
         lexer: Lexer::new(src),
@@ -297,13 +307,18 @@ pub(crate) fn parse(src: &str, recover: bool) -> (PResult<Raw>, Vec<Error>, Vec<
         errors: Vec::new(),
         warnings: Vec::new(),
     };
-    let result = parser.parse_root();
+    let raw = parser.parse_root();
     for doc in parser.lexer.take_trailing_docs() {
         parser
             .warnings
             .push(Diagnostic::warning("W0101", doc.span, &[]));
     }
-    (result, parser.errors, parser.warnings)
+    Parsed {
+        raw,
+        errors: parser.errors,
+        warnings: parser.warnings,
+        comments: parser.lexer.comments,
+    }
 }
 
 impl<'a> Parser<'a> {

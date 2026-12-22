@@ -28,6 +28,7 @@
 mod collector;
 mod explain;
 mod jsonl;
+mod source;
 #[cfg(feature = "tracing")]
 mod tracing_tracer;
 
@@ -109,6 +110,8 @@ pub struct EvalInfo<'a> {
     pub source: &'a str,
     /// The evaluation's timestamp (`$millis()`), in milliseconds since the epoch.
     pub timestamp: f64,
+    /// Where the comments are in `source`, in order.
+    pub(crate) comments: &'a [Span],
 }
 
 /// A read-only view of a run-time value.
@@ -759,31 +762,4 @@ pub(crate) fn describe(node: &Node) -> (&'static str, Option<String>) {
         _ => None,
     };
     (node.type_name(), op)
-}
-
-/// The source text of `span`, whitespace-normalized and shortened to `max` characters.
-pub(crate) fn snippet(source: &str, span: Span, max: usize) -> String {
-    let text = source.get(span.start..span.end).unwrap_or_default();
-    // Drop comments (annotations show up as labels instead).
-    let mut without_comments = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("/*") {
-        without_comments.push_str(&rest[..start]);
-        match rest[start + 2..].find("*/") {
-            Some(end) => rest = &rest[start + 2 + end + 2..],
-            None => rest = "",
-        }
-    }
-    without_comments.push_str(rest);
-    let collapsed = without_comments
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if collapsed.chars().count() > max {
-        let mut s: String = collapsed.chars().take(max).collect();
-        s.push('…');
-        s
-    } else {
-        collapsed
-    }
 }

@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -283,6 +284,58 @@ class HostFunctionTest {
                         List.of(error.position(), error.start(), error.end()));
                 assertNull(error.getCause());
             }
+        }
+    }
+
+    @Test
+    void aNestedEvaluationLeavesTheFailuresOfTheOuterOne() {
+        // Roadmap 0.40 #58: a host function catches the failure of a function it called, lets an
+        // evaluation throw the same exception from a function of its own, and throws it again:
+        // the numbers of both evaluations were in one table, so the outer error was the host
+        // function's call, with the exception as its cause, not the operand that failed.
+        String source = "'é' & $outer(function() { 'x' + 1 })";
+        RateException boom = new RateException("The rate service is down");
+        try (Expression again = Expression.compile("$run(function() { $throw() })");
+                Expression operand = Expression.compile(source);
+                Expression host = Expression.compile("'é' & $outer(function() { 1 + $boom() })");
+                Bindings outer = Bindings.builder()
+                        .function("outer", 1, args -> {
+                            try {
+                                return ((JsonataFunction) args.get(0)).call();
+                            } catch (Exception e) {
+                                try (Bindings inner = Bindings.builder()
+                                        .function("run", 1, a -> ((JsonataFunction) a.get(0)).call())
+                                        .function("throw", 0, a -> {
+                                            throw e;
+                                        })
+                                        .build()) {
+                                    assertSame(e, assertThrows(e.getClass(),
+                                            () -> again.evaluateFromJson((String) null, inner)));
+                                    assertSame(e, again.evaluateWithAudit(null, inner).error()
+                                            .getCause());
+                                }
+                                throw e;
+                            }
+                        })
+                        .function("boom", 0, args -> {
+                            throw boom;
+                        })
+                        .build()) {
+            for (JlensException error : List.of(
+                    assertThrows(JlensException.class,
+                            () -> operand.evaluateFromJson((String) null, outer)),
+                    operand.evaluateWithAudit(null, outer).error())) {
+                assertEquals("T2001", error.code());
+                assertEquals(Optional.of("+"), error.token());
+                assertEquals(source.indexOf("'x'"), error.start().getAsInt());
+                assertNull(error.getCause());
+            }
+            // An exception of the outer evaluation's own keeps the place it was thrown at.
+            assertSame(boom, assertThrows(RateException.class,
+                    () -> host.evaluateFromJson((String) null, outer)));
+            JlensException error = host.evaluateWithAudit(null, outer).error();
+            assertSame(boom, error.getCause());
+            assertEquals(Optional.of("boom"), error.token());
         }
     }
 

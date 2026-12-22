@@ -14,16 +14,16 @@ import java.util.concurrent.Future;
  * <p>The C API calls {@link #call} back on the evaluating thread, which finds the evaluation's
  * host in {@link #CURRENT}, and the function by the context its {@link Bindings} were made with:
  * the host keeps the functions of its evaluation's bindings, which closing them during the
- * evaluation leaves it (0.37 #4). A host function may evaluate again: the host of that
- * evaluation holds the outer one, whose functions a {@link JsonataFunction} of the outer
- * evaluation may still call (0.38 #25).
+ * evaluation leaves it (0.37 #4). A host function may evaluate again, with a host of its own; a
+ * {@link JsonataFunction} of the outer evaluation called there runs with the outer one's host
+ * (0.38 #25).
  * An exception gets a number, which the error the evaluation fails with carries back ({@code
  * hostException}). The error of a function a host function called gets a number from the C API
  * ({@code failure}); when the host function lets it through, it replies with that number, so the
- * error keeps its code and position. A nested evaluation's host shares the outer one's
- * exceptions and failures, so that a number means one thing at every level: a host function of
- * any of them may run a function of another, and the C API takes a failure only in the
- * evaluation it belongs to, the rest of the reply elsewhere (0.39 #26).
+ * error keeps its code and position. Each number is an evaluation's own, as the C API takes a
+ * failure only in the evaluation it belongs to (0.39 #26). With one table for an evaluation and
+ * those nested in it, an exception that a nested one threw again lost the number it had in the
+ * outer one, which then failed at the host function's call (0.40 #58).
  *
  * <p>The bytes of a call cross in its {@link Area}, which is the C API's and this thread's: the
  * arguments are read there and the reply written there, and so are the arguments and the reply
@@ -41,32 +41,24 @@ final class Host {
     /** The context of the evaluation's bindings, and their functions; 0 and none without them. */
     private final long context;
     private final Bindings.Function[] functions;
-    /** The host of the evaluation this one runs in, from a host function; null at the top. */
-    private final Host outer;
 
-    /** The exceptions the host functions threw, by their numbers; the outermost host's. */
-    private final List<Throwable> exceptions;
+    /** The exceptions the host functions threw, by their numbers. */
+    private final List<Throwable> exceptions = new ArrayList<>();
     /**
      * The exceptions thrown by {@link JsonataFunction#call}, and the C API's numbers of their
-     * errors; the outermost host's.
+     * errors.
      */
-    private final Map<Throwable, Long> failures;
+    private final Map<Throwable, Long> failures = new IdentityHashMap<>();
 
     /** The host of an evaluation with {@code bindings}. */
     Host(Bindings bindings) {
         this.context = bindings.context;
         this.functions = bindings.hosted;
-        this.outer = CURRENT.isBound() ? CURRENT.get() : null;
-        this.exceptions = outer == null ? new ArrayList<>() : outer.exceptions;
-        this.failures = outer == null ? new IdentityHashMap<>() : outer.failures;
     }
 
     private Host() {
         this.context = 0;
         this.functions = null;
-        this.outer = null;
-        this.exceptions = new ArrayList<>();
-        this.failures = new IdentityHashMap<>();
     }
 
     /**
@@ -107,20 +99,32 @@ final class Host {
 
     /** A call of a host function in progress, which its {@link JsonataFunction}s call through. */
     static final class Call {
+        /** The host of the evaluation the call is made in. */
+        private final Host host;
         private final String name;
         private final Area area;
         private final Thread thread;
         private boolean live = true;
 
-        private Call(String name, Area area, Thread thread) {
+        private Call(Host host, String name, Area area, Thread thread) {
+            this.host = host;
             this.name = name;
             this.area = area;
             this.thread = thread;
         }
 
-        /** Calls argument {@code index}, a function, with {@code arguments}. */
+        /**
+         * Calls argument {@code index}, a function, with {@code arguments}. It runs in the
+         * evaluation of this call, and so do the host functions it calls, though the host
+         * function that calls it may be a nested evaluation's.
+         */
         Object apply(int index, Object[] arguments) {
             if (thread != Thread.currentThread() || !live) throw JlensException.expired(name);
+            if (CURRENT.isBound() && CURRENT.get() == host) return run(index, arguments);
+            return ScopedValue.where(CURRENT, host).call(() -> run(index, arguments));
+        }
+
+        private Object run(int index, Object[] arguments) {
             long replied = Native.call(area.frame, index, area.write(Writer.arguments(arguments)));
             // In the area, unless the call was not found, which a reply of its own says.
             byte[] reply = (int) replied != 0 || replied == 0
@@ -129,8 +133,7 @@ final class Host {
             try {
                 return Native.values(reply, null);
             } catch (JlensException e) {
-                if (!CURRENT.isBound()) throw e;
-                throw CURRENT.get().raise(e);
+                throw host.raise(e);
             }
         }
     }
@@ -154,13 +157,11 @@ final class Host {
     }
 
     /**
-     * Function {@code index} of the bindings made with {@code context}: of this evaluation or of
-     * one it runs in, which keep them though their bindings were closed, or else of the bindings.
+     * Function {@code index} of the bindings made with {@code context}: of this evaluation, which
+     * keeps them though their bindings were closed, or else of the bindings.
      */
     private Bindings.Function function(long context, int index) {
-        for (Host host = this; host != null; host = host.outer) {
-            if (host.functions != null && context == host.context) return host.functions[index];
-        }
+        if (functions != null && context == this.context) return functions[index];
         return Bindings.function(context, index);
     }
 
@@ -169,7 +170,7 @@ final class Host {
             Bindings.Function function = function(context, index);
             @SuppressWarnings("unchecked")
             List<Object> args = (List<Object>) Values.decode(area.read(arguments), 0);
-            Call call = new Call(function.name(), area, Thread.currentThread());
+            Call call = new Call(this, function.name(), area, Thread.currentThread());
             for (int i = 0; i < args.size(); i++) {
                 if (args.get(i) instanceof Values.Function f) {
                     args.set(i, new JsonataFunction(call, i, f.arity()));

@@ -483,6 +483,110 @@ fn explain_shows_a_decisive_operand_that_is_not_a_boolean() {
     assert!(!text.contains("total > 1"), "{text}");
 }
 
+/// An annotated operand that is no boolean takes the mark of the result it decided and, when it
+/// failed, its `@message`, on one line: it was shown with `•` and no message, and a bare field,
+/// whose annotation is on its step, on a second line below its own (0.40 #58).
+#[test]
+fn explain_marks_an_annotated_operand_that_is_not_a_boolean() {
+    let note = r#"/** @label "Has customer" @message "Customer is required" */"#;
+    let input = json!({"customer": null, "name": "x", "items": [], "o": {"c": ""}, "total": 250});
+    // `~` stands for the annotation; the lines expected below `result: …`.
+    for (src, lines) in [
+        (
+            "~ customer and total > 100",
+            "✘ Has customer — customer → null\n    Customer is required",
+        ),
+        (
+            "~ (customer) and total > 100",
+            "✘ Has customer — (customer) → null\n    Customer is required",
+        ),
+        (
+            "~ o.c and total > 100",
+            "✘ Has customer — o.c → \"\"\n    Customer is required",
+        ),
+        (
+            "~ $count(items) and total > 100",
+            "✘ Has customer — $count(items) → 0\n    Customer is required",
+        ),
+        (
+            "~ missing or items",
+            "✘ Has customer — missing → undefined\n    Customer is required\n✘ items → []",
+        ),
+        (
+            "~ customer[] and total > 100",
+            "✘ Has customer — customer[] → [null]\n    Customer is required",
+        ),
+        ("~ name or total > 1000", "✔ Has customer — name → \"x\""),
+        (
+            "total > 100 and ~ name",
+            "✔ total > 100 → true (250 > 100)\n✔ Has customer — name → \"x\"",
+        ),
+        // The annotated part gave a parenthesised operand its value.
+        (
+            "(~ customer) and total > 100",
+            "✘ ( customer) → null\n  ✘ Has customer — customer → null\n      Customer is required",
+        ),
+        (
+            "(total > 1 ? ~ customer : 1) and total > 100",
+            "✘ (total > 1 ? customer : 1) → null\n\
+             \x20 ✘ total > 1 ? customer : 1 → null [then]\n\
+             \x20   ✔ total > 1 → true (250 > 1)\n\
+             \x20   ✘ Has customer — customer → null\n\
+             \x20       Customer is required",
+        ),
+        // It did not: another part did, or the value is no operand's.
+        (
+            "(~ name; customer) and total > 100",
+            "✘ ( name; customer) → null\n  • Has customer — name → \"x\"",
+        ),
+        ("~ customer", "• Has customer — customer → null"),
+        (
+            "~ customer ? 1 : 2",
+            "• customer ? 1 : 2 → 2 [else]\n  • Has customer — customer → null",
+        ),
+    ] {
+        let src = src.replace('~', note);
+        for options in [AuditOptions::decisions(), AuditOptions::full()] {
+            let explanation = explain(&audit(&src, &input, options));
+            let text = explanation.to_string();
+            let (_, text) = text.split_once('\n').unwrap();
+            assert_eq!(text.trim_end(), lines, "{src}");
+        }
+    }
+    // The line of a field is about the node that carries its annotation, as the tree has it.
+    let tree = audit(
+        &format!("{note} customer and total > 100"),
+        &input,
+        AuditOptions::decisions(),
+    );
+    let labelled = nodes(&tree).into_iter().find(|n| n.label.is_some());
+    assert_eq!(explain(&tree).lines[0].node, labelled.unwrap().node);
+}
+
+/// The text of a node is cut from the expression's, read once: made from the node's own source,
+/// it read a text of 1 MB again at each of the 250 parentheses around it (28 ms, 301 ms audited
+/// at `FULL`; 0.40 #58). A `/*` in a string is no comment: it cut the text.
+#[test]
+fn the_text_of_nested_nodes_is_read_once() {
+    let long = "a".repeat(1 << 20);
+    let src = format!("{}\"{long}\"{}", "(".repeat(240), ")".repeat(240));
+    let tree = audit(&src, &json!({}), AuditOptions::full());
+    assert_eq!(tree.node_count, 241);
+    for (depth, n) in nodes(&tree).into_iter().enumerate() {
+        let shown = format!("{}\"{long}", "(".repeat(240 - depth));
+        assert_eq!(n.source, format!("{}…", &shown[..200]));
+    }
+    let src = r#"/* images */ type = "image/*" and /* large */ size > 1"#;
+    let tree = audit(
+        src,
+        &json!({"type": "image/*", "size": 2}),
+        AuditOptions::decisions(),
+    );
+    let root = tree.root.unwrap();
+    assert_eq!(root.source, r#"type = "image/*" and size > 1"#);
+    assert_eq!(root.children[0].source, r#"type = "image/*""#);
+}
+
 /// A recursion that builds a string is audited in time proportional to its own: each node it
 /// left captured the string, reading a rope down to its first characters, when only the
 /// recorded nodes need it, and each level past the tree's depth moved the nodes recorded below

@@ -920,6 +920,7 @@ fn evaluate_above<'t, 'a, 'v, R>(
             t.begin(&EvalInfo {
                 source: &ast.source,
                 timestamp,
+                comments: &ast.comments,
             });
         }
     }

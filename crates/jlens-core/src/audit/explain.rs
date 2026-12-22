@@ -13,6 +13,8 @@ use crate::ast::NodeId;
 /// The explanation follows the decisions that mattered:
 /// - for a false `and`, the operands that failed;
 /// - for a true `or`, the operands that held;
+/// - an operand that is no boolean fails or holds as `$boolean` takes its value, and what gave
+///   a parenthesised operand its value with it;
 /// - for a conditional, the condition and the branch taken;
 /// - for filters, how many items passed and a sample of those rejected.
 #[derive(Debug, Clone, Serialize)]
@@ -29,14 +31,16 @@ pub struct Explanation {
 pub struct ExplanationLine {
     /// Nesting depth (0 for top-level reasons).
     pub depth: usize,
-    /// `Some(true)` for a check that held, `Some(false)` for one that failed.
+    /// `Some(true)` for a check that held, `Some(false)` for one that failed: a boolean, or an
+    /// operand of `and` or `or` by the value `$boolean` gives it.
     pub passed: Option<bool>,
     /// The text of the line.
     pub text: String,
     /// The annotation `@message`, shown for failed checks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// The syntax-tree node the line is about.
+    /// The syntax-tree node the line is about: for an annotated field, the one that carries the
+    /// annotation.
     pub node: NodeId,
 }
 
@@ -54,11 +58,22 @@ pub fn explain(tree: &AuditTree) -> Explanation {
     Explanation { result, lines }
 }
 
+/// The node that carries the annotation of `n`: a bare field's is on its step, which the path of
+/// one step that is the field holds without one (`/** @label … */ customer`).
+fn annotated(n: &AuditNode) -> &AuditNode {
+    let bare = |n: &AuditNode| n.label.is_none() && n.message.is_none() && n.check_id.is_none();
+    let field = |c: &&AuditNode| c.kind == "name" && c.span == n.span && !bare(c);
+    match n.kind == "path" && bare(n) {
+        true => n.children.iter().find(field).unwrap_or(n),
+        false => n,
+    }
+}
+
 /// Whether a node is shown as a line of its own: labelled checks, comparisons, variable
 /// bindings, conditionals, errors and calls returning a boolean. Unlabelled `and`/`or` chains
 /// and blocks are flattened into their operands.
 fn is_check(n: &AuditNode) -> bool {
-    n.label.is_some()
+    annotated(n).label.is_some()
         || n.operands.is_some()
         || n.binding.is_some()
         || n.branch.is_some()
@@ -73,7 +88,7 @@ fn value_text(v: &Option<JsonValue>) -> String {
 
 fn describe(n: &AuditNode) -> String {
     let mut text = String::new();
-    if let Some(label) = &n.label {
+    if let Some(label) = &annotated(n).label {
         text.push_str(label);
         text.push_str(" — ");
     }
@@ -103,24 +118,41 @@ fn describe(n: &AuditNode) -> String {
     text
 }
 
-fn explain_node(n: &AuditNode, depth: usize, judged: Option<bool>, out: &mut Vec<ExplanationLine>) {
-    let shown = judged.is_some() || is_check(n);
+/// What the operand of an `and` or an `or` decided, which its value, taken as `$boolean` takes
+/// it, may not say by itself (`items: []` failed).
+#[derive(Clone, Copy)]
+struct Judged {
+    value: bool,
+    /// The node is the operand, shown whatever it is; one below it that gave it its value is
+    /// shown when it is a check.
+    operand: bool,
+}
+
+fn explain_node(
+    n: &AuditNode,
+    depth: usize,
+    judged: Option<Judged>,
+    out: &mut Vec<ExplanationLine>,
+) {
+    let shown = is_check(n) || judged.is_some_and(|judged| judged.operand);
     let child_depth = if shown { depth + 1 } else { depth };
+    let annotated = annotated(n);
     if shown {
-        let passed = n.passed().or(judged);
+        let passed = n.passed().or(judged.map(|judged| judged.value));
         out.push(ExplanationLine {
             depth,
             passed,
             text: describe(n),
-            message: n.message.clone().filter(|_| passed == Some(false)),
-            node: n.node,
+            message: (annotated.message.clone()).filter(|_| passed == Some(false)),
+            node: annotated.node,
         });
     }
     match deciding(n) {
         Some((children, value)) => {
             for child in children {
                 // An unlabelled `and` or `or` below is flattened into its own operands.
-                let judged = (!is_logical(child) && !is_check(child)).then_some(value);
+                let operand = !is_logical(child);
+                let judged = Some(Judged { value, operand });
                 crate::stack::grow(|| explain_node(child, child_depth, judged, out));
             }
         }
@@ -131,12 +163,35 @@ fn explain_node(n: &AuditNode, depth: usize, judged: Option<bool>, out: &mut Vec
                 (Some("or"), Some(true)) => c.passed() == Some(true),
                 _ => true,
             };
+            let given = judged.and_then(|judged| Some((giving(n)?, judged.value)));
             for child in n.children.iter().filter(relevant) {
-                crate::stack::grow(|| explain_node(child, child_depth, None, out));
+                if shown && std::ptr::eq(child, annotated) {
+                    // Its line is the field's.
+                    continue;
+                }
+                let judged = given
+                    .filter(|(giving, _)| std::ptr::eq(child, *giving))
+                    .map(|(_, value)| Judged {
+                        value,
+                        operand: false,
+                    });
+                crate::stack::grow(|| explain_node(child, child_depth, judged, out));
             }
         }
     }
     filters(n, child_depth, out);
+}
+
+/// The recorded node that gave a block or a conditional its value, the last one below it, when
+/// it has that value: what the block or the conditional decided, it did
+/// (`(/** @label … */ customer) and …`). A variable bound last is no check.
+fn giving(n: &AuditNode) -> Option<&AuditNode> {
+    if !matches!(n.kind.as_str(), "block" | "condition") {
+        return None;
+    }
+    let last = n.children.last()?;
+    let same = last.outcome == n.outcome && value_text(&last.output) == value_text(&n.output);
+    (same && last.binding.is_none()).then_some(last)
 }
 
 fn is_logical(n: &AuditNode) -> bool {
