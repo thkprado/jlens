@@ -508,9 +508,13 @@ struct Analysis<'n> {
     /// function with the context of the lambda's call, which a function reading its context
     /// reads (0.38 #30).
     tail: bool,
-    /// The node about to be analysed gives its tuples to the path or block that holds it, which
-    /// sees the variables it binds (0.39 #38).
-    gives_tuples: bool,
+    /// The scope where the node about to be analysed, whose tuples the path or block that holds
+    /// it takes, binds the variables they carry; `None` where nothing takes them (0.39 #38).
+    tuples: Option<usize>,
+    /// The scopes from here on were made by the body of [`Analysis::repeated`] being analysed.
+    /// It surely binds no variable of those before, which a second run would then take for bound
+    /// where the first item's did not find it (0.40 #51).
+    floor: usize,
     /// See [`Variables::builtins`]. A field counts too: `name()` looks up a variable `name`.
     builtins: BTreeSet<&'static str>,
     /// How many nodes around the one being analysed, within its scope, may leave it out: all
@@ -686,7 +690,8 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
         escaped: false,
         context_functions: false,
         tail: false,
-        gives_tuples: false,
+        tuples: None,
+        floor: 0,
         builtins: BTreeSet::new(),
         conditional: 0,
         sites,
@@ -972,6 +977,10 @@ impl<'n> Analysis<'n> {
     }
 
     fn assign(&mut self, scope: usize, name: &str, places: Places, seq: usize, sure: bool) {
+        debug_assert!(
+            !sure || scope >= self.floor,
+            "a repeated body binds `{name}`"
+        );
         let var = self.scopes[scope].vars.remove(name);
         let (var, changed) = match var {
             Some(mut var) => {
@@ -1081,6 +1090,7 @@ impl<'n> Analysis<'n> {
             return run(self);
         }
         let floor = self.scopes.len();
+        let around_floor = std::mem::replace(&mut self.floor, floor);
         let around = self.changed;
         let mut lowest = usize::MAX;
         let mut rounds = 0;
@@ -1098,6 +1108,7 @@ impl<'n> Analysis<'n> {
             }
         };
         self.changed = around.min(lowest);
+        self.floor = around_floor;
         value
     }
 
@@ -1129,17 +1140,23 @@ impl<'n> Analysis<'n> {
 
     fn node(&mut self, node: &'n Node, context: &[Place], scope: usize) -> Places {
         // A node that gives tuples, a path that binds `@`, `#` or `%` labels or a block around
-        // one, binds their variables in the path or block that holds it. Held by neither, as a
-        // block filtered by `%` (`(a@$x.b)[%.k]`), it has a scope of its own, which covers its
-        // predicate too (0.39 #38).
-        let gives_tuples = std::mem::take(&mut self.gives_tuples);
-        let scope = if node.attrs().tuple && !gives_tuples {
-            self.new_scope(scope)
-        } else {
-            scope
+        // one, binds their variables in the path or block that holds it. Held by neither, or
+        // grouped, as what it gives then has no tuples, it binds them in a scope of its own,
+        // which its predicates and its group see (0.39 #38).
+        let grouped = node.attrs().group.is_some();
+        let given = self.tuples.take();
+        let tuples = match given {
+            _ if !node.attrs().tuple => None,
+            Some(tuples) if !grouped => Some(tuples),
+            _ => Some(self.new_scope(scope)),
         };
+        // Tuples nothing takes are the value (`function() { (a@$x.b)[%.k] }`): what they carry
+        // may be read as their fields, or bound by a path the value reaches (0.40 #51).
+        if given.is_none() && gives_tuple_stream(node) {
+            self.everything = true;
+        }
         let mut value = match &node.kind {
-            NodeKind::Path { steps, .. } => self.path(node, steps, context, scope),
+            NodeKind::Path { steps, .. } => self.path(node, steps, context, scope, tuples),
             NodeKind::Binary { lhs, rhs, .. } => {
                 self.used(lhs, context, scope);
                 self.used(rhs, context, scope);
@@ -1212,10 +1229,17 @@ impl<'n> Analysis<'n> {
                 value
             }
             NodeKind::Block { exprs, frame } => {
-                let scope = if *frame { self.new_scope(scope) } else { scope };
+                // The tuples of a block with a frame carry their variables in it: a `%` after the
+                // block, which finds none, makes the analysis give up.
+                let (scope, tuples) = if *frame {
+                    let scope = self.new_scope(scope);
+                    (scope, tuples.map(|_| scope))
+                } else {
+                    (scope, tuples)
+                };
                 let mut value = Vec::new();
                 for (ii, expr) in exprs.iter().enumerate() {
-                    self.gives_tuples = node.attrs().tuple && ii + 1 == exprs.len();
+                    self.tuples = tuples.filter(|_| ii + 1 == exprs.len());
                     value = self.eval(expr, context, scope);
                 }
                 value
@@ -1290,6 +1314,7 @@ impl<'n> Analysis<'n> {
         };
         // A predicate or a group runs for each item of the value, maybe none, though the node
         // is a block, which runs what it holds (0.38 #23).
+        let scope = tuples.unwrap_or(scope);
         self.conditional += 1;
         for stage in &node.attrs().predicate {
             if let Stage::Filter { expr, .. } = stage {
@@ -1306,42 +1331,76 @@ impl<'n> Analysis<'n> {
         value
     }
 
+    /// A path, whose steps run in the frame around it up to the first that binds an `@`, `#` or
+    /// `%` label. The path then goes on with tuples, one for each item, which carry those
+    /// variables, and what runs for a tuple runs in a frame of its own that binds them. They are
+    /// bound in `tuples`, for the node that takes the path's tuples, or in a scope of the path's.
     fn path(
         &mut self,
         node: &'n Node,
         steps: &'n [Node],
         context: &[Place],
         scope: usize,
+        tuples: Option<usize>,
     ) -> Places {
-        // A path that binds `@`, `#` or `%` labels has a scope of its own, unless it gives its
-        // tuples to an enclosing path, which then sees its variables.
-        let scope = if !node.attrs().tuple && steps.iter().any(|s| s.attrs().tuple) {
-            self.new_scope(scope)
-        } else {
-            scope
-        };
+        // The scope of the tuples' variables, from the first step that binds one.
+        let mut carried = None;
+        // Whether a step has made the tuples.
+        let mut made = false;
         let mut context = context.to_vec();
         for (ii, step) in steps.iter().enumerate() {
-            // A step and its stages are evaluated for each item of the context.
+            let first = ii == 0;
             let binds = self.binds(step);
-            context = self.repeated(binds, |this| this.step(step, ii == 0, &context, scope));
+            if carried.is_none() && step.attrs().tuple {
+                carried = Some(tuples.unwrap_or_else(|| self.new_scope(scope)));
+            }
+            let Some(carried) = carried else {
+                // Evaluated for each item of the context, in the one frame.
+                context = self.repeated(binds, |this| {
+                    let value = this.step(step, first, &context, scope, None);
+                    this.stages(step, &value, scope, true);
+                    value
+                });
+                continue;
+            };
+            // An array constructor that starts the path is evaluated in the frame around it, for
+            // no tuple, and binds nothing; a sort that makes the tuples compares in that frame.
+            let constructed = first && step.attrs().cons_array;
+            let around = constructed || !made && matches!(step.kind, NodeKind::Sort { .. });
+            made |= !constructed;
+            let value = if around {
+                self.repeated(binds, |this| this.step(step, first, &context, scope, None))
+            } else {
+                // Once: no tuple sees what the step assigned for another, and the step does not
+                // see the variables it binds, which a second run would take for bound (0.40 #51).
+                self.step(step, first, &context, carried, Some(carried))
+            };
+            context = self.labels(step, &context, value, carried, constructed);
+            self.stages(step, &context, carried, !constructed);
         }
         if let Some(group) = &node.attrs().group {
-            self.group(&group.pairs, &context, scope);
+            self.group(&group.pairs, &context, carried.unwrap_or(scope));
             return self.built();
         }
         context
     }
 
-    /// A step of a path and its stages, given the places of its context; gives those of the
-    /// context of the next step.
-    fn step(&mut self, step: &'n Node, first: bool, context: &[Place], scope: usize) -> Places {
+    /// The value of a step of a path, given the places of its context. One that gives tuples
+    /// binds their variables in `tuples`.
+    fn step(
+        &mut self,
+        step: &'n Node,
+        first: bool,
+        context: &[Place],
+        scope: usize,
+        tuples: Option<usize>,
+    ) -> Places {
         // A step is evaluated for each item of its context, except a variable that starts the
         // path, evaluated once.
         if !first || !matches!(step.kind, NodeKind::Variable { .. }) {
             self.need(context);
         }
-        let value = match &step.kind {
+        match &step.kind {
             NodeKind::Sort { terms } => {
                 for term in terms {
                     self.used(&term.expr, context, scope);
@@ -1349,25 +1408,38 @@ impl<'n> Analysis<'n> {
                 context.to_vec()
             }
             _ => {
-                self.gives_tuples = step.attrs().tuple;
+                self.tuples = tuples.filter(|_| step.attrs().tuple);
                 self.eval(step, context, scope)
             }
-        };
+        }
+    }
+
+    /// Binds in `carried` what a step adds to each tuple, given the places of its context and of
+    /// its value; gives those of the context of the next step.
+    fn labels(
+        &mut self,
+        step: &'n Node,
+        context: &[Place],
+        value: Places,
+        carried: usize,
+        constructed: bool,
+    ) -> Places {
         // A step that gives tuples binds no focus, index or ancestor of its own: its items
         // are the context of the next step (0.40 #25). Should it give none, it binds them
         // and keeps its context; both are kept.
         let tuples = gives_tuple_stream(step);
+        let sure = !tuples && !constructed;
         let mut next = context.to_vec();
         if let Some(label) = &step.attrs().ancestor_label {
             let seq = self.next_seq();
-            self.assign(scope, label, next.clone(), seq, !tuples);
+            self.assign(carried, label, next.clone(), seq, sure);
         }
         match &step.attrs().focus {
             Some(focus) => {
                 // A tuple for each item of the value, whether its variable is used or not.
                 self.need(&value);
                 let seq = self.next_seq();
-                self.assign(scope, focus, value.clone(), seq, !tuples);
+                self.assign(carried, focus, value.clone(), seq, sure);
                 if tuples {
                     self.join(&mut next, value);
                 }
@@ -1376,18 +1448,22 @@ impl<'n> Analysis<'n> {
         }
         if let Some(index) = &step.attrs().index {
             let seq = self.next_seq();
-            self.assign(scope, index, Vec::new(), seq, !tuples);
+            self.assign(carried, index, Vec::new(), seq, sure);
         }
+        next
+    }
+
+    /// The stages of a step, over the items it gives; `sure` when they surely run.
+    fn stages(&mut self, step: &'n Node, items: &[Place], scope: usize, sure: bool) {
         for stage in &step.attrs().stages {
             match stage {
-                Stage::Filter { expr, .. } => self.filter(expr, &next, scope),
+                Stage::Filter { expr, .. } => self.filter(expr, items, scope),
                 Stage::Index { var, .. } => {
                     let seq = self.next_seq();
-                    self.bind(scope, var, Vec::new(), seq);
+                    self.assign(scope, var, Vec::new(), seq, sure);
                 }
             }
         }
-        next
     }
 
     /// A predicate, evaluated with each item of `value` as its context. A number selects
@@ -1801,15 +1877,19 @@ fn may_give_object(native: &Native) -> bool {
 /// expression is one.
 fn gives_tuple_stream(step: &Node) -> bool {
     let mut node = step;
-    while let NodeKind::Block { exprs, .. } = &node.kind {
-        match exprs.last() {
-            Some(last) if node.attrs().tuple => node = last,
+    loop {
+        // A group makes one object of them.
+        if !node.attrs().tuple || node.attrs().group.is_some() {
+            return false;
+        }
+        match &node.kind {
+            NodeKind::Block { exprs, .. } => match exprs.last() {
+                Some(last) => node = last,
+                None => return false,
+            },
+            NodeKind::Path { steps, .. } => return steps.iter().any(|s| s.attrs().tuple),
             _ => return false,
         }
-    }
-    match &node.kind {
-        NodeKind::Path { steps, .. } => node.attrs().tuple && steps.iter().any(|s| s.attrs().tuple),
-        _ => false,
     }
 }
 

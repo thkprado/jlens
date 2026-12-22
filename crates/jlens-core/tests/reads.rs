@@ -329,6 +329,37 @@ fn reads_follow_what_jsonata_js_reads_fourth_pass() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Checks that each expression gives its result on its input and bindings whole, and cut by its
+/// reads: the source, the input, the bindings and the result, as JSON.
+fn check_whole_and_cut(cases: &[(&str, &str, &str, &str)]) {
+    let mut failures = Vec::new();
+    for &(source, input, values, expected) in cases {
+        let expr = Expression::compile(source).unwrap();
+        let input: Value = serde_json::from_str(input).unwrap();
+        let values: Map<String, Value> = serde_json::from_str(values).unwrap();
+        let expected: Value = serde_json::from_str(expected).unwrap();
+        let whole = expr
+            .evaluate_with(Some(&input), &bindings(&values, None), &Options::default())
+            .unwrap();
+        assert_eq!(whole, Some(expected), "{source}");
+        let reads = expr.reads();
+        let cut = match reads.input() {
+            Some(read) => Document::parse_cut(&input.to_string(), read).unwrap(),
+            None => Document::undefined(),
+        };
+        let cut = expr
+            .evaluate_document(&cut, &bindings(&values, Some(&reads)), &Options::default())
+            .unwrap();
+        if cut != whole {
+            failures.push(format!(
+                "{source}: {whole:?} whole, {cut:?} cut by {}",
+                serde_json::to_string(&reads).unwrap()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// The cases of the review of `ab70df7` (0.40 #25): each gives jsonata-js 2.3.3's result on its
 /// input and bindings whole, and cut by its reads.
 #[test]
@@ -413,32 +444,114 @@ fn what_reads_missed_in_the_review_of_ab70df7() {
             "1",
         ),
     ];
-    let mut failures = Vec::new();
-    for (source, input, values, expected) in cases {
-        let expr = Expression::compile(source).unwrap();
-        let input: Value = serde_json::from_str(input).unwrap();
-        let values: Map<String, Value> = serde_json::from_str(values).unwrap();
-        let expected: Value = serde_json::from_str(expected).unwrap();
-        let whole = expr
-            .evaluate_with(Some(&input), &bindings(&values, None), &Options::default())
-            .unwrap();
-        assert_eq!(whole, Some(expected), "{source}");
-        let reads = expr.reads();
-        let cut = match reads.input() {
-            Some(read) => Document::parse_cut(&input.to_string(), read).unwrap(),
-            None => Document::undefined(),
-        };
-        let cut = expr
-            .evaluate_document(&cut, &bindings(&values, Some(&reads)), &Options::default())
-            .unwrap();
-        if cut != whole {
-            failures.push(format!(
-                "{source}: {whole:?} whole, {cut:?} cut by {}",
-                serde_json::to_string(&reads).unwrap()
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_whole_and_cut(&cases);
+}
+
+/// The variables a path's tuples carry (0.40 #51): each gives jsonata-js 2.3.3's result on its
+/// input and bindings whole, and cut by its reads.
+#[test]
+fn reads_follow_the_frames_of_a_path_of_tuples() {
+    let a = r#"{"a": {"secret": 42}, "items": [1]}"#;
+    let a_b = r#"{"a": {"secret": 42}, "b": {"secret": 43}, "items": [1]}"#;
+    let cases = [
+        // A step that binds `#$i` or `@$i` runs before it does, for each item: one that assigns
+        // too, once analysed again, took what it bound for bound before (the review of
+        // `c1b1996`).
+        (
+            "($i := a; items.[(function() { $i.secret })(), $x := 1]#$i)",
+            a,
+            "{}",
+            "[42, 1]",
+        ),
+        (
+            "items.[(function() { $i.secret })(), $x := 1]#$i",
+            r#"{"items": [1]}"#,
+            r#"{"i": {"secret": 42}}"#,
+            "[42, 1]",
+        ),
+        (
+            "($i := a; items.[(function() { $i.secret })(), $x := 1]@$i.$i)",
+            a,
+            "{}",
+            "[42, 1]",
+        ),
+        // The same function in a block, in another function, given a copy, a transform, a
+        // predicate.
+        (
+            "($i := a; items.[($y := 1; (function() { $i.secret })()), $x := 1]#$i)",
+            a,
+            "{}",
+            "[42, 1]",
+        ),
+        (
+            "($i := a; items.[(function() { (function() { $i.secret })() })(), $x := 1]#$i)",
+            a,
+            "{}",
+            "[42, 1]",
+        ),
+        (
+            "($i := a; items.[($y := $i; (function() { $y.secret })()), $x := 1]#$i)",
+            a,
+            "{}",
+            "[42, 1]",
+        ),
+        (
+            "($i := a; items.[({} ~> |$|{'k': $i.secret}|).k, $x := 1]#$i)",
+            a,
+            "{}",
+            "[42, 1]",
+        ),
+        (
+            "($i := a; items[(function() { $i.secret = 42 })() and $exists($x := 1)]#$i)",
+            a,
+            "{}",
+            "1",
+        ),
+        // A step before the first that binds one runs in the frame around the path: what it
+        // assigns is seen after the path, by a function defined before it, and by the path.
+        (
+            "($x := a; items.[$x := $$.b].$#$i; $x.secret)",
+            a_b,
+            "{}",
+            "43",
+        ),
+        (
+            "($x := a; $r := items[$exists($x := $$.b)].$#$i; $x.secret)",
+            a_b,
+            "{}",
+            "43",
+        ),
+        (
+            "($x := a; $f := function() { $x.secret }; items.[$x := $$.b].$#$i.[$f()])",
+            a_b,
+            "{}",
+            "[43]",
+        ),
+        (
+            "($x := a; [3, 1]^($exists($x := $$.b) ? $ : 0)#$i; $x.secret)",
+            a_b,
+            "{}",
+            "43",
+        ),
+        // An array constructor that starts a path runs there too, and binds nothing.
+        ("($x := a; [$x := $$.b]#$i.[1]; $x.secret)", a_b, "{}", "43"),
+        ("($i := a; [1, 2]#$i.[$i.secret])", a, "{}", "[[42], [42]]"),
+        ("($i := a; [1, 2]@$i.[$i.secret])", a, "{}", "[42]"),
+        // A stream of tuples that no path takes is a value, whose tuples hold what they carry.
+        (
+            "((items.a)[%.p = 1] ~> $map(function($e) { $e })).*",
+            r#"{"items": [{"p": 1, "s": 2, "a": {"q": 5}}]}"#,
+            "{}",
+            r#"[{"q": 5}, {"p": 1, "s": 2, "a": {"q": 5}}]"#,
+        ),
+        (
+            "($i := a; $t := function() { (foo.items@$i.b)[%.b = 3] }; $t()#$k.[$i.secret])",
+            r#"{"a": {"secret": 42}, "foo": {"b": 3, "items": {"secret": 7}}}"#,
+            "{}",
+            "[7]",
+        ),
+    ];
+    check_whole_and_cut(&cases);
 }
 
 /// `T1007` names a binding, which the reads keep (it gave `T1008` once bindings were cut).

@@ -134,6 +134,13 @@ All notable changes are recorded here. The format follows
   before its function; and `@` or `#` on a step that gives tuples to a `%` after it
   (`(a.b)@$v.c.%`), which binds no variable. A variable named after a built-in, read where the
   analysis has not seen it bound, now reads everything, as other variables do there.
+- `reads` left out more of them around a path that binds `@`, `#` or `%` (0.40 #51), with the
+  same wrong results: what a step before the first that binds one assigns, which the expression
+  sees after the path (`($x := a; items.[$x := $$.b].$#$i; $x.c)`); the outer `$i`, or the
+  binding, after an array constructor that starts the path, whose `#$i` or `@$i` binds nothing
+  (`[1, 2]#$i.[$i.c]`); and what the path's items carry when a function gives them, or `~>`
+  takes them, before any path does (`(items.a)[%.p = 1] ~> $string`), which now reads
+  everything.
 - Work the limits did not count (0.40 #29). Comparing, ordering, hashing and writing long
   strings counted no step: `s1 = s2`, `s1 < s2`, `in`, `^()` and `$string` over strings of
   megabytes, `$replace` over 200 MB and a regular expression called with an offset passed under

@@ -206,6 +206,45 @@ fn valid() -> impl Strategy<Value = String> {
             (list(), inner.clone(), field()).prop_map(|(l, q, f)| {
                 format!("{l}.[$count({q}), $exists($count := function($e){{ $e.{f} }})]")
             }),
+            // A function defined and called in a step that assigns and binds `$x` itself, as it
+            // is and given a copy of the `$x` around it (0.40 #51).
+            (inner.clone(), list(), field(), label(), inner.clone()).prop_map(
+                |(d, l, f, b, r)| {
+                    format!(
+                        "($x := {d}; {l}.[(function(){{ $x.{f} }})(), $exists($y := {r})]{b}$x.{r})"
+                    )
+                }
+            ),
+            (list(), field(), label(), inner.clone()).prop_map(|(l, f, b, r)| {
+                format!(
+                    "{l}.[($k := $x; (function(){{ $k.{f} }})()), $exists($y := {r})]{b}$x.[{r}]"
+                )
+            }),
+            (list(), field(), inner.clone()).prop_map(|(l, f, r)| {
+                format!("{l}[(function(){{ $x.{f} }})() or $exists($y := {r})]#$x")
+            }),
+            // An assignment in a step, a predicate and a sort before the first step that binds
+            // one, and in an array constructor that starts the path (0.40 #51).
+            (inner.clone(), list(), field(), label(), inner.clone()).prop_map(
+                |(d, l, f, b, r)| {
+                    format!("($y := {d}; [{l}.[$exists($y := {r})].${b}$x.[$y.{f}], $y.{f}])")
+                }
+            ),
+            (inner.clone(), list(), field(), inner.clone()).prop_map(|(d, l, f, r)| {
+                format!("($y := {d}; [{l}[$exists($y := {r})].$#$x, $y.{f}])")
+            }),
+            (inner.clone(), list(), field(), inner.clone()).prop_map(|(d, l, f, r)| {
+                format!("($y := {d}; [{l}^($string($exists($y := {r})))#$x.[$x, $y.{f}], $y.{f}])")
+            }),
+            (inner.clone(), field(), label(), inner.clone()).prop_map(|(d, f, b, r)| {
+                format!("($y := {d}; [[$y := {r}]{b}$x.[$x.{f}, $y.{f}], $y.{f}])")
+            }),
+            // Tuples that no path takes, as they are and taken by a path of their value.
+            (field(), inner.clone(), inner.clone()).prop_map(|(f, p, v)| {
+                format!(
+                    "($f := function(){{ (items@$x.({p}))[%.%.o] }}; [$f(), $f()#$k.[$x.{f}, {v}]])"
+                )
+            }),
             // `@` and `#` after a step that gives tuples, under `%` (0.40 #25).
             inner.clone().prop_map(|s| format!("(items.a)@$v.%.{s}")),
             inner.clone().prop_map(|s| format!("(o.p)#$x.%.[$x, {s}]")),
@@ -218,6 +257,11 @@ fn valid() -> impl Strategy<Value = String> {
 fn field() -> impl Strategy<Value = String> {
     prop::sample::select(&["a", "b", "p", "q", "r", "s", "price", "p.r", "o.p", "a.b"][..])
         .prop_map(str::to_owned)
+}
+
+/// What binds a variable to the items of a step, or to their positions.
+fn label() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(&["@", "#"][..])
 }
 
 /// A value of several items, over which a step, a predicate or a group runs more than once.

@@ -433,6 +433,7 @@ a wrong result with no error (roadmap 0.40 #25):
   index nor an ancestor. The analysis takes the step's value as a context too, and binds those
   variables as maybe bound, so that a read of `$v` also reads a binding `v`; it does so even if
   the block should give no tuples, which costs a field or a binding read in that case only.
+  A later amendment says where a path binds them (0.40 #51).
 
 A variable of the expression named after a built-in, met where the analysis has not seen it
 bound, was taken for the built-in. It now makes the analysis give up, as any variable bound
@@ -443,3 +444,34 @@ reads as the built-in (decision 5).
 A property test checks the whole: each expression generated, its generator writing these
 forms, gives the same result on the input parsed cut by its reads and its bindings cut, as on
 the whole ones.
+
+## Amendment: the frames of a path of tuples (0.40 #51)
+
+A path that binds an `@`, `#` or `%` label had one scope for all its steps, and a step that
+assigns a variable was analysed again there, as any body run for each item. The second run then
+found the step's own `#$i` bound, where no item's run does: a step runs before it binds. A
+function defined in the step read the step's `$i` alone, and a variable given a copy of the outer
+`$i` held nothing, so `reads` left the outer one's fields out:
+`($i := a; items.[(function() { $i.c })(), $x := 1]#$i)` gave `reads` without `a.c`. Keeping the
+clock of the function's first definition would mend the first form only. The analysis now follows
+the frames the evaluation makes:
+
+- **Before the tuples.** The steps before the first that binds a label run in the frame around the
+  path, for each item, so what they assign is seen after the path:
+  `($x := a; items.[$x := $$.b].$#$i; $x.c)` reads `b.c`. A sort that makes the tuples compares in
+  that frame too. They are analysed in the scope around the path, again while they change it.
+- **With the tuples.** From that step on, what runs for a tuple runs in a frame of its own, which
+  binds what the tuple carries and is dropped with what was assigned in it. Such a step is
+  analysed once, and what it binds is bound after that, in the scope the path's tuples have.
+- **An array constructor that starts the path** is evaluated for no tuple, and jsonata-js never
+  binds its `#$i` or `@$i`: `[1, 2]#$i.[$i.c]` reads the outer `$i`. They are bound as maybe
+  bound.
+- **Tuples no path takes.** The parser refuses most (`S0217`), but a function's body can give
+  them, and `~>` pass them on, as in `(items.a)[%.p = 1] ~> $string`. They are then objects whose
+  fields are what they carry, or bring their variables to a path elsewhere, and the analysis gives
+  up.
+
+A body analysed again thus never surely binds a variable of a scope around it, which a debug
+assertion checks as the property tests run; that is what makes the places only grow from one run
+to the next. The property's generator writes these forms: the analysis before failed after 12 to
+540 cases, in ten runs.
