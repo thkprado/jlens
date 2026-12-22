@@ -408,7 +408,9 @@ impl Expression {
     /// converted. Of the variables of `bindings`, each evaluation converts what the expression
     /// reads ([`reads`](Expression::reads), analysed once for each expression), and all of them
     /// whole when a binding hides a built-in the expression names; a value already in a
-    /// `Document`, or a part of one ([`Document::pointer`]), binds for nothing. A name of
+    /// `Document`, or a part of one ([`Document::pointer`]), binds for nothing. The `value` of a
+    /// `T0411`, the context a built-in could not take, shows of a variable converted only what
+    /// was converted. A name of
     /// `variables` takes the place of a variable or a host function of the same name in
     /// `bindings`, and a later pair the place of an earlier one. With [`Document::undefined`] as
     /// `document`, the expression runs on its variables alone.

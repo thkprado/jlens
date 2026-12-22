@@ -373,7 +373,13 @@ safe in the crate rather than in the application:
 What was promised is the result and the error code, and an evaluation promises more: the same
 error text as well. The property test that compares `evaluate_document` with `evaluate_with`
 compares the text, and finds no difference, as a value that reaches an error has been used, and
-so read whole.
+so read whole. One error shows a value that was not (0.40, found by that property): the `T0411` of
+a built-in that takes its context where an argument is missing, as `$x[2].$uppercase()` with an
+object. The analysis reads the context's kind alone, which is what the check looks at, so the
+code, the message and the position are the same, and the error's `value` shows of a variable only
+what was converted, `{}` there. Reading the context whole would convert it, or in `Reads` keep the
+whole input, for every call whose arguments may leave the parameter empty, such as
+`$substring(name, 0)`, whose first argument the analysis does not know to be a string.
 
 Comparing the two in the differential tests found a hole in the analysis itself, which every
 `Reads` had: a variable assigned in a branch counted as assigned from then on, so that in

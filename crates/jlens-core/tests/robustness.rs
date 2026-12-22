@@ -509,6 +509,42 @@ fn agrees(
         && strip(g) == strip(w)
 }
 
+/// Whether `converted`, from variables converted as far as the expression reads them, is
+/// `whole`, or the same `T0411` whose `value`, the context a built-in could not take, shows of
+/// a variable only what was converted (ADR 0016).
+fn agrees_but_for_a_context(
+    converted: &Result<Option<serde_json::Value>, Error>,
+    whole: &Result<Option<serde_json::Value>, Error>,
+) -> bool {
+    if format!("{converted:?}") == format!("{whole:?}") {
+        return true;
+    }
+    let (Err(c), Err(w)) = (converted, whole) else {
+        return false;
+    };
+    let rest = |e: &Error| {
+        let mut json = serde_json::to_value(e).unwrap();
+        json.as_object_mut().unwrap().remove("value");
+        json
+    };
+    c.code() == "T0411"
+        && rest(c) == rest(w)
+        && matches!((c.detail("value"), w.detail("value")), (Some(c), Some(w)) if is_cut(c, w))
+}
+
+/// Whether `cut` is `whole` with fields of its objects left out.
+fn is_cut(cut: &serde_json::Value, whole: &serde_json::Value) -> bool {
+    match (cut, whole) {
+        (serde_json::Value::Object(cut), serde_json::Value::Object(whole)) => cut
+            .iter()
+            .all(|(name, value)| whole.get(name).is_some_and(|whole| is_cut(value, whole))),
+        (serde_json::Value::Array(cut), serde_json::Value::Array(whole)) => {
+            cut.len() == whole.len() && cut.iter().zip(whole).all(|(cut, whole)| is_cut(cut, whole))
+        }
+        _ => cut == whole,
+    }
+}
+
 fn input() -> serde_json::Value {
     json!({
         "a": {"b": [1, 2, {"b": "x"}]},
@@ -839,7 +875,10 @@ proptest! {
                 &options,
             );
             if outcome(converted.clone()).is_some() && outcome(bound.clone()).is_some() {
-                prop_assert_eq!(format!("{bound:?}"), format!("{converted:?}"));
+                prop_assert!(
+                    agrees_but_for_a_context(&converted, &bound),
+                    "{converted:?} != {bound:?}"
+                );
             }
             prop_assert_eq!(doc.to_json(), Document::new(&input).to_json());
             prop_assert_eq!(x.to_json(), Document::new(&variable_x()).to_json());
@@ -2796,6 +2835,43 @@ fn outcome_with_detail(result: Result<Option<serde_json::Value>, Error>) -> Opti
         Ok(value) => Some(format!("{value:?}")),
         Err(e) if e.code() == "D1012" => None,
         Err(e) => Some(format!("{}: {e}", e.code())),
+    }
+}
+
+/// A `T0411` shows the context a built-in could not take, whose kind alone the analysis reads:
+/// against a document, a variable of the bindings shows there only what was converted of it. The
+/// rest of the error is the same (CI's run of `variables_bound_to_documents_agree_with_bindings`
+/// on 2026-12-22, one in a million of its cases).
+#[test]
+fn a_context_that_does_not_match_shows_what_was_converted() {
+    let doc = Document::new(&input());
+    let x = Document::new(&variable_x());
+    let options = Options::new();
+    for (source, converted_value) in [
+        ("$x[2].$uppercase()", json!({})),
+        ("$x[2].$substring(0, 5)", json!({})),
+        ("$x[2].[s.z, $uppercase()]", json!({"s": {}})),
+        (
+            "(o.p)#$x.%.[$x, a]{$uppercase(): 1}",
+            json!([1, "two", {}, null]),
+        ),
+    ] {
+        let expr = Expression::compile(source).unwrap();
+        let converted = expr.evaluate_document(&doc, &bindings(), &options);
+        let bound = expr.evaluate_document_with(&doc, &[("x", &x)], &functions(), &options);
+        assert!(
+            agrees_but_for_a_context(&converted, &bound),
+            "{converted:?} != {bound:?}"
+        );
+        let (converted, bound) = (converted.unwrap_err(), bound.unwrap_err());
+        assert_eq!(converted.code(), "T0411", "{source}");
+        assert_eq!(converted.message(), bound.message(), "{source}");
+        assert_eq!(
+            converted.detail("value"),
+            Some(&converted_value),
+            "{source}"
+        );
+        assert_ne!(bound.detail("value"), Some(&converted_value), "{source}");
     }
 }
 
