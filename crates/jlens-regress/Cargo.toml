@@ -34,7 +34,8 @@ backend-pikevm = []
 index-positions = []
 
 # Prohibits all uses of unsafe code, for the paranoid.
-prohibit-unsafe = []
+# jlens-regress: with positions as indexes, as the arithmetic of a pointer is unsafe.
+prohibit-unsafe = ["index-positions"]
 
 # Enables UTF-16 support. This disables some optimizations, so it should only be used when necessary.
 utf16 = []

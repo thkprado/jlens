@@ -983,6 +983,32 @@ fn the_application_sets_the_regex_backtrack_stack_limit() {
     assert_eq!(found, Some(json!(true)));
 }
 
+/// A loop over one character holds one entry however long its text, also when the evaluation
+/// has limits to poll: each 65,536 characters took one then, and a low limit went unseen.
+#[test]
+fn the_regex_backtrack_stack_is_the_same_with_and_without_a_timeout() {
+    let input = json!("a".repeat(1_200_000));
+    let expr = Expression::compile("$contains($, /^a*/)").unwrap();
+    let outcome = |options: Options| {
+        expr.evaluate_with(Some(&input), &Bindings::new(), &options)
+            .map_err(|e| e.code().to_owned())
+    };
+    let limited = || Options::new().max_backtrack_stack(10);
+    let expected = if cfg!(debug_assertions) {
+        // The engine's debug build takes an entry each 75 characters, to test the limit.
+        Err("U1001".to_owned())
+    } else {
+        Ok(Some(json!(true)))
+    };
+    assert_eq!(outcome(limited()), expected);
+    assert_eq!(
+        outcome(limited().timeout(Duration::from_secs(60))),
+        expected
+    );
+    assert_eq!(outcome(limited().max_steps(1_000_000)), expected);
+    assert_eq!(outcome(Options::new()), Ok(Some(json!(true))));
+}
+
 /// `$eval` reports an error of its text as `D3121`, but a limit of the evaluation passes
 /// through, located at the call of `$eval` as `D3121` is.
 #[test]

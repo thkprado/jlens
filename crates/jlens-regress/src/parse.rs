@@ -17,11 +17,16 @@ use crate::{
 };
 use core::{fmt, iter::Peekable, mem};
 #[cfg(feature = "std")]
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use {
     alloc::{
         boxed::Box,
+        collections::BTreeMap,
+        rc::Rc,
         string::{String, ToString},
         vec::Vec,
     },
@@ -102,18 +107,23 @@ impl ClassSet {
         Ok(())
     }
 
-    fn node(mut self, icase: bool, negate_set: bool) -> ir::Node {
+    fn node(
+        mut self,
+        icase: bool,
+        negate_set: bool,
+        brackets: &mut Brackets,
+    ) -> Result<ir::Node, Error> {
         let codepoints = if icase {
             unicode::add_icase_code_points(self.codepoints)
         } else {
             self.codepoints
         };
         let codepoints_empty = codepoints.is_empty();
-        let bracket = ir::Node::Bracket(BracketContents {
+        let bracket = brackets.node(BracketContents {
             invert: negate_set,
             cps: codepoints,
-        });
-        if self.alternatives.0.is_empty() {
+        })?;
+        Ok(if self.alternatives.0.is_empty() {
             bracket
         } else if codepoints_empty {
             self.alternatives.into_node(icase)
@@ -132,7 +142,80 @@ impl ClassSet {
             }
             // jlens-regress: at most three terms, left out of the depth of alternations.
             make_alt_chain(nodes)
+        })
+    }
+}
+
+/// jlens-regress: a bracket of this many intervals or more is shared. A smaller one takes little
+/// more than its node.
+const MIN_SHARED_INTERVALS: usize = 16;
+
+/// jlens-regress: the most intervals the shared brackets of a pattern may hold, 64 MiB. Each
+/// `\p{C}` makes 741 of 5 bytes, so that 25,000 different classes with one, in 300 KB, held
+/// 480 MB as they compiled and 143 after. V8 refuses 14,000 of them.
+const MAX_SHARED_INTERVALS: usize = 1 << 23;
+
+/// jlens-regress: the brackets of a pattern with many intervals, each held once however often the
+/// pattern writes it: 50,000 `\p{C}` held 398 MB until the emitter stored one.
+#[derive(Default)]
+struct Brackets {
+    /// The values say nothing: a map of the emitter's type runs its code, where a set took 0.9 KB
+    /// more of the gzipped WebAssembly.
+    shared: BTreeMap<Rc<BracketContents>, u32>,
+    intervals: usize,
+}
+
+impl Brackets {
+    fn node(&mut self, mut contents: BracketContents) -> Result<ir::Node, Error> {
+        if contents.cps.intervals().len() < MIN_SHARED_INTERVALS {
+            return Ok(ir::Node::Bracket(Rc::new(contents)));
         }
+        // As the optimizer does, which would make a copy for each node.
+        if contents.cps.intervals().len() > contents.cps.inverted_interval_count() {
+            contents = contents.inverted();
+        }
+        if let Some((shared, _)) = self.shared.get_key_value(&contents) {
+            return Ok(ir::Node::Bracket(shared.clone()));
+        }
+        self.intervals += contents.cps.intervals().len();
+        if self.intervals > MAX_SHARED_INTERVALS {
+            return error("Character class limit exceeded");
+        }
+        contents.cps.shrink_to_fit();
+        let shared = Rc::new(contents);
+        self.shared.insert(shared.clone(), 0);
+        Ok(ir::Node::Bracket(shared))
+    }
+}
+
+#[cfg(test)]
+mod bracket_tests {
+    use super::*;
+
+    /// A bracket of every second character, `n` of them.
+    fn bracket(n: u32) -> BracketContents {
+        let characters = (0..n).map(|i| Interval::new(2 * i, 2 * i));
+        BracketContents {
+            invert: false,
+            cps: CodePointSet::from_sorted_disjoint_intervals(characters.collect()),
+        }
+    }
+
+    #[test]
+    fn different_brackets_have_a_limit() {
+        let mut brackets = Brackets {
+            intervals: MAX_SHARED_INTERVALS - 50,
+            ..Default::default()
+        };
+        // One held already takes nothing more, and a small one is not counted.
+        assert!(brackets.node(bracket(30)).is_ok());
+        assert!(brackets.node(bracket(30)).is_ok());
+        assert!(brackets.node(bracket(15)).is_ok());
+        assert_eq!(brackets.intervals, MAX_SHARED_INTERVALS - 20);
+        assert_eq!(
+            brackets.node(bracket(31)).unwrap_err().text,
+            "Character class limit exceeded"
+        );
     }
 }
 
@@ -488,7 +571,7 @@ fn make_bracket_class(
     positive: bool,
     icase: bool,
     unicode: bool,
-) -> ir::Node {
+) -> BracketContents {
     // Get the positive (non-inverted) set, perform any icase expansion, then maybe invert.
     let mut cps = codepoints_from_class_positive(ct);
     if icase {
@@ -497,7 +580,7 @@ fn make_bracket_class(
     if !positive {
         cps = cps.inverted();
     }
-    ir::Node::Bracket(BracketContents { invert: false, cps })
+    BracketContents { invert: false, cps }
 }
 
 /// jlens-regress: an operand of a class set with the `v` flag, with the `i` flag folded
@@ -539,22 +622,22 @@ fn fold_range(icase: bool, first: CodePoint, last: CodePoint) -> CodePointSet {
     }
 }
 
-/// jlens-regress: the intervals of a class's atoms are collected, and made a set once, at the
-/// class's end (`CodePointSet::from_intervals`).
-fn add_class_atom(ivs: &mut Vec<Interval>, atom: ClassAtom) {
+/// jlens-regress: the intervals of a class's atoms are collected, and merged when they are many
+/// and at the class's end, as a class set's are.
+fn add_class_atom(ivs: &mut ClassSetBuilder, atom: ClassAtom) {
     match atom {
-        ClassAtom::CodePoint(c) => ivs.push(Interval { first: c, last: c }),
+        ClassAtom::CodePoint(c) => ivs.add_intervals(&[Interval { first: c, last: c }]),
         ClassAtom::CharacterClass {
             class_type,
             positive,
         } => {
-            ivs.extend_from_slice(codepoints_from_class(class_type, positive).intervals());
+            ivs.add_intervals(codepoints_from_class(class_type, positive).intervals());
         }
         ClassAtom::Range { iv, negate } => {
             if negate {
-                ivs.extend_from_slice(iv.inverted().intervals());
+                ivs.add_intervals(iv.inverted().intervals());
             } else {
-                ivs.extend_from_slice(iv.intervals());
+                ivs.add_intervals(iv.intervals());
             }
         }
     }
@@ -565,38 +648,81 @@ struct LookaroundParams {
     backwards: bool,
 }
 
-/// Represents an alternative path in a regex pattern.
+/// Represents an alternative path in a regex pattern, from the pattern itself to an alternative
+/// of a group.
 /// For example, in `/(?<a>x)|(?<a>y)/`, the two occurrences of 'a' are in different
 /// alternative paths (separated by |), so they don't conflict.
-/// Each element in the vector is (group, alternative_index) where:
-/// - group: which group the disjunction belongs to, numbered in the order the groups open
-///   (0 = the pattern itself); jlens-regress: not the nesting depth, which two sibling groups
-///   share
-/// - alternative_index: which alternative of that group (0 = first, 1 = second after |, etc.)
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// jlens-regress: the last step of the path, below the path to the group in `AlternativePaths`.
+/// A vector for each named group, of every alternative around it, took 268 MB for 65,000 names
+/// below 254 groups.
 struct AlternativePath {
-    /// Vector of (group, alternative_index) pairs representing the path through alternatives
-    segments: Vec<(usize, usize)>,
+    parent: u32,
+    depth: u32,
+    /// Which group the disjunction belongs to, numbered in the order the groups open (0 = the
+    /// pattern itself); jlens-regress: not the nesting depth, which two sibling groups share.
+    group: u32,
 }
 
-impl AlternativePath {
+/// jlens-regress: a group open as the named groups are collected, and the path to its current
+/// alternative, once a named group in it asks for it.
+struct OpenGroup {
+    group: u32,
+    path: Option<u32>,
+}
+
+/// jlens-regress: the paths of a pattern that hold a named group, each once. The first is around
+/// the pattern itself, so that any two paths meet.
+struct AlternativePaths(Vec<AlternativePath>);
+
+impl AlternativePaths {
+    fn new() -> Self {
+        AlternativePaths(Vec::from([AlternativePath {
+            parent: 0,
+            depth: 0,
+            group: 0,
+        }]))
+    }
+
+    /// The path to the innermost of the groups open.
+    fn innermost(&mut self, open: &mut [OpenGroup]) -> u32 {
+        let mut parent = 0;
+        for (around, open) in open.iter_mut().enumerate() {
+            parent = *open.path.get_or_insert_with(|| {
+                self.0.push(AlternativePath {
+                    parent,
+                    depth: around as u32 + 1,
+                    group: open.group,
+                });
+                self.0.len() as u32 - 1
+            });
+        }
+        parent
+    }
+
     /// Check if two alternative paths conflict (i.e., are in the same alternative branch).
     /// Two paths conflict unless, where they first part, they are in different alternatives of
     /// the same group.
-    /// Example:
+    /// Example, each path as its (group, alternative) pairs:
     ///   - [(0, 0)] and [(0, 0), (1, 0)] conflict (second is nested within first)
     ///   - [(0, 0)] and [(0, 1)] don't conflict (different alternatives of the pattern)
     ///   - [(0, 0), (1, 0)] and [(0, 0), (2, 1)] conflict (groups 1 and 2 follow each other)
-    fn conflicts_with(&self, other: &AlternativePath) -> bool {
-        match self
-            .segments
-            .iter()
-            .zip(&other.segments)
-            .find(|(a, b)| a != b)
-        {
-            Some((a, b)) => a.0 != b.0,
-            None => true,
+    fn conflict(&self, mut a: u32, mut b: u32) -> bool {
+        let mut conflict = true;
+        while a != b {
+            let (x, y) = (&self.0[a as usize], &self.0[b as usize]);
+            if x.depth == y.depth {
+                // Until the paths meet: the last answer is where they first part.
+                conflict = x.group != y.group;
+            }
+            if x.depth >= y.depth {
+                a = x.parent;
+            }
+            if y.depth >= x.depth {
+                b = y.parent;
+            }
         }
+        conflict
     }
 }
 
@@ -643,6 +769,9 @@ where
 
     /// jlens-regress: the strings of properties of strings and `\q{...}` made so far.
     class_strings: usize,
+
+    /// jlens-regress: the brackets made so far that others may share.
+    brackets: Brackets,
 }
 
 impl<I> Parser<I>
@@ -917,7 +1046,8 @@ where
                     if negate_set {
                         class_set.prepare_negation()?;
                     }
-                    result.push(class_set.node(self.flags.icase, negate_set));
+                    let icase = self.flags.icase;
+                    result.push(class_set.node(icase, negate_set, &mut self.brackets)?);
                 }
 
                 '[' => {
@@ -1072,8 +1202,8 @@ where
             invert,
             cps: CodePointSet::default(),
         };
-        // jlens-regress: the intervals of the atoms, made a set at the end.
-        let mut atoms: Vec<Interval> = Vec::new();
+        // jlens-regress: the intervals of the atoms.
+        let mut atoms = ClassSetBuilder::new(ClassSetOperator::Union);
 
         loop {
             match self.peek().map(to_char_sat) {
@@ -1082,11 +1212,12 @@ where
                 }
                 Some(']') => {
                     self.consume(']');
-                    result.cps = CodePointSet::from_intervals(atoms);
+                    atoms.flush();
+                    result.cps = atoms.set.codepoints;
                     if self.flags.icase {
                         result.cps = unicode::add_case_variants(result.cps, self.flags.unicode);
                     }
-                    return Ok(ir::Node::Bracket(result));
+                    return self.brackets.node(result);
                 }
                 _ => {}
             }
@@ -1117,10 +1248,10 @@ where
                         "Range values reversed, start char code is greater than end char code.",
                     );
                 }
-                atoms.push(Interval {
+                atoms.add_intervals(&[Interval {
                     first: *c1,
                     last: *c2,
-                });
+                }]);
 
                 continue;
             }
@@ -1870,7 +2001,7 @@ where
         match to_char_sat(c) {
             'd' | 'D' => {
                 self.consume(c);
-                Ok(make_bracket_class(
+                self.brackets.node(make_bracket_class(
                     CharacterClassType::Digits,
                     c == 'd' as u32,
                     self.flags.icase,
@@ -1880,7 +2011,7 @@ where
 
             's' | 'S' => {
                 self.consume(c);
-                Ok(make_bracket_class(
+                self.brackets.node(make_bracket_class(
                     CharacterClassType::Spaces,
                     c == 's' as u32,
                     self.flags.icase,
@@ -1890,7 +2021,7 @@ where
 
             'w' | 'W' => {
                 self.consume(c);
-                Ok(make_bracket_class(
+                self.brackets.node(make_bracket_class(
                     CharacterClassType::Words,
                     c == 'w' as u32,
                     self.flags.icase,
@@ -1919,12 +2050,12 @@ where
                             } else {
                                 cps = unicode::add_icase_code_points(cps);
                             }
-                            Ok(ir::Node::Bracket(BracketContents { invert: false, cps }))
+                            self.brackets.node(BracketContents { invert: false, cps })
                         } else {
-                            Ok(ir::Node::Bracket(BracketContents {
+                            self.brackets.node(BracketContents {
                                 invert: negate,
                                 cps,
-                            }))
+                            })
                         }
                     }
                     PropertyEscapeKind::StringSet(_) if negate => error("Invalid character escape"),
@@ -2227,17 +2358,17 @@ where
     /// second). The last group is enough: the earlier ones are in other alternatives than it, and
     /// a group in the same path as an earlier one is in the same path as every later one too.
     fn collect_named_group_locations(&mut self) -> Result<(), Error> {
-        // Track parenthesis depth and alternative index at each depth
-        let mut paren_depth: usize = 0;
-        // Map from depth to current alternative index at that depth
-        let mut alt_indices: HashMap<usize, usize> = HashMap::new();
-        alt_indices.insert(0, 0);
-        // jlens-regress: the number of the group open at each depth, and of the next one.
-        let mut groups: Vec<usize> = Vec::from([0]);
+        // jlens-regress: the group open at each depth, the pattern itself first, and the number of
+        // the next one.
+        let mut open: Vec<OpenGroup> = Vec::from([OpenGroup {
+            group: 0,
+            path: None,
+        }]);
         let mut next_group = 1;
+        let mut paths = AlternativePaths::new();
 
         // Map from group name to the alternative path where it last appears (jlens-regress).
-        let mut named_group_locations: HashMap<String, AlternativePath> = HashMap::new();
+        let mut named_group_locations: HashMap<String, u32> = HashMap::new();
 
         loop {
             match self.next().map(to_char_sat) {
@@ -2291,18 +2422,18 @@ where
                         group_name = None; // Unnamed capture group
                     }
 
-                    if let Some(name) = group_name {
-                        // Build current alternative path from depth 0 to current depth.
-                        let mut segments = Vec::new();
-                        for (d, &group) in groups.iter().enumerate() {
-                            segments.push((group, *alt_indices.get(&d).unwrap_or(&0)));
-                        }
+                    // jlens-regress: as the parser counts them, so that the rest of the pattern
+                    // is not collected in vain.
+                    if is_capturing && self.group_count_max as usize >= MAX_CAPTURE_GROUPS {
+                        return error("Capture group count limit exceeded");
+                    }
 
+                    if let Some(name) = group_name {
                         // Check this location against the last one, and record it (jlens-regress).
-                        let path = AlternativePath { segments };
+                        let path = paths.innermost(&mut open);
                         if named_group_locations
                             .get(&name)
-                            .is_some_and(|last| last.conflicts_with(&path))
+                            .is_some_and(|&last| paths.conflict(last, path))
                         {
                             return error("Duplicate capture group name");
                         }
@@ -2316,35 +2447,31 @@ where
                     }
 
                     if is_capturing {
-                        self.group_count_max =
-                            if self.group_count_max + 1 > MAX_CAPTURE_GROUPS as u32 {
-                                MAX_CAPTURE_GROUPS as u32
-                            } else {
-                                self.group_count_max + 1
-                            };
+                        self.group_count_max += 1;
                     }
 
                     // Entering a new group, nested as deep as the parser allows (jlens-regress:
                     // each group is a disjunction, one level below the pattern's).
-                    paren_depth += 1;
-                    if paren_depth >= MAX_NESTING_DEPTH as usize {
+                    if open.len() >= MAX_NESTING_DEPTH as usize {
                         return error("Regular expression is too deeply nested");
                     }
-                    alt_indices.insert(paren_depth, 0);
-                    groups.push(next_group);
+                    open.push(OpenGroup {
+                        group: next_group,
+                        path: None,
+                    });
                     next_group += 1;
                 }
                 Some(')') => {
                     // Exiting a group
-                    if paren_depth > 0 {
-                        alt_indices.remove(&paren_depth);
-                        paren_depth -= 1;
-                        groups.pop();
+                    if open.len() > 1 {
+                        open.pop();
                     }
                 }
                 Some('|') => {
                     // Moving to next alternative at current depth
-                    *alt_indices.entry(paren_depth).or_insert(0) += 1;
+                    if let Some(group) = open.last_mut() {
+                        group.path = None;
+                    }
                 }
                 Some(_) => continue,
                 None => break,
@@ -2432,6 +2559,7 @@ where
         alt_depth: 0,
         lookaround_saved_groups: 0,
         class_strings: 0,
+        brackets: Brackets::default(),
     };
     p.try_parse()
 }

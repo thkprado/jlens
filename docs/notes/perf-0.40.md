@@ -1663,3 +1663,46 @@ The final code, and the forms it touches, which the workload does not have:
 \* Measured before the transform's keys were counted together, the only change after.
 
 **Size.** 758 KiB gzipped, 1 more than before, of a budget of 760.
+
+## #56: the memory a regular expression takes to compile
+
+**The patterns** (a probe on the Ryzen under Windows: `jlens-regress` with an allocator that counts
+the bytes asked for, one compilation each; V8 is Node 24's):
+
+| Pattern | Size | Peak before | After | Time before | After |
+|---|---:|---:|---:|---:|---:|
+| `[\p{C}…]`, 50,000 times, `u` | 244 KB | 653.2 MB | 0.0 MB | 547 ms | 576 ms |
+| The same with `v` | 244 KB | 0.0 MB | 0.0 MB | 566 ms | 565 ms |
+| `\p{C}…` outside a class, 50,000 times, `u` | 244 KB | 397.7 MB | 7.1 MB | 388 ms | 186 ms |
+| The same with `iu` | 244 KB | 397.7 MB | 7.1 MB | 8,826 ms | 8,669 ms |
+| `[\p{C}a]…`, 40,000 times, `u` | 312 KB | 318.7 MB | 6.2 MB | 604 ms | 450 ms |
+| 25,000 different `[\p{C}xy]`, `u` | 317 KB | 483.6 MB, 143 kept | 65.6 MB, `S0302` | 789 ms | 296 ms |
+| 65,000 names below 254 groups | 631 KB | 268.0 MB | 14.9 MB | 478 ms | 95 ms |
+| 100,000 names below 254 groups | 1 MB | 405.7 MB, `S0302` | 14.9 MB, `S0302` | 689 ms | 53 ms |
+
+V8 compiles 10,000 `\p{C}`, or 10,000 different `[\p{C}xy]` (166 MB at the peak), and refuses 30,000
+and 14,000 with `Stack overflow`: the cap of 2^23 ranges, 11,300 such classes, refuses none that it
+takes. Small patterns compile in −6 to +6% (twelve of them, 2 to 14 µs).
+
+**The engine's benchmark** (aligned, on the M1, the median of four rounds alternated, `a` is
+`aaba537`): with no interrupt, searches −1.3 to +0.9%; with one, −2.3 to +0.7%; compiling a date's
+pattern −5%, an e-mail's level, `\p{L}`'s +3.4% (2.9 → 3.0 µs). The loop over one character
+(`words`) reads +0.7 and −0.5%. Through jlens (`cargo xtask ab aaba537f .`, ten rounds): `regex` −0.6%,
+0.0% with a timeout; `regex over a long text` +0.5 and +0.2%; `path`, whose code did not change,
++0.4%.
+
+**The same matches.** Both engines, linked in one program, gave the same matches, groups or errors
+for 0.7 million random patterns of classes and groups, and 7.9 million of nested groups and
+alternatives with four names, 0.37 million of them valid with a name used twice. With the engine's
+debug assertions, where a chunk of the loop over one character is 32 iterations and an entry 75,
+72,000 random patterns of such loops gave the same with an interrupt, without one and in the
+engine before, and the same with and without one under a random limit of 1 to 12 entries.
+
+**Left: compiling asks no limit.** Under a timeout of 50 ms, the fourth pattern above stops at 9.3 s,
+and 11,000 different classes with `iu` (96 KB of characters) at 2.4 s: closing a property's ranges
+over case takes some 0.18 ms. It is #64.
+
+**Size.** 760.2 KiB gzipped, 2 more than before, past the budget of 760: raised to 800, as 0.40's two
+reviews left fixes in every part of the module and the items left add more. A map of the same type as the
+emitter's where a set was, and paths as indexes where they were counted references, took 0.9 KB
+back.

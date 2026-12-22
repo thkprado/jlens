@@ -102,7 +102,8 @@ Choices to make:
    - jlens builds it with `regress`'s `prohibit-unsafe` and `index-positions` features, so that
      no `unsafe` path runs. `prohibit-unsafe` alone left two (0.38 #10): `uppercase` read its
      table unchecked, its `cfg!` inverted, which `regress` fixed upstream (`b1f6521`), and a
-     position was a pointer whose arithmetic is `unsafe`, which `index-positions` makes an index.
+     position was a pointer whose arithmetic is `unsafe`, which `index-positions` makes an index;
+     since 0.40 #56, `prohibit-unsafe` turns `index-positions` on.
      Measured on the M1: through jlens, `regex` and `regex over a long text` level or up to 1 %
      faster; in the engine's own benchmark, 2.8 % slower over its 20 cases without an
      interrupt, `captures` 15 % (`docs/notes/perf-0.38.md`).
@@ -180,6 +181,12 @@ only place where it grows past the size of the pattern. Past it a match fails wh
 has an interrupt: the interruptible searches return `Interrupted` without asking it, which jlens
 reports as `U1001`. Without the limit, `(){100000000}` took memory until it ran out unless a
 timeout or a step limit stopped it first.
+
+A greedy loop over one character holds one entry however far it walks (up to a thousand million
+characters), with an interrupt or not (0.40 #56). It walks 65,536 characters between two
+questions to its interrupt, and each such chunk took an entry of its own, unseen by the limit;
+counting them would have made `/^a*/` fail under a low limit only when the evaluation has a
+timeout, a step limit or an audit. A chunk now extends the entry of the one before.
 
 ### Follow-up: what a failure pops, and the native stack (0.40 #26)
 

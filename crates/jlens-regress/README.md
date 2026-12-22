@@ -270,6 +270,22 @@ Found by the outside review of jlens's `ab70df7` (0.35.5):
   was first asked. `/^(a+)+$/` over 18 `a` and `!` asks its interrupt 2,175 times, 1,599
   before.
 
+Found by the outside review of jlens's `c1b1996` (0.35.5):
+
+- Compiling holds memory in proportion to the pattern. A class with the `u` flag merges its
+  properties' ranges as it reads them, as one with `v` did: `[\p{C}…]`, `\p{C}` written 50,000
+  times in 250 KB, held 653 MB until its `]`. A class of many ranges that a pattern writes again
+  is held once (50,000 `\p{C}` outside a class: 398 MB, 7 now), and different ones hold at most
+  2^23 ranges, 64 MiB, past which the pattern fails with `Character class limit exceeded`; V8
+  compiles 10,000 different classes with a `\p{C}` and refuses 14,000. The named groups share the
+  paths of the groups around them (65,000 names below 254 groups: 268 MB, 15 now), and a pattern
+  past 65,535 groups fails at the first one more. `tests/compile_memory.rs` counts the bytes.
+- A greedy loop over one character takes the same entries of the backtrack stack with an
+  interrupt as without one, one for each thousand million iterations: it took one more each
+  65,536, to ask the interrupt. It looks at the stack's limit when it takes another.
+- `prohibit-unsafe` turns `index-positions` on: alone, it left the arithmetic of positions as
+  pointers, which is `unsafe`.
+
 ## Ported from upstream
 
 Last upstream commit reviewed: `b1f6521` (2026-11-24, unreleased after 0.12.0).

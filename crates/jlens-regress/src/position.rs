@@ -183,3 +183,14 @@ impl ops::SubAssign<usize> for RefPosition<'_> {
         *self = *self - rhs;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// jlens-regress: a pointer's arithmetic is unsafe, so that a build without unsafe code has no
+    /// pointers for positions.
+    #[cfg(feature = "prohibit-unsafe")]
+    #[test]
+    fn positions_are_indexes_without_unsafe_code() {
+        let _: super::DefPosition = super::IndexPosition::new(0);
+    }
+}

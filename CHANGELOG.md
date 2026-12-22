@@ -269,6 +269,17 @@ All notable changes are recorded here. The format follows
   the text `$replace` and `$split` read for the offsets a function gives. An offset inside a
   surrogate pair no longer copies the whole text (1,000 matches: 890 → 4 ms), and a predicate's
   positions are checked against `max_array_length` before they are collected and sorted.
+- Compiling a regular expression takes memory in proportion to its pattern (`jlens-regress`
+  0.35.5, 0.40 #56). `\p{C}` written 50,000 times, in 250 KB, held 653 MB in a class with the
+  `u` flag and 398 MB outside one, and 65,000 named groups below 254 others 268 MB: they hold
+  less than 1 MB, 7 and 15 now. A pattern whose different classes hold more than 8,388,608
+  ranges (64 MiB), which took 480 MB for a pattern of 300 KB, fails with `S0302`, and one past
+  65,535 groups at the first one more.
+- `max_backtrack_stack` counts the same with and without a timeout, a step limit or an audit
+  (0.40 #56): with one, a loop over one character, such as `/a*/`, held an entry more for each
+  65,536 characters, and did not look at the limit. It holds one, as without them.
+- The feature `prohibit-unsafe` of `jlens-regress` turns `index-positions` on, without which it
+  still ran `unsafe` code (0.40 #56). jlens asked for both.
 - `$clone(?)` of a text, which reads it as JSON as in jsonata-js, stays within the limits and the
   steps (0.40 #54): a million items passed `max_array_length` 10, held in 176 MB. A text nested
   from 128 to 1,000 levels, which failed with `D3141`, is read.

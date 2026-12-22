@@ -1,7 +1,6 @@
 //! Regex compiler back-end: transforms IR into a CompiledRegex
 
 use crate::bytesearch::{ByteArraySet, TruncatedAsciiBitmap};
-use crate::codepointset::Interval;
 use crate::insn::{
     CompiledRegex, InlineLoopBounds, Insn, LoopBounds, MAX_CHAR_SET_LENGTH,
     MAX_INLINE_BYTE_SEQ_LENGTH, pack_char_set,
@@ -18,11 +17,11 @@ use crate::unicode;
 #[cfg(not(feature = "std"))]
 use alloc::collections::BTreeMap;
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, string::ToString, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::ToString, vec::Vec};
 use core::convert::TryInto;
 use core::ops::Range;
 #[cfg(feature = "std")]
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 /// \return the bounds of a loop with the given quantifier.
 fn loop_bounds(quant: &ir::Quantifier) -> LoopBounds {
@@ -98,8 +97,8 @@ struct Emitter {
     // jlens-regress: where each out-of-line byte literal starts in the buffer.
     byte_literals: BTreeMap<Box<[u8]>, usize>,
 
-    // jlens-regress: the index of each bracket stored, by its inversion and intervals.
-    brackets: [BTreeMap<Box<[Interval]>, u32>; 2],
+    // jlens-regress: the index of each bracket stored.
+    brackets: BTreeMap<Rc<BracketContents>, u32>,
 }
 
 impl Emitter {
@@ -440,8 +439,7 @@ impl Emitter {
                             // jlens-regress: a bracket like one stored is not stored again.
                             // Each `\p{L}` of a pattern, or each copy an unrolled loop makes,
                             // stored its hundreds of intervals.
-                            let stored = &mut self.brackets[usize::from(contents.invert)];
-                            let idx = match stored.get(contents.cps.intervals()) {
+                            let idx = match self.brackets.get(contents) {
                                 Some(&idx) => idx,
                                 None => {
                                     let Ok(idx) = self.result.brackets.len().try_into() else {
@@ -449,8 +447,8 @@ impl Emitter {
                                             text: "Too many brackets".to_string(),
                                         });
                                     };
-                                    self.result.brackets.push(contents.clone());
-                                    stored.insert(Box::from(contents.cps.intervals()), idx);
+                                    self.result.brackets.push((**contents).clone());
+                                    self.brackets.insert(contents.clone(), idx);
                                     idx
                                 }
                             };
@@ -592,7 +590,7 @@ pub fn emit(n: &ir::Regex) -> Result<CompiledRegex, Error> {
         next_loop_id: 0,
         group_names: Vec::new(),
         byte_literals: BTreeMap::new(),
-        brackets: [BTreeMap::new(), BTreeMap::new()],
+        brackets: BTreeMap::new(),
         result: CompiledRegex {
             insns: Vec::new(),
             brackets: Vec::new(),

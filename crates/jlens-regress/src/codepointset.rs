@@ -117,7 +117,7 @@ fn merge_intervals(x: Interval, y: &Interval) -> Interval {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CodePointSet {
     ivs: Vec<Interval>,
 }
@@ -262,6 +262,11 @@ impl CodePointSet {
     /// \return the intervals
     pub fn intervals(&self) -> &[Interval] {
         self.ivs.as_slice()
+    }
+
+    /// jlens-regress: free the room left in the list, for a set that is kept.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.ivs.shrink_to_fit();
     }
 
     /// \return the number of intervals that would be produced by inverting.

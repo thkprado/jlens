@@ -3,8 +3,10 @@
 use crate::api;
 use crate::types::{BracketContents, CaptureGroupID, CaptureGroupName};
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::fmt;
+#[cfg(feature = "std")]
+use std::rc::Rc;
 
 #[derive(Debug, Copy, Clone)]
 pub enum AnchorType {
@@ -88,7 +90,8 @@ pub enum Node {
     BackRef { group: u32, icase: bool },
 
     /// A bracket.
-    Bracket(BracketContents),
+    /// jlens-regress: its contents shared with the brackets like it (the parser's `Brackets`).
+    Bracket(Rc<BracketContents>),
 
     /// A priority ordered list of alternative strings, each as a sequence of code points,
     /// and whether case-insensitive matching is enabled.

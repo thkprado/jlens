@@ -84,6 +84,10 @@ differs: jsonata-js rejects the flag u (S0202)
 => ["Cafe", "Café"]
 ```
 
+A property names hundreds of ranges of characters. A pattern holds a class it writes again once,
+and its different classes hold at most 8,388,608 ranges together, 64 MiB: some 11,000 classes with
+a property in each, past which it fails with `S0302`.
+
 `i` ignores case in any script, with or without `u`. With `u` or `v` it follows Unicode's case
 folding, so that `/k/iu` also matches the Kelvin sign `K` (U+212A), which JavaScript's default
 mode keeps apart.

@@ -50,7 +50,8 @@ const LOOP1CHAR_CHUNK_ITERS: usize = if cfg!(debug_assertions) {
 
 /// jlens-regress: the most iterations a 1-char loop walks between two counts of its steps, when
 /// an interrupt may stop the match: a walk as long as the text asked the interrupt nothing.
-const LOOP1CHAR_POLL_ITERS: usize = 1 << 16;
+/// Fewer in debug builds, and no divisor of LOOP1CHAR_CHUNK_ITERS, as that is.
+const LOOP1CHAR_POLL_ITERS: usize = if cfg!(debug_assertions) { 32 } else { 1 << 16 };
 
 /// The code units from `from` to `to`, travelling in direction `Dir`.
 #[inline(always)]
@@ -604,7 +605,8 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
     // \return where the loop stops, or None if it failed.
     // jlens-regress: with an interrupt, the walk counts a step for each code unit it walks on
     // `countdown`, at least every LOOP1CHAR_POLL_ITERS iterations, and returns None if
-    // interrupted (`self.poll.interrupted`).
+    // interrupted (`self.poll.interrupted`). The entries are the same as without one, as the
+    // limit of the backtrack stack counts them.
     #[allow(clippy::too_many_arguments)]
     fn run_greedy_loop1char<Dir: Direction>(
         &mut self,
@@ -622,18 +624,21 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
         // far back its stopping points go in code units, which costs one
         // subtraction here; counting iterations would slow the walk. The walk
         // goes in chunks so that each entry's count fits.
-        let chunk = if I::ENABLED {
-            LOOP1CHAR_CHUNK_ITERS.min(LOOP1CHAR_POLL_ITERS)
+        let poll = if I::ENABLED {
+            LOOP1CHAR_POLL_ITERS
         } else {
-            LOOP1CHAR_CHUNK_ITERS
+            usize::MAX
         };
+        // The iterations the last entry has room for: all of an entry's, when the next chunk
+        // pushes one.
+        let mut room = LOOP1CHAR_CHUNK_ITERS;
         let (pos, walk_min) = if I::ENABLED && min > LOOP1CHAR_POLL_ITERS {
             (self.walk_minimum(input, dir, pos, min, ip, countdown)?, 0)
         } else {
             (pos, min)
         };
         let mut left = max - min;
-        let mut n = left.min(chunk);
+        let mut n = left.min(poll.min(room));
         let (mut start, mut end) =
             Self::with_scm_loop_impl(self.re, input, pos, walk_min, walk_min + n, dir, ip)?;
         let mut walked = distance::<Dir, _>(pos, end);
@@ -643,7 +648,15 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
             }
             let span = distance::<Dir, _>(start, end);
             debug_assert!(span <= 4 * LOOP1CHAR_CHUNK_ITERS, "Chunk too long");
-            if span > 0 {
+            if I::ENABLED && room < LOOP1CHAR_CHUNK_ITERS {
+                let Some(BacktrackInsn::GreedyLoop1Char { remaining, pos, .. }) =
+                    self.bts.last_mut()
+                else {
+                    rs_unreachable!("The chunk before pushed an entry")
+                };
+                *remaining += span as u32;
+                *pos = end;
+            } else if span > 0 {
                 self.bts.push(BacktrackInsn::GreedyLoop1Char {
                     id,
                     remaining: span as u32,
@@ -657,10 +670,19 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                 return Some(end);
             }
             crate::util::cold_path();
-            n = left.min(chunk);
+            room -= n;
+            let full = room == 0;
+            if full {
+                room = LOOP1CHAR_CHUNK_ITERS;
+            }
+            n = left.min(poll.min(room));
             start = end;
             (_, end) = Self::with_scm_loop_impl(self.re, input, start, 0, n, dir, ip)?;
             walked = distance::<Dir, _>(start, end);
+            // Another entry grows the stack with the text, as an iteration of `LoopAgain` does.
+            if full && walked > 0 && self.bts.len() > self.max_stack {
+                return self.stack_exceeded();
+            }
         }
     }
 
@@ -1474,9 +1496,10 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                     self.bts.truncate(1);
                     return None;
                 }
-                // We have exhausted the backtracking stack.
+                // We have exhausted the backtracking stack. jlens-regress: or a loop over one
+                // character emptied it at its limit, with no interrupt.
                 debug_assert!(
-                    self.bts.len() == self.bts_floor,
+                    self.bts.len() == self.bts_floor || self.poll.interrupted,
                     "Should have exhausted backtrack stack"
                 );
                 return None;

@@ -38,7 +38,8 @@ pub enum CharacterClassType {
 }
 
 /// The stuff in a bracket.
-#[derive(Debug, Clone, Default)]
+/// jlens-regress: ordered, so that the parser and the emitter find a bracket like another.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BracketContents {
     pub invert: bool,
     pub cps: CodePointSet,
@@ -50,6 +51,14 @@ impl BracketContents {
         match self.invert {
             false => self.cps.is_empty(),
             true => self.cps.contains_all_codepoints(),
+        }
+    }
+
+    /// jlens-regress: the same bracket, by the code points it leaves out.
+    pub fn inverted(&self) -> BracketContents {
+        BracketContents {
+            invert: !self.invert,
+            cps: self.cps.inverted(),
         }
     }
 }

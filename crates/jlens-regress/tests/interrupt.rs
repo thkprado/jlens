@@ -428,6 +428,55 @@ fn a_searcher_sets_the_stack_limit() {
 }
 
 #[test]
+fn a_one_character_loop_takes_the_same_stack_with_an_interrupt() {
+    // An entry holds a thousand million iterations, or 75 in a debug build, where 300 take four.
+    // The polls of an interrupt took an entry each, every 65,536 iterations, and none looked at
+    // the limit.
+    let one_entry = !cfg!(debug_assertions);
+    let text = "a".repeat(if one_entry { 1_200_000 } else { 300 });
+    let find = |pattern: &str, entries: usize, interrupt: bool| {
+        let re = Regex::new(pattern).unwrap();
+        let mut searcher = re.searcher(&text).max_backtrack_stack(entries);
+        if interrupt {
+            searcher.find_from(0, || false)
+        } else {
+            searcher.find_from(0, regress::NoInterrupt)
+        }
+    };
+    for interrupt in [false, true] {
+        for pattern in [r"^a*", r"^(?=a*)", r"^(?!a*b)a", r"a$(?<=^a*)"] {
+            // Besides the loop's: the bottom of the stack and a lookaround's.
+            let found = find(pattern, 3, interrupt);
+            assert_eq!(found.is_ok(), one_entry, "{pattern}, {interrupt}");
+            let found = find(pattern, 6, interrupt).unwrap();
+            assert!(found.is_some(), "{pattern}, {interrupt}");
+        }
+        assert!(find(r"^(?:a|b)*", 6, interrupt).is_err());
+        // The loop gives back one character at a time over the whole text, whatever its polls.
+        let found = find(r"^a*(?<=^a{5})(a)", 6, interrupt).unwrap().unwrap();
+        assert_eq!(found.group(1), Some(5..6), "{interrupt}");
+    }
+    // Whatever the limit and the length: characters of two and four bytes end a chunk that their
+    // bytes would fill.
+    for (c, n) in [("é", 43), ("é", 75), ("😀", 20), ("😀", 76), ("a", 150)] {
+        let text = c.repeat(n);
+        for pattern in [r"^[^b]*", r"[^b]{1,200}$", r"(?=[^b]{40,})(?<=b)"] {
+            let re = Regex::with_flags(pattern, "u").unwrap();
+            for entries in 0..8 {
+                let mut searcher = re.searcher(&text).max_backtrack_stack(entries);
+                let with = searcher
+                    .find_from(0, || false)
+                    .map(|m| m.map(|m| m.range()));
+                let mut searcher = re.searcher(&text).max_backtrack_stack(entries);
+                let without = searcher.find_from(0, regress::NoInterrupt);
+                let without = without.map(|m| m.map(|m| m.range()));
+                assert_eq!(with, without, "{pattern}, {entries} entries, {n} {c}");
+            }
+        }
+    }
+}
+
+#[test]
 fn nested_lookarounds_share_the_stack_limit() {
     // Each loop alone stays under the limit over the text. Here the first walks it forwards,
     // the lookbehind's back to the start, and the lookahead's forwards again, all three

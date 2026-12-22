@@ -4,7 +4,9 @@ use crate::insn::MAX_CHAR_SET_LENGTH;
 use crate::ir::*;
 use crate::types::BracketContents;
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
+#[cfg(feature = "std")]
+use std::rc::Rc;
 
 /// When unrolling a loop, the largest minimum count we will unroll.
 const LOOP_UNROLL_THRESHOLD: usize = 5;
@@ -531,6 +533,7 @@ fn try_reduce_bracket(bc: &BracketContents) -> Option<Node> {
 /// Optimize certain stupid brackets like `[a]` to a single char.
 /// Invert a bracket if it would *reduce* the number of ranges.
 /// Note we only run this once.
+/// jlens-regress: the parser inverts the brackets it shares.
 fn simplify_brackets(n: &mut Node, _walk: &Walk) -> PassAction {
     match n {
         Node::Bracket(bc) => {
@@ -540,8 +543,7 @@ fn simplify_brackets(n: &mut Node, _walk: &Walk) -> PassAction {
 
             // TODO: does this ever help anything?
             if bc.cps.intervals().len() > bc.cps.inverted_interval_count() {
-                bc.cps = bc.cps.inverted();
-                bc.invert = !bc.invert;
+                *bc = Rc::new(bc.inverted());
                 PassAction::Modified
             } else {
                 PassAction::Keep
