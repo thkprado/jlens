@@ -14,7 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
+use web_time::{Duration, Instant};
 
+use crate::CancelToken;
 use crate::ast::{LambdaDef, Span, TransformDef};
 use crate::document::Counting;
 use crate::error::{Error, Result};
@@ -125,6 +127,35 @@ pub(crate) struct Shared {
     keys: RefCell<Keys>,
     failed: Cell<bool>,
     failure: RefCell<Option<String>>,
+    /// What stops the evaluation while a source reads a long level ([`Sink::check_limits`]).
+    stops: OnceCell<Stops>,
+    /// What stopped it there.
+    stopped: RefCell<Option<Error>>,
+}
+
+/// The limits of an evaluation that a source looks at between the parts of a long level.
+pub(crate) struct Stops {
+    /// When the evaluation started, and its timeout.
+    pub(crate) timeout: Option<(Instant, Duration)>,
+    pub(crate) cancel_token: Option<CancelToken>,
+}
+
+impl Stops {
+    /// Fails as the evaluation's next step would: with `D1012` once the timeout has passed, or
+    /// with `U1003` once the token is cancelled.
+    fn reached(&self) -> Result<()> {
+        if let Some((started, timeout)) = self.timeout
+            && started.elapsed() > timeout
+        {
+            return Err(Error::new("D1012").with("value", timeout.as_millis() as u64));
+        }
+        if let Some(token) = &self.cancel_token
+            && token.is_cancelled()
+        {
+            return Err(Error::new("U1003"));
+        }
+        Ok(())
+    }
 }
 
 impl Shared {
@@ -138,10 +169,19 @@ impl Shared {
         self.failed.get()
     }
 
-    /// The `U1004` error of the first level that could not be read.
+    /// Has the sources look at `stops` between the parts of a long level.
+    pub(crate) fn stop_at(&self, stops: Stops) {
+        let _ = self.stops.set(stops);
+    }
+
+    /// The `U1004` error of the first level that could not be read, or the error of the limit
+    /// that stopped its reading.
     #[cold]
     #[inline(never)]
     pub(crate) fn failure(&self) -> Error {
+        if let Some(stopped) = &*self.stopped.borrow() {
+            return stopped.clone();
+        }
         let failure = self.failure.borrow();
         Error::new("U1004").with("message", failure.as_deref().unwrap_or_default())
     }
@@ -2105,9 +2145,17 @@ impl<'a> Sink<'_, 'a> {
     /// Tells how many more values the level holds, when the source knows: room is made for
     /// them at once. It is only a hint.
     pub fn reserve(&mut self, additional: usize) {
-        // A hint larger than any level, from a source that miscounts, is ignored.
-        let additional = additional.min(1 << 16);
+        const HINT: usize = 1 << 16;
+        let left = additional;
+        let additional = additional.min(HINT);
         match &mut self.level {
+            Level::Items(items) if left > HINT => {
+                // A long level is given room as it is read, no more than a million items or as
+                // many as it has: a source may miscount, or stop at a limit (0.40 #53).
+                if items.capacity() - items.len() < HINT {
+                    items.reserve_exact(left.min(items.len().max(1 << 20)));
+                }
+            }
             Level::Items(items) => items.reserve(additional),
             Level::Fields(map) => {
                 map.reserve(additional);
@@ -2115,6 +2163,20 @@ impl<'a> Sink<'_, 'a> {
             }
             Level::Alone(_) => {}
         }
+    }
+
+    /// Fails once the evaluation has passed its timeout, or is cancelled: for a source that
+    /// reads a long level in parts to look between them, and return the error. The evaluation
+    /// then stops with `D1012` or `U1003`, as its next step would, not with `U1004`.
+    pub fn check_limits(&self) -> std::result::Result<(), String> {
+        let Some(stops) = self.shared.stops.get() else {
+            return Ok(());
+        };
+        stops.reached().map_err(|e| {
+            let message = e.message();
+            self.shared.stopped.borrow_mut().get_or_insert(e);
+            message
+        })
     }
 
     /// The key of the next value, in an object; ignored in an array or for the input. In an

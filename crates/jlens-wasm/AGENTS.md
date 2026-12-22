@@ -25,6 +25,12 @@ Guidance for working in the Wasm package. The repository-wide rules are in the r
 
 - A new `wasm-bindgen` may generate a module that `wasm_global.rs` does not recognise: the build
   fails, naming the line. Teach it the new shape; never loosen it to pass what it cannot check.
+  The same goes for `refuse_other_than_strings` (`xtask/src/wasm.rs`), which has the generated
+  module throw a `TypeError` for a value that is no string where Rust takes a `&str` or `String`.
+- An exception that crosses Rust skips its destructors: what was borrowed stays borrowed. Every
+  JavaScript function that may throw is imported with `catch`, V8's stack running out included, and
+  what must end whatever happens (the functions passed to a host function) ends in a JavaScript
+  `finally` (`src/engine.rs`).
 
 - `wasm-opt` comes from the installed binaryen, or from npm `binaryen` through `npx`.
   Without either, the package is about 45% larger.

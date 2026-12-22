@@ -61,6 +61,19 @@ pub fn convert_bounds(offsets: &Offsets, span: &mut serde_json::Map<String, Valu
     }
 }
 
+/// The text of `value`, the argument `what`, `None` for `undefined` and `null`; a `TypeError` when
+/// it is not a string. For an argument after others: the generated module refuses a value that
+/// is no string for a parameter of type `String` too, but keeps the arguments before it.
+pub fn optional_text(value: Option<&JsValue>, what: &str) -> Result<Option<String>, JsValue> {
+    let Some(value) = value.filter(|value| !value.is_null() && !value.is_undefined()) else {
+        return Ok(None);
+    };
+    match value.as_string() {
+        Some(text) => Ok(Some(text)),
+        None => Err(type_error(&format!("{what} must be a string"))),
+    }
+}
+
 /// Converts a JS value to JSON, through `JSON.stringify`. `undefined` (and values that
 /// stringify to nothing, such as functions) become `None`.
 pub fn from_js(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
@@ -576,16 +589,10 @@ pub fn error_fields(err: &jlens_core::Error, offsets: &Offsets) -> serde_json::M
 /// A JS `Error` named `JlensError`, carrying the fields of [`error_fields`] and the error's
 /// `value`.
 pub fn js_error(err: &jlens_core::Error, offsets: &Offsets) -> JsValue {
-    let error = js_sys::Error::new(&err.message());
-    error.set_name("JlensError");
-    for (key, value) in &error_fields(err, offsets) {
-        if key != "message"
-            && let Ok(value) = to_js(value)
-        {
-            let _ = js_sys::Reflect::set(&error, &JsValue::from_str(key), &value);
-        }
-    }
-    let error = error.into();
+    let mut fields = error_fields(err, offsets);
+    let message = fields.shift_remove("message");
+    let message = message.as_ref().and_then(Value::as_str).unwrap_or_default();
+    let error = crate::engine::error(message, &format_json(&Value::Object(fields), false));
     set_error_value(&error, err);
     error
 }
@@ -604,13 +611,15 @@ pub fn set_error_value(target: &JsValue, err: &jlens_core::Error) {
 #[cfg(not(debug_assertions))]
 use console_error_panic_hook as _;
 
-/// Reports Rust panics on the browser console (debug builds only).
+/// Has jlens look at the engine's stack, and reports Rust panics on the browser console (debug
+/// builds only).
 pub fn install_hooks() {
+    crate::engine::watch_stack();
     #[cfg(debug_assertions)]
     console_error_panic_hook::set_once();
 }
 
 /// A JS `TypeError` for invalid arguments.
 pub fn type_error(message: &str) -> JsValue {
-    js_sys::TypeError::new(message).into()
+    crate::engine::type_error(message)
 }

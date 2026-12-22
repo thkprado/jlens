@@ -532,3 +532,27 @@ read goes back to comparing as the hash does.
    two levels that throw, one met by the hash alone and one that comparing reaches, the error is
    `U1004` as it should be, and the exception rethrown may be the first's. Telling them apart needs
    a change to `Source`, which the API work can take.
+
+## Amendment: a long level read in parts (0.40)
+
+A level is read in one call, which looks at no limit: in WebAssembly, a sparse array of five
+million items, some 40 bytes in JavaScript, took 294 MB and 300 ms to read under a timeout of 10 ms
+([0.40 #53](../architecture/roadmap.md)).
+
+1. **A source may look at the evaluation's limits while it writes a level.**
+   `Sink::check_limits` gives an error once the timeout has passed or the evaluation was cancelled,
+   for the source to return. The evaluation then ends with `D1012` or `U1003`, not with the `U1004`
+   of a level that could not be read. It counts no steps: the step limit counts work of the
+   evaluation, which must be the same from every input.
+2. **`Sink::reserve` gives a long level room as it is read**, no more than a million items or as
+   many as it already has, so that stopping early also saves the memory.
+3. **WebAssembly reads an array of more than 16,384 items in parts of 4,096 under a timeout**, and
+   one of more than a million in any case, so that its text is not held whole. Reading in parts
+   takes 4 to 13 ns more an item (4 to 20% of a sum of numbers, 5% of a comparison of strings, and
+   less than nothing for objects), which is why shorter arrays, and evaluations without a
+   timeout, are read as before.
+4. **An array of more than 2^26 items is not read there** (`U1004`). `maxArrayLength` does not
+   apply: it limits the arrays an evaluation builds.
+
+A level read whole with what it holds, such as an item of an array that is not of objects, is still
+one call, and so are the sources of Python and Java, whose arrays hold as many items as they say.

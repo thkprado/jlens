@@ -81,6 +81,7 @@ pub fn build(dev: bool) -> Result<()> {
     if !dev {
         optimize(&bg)?;
     }
+    refuse_other_than_strings(&out.join(format!("{OUT_NAME}.js")))?;
     let global = wasm_global::write(&out, OUT_NAME, &workspace_version()?)?;
     fs::copy(
         root().join("crates/jlens-wasm/src/global.d.ts"),
@@ -105,6 +106,27 @@ pub fn build(dev: bool) -> Result<()> {
              (xtask/src/wasm.rs)"
         );
     }
+    Ok(())
+}
+
+/// Has the generated module at `path` throw a `TypeError` for a value that is no string where the
+/// Rust function takes one. wasm-bindgen generates a check only with `--debug`: without it, a
+/// number written as a string traps, and an object with a `length` keeps as many bytes of the
+/// module's memory for good (0.40 #53). The check runs before anything is allocated, and costs
+/// nothing that was measured, where one in Rust cost `evaluateJson` 0.2 µs a call.
+fn refuse_other_than_strings(path: &Path) -> Result<()> {
+    const COPY: &str = "function passStringToWasm0(arg, malloc, realloc) {\n";
+    const CHECK: &str = "    if (typeof arg !== 'string') throw new TypeError(\
+                         `expected a string, got ${arg === null ? 'null' : typeof arg}`);\n";
+    let module = fs::read_to_string(path)?;
+    if module.matches(COPY).count() != 1 {
+        bail!(
+            "{} does not copy strings with one `passStringToWasm0`, which refuses other values \
+             (xtask/src/wasm.rs): wasm-bindgen changed the module it generates",
+            path.display()
+        );
+    }
+    fs::write(path, module.replace(COPY, &format!("{COPY}{CHECK}")))?;
     Ok(())
 }
 

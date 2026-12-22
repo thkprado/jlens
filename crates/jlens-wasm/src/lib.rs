@@ -1,7 +1,8 @@
 //! WebAssembly bindings for jlens: an ES module for the browser.
 //!
-//! Build the package with `cargo xtask wasm` (or `wasm-pack build --target web`). The
-//! JavaScript API mirrors the Rust crates:
+//! Build the package with `cargo xtask wasm`, which also has the generated module refuse a value
+//! that is no string for a parameter that is one (`&str` or `String`, 0.40 #53). The JavaScript
+//! API mirrors the Rust crates:
 //!
 //! * [`Expression`] compiles an expression once; `evaluate`, `evaluateJson` and
 //!   `evaluateWithAudit` run it against any number of documents. JavaScript functions in the
@@ -21,6 +22,7 @@
 //! The TypeScript declarations of the values exchanged are in `src/types.d.ts`.
 
 mod convert;
+mod engine;
 mod host;
 mod output;
 mod service;
@@ -99,8 +101,9 @@ impl Expression {
         &self,
         name: &str,
         implementation: js_sys::Function,
-        signature: Option<String>,
+        signature: Option<JsValue>,
     ) -> Result<(), JsValue> {
+        let signature = convert::optional_text(signature.as_ref(), "signature")?;
         if !implementation.is_function() {
             return Err(type_error("implementation must be a function"));
         }
@@ -142,7 +145,7 @@ impl Expression {
         bindings: Option<JsValue>,
         options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        let scope = Scope::enter(&self.offsets);
+        let scope = Scope::enter(&self.offsets)?;
         let bindings = self.bindings(&scope, bindings)?;
         let options = convert::options(options.as_ref())?;
         let mut builder = JsBuilder::default();
@@ -152,7 +155,7 @@ impl Expression {
                 let plan = self
                     .input_plan
                     .get_or_init(|| source::Plan::new(self.input_read()));
-                let source = source::JsSource::input(input, plan.clone(), &scope);
+                let source = source::JsSource::input(input, plan.clone(), &scope, &options);
                 self.inner
                     .evaluate_source_to(&source, &bindings, &options, write)
                     // A host function's own exception first: a level read in case it was
@@ -185,7 +188,7 @@ impl Expression {
         bindings: Option<JsValue>,
         options: Option<JsValue>,
     ) -> Result<Option<String>, JsValue> {
-        let scope = Scope::enter(&self.offsets);
+        let scope = Scope::enter(&self.offsets)?;
         let bindings = self.bindings(&scope, bindings)?;
         let options = convert::options(options.as_ref())?;
         let read = match self.inner.hides_builtin(&bindings) {
@@ -217,7 +220,7 @@ impl Expression {
         bindings: Option<JsValue>,
         options: Option<JsValue>,
     ) -> Result<JsValue, JsValue> {
-        let scope = Scope::enter(&self.offsets);
+        let scope = Scope::enter(&self.offsets)?;
         let bindings = self.bindings(&scope, bindings)?;
         let options = convert::options(options.as_ref())?;
         let mut builder = JsBuilder::default();
@@ -244,7 +247,7 @@ impl Expression {
             Some(input) => from_js(input, "input")?,
             None => None,
         });
-        let scope = Scope::enter(&self.offsets);
+        let scope = Scope::enter(&self.offsets)?;
         let bindings = self.bindings(&scope, bindings)?;
         let eval_options = convert::options(options.as_ref())?;
         let audit_options = audit_options(options.as_ref())?;
@@ -297,7 +300,7 @@ impl Expression {
     /// function the analysis does not know reads its context whole.
     #[wasm_bindgen(skip_typescript)]
     pub fn reads(&self, bindings: Option<JsValue>) -> Result<JsValue, JsValue> {
-        let scope = Scope::enter(&self.offsets);
+        let scope = Scope::enter(&self.offsets)?;
         let bindings = self.bindings(&scope, bindings)?;
         ser_to_js(&self.inner.reads_with(&bindings))
     }

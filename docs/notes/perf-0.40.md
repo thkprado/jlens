@@ -1476,3 +1476,90 @@ objects +4.2% to +5.2%, their rounds −3.2% to −1.7%). `cargo xtask ab HEAD .
 `evaluate`: every case within −2.8% (`path`, −0.4% fastest) and +1.3% (`strings`, −0.2% fastest).
 Logs: `~/workspaces/logs` on the M1, `040-52` and `040-52b`, with the scripts `m040-52{,b}.sh` and
 the probe.
+
+## #53: WebAssembly where V8's stack runs out
+
+**How V8's stack relates to the module's** (Node 24.24 on the Ryzen, ten shapes of recursion,
+audited or not, first runs and after 300 to 400). V8's stack left was read with the probe below, by
+bisection, at each look. The code that takes 32 KiB of the stack in linear memory takes 37 to 61 KiB
+of V8's: 1.2 to 1.9 bytes for each, so `engine.rs` counts 2. At the default `maxDepth` of 500 at
+least 406 KiB of V8's 984 are left, but for calls back: one into the module (`$apply($f, …)`)
+takes 4.5 to 5 KiB of V8's stack and next to nothing in linear memory, which is why nested entries
+are counted.
+
+**The probe.** `Reflect.apply(Array.isArray, undefined, items)` puts every item on V8's stack, or
+throws a `RangeError` that JavaScript catches: 0.45 µs for 4 KB, 1.6 for 16, 3.2 for 32, 6.4 for 64
+and 13 for 128. An evaluation that stays within 256 KiB of the module's stack never asks.
+
+**How deep an evaluation fits** (`$f := function($n) { $n <= 0 ? 0 : … }` with `maxDepth` at
+100,000; the deepest call that gives a value, by bisection, in a process for each cell). The levels
+are the least `maxDepth` that depth needs, after 400 runs and audited, the lowest of the four:
+
+| Body | First runs | After 400 | Audited, first | Audited, after 400 | Levels |
+|---|---:|---:|---:|---:|---:|
+| transform | 250 | 234 | 226 | 226 | 909 |
+| order-by | 394 | 339 | 315 | 315 | 950 |
+| `$n = 0 ? 0 : 1 + $f($n - 1)` | 468 | 347 | 312 | 312 | 1,253 |
+| object, group | 452 | 355 | 343 | 343 | 1,034 |
+| filter | 464 | 390 | 425 | 355 | 1,070 |
+| `[$f($n - 1)]` | 562 | 433 | 390 | 390 | 1,175 |
+| `$f($n - 1) + 1` | 565 | 440 | 402 | 402 | 1,211 |
+
+Every failure was `D1011`. Before, the same recursions overflowed V8's stack from 660 levels on
+(the guide's table then, whose function had no condition: two levels a call).
+
+**The package before and after** (the M1, macOS 27.2.1, idle, Node 24.23; `e842665` against the
+code as committed but for `Sink::reserve`, which then made room at once for a long level without
+a limit; seven processes of each in alternation, 50 ms a case; median in µs):
+
+| | Before | After | Median | Fastest |
+|---|---:|---:|---:|---:|
+| A host function given a function | 23.95 | 3.77 | −84.3% | −84.6% |
+| A call back | 25.08 | 4.91 | −80.4% | −80.4% |
+| 1,000 calls back in one evaluation | 953 | 934 | −2.0% | −1.4% |
+| A host function | 2.71 | 2.62 | −3.3% | −3.2% |
+| 1,000 calls of a host function | 935 | 897 | −4.1% | −4.3% |
+| An evaluation in a host function | 4.30 | 4.20 | −2.2% | −3.1% |
+| An evaluation that throws | 9.02 | 7.13 | −20.9% | −21.6% |
+| `evaluateJson`, a small text | 1.16 | 1.15 | −1.3% | −1.0% |
+| Compiling | 1.82 | 1.83 | +0.5% | +0.5% |
+| A path, a small object | 2.17 | 2.16 | −0.5% | +1.1% |
+| A sum of 2 items | 4.57 | 4.68 | +2.4% | +0.8% |
+| A path against a `Document` | 0.60 | 0.60 | +0.2% | +2.3% |
+| Recursions of 50 and 160 calls | 15.2, 47.6 | 15.1, 47.8 | −0.0, +0.5% | +0.1, +0.8% |
+
+Arrays of 1,000 to 1,000,000 items without a timeout (numbers, strings, dates, objects of which one
+field is read or all): every median within −1.9 and +0.8%, every fastest within −0.9 and +1.1%.
+
+What a first version cost, and why it went: a check of each text in Rust (`JsValue::as_string`)
+took 0.2 µs a call of `evaluateJson` (+17%) and is now in the generated module; an array of the
+arguments for each host call, +11 to +27%, is now made only past three arguments or for a function;
+and reading every array past 4,096 items in parts, +3 to +5%, is now for a timeout, or past 2^20.
+
+**A long array under a timeout** (`ints.mjs`, ns an item, the fastest of 0.5 s, twice each, the same
+machine), read in parts of 4,096 past 16,384 items:
+
+| | 20,000 items, before | After | 200,000 items, before | After |
+|---|---:|---:|---:|---:|
+| `$sum($)`, integers | 38.1 | 41.3 | 41.6 | 49.7 |
+| `$sum($)`, decimals | 90.0 | 93.1 | 101.1 | 112.8 |
+| `$count($[$ = 'a'])`, strings | 115.8 | 120.7 | 116.3 | 121.2 |
+| `$sum(price)`, objects | 138.9 | 132.3 | 149.8 | 138.8 |
+
+Copying the items costs 4 to 8 ns each; `slice` in place of a loop saved about 1, and parts of
+16,384 nothing.
+
+**Five million items without a timeout** (`five.mjs`, the code as committed, the fastest of six,
+two processes each alike): `$sum($)` of integers 48.8 → 51.6 ns an item, with the module's memory at
+313 → 197 MB; a sparse array under `$count($[$ = 1])` 69.9 → 78 ns, 299 → 197 MB. The text is no
+longer held whole. Room made at once for all the items took 85 MB, but it trusts the length a
+source tells, a Python or Java host's too. The six small and host cases of the table above, run
+again on the code as committed against the one above, read −0.2 to +2.1% in the fastest rounds,
+with nothing changed on their path: the placement's share.
+
+**The core** (`cargo xtask ab HEAD .` on the M1, ten rounds, the same code). `document`: −4.1% to
++1.7%; `evaluate`: −3.8% to +2.8%; `source`: −1.8% to +3.6%, where `strings` and `recursion`, the
+two at +3.6%, read +0.5 and +0.1% in a second run. An evaluation has two more cells to set, and
+nothing else on its way without a timeout.
+
+**Size.** 755 KiB gzipped, 1.9 more than before, of a budget of 760.

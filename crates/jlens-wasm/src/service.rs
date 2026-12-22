@@ -7,7 +7,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
-use crate::convert::{Owned, convert_bounds, convert_spans, from_js, ser_to_js, to_js, type_error};
+use crate::convert::{
+    self, Owned, convert_bounds, convert_spans, from_js, ser_to_js, to_js, type_error,
+};
 use jlens_core::{Offsets, drop_json};
 
 /// Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
@@ -78,8 +80,9 @@ fn read_samples(
 /// `quote` (`"` by default, or `'`) when it can be, other values as JSON. Throws a `TypeError`
 /// for another quote, or a value JSON cannot hold.
 #[wasm_bindgen(js_name = valueLiteral, skip_typescript)]
-pub fn value_literal(value: JsValue, quote: Option<String>) -> Result<String, JsValue> {
+pub fn value_literal(value: JsValue, quote: Option<JsValue>) -> Result<String, JsValue> {
     crate::convert::install_hooks();
+    let quote = convert::optional_text(quote.as_ref(), "quote")?;
     let quote = match quote.as_deref() {
         None | Some("\"") => '"',
         Some("'") => '\'',

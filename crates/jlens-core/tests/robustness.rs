@@ -1,5 +1,6 @@
 //! Property tests: no input, however malformed, makes the parser or the evaluator panic.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -4814,4 +4815,70 @@ proptest! {
             expr.evaluate_audited(Some(&input), &Bindings::new(), &limited, &audit_options);
         prop_assert_eq!(format!("{plain:?}"), format!("{audited:?}"));
     }
+}
+
+/// A source that reads a long level in parts looks at the evaluation's limits between them, and
+/// the evaluation stops with their errors, not with that of a level that could not be read
+/// (0.40 #53).
+#[test]
+fn a_long_level_read_in_parts_stops_at_the_limits() {
+    use jlens_core::CancelToken;
+
+    /// An input of `parts` parts of 1,000 items, each of which cancels the token or takes a
+    /// millisecond; counts the parts read.
+    struct Long<'c> {
+        parts: usize,
+        cancelled_at: Option<(usize, CancelToken)>,
+        read: &'c Cell<usize>,
+    }
+    impl<'a: 'c, 'c> Source<'a> for &'a Long<'c> {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            for part in 0..self.parts {
+                sink.check_limits()?;
+                sink.reserve((self.parts - part) * 1_000);
+                (0..1_000).for_each(|_| sink.number(1.0));
+                self.read.set(self.read.get() + 1);
+                match &self.cancelled_at {
+                    Some((at, token)) if *at == part => token.cancel(),
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            Ok(())
+        }
+    }
+    struct Root<'a>(&'a Long<'a>);
+    impl<'a> Source<'a> for Root<'a> {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            sink.array(self.0);
+            Ok(())
+        }
+    }
+    let sum = |parts, cancelled_at: Option<usize>, options: Options| {
+        let read = Cell::new(0);
+        let token = CancelToken::new();
+        let options = match cancelled_at {
+            Some(_) => options.cancel_token(token.clone()),
+            None => options,
+        };
+        let input = Long {
+            parts,
+            cancelled_at: cancelled_at.map(|at| (at, token)),
+            read: &read,
+        };
+        let expr = Expression::compile("$sum($)").unwrap();
+        let result = expr.evaluate_source(&Root(&input), &Bindings::new(), &options);
+        (result.map_err(|e| e.code().to_owned()), read.get())
+    };
+    let timeout = |ms| Options::default().timeout(Duration::from_millis(ms));
+    let all = Ok(Some(serde_json::json!(200_000)));
+    assert_eq!(sum(200, None, Options::default()), (all.clone(), 200));
+    assert_eq!(sum(200, None, timeout(600_000)), (all, 200));
+    let (result, read) = sum(100_000, None, timeout(20));
+    assert_eq!(result, Err("D1012".into()));
+    assert!(read < 100, "{read} parts read");
+    assert_eq!(
+        sum(200, Some(4), Options::default()),
+        (Err("U1003".into()), 5)
+    );
 }

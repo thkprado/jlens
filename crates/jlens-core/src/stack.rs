@@ -12,7 +12,8 @@
 const RED_ZONE: usize = 128 * 1024;
 
 /// Whether the stack is close to exhaustion. Only meaningful on WebAssembly; native targets
-/// grow the stack instead and always return `false`.
+/// grow the stack instead and always return `false`. There, it also looks at the stack of the
+/// engine that runs the module, once its host has told how (`watch_engine`).
 #[inline]
 pub fn exhausted() -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -20,11 +21,124 @@ pub fn exhausted() -> bool {
         // rustc links wasm32 modules with `--stack-first`: the stack occupies the start of
         // linear memory and grows down towards address 0, so the address of a local is the
         // space left.
-        position() < RED_ZONE
+        let position = position();
+        position < engine::looked() && engine::short(position)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         false
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use engine::{Entry, watch_engine};
+
+/// The stack of the engine that runs the module (0.40 #53). A WebAssembly function has a frame on
+/// it besides what it keeps in linear memory, no instruction tells how much of it is left, and
+/// past its end the engine throws an exception through the module: no destructor runs, what was
+/// borrowed stays borrowed, and the stack pointer in linear memory stays where it was. V8's is
+/// about 1 MiB, which JavaScript's own frames share.
+///
+/// So the host is asked whether there is room ([`watch_engine`]), which costs microseconds:
+/// only once the stack in linear memory, which grows with the engine's, is past where it was
+/// last found to have room, and [`STEP`] bytes on from there.
+#[cfg(target_arch = "wasm32")]
+mod engine {
+    use std::cell::Cell;
+
+    use super::RED_ZONE;
+
+    /// The stack in linear memory a call from the host may take before the engine's is looked
+    /// at.
+    const UNWATCHED: usize = 256 * 1024;
+
+    /// The stack in linear memory between two looks at the engine's.
+    const STEP: usize = 32 * 1024;
+
+    /// The calls from the host, each within the one before, among which the engine's stack is
+    /// looked at only as [`UNWATCHED`] says. The frames of the host's functions between them take
+    /// none of the stack in linear memory, so past them one call in [`LOOK_EVERY`] looks.
+    const FREE_ENTRIES: usize = 8;
+    const LOOK_EVERY: usize = 4;
+
+    type Room = fn(usize) -> bool;
+
+    thread_local! {
+        static ROOM: Cell<Option<Room>> = const { Cell::new(None) };
+        /// The address the stack may reach before the engine's is looked at again.
+        static LOOKED: Cell<usize> = const { Cell::new(RED_ZONE) };
+        /// The calls from the host in progress.
+        static ENTRIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Has `room` tell, from now on, whether the engine's stack has room for what takes the
+    /// bytes it is given of the stack in linear memory, and for what does not look.
+    pub fn watch_engine(room: Room) {
+        if ROOM.replace(Some(room)).is_none() {
+            LOOKED.set(unwatched());
+        }
+    }
+
+    /// Where a call from the host, with none before it, first looks at the engine's stack.
+    fn unwatched() -> usize {
+        super::position().saturating_sub(UNWATCHED).max(RED_ZONE)
+    }
+
+    #[inline(always)]
+    pub(super) fn looked() -> usize {
+        LOOKED.get()
+    }
+
+    /// Whether either stack is close to exhaustion at `position`, below [`looked`].
+    #[cold]
+    #[inline(never)]
+    pub(super) fn short(position: usize) -> bool {
+        if position < RED_ZONE || !has_room(STEP) {
+            return true;
+        }
+        LOOKED.set(position.saturating_sub(STEP).max(RED_ZONE));
+        false
+    }
+
+    /// Whether the engine's stack has room for code that takes `headroom` bytes of the stack in
+    /// linear memory and does not look, called at `position`.
+    pub(super) fn has_headroom(position: usize, headroom: usize) -> bool {
+        position.saturating_sub(headroom) >= looked() || has_room(headroom)
+    }
+
+    /// What the host tells; `true` when nothing asks it.
+    fn has_room(bytes: usize) -> bool {
+        ROOM.get().is_none_or(|room| room(bytes))
+    }
+
+    /// A call from the host: an evaluation, or a call back from a function of the host. It ends
+    /// when dropped.
+    pub struct Entry {
+        looked: usize,
+    }
+
+    impl Entry {
+        /// Enters the module; `None` when the stack is close to exhaustion.
+        pub fn new() -> Option<Entry> {
+            let entries = ENTRIES.get();
+            let entry = Entry {
+                looked: LOOKED.get(),
+            };
+            ENTRIES.set(entries + 1);
+            if entries == 0 && ROOM.get().is_some() {
+                LOOKED.set(unwatched());
+            } else if entries >= FREE_ENTRIES && entries.is_multiple_of(LOOK_EVERY) {
+                LOOKED.set(usize::MAX);
+            }
+            (!super::exhausted()).then_some(entry)
+        }
+    }
+
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            LOOKED.set(self.looked);
+            ENTRIES.set(ENTRIES.get().saturating_sub(1));
+        }
     }
 }
 
@@ -80,7 +194,10 @@ pub fn with_headroom<R>(headroom: usize, f: impl FnOnce() -> R) -> Option<R> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        (position() >= RED_ZONE.saturating_add(headroom)).then(f)
+        let position = position();
+        let room = position >= RED_ZONE.saturating_add(headroom)
+            && engine::has_headroom(position, headroom);
+        room.then(f)
     }
 }
 
@@ -147,7 +264,7 @@ pub fn regex_match_headroom(pattern: &str) -> usize {
 pub fn floor() -> usize {
     #[cfg(target_arch = "wasm32")]
     {
-        RED_ZONE
+        engine::looked()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

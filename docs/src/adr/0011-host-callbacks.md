@@ -76,3 +76,16 @@ against ADR 0006 must keep working.
   over large values cost a copy each time.
 - The untraced hot path gains nothing beyond passing the evaluator and the environment to the
   host call: no new event, no check outside host calls.
+
+## Amendment: functions that end whatever happens (0.40)
+
+In WebAssembly the functions passed to a host function ended in Rust, after the call. When V8's
+stack ran out there, its exception skipped that code, and a function kept by the host read memory
+that was gone ([0.40 #53](../architecture/roadmap.md)). A JavaScript helper now makes the call, and ends the functions
+in its `finally`, which no exception skips. The functions check that they are live before they
+enter the module. A call without functions among its arguments goes straight to the host function.
+
+A call back, and an evaluation inside a host function, also ask the engine for room once eight of
+them are nested, since the host's frames take the engine's stack and none of the module's: a
+recursion through a host function ends with `D1011` in WebAssembly too, where it overflowed V8's
+stack before `maxDepth` when each call evaluated another expression.

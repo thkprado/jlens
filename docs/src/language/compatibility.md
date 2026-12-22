@@ -66,7 +66,7 @@ input or that result, so it skips those six cases.
 | Topic | jsonata-js | jlens |
 |---|---|---|
 | Object key order | JavaScript order: integer-like keys first, ascending, then insertion order | Insertion order, always |
-| Recursion limit | The JavaScript stack (`RangeError`) | `D1011` after `Options::max_depth` evaluation levels (50,000 by default; 500 in Wasm) |
+| Recursion limit | The JavaScript stack (`RangeError`) | `D1011` after `Options::max_depth` evaluation levels (50,000 by default; 500 in Wasm, where it also comes when the JavaScript engine's stack runs short) |
 | Step limit | None | `U1006` once an evaluation has taken `Options::max_steps` steps, the same on every machine ([ADR 0018](../adr/0018-step-limit.md)); no limit by default |
 | A limit reached by the text of `$eval` (`$eval('$f(0)')` with `$f` recursing forever) | `D3121`, its message quoting the limit's (`D1011`, `D1012`); the limit's own error is kept in the field `error`, which jlens errors do not have | The limit's own code (`D1011`, `D1012`, `U1001`, `U1003`, `U1006`), located at the call of `$eval` as `D3121` would be. The limits belong to the whole evaluation, not to the text: an application can tell them from an error in the text by the code, without reading the message. Other errors of the text are `D3121` in both engines |
 | Nesting limit | The JavaScript stack: about 2,000 terms in a chain such as `1 + 1 + …` work, 5,000 raise a `RangeError` | `U1001` beyond 1,000 levels of syntax tree: nested subexpressions, and each operator of a chain (a chain of more than 1,000 terms is rejected) |
@@ -138,6 +138,7 @@ as `JSON.stringify` does, one object or array at a time, when the expression rea
 | A `Date`, a boxed primitive (`new Number(1)`), an object with a `toJSON` method | The object itself | What `JSON.stringify` writes: a `Date` is its ISO 8601 string |
 | `undefined`, functions and symbols in the input | Visible to the expression | Left out of objects, and `null` in arrays, as in `JSON.stringify` |
 | A cycle or a `BigInt` | Read as they are | The `TypeError` that `JSON.stringify` throws, when the expression reads the object or array that holds them. An object or array of more than 16 values is read whole, so the error comes when it is read, wherever it is inside |
+| An array of more than 67,108,864 items, such as a sparse one with a large `length` | Read as it is | `U1004` when the expression reads it: each item would take memory, a hole as `null` |
 | A host function that modifies the input | Later reads see the change | The same for the parts not read yet; a part already read keeps what was read |
 
 ### Host functions

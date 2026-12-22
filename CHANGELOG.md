@@ -231,6 +231,25 @@ All notable changes are recorded here. The format follows
   Rust can with `stacker`, a call back that recursed 12,000 levels ran past the segment's end and
   ended the process. A panic in a call back that the host function catches also gives back the
   depth it had reached, which made the calls after it fail with a false `D1011`.
+- WebAssembly where the JavaScript engine's stack runs out (0.40 #53). Rules that evaluated one
+  another through host functions without end, or an evaluation with a raised `maxDepth`, overflowed
+  it inside the module: a `RangeError` that left the expression in use (`free()` failed), a
+  function passed to a host function callable over freed memory, and at times the whole module
+  unusable. An evaluation that goes deep now asks the engine whether there is room and fails with
+  `D1011`, and the functions passed to a host function end however its call does. One case is
+  left, an evaluation started from deep in JavaScript's own recursion, which the guide's
+  *Limits and memory* describes. Passing a function to a host function takes 3.7 µs on Apple M1,
+  where it took 24, and calling it back 5.0 µs, where it took 25.
+- WebAssembly: an argument that is not a string where a text is expected throws a `TypeError`
+  (0.40 #53). `new Expression(123)`, and the same in `evaluateJson`, `Document.fromJson`,
+  `parseRecover`, `registerFunction` and the language service, ended in a `RuntimeError`, and an
+  object with a `length` kept as many bytes of the module's memory for good. A `new String("a")`,
+  which was read as its text, is refused too.
+- WebAssembly: `timeout` stops the reading of a long array of the input (0.40 #53). A sparse array
+  of five million items took 294 MB and 300 ms under a timeout of 10 ms; an array of more than
+  16,384 items is now read in parts under a timeout, looking at the clock between them, and one of
+  more than 67,108,864 items fails with `U1004`. In Rust, `Sink::check_limits` lets a `Source` do
+  the same.
 
 ### Changed
 

@@ -338,8 +338,8 @@ new Expression("$retry(function($i) { $lookup(sku, $i) }, 3)").evaluate(order, {
 - **Errors are thrown** as a `JlensError` with their codes, or as the exception a host function
   threw. The host function can catch them, or let them through, which ends the evaluation with
   that error.
-- **It is valid until the host function returns.** Called later, from a promise or a timer, it
-  throws `U1005`.
+- **It is valid until the host function returns** or throws. Called later, from a promise or a
+  timer, it throws `U1005`.
 
 ## Errors
 
@@ -364,8 +364,10 @@ Evaluation errors carry `value` too, when there is one (for `T2001`, the value t
 number), and when the JavaScript engine can hold it: the package converts it through its JSON
 text, which a string of 90 MB of `\u0000` makes longer than V8's longest string. A result, an
 argument of a host function or the result of a JSONata function given to one that cannot be
-converted so throws the engine's exception (a `RangeError` in a browser). Invalid arguments, such as bindings that are not an object or malformed JSON for
-`evaluateJson`, throw a `TypeError` instead. The [error reference](../language/errors.md) lists
+converted so throws the engine's exception (a `RangeError` in a browser). Invalid arguments, such
+as bindings that are not an object, malformed JSON for `evaluateJson`, or anything but a string
+where a text is expected (`new Expression(123)`, a `new String("a")` too), throw a `TypeError`
+instead. The [error reference](../language/errors.md) lists
 every code.
 
 ## The fields an expression reads
@@ -831,10 +833,18 @@ throws its error, and a table that is not one of renames a `TypeError`.
 | Expression nesting | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in a value that is returned, compared or serialized | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in the input `evaluate` reads | 1,000 levels | `U1004` |
+| Items of an array in the input `evaluate` reads | 67,108,864 | `U1004` |
 
 The size of the result counts a value each time it appears, as the JSON text does, and also
 limits the arguments passed to a host function. Wasm evaluations are synchronous, so there is
 no cancellation: use `timeout` or `maxSteps`.
+
+A sparse array holds almost nothing in JavaScript, whatever its `length`, but each of its items is a
+`null` for the expression, as `JSON.stringify` writes it, and takes memory once read. So an array
+of the input has a limit of its own, and under a `timeout` one of more than 16,384 items is read
+4,096 at a time, looking at the clock between them. An array nested in an item of another is read
+with it, in one piece, and so are the arrays of a `new Document(value)`, of the bindings and of
+`evaluateWithAudit`'s input.
 
 A timeout reads the clock, so the same evaluation can pass natively and fail in WebAssembly,
 which is slower, or pass on one machine and fail on another. `maxSteps` does not depend on the
@@ -849,31 +859,37 @@ outcome on every platform, set `maxDepth` too, since its default differs nativel
 terminating the worker stops it; the web editor does this.
 
 The depth limit is lower than on native targets (50,000). WebAssembly runs on the JavaScript
-engine's stack, which is about 1 MiB in V8, and deep recursion beyond it raises a JavaScript
-`RangeError`. Such an error, like any trap, leaves the module instance unusable. The defaults
-keep evaluations inside the engine's stack, with headroom. Raise `maxDepth` only if you have
-measured what your target engines allow. The jlens errors themselves (`JlensError`,
-`TypeError`) never affect the instance. The stack an evaluation has is what its caller left:
-a host function or a page that evaluates from deep in its own recursion can meet the
-`RangeError` inside jlens, with the same effect.
+engine's stack, which is about 1 MiB in V8 and shared with the JavaScript that called jlens. An
+evaluation that goes deep asks the engine whether there is room for more, and fails with `D1011`
+when there is not, whatever `maxDepth` says; the expression and the module stay usable. So do
+rules that evaluate one another through host functions without end, and a function passed to a
+host function that calls it back without end.
 
 How deep an evaluation fits depends on the shape of the recursion and on V8's compiler. V8
 first runs the module with its baseline compiler (Liftoff), then recompiles the functions an
 evaluation uses often with its optimizing compiler (TurboFan), whose frames for jlens's
-evaluator are about 1.6 times larger. Measured in Node.js 24 once the module is optimized, an
-audited recursion overflows V8's stack near these depths (an unaudited one fits 25 to 45% more):
+evaluator are larger. Measured in Node.js 24 once the module is optimized, with `maxDepth` raised,
+`$f := function($n) { $n <= 0 ? 0 : … }` ends with `D1011` past this many calls:
 
-| The recursive function's body | Overflows near |
-|---|---|
-| `[$n, $n]^($f($n - 1))` (order-by) | 660 |
-| `{'a': 1} ~> \|$\|{'b': $f($n - 1)}\|` (transform) | 680 |
-| `{'a': $f($n - 1)}`, `[$n]{'k': $f($n - 1)}` (group) | 720 |
-| `[$n][$f($n - 1)]` (filter) | 790 |
-| `$f($n - 1) + 1`, `[$f($n - 1)]` | 850 |
-| `$n = 0 ? 0 : 1 + $f($n - 1)` | 930 |
+| The recursive function's body | Calls | Audited |
+|---|---:|---:|
+| `{'a': 1} ~> \|$\|{'b': $f($n - 1)}\|` (transform) | 234 | 226 |
+| `[$n, $n]^($f($n - 1))` (order-by) | 339 | 315 |
+| `$n = 0 ? 0 : 1 + $f($n - 1)` | 347 | 312 |
+| `{'a': $f($n - 1)}`, `[$n]{'k': $f($n - 1)}` (group) | 355 | 343 |
+| `[$n][$f($n - 1)]` (filter) | 390 | 355 |
+| `[$f($n - 1)]` | 433 | 390 |
+| `$f($n - 1) + 1` | 440 | 402 |
 
-The default of 500 leaves room for shapes not measured here, and for engines with smaller
-stacks. The [evaluator chapter](../architecture/evaluator.md#guardrails) has the details.
+Each call here takes three or four levels of `maxDepth`, so the default of 500 ends all of them
+sooner, at the same call every time. Other engines were not measured. A tail call takes none
+([the evaluator chapter](../architecture/evaluator.md#guardrails) has the details).
+
+One case is left where the engine's stack can still run out inside jlens. An evaluation that
+starts when the JavaScript that calls it is itself deep in a recursion, near the end of the
+stack, is not checked until it goes deep on its own account. The engine then throws a `RangeError`
+through the module, which leaves the expression in use (`free()` fails), or the whole module
+unusable. The jlens errors themselves (`JlensError`, `TypeError`) never affect the module.
 
 `Expression`, `Document` and `LanguageService` objects live in WebAssembly memory. The garbage collector
 frees them through `FinalizationRegistry`. Call `free()`, or use `using`, to release them

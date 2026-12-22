@@ -123,11 +123,15 @@ needs limits so that it fails with an error instead of crashing the process.
 - **WebAssembly.** The stack cannot grow, and an overflow traps, which leaves the module
   instance unusable. jlens links the module with a 4 MiB stack and checks the space left before
   each recursive step (`jlens_core::stack`), failing with `D1011` (evaluation) or `U1001`
-  (parsing) instead. WebAssembly frames also use the JavaScript engine's own stack, which is about
-  1 MiB in V8 and cannot be measured from inside the module; the lower default depth limit
-  (500) keeps evaluations inside it. The [WebAssembly guide](../guides/wasm.md#limits-and-memory)
-  has the measurements behind it. A larger `maxDepth` can raise a JavaScript `RangeError` and
-  break the instance.
+  (parsing) instead. WebAssembly frames also use the JavaScript engine's own stack, about 1 MiB in
+  V8, which no instruction measures, and whose overflow throws through the module without running
+  a destructor. So the package gives the core a function that asks the engine for room (a call to
+  a built-in function with thousands of arguments, which the engine refuses with an exception
+  that JavaScript catches). It costs microseconds, so the check of the space left asks it only
+  once an evaluation has used 256 KiB of the module's stack, then every 32 KiB, and at one entry
+  in four once eight evaluations or calls back are nested. The common path compares one address, as
+  before. The lower default depth limit (500) ends most recursions before that. The
+  [WebAssembly guide](../guides/wasm.md#limits-and-memory) says how deep evaluations fit.
 - **Calls from native functions.** A lambda whose body is a tail call leaves no expression on
   the stack, so a recursion through a higher-order function
   (`function($n){ $map([$n], function($v){ $f($v) }) }`) deepens only through the native

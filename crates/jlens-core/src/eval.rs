@@ -838,12 +838,21 @@ fn evaluate_above<'t, 'a, 'v, R>(
         None => budget,
     };
     let limits_cancel = limits.cancel_token.is_some();
+    let started = limits.timeout.map(|_| Instant::now());
+    if let Some(shared) = &source
+        && (started.is_some() || limits_cancel)
+    {
+        shared.stop_at(value::Stops {
+            timeout: started.zip(limits.timeout),
+            cancel_token: limits.cancel_token.clone(),
+        });
+    }
     let mut ev = Evaluator {
         depth: 0,
         steps: Cell::new(first),
         reserve: Cell::new(budget - first),
         visits_left: Cell::new(Visits::PER_STEP),
-        started: limits.timeout.map(|_| Instant::now()),
+        started,
         rng: limits.seed.map_or(0, |seed| splitmix64(seed) | 1),
         limits,
         cyclic: Vec::new(),

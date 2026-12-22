@@ -616,6 +616,77 @@ export const cases = [
     equal(new j.Expression("$f(function($x) { $x * 2 })").evaluate(null, { f: (g) => g(21) }), 42, "a callback after");
   }],
 
+  ["evaluations nested past the engine's stack fail with D1011 and hold nothing (0.40 #53)", (j) => {
+    // Overflowing it threw a RangeError through Rust: the functions passed stayed callable over
+    // freed memory, the expression stayed borrowed, and the module could trap from then on.
+    const add = new j.Expression("$f(function($x) { $x + 1 })");
+    const bad = new j.Expression("$f(function($x) { $x + 'bad' })");
+    const usable = (what) => {
+      equal(add.evaluate(null, { f: (g) => g(1) }), 2, `${what}: evaluates again`);
+      equal(new j.Expression("1 + 1").evaluate(), 2, `${what}: another expression`);
+    };
+    const code = (fn, what) => {
+      let thrown;
+      throws(fn, (e) => (thrown = e));
+      equal([thrown.name, thrown.code], ["JlensError", "D1011"], `${what}: ${thrown.message}`);
+    };
+    // The JavaScript frames between the evaluations: none to speak of, and a few kilobytes.
+    const deeper = (n, f) => (n === 0 ? f() : deeper(n - 1, f));
+    for (const frames of [0, 20]) {
+      for (const expr of [add, bad]) {
+        for (const evaluate of [
+          (f) => expr.evaluate(null, { f }),
+          (f) => expr.evaluateJson("{}", { f }),
+          (f) => expr.evaluateDocument(new j.Document({}), { f }),
+        ]) {
+          const passed = [];
+          const f = (g) => {
+            passed.push(g);
+            return deeper(frames, () => evaluate(f));
+          };
+          code(() => evaluate(f), "an expression that evaluates itself");
+          ok(passed.length > 50, `nested ${passed.length} times`);
+          for (const g of passed) {
+            throws(() => g(10), (e) => equal([e.name, e.code, e.token], ["JlensError", "U1005", "f"]));
+          }
+          usable("after it");
+        }
+      }
+    }
+    // A host function that runs out of the stack by itself throws the engine's own error.
+    const forever = () => forever() + 1;
+    let kept;
+    throws(() => add.evaluate(null, { f: (g) => ((kept = g), forever()) }), (e) => ok(/stack|recursion/i.test(e.message), e.message));
+    throws(() => kept(1), (e) => equal(e.code, "U1005"));
+    usable("after the engine's error");
+    // Rules that call each other, each compiled when it is called.
+    const rule = (name) => new j.Expression(`$rule('${name}x') + 1`).evaluate(null, { rule });
+    code(() => rule("a"), "rules that call rules");
+    // An expression alone, with a host function that calls what it is given: at the default
+    // depth, once V8 optimized the module, its error was that of a busy evaluation.
+    const apply = (f, ...args) => f(...args);
+    const calls = new j.Expression("($f := function($n) { $apply($f, $n + 1) }; $f(0))");
+    // Recursions past the default depth, whose limit is then the engine's stack.
+    const sums = new j.Expression("($f := function($n) { 1 + $f($n + 1) }; $f(0))");
+    const sorts = new j.Expression("($f := function($n) { [$n, $n]^($f($n + 1)) }; $f(0))");
+    for (let i = 0; i < 30; i++) {
+      for (const maxDepth of [undefined, 5000]) {
+        code(() => calls.evaluate(null, { apply }, { maxDepth }), `callbacks, ${maxDepth}, run ${i}`);
+      }
+      for (const expr of [sums, sorts]) {
+        code(() => expr.evaluate(null, null, { maxDepth: 5000 }), `depth, run ${i}`);
+        const { error } = expr.evaluateWithAudit(null, null, { maxDepth: 5000, level: "full" });
+        equal(error.code, "D1011", `depth, audited, run ${i}`);
+      }
+    }
+    // One evaluation nested in others has the stack they left.
+    const nested = (n) => (n === 0 ? sums.evaluate(null, null, { maxDepth: 480 }) : add.evaluate(null, { f: () => nested(n - 1) }));
+    for (const n of [1, 7, 8, 40, 100]) code(() => nested(n), `nested in ${n}`);
+    usable("after the recursions");
+    // What fails holds no expression: `free` throws for one still borrowed.
+    for (const expr of [add, bad, calls, sums, sorts]) expr.free();
+  }],
+
   ["a host function's exception wins over a level's kept one (0.39 #23)", (j) => {
     // $distinct reads the object to hash it, in case it is needed, and goes on without it
     // when the getter throws.
@@ -638,6 +709,123 @@ export const cases = [
     const items = Array.from({ length: 20 }, (_, i) => i);
     Object.defineProperty(items, 0, { get() { items.length = 1; return 0; } });
     equal(new j.Expression("[items[0], items[10]]").evaluate({ items }), [0], "undefined, not null");
+  }],
+
+  ["an argument that is no string is a TypeError and holds no memory (0.40 #53)", (j) => {
+    // The generated module took any value for a string: a number trapped, and an object with a
+    // length kept as many bytes for good.
+    const expr = new j.Expression("$");
+    const service = new j.LanguageService();
+    const typeError = (fn, name) => throws(fn, (e) => {
+      ok(e instanceof TypeError, `${name}: ${e.name}: ${e.message}`);
+      ok(e.message.includes("a string"), `${name}: ${e.message}`);
+    });
+    const long = { length: 1_000_000 };
+    for (const value of [123, true, {}, long, ["1"], () => 1, Symbol("s"), 1n, new String("1")]) {
+      for (const [name, call] of [
+        ["Expression", (v) => new j.Expression(v)],
+        ["registerFunction, name", (v) => expr.registerFunction(v, () => 1)],
+        ["registerFunction, signature", (v) => expr.registerFunction("f", () => 1, v)],
+        ["evaluateJson", (v) => expr.evaluateJson(v)],
+        ["fromJson", (v) => j.Document.fromJson(v)],
+        ["parseRecover", (v) => j.parseRecover(v)],
+        ["valueLiteral, quote", (v) => j.valueLiteral("a", v)],
+        ["complete", (v) => service.complete(v, 0)],
+        ["diagnostics", (v) => service.diagnostics(v)],
+        ["hover", (v) => service.hover(v, 0)],
+        ["resultType", (v) => service.resultType(v)],
+        ["signatureHelp", (v) => service.signatureHelp(v, 0)],
+        ["rename", (v) => service.rename(v, {})],
+      ]) typeError(() => call(value), `${name}(${typeof value})`);
+    }
+    for (const missing of [undefined, null]) {
+      typeError(() => new j.Expression(missing), `Expression(${missing})`);
+      typeError(() => j.Document.fromJson(missing), `fromJson(${missing})`);
+      // These may be left out.
+      equal(new j.Expression("1").evaluateJson(missing), "1", "evaluateJson without an input");
+      expr.registerFunction("f", () => 1, missing);
+      equal(j.valueLiteral("a", missing), '"a"', "the default quote");
+    }
+    const before = j.nativeMemory().current;
+    for (let i = 0; i < 100; i++) typeError(() => new j.Expression(long), "an object with a length");
+    equal(j.nativeMemory().current, before, "memory kept");
+  }],
+
+  ["a long array is read in parts under a timeout, as it is read whole (0.40 #53)", (j, env) => {
+    // With a timeout an array of more than 16,384 items is read 4,096 at a time.
+    let timeout = 600_000;
+    const read = (source, items, options = { timeout }) => new j.Expression(source).evaluate({ items }, null, options);
+    const whole = (items) => read("{'r': $lookup($, 'items')}", items).r;
+    const n = 20_000;
+    // Each value where a part starts, ends and in its middle.
+    const at = [0, 1, 4095, 4096, 4097, 8191, 8192, 19_999];
+    class Money {
+      constructor(v) { this.v = v; }
+      toJSON(key) { return { key, v: this.v }; }
+    }
+    // A toJSON that returns what has one too: called once.
+    const again = { toJSON: () => ({ a: 1, toJSON: () => "twice" }) };
+    for (const [name, value] of [
+      ["undefined", undefined], ["a function", () => 1], ["a symbol", Symbol("s")], ["null", null],
+      ["NaN", NaN], ["a string", "é\u{1d11e}"], ["a lone surrogate", "\ud800"], ["an object", { a: [1, { b: "x" }] }],
+      ["an array", [[], {}, [1]]], ["a boxed number", new Number(4)], ["a Date", new Date(0)],
+      ["a toJSON", new Money(3)], ["a toJSON of a toJSON", again],
+    ]) {
+      for (timeout of [undefined, 600_000]) for (const make of [(i) => i, (i) => ({ a: i }), (i) => [i], (i) => `t${i}`]) {
+        const items = Array.from({ length: n }, (_, i) => (at.includes(i) ? value : make(i)));
+        const expected = JSON.parse(JSON.stringify(items).replaceAll("\\ud800", "\ufffd"));
+        equal(read("$count(items)", items), n, `${name}: the length`);
+        equal(whole(items), expected, name);
+        equal(read("items.a", items), read("items.a", expected), `${name}: a field`);
+      }
+    }
+    // A hole is null, and the rest of an array a getter shortened too, as its length was read
+    // before.
+    const holes = [];
+    holes[n - 1] = 1;
+    equal(read("$count(items[$ = null])", holes), n - 1, "holes");
+    const shortened = Array.from({ length: n }, (_, i) => i);
+    Object.defineProperty(shortened, 5000, { get() { shortened.length = 6000; return -1; } });
+    equal(read("$count(items[$ = null])", shortened), n - 6000, "shortened");
+    // A cycle, a BigInt and a getter that throws fail as in a shorter array.
+    const cyclic = Array.from({ length: n }, (_, i) => ({ i }));
+    cyclic[19_000].up = cyclic;
+    throws(() => whole(cyclic), (e) => ok(e instanceof TypeError && /circular/.test(e.message), e.message));
+    throws(() => whole(Array(n).fill(1n)), (e) => ok(e instanceof TypeError && /BigInt/.test(e.message), e.message));
+    const boom = new Error("boom");
+    const throwing = Object.defineProperty(Array(n).fill(1), 7000, { get() { throw boom; } });
+    throws(() => whole(throwing), (e) => ok(e === boom, e.message));
+    // The items nest 1,000 levels deep in the input at most.
+    const deep = (levels) => {
+      let v = 1;
+      for (let i = 0; i < levels; i++) v = [v];
+      return v;
+    };
+    const deepest = Array(n).fill(0);
+    deepest[4096] = deep(998);
+    equal(read("$count(items)", deepest), n, "1,000 levels");
+    equal(new j.Expression("$count($)").evaluate(deepest), n, "1,000 levels, the input");
+    deepest[4096] = deep(1000);
+    throws(() => whole(deepest), (e) => ok(["U1001", "U1004"].includes(e.code), e.code));
+
+    // Past 2^20 items an array is read in parts without a timeout too.
+    timeout = undefined;
+    const million = Array.from({ length: 2 ** 20 + 5000 }, (_, i) => i % 7);
+    equal(read("[$sum(items), $count(items)]", million), [million.reduce((a, b) => a + b), million.length], "a million");
+
+    // An array longer by its `length` alone holds nothing in JavaScript: it is refused past the
+    // most items that are read, and the timeout stops the reading of the others.
+    const sparse = (length) => Object.assign([], { length });
+    throws(() => read("$sum(items)", sparse(2 ** 26 + 1)), (e) => equal([e.name, e.code], ["JlensError", "U1004"]));
+    equal(read("$count(items)", sparse(2 ** 30)), 2 ** 30, "counted, not read");
+    if (!env.virtualTime) {
+      const memory = j.nativeMemory().current;
+      const started = performance.now();
+      throws(() => read("$sum(items)", sparse(2 ** 26), { timeout: 20 }), (e) => equal([e.name, e.code, e.value], ["JlensError", "D1012", 20]));
+      const took = performance.now() - started;
+      ok(took < 1000, `stopped after ${took} ms`);
+      ok(j.nativeMemory().current - memory < 200e6, `${j.nativeMemory().current - memory} bytes`);
+    }
   }],
 
   ["asynchronous host functions fail with U1002", (j) => {
