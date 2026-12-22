@@ -335,7 +335,8 @@ All notable changes are recorded here. The format follows
   have types (0.40 #60): `[] + 1`, `$uppercase([1..5])` and `items#$i[$i = 'a']` are warned about.
 - The values of a group-by are typed against one item of the group or an array of them, as they
   are evaluated (0.40 #60): `items{'k': price = [2, 3]}` got a false `W0215`, and
-  `items{type: price * 2}`, which fails for a group of two items, now gets it.
+  `items{type: price * 2}`, which fails for a group of two items, now gets it. The warning tells
+  the group as the cause and writes the operation for each item, `$.(price * 2)`.
 - The context path of a language service reads the items of an array one level down, as a step
   does, so the context of `matrix[]` is a row (0.40 #60). One that is not written as a path was
   taken for the document's root without a word: it is now a problem of `jlens.json`, refused by

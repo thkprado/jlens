@@ -3132,6 +3132,369 @@ fn the_values_of_a_group_may_be_of_several_items() {
     }
 }
 
+/// The schema of orders whose items are grouped by `type`: `fee` may be missing, `tags` is an array
+/// of each item.
+fn group_service() -> LanguageService {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "required": ["items", "rate"],
+        "properties": {
+            "rate": {"type": "number"},
+            "items": {"type": "array", "items": {
+                "type": "object",
+                "required": ["type", "price", "qty", "tags"],
+                "properties": {
+                    "type": {"type": "string"},
+                    "price": {"type": "number"},
+                    "qty": {"type": "number"},
+                    "fee": {"type": "number"},
+                    "tags": {"type": "array", "minItems": 1, "items": {"type": "number"}}
+                }
+            }}
+        }
+    }))
+    .unwrap();
+    LanguageService::new(Some(schema))
+}
+
+/// Orders of the schema of [`group_service`] whose items make one group: of one item, and of
+/// several.
+fn group_documents() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let one = json!({"type": "x", "price": 2, "qty": 3, "fee": 1, "tags": [4, 1]});
+    let other = json!({"type": "x", "price": 5, "qty": 1, "fee": 3, "tags": [2, 3]});
+    let free = json!({"type": "x", "price": 4, "qty": 2, "tags": [5]});
+    let order = |items: &[&serde_json::Value]| json!({"rate": 2, "items": items});
+    (
+        vec![order(&[&one]), order(&[&other]), order(&[&free])],
+        vec![order(&[&one, &other]), order(&[&other, &free, &one])],
+    )
+}
+
+/// What `text` gives over `document`, or the code of its error.
+fn given(text: &str, document: &serde_json::Value) -> Result<Option<serde_json::Value>, String> {
+    let expr = jlens_core::Expression::compile(text).unwrap();
+    let options = jlens_core::Options::default();
+    let bindings = jlens_core::Bindings::new();
+    expr.evaluate_with(Some(document), &bindings, &options)
+        .map_err(|e| e.code().to_string())
+}
+
+/// `W0215` in the values of a group-by tells the group as the cause, once for an operation, and a
+/// hint that keeps its answer: an aggregate of each operand would change it (0.40 #60).
+#[test]
+fn the_operations_of_a_group_are_told_to_run_for_each_item() {
+    let svc = group_service();
+    let group = "may be several values, because the group may have several items";
+    let total =
+        |op: &str| format!("write `$.({op})` for each item, or `$sum($.({op}))` for their total");
+    let one_of = |op: &str, value: &str| {
+        format!("write `$.({op})` for each item, or compare one of them, such as `$max({value})`")
+    };
+    let step = |name: &str| format!("compute it for each item in a step, `${name}.(…)`");
+    let whole = format!(
+        "{}, with what reads the whole group in a variable before it",
+        step("")
+    );
+    for (value, expected) in [
+        (
+            "price * 2",
+            vec![("left side", "*", "price", total("price * 2"))],
+        ),
+        (
+            "2 - price",
+            vec![("right side", "-", "price", total("2 - price"))],
+        ),
+        ("-price", vec![("operand", "-", "price", total("-price"))]),
+        (
+            "price * qty",
+            vec![("operands", "*", "price * qty", total("price * qty"))],
+        ),
+        // One warning for the operations around one another, but for one whose hint is not enough.
+        (
+            "price * qty + fee - 1",
+            vec![("right side", "+", "fee", total("price * qty + fee"))],
+        ),
+        (
+            "price * (1 - fee)",
+            vec![("left side", "*", "price", total("price * (1 - fee)"))],
+        ),
+        (
+            "{'a': price * 2, 'b': qty * 2}",
+            vec![
+                ("left side", "*", "price", total("price * 2")),
+                ("left side", "*", "qty", total("qty * 2")),
+            ],
+        ),
+        (
+            "price > 2",
+            vec![("left side", ">", "price", one_of("price > 2", "price"))],
+        ),
+        (
+            "price > qty",
+            vec![(
+                "operands",
+                ">",
+                "price > qty",
+                "write `$.(price > qty)` for each item".to_owned(),
+            )],
+        ),
+        (
+            "price in [1, 2]",
+            vec![(
+                "left side",
+                "in",
+                "price",
+                "write `$.(price in [1, 2])` for each item".to_owned(),
+            )],
+        ),
+        // The value is looked for among those of the group, as among those of a path.
+        (
+            "price = 2",
+            vec![(
+                "left side",
+                "=",
+                "price",
+                "to look for the value among them, write `2 in price`".to_owned(),
+            )],
+        ),
+        // In the step, `$sum` would read one item.
+        (
+            "price / $sum(price)",
+            vec![("left side", "/", "price", whole.clone())],
+        ),
+        (
+            "price * $[0].qty",
+            vec![("left side", "*", "price", whole.clone())],
+        ),
+        (
+            "($p := price; qty * ($p + 1))",
+            vec![
+                ("left side", "*", "qty", whole.clone()),
+                ("left side", "+", "$p", step("p")),
+            ],
+        ),
+        // A name keeps the values of the group in the step.
+        (
+            "($p := price; $p * 2)",
+            vec![("left side", "*", "$p", step("p"))],
+        ),
+    ] {
+        let text = format!("items{{type: {value}}}");
+        let found: Vec<(String, String)> = (svc.diagnostics(&text).into_iter())
+            .map(|d| {
+                assert_eq!(d.code, "W0215", "{text}");
+                (text[d.span.start..d.span.end].to_owned(), d.message)
+            })
+            .collect();
+        let expected: Vec<(String, String)> = (expected.into_iter())
+            .map(|(side, op, at, hint)| {
+                (at.to_owned(), format!("The {side} of {op} {group}; {hint}"))
+            })
+            .collect();
+        assert_eq!(found, expected, "{text}");
+    }
+    for (text, name) in [
+        ("items@$i{$i.type: $i.price * $i.qty}", "i"),
+        ("items#$n{type: $n + 1}", "n"),
+    ] {
+        let found = svc.diagnostics(text);
+        assert_eq!(found.len(), 1, "{text}");
+        assert!(
+            found[0].message.ends_with(&step(name)),
+            "{}",
+            found[0].message
+        );
+    }
+}
+
+/// What makes an operand several values in a group of one item too is told as the cause.
+#[test]
+fn a_cause_beside_the_group_is_the_one_told() {
+    let svc = group_service();
+    let sum = |value: &str| {
+        format!("compute one of them, such as `$sum({value})`, or each one inside a step")
+    };
+    for (value, side, reason) in [
+        (
+            "$.tags",
+            "left side",
+            "may be several values, because of tags",
+        ),
+        (
+            "(rate > 1 ? price : $$.items.price)",
+            "left side",
+            "may be several values, because of items",
+        ),
+        ("[price]", "left side", "is an array, not a number"),
+    ] {
+        let text = format!("items{{type: {value} * 2}}");
+        let found: Vec<String> = (svc.diagnostics(&text).into_iter())
+            .filter(|d| d.code == "W0215")
+            .map(|d| d.message)
+            .collect();
+        let expected = format!("The {side} of * {reason}; {}", sum(value));
+        assert_eq!(found, [expected], "{text}");
+    }
+    // The items of the group are arrays.
+    let found = arrays_service().diagnostics("grid{$string($[0]): $ + 1}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].message.contains("group"), "{}", found[0].message);
+}
+
+/// The step that the hint writes gives what the operation gives for a group of one item, and what
+/// it gives for each item of a group of several; nothing is said of it then.
+#[test]
+fn the_rewrites_of_a_group_keep_the_answer_for_each_item() {
+    let svc = group_service();
+    let (one, several) = group_documents();
+    let operands = [
+        "price",
+        "fee",
+        "(qty)",
+        "tags[0]",
+        "$.price",
+        "(fee ?? 1)",
+        "-qty",
+        "(qty + 1)",
+        "(qty > 1 ? price : fee)",
+        "$$.rate",
+        "2",
+    ];
+    let mut checked = 0;
+    for left in operands {
+        for right in operands {
+            for op in ["+", "-", "*", "/", "<", ">=", "in"] {
+                let operation = match op {
+                    "in" => format!("{left} in [{right}]"),
+                    _ => format!("{left} {op} {right}"),
+                };
+                let text = format!("items{{type: {operation}}}");
+                let found = svc.diagnostics(&text);
+                let written = |start: &str| {
+                    (found.iter().flat_map(|d| d.message.split('`')))
+                        .find(|part| part.starts_with(start))
+                        .map(str::to_owned)
+                };
+                let Some(step) = written("$.(") else {
+                    // An operation of what no item gives, or of values that an operation inside
+                    // it computes, which has its own warning.
+                    assert!(found.is_empty(), "{text}: {found:?}");
+                    continue;
+                };
+                // One warning, of the whole operation, but for what is not one operation: the
+                // left side of `in` alone reads the group.
+                if step != format!("$.({operation})") {
+                    assert!(
+                        found.iter().all(|d| d.message.contains("$.(")),
+                        "{text}: {found:?}"
+                    );
+                    continue;
+                }
+                assert_eq!(found.len(), 1, "{text}: {found:?}");
+                let rewritten = format!("items{{type: {step}}}");
+                assert!(svc.diagnostics(&rewritten).is_empty(), "{rewritten}");
+                for doc in &one {
+                    let of = |e: &str| given(&format!("({e}).x"), doc);
+                    assert_eq!(of(&text), of(&rewritten), "{text}, {doc}");
+                }
+                for doc in one.iter().chain(&several) {
+                    let each = given(&format!("items.({operation})"), doc);
+                    assert!(each.is_ok(), "{operation}, {doc}: {each:?}");
+                    assert_eq!(
+                        given(&format!("({rewritten}).x"), doc),
+                        each,
+                        "{text}, {doc}"
+                    );
+                    if let Some(sum) = written("$sum($.(") {
+                        let total = given(&format!("$sum(items.({operation}))"), doc);
+                        let sum = given(&format!("(items{{type: {sum}}}).x"), doc);
+                        assert_eq!(sum, total, "{text}, {doc}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 1500, "{checked}");
+}
+
+/// The group is told as the cause exactly where the operand is one value for a group of one item,
+/// and an array for one of several.
+#[test]
+fn a_group_is_the_cause_where_one_item_gives_one_value() {
+    let svc = group_service();
+    let (mut one, several) = group_documents();
+    // A group of one item beside another group: the document has several items all the same.
+    let mut two_groups = several[0].clone();
+    two_groups["items"][1]["type"] = json!("y");
+    one.push(two_groups);
+    let mut of_group = 0;
+    let mut of_items = 0;
+    for operand in [
+        "price",
+        "fee",
+        "tags",
+        "tags[0]",
+        "tags[$ > 1]",
+        "$",
+        "$.price",
+        "$.tags",
+        "$[0].price",
+        "$[0].tags",
+        "(price)",
+        "(price; tags)",
+        "(fee > 1 ? price : tags)",
+        "(fee < 2 ? tags : price)",
+        "(fee ?? price)",
+        "(fee ?? tags)",
+        "[price]",
+        "price[]",
+        "$append(price, 1)",
+        "$distinct(price)",
+        "$distinct(tags)",
+        "$sort(tags)",
+        "$$.items.price",
+        "$.*",
+        "**",
+        "($p := price; $p)",
+        "($p := tags; $p)",
+        "$i.price",
+        "$i.tags",
+        "$i",
+        "$n",
+        "(price ~> $distinct())",
+        "$sum(price)",
+        "$count($)",
+    ] {
+        let grouped = |value: &str| format!("items@$i#$n.$i{{type: {value}}}");
+        let arrays = |docs: &[serde_json::Value]| {
+            docs.iter().any(|d| {
+                let text = grouped(&format!("$type({operand}) = 'array'"));
+                given(&format!("({text}).x"), d) == Ok(Some(json!(true)))
+            })
+        };
+        let text = grouped(&format!("{operand} = 7"));
+        let found = svc.diagnostics(&text);
+        let of_equals = "The left side of = ";
+        let found: Vec<_> = (found.iter())
+            .filter(|d| d.message.starts_with(of_equals))
+            .collect();
+        let (alone, together) = (arrays(&one), arrays(&several));
+        assert_eq!(!found.is_empty(), alone || together, "{text}: {found:?}");
+        for d in found {
+            assert_eq!(
+                d.message.contains("because the group"),
+                !alone,
+                "{text}: {}",
+                d.message
+            );
+            of_group += usize::from(!alone);
+            of_items += usize::from(alone);
+        }
+    }
+    assert!(of_group > 8 && of_items > 8, "{of_group}, {of_items}");
+}
+
 /// A context path gives the items of an array one level down, as a step does, and one that is not
 /// written as a path is told, and gives a context of which nothing is known (0.40 #60).
 #[test]

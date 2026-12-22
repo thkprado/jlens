@@ -231,6 +231,14 @@ machinery as `$map(items, function($i){ $i.`.
   source (each cut to `…` past 40 characters), and for `!=` with `$exists` of each side whose
   type may be undefined; another test evaluates each rewrite against documents and checks that
   it gives the comparison's answer wherever the operand is not an array.
+  In the values of a group-by, `Ty::by_group` marks a value that is several only because the
+  context is an array of the group's items, and one for a group of one: a path keeps it unless
+  a step of its own gives several, whose span then takes the place of the group's as the cause. The
+  hint puts the operation in a step, `$.(price * qty)`, where all that it reads of the context are
+  fields of an item; not where it holds a call or a filter, which may read the whole group
+  (`price / $sum(price)`), nor a variable that the group makes several values. An operation inside
+  another whose hint does so has no warning of its own. Tests evaluate the rewrites against groups of
+  one item and of several, and check that the group is the cause exactly where one item gives one value.
 - **Value requests**: where values are completed, the first shape of the left-hand side (or of
   its arrays' items) with a domain becomes a `ValueRequest` beside the items. Its path is found
   by identity in the schema's tree of shapes, iteratively; a variable's shape has none. Its

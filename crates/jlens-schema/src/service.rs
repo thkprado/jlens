@@ -4,7 +4,7 @@
 //! Offsets and spans are byte offsets into the expression text. Editors that count in UTF-16
 //! (browsers) convert at the boundary; the Wasm package does that.
 
-use jlens_core::ast::{BinaryOp, Node, NodeKind, Span};
+use jlens_core::ast::{BinaryOp, Node, NodeKind, Span, Stage};
 use jlens_core::signature::{Repeat, Signature, match_arguments};
 use jlens_core::{Ast, Diagnostic, Severity, parse_recover_as_body};
 use serde::{Deserialize, Serialize};
@@ -1342,6 +1342,154 @@ fn always_array(ty: &Ty<'_>) -> bool {
     ty.sequence.is_none() && ty.symbols().is_some_and(|s| s.values == "a")
 }
 
+/// The source of `node` as a hint writes it, `…` where it is long or takes several lines.
+fn short_source<'t>(text: &'t str, node: &Node) -> &'t str {
+    let value = text
+        .get(node.span.start..node.span.end)
+        .unwrap_or_default()
+        .trim();
+    if value.len() > 40 || value.contains('\n') {
+        "…"
+    } else {
+        value
+    }
+}
+
+/// Why an operand that is several only for a group of several items ([`Ty::by_group`]) is so.
+const SEVERAL_IN_GROUP: &str = "may be several values, because the group may have several items";
+
+/// `W0215` for the `operands` of `node`, an operation in a value of a group-by, that are several
+/// values only where the group has several items ([`Ty::by_group`]), each with its side. The hint
+/// evaluates the operation for each item, `$.(price * qty)`, which gives what the operation gives
+/// for a group of one: an aggregate of each operand would give another answer (`$sum(price) *
+/// $sum(qty)`). Also whether the hint does so, for an operation around this one, whose own hint
+/// then says it for both.
+fn grouped_diagnostic(
+    text: &str,
+    node: &Node,
+    op: Option<BinaryOp>,
+    operands: &[(&str, &Node)],
+    scope: &Scope<'_>,
+) -> (Diagnostic, bool) {
+    let variable = (operands.iter()).find_map(|(_, operand)| grouped_variable(operand, scope));
+    let moves = variable.is_none() && reads_one_item(node, scope);
+    let source = short_source(text, node);
+    let hint = match (variable, op) {
+        (Some(name), _) => format!("compute it for each item in a step, `${name}.(…)`"),
+        (None, _) if !moves => "compute it for each item in a step, `$.(…)`, with what reads \
+                                the whole group in a variable before it"
+            .to_owned(),
+        (None, Some(BinaryOp::In)) => format!("write `$.({source})` for each item"),
+        (None, Some(BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)) => {
+            // One of the values, where the other side is the same for all of them.
+            let one = match operands {
+                [(_, operand)] => format!(
+                    ", or compare one of them, such as `$max({})`",
+                    short_source(text, operand)
+                ),
+                _ => String::new(),
+            };
+            format!("write `$.({source})` for each item{one}")
+        }
+        (None, _) => {
+            format!("write `$.({source})` for each item, or `$sum($.({source}))` for their total")
+        }
+    };
+    let (side, span) = match operands {
+        [(side, operand)] => (*side, operand.span),
+        _ => ("operands", node.span),
+    };
+    let params = [
+        ("side", side),
+        ("token", op.map_or("-", |op| op.symbol())),
+        ("reason", SEVERAL_IN_GROUP),
+        ("hint", &hint),
+    ];
+    let diagnostic = Diagnostic::new(Severity::Warning, "W0215", span, &params);
+    (diagnostic, moves)
+}
+
+/// Whether a group makes the variable `name` of `scope` several values.
+fn is_grouped(name: &str, scope: &Scope<'_>) -> bool {
+    let bound = scope.iter().rev().find(|(n, _)| n == name);
+    bound.is_some_and(|(_, ty)| ty.by_group)
+}
+
+/// The variable that `operand` is, or starts with, where a group makes it several values: one that
+/// the path binds (`$i.price` in `items@$i{…}`), or a name given to such a value.
+fn grouped_variable<'a>(mut operand: &'a Node, scope: &Scope<'_>) -> Option<&'a str> {
+    loop {
+        operand = match &operand.kind {
+            NodeKind::Path { steps, .. } => steps.first()?,
+            NodeKind::Block { exprs, .. } if exprs.len() == 1 => &exprs[0],
+            NodeKind::Variable { name, .. } => return is_grouped(name, scope).then_some(name),
+            _ => return None,
+        };
+    }
+}
+
+/// Whether the operation `node`, evaluated against the items of a group, reads of its context only
+/// the fields of an item, so that a step gives it for each item as it is written. A call may read
+/// the whole group (`price / $sum(price)`), as may a filter, and a variable that a group makes
+/// several values is so in the step too. False for an operation too long to tell.
+fn reads_one_item(node: &Node, scope: &Scope<'_>) -> bool {
+    // An index takes one of the values that each item has.
+    let index = |stage: &Stage| match stage {
+        Stage::Filter { expr, .. } => matches!(expr.kind, NodeKind::Number { .. }),
+        _ => false,
+    };
+    let mut nodes = vec![node];
+    let mut read = 0;
+    while let Some(node) = nodes.pop() {
+        read += 1;
+        let attrs = node.attrs();
+        let field = matches!(node.kind, NodeKind::Name { .. });
+        if read > 64
+            || attrs.group.is_some()
+            || attrs.tuple
+            || !attrs.predicate.is_empty()
+            || !(attrs.stages.is_empty() || (field && attrs.stages.iter().all(index)))
+        {
+            return false;
+        }
+        match &node.kind {
+            NodeKind::Name { .. }
+            | NodeKind::String { .. }
+            | NodeKind::Number { .. }
+            | NodeKind::Bool { .. }
+            | NodeKind::Null => {}
+            NodeKind::Variable { name, .. } => {
+                if !name.is_empty() && is_grouped(name, scope) {
+                    return false;
+                }
+            }
+            NodeKind::Path { steps, .. } => {
+                let mut rest = steps.iter().skip(1);
+                if !rest.all(|s| matches!(s.kind, NodeKind::Name { .. })) {
+                    return false;
+                }
+                nodes.extend(steps);
+            }
+            NodeKind::Binary { lhs, rhs, .. } | NodeKind::Fallback { lhs, rhs, .. } => {
+                nodes.extend([&**lhs, &**rhs]);
+            }
+            NodeKind::Negate { expr } => nodes.push(expr),
+            NodeKind::Block { exprs, .. } if exprs.len() == 1 => nodes.push(&exprs[0]),
+            NodeKind::Array { items } => nodes.extend(items),
+            NodeKind::Condition {
+                condition,
+                then,
+                otherwise,
+            } => {
+                nodes.extend([&**condition, &**then]);
+                nodes.extend(otherwise.as_deref());
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// `W0215` for an `operand` (`left side`, `right side` or `operand`) of `token` that may be several
 /// values, which the operator fails on (an order comparison, arithmetic, a negation) or never
 /// equals a single value with (`=`, `!=`, `in`). The text tells an operand that is always an array
@@ -1357,20 +1505,11 @@ fn several_diagnostic(
     sides: Option<[(&Node, &Ty<'_>); 2]>,
     out: &mut Vec<Diagnostic>,
 ) {
-    let short = |node: &Node| {
-        let value = text
-            .get(node.span.start..node.span.end)
-            .unwrap_or_default()
-            .trim();
-        if value.len() > 40 || value.contains('\n') {
-            "…"
-        } else {
-            value
-        }
-    };
+    let short = |node: &Node| short_source(text, node);
     let value = short(node);
     let array = always_array(ty);
     let reason = match (array, token) {
+        (false, _) if ty.by_group => SEVERAL_IN_GROUP.to_owned(),
         (false, _) => format!("may be several values, because of {}", quoted(text, cause)),
         (true, "<" | "<=" | ">" | ">=") => "is an array, which has no order".to_owned(),
         (true, "=" | "!=") => "is an array, which never equals one value".to_owned(),
@@ -2211,6 +2350,25 @@ impl LanguageService {
         // which tell a name that is not known from one used outside its scope.
         let mut unknown: Vec<Unknown> = Vec::new();
         let mut assigned: HashSet<String> = HashSet::new();
+        // The operations of a group's values whose hint evaluates them for each item. An operation
+        // around them, walked after them, whose hint does so too says it for them.
+        let mut moved: Vec<(Span, Diagnostic)> = Vec::new();
+        let mut grouped = |node: &Node,
+                           op: Option<BinaryOp>,
+                           operands: &[(&str, &Node)],
+                           scope: &Scope<'_>,
+                           out: &mut Vec<Diagnostic>| {
+            let (diagnostic, moves) = grouped_diagnostic(text, node, op, operands, scope);
+            if !moves {
+                out.push(diagnostic);
+                return;
+            }
+            let inside = |s: &Span| s.start >= node.span.start && s.end <= node.span.end;
+            while moved.last().is_some_and(|(s, _)| inside(s)) {
+                moved.pop();
+            }
+            moved.push((node.span, diagnostic));
+        };
         let mut visit = |event: Event<'_, '_>| match event {
             Event::Field {
                 node, name, ctx, ..
@@ -2267,12 +2425,13 @@ impl LanguageService {
                 out.push(unreached_diagnostic(text, node, clauses))
             }
             Event::Compare {
+                node,
                 op,
                 lhs,
                 rhs,
                 left,
                 right,
-                ..
+                scope,
             } => {
                 match declared_values(lhs) {
                     Some(values) => value_diagnostics(text, op, &values, rhs, &mut out),
@@ -2282,20 +2441,51 @@ impl LanguageService {
                     }
                     None => {}
                 }
-                several_compared(text, op, (left, lhs), (rhs, right), &mut out);
+                if op == BinaryOp::In && lhs.by_group && several_values(left, lhs).is_some() {
+                    grouped(node, Some(op), &[("left side", left)], scope, &mut out);
+                } else {
+                    several_compared(text, op, (left, lhs), (rhs, right), &mut out);
+                }
             }
-            Event::Operands { node, op, lhs, rhs } => {
+            Event::Operands {
+                node,
+                op,
+                lhs,
+                rhs,
+                scope,
+            } => {
                 operand_diagnostics(node, op, lhs, rhs, &mut out);
+                let mut of_group = Vec::new();
                 for (side, (operand, ty)) in [("left side", lhs), ("right side", rhs)] {
-                    if let Some(cause) = several_values(operand, ty) {
+                    let Some(cause) = several_values(operand, ty) else {
+                        continue;
+                    };
+                    if ty.by_group {
+                        of_group.push((side, operand));
+                    } else {
                         let op = op.symbol();
                         several_diagnostic(text, side, op, (operand, ty), cause, None, &mut out);
                     }
                 }
+                if !of_group.is_empty() {
+                    grouped(node, Some(op), &of_group, scope, &mut out);
+                }
             }
-            Event::Negate { operand, ty } => {
-                if let Some(cause) = several_values(operand, ty) {
-                    several_diagnostic(text, "operand", "-", (operand, ty), cause, None, &mut out);
+            Event::Negate {
+                node,
+                operand,
+                ty,
+                scope,
+            } => {
+                match several_values(operand, ty) {
+                    Some(_) if ty.by_group => {
+                        grouped(node, None, &[("operand", operand)], scope, &mut out);
+                    }
+                    Some(cause) => {
+                        let operand = (operand, ty);
+                        several_diagnostic(text, "operand", "-", operand, cause, None, &mut out);
+                    }
+                    None => {}
                 }
                 if let Some((symbols, set)) = present_types(ty)
                     && !set.contains('n')
@@ -2319,6 +2509,7 @@ impl LanguageService {
         {
             result_diagnostics(text, &ast.root, &result, expected, &mut out);
         }
+        out.extend(moved.into_iter().map(|(_, d)| d));
         out.extend(unknown.into_iter().map(|u| u.diagnostic(&assigned)));
         out.extend(self.regexes.diagnostics(&ast));
         out.sort_by_key(|d| d.span.start);

@@ -41,6 +41,11 @@ pub(crate) struct Ty<'s> {
     /// over an array, a filter...). The shapes are then those of the values, or arrays of them
     /// that the sequence flattens: [`Ty::elements`] gives the values.
     pub sequence: Option<Span>,
+    /// The value is several only because a group-by evaluates it against an array of the items
+    /// of its group: it is one value for a group of one item ([`Ty::grouped`]). A path, a
+    /// variable or a condition that gives such a value keeps this, unless another cause makes it
+    /// several too.
+    pub by_group: bool,
     /// Whether the value is the shapes themselves or an array of them.
     pub form: Form,
     /// Where [`Ty::form`] is an array of the shapes: whether that array may be empty, as one
@@ -194,6 +199,12 @@ impl<'s> Ty<'s> {
     }
 
     pub fn union(mut self, other: Ty<'s>) -> Self {
+        if self.by_group && !other.by_group {
+            self.sequence = other.sequence.or(self.sequence);
+        }
+        self.by_group = (self.by_group || other.by_group)
+            && (self.by_group || !self.may_be_several())
+            && (other.by_group || !other.may_be_several());
         for s in other.shapes {
             if !self.shapes.iter().any(|t| std::ptr::eq(t.shape, s.shape)) {
                 self.shapes.push(s);
@@ -223,6 +234,7 @@ impl<'s> Ty<'s> {
     fn into_array(mut self, empty: bool) -> Self {
         self.form = Form::Array;
         self.sequence = None;
+        self.by_group = false;
         self.undefined = None;
         self.empty = empty;
         self.whole = false;
@@ -252,8 +264,12 @@ impl<'s> Ty<'s> {
     /// group, else the array of the group's items, to which an item that is an array adds its own.
     fn grouped(self) -> Self {
         let empty = self.may_be_empty();
+        let by_group = self.by_group || !self.may_be_several();
         let several = self.read_items().into_item().into_array(empty);
-        self.union(several)
+        Ty {
+            by_group,
+            ..self.union(several)
+        }
     }
 
     /// This value as one item of an array that keeps it as it is: an array built of the shapes
@@ -380,8 +396,7 @@ impl<'s> Ty<'s> {
     /// of numbers, which may give one position twice (`name[[0, 0]]` is the name twice).
     fn may_be_positions(&self) -> bool {
         let number = |t: &JsonType| matches!(t, JsonType::Number | JsonType::Integer);
-        (self.may_be_array() || self.sequence.is_some())
-            && (self.items().shapes.iter()).any(|s| s.types.iter().any(number))
+        self.may_be_several() && (self.items().shapes.iter()).any(|s| s.types.iter().any(number))
     }
 
     /// Whether this value is always one array, where it is there: an array built as one, or
@@ -404,6 +419,11 @@ impl<'s> Ty<'s> {
     /// Whether this value, or one of a sequence of them, may be an array.
     fn may_be_array(&self) -> bool {
         self.form != Form::Value || self.has_arrays()
+    }
+
+    /// Whether this value may be several: an array, or a sequence.
+    fn may_be_several(&self) -> bool {
+        self.sequence.is_some() || self.may_be_array()
     }
 
     /// Whether one of the shapes may be an array.
@@ -778,6 +798,7 @@ pub(crate) enum Event<'a, 's> {
         left: &'a Node,
         /// The type of the right-hand side.
         right: &'a Ty<'s>,
+        scope: &'a Scope<'s>,
     },
     /// An order comparison (`<`, `<=`, `>`, `>=`) or arithmetic (`+`, `-`, `*`, `/`, `%`),
     /// reported after both sides are walked.
@@ -789,13 +810,17 @@ pub(crate) enum Event<'a, 's> {
         lhs: (&'a Node, &'a Ty<'s>),
         /// The right-hand side and its type.
         rhs: (&'a Node, &'a Ty<'s>),
+        scope: &'a Scope<'s>,
     },
     /// A negation, `-x`, reported after its operand is walked.
     Negate {
+        /// The operation.
+        node: &'a Node,
         /// The operand.
         operand: &'a Node,
         /// The operand's type.
         ty: &'a Ty<'s>,
+        scope: &'a Scope<'s>,
     },
 }
 
@@ -1060,6 +1085,9 @@ impl<'s, 'v> Walker<'s, 'v> {
                 let mut undefined = (runs && ctx.may_be_empty()).then_some(start);
                 let mut several = (runs || (simple && ctx.may_be_array())).then_some(start);
                 let mut sequence = None;
+                // Whether anything but the group whose items are the context made them several
+                // ([`Ty::by_group`]). The first such cause is the one told, not the group.
+                let mut otherwise = several.is_some() && !ctx.by_group;
                 // A step that may be anything, and so may give an array: the steps after it run
                 // over several items where one of them is known (`$v.$$.id`); where none is,
                 // nothing is known of the result, a sequence included (`a.b` with no schema).
@@ -1146,10 +1174,18 @@ impl<'s, 'v> Walker<'s, 'v> {
                         undefined = undefined.or(Some(step.span));
                     }
                     if !res.partial {
-                        several = several.or(anything);
+                        if !otherwise {
+                            several = anything.or(several);
+                        }
+                        otherwise |= anything.is_some();
                     }
-                    sequence = several.or(res.sequence);
-                    several = several.or(res.sequence);
+                    if otherwise || res.by_group {
+                        several = several.or(res.sequence);
+                    } else {
+                        several = res.sequence.or(several);
+                        otherwise = res.sequence.is_some();
+                    }
+                    sequence = several;
                     // What the step's filters, and the steps after it, read of its result: the
                     // items one level down, as the path's sequence gives them, so that the
                     // items of `array<array<T>>` are arrays (`m.($count($))`), or tuples whose
@@ -1166,6 +1202,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     } else {
                         Self::read_after(step, &res)
                     };
+                    elements.by_group = false;
                     // What the filters keep. A literal index, `point[1]`, takes one item: of a
                     // tuple, the item at its position, and an index after it takes an item
                     // of that item, `rows[0][1]`. The position holds where the step gives one
@@ -1271,7 +1308,11 @@ impl<'s, 'v> Walker<'s, 'v> {
                     }
                     // The next steps run over several items where this one gave arrays, or
                     // its filters may have kept several items or an array.
-                    sequence = sequence.or(kept_several);
+                    sequence = if otherwise {
+                        sequence.or(kept_several)
+                    } else {
+                        kept_several.or(sequence)
+                    };
                     // A step that may be anything may give an array too: the steps after it may
                     // run over several items, which a step that does not read them, the root
                     // `$$`, gives as several values (`$v.$$.id`).
@@ -1283,7 +1324,15 @@ impl<'s, 'v> Walker<'s, 'v> {
                         None => ((arrays && !whole) || cons, res.partial),
                     };
                     if gives_several {
-                        several = several.or(Some(step.span));
+                        if otherwise || (kept.is_none() && res.by_group) {
+                            several = several.or(Some(step.span));
+                        } else {
+                            several = Some(step.span);
+                            if kept_several.is_none() {
+                                sequence = sequence.and(several);
+                            }
+                            otherwise = true;
+                        }
                     } else if partial {
                         anything = anything.or(Some(step.span));
                     }
@@ -1326,6 +1375,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     }
                     result.undefined = undefined;
                     result.sequence = sequence;
+                    result.by_group = several.is_some() && !otherwise;
                     if whole {
                         // The array built for one item, or an array of those of several.
                         if sequence.is_some() {
@@ -1417,6 +1467,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                         rhs,
                         left: lhs,
                         right: &right,
+                        scope,
                     }),
                     BinaryOp::Lt
                     | BinaryOp::Le
@@ -1431,6 +1482,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                         op: *op,
                         lhs: (lhs, &left),
                         rhs: (rhs, &right),
+                        scope,
                     }),
                     _ => {}
                 }
@@ -1475,8 +1527,10 @@ impl<'s, 'v> Walker<'s, 'v> {
             NodeKind::Negate { expr } => {
                 let ty = self.walk(expr, ctx, scope);
                 (self.visit)(Event::Negate {
+                    node,
                     operand: expr,
                     ty: &ty,
+                    scope,
                 });
                 Ty::literal(JsonType::Number)
                     .or_undefined(ty.undefined)

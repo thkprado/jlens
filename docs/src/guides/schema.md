@@ -518,7 +518,12 @@ from running.
 
 The values of a group-by, `items{type: qty * 2}`, are evaluated against the items of their group:
 one item, or an array of them. An operand there may then be several values, and gets `W0215` where
-that fails or is false; `$sum(qty) * 2` does not.
+that fails or is false, even where the groups happen to have one item each. The warning says that the
+group is the cause, once for the whole operation, and writes it for each item: for
+`items{type: price * qty}`, the step `$.(price * qty)` gives the product of each item, and
+`$sum($.(price * qty))` their total. An aggregate of each side, `$sum(price) * $sum(qty)`, gets no
+warning and is another number. What reads the whole group stays outside the step, which reads one
+item at a time: the share of each item is `($all := $sum(price); $.(price / $all))`.
 
 ### Where a name is known
 
