@@ -477,7 +477,7 @@ impl Settings {
     /// Declares the variables, host functions, expected result type and context path of these
     /// settings to `service`, whatever its schema. A `$ref` to a file in a variable's schema is
     /// relative to `root`, the configuration's folder ([`load_schema_in`]). Problems (an invalid
-    /// variable schema) are returned alongside.
+    /// variable schema, a context path that is not a path) are returned alongside.
     pub fn declare(&self, service: LanguageService, root: &Path) -> Made {
         self.declare_with(service, root, Trust::Trusted)
     }
@@ -515,6 +515,10 @@ impl Settings {
             service = service.with_result_type(self.result_type.iter().copied());
         }
         if let Some(path) = &self.context_path {
+            // One that is no path declares a context of which nothing is known.
+            if let Err(e) = LanguageService::check_context_path(path) {
+                problems.push(format!("contextPath {e}"));
+            }
             service = service.with_context_path(path);
         }
         Made {
@@ -631,6 +635,29 @@ mod tests {
         assert_eq!(codes(&entries[1], "total"), ["W0201", "W0214"]);
         assert_eq!(codes(&entries[1], "price > 1"), ["W0212"]);
         assert_eq!(codes(&entries[2], "total"), [""; 0]);
+    }
+
+    /// One that is no path is a problem of the configuration, and not the document's root
+    /// (0.40 #60).
+    #[test]
+    fn a_context_path_that_is_no_path_is_a_problem() {
+        let settings = |path: &str| {
+            let schema = json!({"type": "object", "properties": {"items": {"type": "array"}}});
+            let schema = jlens_schema::Schema::from_json_schema(&schema).unwrap();
+            let entries = parse(
+                &json!({"*.jsonata": {"contextPath": path}}),
+                Path::new("/work"),
+            );
+            let service = LanguageService::new(Some(schema));
+            entries.unwrap()[0]
+                .settings
+                .declare(service, Path::new("/work"))
+        };
+        let made = settings("items..price");
+        assert_eq!(made.problems.len(), 1, "{:?}", made.problems);
+        assert!(made.problems[0].starts_with("contextPath `items..price` is not a path"));
+        assert!(made.service.diagnostics("price").is_empty());
+        assert!(settings("items[].price").problems.is_empty());
     }
 
     #[test]

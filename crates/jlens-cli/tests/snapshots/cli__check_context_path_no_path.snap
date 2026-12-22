@@ -1,0 +1,10 @@
+---
+source: crates/jlens-cli/tests/cli.rs
+expression: "jlens(&[\"check\", \"--context-path\", \"items..price\", \"a\"], None)"
+---
+exit: 2
+--- stdout
+--- stderr
+error: invalid value 'items..price' for '--context-path <PATH>': `items..price` is not a path: write the names of its fields with a `.` between them, such as `orders[].items[]`, a name that holds a `.` between backquotes, in 1000 steps at most
+
+For more information, try '--help'.

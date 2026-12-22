@@ -79,6 +79,11 @@ All notable changes are recorded here. The format follows
   predicate with its statistics, answers an audit by id, where it took `full`. The
   documentation says what a node's and a filter's `source` hold: the text at the span without
   comments, its white space collapsed, shortened to `maxSource` characters.
+- `W0216` for a filter, an index or a group-by after a call that `~>` applies, which is never
+  evaluated, in jsonata-js too (0.40 #60): `items ~> $sort()[0]` gives every item, and the hint
+  writes `(items ~> $sort())[0]`.
+- `LanguageService::check_context_path` in Rust tells a context path that is not written as one,
+  such as `items..price` (0.40 #60).
 
 ### Fixed
 
@@ -319,6 +324,30 @@ All notable changes are recorded here. The format follows
 - The language service checks the names in a filter or a group-by after a call that `~>` applies,
   `items ~> $sort()[bogus]` (0.40 #59). Neither is ever evaluated, in jsonata-js too, which the
   book now says: `([3, 1, 2] ~> $sort())[0]` filters the result.
+- The language service knows a name where its scope reaches, and there alone (0.40 #60). A name
+  bound anywhere in an expression counted as bound everywhere, so `(($sum := 1); $sum('bad', 2, 3))`
+  and `(($tmp := 1); $tmp)` got no warning, and a call of a built-in was not checked where a
+  function had a parameter of its name. A function still knows itself and what its blocks assign
+  after it, and completion offers those names inside it. A name that may have been assigned
+  again when it is read (in a branch, or before a function's body runs) has no type, where it had
+  that of the first assignment.
+- `[]`, a range (`[1..5]`), the position that `#$i` binds and the second parameter of a callback
+  have types (0.40 #60): `[] + 1`, `$uppercase([1..5])` and `items#$i[$i = 'a']` are warned about.
+- The values of a group-by are typed against one item of the group or an array of them, as they
+  are evaluated (0.40 #60): `items{'k': price = [2, 3]}` got a false `W0215`, and
+  `items{type: price * 2}`, which fails for a group of two items, now gets it.
+- The context path of a language service reads the items of an array one level down, as a step
+  does, so the context of `matrix[]` is a row (0.40 #60). One that is not written as a path was
+  taken for the document's root without a word: it is now a problem of `jlens.json`, refused by
+  `--context-path`, by Java (`U2005`) and by WebAssembly (a `TypeError`), and an unknown context in
+  Rust.
+- `jlens schema result` accepts under `--context-path` the `%` that `jlens check` accepts
+  (0.40 #60).
+- `jlens schema changes`, and `Uses::changes` in every package, compare the numbers of an `enum`
+  by value: `1` and `1.0`, or `-0.0` and `0.0`, are no change (0.40 #60).
+- The rows that a sort gives stay whole for what reads them, as those of a filter do:
+  `(rows^($[0]))[0]` was typed as the items of a row; and a filter whose test is an array of
+  numbers takes positions, which may take one value twice (`name[[0, 0]]`) (0.40 #60).
 
 ### Changed
 
@@ -503,6 +532,7 @@ All notable changes are recorded here. The format follows
 | Rust, a pattern on `jlens_core::ast::NodeKind::Variable` | `NodeKind::Variable { name }` | `NodeKind::Variable { name, .. }` |
 | Rust, `jlens_core::audit::FilterAudit` built by a struct literal | `label`, then `tested` | `check_id` between them |
 | Rust, `jlens_core::Ast` and `jlens_core::audit::EvalInfo` built by a struct literal | allowed | not outside the crate: each has a private field, where the comments of the source are |
+| A context path that is not written as a path (`contextPath`, `--context-path`), such as `items..price` | read as the document's root | refused: a problem of `jlens.json`, exit code 2, a `TypeError` in WebAssembly, `U2005` in Java |
 | Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
 | Java, a host function or a Java input read with less than 256 KiB of the thread's stack left (a thread of 128 KiB; past about 160 to 200 levels of recursion on a thread of 1 MiB) | called on a stack segment, which could end the JVM | `U1001` for the function, `U1004` for the input: use a thread with a larger stack |
 

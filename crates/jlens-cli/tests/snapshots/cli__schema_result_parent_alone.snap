@@ -1,0 +1,12 @@
+---
+source: crates/jlens-cli/tests/cli.rs
+expression: "jlens(&[\"schema\", \"result\", \"%.customer\"], None)"
+---
+exit: 1
+--- stdout
+--- stderr
+error[S0217]: The object representing the 'parent' cannot be derived from this expression
+ --> <expr>:1:1
+  |
+1 | %.customer
+  | ^^^^^^^^^^

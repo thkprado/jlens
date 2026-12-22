@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::kept;
-use crate::shape::JsonType;
+use crate::shape::{JsonType, same_value};
 use crate::uses::{Use, Uses};
 
 /// What changed in what an expression uses between two schemas, given by [`Uses::changes`].
@@ -229,10 +229,12 @@ impl EnumChange {
     }
 }
 
-/// A set of JSON values. Scalars are found by their text, so that two long enumerations are
-/// compared in linear time; arrays and objects, which an enumeration seldom has, one by one.
+/// A set of JSON values, the same as [`same_value`] tells. Numbers are found by their value and
+/// other scalars by their text, so that two long enumerations are compared in linear time;
+/// arrays and objects, which an enumeration seldom has, one by one.
 #[derive(Default)]
 struct Values<'a> {
+    numbers: HashSet<u64>,
     scalars: HashSet<String>,
     others: Vec<&'a JsonValue>,
 }
@@ -242,22 +244,33 @@ impl<'a> Values<'a> {
     fn insert(&mut self, value: &'a JsonValue) -> bool {
         match value {
             JsonValue::Array(_) | JsonValue::Object(_) => {
-                let new = !self.others.contains(&value);
+                let new = !self.contains(value);
                 if new {
                     self.others.push(value);
                 }
                 new
             }
+            JsonValue::Number(n) => self.numbers.insert(number_key(n)),
             scalar => self.scalars.insert(scalar.to_string()),
         }
     }
 
     fn contains(&self, value: &JsonValue) -> bool {
         match value {
-            JsonValue::Array(_) | JsonValue::Object(_) => self.others.contains(&value),
+            JsonValue::Array(_) | JsonValue::Object(_) => {
+                self.others.iter().any(|other| same_value(other, value))
+            }
+            JsonValue::Number(n) => self.numbers.contains(&number_key(n)),
             scalar => self.scalars.contains(&scalar.to_string()),
         }
     }
+}
+
+/// The same for two numbers of the same value, however they are written: `1` and `1.0`, `0` and
+/// `-0.0`.
+fn number_key(n: &serde_json::Number) -> u64 {
+    // Adding zero makes `-0.0` a `0.0`.
+    (n.as_f64().unwrap_or(f64::NAN) + 0.0).to_bits()
 }
 
 /// The values of `list` that `other` does not have, each once, in the order of `list`.
@@ -443,6 +456,11 @@ mod tests {
         let old = uses(order(json!({"enum": ["a", "b", 1]}), &[]), text);
         let new = uses(order(json!({"enum": [1, "b", "a", "a"]}), &[]), text);
         assert_ne!(old, new);
+        assert!(old.changes(&new).is_empty());
+        // Nor is another way to write a number, at any depth.
+        let old = json!({"enum": [1, -0.0, 3e2, [1, {"a": 2}]]});
+        let new = json!({"enum": [[1.0, {"a": 2.0}], 0, 1.0, 300]});
+        let [old, new] = [old, new].map(|s| uses(order(s, &[]), text));
         assert!(old.changes(&new).is_empty());
         assert_eq!(serde_json::to_value(old.changes(&new)).unwrap(), json!({}));
     }

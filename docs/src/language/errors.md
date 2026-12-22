@@ -189,3 +189,4 @@ jlens-specific. Warnings are reported as diagnostics by `jlens check` and `parse
 | `W0213` | `The result may be {{{type}}}, not {{{expected}}}` |
 | `W0214` | `The result may be undefined, not {{{expected}}}, because of {{{token}}}` |
 | `W0215` | `The {{{side}}} of {{{token}}} {{{reason}}}; {{{hint}}}` |
+| `W0216` | `{{{token}}} is never evaluated: ~> calls the function before it, and gives what that returns; {{{hint}}}` |

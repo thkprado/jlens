@@ -457,15 +457,17 @@ Completion works on incomplete expressions too, such as `$count(items[` or
 - `W0202` warnings for calls of unknown functions, with the same kind of suggestion, and `W0203`
   warnings for calls with too few or too many arguments for the function's signature. These need
   no schema. A function is known when it is built in, declared with
-  `LanguageService::with_function` (or in `jlens.json`), or bound anywhere in the expression; a
-  variable declared with `with_variable` may hold a function, so its calls are not checked;
+  `LanguageService::with_function` (or in `jlens.json`), or bound by the expression
+  [where the call is](#where-a-name-is-known); a variable declared with `with_variable` may hold
+  a function, so its calls are not checked;
 - `W0205` warnings for arguments whose type the function's signature cannot accept, such as
   `$sum(items.name)` when `name` is a string. Only types that are known count: literals, the
   results of operators, and fields of the schema. A field that is absent passes any signature;
   the warning means that the call fails whenever the field is present;
 - `W0204` warnings for variables that are not declared, with a suggestion, when at least one
   variable is declared with `with_variable` (or in `jlens.json`): the declarations are then
-  taken to be complete. Names bound in the expression, and functions, are known;
+  taken to be complete. Names the expression binds, [where they are known](#where-a-name-is-known),
+  and functions are not warned about;
 - `W0206` warnings for a literal compared with a field, by `=`, `!=` or `in`, that is not one of
   the field's declared values, such as `items[type = "aparel"]`: the comparison is always false.
   A string gets the nearest value as a suggestion (`did you mean "apparel"?`). Only an `enum` or
@@ -504,12 +506,32 @@ Completion works on incomplete expressions too, such as `$count(items[` or
   that form starts with `$exists` of each side that may be undefined: `items.qty != 2` gives
   `$exists(items.qty) and $not(2 in items.qty)`. The rewrite gives the same answer wherever the
   operand is one value or undefined, and changes it only where it is several values;
+- `W0216` for a filter, an index or a group-by written after a call that `~>` applies, which is
+  never evaluated, in jsonata-js either: `items ~> $sort()[0]` gives every item. The hint writes
+  it as it was meant, `(items ~> $sort())[0]`;
 - with the type the result must have declared, `W0212`, `W0213` and `W0214` for a result that
   never has it, may have another, or may be undefined ([below](#the-type-of-the-result)).
 
 The typing does not read the guards of an expression: in `$type(x) = 'number' and x > 10`, with
 `x` a string in the schema, `x > 10` is warned about, though the left side, always false, keeps it
 from running.
+
+The values of a group-by, `items{type: qty * 2}`, are evaluated against the items of their group:
+one item, or an array of them. An operand there may then be several values, and gets `W0215` where
+that fails or is false; `$sum(qty) * 2` does not.
+
+### Where a name is known
+
+A name is known from where the expression binds it to the end of the block, `( … )`, or of the
+function it is bound in, as the evaluation finds it. `(($tmp := 1); $tmp)` gets `W0204` where
+variables are declared, and `(($sum := 1); $sum(code))` calls the built-in `$sum` and has its
+arguments checked. The message tells a name that is bound elsewhere in the expression. The parameters of a function are
+known in its body, and `@$v` and `#$i` in the rest of their path.
+
+An assignment inside a filter, a step, an array or a branch belongs to the block around it, so
+`(items[$last := price]; $last)` is not warned about, though `$last` has no value when there is no
+item. The body of a function runs when it is called, so it also knows the names its blocks
+assign after it: a function may call itself, or one defined later in the block.
 
 ### An expression that is the body of a step
 
@@ -526,11 +548,19 @@ let diagnostics = service.diagnostics("price > 10 and %.customer.vip");
 `%` is then the value the last step of the path was evaluated against, the order, where alone
 it fails with `S0217`; `%.%` is the one before, for a path of two steps such as
 `orders[].items[]`. `$$` stays the document. The path is written as for `Schema::shape_at`;
-`items` and `items[]` are the same context, as a step reads the items of an array. A path the
-schema does not have gives an unknown context, where no field is warned about. In an editor and
-in `jlens check`, the [`contextPath`](editors.md#configuration-jlensjson) of `jlens.json` declares
-it, or `jlens check --context-path 'items[]'`; in the [WebAssembly](wasm.md#the-type-of-the-result-and-the-context)
+`items` and `items[]` are the same context, as a step reads the items of an array. It reads them
+one level down, as a step does: the context of `matrix[]` is a row, and that of `matrix[][]` a
+value of one. A path the schema does not have gives an unknown context, where no field is warned
+about. In an editor and in `jlens check`, the [`contextPath`](editors.md#configuration-jlensjson)
+of `jlens.json` declares it, or `jlens check --context-path 'items[]'`; in the
+[WebAssembly](wasm.md#the-type-of-the-result-and-the-context)
 and [Java](java.md#the-type-of-the-result-and-the-context) packages, the service's options.
+
+What is not written as a path, such as `items..price`, is a mistake of the configuration, and each
+package refuses it: `jlens.json` as a problem the editor and `jlens check` show, `--context-path`
+as an invalid argument, WebAssembly with a `TypeError` and Java with a `JlensException`, `U2005`.
+In Rust, `LanguageService::check_context_path` tells it, and `with_context_path` gives such a path
+an unknown context.
 
 Missing fields are reported only where the context is fully known. Nothing is reported after a
 user-defined function, an object constructor or `$lookup`, so the warnings do not produce false

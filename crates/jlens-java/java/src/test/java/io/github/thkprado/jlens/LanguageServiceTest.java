@@ -133,6 +133,11 @@ class LanguageServiceTest {
                 () -> LanguageService.builder().resultType("boolean", "text"));
         assertThrows(NullPointerException.class,
                 () -> LanguageService.builder().resultType((String) null));
+        // Not written as a path: refused, not taken for the document.
+        JlensException refused = assertThrows(JlensException.class,
+                () -> LanguageService.builder().contextPath("items..price").build());
+        assertEquals("U2005", refused.code());
+        assertTrue(refused.getMessage().contains("items..price"), refused.getMessage());
     }
 
     @Test

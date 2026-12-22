@@ -160,15 +160,17 @@ proptest! {
         }
     }
 
-    /// An expression typed as the body of `items` is told what it is told inside
-    /// `items.( … )`, at the offsets of its own text, and completion never panics.
+    /// An expression typed as the body of `items`, or of an array of arrays, is told what it is
+    /// told inside `items.( … )`, at the offsets of its own text, and completion never panics.
     #[test]
     fn a_body_is_checked_as_inside_its_step(text in text()) {
         let schema = Schema::infer(&[json!({
             "customer": {"login": "1", "name": "X"},
-            "items": [{"type": "a", "unitPrice": 1.5, "tags": ["x"]}]
+            "items": [{"type": "a", "unitPrice": 1.5, "tags": ["x"]}],
+            "lines": [[{"type": "a", "unitPrice": 1.5}, {"type": "b"}]]
         })]);
-        let body = LanguageService::new(Some(schema.clone())).with_context_path("items[]");
+        let step = if text.len() % 2 == 0 { "items" } else { "lines" };
+        let body = LanguageService::new(Some(schema.clone())).with_context_path(&format!("{step}[]"));
         let found: Vec<_> = body
             .diagnostics(&text)
             .into_iter()
@@ -178,7 +180,7 @@ proptest! {
             prop_assert!(start <= end && *end <= text.len());
         }
         let alone = jlens_core::parse_recover_as_body(&text, 1);
-        let wrapped = format!("items.({text})");
+        let wrapped = format!("{step}.({text})");
         if !alone.has_errors() && !jlens_core::parse_recover(&wrapped).has_errors() {
             let expected: Vec<_> = LanguageService::new(Some(schema))
                 .diagnostics(&wrapped)

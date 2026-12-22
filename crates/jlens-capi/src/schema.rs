@@ -186,10 +186,10 @@ impl Drop for Declarations {
 /// optionally, `signature`, `params` and `summary`; `resultType`, the types the result of the
 /// expressions is expected to have, one type's name or an array of them
 /// (`LanguageService::with_result_type`); and `contextPath`, the path whose items they are
-/// evaluated against (`items[]`, `LanguageService::with_context_path`). Names are taken with
-/// or without `$`. Text that is not JSON fails with `U2001`, declarations not in this form
-/// with `U2005` and the token `service`, and a variable's handle that names no live schema
-/// with `U2002`.
+/// evaluated against (`items[]`, `LanguageService::with_context_path`), refused where it is not
+/// written as a path. Names are taken with or without `$`. Text that is not JSON fails with
+/// `U2001`, declarations not in this form with `U2005` and the token `service`, and a variable's
+/// handle that names no live schema with `U2002`.
 pub fn service_new(schema: u64, declarations: u64) -> u64 {
     reply(service_text(schema, declarations))
 }
@@ -257,6 +257,8 @@ fn service_text(schema: u64, declarations: u64) -> Result<Vec<u8>, Vec<u8>> {
         }
     }
     if let Some(path) = &declarations.context_path {
+        LanguageService::check_context_path(path)
+            .map_err(|e| invalid("service", format!("contextPath {e}")))?;
         service = service.with_context_path(path);
     }
     handle_reply(SERVICES.insert(service))

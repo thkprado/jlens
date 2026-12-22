@@ -65,6 +65,7 @@ expressions must give:
   as a rule on each line of an order runs inside `items.( … )`: they are completed and checked
   with an item as their context, and `%` is the order
   ([An expression that is the body of a step](schema.md#an-expression-that-is-the-body-of-a-step)).
+  One that is not written as a path is reported as a problem of the configuration.
 
 All settings are optional. When `jlens.json` or a JSON file changes, the server reloads the
 configuration and the schemas, and checks the open files again. It relies on the editor's file

@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use crate::shape::{
-    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, summary, summary_of,
+    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, same_value, summary,
+    summary_of,
 };
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins, declared_result};
 
@@ -241,7 +242,7 @@ fn accepts(expected: &[JsonType], t: JsonType) -> bool {
 
 /// The JSON types a value of `ty` may have, when it is defined, `None` when they are not known.
 fn result_types(ty: &Ty<'_>) -> Option<Vec<JsonType>> {
-    if ty.partial || ty.may_be_function() || ty.shapes.is_empty() {
+    if ty.partial || ty.may_be_function() || ty.never_there() {
         return None;
     }
     let mut out: Vec<JsonType> = Vec::new();
@@ -448,15 +449,16 @@ impl FunctionView {
     }
 }
 
-/// A call found by the walk, checked once every binding is known.
-struct CallSite {
+/// A name found by the walk that nothing declares or binds where it is, checked once every
+/// binding of the expression is known.
+struct Unknown {
     /// The span of the `$name`.
     span: Span,
     name: String,
-    /// The number of arguments, the value applied with `~>` included.
-    count: usize,
-    /// The span and the types of each argument; `None` for a partial application.
-    args: Option<Vec<(Span, Option<Symbols>)>>,
+    /// `W0202` for a call, `W0204` for a variable.
+    code: &'static str,
+    /// `; did you mean ...?`, or nothing.
+    hint: String,
 }
 
 /// Completion, diagnostics, hover and signature help for expressions over a schema.
@@ -479,11 +481,26 @@ pub struct LanguageService {
     pub(crate) functions: Vec<FunctionDecl>,
     /// The types the result of an expression is expected to have.
     pub(crate) result: Option<Vec<JsonType>>,
-    /// The steps whose body an expression is (`None` for `[]` at the root): empty for the
-    /// document.
-    pub(crate) context: Vec<Option<String>>,
+    /// What an expression is evaluated against: the document, or an item of a path.
+    context: Context,
     /// The verdicts on the regular expressions of the last text checked.
     regexes: RegexVerdicts,
+}
+
+/// What an expression is evaluated against, as [`LanguageService::with_context_path`] declares it.
+#[derive(Debug, Clone)]
+pub(crate) enum Context {
+    /// The steps of a path whose body the expression is, each a field's name (`None` for `[]` at
+    /// the root) and the number of its `[]`: none for the document.
+    Path(Vec<(Option<String>, usize)>),
+    /// A path that is not written as one: nothing is known of the context, nor of its parents.
+    Unknown,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Context::Path(Vec::new())
+    }
 }
 
 /// The verdicts of [`jlens_core::check_regex`] on the regular expression literals of the last
@@ -1033,15 +1050,6 @@ fn shape_path(schema: &Schema, target: &Shape) -> Option<String> {
     None
 }
 
-/// Whether two JSON values are equal as JSONata compares them: numbers by value, so that `2`
-/// and `2.0` are the same.
-fn same_value(a: &JsonValue, b: &JsonValue) -> bool {
-    match (a, b) {
-        (JsonValue::Number(x), JsonValue::Number(y)) => x.as_f64() == y.as_f64(),
-        _ => a == b,
-    }
-}
-
 /// The values a type is declared to take: every shape it may have declares an enumeration
 /// (directly, or through the items of its arrays), none of them inferred from samples. `None`
 /// when any value is possible, or when an enumeration holds an array or an object, which a
@@ -1084,6 +1092,108 @@ fn declared_values<'s>(ty: &Ty<'s>) -> Option<Vec<&'s JsonValue>> {
         collect(*shape, &mut out, 0)?;
     }
     Some(out)
+}
+
+impl Unknown {
+    fn new(span: Span, name: &str, code: &'static str, hint: String) -> Self {
+        Unknown {
+            span,
+            name: name.to_owned(),
+            code,
+            hint,
+        }
+    }
+
+    /// `W0202` or `W0204`. A name that the expression binds elsewhere, one of `assigned`, is out
+    /// of its scope, or used before it is assigned: no other name is meant.
+    fn diagnostic(&self, assigned: &HashSet<String>) -> Diagnostic {
+        let hint = if assigned.contains(&self.name) {
+            "; it is bound elsewhere in the expression, out of scope here"
+        } else {
+            &self.hint
+        };
+        Diagnostic::new(
+            Severity::Warning,
+            self.code,
+            self.span,
+            &[("token", &self.name), ("hint", hint)],
+        )
+    }
+}
+
+/// `W0203` for a call, named by `node`, with a number of arguments that the signature of
+/// `function` rejects, and `W0205` for an argument whose known types it rejects. `count` is the
+/// number of arguments, and `types` the span and type of each, `None` for a partial application.
+fn call_diagnostics(
+    node: &Node,
+    function: &FunctionView,
+    count: usize,
+    types: Option<&[(Span, Ty<'_>)]>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some((min, max)) = arity(&function.signature) else {
+        return;
+    };
+    if count < min || max.is_some_and(|max| count > max) {
+        let arguments = |n: usize| match n {
+            1 => "1 argument".to_owned(),
+            n => format!("{n} arguments"),
+        };
+        let expected = match max {
+            Some(max) if max == min => arguments(max),
+            Some(max) if min == 0 => format!("at most {}", arguments(max)),
+            Some(max) => format!("{min} to {max} arguments"),
+            None => format!("at least {}", arguments(min)),
+        };
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            "W0203",
+            node.span,
+            &[
+                ("token", &function.name),
+                ("expected", &expected),
+                ("count", &count.to_string()),
+            ],
+        ));
+        return;
+    }
+    let args: Option<Vec<(Span, Option<Symbols>)>> =
+        types.map(|t| t.iter().map(|(s, ty)| (*s, ty.symbols())).collect());
+    if let (Some(args), Ok(signature)) = (args, Signature::parse(&function.signature))
+        && let Some(index) = mismatch(&signature, &args)
+        && let (arg_span, Some(symbols)) = &args[index]
+    {
+        out.push(Diagnostic::new(
+            Severity::Warning,
+            "W0205",
+            *arg_span,
+            &[
+                ("index", &(index + 1).to_string()),
+                ("token", &function.name),
+                ("type", &describe(symbols)),
+                ("signature", &function.signature),
+            ],
+        ));
+    }
+}
+
+/// `W0216` for the filters and the group-by, at `clauses`, written after the call that the
+/// application `node` makes with `~>`, which are never evaluated.
+fn unreached_diagnostic(text: &str, node: &Node, clauses: Span) -> Diagnostic {
+    let source = |span: Span| text.get(span.start..span.end).unwrap_or_default();
+    let applied = source(Span::new(node.span.start, clauses.start)).trim_end();
+    let written = source(clauses);
+    let hint = if applied.len() + written.len() <= 80 && !applied.contains(['\n', '\r']) {
+        format!("write `({applied}){}`", quoted(text, clauses))
+    } else {
+        "put the application between parentheses before it".to_owned()
+    };
+    Diagnostic::new(
+        Severity::Warning,
+        "W0216",
+        clauses,
+        &[("token", &quoted(text, clauses)), ("hint", &hint)],
+    )
 }
 
 /// `W0206` for each literal on the right of `op` that `values` does not hold: the right-hand
@@ -1205,7 +1315,7 @@ fn operand_diagnostics(
 /// the operand's last step. `None` where it is one value, never there (a field that no item
 /// has), or its type is not known.
 fn several_values(node: &Node, ty: &Ty<'_>) -> Option<Span> {
-    if ty.shapes.is_empty() {
+    if ty.never_there() || (ty.partial && ty.shapes.is_empty()) {
         return None;
     }
     if ty.sequence.is_some() {
@@ -1473,7 +1583,7 @@ impl LanguageService {
             variables: Vec::new(),
             functions: Vec::new(),
             result: None,
-            context: Vec::new(),
+            context: Context::default(),
             regexes: RegexVerdicts::default(),
         }
     }
@@ -1485,9 +1595,12 @@ impl LanguageService {
     /// gives the text as it is, and the offsets are those of the text.
     ///
     /// `path` is written as for [`Schema::shape_at`]: `orders[].items[]`, or `orders.items`, as a
-    /// step reads the items of an array. A path the schema does not have gives an unknown
-    /// context, where no field is warned about. [`LanguageService::uses`] is not changed: it
-    /// reads what an evaluation reads, of the expression the application compiles.
+    /// step reads the items of an array: one level of them, so that the context of `rows`, an
+    /// array of arrays, is a row, as in `rows.(body)`, and that of `rows[][]` an item of it. A
+    /// path the schema does not have gives an unknown context, where no field is warned about,
+    /// and so does one that is not written as a path, which
+    /// [`LanguageService::check_context_path`] tells. [`LanguageService::uses`] is not changed:
+    /// it reads what an evaluation reads, of the expression the application compiles.
     ///
     /// ```
     /// use jlens_schema::{LanguageService, Schema};
@@ -1502,12 +1615,33 @@ impl LanguageService {
     /// assert_eq!(labels, ["customer", "items"]);
     /// ```
     pub fn with_context_path(mut self, path: &str) -> Self {
-        self.context = crate::shape::parse_path(path)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
+        self.context = match crate::shape::parse_path(path) {
+            Some(steps) => Context::Path(steps),
+            None => Context::Unknown,
+        };
         self
+    }
+
+    /// Whether `path` is written as [`LanguageService::with_context_path`] reads one, and what
+    /// is wrong otherwise: an application that takes the path from its configuration reports it,
+    /// where the service would only know nothing of the context.
+    ///
+    /// ```
+    /// use jlens_schema::LanguageService;
+    ///
+    /// assert!(LanguageService::check_context_path("orders[].items[]").is_ok());
+    /// assert!(LanguageService::check_context_path("orders..items").is_err());
+    /// ```
+    pub fn check_context_path(path: &str) -> Result<(), String> {
+        match crate::shape::parse_path(path) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "`{path}` is not a path: write the names of its fields with a `.` between them, \
+                 such as `orders[].items[]`, a name that holds a `.` between backquotes, in {} \
+                 steps at most",
+                crate::shape::MAX_PATH_STEPS
+            )),
+        }
     }
 
     /// Declares the types the result of an expression is expected to have, as the conditions
@@ -1605,6 +1739,11 @@ impl LanguageService {
         }
     }
 
+    /// Whether `name` is a declared variable, the context or the document.
+    fn is_variable(&self, name: &str) -> bool {
+        name.is_empty() || name == "$" || self.variables.iter().any(|(v, _)| v == name)
+    }
+
     /// Whether `name` is a declared or built-in function.
     fn is_function(&self, name: &str) -> bool {
         self.functions.iter().any(|f| f.name == name) || built_ins().iter().any(|b| b.name == name)
@@ -1619,22 +1758,35 @@ impl LanguageService {
 
     /// Parses `text`, as the body of the context's steps.
     fn parse(&self, text: &str) -> Ast {
-        parse_recover_as_body(text, self.context.iter().flatten().count())
+        let steps = match &self.context {
+            Context::Path(steps) => steps.iter().filter(|(name, _)| name.is_some()).count(),
+            // Any parent an expression refers to may be there.
+            Context::Unknown => crate::shape::MAX_PATH_STEPS,
+        };
+        parse_recover_as_body(text, steps)
     }
 
     /// The type of the context an expression is evaluated against, and those of the values the
     /// context's steps were evaluated against, the document first: what `%` refers to.
     fn context_tys(&self) -> (Ty<'_>, Vec<Ty<'_>>) {
+        let Context::Path(steps) = &self.context else {
+            return (Ty::data(), Vec::new());
+        };
         let mut cur = self.root_ty();
-        let mut parents = Vec::new();
-        for step in &self.context {
-            match step {
-                Some(name) => {
-                    // `%` is the item the step is evaluated against, as in a path.
-                    parents.push(cur.elements());
-                    cur = cur.field(name, Span::default()).elements();
-                }
-                None => cur = cur.elements(),
+        let mut parents: Vec<Ty<'_>> = Vec::new();
+        for (name, arrays) in steps {
+            if let Some(name) = name {
+                // `%` is the item the step is evaluated against, as in a path.
+                parents.push(match parents.is_empty() {
+                    true => cur.elements(),
+                    false => cur.clone(),
+                });
+                cur = cur.field(name, Span::default());
+            }
+            // A step gives the items of an array, one level down, and each `[]` after the first
+            // those of an item.
+            for _ in 0..(*arrays).max(1) {
+                cur = cur.items();
             }
             if cur.shapes.is_empty() {
                 // A path the schema does not have.
@@ -1671,14 +1823,9 @@ impl LanguageService {
             .filter(|f| !self.variables.iter().any(|(n, _)| *n == f.name))
             .map(|f| (f.name.clone(), declared_result(f.signature.as_deref())))
             .collect();
-        let mut walker = Walker {
-            root: self.root_ty(),
-            externals: &externals,
-            functions: &functions,
-            visit,
-        };
+        let mut walker = Walker::new(self.root_ty(), &externals, &functions, visit);
         let (mut ctx, parents) = self.context_tys();
-        ctx.document = self.context.is_empty();
+        ctx.document = matches!(&self.context, Context::Path(steps) if steps.is_empty());
         // A parent operator that refers past the expression reads a value of the context's path.
         let mut scope: Vec<(String, Ty<'s>)> = ast
             .slots
@@ -1689,7 +1836,7 @@ impl LanguageService {
                 (slot.label.clone(), parent)
             })
             .collect();
-        walker.walk(&ast.root, &ctx, &mut scope)
+        walker.run(&ast.root, &ctx, &mut scope)
     }
 
     /// Suggestions for the word at `offset`.
@@ -2060,11 +2207,10 @@ impl LanguageService {
     pub fn diagnostics(&self, text: &str) -> Vec<Diagnostic> {
         let ast = self.parse(text);
         let mut out = ast.diagnostics.clone();
-        // Calls and variables are checked after the walk: a name bound later can be used by a
-        // function defined earlier, or by itself.
-        let mut calls: Vec<CallSite> = Vec::new();
-        let mut variables: Vec<(Span, String)> = Vec::new();
-        let mut bound: Vec<String> = Vec::new();
+        // The names nothing binds where they are, and those bound somewhere in the expression,
+        // which tell a name that is not known from one used outside its scope.
+        let mut unknown: Vec<Unknown> = Vec::new();
+        let mut assigned: HashSet<String> = HashSet::new();
         let mut visit = |event: Event<'_, '_>| match event {
             Event::Field {
                 node, name, ctx, ..
@@ -2083,14 +2229,43 @@ impl LanguageService {
                 name,
                 args,
                 types,
-            } => calls.push(CallSite {
-                span: node.span,
-                name: name.to_owned(),
-                count: args,
-                args: types.map(|t| t.iter().map(|(s, ty)| (*s, ty.symbols())).collect()),
-            }),
-            Event::Variable { node, name, .. } => variables.push((node.span, name.to_owned())),
-            Event::Bind { name } => bound.push(name.to_owned()),
+                bound,
+            } if !bound && !self.is_variable(name) => match self.function(name) {
+                Some(function) => call_diagnostics(node, &function, args, types, &mut out),
+                None => {
+                    let functions = self.functions();
+                    let known: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+                    let hint = did_you_mean(name, &known, "$");
+                    // The walk reported the name as a variable before the arguments.
+                    if let Some(i) = unknown.iter().rposition(|u| u.span == node.span) {
+                        unknown.remove(i);
+                    }
+                    unknown.push(Unknown::new(node.span, name, "W0202", hint));
+                }
+            },
+            // The declarations are taken to be complete where there are some.
+            Event::Variable {
+                node, name, scope, ..
+            } if !self.variables.is_empty()
+                && !self.is_variable(name)
+                && !self.is_function(name)
+                && !scope.iter().any(|(n, _)| n == name) =>
+            {
+                let declared = self.variables.iter().map(|(n, _)| n.as_str());
+                // The items `%` refers to are bound under labels no variable can have (`!0`).
+                let bound = scope.iter().map(|(n, _)| n.as_str());
+                let known: Vec<&str> = declared
+                    .chain(bound.filter(|n| !n.starts_with('!')))
+                    .collect();
+                let hint = did_you_mean(name, &known, "$");
+                unknown.push(Unknown::new(node.span, name, "W0204", hint));
+            }
+            Event::Bind { name } => {
+                assigned.insert(name.to_owned());
+            }
+            Event::Unreached { node, clauses } => {
+                out.push(unreached_diagnostic(text, node, clauses))
+            }
             Event::Compare {
                 op,
                 lhs,
@@ -2133,7 +2308,7 @@ impl LanguageService {
                     ));
                 }
             }
-            Event::Field { .. } => {}
+            Event::Field { .. } | Event::Call { .. } | Event::Variable { .. } => {}
         };
         let result = self.walk(&ast, &mut visit);
         if let Some(expected) = &self.result
@@ -2144,122 +2319,10 @@ impl LanguageService {
         {
             result_diagnostics(text, &ast.root, &result, expected, &mut out);
         }
-        out.extend(self.call_diagnostics(&calls, &bound));
-        out.extend(self.variable_diagnostics(&variables, &calls, &bound));
+        out.extend(unknown.into_iter().map(|u| u.diagnostic(&assigned)));
         out.extend(self.regexes.diagnostics(&ast));
         out.sort_by_key(|d| d.span.start);
         out
-    }
-
-    /// `W0202` for calls of functions that are neither built in, declared, nor bound in the
-    /// expression, `W0203` for calls with a number of arguments their signature rejects, and
-    /// `W0205` for arguments whose known types their signature rejects.
-    fn call_diagnostics(&self, calls: &[CallSite], bound: &[String]) -> Vec<Diagnostic> {
-        let mut out = Vec::new();
-        for CallSite {
-            span,
-            name,
-            count,
-            args,
-        } in calls
-        {
-            if name.is_empty()
-                || name == "$"
-                || bound.contains(name)
-                || self.variables.iter().any(|(v, _)| v == name)
-            {
-                continue;
-            }
-            let Some(function) = self.function(name) else {
-                let functions = self.functions();
-                let known: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
-                out.push(Diagnostic::new(
-                    Severity::Warning,
-                    "W0202",
-                    *span,
-                    &[("token", name), ("hint", &did_you_mean(name, &known, "$"))],
-                ));
-                continue;
-            };
-            let Some((min, max)) = arity(&function.signature) else {
-                continue;
-            };
-            if *count < min || max.is_some_and(|max| *count > max) {
-                let arguments = |n: usize| match n {
-                    1 => "1 argument".to_owned(),
-                    n => format!("{n} arguments"),
-                };
-                let expected = match max {
-                    Some(max) if max == min => arguments(max),
-                    Some(max) if min == 0 => format!("at most {}", arguments(max)),
-                    Some(max) => format!("{min} to {max} arguments"),
-                    None => format!("at least {}", arguments(min)),
-                };
-                out.push(Diagnostic::new(
-                    Severity::Warning,
-                    "W0203",
-                    *span,
-                    &[
-                        ("token", name),
-                        ("expected", &expected),
-                        ("count", &count.to_string()),
-                    ],
-                ));
-                continue;
-            }
-            if let (Some(args), Ok(signature)) = (args, Signature::parse(&function.signature))
-                && let Some(index) = mismatch(&signature, args)
-                && let (arg_span, Some(symbols)) = &args[index]
-            {
-                out.push(Diagnostic::new(
-                    Severity::Warning,
-                    "W0205",
-                    *arg_span,
-                    &[
-                        ("index", &(index + 1).to_string()),
-                        ("token", name),
-                        ("type", &describe(symbols)),
-                        ("signature", &function.signature),
-                    ],
-                ));
-            }
-        }
-        out
-    }
-
-    /// `W0204` for references to variables that are neither declared, bound in the expression,
-    /// nor functions. Only when variables are declared: the declarations are then taken to be
-    /// complete.
-    fn variable_diagnostics(
-        &self,
-        references: &[(Span, String)],
-        calls: &[CallSite],
-        bound: &[String],
-    ) -> Vec<Diagnostic> {
-        if self.variables.is_empty() {
-            return Vec::new();
-        }
-        let mut known: Vec<&str> = self.variables.iter().map(|(n, _)| n.as_str()).collect();
-        known.extend(bound.iter().map(String::as_str));
-        references
-            .iter()
-            .filter(|(span, name)| {
-                !name.is_empty()
-                    && name != "$"
-                    && !known.contains(&name.as_str())
-                    && !self.is_function(name)
-                    // A call of an unknown name already has `W0202`.
-                    && calls.iter().all(|c| c.span != *span)
-            })
-            .map(|(span, name)| {
-                Diagnostic::new(
-                    Severity::Warning,
-                    "W0204",
-                    *span,
-                    &[("token", name), ("hint", &did_you_mean(name, &known, "$"))],
-                )
-            })
-            .collect()
     }
 
     /// Information about the field, variable or function at `offset`.
@@ -2342,6 +2405,7 @@ impl LanguageService {
             }
             Event::Call { .. }
             | Event::Bind { .. }
+            | Event::Unreached { .. }
             | Event::Compare { .. }
             | Event::Operands { .. }
             | Event::Negate { .. } => {}
@@ -2455,7 +2519,7 @@ impl Piece<'_> {
         };
         // The values hold the items a sequence may give alone ([`Ty::symbols`]); an array is
         // passed whole, never one of its items. A value that is not an array is the one item of
-        // the array a parameter wraps it in.
+        // the array a parameter wraps it in. An array of no items has items of every type.
         let mut items = arg
             .items
             .chars()
@@ -2463,7 +2527,7 @@ impl Piece<'_> {
         arg.values.chars().any(|c| self.set.contains(c))
             && self
                 .items
-                .is_none_or(|want| arg.open || items.any(|c| c == want))
+                .is_none_or(|want| arg.open || arg.empty_array() || items.any(|c| c == want))
     }
 }
 
@@ -2533,6 +2597,7 @@ fn describe(symbols: &Symbols) -> String {
             'b' => "a boolean".to_owned(),
             'l' => "null".to_owned(),
             'o' => "an object".to_owned(),
+            _ if symbols.empty_array() => "an empty array".to_owned(),
             _ if symbols.items.is_empty() => "an array".to_owned(),
             _ => {
                 let items: Vec<&str> = symbols.items.chars().map(plural).collect();

@@ -86,9 +86,10 @@ public final class LanguageService implements AutoCloseable {
      * given the wrong number or types of arguments ({@code W0203}, {@code W0205}), a variable
      * that is not declared ({@code W0204}), a value compared with an enumeration that does not
      * list it ({@code W0206}), operands the operator cannot take ({@code W0207} to {@code
-     * W0211}, {@code W0215}) and, with a result type declared, a result that never has it
-     * ({@code W0212}), may have another ({@code W0213}) or may be undefined ({@code W0214}). A
-     * text with a syntax error is not a failure: its errors are diagnostics.
+     * W0211}, {@code W0215}), a filter that is never evaluated ({@code W0216}) and, with a
+     * result type declared, a result that never has it ({@code W0212}), may have another
+     * ({@code W0213}) or may be undefined ({@code W0214}). A text with a syntax error is not a
+     * failure: its errors are diagnostics.
      *
      * @param text the expression's text
      * @return the diagnostics, which cannot be changed; empty when nothing was found
@@ -395,7 +396,8 @@ public final class LanguageService implements AutoCloseable {
          * Declares the path whose items the expressions are evaluated against, as the body of a
          * step over it: {@code items[]}, or {@code orders[].items[]}, as {@link Use} paths are
          * written. The item is then their context, and {@code %} its parent. A path the schema
-         * does not have gives an unknown context, where no field is warned about.
+         * does not have gives an unknown context, where no field is warned about; {@link #build()}
+         * refuses one that is not written as a path.
          *
          * @param path the path, {@code null} for the document
          * @return this builder
@@ -413,6 +415,7 @@ public final class LanguageService implements AutoCloseable {
          * Builds the service, which copies what it needs of its schemas.
          *
          * @return the service
+         * @throws JlensException {@code U2005} when the context path is not written as a path
          * @throws IllegalStateException when a schema was closed
          */
         public LanguageService build() {

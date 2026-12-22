@@ -748,7 +748,8 @@ items they are evaluated against, as the body of `items.( … )` (the
   not a JSON type throws an `IllegalArgumentException`.
 - **`contextPath(path)`** takes the path as `Use` paths are written, `items[]` or
   `orders[].items[]`: the item is the context of the expressions, and `%` its parent. A path
-  the schema does not have gives an unknown context, where no field is warned about.
+  the schema does not have gives an unknown context, where no field is warned about; one that is
+  not written as a path (`items..price`) makes `build()` throw a `JlensException`, `U2005`.
 - **`resultType(text)`** returns a `ResultType` record: `types()`, the types the result may
   have (`null` where they are not known, as without a schema or with a syntax error);
   `undefined()` and `sequence()`, the spans, in UTF-16 offsets, of the operands that may make

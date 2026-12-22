@@ -148,8 +148,8 @@ fn the_matcher_reads_a_line_past_nine() {
 
 #[test]
 fn the_matcher_reads_a_warning_that_quotes_several_lines() {
-    // W0206, W0210, W0214 and W0215 quote the expression's source, which may span lines: the
-    // message quotes its first line, so that the header keeps to one line.
+    // W0206, W0210, W0214, W0215 and W0216 quote the expression's source, which may span lines:
+    // the message quotes its first line, so that the header keeps to one line.
     let schema = "fixtures/cli/order.schema.json";
     let cases = [
         (
@@ -173,6 +173,14 @@ fn the_matcher_reads_a_warning_that_quotes_several_lines() {
             "W0210",
             "The value 'ten… never equals a number",
             (1, 19),
+        ),
+        (
+            "items\n~> $count()[\n0]",
+            None,
+            "W0216",
+            "[… is never evaluated: ~> calls the function before it, and gives what that returns; \
+             put the application between parentheses before it",
+            (2, 12),
         ),
         (
             "(\n  items[\n    type = 'toy'\n  ][0].code\n)",

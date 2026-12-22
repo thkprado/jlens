@@ -1075,6 +1075,27 @@ fn result_type_and_context_path() {
         "schema_result_invalid_regex",
         &["schema", "result", "$match(a, /a{2,1}/)"]
     );
+    // `%` is known in the body of a context path, as for `jlens check`; alone, it is not.
+    workspace(
+        "schema_result_parent",
+        &[
+            "schema",
+            "result",
+            "--schema",
+            "order.schema.json",
+            "--context-path",
+            "items[]",
+            "%.customer",
+        ],
+    );
+    snapshot!(
+        "schema_result_parent_alone",
+        &["schema", "result", "%.customer"]
+    );
+    snapshot!(
+        "check_context_path_no_path",
+        &["check", "--context-path", "items..price", "a"]
+    );
     snapshot!(
         "check_result_unknown_type",
         &["check", "--result-type", "bool", "a"]

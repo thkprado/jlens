@@ -1336,15 +1336,54 @@ where
     }
 }
 
-/// Parses `a.b[].c` into `[(Some("a"), 0), (Some("b"), 1), (Some("c"), 0)]`; `None` for a
-/// backquote that does not open or close a name, or a dot with no name before it
-/// (`..a`, `a..b`, `a.`).
 /// The most steps a path takes, its fields and its `[]` together: as many as a value nests
 /// (1,000 levels). Each step of a path [`Schema::apply_overrides`] creates is a shape inside the
 /// one before, so a longer path, such as `"a.".repeat(6000)`, would build a chain of shapes
 /// deeper than any value, which the stack could not walk.
 pub(crate) const MAX_PATH_STEPS: usize = 1_000;
 
+/// Whether two JSON values are equal as JSONata and JSON Schema compare them: numbers by value,
+/// at any depth, so that `2` and `2.0` are the same, and `0` and `-0.0`. It keeps a stack of its
+/// own, as a literal may nest as deep as the parser allows.
+pub(crate) fn same_value(a: &JsonValue, b: &JsonValue) -> bool {
+    // Whether the two are the same, but for what they hold.
+    let alike = |a: &JsonValue, b: &JsonValue| match (a, b) {
+        (JsonValue::Number(x), JsonValue::Number(y)) => x.as_f64() == y.as_f64(),
+        (JsonValue::String(x), JsonValue::String(y)) => x == y,
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
+        (JsonValue::Null, JsonValue::Null) => true,
+        (JsonValue::Array(x), JsonValue::Array(y)) => x.len() == y.len(),
+        (JsonValue::Object(x), JsonValue::Object(y)) => {
+            x.len() == y.len() && x.keys().all(|name| y.contains_key(name))
+        }
+        _ => false,
+    };
+    if !alike(a, b) {
+        return false;
+    }
+    if !matches!(a, JsonValue::Array(_) | JsonValue::Object(_)) {
+        return true;
+    }
+    let mut pending = vec![(a, b)];
+    while let Some(pair) = pending.pop() {
+        let from = pending.len();
+        match pair {
+            (JsonValue::Array(x), JsonValue::Array(y)) => pending.extend(x.iter().zip(y)),
+            (JsonValue::Object(x), JsonValue::Object(y)) => {
+                pending.extend(x.iter().filter_map(|(name, v)| Some((v, y.get(name)?))));
+            }
+            _ => {}
+        }
+        if !pending[from..].iter().all(|(a, b)| alike(a, b)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parses `a.b[].c` into `[(Some("a"), 0), (Some("b"), 1), (Some("c"), 0)]`; `None` for a
+/// backquote that does not open or close a name, or a dot with no name before it
+/// (`..a`, `a..b`, `a.`).
 pub(crate) fn parse_path(path: &str) -> Option<Vec<(Option<String>, usize)>> {
     let path = path.trim();
     let path = path.strip_prefix('$').unwrap_or(path);

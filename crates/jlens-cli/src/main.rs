@@ -140,7 +140,7 @@ pub struct Expect {
     result_type: Vec<JsonType>,
     /// Check each expression as the body of the steps of this path (`items[]`), with an item as
     /// its context. It replaces the configuration's `contextPath`.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", value_parser = context_path)]
     context_path: Option<String>,
     /// The name of `--result-type` in 0.34, refused with the new one.
     #[arg(long = "result", hide = true, value_name = "TYPES", value_parser = now_result_type)]
@@ -169,6 +169,11 @@ impl Expect {
         }
         service
     }
+}
+
+/// Reads a context path, which must be written as a path.
+fn context_path(path: &str) -> Result<String, String> {
+    LanguageService::check_context_path(path).map(|()| path.to_owned())
 }
 
 /// Reads a JSON type's name, as JSON Schema writes it.

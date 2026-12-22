@@ -731,7 +731,8 @@ conditions.resultType('$contains(customer.name, "VIP")');
 known, as without a schema or with a syntax error), and the spans, in UTF-16 units, of the
 operands that may make it undefined or several values. `check` compares it with the option:
 `always`, `never`, `maybe` or `unknown`, absent when the service expects no type. Options not
-in this form throw a `TypeError`.
+in this form throw a `TypeError`, and so does a `contextPath` that is not written as a path
+(`items..price`).
 
 ### What an expression uses of its schema
 

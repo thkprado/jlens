@@ -306,7 +306,11 @@ impl LanguageService {
         }
         match given("contextPath") {
             None => {}
-            Some(Value::String(path)) => inner = inner.with_context_path(path),
+            Some(Value::String(path)) => {
+                jlens_schema::LanguageService::check_context_path(path)
+                    .map_err(|e| type_error(&format!("contextPath {e}")))?;
+                inner = inner.with_context_path(path);
+            }
             Some(_) => return Err(type_error("contextPath must be a string")),
         }
         Ok(LanguageService { inner })

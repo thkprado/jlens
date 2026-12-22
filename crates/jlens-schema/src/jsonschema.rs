@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::kept::{keep, keyword_copies, value_copies};
-use crate::shape::{Definitions, Field, JsonType, OtherFields, Schema, Shape};
+use crate::shape::{Definitions, Field, JsonType, OtherFields, Schema, Shape, same_value};
 use crate::uri::{is_file, is_relative_path, percent_decode, relative, resolve, split_fragment};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -2414,15 +2414,6 @@ fn narrow_enumeration(shape: &mut Shape, values: Vec<JsonValue>, inferred: bool)
             shape.enumeration = Some(values);
             shape.enumeration_inferred = inferred;
         }
-    }
-}
-
-/// Whether two values listed are the same, as JSON Schema compares them: numbers by their value
-/// (`1` and `1.0`), at the top; others as written.
-fn same_value(a: &JsonValue, b: &JsonValue) -> bool {
-    match (a, b) {
-        (JsonValue::Number(x), JsonValue::Number(y)) => x.as_f64() == y.as_f64(),
-        _ => a == b,
     }
 }
 

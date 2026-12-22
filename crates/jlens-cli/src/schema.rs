@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use jlens_core::{Diagnostic, Expression};
+use jlens_core::{Diagnostic, Expression, Severity};
 use jlens_lsp::config;
 use jlens_schema::{
     Change, EnumChange, JsonType, LanguageService, Override, PathChanges, Schema, Use, UseChanges,
@@ -275,12 +275,12 @@ fn result(args: ResultArgs) -> Result<ExitCode> {
     let service = crate::service_for(file, args.schema.as_ref(), args.config.as_ref())?;
     let service = args.expect.apply(service);
     // Only a syntax error leaves no answer, as for `schema uses`: an invalid regular expression
-    // (`S0302`, raised when an evaluation reaches it) is `jlens check`'s to report.
-    if let Err(err) = Expression::compile(&source) {
-        eprint!(
-            "{}",
-            report::render(&source, &name, &Diagnostic::from(&err))
-        );
+    // (`S0302`, raised when an evaluation reaches it) is `jlens check`'s to report. The service
+    // reads the text as `jlens check` does: as the body of its context path, where `%` is known.
+    let errors = service.diagnostics(&source);
+    let syntax = |d: &&Diagnostic| d.severity == Severity::Error && d.code != "S0302";
+    if let Some(error) = errors.iter().find(syntax) {
+        eprint!("{}", report::render(&source, &name, error));
         return Ok(ExitCode::from(1));
     }
     let result = service.result_type(&source);

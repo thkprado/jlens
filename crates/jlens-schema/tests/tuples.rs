@@ -93,6 +93,19 @@ fn a_literal_index_has_the_type_of_its_position() {
         result(&body, "$[0]"),
         Some(vec![JsonType::String, JsonType::Object])
     );
+    // That of a step over the rows, against each row, as inside `rows.( … )`: only a second
+    // `[]` goes over its items.
+    for path in ["rows", "rows[]"] {
+        let row = service.clone().with_context_path(path);
+        assert_eq!(result(&row, "$"), Some(vec![JsonType::Array]), "{path}");
+        assert_eq!(result(&row, "$[0]"), string, "{path}");
+        assert_eq!(codes(&row, "$[0] + 1"), ["W0209"], "{path}");
+        assert!(codes(&row, "$[1] + 1").is_empty(), "{path}");
+    }
+    assert_eq!(codes(&service, "rows.($[0] + 1)"), ["W0209"]);
+    // Any item may follow the two of a row: an item of one is unknown.
+    let item = service.clone().with_context_path("rows[][]");
+    assert_eq!(result(&item, "$"), None);
 }
 
 #[test]

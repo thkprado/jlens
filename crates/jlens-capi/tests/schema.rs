@@ -315,6 +315,7 @@ fn failures_use_the_codes_of_the_c_api() {
         b"{\"resultType\": [\"boolean\", 1]}",
         b"{\"resultTypes\": \"boolean\"}",
         b"{\"contextPath\": 1}",
+        b"{\"contextPath\": \"items..price\"}",
         // Their names in 0.34.
         b"{\"result\": \"boolean\"}",
         b"{\"context\": \"items[]\"}",

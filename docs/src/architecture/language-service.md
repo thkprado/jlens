@@ -50,8 +50,19 @@ computes the type of each node and applies the evaluator's context rules:
   evaluator applies.
 - **Stages** of a step (predicates and index bindings) see the step's elements. A group-by sees
   the elements of the path's result.
+  The values of a group-by are evaluated against the items of their group, so where the path may
+  give several they are typed against one of them *or* an array of them (`Ty::grouped`), as is
+  each variable the path binds for an item; its keys are evaluated against each item.
 - `@$var` binds the step's elements and leaves the context unchanged. `#$i` binds a number.
-- `$x := e` binds `x` to the type of `e` until the end of the enclosing block.
+- `$x := e` binds `x` to the type of `e` until the end of the enclosing block or function: an
+  assignment inside a filter, an array, an argument or a branch is one of the block around it.
+  Where the assignment may not be evaluated (a branch, a filter, a step, the right side of
+  `and`), the names it bound stay known after it, with no type (`perhaps`). `Frames` keeps the
+  names a block assigns, collected before it is walked: a function's body sees those assigned
+  after it, as it runs later, and a part that runs for each item sees those it assigns itself,
+  which the item before may have made; both with no type. The tuples of a block around a path
+  that a `%` after it reaches (`(a@$v.b).{'k': %.c}`) bind their variables outside the block, as
+  the evaluator does.
 - **Lambdas** are walked with their parameters bound to unknown types. When a lambda is the
   callback of `$map`, `$filter`, `$single`, `$sort` or `$reduce`, its parameters get the element
   type of the array argument.
@@ -87,15 +98,17 @@ A type also tells a sequence from an array. `Ty::sequence` is the span of the op
 make the value several values gathered in an array: a step that runs over several items (after a
 step that gave arrays, but for one whose filters are all numbers, `items[0]`), a filter that may
 keep several, `$filter`, `$keys`. `Ty::form` tells whether the value is the shapes themselves or
-an array of them (an array constructor, `$sort` of the items of its argument, `$append` of the
-items of each, one level, `$split`), or either, and `Ty::empty` whether that array may be empty.
+an array of them (an array constructor, a range, `$sort` of the items of its argument, `$append`
+of the items of each, one level, `$split`), or either, and `Ty::empty` whether that array may be
+empty. `[]` is an array with no shapes, which no value's type is otherwise (`Ty::never_there`).
 It has one level: an array built of arrays has items that are arrays, whose own items are not
 told. `$filter` gives a sequence of the items of its argument.
 
 Paths read the items of both, one level down (`Ty::read_items`), but for what the evaluation keeps
 whole (`Ty::whole`): an array that a constructor builds inside a path, one for each item
 (`(meta.[a, b]).$count($)` is 2), and an array among those a test kept, whose items are read only
-where it is the one kept (`(rows[test])[0]`). An array that `[]` keeps (`Ty::kept`) is a sequence,
+where it is the one kept (`(rows[test])[0]`), and those a sort orders. An array that `[]` keeps
+(`Ty::kept`) is a sequence,
 and loses its brackets again as the last step of a path, or in `$distinct`. The document is
 wrapped by the engine where it is an array (`Ty::document`), so that a path which starts with a
 block or a call runs once over it, and over each item of any other array. A filter's result is the
@@ -118,11 +131,13 @@ that make it undefined or a sequence. With an expected type declared
 over the whole expression), `W0213` (another type too: at the sequence's operand when the other
 type is only the array a sequence makes, over the whole expression otherwise) and `W0214`
 (undefined, at its cause). A text with a syntax error gets none. The suite test checks every
-result the typing knows against the result of the case (1,294 of 1,678 expressions are typed,
-965 always defined), and two properties do the same for random expressions: one joins tokens
+result the typing knows against the result of the case (1,310 of 1,678 expressions are typed,
+974 always defined), and two properties do the same for random expressions: one joins tokens
 over a sample, the other (`tests/results.rs`) joins expressions, so that each function reads
 what paths, constructors and other functions give, over documents whose arrays are empty or
-not and whose root is an object or an array.
+not and whose root is an object or an array. Two more properties there look for false warnings:
+an argument that gets `W0205` is never one that the function took, and a variable that gets
+`W0204` is never one the evaluation finds bound.
 
 While walking, the walker reports *events* to a visitor:
 - a field reference, with the context it is looked up in;
@@ -158,8 +173,9 @@ machinery as `$map(items, function($i){ $i.`.
 - **Diagnostics** combine the recovering parser's errors and annotation warnings with `W0201`
   for every field reference whose context is fully known (`Ty::is_known_objects`) but lacks the
   field. A Levenshtein distance of at most 2 picks the "did you mean" suggestion. The walk also
-  reports every call of a `$name` and every name it binds (`:=`, parameters, `@`, `#`); the calls
-  are checked after the walk, because a function may call a name bound after it, or itself.
+  reports every call of a `$name`, with whether the name is bound where it is called, and every
+  name it binds (`:=`, parameters, `@`, `#`). A name bound in the scope hides the built-in or the
+  declared function of its name there, and nowhere else.
   Calls of unknown names get `W0202`, and calls whose argument count the signature rejects get
   `W0203`: parameters marked `?` or `-` are optional, and `+` accepts any number.
 - The call events carry the type of each argument. Literals and operators have a JSON type
@@ -175,7 +191,12 @@ machinery as `$map(items, function($i){ $i.`.
   argument jsonata-js would report in `T0410` or `T0412`. Undefined is left out: a field that is
   absent passes any signature, but one that is present cannot.
 - When variables are declared, the declarations are taken to be complete, and references to
-  names that are neither declared, bound anywhere in the expression, nor functions get `W0204`.
+  names that are neither declared, bound in the scope, nor functions get `W0204`. The names bound
+  elsewhere in the expression are kept for the message alone, which says so.
+- A filter, an index or a group-by after a call on the right of `~>` gets `W0216`: `~>` calls the
+  function and gives its result, and nothing evaluates what was written after the call. The hint
+  is the application between parentheses with the clauses after them. `[]` there is not warned
+  about, as it changes nothing after any call.
 - The comparison events (`=`, `!=`, `in`) carry the left-hand side's type and the right-hand
   side's node, as for value completion. When every shape of that type declares an enumeration,
   directly or through its arrays' items, a literal on the right outside it gets `W0206`; values
@@ -199,7 +220,8 @@ machinery as `$map(items, function($i){ $i.`.
   of more than one field, `**`, `$keys`), or its known types include an array, which a path
   gives whole even of one item. The comparison events also carry the right-hand side's node and
   type for it: `=` and `!=` warn only where the other side is one value, `in` only on the left.
-  A filter of a value that holds one value (no array, no sequence) keeps it or nothing, and a
+  A filter of a value that holds one value (no array, no sequence) keeps it or nothing, but for
+  a test that is an array of numbers, positions that may take it twice (`name[[0, 0]]`), and a
   number filter anywhere among a step's filters keeps one item. An operand that is never there,
   with no shapes, is not warned about. A service test checks every operand built from a set of
   steps and filters against documents of one and two items: the warning is reported exactly

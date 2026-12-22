@@ -258,9 +258,13 @@ fn diagnostics_report_unknown_fields() {
             "items.code.%.nick",
             &[("W0201", "Field \"nick\" is not in the schema")],
         ),
-        // A parent the typing does not know is not checked: the step it refers to is inside
-        // a block, or under an unknown value.
-        ("customer.(login).%.anything", &[]),
+        // The step a parent refers to may be inside a block, which gives what it holds.
+        (
+            "customer.(login).%.anything",
+            &[("W0201", "Field \"anything\" is not in the schema")],
+        ),
+        ("customer.(login).%.name", &[]),
+        // A parent the typing does not know is not checked: one under an unknown value.
         ("$lookup(customer, 'x').a.%.anything", &[]),
         // Unknown contexts are not checked.
         ("$lookup(customer, 'x').anything", &[]),
@@ -2842,14 +2846,28 @@ fn filters_after_an_applied_call_are_checked() {
             .collect()
     };
     for (text, expected) in [
-        ("items ~> $sort()[bogus]", &[("W0201", "bogus")][..]),
-        ("items ~> $sort()[price > 1]", &[]),
-        ("items ~> $sort(){'k': bogus}", &[("W0201", "bogus")]),
-        ("items ~> $sort(){type: price}", &[]),
+        (
+            "items ~> $sort()[bogus]",
+            &[("W0216", "[bogus]"), ("W0201", "bogus")][..],
+        ),
+        ("items ~> $sort()[price > 1]", &[("W0216", "[price > 1]")]),
+        (
+            "items ~> $sort(){'k': bogus}",
+            &[("W0216", "{'k': bogus}"), ("W0201", "bogus")],
+        ),
+        (
+            "items ~> $sort()[0]{type: price}",
+            &[("W0216", "[0]{type: price}")],
+        ),
         (
             "total ~> $string()[$upprcase($)]",
-            &[("W0202", "$upprcase")],
+            &[("W0216", "[$upprcase($)]"), ("W0202", "$upprcase")],
         ),
+        // `[]` changes nothing after a call, applied or not; a filter of the application, or of
+        // the function's name, is evaluated.
+        ("items ~> $sort()[]", &[]),
+        ("(items ~> $sort())[0]", &[]),
+        ("items ~> $sort[0]", &[]),
         (
             "total ~> $string{'k': $upprcase($)}",
             &[("W0202", "$upprcase")],
@@ -2860,6 +2878,309 @@ fn filters_after_an_applied_call_are_checked() {
     let expr = jlens_core::Expression::compile("[3, 1] ~> $sort()[0]").unwrap();
     let value = expr.evaluate(None, &jlens_core::Bindings::new()).unwrap();
     assert_eq!(value, Some(json!([1, 3])));
+}
+
+/// What `W0216` says to write instead is what was meant (0.40 #60).
+#[test]
+fn a_filter_never_evaluated_is_rewritten() {
+    let svc = order_service();
+    for (text, written) in [
+        ("items ~> $count()[0]", "`(items ~> $count())[0]`"),
+        (
+            "items.price ~> $sort() ~> $sum()[0]",
+            "`(items.price ~> $sort() ~> $sum())[0]`",
+        ),
+        (
+            "items\n~> $count()[0]",
+            "put the application between parentheses",
+        ),
+    ] {
+        let found = svc.diagnostics(text);
+        assert_eq!(found[0].code, "W0216", "{text}");
+        assert!(found[0].message.contains(written), "{}", found[0].message);
+    }
+}
+
+/// A name is known where its scope reaches, and there alone: a block and a function end the
+/// scope of what they bind, and a function sees what the blocks around it assign after it
+/// (0.40 #60).
+#[test]
+fn a_name_is_known_where_its_scope_reaches() {
+    let svc = order_service()
+        .with_variable("limit", None)
+        .with_function(jlens_schema::FunctionDecl::new("tax", "").signature("<n:n>"));
+    let none: &[(&str, &str)] = &[];
+    for (text, expected) in [
+        // Out of a block, a function or a path, the name is the built-in's, or no one's.
+        ("(($sum := 1); $sum('bad', 2, 3))", &[("W0203", "$sum")][..]),
+        (
+            "((function($sum){$sum})(1); $sum('bad'))",
+            &[("W0205", "'bad'")],
+        ),
+        ("(($tax := 1); $tax('bad'))", &[("W0205", "'bad'")]),
+        ("(($tmp := 1); $tmp)", &[("W0204", "$tmp")]),
+        ("(($fn := function(){1}); $fn())", &[("W0202", "$fn")]),
+        ("(items@$i.($i.price); $i)", &[("W0204", "$i")]),
+        ("(items#$i[$i = 0]; $i)", &[("W0204", "$i")]),
+        ("($map(items, function($i){$i}); $i)", &[("W0204", "$i")]),
+        // Before it is assigned, but for a function's body.
+        ("($x; $x := 1)", &[("W0204", "$x")]),
+        ("($f(); $f := function(){1})", &[("W0202", "$f")]),
+        ("($sum('bad'); $sum := 1)", &[("W0205", "'bad'")]),
+        (
+            "($f := function(){$g()}; $g := function(){$h()}; $h := function(){1}; $f())",
+            none,
+        ),
+        (
+            "($f := function($n){$n > 1 ? $f($n - 1) : $n}; $f(3))",
+            none,
+        ),
+        (
+            "($f := function(){$sum('any', 2)}; $sum := function($a, $b){1}; $f())",
+            none,
+        ),
+        (
+            "($f := function(){(function(){$x})()}; $x := 1; $f())",
+            none,
+        ),
+        (
+            "(($f := function(){$x}; $x := 1; $f()); $x)",
+            &[("W0204", "$x")],
+        ),
+        ("($t := |$|{'a': $x}|; $x := 1; items ~> $t)", none),
+        (
+            "items ~> |$|{'j': $p := 1, 'k': ($t := |$|{'z': $y}|; $y := 1; {} ~> $t)}|",
+            none,
+        ),
+        // Inside its own.
+        ("($x := 1; items[price > $x].($y := price; $y + $x))", none),
+        ("($sum := function($a, $b){1}; $sum('any', 2))", none),
+        ("(function($sum){$sum('any', 2)})(1)", none),
+        ("items@$i.{'a': $i.price}", none),
+        ("(items#$i.price).{'type': %.type, 'next': $i + 1}", none),
+        // An assignment with no block of its own is in the block around it: from a filter, an
+        // array, a branch, or a step, which may have run for an item before.
+        ("(items[$x := true]; $x)", none),
+        ("(items.[$x := price]; $x)", none),
+        ("([$x := 1, $x]; $x)", none),
+        ("(total > 1 ? $x := 1 : $y := 2; [$x, $y])", none),
+        ("items.[$last, $last := price]", none),
+        ("(items ~> |$|{'a': $x := 1}|; $x)", none),
+        // The function is read before its arguments.
+        ("($g := 1; $sum($sum := [1]); $sum('any', 2))", none),
+        ("$tax($tax := 'bad')", &[("W0205", "$tax := 'bad'")]),
+    ] {
+        let expected: Vec<(String, String)> = (expected.iter())
+            .map(|(c, s)| ((*c).to_owned(), (*s).to_owned()))
+            .collect();
+        assert_eq!(located(&svc, text), expected, "{text}");
+    }
+    // The message tells a name bound elsewhere from one that is not known at all.
+    let message = |text: &str| svc.diagnostics(text)[0].message.clone();
+    assert!(message("(($tmp := 1); $tmp)").ends_with("out of scope here"));
+    assert!(message("(($fn := function(){1}); $fn())").ends_with("out of scope here"));
+    assert!(message("($total := 1; $totl)").ends_with("did you mean `$total`?"));
+}
+
+/// A name assigned again after a function is defined, or in a part that may not be evaluated,
+/// has a type no more: its body may run with either value (0.40 #60).
+#[test]
+fn a_name_that_may_be_assigned_again_has_no_type() {
+    let svc = order_service();
+    for (text, codes) in [
+        (
+            "($x := 'a'; $f := function(){$x + 1}; $x := 1; $f())",
+            &[][..],
+        ),
+        ("($x := 'a'; $f := function(){$x + 1}; $f())", &["W0209"]),
+        ("($x := 1; total > 1 ? $x := 'a' : 0; $x + 1)", &[]),
+        ("($x := 1; total > 1 and ($x := 'a'); $x + 'b')", &["W0209"]),
+        ("($x := 1; (total > 1 ? $x := 'a'); $x + 'b')", &["W0209"]),
+        // Bound again inside a part that runs for each item, by an assignment or a position,
+        // then assigned in a part of it that does too.
+        ("items.[$x := 'a', $$.lines[[$x + 1, $x := 1]]]", &[]),
+        ("items.[$x := 'a', $$.lines[[$x + 1]]]", &["W0209"]),
+        ("items#$x[$$.lines[[$uppercase($x), $x := 'a']]]", &[]),
+        ("items#$x[$$.lines[[$uppercase($x)]]]", &["W0205"]),
+    ] {
+        let found = diagnostic_codes(&svc, text);
+        assert_eq!(found, codes, "{text}");
+    }
+}
+
+/// `$f` is completed inside itself, and a function sees those of the block after it.
+#[test]
+fn completion_offers_what_a_function_sees_when_it_runs() {
+    let svc = LanguageService::new(None);
+    let variables = |marked: &str| {
+        let mut found = labels(&svc, marked, Some(CompletionKind::Variable));
+        found.retain(|l| !["$", "$$"].contains(&l.as_str()));
+        found
+    };
+    assert_eq!(
+        variables("($fact := function($n){$|}; $later := 1)"),
+        ["$n", "$fact", "$later"]
+    );
+    assert_eq!(variables("($a := 1; $|; $later := 1)"), ["$a"]);
+    assert_eq!(variables("(($a := 1); $b := 2; $|)"), ["$b"]);
+}
+
+/// `[]` is an array with no items, `[1..5]` one of numbers, and `#$i` numbers the items; so does
+/// the second parameter of the callback of `$map` (0.40 #60).
+#[test]
+fn empty_arrays_ranges_and_positions_have_types() {
+    use jlens_schema::JsonType::{Array, Number};
+    let svc = order_service();
+    let found = |text: &str| located(&svc, text);
+    let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter()
+            .map(|(c, s)| (c.to_string(), s.to_string()))
+            .collect()
+    };
+    for (text, expected) in [
+        ("[] + 1", &[("W0209", "[]"), ("W0215", "[]")][..]),
+        ("[] < 1", &[("W0207", "[]"), ("W0215", "[]")]),
+        ("$uppercase([])", &[("W0205", "[]")]),
+        ("$sum([])", &[]),
+        ("$join([], ',')", &[]),
+        ("items = []", &[]),
+        ("items.price in []", &[("W0215", "items.price")]),
+        ("$uppercase([1..5])", &[("W0205", "[1..5]")]),
+        ("$sum([1..5])", &[]),
+        ("$join([1..5])", &[("W0205", "[1..5]")]),
+        ("[1..5].$uppercase($)", &[("W0205", "$")]),
+        ("items#$i.($i = 'abc')", &[("W0210", "'abc'")]),
+        ("items#$i.$uppercase($i)", &[("W0205", "$i")]),
+        ("items[price > 1]#$i[$i = 'a']", &[("W0210", "'a'")]),
+        ("items#$i[$i > 0].($i + 1)", &[]),
+        (
+            "$map(items, function($v, $i){$i & $uppercase($i)})",
+            &[("W0205", "$i")],
+        ),
+        ("$filter(items, function($v, $i){$i > 0})", &[]),
+    ] {
+        assert_eq!(found(text), own(expected), "{text}");
+    }
+    assert!(
+        svc.diagnostics("[] + 1")[0]
+            .message
+            .contains("an empty array")
+    );
+    for (text, types, undefined) in [
+        ("[]", Some(vec![Array]), None),
+        ("[1..5]", Some(vec![Array]), None),
+        ("[1..$unknown]", Some(vec![Array]), None),
+        ("[[]]", Some(vec![Array]), None),
+        ("[1..5][0]", Some(vec![Number]), Some("[0]")),
+        ("$max([1..5])", Some(vec![Number]), None),
+        ("$max([5..1])", Some(vec![Number]), Some("$max([5..1])")),
+        (
+            "$max([1..total])",
+            Some(vec![Number]),
+            Some("$max([1..total])"),
+        ),
+        ("$sum([1..total])", Some(vec![Number]), None),
+    ] {
+        let typed = svc.result_type(text);
+        assert_eq!(typed.types, types, "{text}");
+        let cause = typed.undefined.map(|s| &text[s.start..s.end]);
+        assert_eq!(cause, undefined, "{text}");
+    }
+}
+
+/// The values of a group-by are evaluated against the items of their group: one, or an array of
+/// them, and so are the variables that the path binds for each (0.40 #60).
+#[test]
+fn the_values_of_a_group_may_be_of_several_items() {
+    let svc = order_service();
+    for (text, codes) in [
+        // True for a group of two items at these prices.
+        ("items{'k': price = [2, 3]}", &[][..]),
+        ("items{type: $count($)}", &[]),
+        ("items{type: $sum(price)}", &[]),
+        ("items{type: $.(price * 2)}", &[]),
+        ("items{type: $[0].price * 2}", &[]),
+        ("items{type: price * 2}", &["W0215"]),
+        ("items{type: {'p': price * 2}}", &["W0215"]),
+        ("items{type: $uppercase(price)}", &["W0205"]),
+        ("items{type: prce}", &["W0201"]),
+        // A key is evaluated against each item.
+        ("items{$string(price * 2): 1}", &[]),
+        ("items@$i{$i.type: $i.price * 2}", &["W0215"]),
+        ("items@$i{$i.type: $sum($i.price)}", &[]),
+        ("items#$i{type: $i + 1}", &["W0215"]),
+        ("items#$i{type: $min($i) + 1}", &[]),
+        // One item makes one group, of itself.
+        ("items[0]{type: price * 2}", &[]),
+        ("$${status: total * 2}", &[]),
+        ("{'t': total * 2}", &[]),
+        ("items.{'t': price * 2}", &[]),
+        // The context of a focus is that of the step.
+        ("items@$i{type: 1}", &["W0201"]),
+    ] {
+        assert_eq!(diagnostic_codes(&svc, text), codes, "{text}");
+    }
+    // The items of a group are those of the rows, one level down.
+    let svc = arrays_service();
+    for (text, codes) in [
+        ("grid{$string($count($)): $sum($)}", &[][..]),
+        ("grid{$string($[0]): $uppercase($)}", &["W0205"]),
+        ("grid.{'a': $ + 1}", &["W0215"]),
+        ("grid^($[0]).($ + 1)", &["W0215"]),
+    ] {
+        assert_eq!(diagnostic_codes(&svc, text), codes, "{text}");
+    }
+}
+
+/// A context path gives the items of an array one level down, as a step does, and one that is not
+/// written as a path is told, and gives a context of which nothing is known (0.40 #60).
+#[test]
+fn a_context_path_reads_the_items_a_step_reads() {
+    use jlens_schema::JsonType::{Array, Number};
+    let service = arrays_service();
+    for (path, body) in [
+        ("grid[]", "$ + 1"),
+        ("grid", "$ + 1"),
+        ("grid[]", "$[0] + 'a'"),
+        ("grid[]", "$count($) = 'a'"),
+        ("rows[]", "tags = 'a'"),
+        ("rows[].tags[]", "$ + 1"),
+        ("rows[].tags[]", "%.tags + 1"),
+        ("rows[].tags[]", "%.%.bogus"),
+    ] {
+        let steps = path.replace("[]", "");
+        let inside = format!("{steps}.({body})");
+        let expected = diagnostic_codes(&service, &inside);
+        assert!(!expected.is_empty(), "{inside}");
+        let svc = service.clone().with_context_path(path);
+        assert_eq!(diagnostic_codes(&svc, body), expected, "{body} in {path}");
+    }
+    let typed = |path: &str| {
+        let svc = service.clone().with_context_path(path);
+        svc.result_type("$").types
+    };
+    assert_eq!(typed("grid[]"), Some(vec![Array]));
+    assert_eq!(typed("grid[][]"), Some(vec![Number]));
+
+    for path in ["", "$", "[]", "grid", "$.grid[]", "`a.b`[].c"] {
+        assert_eq!(LanguageService::check_context_path(path), Ok(()), "{path}");
+    }
+    for path in ["grid..x", "grid.", "`grid", "a`b"] {
+        let error = LanguageService::check_context_path(path).unwrap_err();
+        assert!(
+            error.starts_with(&format!("`{path}` is not a path")),
+            "{error}"
+        );
+        // Not the document: no field of the context is known, nor of a parent.
+        let svc = service.clone().with_context_path(path);
+        assert_eq!(
+            diagnostic_codes(&svc, "bogus + %.%.bogus"),
+            [""; 0],
+            "{path}"
+        );
+        assert_eq!(diagnostic_codes(&svc, "$$.bogus"), ["W0201"], "{path}");
+        assert_eq!(svc.result_type("grid").types, None, "{path}");
+    }
 }
 
 /// A callback over an array of arrays is given arrays, which its items were taken for; and what
