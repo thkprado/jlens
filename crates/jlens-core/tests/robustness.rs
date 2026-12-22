@@ -518,6 +518,90 @@ fn input() -> serde_json::Value {
     })
 }
 
+/// The text that [`stretched`] writes for `p`.
+fn long_text() -> String {
+    "p".repeat(40_000)
+}
+
+/// An expression of [`valid`] with its literal `'p'` long.
+fn stretched(source: &str) -> String {
+    source.replace("'p'", &format!("'{}'", long_text()))
+}
+
+/// [`input`] with its `"p"` long.
+fn stretched_input() -> serde_json::Value {
+    let mut input = input();
+    input["items"][0]["a"] = json!(long_text());
+    input
+}
+
+/// [`variable_x`] followed by numbers, so that it gives a predicate thousands of positions, and
+/// is no array of numbers alone.
+fn stretched_x() -> serde_json::Value {
+    let mut x = variable_x();
+    let numbers = (0..1_100).map(|n| json!(n % 5));
+    x.as_array_mut().unwrap().extend(numbers);
+    x
+}
+
+/// A result as a step limit promises it: whole, but for the position of `U1006`, which may
+/// differ with a tracer (ADR 0018).
+fn limited_outcome(result: &Result<Option<serde_json::Value>, Error>) -> String {
+    match result {
+        Err(e) if e.code() == "U1006" => format!("U1006 {:?}", e.value()),
+        result => format!("{result:?}"),
+    }
+}
+
+/// Evaluates `source` with and without a tracer under a step limit, `limit` or the one `beside`
+/// the audit's count: the results are the same, and are those without a limit when the audit
+/// counts no more steps than it, `U1006` otherwise.
+fn agrees_within_steps(
+    source: &str,
+    input: &serde_json::Value,
+    bindings: &Bindings,
+    limit: u64,
+    beside: Option<i64>,
+) -> Result<(), TestCaseError> {
+    let Ok(expr) = Expression::compile(source) else {
+        return Ok(());
+    };
+    let options = Options::new()
+        .timeout(Duration::from_millis(50))
+        .max_depth(300)
+        .now(0)
+        .seed(1);
+    let audit_options = AuditOptions::decisions();
+    let free = expr.evaluate_with(Some(input), bindings, &options);
+    let (whole, audit) = expr.evaluate_audited(Some(input), bindings, &options, &audit_options);
+    let limit = beside.map_or(limit, |n| audit.header.steps.saturating_add_signed(n));
+    let limited = options.max_steps(limit);
+    let plain = expr.evaluate_with(Some(input), bindings, &limited);
+    let (audited, _) = expr.evaluate_audited(Some(input), bindings, &limited, &audit_options);
+    let timed_out = |r: &Result<Option<serde_json::Value>, Error>| {
+        r.as_ref().is_err_and(|e| e.code() == "D1012")
+    };
+    // An audit that timed out counts the steps it took until then.
+    if ![&free, &whole, &plain, &audited].into_iter().any(timed_out) {
+        prop_assert_eq!(limited_outcome(&plain), limited_outcome(&audited));
+        if limit >= audit.header.steps {
+            prop_assert_eq!(format!("{plain:?}"), format!("{free:?}"));
+        } else {
+            // An error keeps its code when the steps run out as its detail is written.
+            let code = |r: Result<_, Error>| r.err().map(|e| e.code().to_owned());
+            let (plain, free) = (code(plain), code(free));
+            prop_assert!(
+                plain.as_deref() == Some("U1006") || plain.is_some() && plain == free,
+                "{:?} under {} steps of {}",
+                plain,
+                limit,
+                audit.header.steps
+            );
+        }
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
@@ -953,36 +1037,14 @@ proptest! {
     }
 
     /// Any step limit gives the result, or `U1006` when the audit counts more steps (ADR
-    /// 0018), with a tracer or without.
+    /// 0018), with a tracer or without: a limit of its own, or one beside the audit's count.
     #[test]
-    fn step_limits_give_the_result_or_u1006(source in expression(), limit in 0u64..200) {
-        if let Ok(expr) = Expression::compile(&source) {
-            let options = Options::new()
-                .timeout(Duration::from_millis(50))
-                .max_depth(300)
-                .now(0)
-                .seed(1);
-            let bindings = bindings();
-            let input = input();
-            let audit_options = jlens_core::audit::AuditOptions::decisions();
-            let free = expr.evaluate_with(Some(&input), &bindings, &options);
-            let (_, audit) = expr.evaluate_audited(Some(&input), &bindings, &options, &audit_options);
-            let limited = options.clone().max_steps(limit);
-            let plain = expr.evaluate_with(Some(&input), &bindings, &limited);
-            let (audited, _) = expr.evaluate_audited(Some(&input), &bindings, &limited, &audit_options);
-            let timed_out = |r: &Result<Option<serde_json::Value>, Error>| {
-                r.as_ref().is_err_and(|e| e.code() == "D1012")
-            };
-            if ![&free, &plain, &audited].into_iter().any(timed_out) {
-                prop_assert_eq!(format!("{plain:?}"), format!("{audited:?}"));
-                if limit >= audit.header.steps {
-                    prop_assert_eq!(format!("{plain:?}"), format!("{free:?}"));
-                } else {
-                    let code = plain.err().map(|e| e.code().to_owned());
-                    prop_assert_eq!(code.as_deref(), Some("U1006"));
-                }
-            }
-        }
+    fn step_limits_give_the_result_or_u1006(
+        source in expression(),
+        limit in 0u64..200,
+        beside in prop::option::of(-3i64..3),
+    ) {
+        agrees_within_steps(&source, &input(), &bindings(), limit, beside)?;
     }
 
     /// `Offsets` never panics on any offset, agrees with counting UTF-16 units, and maps an
@@ -4804,6 +4866,48 @@ fn the_core_counts_its_work_eighth_pass() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Work that ran past the step limit, uncounted, now counts against it (0.40 #55): the bytes of
+/// a group's keys and of the keys of the objects built, the text a function given to `$replace` or `$split` makes
+/// them read again from offsets before the last, the length of the text it says it matched, and
+/// the text each `next()` of a match searches. As above.
+#[test]
+fn the_core_counts_its_work_ninth_pass() {
+    let keyed: serde_json::Map<String, serde_json::Value> = (0..12)
+        .map(|i| (format!("{}{i:02}", "k".repeat(200_000)), json!(i)))
+        .collect();
+    let input = json!({"s": format!("a{}z", "\u{e9}".repeat(200_000)), "o": keyed});
+    let long = "$s := $pad('', 200000, '\u{1f600}'); $k := $pad('', 1000000, 'a')";
+    let matcher = |fields: &str| format!("$m := function() {{ {{{fields}, 'next': $m}} }}");
+    let replaced = |fields: &str| {
+        let m = matcher(fields);
+        format!("({long}; {m}; $length($replace($s, function($_) {{ $m() }}, '', 200)) > 0)")
+    };
+    let cases = [
+        format!("({long}; $count($keys([1..400]{{$k: 1}})))"),
+        format!("({long}; $count([1..200].{{'k': 1, $k: 2}}))"),
+        "($o := o; $count($keys($merge([1..20].$o))))".to_owned(),
+        "($o := o; $count([1..20].($sift($o, function($v) { true }))))".to_owned(),
+        "($o := o; $count([1..20].({'a': 1} ~> |$|$o|)))".to_owned(),
+        "($k := $keys(o); $count([1..20].({'a': 1} ~> |$|{}, $k|)))".to_owned(),
+        replaced("'start': 100001, 'end': 0, 'match': 'aaa'"),
+        replaced("'start': 400000, 'end': 0, 'match': $k"),
+        format!(
+            "({long}; {}; $count($split($s, function($_) {{ $m() }}, 200)))",
+            matcher("'start': 100000, 'end': 0")
+        ),
+        "($m := /a|z/(s); $count([1..200].($m.next().start)))".to_owned(),
+    ];
+    let mut wrong = Vec::new();
+    for source in &cases {
+        let under = code_under(source, Some(&input), &Options::new().max_steps(3_000));
+        let over = code_under(source, Some(&input), &Options::new().max_steps(300_000));
+        if under.as_deref() != Some("U1006") || over.is_some() {
+            wrong.push(format!("{source:.160}: {under:?}, {over:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A transform counts its matches before it indexes them, and a group-by checks the size of
 /// each group as it fills it (0.40 #29): 200,000 matches were copied and indexed under 10
 /// steps, and 5,000 items copied into each of 200 groups under a size limit of 10.
@@ -4923,6 +5027,100 @@ proptest! {
         let (audited, _) =
             expr.evaluate_audited(Some(&input), &Bindings::new(), &limited, &audit_options);
         prop_assert_eq!(format!("{plain:?}"), format!("{audited:?}"));
+    }
+}
+
+proptest! {
+    // The default count of cases too: these take milliseconds each.
+
+    /// [`step_limits_give_the_result_or_u1006`] with texts of 40,000 bytes, as literals, keys and
+    /// values, and positions by the thousand among other values: what reads them takes steps of
+    /// its own, which the paths taken only without a tracer left out (0.40 #55).
+    #[test]
+    fn step_limits_count_long_texts_and_many_positions(
+        source in valid(),
+        limit in 0u64..2_000,
+        beside in prop::option::of(-3i64..3),
+    ) {
+        let bindings = functions().var("x", stretched_x());
+        agrees_within_steps(&stretched(&source), &stretched_input(), &bindings, limit, beside)?;
+    }
+
+    /// The paths taken only without a tracer count the bytes and the positions the general path,
+    /// which an audit takes, counts (ADR 0018): `=` with a literal and the count of a filter by
+    /// it, a group's literal key, and a predicate evaluated once for all the items, whatever its
+    /// value holds and whatever evaluating it reads (0.40 #55).
+    #[test]
+    fn fast_paths_count_the_steps_of_an_audit(
+        source in prop::sample::select(vec![
+            "items.(c = LIT)",
+            "items.(LIT != c)",
+            "$count(items[c = LIT])",
+            "$count(items[LIT = c])",
+            "$count(items[c != LIT])",
+            "($n := $count([1..300]); $count(items[c = LIT]) + $count(items[c = 'x']))",
+            "$count($keys(items{LIT: $count($)}))",
+            "$count($keys(items{c: $count($)}))",
+            "$count($keys(items{c: 1, LIT & '1': 2}))",
+            "$count(items.{LIT: 1, 'k': c})",
+            "$count(items.{c: 1, c & 'k': 2})",
+            "$count(items[$numbers])",
+            "$count(items[$mixed])",
+            "$count(items[[$mixed]])",
+            "$count(items[[$numbers, $mixed[0]]])",
+            "$count(items[[0..40]])",
+            "$count(items[[0..40, 'z']])",
+            "$count(items[[LIT, 1]])",
+            "$count(items[LIT])",
+            "$count(items[$long = LIT])",
+            "$count(items[$long & $long = LIT])",
+            "($rope := $long & $long; $count(items[$rope = LIT]))",
+            "($rope := $long & $long; $count(items[[$rope = LIT, $rope & LIT = $rope, 0]]))",
+            "$count(items[LIT in $texts])",
+            "$count(items[($long; LIT = $long)])",
+            "$count(items#$i[[0..40, 'z']].$i)",
+            "$count(items#$i[$i = 1 and LIT = $long].$i)",
+            "$count(items[c = LIT][$mixed])",
+        ]),
+        len in 0usize..400,
+        long in prop::sample::select(vec![1usize, 15, 16, 47, 300, 1_023, 1_024, 5_000]),
+        other in prop::sample::select(vec![0usize, 1]),
+        positions in prop::sample::select(vec![1usize, 2, 40, 1_100]),
+        beside in -3i64..4,
+    ) {
+        let text = "a".repeat(long);
+        let items: Vec<serde_json::Value> = (0..len)
+            .map(|i| match i % 4 {
+                0 => json!({"c": text}),
+                1 => json!({"c": format!("{}b", "a".repeat(long - 1 + other))}),
+                2 => json!({"c": i.to_string()}),
+                _ => json!({"c": text, "p": i}),
+            })
+            .collect();
+        let numbers: Vec<serde_json::Value> = (0..positions).map(|p| json!(p)).collect();
+        let mixed: Vec<serde_json::Value> =
+            numbers.iter().cloned().chain([json!(["z"]), json!(null)]).collect();
+        let input = json!({"items": items});
+        let bindings = Bindings::new()
+            .var("numbers", numbers)
+            .var("mixed", mixed)
+            .var("long", text.as_str())
+            .var("texts", vec![json!("b".repeat(long)), json!(text), json!(1)]);
+        let source = source.replace("LIT", &format!("'{text}'"));
+        let expr = Expression::compile(&source).unwrap();
+        let audit_options = AuditOptions::decisions();
+        let (_, audit) =
+            expr.evaluate_audited(Some(&input), &bindings, &Options::new(), &audit_options);
+        for options in [Options::new(), Options::new().timeout(Duration::from_secs(60))] {
+            let limit = audit.header.steps.saturating_add_signed(beside);
+            let limited = options.max_steps(limit);
+            let plain = expr.evaluate_with(Some(&input), &bindings, &limited);
+            let (audited, _) =
+                expr.evaluate_audited(Some(&input), &bindings, &limited, &audit_options);
+            prop_assert_eq!(limited_outcome(&plain), limited_outcome(&audited));
+            let stopped = plain.is_err_and(|e| e.code() == "U1006");
+            prop_assert_eq!(stopped, limit < audit.header.steps, "{} steps", audit.header.steps);
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use super::{Call, arg, num, text};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
 use crate::regex::{self, Matches, Offset};
-use crate::value::{Map, Text, Value, Visits};
+use crate::value::{self, Map, Text, Value, Visits};
 
 type R<'a> = Result<Value<'a>>;
 
@@ -88,23 +88,13 @@ fn substring_range(s: &str, start: f64, length: Option<f64>) -> std::ops::Range<
     a..chars_after(s, a, to - from)
 }
 
-/// Slices a string by UTF-16 offsets, as `String.prototype.substring` does.
-pub(crate) fn utf16_substring(s: &str, from: usize, to: Option<usize>) -> String {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len();
-    let (mut a, mut b) = (from.min(len), to.unwrap_or(len).min(len));
-    if a > b {
-        std::mem::swap(&mut a, &mut b);
-    }
-    String::from_utf16_lossy(&units[a..b])
-}
-
 /// Slices one string by UTF-16 offsets that mostly move forward, as the matches of a regular
 /// expression do: each offset is looked for from the last one found, so that slicing a text
 /// piece by piece walks it once. An offset behind the last one starts again from the start of
-/// the text, and one inside a surrogate pair goes through [`utf16_substring`].
+/// the text.
 struct Utf16Slicer<'s> {
     text: &'s str,
+    /// The character that holds the last offset looked for, or the end of the text.
     place: Offset,
 }
 
@@ -116,30 +106,67 @@ impl<'s> Utf16Slicer<'s> {
         }
     }
 
-    /// The byte offset of a UTF-16 offset (the end of the text past it), or `None` inside a
-    /// surrogate pair.
-    fn seek(&mut self, utf16: usize) -> Option<usize> {
+    /// The byte offset of the character that holds a UTF-16 offset (the end of the text past
+    /// it), and whether the offset is inside it, between the two units of a surrogate pair. The
+    /// bytes walked are added to `walked`.
+    fn seek(&mut self, utf16: usize, walked: &mut usize) -> (usize, bool) {
         if utf16 < self.place.utf16 {
             self.place = Offset::START;
         }
-        for c in self.text[self.place.byte..].chars() {
-            if self.place.utf16 >= utf16 {
+        let from = self.place.byte;
+        for c in self.text[from..].chars() {
+            let next = self.place.after(c);
+            if next.utf16 > utf16 {
                 break;
             }
-            self.place = self.place.after(c);
+            self.place = next;
         }
-        (self.place.utf16 <= utf16).then_some(self.place.byte)
+        *walked += self.place.byte - from;
+        let inside = self.place.utf16 < utf16 && self.place.byte < self.text.len();
+        (self.place.byte, inside)
     }
 
     /// `String.prototype.substring`: to the end of the text without `to`, and an end before the
-    /// start swaps them.
-    fn slice(&mut self, from: usize, to: Option<usize>) -> Cow<'s, str> {
+    /// start swaps them. Half of a surrogate pair is `U+FFFD`, as a string holds no surrogate.
+    /// The bytes walked to find the offsets, and those of the piece, which the caller copies,
+    /// are counted in `bytes`: a matcher that gives the same offsets again reads the text again
+    /// (0.40 #55).
+    fn slice(
+        &mut self,
+        from: usize,
+        to: Option<usize>,
+        bytes: &mut impl value::Bytes,
+    ) -> Result<Cow<'s, str>> {
         let to = to.unwrap_or(usize::MAX);
-        match (self.seek(from.min(to)), self.seek(from.max(to))) {
-            (Some(a), Some(b)) => Cow::Borrowed(&self.text[a..b]),
-            _ => Cow::Owned(utf16_substring(self.text, from, Some(to))),
+        let (from, to) = (from.min(to), from.max(to));
+        let mut walked = 0;
+        let (a, after_half) = self.seek(from, &mut walked);
+        let (b, before_half) = self.seek(to, &mut walked);
+        bytes.read(walked.saturating_add(b - a))?;
+        let text = self.text;
+        if from == to || !after_half && !before_half {
+            return Ok(Cow::Borrowed(&text[a..b]));
         }
+        // The piece starts after the character whose half it takes, and ends before.
+        let start = match after_half {
+            true => a + text[a..].chars().next().map_or(0, char::len_utf8),
+            false => a,
+        };
+        let mut piece = String::with_capacity(b - a + 2 * char::REPLACEMENT_CHARACTER.len_utf8());
+        if after_half {
+            piece.push(char::REPLACEMENT_CHARACTER);
+        }
+        piece.push_str(&text[start..b]);
+        if before_half {
+            piece.push(char::REPLACEMENT_CHARACTER);
+        }
+        Ok(Cow::Owned(piece))
     }
+}
+
+/// The evaluation as what counts the bytes a function reads.
+fn polled<'e>(ev: &'e Evaluator<'_, '_>) -> &'e dyn value::Poll {
+    ev
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -671,7 +698,11 @@ pub(super) fn replace<'a>(
         };
         push_within(
             &mut result,
-            &slicer.slice(position as usize, start.map(|s| s as usize)),
+            &slicer.slice(
+                position as usize,
+                start.map(|s| s as usize),
+                &mut polled(ev),
+            )?,
             max,
         )?;
         match &replacement {
@@ -687,12 +718,20 @@ pub(super) fn replace<'a>(
                 }
             },
         }
-        let matched_len = field(&matches, "match").as_str().map_or(0, utf16_len);
+        // The matcher gives any text as its match, whose length is counted each time.
+        let matched = field(&matches, "match");
+        let matched = matched.as_str().unwrap_or_default();
+        ev.visit_bytes(matched.len())?;
+        let matched_len = utf16_len(matched);
         position = start.unwrap_or(f64::NAN) + matched_len as f64;
         count += 1.0;
         matches = evaluate_matcher(ev, &field(&matches, "next"), Value::Undefined, call, true)?;
     }
-    push_within(&mut result, &slicer.slice(position as usize, None), max)?;
+    push_within(
+        &mut result,
+        &slicer.slice(position as usize, None, &mut polled(ev))?,
+        max,
+    )?;
     Ok(Value::string(result))
 }
 
@@ -774,7 +813,11 @@ pub(super) fn split<'a>(
                         _ => Some(field_usize(&matches, "start")),
                     };
                     ev.check_array(out.len() + 1)?;
-                    out.push(Value::string(slicer.slice(start, m_start)));
+                    out.push(Value::string(slicer.slice(
+                        start,
+                        m_start,
+                        &mut polled(ev),
+                    )?));
                     start = field_usize(&matches, "end");
                     matches = evaluate_matcher(
                         ev,
@@ -786,7 +829,7 @@ pub(super) fn split<'a>(
                     count += 1.0;
                 }
                 if limit.is_none_or(|l| count < l) {
-                    out.push(Value::string(slicer.slice(start, None)));
+                    out.push(Value::string(slicer.slice(start, None, &mut polled(ev))?));
                 }
             }
         }
@@ -1303,7 +1346,6 @@ mod tests {
         assert_eq!(sub("hello", f64::NAN, None), "");
         assert_eq!(sub("hello", f64::NAN, Some(2.0)), "");
         assert_eq!(sub("a𝄞b", -2.0, Some(1.0)), "𝄞");
-        assert_eq!(utf16_substring("a𝄞b", 1, Some(3)), "𝄞");
     }
 
     /// `$substring` as it was before 0.27: every character collected into a list, and sliced as
@@ -1387,26 +1429,61 @@ mod tests {
         }
     }
 
+    /// `String.prototype.substring` as it was written before the slicer cut inside a surrogate
+    /// pair itself: the text's units, all of them collected.
+    fn utf16_substring(s: &str, from: usize, to: Option<usize>) -> String {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let len = units.len();
+        let (a, b) = (from.min(len), to.unwrap_or(len).min(len));
+        String::from_utf16_lossy(&units[a.min(b)..a.max(b)])
+    }
+
     /// Whatever it looked for before, a slicer gives what `utf16_substring` gives: inside
     /// surrogate pairs, backwards and past the end of the text included.
     #[test]
     fn a_slicer_gives_what_substring_gives() {
-        let text = "a𝄞é𝄞";
-        let offsets = 0..=8;
-        let mut slicer = Utf16Slicer::new(text);
-        for from in offsets.clone() {
-            for to in offsets.clone() {
-                assert_eq!(
-                    slicer.slice(from, Some(to)),
-                    utf16_substring(text, from, Some(to)),
-                    "{from}..{to}"
-                );
-                assert_eq!(
-                    slicer.slice(to, None),
-                    utf16_substring(text, to, None),
-                    "{to}.."
-                );
+        assert_eq!(utf16_substring("a𝄞b", 1, Some(3)), "𝄞");
+        for text in ["a𝄞é𝄞", "𝄞𝄞𝄞€", "", "𝄞"] {
+            let offsets = 0..=8;
+            let mut slicer = Utf16Slicer::new(text);
+            let mut slice = |from, to| slicer.slice(from, to, &mut Visits::unwatched()).unwrap();
+            for from in offsets.clone() {
+                for to in offsets.clone() {
+                    assert_eq!(
+                        slice(from, Some(to)),
+                        utf16_substring(text, from, Some(to)),
+                        "{from}..{to} of {text}"
+                    );
+                    assert_eq!(slice(to, None), utf16_substring(text, to, None), "{to}..");
+                }
             }
         }
+    }
+
+    /// The bytes a slicer reads, which it counts: an offset inside a surrogate pair, given again
+    /// and again, copied the whole text each time (0.40 #55); one before the last walks the text
+    /// from its start, and is counted.
+    #[test]
+    fn a_slicer_counts_what_it_reads() {
+        struct Read(usize);
+        impl value::Bytes for Read {
+            fn read(&mut self, bytes: usize) -> Result<()> {
+                self.0 += bytes;
+                Ok(())
+            }
+        }
+        let text = "𝄞".repeat(1_000);
+        let mut slicer = Utf16Slicer::new(&text);
+        let mut read = Read(0);
+        for _ in 0..1_000 {
+            assert_eq!(slicer.slice(1_001, Some(1_001), &mut read).unwrap(), "");
+        }
+        assert_eq!(read.0, 2_000);
+        for _ in 0..10 {
+            let piece = slicer.slice(1_001, Some(1_003), &mut read).unwrap();
+            assert_eq!(piece, "\u{fffd}\u{fffd}");
+        }
+        // The first goes on from 1,001; each of the others starts again.
+        assert_eq!(read.0, 2_000 + 8 + 9 * (2_004 + 4));
     }
 }

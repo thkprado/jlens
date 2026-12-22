@@ -241,7 +241,11 @@ impl Found {
     }
 }
 
-/// Finds the first match at or after `from` in the searcher's text, `text`.
+/// Finds the first match at or after `from` in the searcher's text, `text`. The bytes the
+/// search goes over, to the end of the match or of the text, are counted, here where every
+/// search passes: the backtracker counts its own steps, not the text a pattern's first
+/// characters are looked for in, nor the UTF-16 offsets counted through it, and 1,000 calls of
+/// one `next()` read 4 GB within 20,000 steps (0.40 #55).
 fn find(
     ev: &Evaluator<'_, '_>,
     re: &Regex,
@@ -249,7 +253,10 @@ fn find(
     text: &str,
     from: Offset,
 ) -> Result<Option<Found>> {
-    let Some(m) = ev.find_regex(searcher, from.byte, re.pattern.headroom)? else {
+    let found = ev.find_regex(searcher, from.byte, re.pattern.headroom)?;
+    let end = found.as_ref().map_or(text.len(), regress::Match::end);
+    ev.visit_bytes(end - from.byte)?;
+    let Some(m) = found else {
         return Ok(None);
     };
     let range = m.range();

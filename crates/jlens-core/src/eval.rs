@@ -437,6 +437,17 @@ fn walk_polls(before: usize, visits: usize) -> u64 {
     1 + ((visits - left) / per_step) as u64
 }
 
+/// What an evaluation has taken by some moment ([`Evaluator::taken`]).
+struct Taken {
+    /// Its steps.
+    steps: u64,
+    /// What counts toward the next poll of its visits, in bytes read: the visits since the last
+    /// poll, at the bytes one stands for, and the bytes too few for a visit.
+    toward: i64,
+    /// The bytes copied on the thread ([`crate::text::copied`]), 0 while it counts none.
+    copied: u64,
+}
+
 /// The most argument lists an evaluation keeps for its calls to reuse (0.32 #16): a recursion
 /// takes one back for each call it starts, and needs few more.
 const LISTS: usize = 16;
@@ -1224,6 +1235,45 @@ impl<'a> Evaluator<'_, 'a> {
         self.limits.max_steps.unwrap_or(u64::MAX) - self.steps.get() - self.reserve.get()
     }
 
+    /// What the evaluation has taken so far, the strings read since the last step counted.
+    fn taken(&self) -> Result<Taken> {
+        let (mut copied, mut left) = (0, 0);
+        if self.ropes {
+            self.ropes_read()?;
+            copied = crate::text::copied();
+            left = copied.wrapping_sub(self.copied.get());
+        }
+        let visits = u64::from(Visits::PER_STEP - self.visits_left.get());
+        Ok(Taken {
+            steps: self.steps_taken(),
+            toward: (visits * ROPE_BYTES_PER_VISIT + left) as i64,
+            copied,
+        })
+    }
+
+    /// Spends what was taken from `before` to `after`, now, `times` more: a filter evaluates once
+    /// a predicate that gives the same value for each item, and evaluating it for each would take
+    /// the same each time.
+    fn take_again(&self, before: &Taken, after: &Taken, times: usize) -> Result<()> {
+        let mut steps = (after.steps - before.steps).saturating_mul(times as u64);
+        // What it takes toward the next poll of the visits adds up to polls, and is less than
+        // before where it took one: then they are fewer than the steps above count.
+        let each = after.toward - before.toward;
+        if each != 0 {
+            let poll = i64::from(Visits::PER_STEP) * ROPE_BYTES_PER_VISIT as i64;
+            let toward = after.toward + each * times as i64;
+            steps = steps.saturating_add_signed(toward.div_euclid(poll));
+            let toward = toward.rem_euclid(poll) as u64;
+            self.visits_left
+                .set(Visits::PER_STEP - (toward / ROPE_BYTES_PER_VISIT) as u32);
+            if self.ropes {
+                let left = toward % ROPE_BYTES_PER_VISIT;
+                self.copied.set(crate::text::copied().wrapping_sub(left));
+            }
+        }
+        self.charge(steps)
+    }
+
     /// Fails with `U1004` once a level of the input could not be read from its source.
     #[inline]
     fn read_failure(&self) -> Result<()> {
@@ -1365,6 +1415,14 @@ impl<'a> Evaluator<'_, 'a> {
     #[inline]
     pub(crate) fn visit_bytes(&self, bytes: usize) -> Result<()> {
         self.visit(bytes / crate::text::BYTES_PER_VISIT)
+    }
+
+    /// Counts the bytes of looking `key` up among the fields of an object or the groups of a
+    /// group-by, which hashes it and compares it: 2,000 items under one key of 1 MB read 2 GB
+    /// within 10,000 steps, and `$merge` hashed 1.2 GB within 116 (0.40 #55).
+    #[inline]
+    pub(crate) fn visit_key(&self, key: &str) -> Result<()> {
+        self.visit_bytes(2 * key.len())
     }
 
     /// Appends `items` to `out`, each item a visit, counted a chunk at a time as they are copied,
@@ -2310,58 +2368,87 @@ impl<'a> Evaluator<'_, 'a> {
         if len == 0 {
             return Ok(false);
         }
-        let before = self.steps_taken();
-        // The predicate reads nothing from the items, so none is read for it.
+        // The predicate reads nothing from the items, so none is read for it. Each further item
+        // would take what evaluating it for the first took.
+        let mut further = len - 1;
+        let mut before = self.taken()?;
         let mut res = self.eval(predicate, &Value::Undefined, env)?;
-        // Each further item would take the steps of the first, counted on the whole budget: a
-        // read of the clock inside the predicate refills `steps`.
-        let each = self.steps_taken() - before;
-        self.charge(each.saturating_mul(len as u64 - 1))?;
-        let position = res.is_numeric()?;
-        if position {
-            res = Value::array(vec![res], 0);
+        let mut after = self.taken()?;
+        if further > 0 && after.copied != before.copied {
+            // A joined string is copied by its first read alone, so the first item may take more
+            // than the others: the second tells what each of those takes.
+            before = after;
+            res = self.eval(predicate, &Value::Undefined, env)?;
+            after = self.taken()?;
+            further -= 1;
         }
-        // The numbers each item would read, as `filter_items` counts them: those of the first
-        // before they are scanned (0.39 #42). Counted without `items_or_self`, which copies
-        // them: `items[$i]` took 7% more (0.38 #31).
-        let numbers = res.as_array().map_or(1, |a| a.items().len());
-        if numbers > 1 {
-            self.visit(numbers)?;
-        }
-        if res.is_array_of_numbers()? {
-            if numbers > 1 {
-                self.visit(numbers.saturating_mul(len - 1))?;
+        self.take_again(&before, &after, further)?;
+        // One number, the common case, needs no list of positions.
+        if res.is_numeric()? {
+            if let Some(index) = item_index(res.as_number().unwrap_or(f64::NAN), len) {
+                match array {
+                    Some(a) => a.pick(&[index], results),
+                    None => results.push(input.clone()),
+                }
             }
-            let mut indexes: Vec<usize> = res
-                .as_array()
-                .map_or(&[][..], |a| a.items())
-                .iter()
-                .filter_map(|n| item_index(n.as_number().unwrap_or(f64::NAN), len))
-                .collect();
+            return Ok(true);
+        }
+        // The values each item would read, as `filter_items` counts them, whatever they are:
+        // those of the first before they are scanned (0.39 #42).
+        let values = res.as_array().map_or(1, |a| a.items().len());
+        if values > 1 {
+            self.visit(values)?;
+        }
+        let numbers = res.is_array_of_numbers()?;
+        if values > 1 {
+            self.visit(values.saturating_mul(len - 1))?;
+        }
+        if numbers {
+            let positions = || {
+                res.as_array()
+                    .map_or(&[][..], |a| a.items())
+                    .iter()
+                    .filter_map(|n| item_index(n.as_number().unwrap_or(f64::NAN), len))
+            };
+            // As `filter_items` counts the items that several positions select (0.38 #31), and
+            // before the positions are kept: 2 million of them were copied and sorted under a
+            // limit of 10 (0.40 #55).
+            let count = positions().count();
+            if values > 1 {
+                self.check_array(results.len().saturating_add(count))?;
+            }
+            let mut indexes = Vec::with_capacity(count);
+            indexes.extend(positions());
             indexes.sort_unstable();
-            // As `filter_items` counts the items that several positions select (0.38 #31).
-            if indexes.len() > 1 {
-                self.check_array(results.len().saturating_add(indexes.len()))?;
-            }
             match array {
                 Some(a) => a.pick(&indexes, results),
                 None => results.extend(indexes.iter().map(|_| input.clone())),
             }
-        } else if boolean(&res, self)? == Some(true) {
-            match array {
-                Some(a) => results.extend(a.items().iter().cloned()),
-                None => results.push(input.clone()),
+        } else {
+            // Each item would walk the values again, in a walk of its own.
+            let before = self.steps_taken();
+            let passes = boolean(&res, self)? == Some(true);
+            let walked = self.steps_taken() - before;
+            if walked > 0 {
+                self.charge(walked.saturating_mul(len as u64 - 1))?;
+            }
+            if passes {
+                match array {
+                    Some(a) => results.extend(a.items().iter().cloned()),
+                    None => results.push(input.clone()),
+                }
             }
         }
-        Ok(position)
+        Ok(false)
     }
 
     // -----------------------------------------------------------------------------------------
     // Operators
 
     /// `=` or `!=` with a string literal operand, compared without building the literal's
-    /// value. `None` when neither operand is one, or when a tracer is attached, which is given
-    /// both operands as values.
+    /// value. `None` when neither operand is one, when it is long, as evaluating it then counts
+    /// its bytes ([`Self::literal`]), or when a tracer is attached, which is given both operands
+    /// as values.
     fn equals_literal(
         &mut self,
         op: BinaryOp,
@@ -2379,6 +2466,9 @@ impl<'a> Evaluator<'_, 'a> {
                 (Some(literal), None) => (literal, rhs_node, true),
                 (None, None) => return Ok(None),
             };
+        if literal.len() >= LONG_LITERAL {
+            return Ok(None);
+        }
         // Evaluating the literal could only fail on its guardrails, checked in its place.
         if literal_first {
             self.literal_guardrails()?;
@@ -2389,13 +2479,15 @@ impl<'a> Evaluator<'_, 'a> {
         }
         let result = match &value {
             Value::Undefined => false,
-            Value::String(s) => (**s == *literal) == (op == BinaryOp::Eq),
+            Value::String(s) => {
+                let poll: &dyn value::Poll = self;
+                value::equal_strings(s, literal, &mut { poll })? == (op == BinaryOp::Eq)
+            }
             _ => op == BinaryOp::Ne,
         };
         Ok(Some(Value::Bool(result)))
     }
 
-    /// [`Self::guardrails`] of a literal evaluated one level below the current node.
     /// A template string: its text, and the value of each embedded expression cast to a string
     /// as `&` casts it (undefined adds nothing, a function the empty string).
     fn template(
@@ -2586,6 +2678,7 @@ impl<'a> Evaluator<'_, 'a> {
         Ok(re)
     }
 
+    /// [`Self::guardrails`] of a literal evaluated one level below the current node.
     fn literal_guardrails(&self) -> Result<()> {
         if self.depth >= self.limits.max_depth {
             return Err(Error::new("D1011").with("value", self.limits.max_depth));
@@ -2836,8 +2929,7 @@ impl<'a> Evaluator<'_, 'a> {
             for (pair_index, (key_expr, _)) in pairs.iter().enumerate() {
                 // A literal key is looked up by its text: evaluating it would build a string
                 // per item, only to find the group already there.
-                let literal = string_literal(key_expr)
-                    .filter(|_| self.tracer.is_none() && self.depth < self.limits.max_depth);
+                let literal = self.literal_key(key_expr);
                 let mut evaluated: Option<Rc<str>> = None;
                 let key = match literal {
                     Some(text) => {
@@ -2855,6 +2947,7 @@ impl<'a> Evaluator<'_, 'a> {
                         }
                     },
                 };
+                self.visit_key(key)?;
                 match groups.get_mut(key) {
                     Some((data, index, len)) => {
                         if *index != pair_index {
@@ -2902,6 +2995,16 @@ impl<'a> Evaluator<'_, 'a> {
         Ok(Value::object(result))
     }
 
+    /// The text of a key that is a literal, taken without evaluating its node: not under a
+    /// tracer, which is told of the node, nor for a long one, whose bytes its evaluation counts
+    /// ([`Self::literal`]), nor past the depth that evaluating it would fail at.
+    #[inline]
+    fn literal_key<'n>(&self, key: &'n Node) -> Option<&'n str> {
+        string_literal(key).filter(|text| {
+            text.len() < LONG_LITERAL && self.tracer.is_none() && self.depth < self.limits.max_depth
+        })
+    }
+
     /// An object constructor over a single item, as `group` would build it without its groups:
     /// each key with the item as its context, then each value, in the same order.
     fn object_of_item(
@@ -2914,9 +3017,7 @@ impl<'a> Evaluator<'_, 'a> {
         // Until its value is evaluated, each key holds the index of the pair that produced it.
         let mut result = Map::with_capacity(pairs.len());
         for (pair_index, (key_expr, _)) in pairs.iter().enumerate() {
-            let literal = string_literal(key_expr)
-                .filter(|_| self.tracer.is_none() && self.depth < self.limits.max_depth);
-            let key = match literal {
+            let key = match self.literal_key(key_expr) {
                 Some(text) => {
                     self.literal_guardrails()?;
                     self.literal(key_expr, text)
@@ -2927,6 +3028,10 @@ impl<'a> Evaluator<'_, 'a> {
                     other => return Err(err_at("T1003", expr).with_value("value", &other, &*self)),
                 },
             };
+            // The first is compared with no other.
+            if pair_index > 0 {
+                self.visit_key(&key)?;
+            }
             // Each pair gives the item one key, so a key seen before comes from another pair.
             if let Err((key, _)) = result.insert_new(key, Value::Number(pair_index as f64)) {
                 return Err(err_at("D1009", expr).with("value", &*key));
@@ -3403,6 +3508,10 @@ impl<'a> Evaluator<'_, 'a> {
             (Some(literal), None) => (literal, rhs),
             (None, None) => return Ok(None),
         };
+        // A long literal counts its bytes each time it is evaluated ([`Self::literal`]).
+        if literal.len() >= LONG_LITERAL {
+            return Ok(None);
+        }
         let NodeKind::Path {
             steps,
             keep_singleton_array: false,
@@ -3436,9 +3545,12 @@ impl<'a> Evaluator<'_, 'a> {
             other => std::slice::from_ref(other),
         };
         let mut passed = 0usize;
+        // The strings as long as the literal, whose bytes are compared ([`value::equal_strings`]).
+        let mut compared = 0usize;
+        let each = literal.len() / crate::text::BYTES_PER_VISIT;
         for (i, item) in items.iter().enumerate() {
             // As in `aggregate_field`, the clock read once for each chunk, and the chunk read
-            // when the steps left pay for it.
+            // when the steps left pay for it, the most visits its items may take included.
             if i % Visits::PER_STEP as usize == 0 {
                 if i > 0 {
                     self.timeout()?;
@@ -3446,7 +3558,8 @@ impl<'a> Evaluator<'_, 'a> {
                 }
                 let chunk = (items.len() - i).min(Visits::PER_STEP as usize) as u64;
                 seen += 4 * chunk;
-                if !self.can_spend(seen) {
+                let visits = (i as u64 + chunk) * (1 + each as u64);
+                if !self.can_spend(seen + 1 + visits / u64::from(Visits::PER_STEP)) {
                     return Ok(None);
                 }
             }
@@ -3455,7 +3568,10 @@ impl<'a> Evaluator<'_, 'a> {
             }
             let passes = match functions::field(item, key_name) {
                 Value::Undefined => false,
-                Value::String(s) => (*s == *literal) == (*op == BinaryOp::Eq),
+                Value::String(s) => {
+                    compared += usize::from(s.len() == literal.len());
+                    (*s == *literal) == (*op == BinaryOp::Eq)
+                }
                 v if is_sequence(&v) => return Ok(None),
                 _ => *op == BinaryOp::Ne,
             };
@@ -3465,8 +3581,8 @@ impl<'a> Evaluator<'_, 'a> {
             return Ok(None);
         }
         // Each item that passes is a visit, as the general path counts the filter's results
-        // (0.40 #29).
-        self.visit(passed)?;
+        // (0.40 #29), and the comparisons count the bytes they read, as `=` counts them.
+        self.visit(passed.saturating_add(compared.saturating_mul(each)))?;
         // The procedure, the path, the prefix's steps, the step, and for each item the
         // comparison, the literal, the field's path and its step.
         self.charge(3 + taken + 4 * items.len() as u64)?;
@@ -3759,12 +3875,12 @@ impl<'a> Evaluator<'_, 'a> {
                 let Value::String(text) = args.next().unwrap_or_default() else {
                     return Ok(Value::Undefined);
                 };
-                // The text is read, as a built-in's is: the offset to start from, and those of
-                // the match, are counted through it (0.40 #29).
-                self.visit_bytes(text.len())?;
+                // The text is read, as a built-in's is: up to the offset to start from here, and
+                // from there by the search (0.40 #29, #55).
                 let from = match args.next() {
                     Some(Value::Number(n)) if n > 0.0 => {
                         let from = crate::regex::Offset::from_utf16(&text, n as usize);
+                        self.visit_bytes(from.byte)?;
                         // `RegExp.prototype.exec` finds nothing from a `lastIndex` past the end.
                         if from.utf16 < n as usize {
                             return Ok(Value::Undefined);
@@ -4015,11 +4131,18 @@ impl<'a> Evaluator<'_, 'a> {
                 // Each field merged is a visit, counted before the fields are copied: 500 merges
                 // of 20,000 fields took 10 million insertions under 50,000 steps (0.39 #42).
                 self.visit(update.borrow().len())?;
+                let mut keys = 0;
                 let entries: Vec<(Rc<str>, Value<'a>)> = update
                     .borrow()
                     .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(k, v)| {
+                        keys += k.len();
+                        (k.clone(), v.clone())
+                    })
                     .collect();
+                // Each key is looked up, as in `visit_key`, their bytes counted together: one by
+                // one, they made a transform 3% slower.
+                self.visit_bytes(2 * keys)?;
                 if let Value::Object(target) = m {
                     match reaches(entries.iter().map(|(_, v)| v), target, &mut self.visits())? {
                         // jsonata-js would build a circular object here, which cannot be
@@ -4071,6 +4194,10 @@ impl<'a> Evaluator<'_, 'a> {
                         _ => {
                             let keys: std::collections::HashSet<&str, foldhash::fast::RandomState> =
                                 list.iter().filter_map(Value::as_str).collect();
+                            // Each key removed is hashed, and each field's, to be looked up.
+                            let removed = keys.iter().map(|k| k.len());
+                            let fields = target.iter().map(|(k, _)| k.len());
+                            self.visit_bytes(2 * removed.chain(fields).sum::<usize>())?;
                             target.retain(|k, _| !keys.contains(k.as_ref()));
                         }
                     }

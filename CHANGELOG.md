@@ -259,6 +259,16 @@ All notable changes are recorded here. The format follows
   with its pictures (eight results of a few digits held 348 MB). A marker whose text is short
   no longer fails for its digits (`[Z0000:00t]` is "Z" under a limit of 1), and an invalid
   marker fails with its own code whatever the limit.
+- Work the step limit did not count, and counts that differed from an audit's (0.40 #55).
+  Without an audit, `=` with a string literal, `$count(items[code = "…"])`, a group's literal
+  key and a predicate that gives the same array for each item (`items[$positions]`, when it
+  holds more than numbers) counted fewer steps than the same evaluation audited, so that an
+  expression with texts of kilobytes passed under a limit its audit failed at. Counted nowhere:
+  the keys of a group-by, an object constructor, `$merge`, `$sift` and a transform (2 GB read
+  within 10,000 steps), the text each `next()` of a match searches (4.6 s within 20,000), and
+  the text `$replace` and `$split` read for the offsets a function gives. An offset inside a
+  surrogate pair no longer copies the whole text (1,000 matches: 890 → 4 ms), and a predicate's
+  positions are checked against `max_array_length` before they are collected and sorted.
 - `$clone(?)` of a text, which reads it as JSON as in jsonata-js, stays within the limits and the
   steps (0.40 #54): a million items passed `max_array_length` 10, held in 176 MB. A text nested
   from 128 to 1,000 levels, which failed with `D3141`, is read.
@@ -268,6 +278,8 @@ All notable changes are recorded here. The format follows
 - Formatting and reading dates with a picture is faster, as the picture is read without copies
   (0.40 #54): on a Ryzen, `$fromMillis` takes half the time (8.3 → 3.7 µs with the default
   picture) and `$toMillis` with a picture 19% less.
+- An index that is a variable or an expression (`items[$i]`) picks its item 5 to 9% faster on an
+  M1, with no list made for one position (0.40 #55).
 - `$base64decode` ignores a character outside Latin-1 as it ignores any other that is not a
   Base64 digit, as jsonata-js does on Node 22.24.0, 24.24.0 and 26, whose `Buffer` changed:
   `$base64decode("QUĴJD")` is `"ABC"`. It read the low byte of each UTF-16 code unit, as Node
@@ -416,6 +428,11 @@ All notable changes are recorded here. The format follows
 - The options of `$formatNumber` count a visit each, and its `minus-sign`, `infinity` and `NaN`
   one for each 16 bytes; a text given to `$clone(?)` one for each 16 bytes and one for each item
   and field it holds (0.40 #54). Only thousands of such calls, or long texts, take more steps.
+- Each search of a regular expression counts a visit for each 16 bytes it goes over, and each key
+  looked up in a group-by, an object constructor, `$merge`, `$sift` or a transform one for each
+  8 (0.40 #55): `$contains($pad("", 100000, "c"), /d/)` takes 27 steps, 21 before, and
+  `$keys([1..2000]{"a-group-key": 1})` 2,015, 2,013 before. Without an audit, the paths above
+  take the steps an audit counts, which did not change.
 
 ### Migration from 0.39
 

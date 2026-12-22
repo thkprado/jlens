@@ -1616,3 +1616,50 @@ options that share characters with the digits among them, but for the `U1001`s t
 before: a marker whose text is shorter than its digits, and an invalid one.
 
 **Size.** 757 KiB gzipped, 2 more than before, of a budget of 760.
+
+## #55: work the limits do not count, and the same count with and without a tracer
+
+**The review's cases** (a probe on the Ryzen under Windows, one run each: the outcome and the time
+under the limit the review gave, without a tracer; under a tracer the first four failed before
+too):
+
+| | Limit | Before | After |
+|---|---:|---:|---:|
+| `[1..100].($s = "…")`, texts of 200 KB | 1,000 | passed, 1 ms | `U1006`, 2 ms |
+| `$count(items[code = "…"])`, the same | 1,000 | passed, 2 ms | `U1006`, 1 ms |
+| `[1..500]{"…": 1}`, a key of 200 KB | 5,000 | passed, 2 ms | `U1006`, 1 ms |
+| `[1..1000][$arr]`, 10,000 numbers and a text | 5,000 | passed, 0.2 ms | `U1006`, 0.2 ms |
+| `[1..2000]{$k: 1}`, a key of 1 MB | 10,000 | passed, 41 ms | `U1006`, 5 ms |
+| `$merge` of 100 objects of 12 keys of 1 MB | 1,000 | passed, 96 ms | `U1006`, 10 ms |
+| `$sift` over the same | 5,000 | passed, 199 ms | `U1006`, 15 ms |
+| `$replace`, 1,000 matches at one offset inside a pair, 800 KB | 15,000 | passed, 890 ms | passes, 4 ms |
+| The same, each match behind the last | 15,000 | passed, 1,370 ms | `U1006`, 134 ms |
+| `$m.next()` 1,000 times over 4 MB | 20,000 | passed, 4,596 ms | `U1006`, 294 ms |
+
+**The core** (`cargo xtask ab 2cef9399 .` on the M1, medians of nine or ten rounds). The whole
+workload read −2.9% to +2.2% in `evaluate`, and −1.8% to +3.2% in `source`, where the most was
+`index in a variable`: a predicate that gives one number now picks its item without an array for
+the number and a list for the position, which more than pays for the count. A first form counted a
+transform's keys one by one, and made it 3% slower; they are counted together, as they are copied.
+The final code, and the forms it touches, which the workload does not have:
+
+| | `evaluate` | `source` | `document` |
+|---|---:|---:|---:|
+| `index in a variable` | −8.2% | −5.1% | −9.4% |
+| `transform` | +0.1% | +0.6% | +0.1% |
+| `recursion`, whose path did not change | +0.8% | +0.2% | +1.2% |
+| `$merge(items)` | −2.2% | −0.5% | −3.5% |
+| `items.$sift(function($v, $k) { $k != 'tax' })` | +0.1% | +2.1% | +0.4% |
+| A transform that deletes two fields | +2.2% | +1.8% | +2.2% |
+| `group-by` * | −2.5% | −2.3% | −2.0% |
+| `items[[0..19]].code` of 10,000 * | −2.7% | −2.8% | −6.2% |
+| `items.(type = 'electronic')` * | +0.9% | +0.6% | +1.0% |
+| The same with texts of 31 bytes, compared * | +0.9% | +1.1% | +0.7% |
+| `$count(items[type = 'electronic'])` * | +0.9% | −0.5% | −0.9% |
+| An object of ten fields for each item * | −1.6% | −1.7% | −2.5% |
+| `$replace` of each word by a function, 20 KB * | +0.1% | −0.6% | −0.5% |
+| `$split` by a regular expression, 20 KB * | −0.4% | −0.3% | −0.3% |
+
+\* Measured before the transform's keys were counted together, the only change after.
+
+**Size.** 758 KiB gzipped, 1 more than before, of a budget of 760.

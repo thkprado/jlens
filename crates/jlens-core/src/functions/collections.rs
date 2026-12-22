@@ -161,6 +161,7 @@ pub(super) fn sift<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
             obj.clone(),
         );
         if boolean(&call(ev, &func, args, c)?, ev)? == Some(true) {
+            ev.visit_key(&key)?;
             out.insert(key, value);
         }
     }
@@ -330,6 +331,7 @@ pub(super) fn merge<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<
             let o = o.borrow();
             visits.add(o.len())?;
             for (k, v) in o.iter() {
+                ev.visit_key(k)?;
                 out.insert(k.clone(), v.clone());
             }
         }

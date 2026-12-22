@@ -71,7 +71,8 @@ timeout, a limit an application does not set changes nothing.
    - a literal key of a group charges one step for each item it is looked up for;
    - a constant predicate charges, after its one evaluation, the steps of that evaluation
      once more for each further item. The predicate gives the same value for each item and
-     reads nothing from it, so its count is the same for each.
+     reads nothing from it, so its count is the same for each. Since 0.40 #55 it charges what
+     is too little for a step as well, and all that testing each item would read (point 2).
 
    `$eval` runs in the same evaluator, so the text it evaluates spends the same budget, and
    parsing that text costs no step. A tail call run by the trampoline counts the nodes of the
@@ -154,6 +155,27 @@ timeout, a limit an application does not set changes nothing.
    by 20% (an added `Result` there). The aggregates' fast paths count the polls of the two walks the
    general path takes over the values, the signature's check of `a<n>` and the function's
    own, so that `$sum(items.p)` takes the same steps with and without a tracer.
+
+   Since 0.40 #55 the other fast paths count what the general path counts too, not only the
+   nodes they skip. `=` with a string literal, and the count of a filter by it, count the bytes
+   they compare; a literal of 1,024 bytes or more, an operand or a group's key, is evaluated,
+   which counts it, not skipped. A constant predicate charges for each further item all that
+   its evaluation took, the visits and the bytes too few for a step among them, and what each
+   item would read of its value, whether it holds numbers or anything else; it is evaluated a
+   second time when the first made the text of a joined string, which only a first read
+   copies. A property compares the count with an audit's, at the limits beside it, over
+   literals, keys and values of 40,000 bytes and positions among other values. It charges every
+   item before it counts the positions its value selects, so where an evaluation passes
+   `max_array_length` and the step limit at once, `U1006` may come without a tracer where an
+   audit gives `U1001`.
+
+   Looking up a key of the input among a group-by's groups or an object's fields counts its
+   bytes twice, as it is hashed and compared: in a group-by, an object constructor, `$merge`,
+   `$sift` and a transform. Each search of a regular expression counts the bytes it goes over,
+   to the end of its match or of the text, after it: applying one counted its whole text, and a
+   match's `next()`, which can be called many times from one place, nothing. `$replace` and
+   `$split` with a function as the matcher count the text they walk to find its offsets and
+   the pieces they copy.
 
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
