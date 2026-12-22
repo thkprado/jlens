@@ -305,6 +305,20 @@ All notable changes are recorded here. The format follows
   catches it, evaluates another expression whose host function throws the same exception, and
   throws it again: it reported the call of the first host function, with the exception as the
   cause (0.40 #58). `evaluate` threw the right exception.
+- The type of a result where the language service said more than the evaluation gives, or less
+  (0.40 #59). `items[]` may be an empty array, so `($a := items[]; $sum($a.price))` may be
+  undefined; so may `[a, b].c`, which is `[]` without `a` and `b`, and `$max` of it is undefined
+  then. `$max`, `$min` and `$average` of an array known to have items (`$max([1, id])`) no longer get `W0214`. An
+  array that a constructor builds inside a path is one item of the result
+  (`(rows.[a, b])[0]` is an array), as is an array among those a filter kept; `[]` after a sort
+  gives an array; an array of arrays has the type `array`, where it was unknown; `*` over an
+  array of arrays, `$distinct` of a value that `[]` keeps an array, and a value that may be a
+  regular expression are typed as they evaluate. The callbacks of `$map`, `$filter`, `$sort` and
+  the like are given the items of an array of arrays as arrays, not their items:
+  `$map(rows, function($r){ $r = [1] })` got a false `W0215`.
+- The language service checks the names in a filter or a group-by after a call that `~>` applies,
+  `items ~> $sort()[bogus]` (0.40 #59). Neither is ever evaluated, in jsonata-js too, which the
+  book now says: `([3, 1, 2] ~> $sort())[0]` filters the result.
 
 ### Changed
 

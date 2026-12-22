@@ -2337,7 +2337,8 @@ fn arrays_are_typed_as_the_functions_give_them() {
         ("$sort(prices)", vec![Array]),
         ("$append(grid, grid)[0]", vec![Array]),
         ("$append(prices, tags)[0]", vec![Number, String]),
-        ("$filter(grid, function($r) {true})[0]", vec![Array]),
+        // One row alone is the value, whose items the index reads: 7 of `[[7]]`.
+        ("$filter(grid, function($r) {true})[0]", vec![Number, Array]),
         ("$filter(prices, function($v) {$v > 1})[0]", vec![Number]),
         ("$single(grid, function($r) {true})[0]", vec![Number]),
     ] {
@@ -2828,4 +2829,60 @@ fn hover_tells_a_type_only_where_it_is_known() {
     let text = "(true ? o : $unbound).x";
     assert_eq!(either.hover(text, 22).unwrap().contents, "`x`: unknown");
     assert_eq!(svc.hover("s", 0).unwrap().contents, "`s`: string");
+}
+
+/// What `~>` applies to a call reads its filters and its group-by too, though neither is ever
+/// evaluated: they bind to the call, which is made without them (0.40 #59).
+#[test]
+fn filters_after_an_applied_call_are_checked() {
+    let svc = order_service();
+    let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter()
+            .map(|(c, s)| (c.to_string(), s.to_string()))
+            .collect()
+    };
+    for (text, expected) in [
+        ("items ~> $sort()[bogus]", &[("W0201", "bogus")][..]),
+        ("items ~> $sort()[price > 1]", &[]),
+        ("items ~> $sort(){'k': bogus}", &[("W0201", "bogus")]),
+        ("items ~> $sort(){type: price}", &[]),
+        (
+            "total ~> $string()[$upprcase($)]",
+            &[("W0202", "$upprcase")],
+        ),
+        (
+            "total ~> $string{'k': $upprcase($)}",
+            &[("W0202", "$upprcase")],
+        ),
+    ] {
+        assert_eq!(located(&svc, text), own(expected), "{text}");
+    }
+    let expr = jlens_core::Expression::compile("[3, 1] ~> $sort()[0]").unwrap();
+    let value = expr.evaluate(None, &jlens_core::Bindings::new()).unwrap();
+    assert_eq!(value, Some(json!([1, 3])));
+}
+
+/// A callback over an array of arrays is given arrays, which its items were taken for; and what
+/// may be a function has no type to show (0.40 #59).
+#[test]
+fn callbacks_over_arrays_of_arrays_and_functions_among_values() {
+    let svc = arrays_service();
+    for (text, codes) in [
+        ("$map(grid, function($r) { $r = [1] })", &[][..]),
+        ("$filter(grid, function($r) { $r[0] > 1 })", &[]),
+        ("$map(grid, function($r) { $r + 1 })", &["W0215"]),
+        ("$map(prices, function($p) { $p + 1 })", &[]),
+        ("$map(tags, function($t) { $t + 1 })", &["W0209"]),
+        ("$sort(grid, function($a, $b) { $a[0] > $b[0] })", &[]),
+    ] {
+        assert_eq!(diagnostic_codes(&svc, text), codes, "{text}");
+    }
+    let shown = |text: &str| {
+        svc.hover(text, text.rfind("$v").unwrap() + 1)
+            .unwrap()
+            .contents
+    };
+    assert_eq!(shown("($v := tags[0]; $v)"), "`$v`: string");
+    assert_eq!(shown("($v := tags[0] ?? /s/; $v)"), "`$v`");
+    assert_eq!(shown("($v := $uppercase ~> $count; $v)"), "`$v`");
 }

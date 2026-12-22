@@ -84,20 +84,32 @@ known (an operand of arithmetic or an order comparison, the argument of a built-
 fully known either: it may be undefined.
 
 A type also tells a sequence from an array. `Ty::sequence` is the span of the operand that may
-make the value several values gathered in an array: a step that runs over several items (after
-a step that gave arrays, but for one whose filters are all numbers, `items[0]`), a filter that
-may keep several, `$filter`, `$keys`. `Ty::form` tells whether the value is the shapes
-themselves or an array of them (an array constructor, `$sort` of the items of its argument,
-`$append` of the items of each, one level, `$split`), or either. `$filter` keeps the shapes of
-its argument, a sequence whose arrays it flattens one level, as a step's do.
-Paths read the items of both. A filter's result is the items of its value, one level down (not
-every level, as a step's context is). A literal index takes one item, and an index after it
-an item of that item (`rows[0][1]`); of a tuple it takes the item at its position
-(`Shape::prefix_items`, `Ty::item_at`), where the value is one array: not a sequence, nor the
-result of a step over items that are arrays themselves, which reads the values of them all. A
-path with a tuple stream (`@$v`, `#$i`) gives what its
-steps run against, which the walker does not follow: its type is unknown. A built-in's result
-has the type of its signature (`n`, `s`, `b`).
+make the value several values gathered in an array: a step that runs over several items (after a
+step that gave arrays, but for one whose filters are all numbers, `items[0]`), a filter that may
+keep several, `$filter`, `$keys`. `Ty::form` tells whether the value is the shapes themselves or
+an array of them (an array constructor, `$sort` of the items of its argument, `$append` of the
+items of each, one level, `$split`), or either, and `Ty::empty` whether that array may be empty.
+It has one level: an array built of arrays has items that are arrays, whose own items are not
+told. `$filter` gives a sequence of the items of its argument.
+
+Paths read the items of both, one level down (`Ty::read_items`), but for what the evaluation keeps
+whole (`Ty::whole`): an array that a constructor builds inside a path, one for each item
+(`(meta.[a, b]).$count($)` is 2), and an array among those a test kept, whose items are read only
+where it is the one kept (`(rows[test])[0]`). An array that `[]` keeps (`Ty::kept`) is a sequence,
+and loses its brackets again as the last step of a path, or in `$distinct`. The document is
+wrapped by the engine where it is an array (`Ty::document`), so that a path which starts with a
+block or a call runs once over it, and over each item of any other array. A filter's result is the
+items of its value, one level down (not every level, as a step's context is). A literal index
+takes one item, and an index after it an item of that item (`rows[0][1]`); of a tuple it takes the
+item at its position (`Shape::prefix_items`, `Ty::item_at`), where the value is one array: not a
+sequence, nor the result of a step over items that are arrays themselves, which reads the values
+of them all. A path with a tuple stream (`@$v`, `#$i`) gives what its steps run against, which the
+walker does not follow: its type is unknown. A built-in's result has the type of its signature
+(`n`, `s`, `b`).
+
+`Ty::function` tells whether a value may be a function or hold one: a built-in's name, a lambda,
+a regular expression, a variable not known. `~>` composes two functions, so what it gives after
+such a value is not known; a value of the documents, known or not, never is one.
 
 `LanguageService::result_type` turns the root's type into a `ResultType`: the JSON types it may
 have (an array for a sequence or an array form, and the values of a sequence), and the spans
@@ -106,8 +118,11 @@ that make it undefined or a sequence. With an expected type declared
 over the whole expression), `W0213` (another type too: at the sequence's operand when the other
 type is only the array a sequence makes, over the whole expression otherwise) and `W0214`
 (undefined, at its cause). A text with a syntax error gets none. The suite test checks every
-result the typing knows against the result of the case (1,047 of 1,401 expressions are typed,
-805 always defined), and a property does the same for random expressions against their sample.
+result the typing knows against the result of the case (1,294 of 1,678 expressions are typed,
+965 always defined), and two properties do the same for random expressions: one joins tokens
+over a sample, the other (`tests/results.rs`) joins expressions, so that each function reads
+what paths, constructors and other functions give, over documents whose arrays are empty or
+not and whose root is an object or an array.
 
 While walking, the walker reports *events* to a visitor:
 - a field reference, with the context it is looked up in;

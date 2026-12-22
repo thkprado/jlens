@@ -46,6 +46,22 @@ pub(crate) struct Ty<'s> {
     /// Where [`Ty::form`] is an array of the shapes: whether that array may be empty, as one
     /// built of values that may be undefined is (`[customer.address]`, `$sort(items)`).
     pub empty: bool,
+    /// The value may be a function, or hold one: a built-in's name, a lambda, a regular
+    /// expression, a variable or a result not known. A value of the documents never is, known
+    /// or not. `~>` composes two functions, where it calls the right one with any other value.
+    pub function: bool,
+    /// The value may be an array of the shapes, or one of the shapes that is an array, which
+    /// what reads the value takes as one value: an array that a path built with a constructor
+    /// (`(meta.[a, b]).$count($)` is 2), or one of several that a test kept (`rows[$[0] > 1]`,
+    /// whose items are rows, but for one row alone, which gives its own items).
+    pub whole: bool,
+    /// The value may be a sequence that `[]` keeps an array where it has one item (`note[]`):
+    /// the path that gives it as its last step, and `$distinct`, give that item alone.
+    pub kept: bool,
+    /// The context an expression is evaluated against, which the engine wraps where it is an
+    /// array: a path that starts with a block or a call runs once over it, where it runs over
+    /// the items of an array that is the context inside a path.
+    pub document: bool,
 }
 
 /// What a filter leaves for the filter after it to read, as the evaluation gives it: the one
@@ -68,7 +84,9 @@ impl Held {
         let kept = || Ty {
             shapes: ty.shapes.clone(),
             partial: ty.partial,
+            function: ty.function,
             form: ty.form,
+            empty: ty.empty,
             ..Ty::default()
         };
         match self {
@@ -121,9 +139,17 @@ pub(crate) enum Form {
 }
 
 impl<'s> Ty<'s> {
+    /// A value that may be anything, a function included.
     pub fn unknown() -> Self {
         Ty {
-            shapes: Vec::new(),
+            function: true,
+            ..Ty::data()
+        }
+    }
+
+    /// A value not known that is no function and holds none: one of a document, or of the host.
+    pub fn data() -> Self {
+        Ty {
             partial: true,
             ..Ty::default()
         }
@@ -134,14 +160,16 @@ impl<'s> Ty<'s> {
         Ty::default()
     }
 
-    /// A value of one JSON type without fields: a literal, the result of an operator.
+    /// A value of one JSON type without fields: a literal, the result of an operator, an array
+    /// whose items are not told.
     pub fn literal(ty: JsonType) -> Self {
-        static SHAPES: LazyLock<[Shape; 4]> = LazyLock::new(|| {
+        static SHAPES: LazyLock<[Shape; 5]> = LazyLock::new(|| {
             [
                 JsonType::Null,
                 JsonType::Boolean,
                 JsonType::Number,
                 JsonType::String,
+                JsonType::Array,
             ]
             .map(|t| {
                 let mut shape = Shape::default();
@@ -172,6 +200,9 @@ impl<'s> Ty<'s> {
             }
         }
         self.partial |= other.partial;
+        self.function |= other.function;
+        self.whole |= other.whole;
+        self.kept |= other.kept;
         self.undefined = self.undefined.or(other.undefined);
         self.sequence = self.sequence.or(other.sequence);
         self.empty |= other.empty;
@@ -194,7 +225,54 @@ impl<'s> Ty<'s> {
         self.sequence = None;
         self.undefined = None;
         self.empty = empty;
+        self.whole = false;
+        self.kept = false;
         self
+    }
+
+    /// The items that what reads this value finds in it, one level down: a path's next step, a
+    /// filter, a callback or an array constructor.
+    fn read_items(&self) -> Ty<'s> {
+        if self.whole {
+            Held::Either.read(self)
+        } else {
+            self.items()
+        }
+    }
+
+    /// This value as `[]` gives it: an array of its items, of one too.
+    fn keep_array(&self) -> Self {
+        let mut array = (self.read_items().into_item()).into_array(self.may_be_empty());
+        array.undefined = self.undefined;
+        array.kept = true;
+        array
+    }
+
+    /// This value as one item of an array that keeps it as it is: an array built of the shapes
+    /// is one array there, whose items are not told ([`Form`] has one level).
+    fn into_item(self) -> Self {
+        let array = Ty {
+            function: self.function,
+            ..Ty::literal(JsonType::Array)
+        };
+        let values = || Ty {
+            form: Form::Value,
+            empty: false,
+            whole: false,
+            kept: false,
+            ..self
+        };
+        match self.form {
+            Form::Value => values(),
+            Form::Array => array,
+            Form::Either => values().union(array),
+        }
+    }
+
+    /// Whether this value may itself be a function: an array built of functions is none, where
+    /// a sequence of one of them is it.
+    pub fn may_be_function(&self) -> bool {
+        self.function && (self.form != Form::Array || self.sequence.is_some())
     }
 
     /// Whether this value may add no items to an array built of it: where it may be
@@ -225,6 +303,7 @@ impl<'s> Ty<'s> {
     fn items_at(&self, position: Option<usize>) -> Ty<'s> {
         let mut out = Ty {
             partial: self.partial,
+            function: self.function,
             ..Ty::default()
         };
         let push = |shape: Sh<'s>, out: &mut Ty<'s>| {
@@ -287,6 +366,7 @@ impl<'s> Ty<'s> {
     /// one value whose shapes are all arrays.
     fn always_array(&self) -> bool {
         !self.partial
+            && !self.may_be_function()
             && self.sequence.is_none()
             && match self.form {
                 Form::Array => true,
@@ -297,6 +377,11 @@ impl<'s> Ty<'s> {
                             .all(|s| s.types.iter().all(|t| *t == JsonType::Array))
                 }
             }
+    }
+
+    /// Whether this value, or one of a sequence of them, may be an array.
+    fn may_be_array(&self) -> bool {
+        self.form != Form::Value || self.has_arrays()
     }
 
     /// Whether one of the shapes may be an array.
@@ -351,8 +436,11 @@ impl<'s> Ty<'s> {
     /// Whether `*` on this value may give nothing: an array may be empty, an item may not be an
     /// object, or an object may have none of its fields.
     fn may_have_no_fields(&self) -> bool {
+        let elements = self.elements();
         self.may_be_empty()
-            || self.elements().shapes.iter().any(|s| {
+            || elements.function
+            || (elements.shapes.is_empty() && !elements.partial)
+            || elements.shapes.iter().any(|s| {
                 s.types.iter().any(|t| *t != JsonType::Object)
                     || !s.fields.values().any(|f| f.required)
             })
@@ -391,8 +479,8 @@ impl<'s> Ty<'s> {
             }
         }
         let mut out = Ty {
-            shapes: Vec::new(),
             partial: self.partial,
+            function: self.function,
             ..Ty::default()
         };
         let mut arrays = Vec::new();
@@ -433,12 +521,16 @@ impl<'s> Ty<'s> {
     pub fn field(&self, name: &str, at: Span) -> Ty<'s> {
         let elements = self.elements();
         let mut out = Ty {
-            shapes: Vec::new(),
             partial: elements.partial,
+            function: elements.function,
             ..Ty::default()
         };
-        // The lookup finds nothing in an empty array, at any depth (`x` over `[[]]`).
-        let mut miss = self.may_be_empty() || self.may_hold_empty_arrays();
+        // The lookup finds nothing in an empty array, at any depth (`x` over `[[]]`), nor in a
+        // function or another value of no shape that is known to have no fields.
+        let mut miss = self.may_be_empty()
+            || self.may_hold_empty_arrays()
+            || elements.function
+            || (elements.shapes.is_empty() && !elements.partial);
         for shape in &elements.shapes {
             let field = shape.shape.fields.get(name);
             miss |= shape.types.iter().any(|t| *t != JsonType::Object)
@@ -477,7 +569,7 @@ impl<'s> Ty<'s> {
                 set.push(c);
             }
         }
-        if self.partial || self.shapes.is_empty() {
+        if self.partial || self.function || self.shapes.is_empty() {
             return None;
         }
         let mut shapes = Symbols::default();
@@ -542,8 +634,8 @@ impl<'s> Ty<'s> {
 
     fn all_field_values(&self) -> Ty<'s> {
         let mut out = Ty {
-            shapes: Vec::new(),
             partial: self.elements().partial,
+            function: self.function,
             ..Ty::default()
         };
         for (_, f, defs) in self.fields() {
@@ -559,8 +651,8 @@ impl<'s> Ty<'s> {
 
     fn descendants(&self) -> Ty<'s> {
         let mut out = Ty {
-            shapes: Vec::new(),
             partial: self.partial,
+            function: self.function,
             ..Ty::default()
         };
         // Iterative, so that a deep schema cannot overflow the stack. `seen` holds the shapes
@@ -713,7 +805,19 @@ impl<'s> Walker<'s, '_> {
                 keep_singleton_array,
             } => {
                 let mark = scope.len();
-                let mut cur = ctx.clone();
+                let first = steps.first();
+                let simple = first.is_some_and(Self::is_simple_step);
+                // A first step that looks no field up runs over the items of an array too, but
+                // for a variable, an array constructor, and the document, which is one item.
+                let runs = !simple
+                    && !ctx.document
+                    && ctx.may_be_array()
+                    && first.is_some_and(|s| {
+                        !matches!(s.kind, NodeKind::Variable { .. }) && !s.attrs().cons_array
+                    });
+                let mut cur = if runs { ctx.items() } else { ctx.clone() };
+                // The steps, and what they hold, are evaluated against the array itself.
+                cur.document = false;
                 let mut result = Ty::unknown();
                 // Where the path may give nothing. Each step is walked against one item, and
                 // gives nothing where its result for an item may be undefined, a filter may
@@ -726,11 +830,11 @@ impl<'s> Walker<'s, '_> {
                 // that gave arrays, or a sequence. A step that runs over several items gives a
                 // sequence, as does a filter that may keep several. Over an array, a first step
                 // that looks fields up runs over its items; another, a block or a function
-                // (`(1 + 1).$string()`), is evaluated once, against the array.
-                let mut undefined = None;
-                let mut several = (ctx.has_arrays()
-                    && steps.first().is_some_and(Self::is_simple_step))
-                .then(|| steps.first().map_or(node.span, |s| s.span));
+                // (`(1 + 1).$string()`), is evaluated once against the document, and for each
+                // item inside a path.
+                let start = first.map_or(node.span, |s| s.span);
+                let mut undefined = (runs && ctx.may_be_empty()).then_some(start);
+                let mut several = (runs || (simple && ctx.has_arrays())).then_some(start);
                 let mut sequence = None;
                 // A step that may be anything, and so may give an array: the steps after it run
                 // over several items where one of them is known (`$v.$$.id`); where none is,
@@ -744,6 +848,16 @@ impl<'s> Walker<'s, '_> {
                 // a step that does not read its context gives it (`$v.$$`), it may be
                 // undefined there.
                 let mut unknown_before = None;
+                // Whether a step may give a function, or a value that holds one.
+                let mut function = false;
+                // From the first step that makes tuples on, a step's arrays give their items.
+                let mut tuple = false;
+                // The last step built an array for each item it ran over, which the path's
+                // sequence keeps whole.
+                let mut whole = false;
+                // The array constructor that starts the path may give an empty array, which is
+                // then the path's value: `[note].$` is `[]` without a note.
+                let mut starts_empty = false;
                 let last = steps.len().saturating_sub(1);
                 for (i, step) in steps.iter().enumerate() {
                     // A step that a parent operator (`%`) refers to binds the item it is
@@ -752,11 +866,21 @@ impl<'s> Walker<'s, '_> {
                         let item = if i == 0 { cur.elements() } else { cur.clone() };
                         scope.push((label.clone(), item));
                     }
-                    let res = self.step(step, &cur, scope);
+                    let res = self.step(step, &cur, i == 0, scope);
+                    function |= res.function;
                     if i < last && res.partial {
                         unknown_before = unknown_before.or(Some(step.span));
                     }
                     let cons = i == 0 && step.attrs().cons_array;
+                    tuple |= step.attrs().tuple;
+                    // An array constructor after the first step gives one array for each item,
+                    // which the next step reads whole (`items.[price].$count($)`); its filters
+                    // read the items.
+                    whole = i > 0
+                        && !tuple
+                        && step.attrs().cons_array
+                        && matches!(step.kind, NodeKind::Array { .. })
+                        && step.attrs().stages.is_empty();
                     // An array the step may give: a shape of one, or a value built as one, such
                     // as a variable bound to an array constructor (`$p.($)`).
                     let arrays = !cons && (res.has_arrays() || res.form != Form::Value);
@@ -769,7 +893,15 @@ impl<'s> Walker<'s, '_> {
                         )
                     });
                     let empty = res.may_be_empty() || (lookup && res.may_hold_empty_arrays());
-                    if !cons && empty && (i < last || several.is_some()) {
+                    if cons && i < last {
+                        starts_empty = res.may_be_empty();
+                        // A block that starts so is read as the constructor is, and gives the
+                        // steps after it nothing where its value is no array: `([1].$).$`.
+                        if !res.always_array() {
+                            undefined = undefined.or(Some(step.span));
+                        }
+                    } else if !cons && !whole && empty && (i < last || several.is_some()) {
+                        // One the path builds is an item where it is empty too.
                         undefined = undefined.or(Some(step.span));
                     }
                     if !res.partial {
@@ -781,7 +913,14 @@ impl<'s> Walker<'s, '_> {
                     // items one level down, as the path's sequence gives them, so that the
                     // items of `array<array<T>>` are arrays (`m.($count($))`), or tuples whose
                     // positions are known.
-                    let mut elements = Self::read_after(step, &res);
+                    let mut elements = if whole {
+                        Ty {
+                            whole,
+                            ..res.clone()
+                        }
+                    } else {
+                        Self::read_after(step, &res)
+                    };
                     // What the filters keep. A literal index, `point[1]`, takes one item: of a
                     // tuple, the item at its position, and an index after it takes an item
                     // of that item, `rows[0][1]`. The position holds where the step gives one
@@ -885,7 +1024,7 @@ impl<'s> Walker<'s, '_> {
                             kept_several.is_some() || kept.has_arrays() || kept.form != Form::Value,
                             kept.partial,
                         ),
-                        None => (arrays || cons, res.partial),
+                        None => ((arrays && !whole) || cons, res.partial),
                     };
                     if gives_several {
                         several = several.or(Some(step.span));
@@ -893,6 +1032,9 @@ impl<'s> Walker<'s, '_> {
                         anything = anything.or(Some(step.span));
                     }
                     // A filter gives the items it keeps.
+                    if let Some(kept) = &mut kept {
+                        kept.whole = kept_several.is_some() && kept.may_be_array();
+                    }
                     let res = kept.unwrap_or(res);
                     // Other steps are walked whole, group-by included.
                     if let Some(group) = &step.attrs().group
@@ -912,21 +1054,41 @@ impl<'s> Walker<'s, '_> {
                 }
                 if let Some(group) = &node.attrs().group {
                     let elements = result.elements();
-                    for (k, v) in &group.pairs {
-                        self.walk(k, &elements, scope);
-                        self.walk(v, &elements, scope);
-                    }
-                    result = Ty::unknown();
+                    result = self.object(&group.pairs, &elements, scope);
                 } else {
                     if !result.partial {
                         undefined = undefined.or(unknown_before);
                     }
                     result.undefined = undefined;
                     result.sequence = sequence;
-                    // `[]` keeps the result an array, of one item too: the items of the
-                    // sequence, or of the array the path gives. An empty one is undefined.
-                    if *keep_singleton_array {
-                        result = result.items().into_array(false).or_undefined(undefined);
+                    if whole {
+                        // The array built for one item, or an array of those of several.
+                        if sequence.is_some() {
+                            let (one, empty) = (result.items(), result.may_be_empty());
+                            result = one.union(result.into_item()).into_array(empty);
+                            result.undefined = undefined;
+                        }
+                        result.whole = true;
+                    } else if result.kept {
+                        // The items `[]` kept in an array are the path's sequence, or the array
+                        // that had no sequence to keep (`meta.(sizes[])`).
+                        let empty = result.may_be_empty();
+                        let mut items = result.items();
+                        if empty {
+                            items = items.union(Ty::scalar().into_array(true));
+                        }
+                        items.undefined = undefined;
+                        items.sequence = sequence.or(steps.last().map(|s| s.span));
+                        result = items;
+                    }
+                    if starts_empty {
+                        result = result.union(Ty::scalar().into_array(true));
+                    }
+                    // `[]` keeps the result an array: the path's own, and that after a sort,
+                    // which is the node's. An array constructor's is then an item.
+                    if *keep_singleton_array || node.attrs().keep_array {
+                        result.whole |= starts_empty;
+                        result = result.keep_array();
                     }
                 }
                 // A tuple stream (`@$v`, `#$i`) gives what its steps are evaluated against,
@@ -940,10 +1102,12 @@ impl<'s> Walker<'s, '_> {
                             .any(|t| matches!(t, Stage::Index { .. }))
                 });
                 scope.truncate(mark);
+                // Those may be the context, and any step's value.
+                result.function |= tuples && (ctx.function || function);
                 return result.unknown_if(tuples);
             }
             NodeKind::Name { .. } | NodeKind::Wildcard | NodeKind::Descendant => {
-                self.step(node, ctx, scope)
+                self.step(node, ctx, false, scope)
             }
             NodeKind::Variable { name, .. } => {
                 let ty = match name.as_str() {
@@ -1026,30 +1190,22 @@ impl<'s> Walker<'s, '_> {
                     let item_ty = self.walk(item, ctx, scope);
                     // An item that is not an array constructor is appended: an array it gives
                     // adds its items, as the evaluator's constructor does, and an undefined
-                    // value adds nothing.
+                    // value adds nothing. An array constructor's array is one item.
                     ty = ty.union(match item.kind {
                         NodeKind::Array { .. } => {
-                            empty = false;
-                            item_ty
+                            empty &= item_ty.undefined.is_some();
+                            item_ty.into_item()
                         }
                         _ => {
                             empty &= item_ty.may_add_nothing();
-                            item_ty.items()
+                            item_ty.read_items().into_item()
                         }
                     });
                 }
-                // An array is always there, empty where its items are undefined. An array of
-                // arrays has items the shapes do not tell.
-                let nested = ty.form != Form::Value;
-                ty.into_array(empty).unknown_if(nested)
+                // An array is always there, empty where its items are undefined.
+                ty.into_array(empty)
             }
-            NodeKind::Object { pairs } => {
-                for (k, v) in pairs {
-                    self.walk(k, ctx, scope);
-                    self.walk(v, ctx, scope);
-                }
-                Ty::unknown()
-            }
+            NodeKind::Object { pairs } => self.object(pairs, ctx, scope),
             NodeKind::Condition {
                 condition,
                 then,
@@ -1114,18 +1270,26 @@ impl<'s> Walker<'s, '_> {
             }
             NodeKind::Apply { lhs, rhs } => {
                 let value = self.walk(lhs, ctx, scope);
+                let attrs = rhs.attrs();
+                let bare = attrs.predicate.is_empty() && attrs.group.is_none();
                 match &rhs.kind {
-                    NodeKind::Function { procedure, args } => self.call(
-                        rhs.span,
-                        procedure,
-                        args,
-                        Some((lhs.span, value)),
-                        ctx,
-                        scope,
-                    ),
-                    // `x ~> $f` is the call `$f(x)`.
-                    NodeKind::Variable { .. } if rhs.attrs().predicate.is_empty() => {
-                        self.call(rhs.span, rhs, &[], Some((lhs.span, value)), ctx, scope)
+                    NodeKind::Function { procedure, args } => {
+                        let applied = Some((lhs.span, value));
+                        let ty = self.call(rhs.span, procedure, args, applied, ctx, scope);
+                        // The call is made without its filters and its group-by, which bind to
+                        // it and are never evaluated: `x ~> $sort()[0]` is `x ~> $sort()`. They
+                        // are read as they are meant, over what it gives.
+                        if !bare {
+                            self.filtered(rhs, ty.clone(), scope);
+                        }
+                        ty
+                    }
+                    // `x ~> $f` is the call `$f(x)`, unless `x` is a function too: the two are
+                    // composed, and the result is a function.
+                    NodeKind::Variable { .. } if bare => {
+                        let composed = value.may_be_function();
+                        let ty = self.call(rhs.span, rhs, &[], Some((lhs.span, value)), ctx, scope);
+                        if composed { Ty::unknown() } else { ty }
                     }
                     _ => {
                         self.walk(rhs, ctx, scope);
@@ -1163,18 +1327,26 @@ impl<'s> Walker<'s, '_> {
             NodeKind::Number { .. } => Ty::literal(JsonType::Number),
             NodeKind::Bool { .. } => Ty::literal(JsonType::Boolean),
             NodeKind::Null => Ty::literal(JsonType::Null),
-            NodeKind::Regex { .. } => Ty::scalar(),
+            // A function of a string; an argument of `$match` or `$replace` that is known.
+            NodeKind::Regex { .. } => Ty {
+                function: true,
+                ..Ty::scalar()
+            },
             // The item bound by the step the operator refers to; unknown where that step is
             // not in scope here (inside a block that ended, or a step the walk cannot type).
             NodeKind::Parent { label, .. } => self.lookup(label, scope),
             NodeKind::Placeholder | NodeKind::Error { .. } => Ty::unknown(),
         };
-        let mut ty = ty;
+        self.filtered(node, ty, scope)
+    }
+
+    /// The type of `node`, whose value before its filters and its group-by is typed as `ty`.
+    fn filtered(&mut self, node: &Node, mut ty: Ty<'s>, scope: &mut Scope<'s>) -> Ty<'s> {
         // Whether the filters so far were literal indexes, each of which takes one item of
         // one value: the next one takes an item of that item. A step read outside a path may
         // read the items of several arrays.
         let mut one = !Self::is_simple_step(node);
-        let mut held = Held::Value;
+        let mut held = if ty.whole { Held::Either } else { Held::Value };
         // What a group-by reads of the value: its items, or what the last filter held.
         let mut next = Held::Value;
         let stages = &node.attrs().predicate;
@@ -1203,6 +1375,7 @@ impl<'s> Walker<'s, '_> {
                         let mut kept = held.read(&ty);
                         kept.undefined = ty.undefined;
                         kept.sequence = sequence;
+                        kept.whole = sequence.is_some() && kept.may_be_array();
                         kept
                     }
                 };
@@ -1220,24 +1393,36 @@ impl<'s> Walker<'s, '_> {
         };
         let elements = next.read(&ty);
         // `[]` keeps what a filter gives an array, of one item too, as in a path: `1[][0]` is
-        // `[1]`, and an index that selects an array gives that array (0.35 #9). Without a
-        // filter, the value is kept as it is unless it is a sequence, which it may not be.
+        // `[1]`, and an index that selects an array gives that array (0.35 #9), empty or not.
+        // Without a filter, the value is kept as it is unless it is a sequence, which it may not
+        // be.
         if node.attrs().keep_array && stages.iter().any(|s| matches!(s, Stage::Filter { .. })) {
-            let undefined = ty.undefined;
-            ty = ty.items().into_array(false).or_undefined(undefined);
+            ty = ty.keep_array();
         }
         if let Some(group) = &node.attrs().group {
-            for (k, v) in &group.pairs {
-                self.walk(k, &elements, scope);
-                self.walk(v, &elements, scope);
-            }
-            return Ty::unknown();
+            return self.object(&group.pairs, &elements, scope);
         }
         ty
     }
 
-    /// The result of one path step. Its stages and group-by are handled by the path.
-    fn step(&mut self, step: &Node, ctx: &Ty<'s>, scope: &mut Scope<'s>) -> Ty<'s> {
+    /// The type of the object that `pairs` build of `ctx`, whose fields are not told.
+    fn object(&mut self, pairs: &[(Node, Node)], ctx: &Ty<'s>, scope: &mut Scope<'s>) -> Ty<'s> {
+        let mut object = Ty::data();
+        for (k, v) in pairs {
+            self.walk(k, ctx, scope);
+            object.function |= self.walk(v, ctx, scope).function;
+        }
+        object
+    }
+
+    /// The result of one path step. Its stages and group-by are handled by the path, whose
+    /// `first` step runs over the items of an array `ctx`.
+    fn step(&mut self, step: &Node, ctx: &Ty<'s>, first: bool, scope: &mut Scope<'s>) -> Ty<'s> {
+        // Whether the items the step runs over may be arrays.
+        let in_arrays = |ctx: &Ty<'s>| match first {
+            true => ctx.items().may_be_array(),
+            false => ctx.may_be_array(),
+        };
         match &step.kind {
             NodeKind::Name { name } => {
                 (self.visit)(Event::Field {
@@ -1246,7 +1431,15 @@ impl<'s> Walker<'s, '_> {
                     ctx,
                     scope,
                 });
-                ctx.field(name, step.span)
+                let mut ty = ctx.field(name, step.span);
+                // Looked up in an array among the items, it gives a sequence of what those of
+                // the array hold, whose arrays are flattened (`meta.[$].sizes`).
+                if in_arrays(ctx) {
+                    let empty = ty.may_be_empty().then_some(step.span);
+                    ty = ty.or_undefined(empty);
+                    ty.sequence = Some(step.span);
+                }
+                ty
             }
             // The values of the fields: several where an object may have more than one.
             NodeKind::Wildcard => {
@@ -1257,6 +1450,11 @@ impl<'s> Walker<'s, '_> {
                 let others =
                     (ctx.elements().shapes.iter()).any(|s| !s.shape.other_shapes().is_empty());
                 if others || ctx.fields().len() > 1 {
+                    ty.sequence = Some(step.span);
+                }
+                // An array among the items gives its own, at every level (`rows.*`).
+                if in_arrays(ctx) {
+                    ty = ty.union(ctx.elements()).or_undefined(Some(step.span));
                     ty.sequence = Some(step.span);
                 }
                 ty
@@ -1289,6 +1487,7 @@ impl<'s> Walker<'s, '_> {
         });
         match last {
             Some(expr) if !Self::number_filter(expr) => Held::Either.read(res),
+            None => res.read_items(),
             _ => res.items(),
         }
     }
@@ -1334,14 +1533,40 @@ impl<'s> Walker<'s, '_> {
         )
     }
 
-    fn lambda(&mut self, def: &LambdaDef, hints: &[Ty<'s>], ctx: &Ty<'s>, scope: &mut Scope<'s>) {
+    /// Walks a lambda whose parameters have the types `hints`, unknown past them, and gives the
+    /// type of its body.
+    fn lambda(
+        &mut self,
+        def: &LambdaDef,
+        hints: &[Ty<'s>],
+        ctx: &Ty<'s>,
+        scope: &mut Scope<'s>,
+    ) -> Ty<'s> {
         let mark = scope.len();
         for (i, p) in def.params.iter().enumerate() {
             (self.visit)(Event::Bind { name: p });
             scope.push((p.clone(), hints.get(i).cloned().unwrap_or_else(Ty::unknown)));
         }
-        self.walk(&def.body, ctx, scope);
+        let ty = self.walk(&def.body, ctx, scope);
         scope.truncate(mark);
+        ty
+    }
+
+    /// Whether `node` names a function whose result is no function and holds none: a declared
+    /// one, whose result is JSON, or a built-in that does not give what it was given.
+    fn gives_data(&self, node: &Node, scope: &Scope<'s>) -> bool {
+        let NodeKind::Variable { name, .. } = &node.kind else {
+            return false;
+        };
+        let hidden = scope.iter().any(|(v, _)| v == name);
+        let declared = self.functions.iter().any(|(f, _)| f == name);
+        let external = self.externals.iter().any(|(v, _)| v == name);
+        let built_in = !external
+            && name != "append"
+            && !PASSTHROUGH.contains(&name.as_str())
+            && !OPAQUE.contains(&name.as_str())
+            && built_ins().iter().any(|f| f.name == name);
+        !hidden && (declared || built_in)
     }
 
     /// The type of a call: `span` is the call's, `applied` the value applied with `~>`.
@@ -1360,22 +1585,33 @@ impl<'s> Walker<'s, '_> {
             _ => None,
         };
         let mut typed: Vec<(Span, Ty<'s>)> = applied.into_iter().collect();
+        // Whether the arguments may give the result a function: one is, or holds one, but for a
+        // callback that gives none.
+        let mut function = typed.iter().any(|(_, t)| t.function);
         for arg in args {
             let first = typed.first().map_or_else(Ty::unknown, |(_, t)| t.clone());
             match &arg.kind {
                 NodeKind::Lambda(def) if typed.len() == 1 => {
-                    // Type the parameters of callbacks from the array they iterate over.
-                    let elements = first.elements();
+                    // Type the parameters of callbacks from the array they iterate over, one
+                    // level: the items of an array of arrays are arrays.
+                    let elements = first.read_items();
                     let hints = match name {
                         Some("map" | "filter" | "single") => vec![elements, Ty::scalar(), first],
                         Some("sort") => vec![elements.clone(), elements],
                         Some("reduce") => vec![Ty::unknown(), elements],
                         _ => Vec::new(),
                     };
-                    self.lambda(def, &hints, ctx, scope);
+                    function |= self.lambda(def, &hints, ctx, scope).function;
                     typed.push((arg.span, Ty::unknown()));
                 }
-                _ => typed.push((arg.span, self.walk(arg, ctx, scope))),
+                _ => {
+                    let ty = self.walk(arg, ctx, scope);
+                    let callback = !typed.is_empty()
+                        && (matches!(arg.kind, NodeKind::Regex { .. })
+                            || self.gives_data(arg, scope));
+                    function |= ty.function && !callback;
+                    typed.push((arg.span, ty));
+                }
             }
         }
         if let Some(name) = name {
@@ -1421,11 +1657,9 @@ impl<'s> Walker<'s, '_> {
         let undefined = match gives {
             GivesUndefined::Never => None,
             GivesUndefined::For(n) => args(n),
-            // Undefined for an empty array, which a sequence never is (it is undefined then).
+            // Undefined for an empty array.
             GivesUndefined::Maybe if matches!(name, "max" | "min" | "average") => {
-                let empty = types.first().is_none_or(|t| {
-                    t.partial || t.form != Form::Value || (t.sequence.is_none() && t.may_be_empty())
-                });
+                let empty = (types.first()).is_none_or(|t| t.partial || t.may_be_empty());
                 args(1).or(empty.then_some(span))
             }
             GivesUndefined::Maybe => args(1).or(Some(span)),
@@ -1434,18 +1668,35 @@ impl<'s> Walker<'s, '_> {
         let mut ty = match name {
             // An array of the items, even of one value: `$sort(5)` is `[5]`.
             "sort" | "reverse" | "shuffle" => {
+                // One of a single item is the argument itself.
                 let first = first();
                 let empty = first.partial || first.may_be_empty();
-                first.items().into_array(empty)
+                let mut ty = first.read_items().into_item().into_array(empty);
+                ty.kept = first.kept;
+                ty
             }
-            // The items kept, a sequence of them: the shapes stay those of the argument, whose
-            // arrays the sequence flattens one level, as a path's do.
+            // The items kept, a sequence of them, as a filter gives it.
             "filter" => {
-                let mut kept = first();
+                let mut kept = first().read_items();
                 kept.sequence = Some(span);
+                kept.whole = kept.may_be_array();
                 kept
             }
-            "single" => first().items(),
+            "single" => first().read_items(),
+            // Of a sequence that `[]` keeps an array, the values are a sequence that nothing
+            // keeps: one alone is that value.
+            "distinct" => {
+                let mut ty = first();
+                if ty.kept {
+                    let empty = ty.may_be_empty();
+                    ty = ty.items();
+                    if empty {
+                        ty = ty.union(Ty::scalar().into_array(true));
+                    }
+                    ty.sequence = Some(span);
+                }
+                ty
+            }
             "append" => {
                 // An array, undefined only where both arguments are; one argument alone, as it
                 // is, where the other is undefined.
@@ -1461,10 +1712,12 @@ impl<'s> Walker<'s, '_> {
                 let either = alone(&a, &b) || alone(&b, &a);
                 // Each argument adds its items, one level: an array of arrays adds its arrays.
                 let empty = a.may_add_nothing() && b.may_add_nothing();
-                let mut ty = a.items().union(b.items()).into_array(empty);
+                let items = |t: &Ty<'s>| t.read_items().into_item();
+                let mut ty = items(&a).union(items(&b)).into_array(empty);
                 if either {
                     ty.form = Form::Either;
                 }
+                ty.kept = a.kept || b.kept;
                 ty.undefined = undefined;
                 return ty;
             }
@@ -1476,7 +1729,10 @@ impl<'s> Walker<'s, '_> {
                 ty
             }
             _ if PASSTHROUGH.contains(&name) => first(),
-            _ if OPAQUE.contains(&name) => Ty::unknown(),
+            _ if OPAQUE.contains(&name) => Ty {
+                function: function || name == "eval",
+                ..Ty::data()
+            },
             // The type its signature gives.
             _ => match result_symbol(name) {
                 Some('n') => Ty::literal(JsonType::Number),
@@ -1492,7 +1748,7 @@ impl<'s> Walker<'s, '_> {
 
 /// The type of the result of a call to a declared function whose signature is `signature`: the
 /// type its result symbol names, where it is `n`, `s`, `b`, `l` or a choice of them (`(sn)`),
-/// unknown otherwise and without a signature. Never undefined: `jlens-core` does not check a host
+/// unknown otherwise and without a signature, though no function: the result is JSON. Never undefined: `jlens-core` does not check a host
 /// function's result against its signature, which is the application's promise; a function that
 /// may give nothing is declared without a result type.
 pub(crate) fn declared_result(signature: Option<&str>) -> Ty<'static> {
@@ -1506,7 +1762,7 @@ pub(crate) fn declared_result(signature: Option<&str>) -> Ty<'static> {
             .unwrap_or(r)
     });
     let Some(symbols) = symbols.filter(|s| !s.is_empty()) else {
-        return Ty::unknown();
+        return Ty::data();
     };
     let mut ty: Option<Ty<'static>> = None;
     for c in symbols.chars() {
@@ -1515,7 +1771,7 @@ pub(crate) fn declared_result(signature: Option<&str>) -> Ty<'static> {
             's' => JsonType::String,
             'b' => JsonType::Boolean,
             'l' => JsonType::Null,
-            _ => return Ty::unknown(),
+            _ => return Ty::data(),
         };
         let one = Ty::literal(one);
         ty = Some(match ty {
@@ -1523,7 +1779,7 @@ pub(crate) fn declared_result(signature: Option<&str>) -> Ty<'static> {
             None => one,
         });
     }
-    ty.unwrap_or_else(Ty::unknown)
+    ty.unwrap_or_else(Ty::data)
 }
 
 /// The symbol of the result type in the signature of the built-in function `name`, `<s-:n>` for

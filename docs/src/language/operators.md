@@ -233,6 +233,19 @@ Account.Order.Product.(Price * Quantity) ~> $sum() ~> $round(1)
 => "HELLO WORLD"
 ```
 
+A filter or a group-by binds more tightly than `~>`. After a call on its right it is never
+evaluated, in jsonata-js too; to filter the result, put the chain in parentheses:
+
+```jsonata-example
+[3, 1, 2] ~> $sort()[0]
+=> [1, 2, 3]
+```
+
+```jsonata-example
+([3, 1, 2] ~> $sort())[0]
+=> 1
+```
+
 With functions on both sides, `~>` composes them into a new function; see
 [Function composition](programming.md#function-composition). A
 [regular expression](regex.md) on the right tests a string, which is useful in filters.

@@ -241,7 +241,7 @@ fn accepts(expected: &[JsonType], t: JsonType) -> bool {
 
 /// The JSON types a value of `ty` may have, when it is defined, `None` when they are not known.
 fn result_types(ty: &Ty<'_>) -> Option<Vec<JsonType>> {
-    if ty.partial || ty.shapes.is_empty() {
+    if ty.partial || ty.may_be_function() || ty.shapes.is_empty() {
         return None;
     }
     let mut out: Vec<JsonType> = Vec::new();
@@ -1613,7 +1613,7 @@ impl LanguageService {
     fn root_ty(&self) -> Ty<'_> {
         match &self.schema {
             Some(s) => Ty::of(&s.root, &s.definitions),
-            None => Ty::unknown(),
+            None => Ty::data(),
         }
     }
 
@@ -1638,7 +1638,7 @@ impl LanguageService {
             }
             if cur.shapes.is_empty() {
                 // A path the schema does not have.
-                cur = Ty::unknown();
+                cur = Ty::data();
             }
         }
         (cur, parents)
@@ -1650,7 +1650,7 @@ impl LanguageService {
             .map(|(n, s)| {
                 let ty = s
                     .as_ref()
-                    .map_or_else(Ty::unknown, |s| Ty::of(&s.root, &s.definitions));
+                    .map_or_else(Ty::data, |s| Ty::of(&s.root, &s.definitions));
                 (n.clone(), ty)
             })
             .collect()
@@ -1677,7 +1677,8 @@ impl LanguageService {
             functions: &functions,
             visit,
         };
-        let (ctx, parents) = self.context_tys();
+        let (mut ctx, parents) = self.context_tys();
+        ctx.document = self.context.is_empty();
         // A parent operator that refers past the expression reads a value of the context's path.
         let mut scope: Vec<(String, Ty<'s>)> = ast
             .slots
@@ -2502,7 +2503,7 @@ fn variable_summary(ty: &Ty<'_>) -> Option<String> {
     let [shape] = ty.shapes.as_slice() else {
         return None;
     };
-    if ty.partial {
+    if ty.partial || ty.function {
         return None;
     }
     let one = summary(shape.shape, shape.defs);

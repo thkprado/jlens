@@ -583,8 +583,9 @@ where an operand is, and these may be undefined:
 - a step over an array that may be empty, as `$sum(items.price) > 100` is when `items` is `[]`
   (`$sum` of nothing is undefined). An array with `minItems` of at least 1 is never empty, and
   inference gives `minItems: 1` to an array no sample had empty;
-- a function that may give nothing, such as `$lookup`, `$max` of an empty array or `$keys` of
-  an object without fields, and a condition without `else`;
+- a function that may give nothing, such as `$lookup`, `$max` of an array that may be empty
+  (`$max([1, total])` is always there) or `$keys` of an object without fields, and a condition
+  without `else`;
 - a step of no known type, such as a variable declared without a shape, followed by a step
   that does not read it: `$v.$$.total > 100` is undefined where `$v` gives nothing, and points
   at `$v`.
@@ -598,12 +599,15 @@ so the signature is the application's promise. Declare a function that may give 
 that cannot read its argument, without a result type (`<jj>`), and its calls are not known. A
 variable of the expression of the same name hides the function, as it does during evaluation, and
 so does a variable declared to the service, in the typing, the checks of calls, hover and `uses`.
-`x ~> $f` is the call `$f(x)`, typed as one.
+`x ~> $f` is the call `$f(x)`, typed as one, unless `x` may be a function: `~>` then composes the
+two, and the result, a function, is not known. A field, and what a declared function gives, never
+is a function; a variable that the service does not know may be one.
 
 A path over several items gives a **sequence**: one value alone, or several in an array.
 `lines.price` is a number for an order of one line and an array for an order of two, so a
 result expected to be a number gets `W0213`, pointing at `lines`; `$sum(lines.price)` is one
-number. An array constructor, `[price]`, and functions such as `$sort` always give an array.
+number. An array constructor, `[price]`, `[]` after a path, `lines[]`, and functions such as
+`$sort` always give an array; one that may be empty has no greatest or average value.
 
 Where the typing does not know the type, nothing is reported: a function the expression
 defines, a declared function whose signature gives no result type it knows, an object constructor, a path that binds `@$v` or `#$i`, a variable declared without a
