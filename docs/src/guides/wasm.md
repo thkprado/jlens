@@ -46,8 +46,8 @@ The `wasm-bindgen` CLI must be the exact version in `Cargo.lock`, and the task c
 |---|---|
 | `jlens.js` | The ES module |
 | `jlens.d.ts` | TypeScript declarations |
-| `jlens_bg.wasm` | The WebAssembly module: about 1.9 MiB, 738 KiB gzipped |
-| `jlens.global.js` | The package as one classic script, the module embedded: about 2.6 MiB, 1,060 KiB gzipped |
+| `jlens_bg.wasm` | The WebAssembly module: about 2.0 MiB, 776 KiB gzipped |
+| `jlens.global.js` | The package as one classic script, the module embedded: about 2.7 MiB, 1,102 KiB gzipped |
 | `jlens.global.d.ts` | TypeScript declarations of its global, `jlens` |
 | `package.json` | npm metadata: `"type": "module"`, `exports`, `types` |
 
@@ -106,11 +106,11 @@ It also serves what cannot resolve the `.wasm` file: a classic worker loads it w
 import declares it too; a classic script references it with
 `/// <reference types="jlens-wasm/global" />`.
 
-Its cost is size: the `.wasm` in base64 is a third larger, about 2.6 MiB, and 1,060 KiB gzipped
-against 738 KiB for `jlens_bg.wasm`, as base64 compresses less well
+Its cost is size: the `.wasm` in base64 is a third larger, about 2.7 MiB, and 1,102 KiB gzipped
+against 776 KiB for `jlens_bg.wasm`, as base64 compresses less well
 ([serving the module](#serving-the-module) compares them). A page that loads it pays for the
-whole module even if it never calls `init`, and the npm package unpacks to 4.7 MB, of which the
-script takes 2.6 MB. Starting is no slower: in Node.js 22, reading
+whole module even if it never calls `init`, and the npm package unpacks to 5.0 MB, of which the
+script takes 2.8 MB. Starting is no slower: in Node.js 22, reading
 the script and `init()` take about 19 ms, and the module with its bytes about 26 ms. `jlens.js`
 does not change, nor what importing it loads. Each loads a module of its own, so a page that
 loads both has two instances, with classes that do not mix.
@@ -157,14 +157,14 @@ These were tried with the policies above sent as headers, in Edge 158 and Firefo
 
 | What the page loads | Size | gzip | brotli |
 |---|---|---|---|
-| `jlens.js` and `jlens_bg.wasm` | 43 KiB + 1.9 MiB | 9 + 738 KiB | 8 + 542 KiB |
-| `jlens.global.js` | 2.6 MiB | 1,060 KiB | 749 KiB |
+| `jlens.js` and `jlens_bg.wasm` | 44 KiB + 2.0 MiB | 9 + 776 KiB | 8 + 570 KiB |
+| `jlens.global.js` | 2.7 MiB | 1,102 KiB | 781 KiB |
 
-The sizes of 0.39, brotli at its highest quality, 11. To serve the module small:
+The sizes of 0.40, brotli at its highest quality, 11. To serve the module small:
 
 - **Compress `jlens_bg.wasm` with brotli**, sent with `Content-Encoding: br`: a quarter smaller
   than with gzip. A server that compresses as it sends often uses a lower quality (at 5, the
-  module is 625 KiB); compressing the file once when deploying, at quality 11, and serving that
+  module is 657 KiB); compressing the file once when deploying, at quality 11, and serving that
   copy keeps the smaller size.
 - **Send it with `Content-Type: application/wasm`.** `init()` then compiles the module with
   `WebAssembly.instantiateStreaming`, while it downloads. With any other type, it warns on the

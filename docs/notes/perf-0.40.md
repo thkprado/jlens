@@ -1909,3 +1909,139 @@ Upstream walks the right arms of a chain without recursing. Past 64 terms the fo
 a balanced tree, whose left arms still recursed, with a larger frame than before: the fork walks both.
 
 **Size.** 775.6 KiB gzipped, of the 800 of the budget, 774.7 before.
+
+
+## #14: the plan's code checked whole, and the release measured
+
+Measured on 2026-12-23 on the M1 against v0.39.0, at `be058dd`, whose library code is that of
+`3e58909` (the two commits after it change tests). Thermal pressure nominal at each step; Rust
+1.100.1, Node.js 24.23.0, OpenJDK 25.0.5.1, Python 3.14.11 (3.14.10 for 0.39). One new version since
+0.39: `jsonatapy` 2.3.4 (2.3.2). jsonata-js 2.3.3 is the control; jsonata2js 0.1.2, `jsonata2py`
+0.1.3, jsonata-python 0.7.2 (run once as a control), jsonata-java 0.9.11 and jsonata-jvm-compiler
+1.0.7 have not changed. Scripts and logs: M1 `~/workspaces/logs/m040-14.sh`, its steps named in its
+header, and `m040-14/`.
+
+**What the checks found**, before any measure:
+
+- **Three counts of steps that depended on what was not the expression.** The step properties, run
+  longer, met an evaluation whose count changed with a tracer after an error: what a lazy value read
+  before the error was counted on one path alone (`spent_by`, `264d268`). They also met a transform
+  under an audit, whose walk over the value it stores counted the items of the input that the input
+  had not read yet, a count that followed the order of the reads: it counts no item of the input,
+  read or not (`3e58909`; `Value::is_input`).
+- **Two tests that asked for a time.** `guardrails_stop_a_regex_being_compiled` asked a compilation
+  that steps stop to end in 2 s, which CI's macOS runner on Intel did not (run 51324755123, the only
+  job that failed on `e7ddc47`): the bound is now asked of the timeout alone (`0b6e8e3`). The step
+  properties compared a run that had ended for its timeout, on a loaded machine (`be058dd`).
+- Reading the files of the row found no defect.
+
+**The checks**, on the final code. On the Ryzen: `cargo test --workspace`, `cargo xtask wasm-test`,
+`java`, the Python suite, `stack-check`, `gen-docs --check`, `doc-check`, `cargo doc`, fmt and
+clippy; `cargo xtask differential --cases 20000` (seed 1798029753222622700; and 1798027102320763200
+on `e7ddc47`) with no difference; `regex-differential --cases 20000` (seed 1798027147517631800) with
+none, but the four patterns of V8's known bugs. `jlens-schema`'s `results` (two runs of 500,000
+cases of each property), `asking_is_loading_again` (100,000) and `a_chain_of_definitions_loads`
+(2,500, twice). On the M1: the core's `robustness.rs` (107 tests) and `reads` (11) with
+`PROPTEST_CASES=100000`, in 1,175 s; the step properties 5 × 60,000 and 3 × 120,000 cases;
+`cargo test --workspace`. The fuzz workflow on `e7ddc47` (run 51326999279) and on `be058dd` (run
+51404551824), every target green.
+
+**The sizes.** The module, built with `cargo xtask wasm`: 2,064,695 bytes, 775.8 KiB gzipped (737.9
+for 0.39.0, +5.1%; the budget is 800), 569.5 KiB with brotli at quality 11, 657.2 at quality 5;
+`jlens.global.js` 1,101.5 KiB gzipped, 781.1 with brotli; `jlens.js` 9.2 KiB gzipped; the npm
+package unpacks to 5.0 MB. The WebAssembly guide's tables have these numbers. The JAR of the seven
+targets, from CI's artifact of `e7ddc47` (run 51324755123): 13,685,218 bytes against 12,683,117 on
+Maven Central (+7.9%). The wheel for macOS on ARM: 1,464,439 bytes against 1,393,133 (+5.1%).
+
+**The comparisons**, 0.39.0 against `be058dd`:
+
+- **Natively**, `cargo xtask ab v0.39.0 HEAD`, 10 rounds, twice in each mode, then twice built
+  aligned. Aligned, `evaluate` −7.3 to +1.4%, `document` −10.6 to +1.4%, `source` −5.8 to +1.8%;
+  plain, no case more than 3.0% slower (`transform` against a `Document`, +1.2% aligned). Faster in
+  each: `index in a variable` (−5.5 to −10.6%, #55), `number formatting` (−5.4 to −7.8%), `max and
+  min` (−1.8 to −7.2%), `shipping rule` (−1.9 to −5.2%), `filter + aggregate` (−1.8 to −5.0%).
+  `regex over a long text` is 1.1 to 1.6% slower in each. The two cases that index one item, which
+  #28 left slower, are level (`index into 10,000 items`, −1.6 to +1.1%) and faster, so nothing is
+  left to follow. The 2,000 rules in turn: 3.77 → 2.20 µs, −36.5 to −43.6% (#44); in a row, level.
+- **Python**, `python.py ab`, two comparisons of five rounds, on Python 3.14.11: with Python
+  values −8.2 to +2.0%, marked faster `path` (0.57 → 0.54 µs), `number formatting`, `recursion` and
+  the two indexes; against a `Document` −9.0 to +2.1%, marked faster `names over items`, `filter +
+  aggregate`, `number formatting`, `recursion`, `shipping rule`, `index in a variable` and `max and
+  min`. The slowest in both, `regex over a long text`, +1.4 to +2.1%, as natively.
+- **WebAssembly**, `compare.mjs --pkg --engines jsonata-js`, four processes of each build
+  alternated: `evaluate` −3.7 to +2.3%, `evaluateJson` −3.4 to +3.1%, against a `Document` −3.1 to
+  +2.8% (`regex over a long text`, +2.3 to +3.1%, the slowest in the three), jsonata-js within
+  +3.8%. 0.39.0's module, built again and run beside it, reads up to 3.7% slower than in its own
+  table, and jsonata-js up to 3.0%: the day, not the code.
+- **Java**, `cargo xtask java-compare ab`, OpenJDK 25.0.5.1:
+  - `cases`, five rounds: every case level or faster. Over Java objects `path` 0.875 → 0.701 µs,
+    `names over items` −5.1%, `max and min` −6.3%, the indexes −13 and −15%; against a `Document`
+    `number formatting` −9.1%, `index in a variable` −9.9%; `regex over a long text` +1.8%.
+    `filter + aggregate` over Java objects, which #63 saw in two groups of times: 20 rounds, 54.4
+    (53.9 to 55.8) → 52.6 µs (51.9 to 53.2), one group in each.
+  - `documents`, five rounds: `items[0].name` −15.6%, `$count` −23% and `$` −33.6% over Java objects.
+    One case read slower, `$sum(items.price)` over 100,000 Java objects, +14.3% with a spread of
+    16.7%: alone, ten rounds, it is level (19.2 ms in both). It takes 14.4 ms when the part of 1,000
+    items ran before it in the JVM and 19.2 when it did not.
+  - `threads`: JSON text −2.7 to +6.9%, Java objects +0.4 to +2.5%, more being better.
+  - `rules`, 2,000 of them, five rounds. One thread, a `Document`: 1.657 → 1.627 µs in a row, 3.400 →
+    1.827 in turn (−46%, #44); built aligned 1.605 → 1.609 and 3.376 → 1.827, so where #45 left
+    the code costs one thread nothing. Java objects: 3.17 → 2.96 and 5.10 → 3.54 µs. In turn on 1, 2, 4
+    and 8 threads, evaluations a second +83, +101, +114 and +67% (8 threads: 1.44 → 2.39 million);
+    over Java objects 8 threads make 4.2 times as many in a row (361,000 → 1.51 million) and 3.7
+    times in turn (359,000 → 1.33 million; #48).
+  - `functions`, which 0.39.0 cannot run (`Read.union` is new): against the JAR before #47, three
+    rounds, a round of 140 tasks on 8 threads whose rules call a Java function 541 → 55 ms, on 40 626 →
+    53, on 200 613 → 54; one thread 303 → 272. Against the JAR before #50, nine rounds, a round of tasks
+    takes 1.9 to 8.1% more: followed below.
+**Six numbers that looked like regressions**, each followed: five are not the code's, and the last
+is left without its cause (`m040-14b.sh` to `m040-14m.sh`, logs in `m040-14/bis/`, `rulesone/` and
+`fixed/`):
+
+- **`Document::new`** read 46.9 µs in the native table's three copies, where 0.39.0's table has 39.
+  Alone, the same program reads 40.5 µs; the program of the same commit built in another directory
+  reads 40.8 in its whole run and 40.7 alone; 0.39.0's reads 39.6 and 39.3. Twelve commits of the
+  plan, alone, 40.0 to 41.5. So +3%, and the rest is what the cases before it left in that program's
+  memory: the page has 41 µs.
+- **`audit/full`** reads 3.93 ms where 0.39.0's program reads 3.78 (+4%), built aligned too.
+  Bisected to #42's `c40ff00`, which touches the parser of JSON text alone, code an audit does not
+  run. In a program of its own (1,000 audits, `/usr/bin/time -l`), 59.56 million instructions an
+  audit for 0.39.0, 59.80 before #42 and after it, 58.73 now (−1.4%), and 3.78 to 3.81 ms for
+  0.39.0, 3.84 to 3.91 now: placement in criterion's program. `decisions` 454 → 391 µs (−14%) came
+  with #30's `c47cda3`.
+- **`names over items`** against a `Document` in criterion's program, 1.71 → 1.91 µs, between
+  `40ef60d` and `de967a7`; built aligned 1.70 → 1.75, and `cargo xtask ab` −0.8 to +1.0%: placement,
+  as `transform`'s 169 → 174 µs, which came with `c40ff00` and `f73e649`.
+- **The interrupt on `γράμματα` with `i`** costs 20% (22.4 → 27.0 µs), 1% in 0.39.0's build.
+  Bisected to #26's `5e091c0`, whose count is in arms this case does not take. #26's own logs, with
+  the dependencies of that day, read the case 29.7 µs with an interrupt and without one, before the
+  change and after it. It is one of three times the compiler gives that loop.
+- **`functions` since #50**, a rule that filters 141 items, no host function. Natively, 14 commits
+  from 0.39.0 to `be058dd`: 2.527 to 2.536 million instructions an evaluation (+0.3%, from #54's
+  `2cef939`) and 137 to 145 µs with no trend, 139.8 and 139.6 at the ends. In the JVM
+  (`/usr/bin/time -l`, a run of 10,000 evaluations taken from one of 30,000), 1.99 to 2.05 million
+  in eight JARs, 2.05 in 0.39.0's and 2.03 in the final one. The time follows the build: 0.39.0 128
+  µs, #48 119, #50 119, before #52 124, after it 118, final 125; built aligned 122, #50 127, final
+  120, the order reversed. In the harness's own first table, four JVMs each, the same two aligned
+  JARs read the other way: the final one 8 to 10% above #50's without the host function, −1 to +4%
+  with it.
+- **`rules` over Java objects**, one thread: the final JAR's runs spread 16 to 19% in
+  `java-compare`, with a median of 2.96 µs in a row against 0.39.0's 3.17, but built aligned 3.40
+  against 3.14. The same table alone, 16 JVMs each, eight of them with the `Document`'s part first:
+  2.92 to 3.00 µs in all (3.13 to 3.26 for 0.39.0; #48 brought it to 2.9). What sets the slow runs
+  off in the harness was not found.
+
+**The tables.** Natively, `bench-table`, three copies within 1.8%, but `Document::new` (above).
+Python: three runs of jlens and `jsonatapy`, one of jsonata-python, within 1.8% of its column;
+`jsonatapy` 2.3.4 against 2.3.2: `regex` −20%, `regex` converted once −23%, `transform` with Python
+values +30% (517 → 671 µs), the others within 9%; `python.py limits` gives 2.3.2's answers.
+WebAssembly: above. Java: two JVMs, the faster of each time, jlens up to 5% apart but the times of a
+microsecond or less; jsonata-java within 10% of its columns (`path`, `names over items` and the
+index into 10,000 items 9% slower, `recursion` from JSON text 9% faster), jsonata-jvm-compiler
+within 9% but `transform` (27 → 34 µs) and the index in a variable (6.8 → 35 µs, which 0.38's run
+read too); both keep their columns, as their versions have not changed. From JSON text jlens reads 1
+to 6% above 0.39.0's table, as the others do; against 0.39.0's JAR on the same day it is level. The
+regular expression engine, aligned, three runs of each variant: `alternation of words` 137 → 29.4 µs
+and compiling the e-mail pattern 8.6 → 6.6 µs (#65), the others within 4% of 0.39.0's table. The
+interrupt costs 5.2% over the 17 cases of that table, where it cost 3.1% (4.4% without the two cases
+of a literal with `i`), and 4.7% over the 23.

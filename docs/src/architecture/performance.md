@@ -6,14 +6,14 @@ the most from it.
 
 ## Summary
 
-Measured for 0.39.0 on an Apple M1 ([below](#benchmarks)), on eighteen expressions over a 24 KB
+Measured for 0.40.0 on an Apple M1 ([below](#benchmarks)), on eighteen expressions over a 24 KB
 order and an array of 10,000 items:
 
 | Platform | Against the reference | Against the fastest other engine |
 |---|---|---|
 | Rust | `customer.name` in 0.11 µs, a 30-line rule in 42 µs against a `Document` | – |
 | Node.js (WebAssembly) | faster than jsonata-js on 16 of 18 cases with `evaluate`, all 18 against a `Document`, by up to 520× | jsonata2js, which compiles to JavaScript, is faster on 15 of 18 |
-| Python | fastest of the Python packages on 15 of 18 cases with Python values, 16 of 18 against a `Document`; 19 to 226× jsonata-python | jsonata2py leads on `names over items` and the index into 10,000 items, it and jsonatapy on `path`; jsonatapy on `path` and that index once converted |
+| Python | fastest of the Python packages on 15 of 18 cases with Python values, 16 of 18 against a `Document`; 19 to 239× jsonata-python | jsonata2py leads on `names over items` and the index into 10,000 items, level on `path`; jsonatapy on `path` and that index once converted |
 | Java | faster than jsonata-java on all 18 cases against a `Document`, the most evaluations per second from JSON text on any number of threads | jsonata-jvm-compiler, which compiles to bytecode, is faster on most cases over converted input |
 
 - jlens is fastest where the expression reads a little of a large input (an index, a path) and
@@ -27,9 +27,8 @@ order and an array of 10,000 items:
 The numbers are meant for comparing alternatives on one machine. They are not guarantees, and
 your hardware will give different absolute values. How each change was measured (methods, traps,
 intermediate numbers) is kept outside the book, in
-[`docs/notes/`](https://github.com/thkprado/jlens/tree/main/docs/notes): `perf-0.39.md`, `perf-0.38.md`, `perf-0.37.md`, `perf-0.36.md`, `perf-0.35.md`, `perf-0.34.md`,
-`perf-0.33.md`, `perf-0.32.md`, `perf-0.31.md`, `perf-0.30.md`, `perf-0.29.md`, `perf-0.28.md`, `perf-0.27.md`, `perf-0.26.md` and
-`perf-earlier.md`.
+[`docs/notes/`](https://github.com/thkprado/jlens/tree/main/docs/notes): `perf-0.26.md` to
+`perf-0.40.md`, and `perf-earlier.md`.
 
 ## Benchmarks
 
@@ -66,8 +65,8 @@ cargo bench -p jlens-regress --bench engine   # the regular expression engine al
 cargo xtask growth                            # how each built-in's time grows with its input
 ```
 
-The numbers below were measured for jlens 0.39.0 on a MacBook Air M1 (4+4 cores, 16 GB, no fan)
-under macOS 27, with Rust 1.100, Node.js 24, Python 3.14.10 and OpenJDK 25.0.5.1; the system's
+The numbers below were measured for jlens 0.40.0 on a MacBook Air M1 (4+4 cores, 16 GB, no fan)
+under macOS 27, with Rust 1.100, Node.js 24, Python 3.14.11 and OpenJDK 25.0.5.1; the system's
 thermal pressure stayed nominal through the runs. The columns of other engines whose version has
 not changed keep the numbers measured there for 0.31.0, the first release measured on it, or for
 the release that measured their version first.
@@ -117,7 +116,7 @@ The Python and Java packages are compared the same way with `python.py ab` and `
 java-compare ab`, five rounds by default. `*` marks a difference on which no run of one build
 reaches the other's, above 3.5% in Python and 5% in Java ([`benches/compare/README.md`](https://github.com/thkprado/jlens/blob/main/benches/compare/README.md#two-builds-of-a-package)).
 The tables below come from one build each, so a change of a few percent from an earlier table can
-be that build's; the release compares builds as above ([0.39 against 0.38.0](#039-against-0380)).
+be that build's; the release compares builds as above ([0.40 against 0.39.0](#040-against-0390)).
 
 ### Native (criterion)
 
@@ -136,47 +135,47 @@ against a [`Document`](#reusing-documents) converted beforehand. With macOS's sy
 | Case | `evaluate` | `evaluate_document` |
 |---|---:|---:|
 | path (`customer.name`) | 0.25 µs | 0.11 µs |
-| names over items (`$sum(items.quantity)`) | 7.0 µs | 1.73 µs |
-| filter + aggregate | 26 µs | 17.2 µs |
-| group-by | 47 µs | 37 µs |
-| sort + map | 160 µs | 145 µs |
-| strings | 42 µs | 31 µs |
-| regex | 58 µs | 50 µs |
-| number formatting | 12.0 µs | 10.6 µs |
-| object constructor | 85 µs | 76 µs |
-| transform | 184 µs | 166 µs |
-| recursion (`$f(15)`, Fibonacci) | 237 µs | 236 µs |
-| shipping rule | 60 µs | 42 µs |
-| index into 10,000 items (`items[0].code`) | 0.54 µs | 0.30 µs |
-| index in a variable (`($i := 0; items[$i].code)`) | 0.67 µs | 0.42 µs |
-| regex over a long text (20 KB) | 86 µs | 85 µs |
-| distinct items | 50 µs | 10.6 µs |
-| max and min (`$max(…) - $min(…)`) | 19.3 µs | 12.9 µs |
-| tuples (`items#$n@$i[...]`) | 75 µs | 68 µs |
+| names over items (`$sum(items.quantity)`) | 7.2 µs | 1.95 µs |
+| filter + aggregate | 26 µs | 17.1 µs |
+| group-by | 48 µs | 38 µs |
+| sort + map | 163 µs | 148 µs |
+| strings | 41 µs | 31 µs |
+| regex | 59 µs | 51 µs |
+| number formatting | 11.7 µs | 10.2 µs |
+| object constructor | 89 µs | 79 µs |
+| transform | 196 µs | 175 µs |
+| recursion (`$f(15)`, Fibonacci) | 232 µs | 234 µs |
+| shipping rule | 59 µs | 42 µs |
+| index into 10,000 items (`items[0].code`) | 0.56 µs | 0.30 µs |
+| index in a variable (`($i := 0; items[$i].code)`) | 0.65 µs | 0.38 µs |
+| regex over a long text (20 KB) | 89 µs | 88 µs |
+| distinct items | 53 µs | 10.8 µs |
+| max and min (`$max(…) - $min(…)`) | 19.1 µs | 13.0 µs |
+| tuples (`items#$n@$i[...]`) | 79 µs | 69 µs |
 
-Three copies, which agreed within 2.6% (`regex`). On Windows, the system allocator makes some
+Three copies, which agreed within 1.8% (`object constructor`). On Windows, the system allocator makes some
 cases draw one of two times for each process (`recursion` against a `Document` 776 or 890 µs on
 the Ryzen); `mimalloc`, which the command and the packages use, does not draw.
 
 | Other measurements | Time |
 |---|---:|
-| Compile `customer.name` | 0.61 µs |
-| Compile the shipping rule (30 lines) | 21 µs |
-| `Document::parse` of the 24 KB document | 66 µs |
-| `Document::new` from a `serde_json::Value` | 39 µs |
-| `serde_json::from_str` of the same text, for reference | 108 µs |
-| Shipping rule, audit level `decisions` | 440 µs (7.4× without a tracer) |
-| Shipping rule, audit level `full` | 3.71 ms (62× without a tracer) |
+| Compile `customer.name` | 0.52 µs |
+| Compile the shipping rule (30 lines) | 19.1 µs |
+| `Document::parse` of the 24 KB document | 68 µs |
+| `Document::new` from a `serde_json::Value` | 41 µs |
+| `serde_json::from_str` of the same text, for reference | 110 µs |
+| Shipping rule, audit level `decisions` | 392 µs (6.6× without a tracer) |
+| Shipping rule, audit level `full` | 3.94 ms (66× without a tracer) |
 
 Without a tracer, evaluation takes the shortcuts described under
 [Where the time goes](#where-the-time-goes); with one it takes the general path, so that the
 audit reports every node, hence the large ratios.
 
 The path case reads one field of the input, `customer`, and one of that object, `name`:
-`evaluate` takes 0.25 µs, where converting the whole input first took 39 µs. A path step reads
+`evaluate` takes 0.25 µs, where converting the whole input first took 41 µs. A path step reads
 only the field it looks up
 ([ADR 0010, amended](../adr/0010-lazy-input.md#amendment-one-field-at-a-time-017)), so
-`names over items` reads one field of each item and takes 7.0 µs. An expression that reads whole
+`names over items` reads one field of each item and takes 7.2 µs. An expression that reads whole
 items pays for converting them, and the allocator sets much of that cost.
 
 ### The allocator of the command
@@ -203,32 +202,31 @@ expression to JavaScript source and lets the JavaScript engine compile it.
 [`benches/compare/README.md`](https://github.com/thkprado/jlens/blob/main/benches/compare/README.md)
 says how each is called.
 
-Measured for 0.39.0, the median of four runs, each on a new copy of the module, which agreed
-within 3.7%, but jsonata-js, up to 8% apart on `group-by`, and the times under 4 µs, printed to a
-tenth; jsonata2js for 0.31.0, as its version has not changed since, but `max and min`. jsonata-js
-2.3.3, the reference since 0.39, is within 3.5% of 2.3.0's numbers but on `regex over a long
-text`, 19% faster (343 → 278 µs):
+Measured for 0.40.0, the median of four runs, each on a new copy of the module, which agreed
+within 2.1%, but jsonata-js, up to 9% apart on `group-by`, and the times under 4 µs, printed to a
+tenth; jsonata2js for 0.31.0, as its version has not changed since, but `max and min`. jsonata-js,
+the control, reads up to 4.6% slower than in 0.39.0's table, and 0.39.0's module up to 3.7%:
 
 | Case | jsonata-js 2.3.3 | jsonata2js 0.1.2 | jlens-wasm `evaluate` | jlens-wasm `evaluateJson` | jlens-wasm `evaluateDocument` |
 |---|---:|---:|---:|---:|---:|
-| path | 1.3 µs | 0.2 µs | 2.5 µs | 72 µs | 0.7 µs |
-| names over items | 42 µs | 3.2 µs | 30 µs | 100 µs | 3.6 µs |
-| filter + aggregate | 415 µs | 8.8 µs | 90 µs | 146 µs | 27 µs |
-| group-by | 662 µs | 13.8 µs | 129 µs | 176 µs | 56 µs |
-| sort + map | 2.98 ms | 61 µs | 289 µs | 348 µs | 229 µs |
-| strings | 367 µs | 11.1 µs | 127 µs | 189 µs | 52 µs |
-| regex | 385 µs | 10.1 µs | 114 µs | 181 µs | 75 µs |
-| number formatting | 340 µs | 75 µs | 42 µs | 123 µs | 16.1 µs |
-| object constructor | 758 µs | 52 µs | 157 µs | 290 µs | 89 µs |
-| transform | 826 µs | 204 µs | 351 µs | 493 µs | 188 µs |
-| recursion | 5.53 ms | 42 µs | 360 µs | 424 µs | 350 µs |
-| shipping rule | 1.09 ms | 27 µs | 195 µs | 204 µs | 65 µs |
-| index into 10,000 items | 1.3 µs | 145 µs | 3.5 µs | 2.31 ms | 1.0 µs |
-| index in a variable | 1.99 ms | 197 µs | 3.9 µs | 2.32 ms | 1.2 µs |
-| regex over a long text | 278 µs | 135 µs | 179 µs | 181 µs | 154 µs |
-| distinct items | 6.49 ms | 56 µs | 178 µs | 165 µs | 17.1 µs |
-| max and min | 406 µs | 9.8 µs | 70 µs | 128 µs | 24 µs |
-| tuples | 649 µs | 28 µs | 158 µs | 216 µs | 96 µs |
+| path | 1.3 µs | 0.2 µs | 2.5 µs | 74 µs | 0.7 µs |
+| names over items | 44 µs | 3.2 µs | 30 µs | 102 µs | 3.7 µs |
+| filter + aggregate | 431 µs | 8.8 µs | 91 µs | 149 µs | 28 µs |
+| group-by | 663 µs | 13.8 µs | 130 µs | 180 µs | 58 µs |
+| sort + map | 3.06 ms | 61 µs | 295 µs | 355 µs | 236 µs |
+| strings | 378 µs | 11.1 µs | 128 µs | 190 µs | 52 µs |
+| regex | 391 µs | 10.1 µs | 118 µs | 186 µs | 78 µs |
+| number formatting | 346 µs | 75 µs | 43 µs | 125 µs | 15.7 µs |
+| object constructor | 766 µs | 52 µs | 156 µs | 285 µs | 88 µs |
+| transform | 837 µs | 204 µs | 359 µs | 485 µs | 193 µs |
+| recursion | 5.66 ms | 42 µs | 366 µs | 434 µs | 357 µs |
+| shipping rule | 1.14 ms | 27 µs | 197 µs | 209 µs | 65 µs |
+| index into 10,000 items | 1.4 µs | 145 µs | 3.6 µs | 2.38 ms | 1.0 µs |
+| index in a variable | 2.04 ms | 197 µs | 3.9 µs | 2.38 ms | 1.2 µs |
+| regex over a long text | 282 µs | 135 µs | 186 µs | 189 µs | 160 µs |
+| distinct items | 6.59 ms | 56 µs | 181 µs | 168 µs | 16.9 µs |
+| max and min | 420 µs | 9.8 µs | 69 µs | 130 µs | 24 µs |
+| tuples | 671 µs | 28 µs | 161 µs | 220 µs | 98 µs |
 
 - `evaluate` is faster than jsonata-js on sixteen of the eighteen cases, by up to 15× on
   recursion, 36× on `distinct items`, whose `$distinct` is quadratic in jsonata-js, and 520× on
@@ -236,12 +234,12 @@ text`, 19% faster (343 → 278 µs):
   `path` and the index into 10,000 items, which do almost no work, so the overhead of calling
   into WebAssembly dominates.
 - Against a `Document` converted once, jlens-wasm is faster than jsonata-js on all eighteen
-  cases: by 11 to 21× on recursion, group-by, sort + map, `filter + aggregate`, number formatting
-  and the shipping rule, 380× on `distinct items`, 4.4× on the transform and 1.3× on the index
+  cases: by 11 to 22× on recursion, group-by, sort + map, `filter + aggregate`, number formatting
+  and the shipping rule, 390× on `distinct items`, 4.4× on the transform and 1.3× on the index
   into 10,000 items.
 - jsonata2js is faster than `evaluate` on fifteen of the eighteen cases, and than
-  `evaluateDocument` on thirteen: by 1.1 times on `names over items` and `regex over a long text` to
-  8.3 times on `recursion`. As compiled JavaScript, it reads the JavaScript objects
+  `evaluateDocument` on thirteen: by 1.1 times on `names over items` and 1.2 on `regex over a long
+  text` to 8.5 times on `recursion`. As compiled JavaScript, it reads the JavaScript objects
   it is given, with nothing to convert. jlens-wasm is faster on number formatting, the two indexes
   into 10,000 items, and, against a `Document`, `distinct items` and the transform. Called again
   on the same text, its `compile` takes 2 to 4 times what jlens's `new Expression` takes, which it
@@ -250,14 +248,11 @@ text`, 19% faster (343 → 278 µs):
   `evaluate` reads the input object as the expression reaches it: up to 16 values in one call to a
   JavaScript helper, a long array of objects in one call with the fields the expression reads, and
   an index the items it picks alone. An expression that reads every item whole pays what
-  converting the whole input does: `JSON.stringify` takes 27 µs, parsing it into a `Document` 138 µs.
+  converting the whole input does: `JSON.stringify` takes 27 µs, parsing it into a `Document` 137 µs.
 - `evaluateJson` takes JSON text and returns JSON text, and parses the input without the fields
   the expression does not read ([ADR 0016](../adr/0016-fields-read.md)). Parsing still costs
-  far more than a small evaluation: 72 µs on `path`, and 2.3 ms for the text of 10,000 items. An
+  far more than a small evaluation: 74 µs on `path`, and 2.4 ms for the text of 10,000 items. An
   input evaluated more than once is best converted once into a `Document`.
-
-gnata-js 0.6.2, the Go engine gnata built for WebAssembly, left the table after 0.27.0: it was
-slower than jlens-wasm on every case.
 
 ### Python against the other implementations
 
@@ -270,50 +265,50 @@ it. Each package gives jlens's result on each case but `regex over a long text`,
 `jsonata2py` and `jsonata-python` give 4,150, not the 9,858 of jsonata-js and jlens: Python's `\w`
 matches the accented, Greek and Japanese letters that JavaScript's does not.
 
-Measured for 0.39.0, on Python 3.14.10; `jsonata2py` for 0.31.0, as its version has not changed
-since, but `max and min`; `jsonata-python` for 0.38.0, run again as a control, within 3.7% of
+Measured for 0.40.0, on Python 3.14.11; `jsonata2py` for 0.31.0, as its version has not changed
+since, but `max and min`; `jsonata-python` for 0.38.0, run again as a control, within 1.8% of
 those numbers. The input is the document as Python values, and for jlens and `jsonatapy` also an
 input converted once (`Document`, `JsonataData`). jlens and `jsonatapy` are the median of three
-runs, which agreed within 3.4%, but `jsonatapy` 5% apart on the index in a variable converted once,
-and the times under 4 µs, printed to a tenth. `jsonatapy` 2.3.2 is within 3.3% of 2.3.0 but on
-`regex over a long text`, 25% slower (94 → 117 µs), and the index in a variable converted once,
-12% slower (422 → 471 µs):
+runs, which agreed within 2%, but 4 to 5% apart on `names over items` with Python values and, for
+`jsonatapy`, the index in a variable converted once, and the times under 4 µs, printed to a tenth.
+`jsonatapy` 2.3.4 is 20% faster than 2.3.2 on `regex` and 30% slower on the transform with Python
+values (517 → 671 µs), and within 9% on the rest:
 
-| Case | jsonata-python 0.7.2 | jsonatapy 2.3.2 | jsonatapy, `JsonataData` | jsonata2py 0.1.3 | jlens `evaluate` | jlens `evaluate_document` |
+| Case | jsonata-python 0.7.2 | jsonatapy 2.3.4 | jsonatapy, `JsonataData` | jsonata2py 0.1.3 | jlens `evaluate` | jlens `evaluate_document` |
 |---|---:|---:|---:|---:|---:|---:|
-| path | 1.08 ms | 0.5 µs | 0.3 µs | 0.5 µs | 0.6 µs | 0.4 µs |
-| names over items | 1.42 ms | 14.9 µs | 3.7 µs | 13.2 µs | 14.3 µs | 2.0 µs |
-| filter + aggregate | 3.29 ms | 60 µs | 37 µs | 62 µs | 39 µs | 17.2 µs |
-| group-by | 4.66 ms | 89 µs | 61 µs | 151 µs | 68 µs | 37 µs |
-| sort + map | 17.3 ms | 312 µs | 228 µs | 266 µs | 171 µs | 128 µs |
-| strings | 3.11 ms | 82 µs | 55 µs | 64 µs | 50 µs | 27 µs |
-| regex | 3.27 ms | 95 µs | 75 µs | 158 µs | 60 µs | 43 µs |
-| number formatting | 2.87 ms | 75 µs | 74 µs | 90 µs | 12.7 µs | 9.4 µs |
-| object constructor | 4.14 ms | 155 µs | 128 µs | 182 µs | 88 µs | 59 µs |
-| transform | 3.94 ms | 517 µs | 421 µs | 347 µs | 196 µs | 129 µs |
-| recursion | 28.9 ms | 588 µs | 588 µs | 1.39 ms | 231 µs | 229 µs |
-| shipping rule | 7.03 ms | 167 µs | 101 µs | 221 µs | 103 µs | 41 µs |
-| index into 10,000 items | 20.7 ms | 179 µs | 0.4 µs | 0.7 µs | 0.8 µs | 0.5 µs |
-| index in a variable | 36.6 ms | 629 µs | 471 µs | 1.29 ms | 1.0 µs | 0.6 µs |
-| regex over a long text | differs | 117 µs | 117 µs | differs | 86 µs | 85 µs |
-| distinct items | 1.48 ms | 505 µs | 402 µs | 307 µs | 79 µs | 10.6 µs |
-| max and min | 3.32 ms | 56 µs | 36 µs | 127 µs | 39 µs | 12.8 µs |
-| tuples | 4.37 ms | 271 µs | 255 µs | 277 µs | 83 µs | 63 µs |
+| path | 1.08 ms | 0.5 µs | 0.3 µs | 0.5 µs | 0.5 µs | 0.4 µs |
+| names over items | 1.42 ms | 15.3 µs | 3.6 µs | 13.2 µs | 14.6 µs | 1.9 µs |
+| filter + aggregate | 3.29 ms | 61 µs | 37 µs | 62 µs | 39 µs | 16.9 µs |
+| group-by | 4.66 ms | 90 µs | 61 µs | 151 µs | 69 µs | 37 µs |
+| sort + map | 17.3 ms | 295 µs | 213 µs | 266 µs | 168 µs | 127 µs |
+| strings | 3.11 ms | 80 µs | 53 µs | 64 µs | 49 µs | 27 µs |
+| regex | 3.27 ms | 76 µs | 58 µs | 158 µs | 59 µs | 42 µs |
+| number formatting | 2.87 ms | 74 µs | 70 µs | 90 µs | 12.0 µs | 8.9 µs |
+| object constructor | 4.14 ms | 158 µs | 129 µs | 182 µs | 87 µs | 59 µs |
+| transform | 3.94 ms | 671 µs | 430 µs | 347 µs | 200 µs | 131 µs |
+| recursion | 28.9 ms | 593 µs | 593 µs | 1.39 ms | 231 µs | 228 µs |
+| shipping rule | 7.03 ms | 170 µs | 101 µs | 221 µs | 103 µs | 41 µs |
+| index into 10,000 items | 20.7 ms | 181 µs | 0.4 µs | 0.7 µs | 0.8 µs | 0.5 µs |
+| index in a variable | 36.6 ms | 646 µs | 450 µs | 1.29 ms | 0.9 µs | 0.6 µs |
+| regex over a long text | differs | 120 µs | 118 µs | differs | 89 µs | 88 µs |
+| distinct items | 1.48 ms | 510 µs | 408 µs | 307 µs | 79 µs | 10.7 µs |
+| max and min | 3.32 ms | 57 µs | 37 µs | 127 µs | 40 µs | 12.7 µs |
+| tuples | 4.37 ms | 263 µs | 235 µs | 277 µs | 85 µs | 64 µs |
 
-- With Python values in, jlens is the fastest on fifteen of the eighteen cases: by 5.9 times
-  on number formatting, 3.9 times on `distinct items`, 3.3 times on `tuples`, 2.5 times on
-  `recursion`, 630 times on the index held in a variable, which `jsonatapy` and `jsonata2py` test
-  against every item, and by 1.3 to 1.8 times on the rest. `jsonatapy` and `jsonata2py` are ahead
-  on `path` (0.5 against 0.6 µs), and `jsonata2py` on `names over items` (13.2 against 14.3 µs)
-  and the index into 10,000 items (0.7 against 0.8 µs).
+- With Python values in, jlens is the fastest on fifteen of the eighteen cases: by 6.2 times
+  on number formatting, 3.9 times on `distinct items`, 3.1 times on `tuples`, 2.6 times on
+  `recursion`, 700 times on the index held in a variable, which `jsonatapy` and `jsonata2py` test
+  against every item, and by 1.3 to 1.8 times on the rest. It is level with `jsonatapy` and
+  `jsonata2py` on `path`; `jsonata2py` is ahead on `names over items` (13.2 against 14.6 µs) and the
+  index into 10,000 items (0.7 against 0.8 µs).
 - With the input converted once, jlens is the fastest on sixteen of the eighteen cases, by 7.8
   times on number formatting and 38 times on `distinct items`; `jsonatapy` is ahead on `path`
   and the index into 10,000 items (0.3 against 0.4 µs and 0.4 against 0.5 µs, printed to a
   tenth).
 - `jsonata2py` reads the Python values it is given, with nothing to convert, as compiled Python.
-  Besides `path` and the two cases where it leads, it takes 1.3 to 7.1 times what jlens
-  `evaluate` takes, and 1,300 times on the index in a variable.
-- `jsonata-python` takes 19 to 226 times what jlens `evaluate` takes on every case but `path` and
+  Besides `path` and the two cases where it leads, it takes 1.3 to 7.5 times what jlens
+  `evaluate` takes, and 1,400 times on the index in a variable.
+- `jsonata-python` takes 19 to 239 times what jlens `evaluate` takes on every case but `path` and
   the two indexes, and reads the whole input before evaluating: 1.1 ms on `path` and 21 ms on the
   index into 10,000 items.
 
@@ -325,7 +320,7 @@ cannot load jsonata-js on Windows.
 #### Limits in Python
 
 How each behaves at the limits, measured by `python.py limits` for 0.27.0 under Linux, with the
-packages of the table above; `jsonatapy` 2.3.2 gave the same answers for 0.39.0. Each case
+packages of the table above; `jsonatapy` 2.3.4 gave the same answers for 0.40.0. Each case
 runs in a process of its own, killed after 30 seconds. `$string($)` reads the whole input, and
 the cyclic input is `{"n": 1, "child": {"parent": <the input>}}`:
 
@@ -362,47 +357,45 @@ says how to run it, and which packages it leaves out and why. jsonata-java gives
 every case, jsonata-jvm-compiler on all but two: on `tuples` it gives arrays of the products where
 jsonata-js gives their sums, and on `regex over a long text` 4,150, as its `\w` is Python's.
 
-Measured for 0.39.0, on OpenJDK 25.0.5.1 (8 hardware threads), every engine in one JVM with
+Measured for 0.40.0, on OpenJDK 25.0.5.1 (8 hardware threads), every engine in one JVM with
 `-Xmx4g`; jsonata-java for 0.38.0 and jsonata-jvm-compiler for 0.34.0, as their versions have
-not changed since, but `max and min`; jsonata-java, run again, is within 9% of its columns.
+not changed since, but `max and min`; jsonata-java, run again, is within 10% of its columns.
 Each time is the best of five runs of 0.3 s after a second of warm-up, in the faster of two
-JVMs, up to 9% apart for jlens but the times under a microsecond (`path` against a `Document`,
-0.23 and 0.27 µs). Each engine
-returns its own objects, not serialized: jlens maps, lists and boxed values. With the input
-converted once: Java maps for jsonata-java and `evaluate(Object)`, a Jackson tree for
-jsonata-jvm-compiler, and a `Document` for `evaluate(Document)`:
+JVMs, up to 5% apart for jlens but the times of a microsecond or less (`path` against a `Document`,
+0.25 and 0.35 µs). Each engine returns its own objects, not serialized: jlens maps, lists and boxed
+values. With the input converted once: Java maps for jsonata-java and `evaluate(Object)`, a Jackson
+tree for jsonata-jvm-compiler, and a `Document` for `evaluate(Document)`:
 
 | Case | jsonata-java 0.9.11 | jsonata-jvm-compiler 1.0.7 | jlens `evaluate(Object)` | jlens `evaluate(Document)` |
 |---|---:|---:|---:|---:|
-| path | 7.7 µs | 0.03 µs | 0.90 µs | 0.23 µs |
-| names over items | 16.0 µs | 1.3 µs | 17.2 µs | 1.8 µs |
-| filter + aggregate | 59 µs | 4.1 µs | 53 µs | 17.4 µs |
-| group-by | 124 µs | 13.1 µs | 77 µs | 37 µs |
-| sort + map | 447 µs | 37 µs | 170 µs | 131 µs |
-| strings | 69 µs | 7.4 µs | 70 µs | 27 µs |
-| regex | 95 µs | 11.9 µs | 64 µs | 42 µs |
-| number formatting | 93 µs | 8.5 µs | 15.3 µs | 9.4 µs |
-| object constructor | 104 µs | 6.9 µs | 98 µs | 60 µs |
-| transform | 240 µs | 27 µs | 213 µs | 125 µs |
-| recursion | 776 µs | 44 µs | 250 µs | 238 µs |
+| path | 7.7 µs | 0.03 µs | 0.72 µs | 0.25 µs |
+| names over items | 16.0 µs | 1.3 µs | 16.9 µs | 1.8 µs |
+| filter + aggregate | 59 µs | 4.1 µs | 53 µs | 16.7 µs |
+| group-by | 124 µs | 13.1 µs | 78 µs | 37 µs |
+| sort + map | 447 µs | 37 µs | 170 µs | 130 µs |
+| strings | 69 µs | 7.4 µs | 71 µs | 27 µs |
+| regex | 95 µs | 11.9 µs | 65 µs | 43 µs |
+| number formatting | 93 µs | 8.5 µs | 14.6 µs | 9.1 µs |
+| object constructor | 104 µs | 6.9 µs | 99 µs | 62 µs |
+| transform | 240 µs | 27 µs | 224 µs | 133 µs |
+| recursion | 776 µs | 44 µs | 239 µs | 240 µs |
 | shipping rule | 161 µs | 15.2 µs | 130 µs | 41 µs |
-| index into 10,000 items | 138 µs | 0.04 µs | 1.2 µs | 0.36 µs |
-| index in a variable | 651 µs | 6.8 µs | 1.3 µs | 0.45 µs |
-| regex over a long text | 100 µs | differs | 114 µs | 85 µs |
-| distinct items | 23 µs | 18.2 µs | 98 µs | 10.6 µs |
-| max and min | 67 µs | 5.5 µs | 40 µs | 12.9 µs |
-| tuples | 151 µs | differs | 98 µs | 64 µs |
+| index into 10,000 items | 138 µs | 0.04 µs | 1.0 µs | 0.38 µs |
+| index in a variable | 651 µs | 6.8 µs | 1.1 µs | 0.45 µs |
+| regex over a long text | 100 µs | differs | 117 µs | 88 µs |
+| distinct items | 23 µs | 18.2 µs | 101 µs | 10.6 µs |
+| max and min | 67 µs | 5.5 µs | 39 µs | 12.7 µs |
+| tuples | 151 µs | differs | 99 µs | 65 µs |
 
 - jsonata-jvm-compiler is the fastest on every case it agrees on but the index in a variable and
-  `distinct items`, by 1.1 (number formatting) to 8.7 times (`object constructor`) against a
-  jlens `Document` on the cases that take a microsecond or more, 5.4 times on `recursion`: its
-  expression is a Java class, which the JIT
-  compiles with the application.
+  `distinct items`, by 1.1 (number formatting) to 9 times (`object constructor`) against a
+  jlens `Document` on the cases that take a microsecond or more, 5.5 times on `recursion`: its
+  expression is a Java class, which the JIT compiles with the application.
 - Against jsonata-java, the other interpreter, jlens over a `Document` is faster on every case.
   It takes less than a third of the time on `recursion`, `sort + map` and the shipping rule,
-  and less than a ninth on number formatting.
+  and less than a tenth on number formatting.
 - Over Java maps, jlens takes 1.3 to 3.2 times as long as over a `Document` on the cases that
-  read the order's items, and 9.2 to 9.6 times on `names over items` and `distinct items`: each value
+  read the order's items, and about 9.5 times on `names over items` and `distinct items`: each value
   read is a call back into Java, though a map is written with only the fields the expression
   reads ([ADR 0021, amended](../adr/0021-java-package.md#amendment-maps-written-with-what-the-expression-reads-026-4)).
   jsonata-java is then faster on `distinct items`, which reads whole items, and level on
@@ -414,30 +407,30 @@ does not read:
 
 | Case | jsonata-java 0.9.11 | jsonata-jvm-compiler 1.0.7 | jlens `evaluateFromJson` |
 |---|---:|---:|---:|
-| path | 92 µs | 70 µs | 31 µs |
-| names over items | 101 µs | 72 µs | 42 µs |
-| filter + aggregate | 143 µs | 75 µs | 65 µs |
-| group-by | 211 µs | 86 µs | 85 µs |
-| sort + map | 528 µs | 109 µs | 174 µs |
-| strings | 152 µs | 80 µs | 81 µs |
-| regex | 180 µs | 84 µs | 83 µs |
-| number formatting | 169 µs | 82 µs | 54 µs |
-| object constructor | 188 µs | 80 µs | 111 µs |
-| transform | 315 µs | 98 µs | 185 µs |
-| recursion | 1.09 ms | 116 µs | 266 µs |
-| shipping rule | 248 µs | 88 µs | 100 µs |
-| index into 10,000 items | 1.44 ms | 1.38 ms | 897 µs |
-| index in a variable | 1.99 ms | 1.33 ms | 898 µs |
-| regex over a long text | 119 µs | differs | 114 µs |
-| distinct items | 107 µs | 93 µs | 69 µs |
-| max and min | 149 µs | 75 µs | 57 µs |
-| tuples | 234 µs | differs | 114 µs |
+| path | 92 µs | 70 µs | 32 µs |
+| names over items | 101 µs | 72 µs | 43 µs |
+| filter + aggregate | 143 µs | 75 µs | 67 µs |
+| group-by | 211 µs | 86 µs | 88 µs |
+| sort + map | 528 µs | 109 µs | 178 µs |
+| strings | 152 µs | 80 µs | 84 µs |
+| regex | 180 µs | 84 µs | 85 µs |
+| number formatting | 169 µs | 82 µs | 55 µs |
+| object constructor | 188 µs | 80 µs | 115 µs |
+| transform | 315 µs | 98 µs | 194 µs |
+| recursion | 1.09 ms | 116 µs | 272 µs |
+| shipping rule | 248 µs | 88 µs | 101 µs |
+| index into 10,000 items | 1.44 ms | 1.38 ms | 949 µs |
+| index in a variable | 1.99 ms | 1.33 ms | 949 µs |
+| regex over a long text | 119 µs | differs | 118 µs |
+| distinct items | 107 µs | 93 µs | 72 µs |
+| max and min | 149 µs | 75 µs | 59 µs |
+| tuples | 234 µs | differs | 116 µs |
 
 jlens is the fastest where the parsing is the cost (`path`, `names over items`, `filter +
 aggregate`, number formatting, `distinct items`, `max and min` and the two index cases), and
 level with jsonata-jvm-compiler on `group-by`, `strings` and `regex`; jsonata-jvm-compiler where
-the evaluation is, 116 against 266 µs on `recursion`. jlens is faster than jsonata-java on every
-case, by 4% on `regex over a long text`.
+the evaluation is, 116 against 272 µs on `recursion`. jlens is faster than jsonata-java on every
+case but `regex over a long text`, where they are level.
 
 On the documents of ADR 0021's spike, 1,000 and 100,000 items of five fields each, an index or
 `$count` takes the same time at both sizes in jlens, 0.3 to 0.5 µs against a `Document`, where
@@ -452,8 +445,8 @@ expressions are not thread-safe, compiles one per thread:
 
 | Engine | 1 thread | 2 threads | 4 threads | 8 threads | 1,000 virtual threads |
 |---|---:|---:|---:|---:|---:|
-| jlens, JSON text | 42,655 (1.0×) | 82,763 (1.9×) | 159,109 (3.7×) | 206,467 (4.8×) | 206,733 (4.8×) |
-| jlens, Java objects parsed by Jackson | 16,834 (1.0×) | 33,220 (2.0×) | 63,007 (3.7×) | 83,381 (5.0×) | 83,331 (5.0×) |
+| jlens, JSON text | 41,182 (1.0×) | 83,097 (2.0×) | 160,544 (3.9×) | 223,173 (5.4×) | 219,691 (5.3×) |
+| jlens, Java objects parsed by Jackson | 16,603 (1.0×) | 32,803 (2.0×) | 62,343 (3.8×) | 84,029 (5.1×) | 84,470 (5.1×) |
 | jsonata-java 0.9.11 | 18,809 (1.0×) | 36,717 (2.0×) | 70,042 (3.7×) | 93,008 (4.9×) | 93,545 (5.0×) |
 | jsonata-jvm-compiler 1.0.7 | 19,501 (1.0×) | 38,177 (2.0×) | 73,603 (3.8×) | 99,066 (5.1×) | 99,066 (5.1×) |
 
@@ -511,48 +504,53 @@ node crates/jlens-regress/benches/engine.mjs           # V8
 
 Each run saves its times and prints what the check costs against the last run of the other
 variant. A change to the engine is measured the same way, aligned, against the revision before.
-Measured for 0.39.0 (the median of 31 samples of at least 5 ms, and of three runs without an
-interrupt and two with one, the faster of those for `literal`; V8 13.6, Node.js 24.23):
+Measured for 0.40.0 (the median of 31 samples of at least 5 ms, and of three runs; V8 13.6,
+Node.js 24.23):
 
 | Case | Pattern | Matches | `jlens-regress` | With an interrupt | V8 |
 |---|---|---:|---:|---:|---:|
-| literal | `status=200` | 200 | 4.8 µs | 5.1 µs (+6.2%) | 11.4 µs |
-| literal, no match | `status=500` | 0 | 505 ns | 508 ns (+0.5%) | 7.2 µs |
-| case-insensitive literal | `lazy dog`, `i` | 200 | 6.0 µs | 6.3 µs (+5.0%) | 10.2 µs |
-| classes | `\d{4}-\d{2}-\d{2}T[\d:]+Z` | 200 | 28.3 µs | 28.7 µs (+1.4%) | 16.2 µs |
+| literal | `status=200` | 200 | 4.9 µs | 5.2 µs (+6.1%) | 11.4 µs |
+| literal, no match | `status=500` | 0 | 514 ns | 518 ns (+0.8%) | 7.2 µs |
+| case-insensitive literal | `lazy dog`, `i` | 200 | 6.2 µs | 6.4 µs (+3.2%) | 10.0 µs |
+| word boundary, literal | `\bstatus\b` | 200 | 5.6 µs | 5.9 µs (+5.4%) | 7.0 µs |
+| start of a line, literal | `^2026`, `m` | 200 | 5.0 µs | 5.2 µs (+4.0%) | 7.0 µs |
+| start or a space | `(?:^\|\s)id=` | 200 | 34.9 µs | 35.8 µs (+2.6%) | 8.7 µs |
+| classes | `\d{4}-\d{2}-\d{2}T[\d:]+Z` | 200 | 28.7 µs | 29.8 µs (+3.8%) | 15.9 µs |
 | classes, no match | `\d{3}-\d{4}` | 0 | 3.5 µs | 3.5 µs (+0.0%) | 1.6 µs |
-| alternation of words | `\b(?:fox\|dog\|cat)s?\b` | 400 | 137 µs | 140 µs (+2.3%) | 15.3 µs |
-| words | `\b\w+\b` | 2,400 | 173 µs | 179 µs (+3.7%) | 77.2 µs |
-| captures | `user=(\w+) id=(\d+)` | 200 | 27.3 µs | 28.0 µs (+2.6%) | 11.3 µs |
-| lazy | `path=(.*?) ` | 200 | 36.7 µs | 36.5 µs (−0.5%) | 9.1 µs |
-| lines | `^.*status=200$`, `m` | 200 | 29.3 µs | 30.0 µs (+2.4%) | 15.1 µs |
-| backreference, no match | `(\w+)\s+\1` | 0 | 495 µs | 497 µs (+0.3%) | 150 µs |
-| lookahead | `\w+(?=,)` | 200 | 390 µs | 404 µs (+3.6%) | 134 µs |
-| lookbehind | `(?<=the )\w+` | 200 | 136 µs | 150 µs (+10.3%) | 51.9 µs |
-| Unicode text | `\S+` | 2,000 | 154 µs | 154 µs (+0.4%) | 66.2 µs |
-| Unicode text, case-insensitive | `γράμματα`, `i` | 200 | 22.4 µs | 22.4 µs (−0.2%) | 7.2 µs |
-| Unicode property | `\p{L}+`, `u` | 2,000 | 208 µs | 215 µs (+3.8%) | 331 µs |
-| anchored, short text | `^1[0-9]$` on `17` | 1 | 39 ns | 44 ns (+12.8%) | 37 ns |
+| digits | `\d+` | 1,800 | 107 µs | 110 µs (+2.7%) | 54.5 µs |
+| optional sign, digits | `-?\d+` | 1,800 | 117 µs | 121 µs (+3.1%) | 54.7 µs |
+| alternation of words | `\b(?:fox\|dog\|cat)s?\b` | 400 | 29.4 µs | 30.1 µs (+2.4%) | 15.6 µs |
+| words | `\b\w+\b` | 2,400 | 166 µs | 172 µs (+3.4%) | 78.3 µs |
+| words around a sign, no match | `\w+@\w+` | 0 | 184 µs | 191 µs (+3.5%) | 104 µs |
+| captures | `user=(\w+) id=(\d+)` | 200 | 27.1 µs | 27.7 µs (+2.2%) | 11.5 µs |
+| lazy | `path=(.*?) ` | 200 | 36.7 µs | 38.8 µs (+5.7%) | 9.3 µs |
+| lines | `^.*status=200$`, `m` | 200 | 29.5 µs | 29.9 µs (+1.4%) | 15.1 µs |
+| backreference, no match | `(\w+)\s+\1` | 0 | 499 µs | 512 µs (+2.7%) | 148 µs |
+| lookahead | `\w+(?=,)` | 200 | 397 µs | 420 µs (+5.6%) | 135 µs |
+| lookbehind | `(?<=the )\w+` | 200 | 138 µs | 156 µs (+13.5%) | 52.2 µs |
+| Unicode text | `\S+` | 2,000 | 151 µs | 155 µs (+2.6%) | 70.7 µs |
+| Unicode text, case-insensitive | `γράμματα`, `i` | 200 | 22.4 µs | 27.0 µs (+20.5%) | 7.4 µs |
+| Unicode property | `\p{L}+`, `u` | 2,000 | 206 µs | 213 µs (+3.5%) | 332 µs |
+| anchored, short text | `^1[0-9]$` on `17` | 1 | 40 ns | 45 ns (+12.5%) | 36 ns |
 
 | Compilation | Pattern | `jlens-regress` | V8 `new RegExp` | V8, and a first `exec` |
 |---|---|---:|---:|---:|
-| date-time | `^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z\|[+-]\d{2}:\d{2})$` | 6.7 µs | 1.6 µs | 15.0 µs |
-| e-mail, case-insensitive | `^[a-z0-9._%+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}$`, `i` | 8.6 µs | 1.1 µs | 25.0 µs |
-| Unicode property | `\p{L}+`, `u` | 2.9 µs | 25.9 µs | 58.1 µs |
+| date-time | `^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z\|[+-]\d{2}:\d{2})$` | 6.9 µs | 1.6 µs | 15.4 µs |
+| e-mail, case-insensitive | `^[a-z0-9._%+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}$`, `i` | 6.6 µs | 1.1 µs | 25.1 µs |
+| Unicode property | `\p{L}+`, `u` | 3.0 µs | 27.1 µs | 60.4 µs |
 
-- V8 compiles a pattern to machine code, and is 1.7 to 9 times faster wherever the engine runs
+- V8 compiles a pattern to machine code, and is 1.8 to 4 times faster wherever the engine runs
   its instructions at many positions of the text: alternations, classes, lookarounds,
   backreferences. `jlens-regress` is a backtracker that interprets its instructions. It is
-  faster where it can search for a literal first (`memchr`): 2.4 times on `literal`, 14 times
-  on a literal that does not occur; and on `\p{L}+`.
+  faster where it can search for a literal first (`memchr`), after a `\b` or a `^` too: 2.3 times
+  on `literal`, 14 times on a literal that does not occur; and on `\p{L}+`.
 - jlens compiles a regex literal once per compiled expression, the first time an evaluation
   reaches it, and every later evaluation, on any thread, uses that pattern (since 0.37; before,
   each evaluation compiled it again). V8's `new RegExp` only parses the pattern; the first
   `exec` compiles it.
-- **The interrupt** costs about 3.1% over these 17 cases (the geometric mean), from 0.5% faster
-  to 12.8% slower per case (`anchored, short text`, 5 ns, and `lookbehind`, 10% in each run),
-  most of that spread from how the compiler allocates the backtracker's registers, not from the
-  check itself.
+- **The interrupt** costs about 4.7% over these 23 cases (the geometric mean), from nothing to 20%
+  per case, most of that spread from how the compiler allocates the backtracker's registers, not
+  from the check itself: `Unicode text, case-insensitive`, 20% here, cost nothing in 0.39.0's build.
 
 Through jlens, `$match`, `$replace`, `$split` and `$contains` are linear in the text since 0.27,
 and with a regex literal they build only what their result holds: on 20 KB of text with 1,558
@@ -578,8 +576,8 @@ under a timeout or a cancellation token checks it every 1,024 steps of the backt
   post-processes. A compiled expression is immutable: keep it, share it between threads (it is
   `Send + Sync`), and evaluate it as often as needed.
 - **Reuse documents.** `evaluate` converts the parts of the input that the expression reads.
-  For an expression that reads all of a 24 KB document, that costs about 40 µs natively, and
-  about 160 µs in WebAssembly. To evaluate several expressions against one document, such as a
+  For an expression that reads all of a 24 KB document, that costs about 41 µs natively, and
+  about 165 µs in WebAssembly. To evaluate several expressions against one document, such as a
   set of rules, or one expression repeatedly, convert the document once.
 - **Prefer JSON text when you have it.** `Document::parse` (`evaluateJson` in JavaScript)
   parses straight into jlens's representation. That is faster than parsing into a
@@ -591,8 +589,10 @@ under a timeout or a cancellation token checks it every 1,024 steps of the backt
   a node (6.0 KB for a rule of 229 bytes; 17.7 KB before 0.40), which an evaluation finds in the
   processor's caches when the expression ran just before, as in every table here. Thousands of
   rules evaluated one after another may not fit: with `mimalloc` on the M1, such a rule takes
-  1.40 µs in a row, the same in turn up to 2,000 rules (1.55 and 1.78 µs from Java) and 2.28 µs
-  with 16,000; on the Ryzen 3.0 µs, 3.7 in turn with 2,000 (`docs/notes/perf-0.40.md`).
+  1.40 µs in a row, the same in turn up to 2,000 rules and 2.28 µs with 16,000; on the Ryzen
+  3.0 µs, 3.7 in turn with 2,000. From Java, 2,000 rules in turn take 1.83 µs each, 1.63 in a row,
+  and 8 threads of the M1 over all of them make 2.4 million evaluations a second, 4.6 times one
+  thread's.
 
 ### Reusing documents
 
@@ -626,9 +626,9 @@ the narrower the reads, the faster the parse:
 
 | Parse | `Document::parse` | `Document::parse_cut` |
 |---|---:|---:|
-| The 24 KB document, cut by what `names over items` reads | 65 µs | 37 µs |
-| The same, cut by the union of every case (the transform reads it whole) | 65 µs | 65 µs |
-| 1,000 records of 40 fields (1 MB), cut by what `$sum(records[status = 'open'].amount)` reads | 3.18 ms | 1.19 ms |
+| The 24 KB document, cut by what `names over items` reads | 68 µs | 39 µs |
+| The same, cut by the union of every case (the transform reads it whole) | 68 µs | 68 µs |
+| 1,000 records of 40 fields (1 MB), cut by what `$sum(records[status = 'open'].amount)` reads | 3.33 ms | 1.21 ms |
 
 A rule that reads a document whole leaves nothing to skip, and then `parse_cut` costs what
 `parse` does.
@@ -753,7 +753,7 @@ items takes 0.8 µs, and 8.3 ms with the variable in `Bindings`.
   Java packages read their values, each array or object read costs one allocation, and freeing
   it as much again. An expression that reads whole items pays for converting them.
 - **Fixed cost.** An evaluation reads the clock only when it needs it (`$now`, `$millis`, the
-  seed of `$random`, a timeout), so `customer.name` against a `Document` takes 0.10 µs natively.
+  seed of `$random`, a timeout), so `customer.name` against a `Document` takes 0.11 µs natively.
   From Python a call adds about 0.25 µs (its arguments, the interpreter released during the
   evaluation, the result built); from Java the C API and the call add about 0.12 µs, and the
   Ryzen's 16 threads on one `Document` made 20.8 million evaluations of `customer.name` per
@@ -781,20 +781,20 @@ items takes 0.8 µs, and 8.3 ms with the variable in `Bindings`.
   since 0.27 (2 to 24% faster). Its larger frames make a deep recursion overflow V8's stack 4 to 9%
   sooner; the default `maxDepth` of 500 keeps a third of headroom ([WebAssembly guide](../guides/wasm.md#limits-and-memory)).
 
-## 0.39 against 0.38.0
+## 0.40 against 0.39.0
 
-Measured for the release (roadmap 0.39 #31) on the M1, against builds of 0.38.0 made the same
-way, each run on a new copy of its build; the full comparison is in `docs/notes/perf-0.39.md`.
-0.39 counts bulk work against the limits, checks host functions' arguments, keeps audits within
-their costs and drops deep values without overflowing a small stack.
+Measured for the release (roadmap 0.40 #14) on the M1, against builds of 0.39.0 made the same
+way, each run on a new copy of its build; the full comparison is in `docs/notes/perf-0.40.md`.
+0.40 counts more work against the limits and keeps a compiled expression in a third of the memory.
 
-Natively, built aligned, every case is within 2.5% in each mode; the release build moves a few by
-3 to 4% either way, its layout. Python is within 3% against a `Document` (`regex over a long
-text` and the transform 3 to 4% faster); with Python values, a call takes about 0.05 µs more
-(0.51 to 0.56 µs on `path`), half of it the checks that raise again what a key's `__eq__` raised.
-Java is within 5% but `items[price > 98].id` against a `Document`, 6% slower (41 to 43 µs), which
-native builds do not show. In WebAssembly, `evaluate` takes 4 to 5% more where it reads a field
-of every item (`names over items`, `max and min`), and every other case is within 3.5%, but times
-under 4 µs; jsonata-js, the control, is within 3.5%. The regex engine is within 2% but `literal`,
-`lookahead` and `lookbehind`, 4, 5 and 9% faster; compiling the case-insensitive e-mail pattern
-takes 16% more (7.4 to 8.6 µs), and the interrupt costs 3.1% where it cost 3.2%.
+Natively, built aligned, no case is more than 2% slower. Rules evaluated in turn take 36 to 43%
+less, an index held in a variable 3 to 11%, number formatting 5 to 8% and `max and min` 2 to 7%.
+Python gains the same against a `Document`, and 0.03 µs a call. WebAssembly is within 4%, its module
+5% larger. Audits take 14% less at `decisions`, up to 4% more at `full`. The regex engine finds
+alternations of words 4.7 times as fast, and patterns that start with `\b`, `^` or an optional part
+2 to 18 times; its other cases are within 4%, and the interrupt costs 5.2% where it cost 3.1%.
+
+From Java every case is level or faster (`path` over Java objects 0.88 → 0.70 µs). 2,000 rules in
+turn take 1.83 µs each where they took 3.40, and threads share them better: 8 make 1.7 times as many
+evaluations a second against a `Document`, and 3.7 times against Java objects. Rules that call a
+Java function no longer wait for one another's threads.
