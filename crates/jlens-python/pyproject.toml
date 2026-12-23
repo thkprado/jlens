@@ -29,6 +29,9 @@ Repository = "https://github.com/thkprado/jlens"
 [tool.maturin]
 python-source = "python"
 module-name = "jlens._jlens"
+# What `--out dist` writes: maturin packs it into the source distribution, and since 1.17.0 the
+# file it is still writing too, which then grows until the disk is full.
+exclude = ["dist/**"]
 # mimalloc's arenas of 64 MiB on Linux and macOS, as the workspace's `.cargo/config.toml` sets
 # them (0.40 #21): here too, for a build from the source distribution, which does not carry it.
 config = [
