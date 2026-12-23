@@ -217,6 +217,19 @@ the same input nested too deep fails with the same code from JSON text, a `Docum
 JavaScript and Java values and a C API host; a cycle that the host or package detects stays `U1004`;
 the exception rethrown in WebAssembly is that of the level that failed; tests in each package.
 
+## By autumn 2027: macOS on Intel
+
+GitHub said in 2025 that it drops macOS on Intel when it
+[retires the macOS 15 image](https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/),
+in autumn 2027 (a `macos-26-intel` image came since, with no end announced), and Homebrew
+[stops running on it](https://brew.sh/2025/11/12/homebrew-5.0.0/) in September 2027 or later. The
+Intel binary, wheels and library of the JAR are built and tested on those runners, as are, since
+2026-12-22, the macOS jobs of CI that do not need ARM64.
+
+| Deliverable | Definition of done | Status |
+|---|---|---|
+| macOS on Intel built without Intel runners, or no longer offered | CI's macOS jobs back on ARM64, and what is released for `x86_64-apple-darwin` built there and tested through Rosetta, as the tests of the workspace already pass (2026-12-22); or the target dropped, announced a release before | planned; in a plan by mid-2027 |
+
 ## Not planned
 
 - **Asynchronous functions.** A host function that returns a promise fails with `U1002`, and
