@@ -2949,7 +2949,7 @@ fn test_duplicate_named_groups_checked_against_the_last() {
 #[test]
 fn test_many_named_groups_nested_deep() {
     use regress::Regex;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let deep = |levels: usize, groups: usize| {
         let alternatives = vec!["(?<a>x)"; groups].join("|");
@@ -2963,11 +2963,7 @@ fn test_many_named_groups_nested_deep() {
     assert!(Regex::new(&deep(200, 2000)).is_ok());
     let err = Regex::new(&deep(1000, 1000)).err().unwrap();
     assert!(err.text.contains("too deeply nested"), "{}", err.text);
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    assert_quick(start, 1.0, "");
 }
 
 // jlens-regress: a pattern compiles in time linear in its length, or fails. A backreference to
@@ -2977,7 +2973,7 @@ fn test_many_named_groups_nested_deep() {
 #[test]
 fn test_patterns_compile_in_linear_time() {
     use regress::Regex;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let start = Instant::now();
     let shared = |n: usize| format!("(?:{}){}", vec!["(?<a>x)"; n].join("|"), r"\k<a>".repeat(n));
@@ -2992,11 +2988,7 @@ fn test_patterns_compile_in_linear_time() {
         ))
         .is_err()
     );
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    assert_quick(start, 1.0, "");
     // A name may still spell a code point with leading zeros.
     let re = Regex::new(r"(?<\u{0000000061}>x)\k<a>").unwrap();
     assert_eq!(re.find("xx").unwrap().range(), 0..2);
@@ -3392,7 +3384,7 @@ fn test_v_mode_class_set_syntax() {
 // group lay below it.
 #[test]
 fn test_nested_disjunctions_stay_shallow() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let nested = |terms: usize, levels: usize| {
         format!(
             "{}x{}",
@@ -3417,11 +3409,7 @@ fn test_nested_disjunctions_stay_shallow() {
     assert_eq!(compile(nested(2, 254), 4 << 20), Some(0..1));
     assert_eq!(compile(nested(64, 254), 4 << 20), Some(0..1));
     assert_eq!(compile(nested(500, 254), 4 << 20), Some(0..1));
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
+    assert_quick(start, 2.0, "");
 }
 
 // jlens-regress: in a lookbehind, a string of a `v` class that lowers to several instructions
@@ -3467,15 +3455,31 @@ fn test_lookbehind_strings_and_names_tc(tc: TestConfig) {
 // far at each character, a class added each character into a sorted vector, intersections
 // compared each interval with each, and `vi` folded each operand one character at a time.
 fn assert_compiles_quickly(pattern: &str, flags: &str) {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     let compiled = Regex::with_flags(pattern, flags);
-    let elapsed = start.elapsed();
+    assert_quick(start, 1.0, &format!("{} bytes", pattern.len()));
     assert!(compiled.is_ok(), "{:?}", compiled.err());
+}
+
+// jlens-regress: what began at `start` took less than `seconds`, as a debug build on an Apple M1
+// counts them. A slower machine, or one busy with other tests, has as much longer as a fixed work
+// takes on it at that moment: CI's Intel Macs took 1.4 s for what takes 0.34 s on the M1.
+fn assert_quick(start: std::time::Instant, seconds: f64, what: &str) {
+    /// The seconds the work below takes there.
+    const PACE: f64 = 0.05;
+    let elapsed = start.elapsed().as_secs_f64();
+    if elapsed < seconds {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let mut n = 1u32;
+    for i in 0..8_000_000 {
+        n = std::hint::black_box(n.rotate_left(5) ^ i);
+    }
+    let pace = start.elapsed().as_secs_f64() / PACE;
     assert!(
-        elapsed < Duration::from_secs(1),
-        "{} bytes: {elapsed:?}",
-        pattern.len()
+        elapsed < seconds * pace,
+        "{what}: {elapsed:.2} s, on a machine {pace:.1} times as slow"
     );
 }
 

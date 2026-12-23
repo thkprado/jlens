@@ -1932,7 +1932,11 @@ header, and `m040-14/`.
 - **Two tests that asked for a time.** `guardrails_stop_a_regex_being_compiled` asked a compilation
   that steps stop to end in 2 s, which CI's macOS runner on Intel did not (run 51324755123, the only
   job that failed on `e7ddc47`): the bound is now asked of the timeout alone (`0b6e8e3`). The step
-  properties compared a run that had ended for its timeout, on a loaded machine (`be058dd`).
+  properties compared a run that had ended for its timeout, on a loaded machine (`be058dd`). After
+  the measures, the same runner failed two of `jlens-regress`'s, which ask a compilation for a
+  second: 1.17 and 1.37 s, where the M1 takes 0.25 and 0.34 in a debug build (0.19 and 3.2 at
+  v0.39.0). Their bound now follows the machine (`assert_quick`): on the M1's efficiency cores the old
+  tests fail five times and the new ones pass, and on v0.39.0's code the new ones still fail.
 - Reading the files of the row found no defect.
 
 **The checks**, on the final code. On the Ryzen: `cargo test --workspace`, `cargo xtask wasm-test`,
