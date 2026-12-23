@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jlens_core::audit::AuditOptions;
 use jlens_core::input::{Sink, Source, Sources};
@@ -592,6 +592,10 @@ fn limited_outcome(result: &Result<Option<serde_json::Value>, Error>) -> String 
 /// Evaluates `source` with and without a tracer under a step limit, `limit` or the one `beside`
 /// the audit's count: the results are the same, and are those without a limit when the audit
 /// counts no more steps than it, `U1006` otherwise.
+///
+/// An evaluation that ran for as long as its timeout is not compared, whatever it gives: a
+/// timeout that comes as an error's detail of thousands of items is written leaves the detail
+/// out, and the error keeps its code.
 fn agrees_within_steps(
     source: &str,
     input: &serde_json::Value,
@@ -602,23 +606,33 @@ fn agrees_within_steps(
     let Ok(expr) = Expression::compile(source) else {
         return Ok(());
     };
+    let timeout = Duration::from_millis(50);
     let options = Options::new()
-        .timeout(Duration::from_millis(50))
+        .timeout(timeout)
         .max_depth(300)
         .now(0)
         .seed(1);
     let audit_options = AuditOptions::decisions();
-    let free = expr.evaluate_with(Some(input), bindings, &options);
-    let (whole, audit) = expr.evaluate_audited(Some(input), bindings, &options, &audit_options);
+    let late = Cell::new(false);
+    let plain = |options: &Options| {
+        let started = Instant::now();
+        let result = expr.evaluate_with(Some(input), bindings, options);
+        late.set(late.get() || started.elapsed() >= timeout);
+        result
+    };
+    let audited = |options: &Options| {
+        let started = Instant::now();
+        let result = expr.evaluate_audited(Some(input), bindings, options, &audit_options);
+        late.set(late.get() || started.elapsed() >= timeout);
+        result
+    };
+    let free = plain(&options);
+    let (_, audit) = audited(&options);
     let limit = beside.map_or(limit, |n| audit.header.steps.saturating_add_signed(n));
     let limited = options.max_steps(limit);
-    let plain = expr.evaluate_with(Some(input), bindings, &limited);
-    let (audited, _) = expr.evaluate_audited(Some(input), bindings, &limited, &audit_options);
-    let timed_out = |r: &Result<Option<serde_json::Value>, Error>| {
-        r.as_ref().is_err_and(|e| e.code() == "D1012")
-    };
+    let (plain, (audited, _)) = (plain(&limited), audited(&limited));
     // An audit that timed out counts the steps it took until then.
-    if ![&free, &whole, &plain, &audited].into_iter().any(timed_out) {
+    if !late.get() {
         prop_assert_eq!(limited_outcome(&plain), limited_outcome(&audited));
         if limit >= audit.header.steps {
             prop_assert_eq!(format!("{plain:?}"), format!("{free:?}"));
@@ -1957,7 +1971,7 @@ fn catastrophic_regexes_stop_within_the_timeout() {
         proptest::test_runner::TestRunner::new(config).run(&catastrophic_regex(), |source| {
             let expr = Expression::compile(&source).unwrap();
             let options = Options::new().timeout(Duration::from_millis(20));
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let result = expr.evaluate_with(None, &Bindings::new(), &options);
             let code = result.err().map(|e| e.code().to_string());
             prop_assert_eq!(code.as_deref(), Some("D1012"), "{}", source);
@@ -3597,7 +3611,7 @@ fn shared_values_are_walked_within_the_limits() {
         assert_eq!(result.unwrap(), Some(expected), "{compare}");
     }
     let nan = Expression::compile("$count($distinct([1..100000].(0/0)))").unwrap();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let result = nan.evaluate_with(None, &Bindings::new(), &options);
     assert_eq!(result.unwrap(), Some(json!(100_000)));
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -5003,7 +5017,7 @@ fn join_and_templates_read_nothing_they_need_not() {
     let doubled = "$d := function($s, $n) { $n = 0 ? $s : $d(«{$s}{$s}», $n - 1) }; \
                    $h := $d('a', 25)";
     let options = Options::new().max_steps(2000);
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let source = format!("({doubled}; $join([1..80].($h & $string($))))");
     assert_eq!(
         code_under(&source, None, &options).as_deref(),
