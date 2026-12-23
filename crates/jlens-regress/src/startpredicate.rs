@@ -112,25 +112,84 @@ impl AbstractStartPredicate {
     }
 }
 
-/// Compute any start-predicate for a node..
-/// If this returns None, then the instruction is conceptually zero-width (e.g.
-/// lookahead assertion) and does not contribute to the predicate.
-/// If this returns StartPredicate::Arbitrary, then there is no predicate.
-fn compute_start_predicate(n: &Node, steps: &Steps<'_>) -> Option<AbstractStartPredicate> {
-    let arbitrary = Some(AbstractStartPredicate::Arbitrary);
+/// What a node can consume first.
+struct First {
+    /// The predicate for the first byte a match of the node consumes, or None if the node never
+    /// consumes anything.
+    pred: Option<AbstractStartPredicate>,
+
+    /// Whether the node can match without consuming anything, so that what follows it may
+    /// supply the first byte.
+    nullable: bool,
+}
+
+impl First {
+    fn consumes(pred: AbstractStartPredicate) -> Self {
+        First {
+            pred: Some(pred),
+            nullable: false,
+        }
+    }
+
+    fn zero_width() -> Self {
+        First {
+            pred: None,
+            nullable: true,
+        }
+    }
+
+    fn arbitrary() -> Self {
+        Self::consumes(AbstractStartPredicate::Arbitrary)
+    }
+}
+
+/// \return the disjunction of two optional predicates, where None contributes nothing.
+fn union(
+    x: Option<AbstractStartPredicate>,
+    y: Option<AbstractStartPredicate>,
+) -> Option<AbstractStartPredicate> {
+    match (x, y) {
+        (None, y) => y,
+        (x, None) => x,
+        (Some(x), Some(y)) => Some(AbstractStartPredicate::disjunction(x, y)),
+    }
+}
+
+/// Compute what a node can begin by consuming.
+/// Zero-width assertions consume nothing, so the nodes after them decide. A node that may match
+/// the empty string contributes its own first bytes and lets the nodes after it add theirs.
+fn compute_first(n: &Node, steps: &Steps<'_>) -> First {
     // jlens-regress: each node visited counts, and each interval of a bracket.
     if steps.count(1) {
-        return arbitrary;
+        return First::arbitrary();
     }
     match n {
-        Node::ByteSequence(bytevec) => Some(AbstractStartPredicate::Sequence(bytevec.clone())),
-        Node::ByteSet(bytes) => Some(AbstractStartPredicate::Set(Box::new(ByteBitmap::new(
-            bytes,
-        )))),
+        Node::ByteSequence(bytevec) if bytevec.is_empty() => First::zero_width(),
+        Node::ByteSequence(bytevec) => {
+            First::consumes(AbstractStartPredicate::Sequence(bytevec.clone()))
+        }
+        Node::ByteSet(bytes) => First::consumes(AbstractStartPredicate::Set(Box::new(
+            ByteBitmap::new(bytes),
+        ))),
 
-        Node::Empty => arbitrary,
-        Node::Goal => arbitrary,
-        Node::BackRef { .. } => arbitrary,
+        Node::Empty => First::zero_width(),
+        Node::Goal => First::arbitrary(),
+        Node::BackRef { .. } => First::arbitrary(),
+
+        #[cfg(not(feature = "utf16"))]
+        Node::Char { c } => {
+            First::consumes(AbstractStartPredicate::Set(Box::new(ByteBitmap::new(&[
+                utf8_first_byte(*c),
+            ]))))
+        }
+
+        // jlens-regress: with UTF-16 support, no literal bytes are formed and literals stay
+        // chars, so a char gives its UTF-8 bytes. A lone surrogate never occurs in a `&str`.
+        #[cfg(feature = "utf16")]
+        Node::Char { c } => First::consumes(utf8_bytes(*c).map_or(
+            AbstractStartPredicate::Arbitrary,
+            AbstractStartPredicate::Sequence,
+        )),
 
         Node::CharSet(chars) => {
             // Pick the first bytes out.
@@ -138,101 +197,70 @@ fn compute_start_predicate(n: &Node, steps: &Steps<'_>) -> Option<AbstractStartP
                 .iter()
                 .map(|&c| utf8_first_byte(c))
                 .collect::<Vec<_>>();
-            Some(AbstractStartPredicate::Set(Box::new(ByteBitmap::new(
+            First::consumes(AbstractStartPredicate::Set(Box::new(ByteBitmap::new(
                 &bytes,
             ))))
         }
 
         // StringSets come from TC39 "sequence properties" and are very rare - not worth optimizing.
-        Node::StringSet { .. } => arbitrary,
-
-        // We assume that most char nodes have been optimized to ByteSeq or AnyBytes2, so skip
-        // these.
-        // TODO: we could support icase through bitmap of de-folded first bytes.
-        #[cfg(not(feature = "utf16"))]
-        Node::Char { .. } => arbitrary,
-
-        // jlens-regress: with UTF-16 support, no literal bytes are formed and literals stay
-        // chars, so a char gives its UTF-8 bytes. A lone surrogate never occurs in a `&str`.
-        #[cfg(feature = "utf16")]
-        Node::Char { c } => Some(utf8_bytes(*c).map_or(
-            AbstractStartPredicate::Arbitrary,
-            AbstractStartPredicate::Sequence,
-        )),
-
-        // Cats return the first non-None value, if any.
-        #[cfg(not(feature = "utf16"))]
-        Node::Cat(nodes) => nodes
-            .iter()
-            .filter_map(|node| compute_start_predicate(node, steps))
-            .next(),
-
-        // jlens-regress: and a run of chars is taken whole, as it would form literal bytes
-        // without UTF-16 support, and as the code unit predicate takes it.
-        #[cfg(feature = "utf16")]
-        Node::Cat(nodes) => {
-            let mut seq = Vec::new();
-            for node in nodes {
-                if let Node::Char { c } = node
-                    && let Some(bytes) = utf8_bytes(*c)
-                {
-                    seq.extend(bytes);
-                    continue;
-                }
-                if !seq.is_empty() {
-                    break;
-                }
-                if let Some(pred) = compute_start_predicate(node, steps) {
-                    return Some(pred);
-                }
-            }
-            (!seq.is_empty()).then_some(AbstractStartPredicate::Sequence(seq))
-        }
+        Node::StringSet { .. } => First::arbitrary(),
 
         // MatchAny (aka .) is too common to do a fast prefix search for.
-        Node::MatchAny => arbitrary,
+        Node::MatchAny => First::arbitrary(),
+        Node::MatchAnyExceptLineTerminator => First::arbitrary(),
 
-        // MatchAnyExceptLineTerminator (aka .) is too common to do a fast prefix search for.
-        Node::MatchAnyExceptLineTerminator => arbitrary,
+        // Assertions consume nothing.
+        Node::Anchor { .. } => First::zero_width(),
+        Node::WordBoundary { .. } => First::zero_width(),
+        Node::LookaroundAssertion { .. } => First::zero_width(),
 
-        // TODO: can probably exploit some of these.
-        Node::Anchor { .. } => arbitrary,
-        Node::WordBoundary { .. } => arbitrary,
-
-        // Capture groups delegate to their contents.
-        Node::CaptureGroup { contents, .. } => compute_start_predicate(contents, steps),
-
-        // Zero-width assertions are one of the few instructions that impose no start predicate.
-        Node::LookaroundAssertion { .. } => None,
-
-        Node::Loop { loopee, quant, .. } => {
-            // TODO: we could try to join two predicates if the loop were optional.
-            if quant.min > 0 {
-                compute_start_predicate(loopee, steps)
-            } else {
-                arbitrary
+        // A Cat collects the first bytes of its nodes up to and including the first one that
+        // must consume.
+        Node::Cat(nodes) => {
+            let mut pred = None;
+            #[cfg_attr(not(feature = "utf16"), allow(unused_variables))]
+            for (i, node) in nodes.iter().enumerate() {
+                // jlens-regress: a run of chars is taken whole, as it would form literal bytes
+                // without UTF-16 support, and as the code unit predicate takes it.
+                #[cfg(feature = "utf16")]
+                if let Some(run) = utf8_run(&nodes[i..], steps) {
+                    return First {
+                        pred: union(pred, Some(AbstractStartPredicate::Sequence(run))),
+                        nullable: false,
+                    };
+                }
+                let first = compute_first(node, steps);
+                pred = union(pred, first.pred);
+                if !first.nullable {
+                    return First {
+                        pred,
+                        nullable: false,
+                    };
+                }
+            }
+            First {
+                pred,
+                nullable: true,
             }
         }
 
-        Node::Loop1CharBody { loopee, quant } => {
-            // TODO: we could try to join two predicates if the loop were optional.
-            if quant.min > 0 {
-                compute_start_predicate(loopee, steps)
-            } else {
-                arbitrary
+        // Capture groups delegate to their contents.
+        Node::CaptureGroup { contents, .. } => compute_first(contents, steps),
+
+        Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant } => {
+            let first = compute_first(loopee, steps);
+            First {
+                pred: first.pred,
+                nullable: first.nullable || quant.min == 0,
             }
         }
 
         // This one is interesting - we compute the disjunction of the predicates of our two arms.
         Node::Alt(left, right) => {
-            if let (Some(x), Some(y)) = (
-                compute_start_predicate(left, steps),
-                compute_start_predicate(right, steps),
-            ) {
-                Some(AbstractStartPredicate::disjunction(x, y))
-            } else {
-                // This indicates that one of our branches could match the empty string.
-                arbitrary
+            let (left, right) = (compute_first(left, steps), compute_first(right, steps));
+            First {
+                pred: union(left.pred, right.pred),
+                nullable: left.nullable || right.nullable,
             }
         }
 
@@ -247,8 +275,7 @@ fn compute_start_predicate(n: &Node, steps: &Steps<'_>) -> Option<AbstractStartP
             } else {
                 &bc.cps
             };
-            let bitmap = cps_to_first_byte_bitmap(cps);
-            Some(AbstractStartPredicate::Set(bitmap))
+            First::consumes(AbstractStartPredicate::Set(cps_to_first_byte_bitmap(cps)))
         }
     }
 }
@@ -258,6 +285,20 @@ fn compute_start_predicate(n: &Node, steps: &Steps<'_>) -> Option<AbstractStartP
 fn utf8_bytes(c: u32) -> Option<Vec<u8>> {
     let c = char::from_u32(c)?;
     Some(c.encode_utf8(&mut [0; 4]).as_bytes().to_vec())
+}
+
+/// jlens-regress: the UTF-8 bytes of the chars that `nodes` begins with, up to a lone surrogate,
+/// or None when it begins with none.
+#[cfg(feature = "utf16")]
+fn utf8_run(nodes: &[Node], steps: &Steps<'_>) -> Option<Vec<u8>> {
+    let mut run = Vec::new();
+    for node in nodes {
+        let Node::Char { c } = node else { break };
+        let Some(bytes) = utf8_bytes(*c) else { break };
+        run.extend(bytes);
+    }
+    steps.count(run.len());
+    (!run.is_empty()).then_some(run)
 }
 
 /// \return the start predicate for a Regex.
@@ -270,7 +311,13 @@ pub(crate) fn predicate_for_re(re: &ir::Regex, steps: &Steps<'_>) -> StartPredic
         return StartPredicate::StartAnchored;
     }
 
-    compute_start_predicate(&re.node, steps)
+    // A regex that can match the empty string can match at any position.
+    let first = compute_first(&re.node, steps);
+    if first.nullable {
+        return StartPredicate::Arbitrary;
+    }
+    first
+        .pred
         .unwrap_or(AbstractStartPredicate::Arbitrary)
         .resolve_to_insn()
 }
@@ -317,6 +364,10 @@ mod utf16_bytes {
         assert_eq!(bytes("abc|abd", ""), Some(b"ab".to_vec()));
         assert_eq!(bytes(r"(?=a)ab", ""), Some(b"ab".to_vec()));
         assert_eq!(bytes("k", "i"), Some(b"Kk".to_vec()));
+        // What precedes a run of chars and consumes nothing leaves it whole; an optional start
+        // adds its first byte, and keeps the run's.
+        assert_eq!(bytes(r"\bstatus\b", ""), Some(b"status".to_vec()));
+        assert_eq!(bytes("(^|x?)status", "m"), Some(b"sx".to_vec()));
         // A lone surrogate never occurs in a `&str`, and stops the run of chars.
         assert_eq!(bytes(r"\uD83D", ""), None);
         assert_eq!(bytes(r"a\uD83D", ""), Some(b"a".to_vec()));
@@ -513,7 +564,7 @@ mod units {
         }
     }
 
-    /// Compute any start predicate for a node, as `compute_start_predicate`
+    /// Compute any start predicate for a node, as `compute_first`
     /// does for bytes. None means the node is zero-width.
     fn compute(n: &Node) -> Option<Units> {
         let arbitrary = Some(Units::Arbitrary);
@@ -789,6 +840,127 @@ mod units {
                 for flags in ["", "i", "u", "iu"] {
                     assert_same_matches(&pattern, flags, &texts);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::{Flags, Regex};
+    use crate::insn::{CompiledRegex, StartPredicate};
+    use crate::{emit, optimizer, parse};
+    #[cfg(not(feature = "std"))]
+    use alloc::{string::String, vec::Vec};
+
+    fn compile(pattern: &str, flags: &str) -> Option<CompiledRegex> {
+        let flags = Flags::from(flags);
+        let mut ire = parse::try_parse(pattern.chars().map(u32::from), flags).ok()?;
+        if !flags.no_opt {
+            optimizer::optimize(&mut ire);
+        }
+        emit::emit(&ire).ok()
+    }
+
+    fn is_arbitrary(pattern: &str, flags: &str) -> bool {
+        matches!(
+            compile(pattern, flags).unwrap().start_pred,
+            StartPredicate::Arbitrary
+        )
+    }
+
+    #[test]
+    fn assertions_do_not_hide_what_follows() {
+        assert!(!is_arbitrary(r"\bfoo", ""));
+        assert!(!is_arbitrary(r"\b(?:abs|acos|action)\b", ""));
+        assert!(!is_arbitrary(r"(?:^|\s)foo", ""));
+        assert!(!is_arbitrary(r"(^|[\s;|&])(?:add|apt)", ""));
+        assert!(!is_arbitrary(r"(^|\s)foo", "m"));
+        assert!(!is_arbitrary(r"(?:x)?abc", ""));
+        assert!(!is_arbitrary(r"a?b", ""));
+        assert!(!is_arbitrary(r"(?<=x)\bfoo", ""));
+        assert!(!is_arbitrary("é", ""));
+
+        // These can match the empty string, so they can match anywhere.
+        assert!(is_arbitrary(r"\b", ""));
+        assert!(is_arbitrary(r"a?", ""));
+        assert!(is_arbitrary(r"$|a", ""));
+        assert!(is_arbitrary(r"(?:^|x)", ""));
+        assert!(is_arbitrary(r"(?=a)", ""));
+    }
+
+    /// Search every start offset with and without the predicate.
+    fn assert_same_matches(pattern: &str, flags: &str, texts: &[String]) {
+        let Some(cr) = compile(pattern, flags) else {
+            return;
+        };
+        let mut unassisted = cr.clone();
+        unassisted.start_pred = StartPredicate::Arbitrary;
+        let (assisted, unassisted) = (Regex::from(cr), Regex::from(unassisted));
+        let spans = |m: crate::Match| (m.range, m.captures);
+
+        for text in texts {
+            for start in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+                assert_eq!(
+                    assisted
+                        .find_from(text, start)
+                        .map(spans)
+                        .collect::<Vec<_>>(),
+                    unassisted
+                        .find_from(text, start)
+                        .map(spans)
+                        .collect::<Vec<_>>(),
+                    "/{pattern}/{flags} from {start} over {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn predicates_never_hide_a_match() {
+        let patterns = [
+            r"\bab",
+            r"\Bab",
+            r"\b(?:ab|ba|c)\b",
+            r"(?:^|\s)ab",
+            r"(^|[\s;|&])(?:ab|c)",
+            r"(\s|\.|^)(?:ab|c)",
+            r"^ab|c",
+            r"ab$|c",
+            r"(?=a)ab",
+            r"(?!a)b",
+            r"(?<=a)b",
+            r"(?<!a)b",
+            r"(?:x)?ab",
+            r"x*ab",
+            r"(?:x|)ab",
+            r"(a)?\1b",
+            r"a?b?c",
+            r"(?:\b|\s)k",
+            r"é|b",
+            r"\bé",
+            r"😀|a",
+        ];
+        let alphabet = ['a', 'b', 'c', 'k', 'K', 'x', ' ', '.', ';', '\n', 'é', '😀'];
+        let mut texts: Vec<String> = ["", "ab", " ab", "xab.c", "ba ab\nab", "é😀ab"]
+            .iter()
+            .map(|s| String::from(*s))
+            .collect();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for len in 0..200 {
+            let text = (0..len % 12)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    alphabet[(seed % alphabet.len() as u64) as usize]
+                })
+                .collect();
+            texts.push(text);
+        }
+        for pattern in patterns {
+            for flags in ["", "i", "m"] {
+                assert_same_matches(pattern, flags, &texts);
             }
         }
     }

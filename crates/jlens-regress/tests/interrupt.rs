@@ -83,6 +83,9 @@ fn compiling_asks_the_interrupt() {
             201,
         ),
         ("groups", "(?<=(a))".repeat(1_000), "", 64),
+        // Each is walked to find where a match may start.
+        ("optional starts", "a?".repeat(5_000) + "b", "", 141),
+        ("assertions", r"\b".repeat(10_000) + "b", "", 156),
         ("a property", r"\p{C}".repeat(2_000), "u", 757),
         ("a property, closed", r"\p{C}".repeat(2_000), "iu", 1119),
         ("alternative properties", r"\p{C}|".repeat(2_000), "u", 972),

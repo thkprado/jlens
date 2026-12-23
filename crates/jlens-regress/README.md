@@ -300,7 +300,7 @@ Found by the outside review of jlens's `c1b1996` (0.35.5):
 
 ## Ported from upstream
 
-Last upstream commit reviewed: `53d4281` (2026-12-20, unreleased after 0.12.0).
+Last upstream commit reviewed: `4107e69` (2026-12-21, unreleased after 0.12.0).
 
 jlens reviews upstream's new commits when `regress` publishes a release, and otherwise once per
 jlens minor version. Each commit is ported or skipped with its reason in the table below. A port
@@ -383,6 +383,7 @@ skips commits changes this README, which ships with the next version.
 | `445dc5f` | Document that the u flag is no longer assumed | Skipped: upstream's documentation |
 | `1b92fc1` | Keep a \u escape that follows an unpaired high surrogate | Skipped: the differential test had already fixed this here |
 | `53d4281` | Don't let a backreference split a surrogate pair | Skipped: fixed here in 0.35.3 and 0.35.4, without `u` too (see above) |
+| `4107e69` | Look past assertions and optional prefixes for the start predicate | Ported: a search for `\bstatus\b`, `^x` with `m` or `-?\d+` looks for the first bytes that may start a match, where it tried every position. Each node the walk visits counts, as those it visited before; with `utf16`, the fork's literals are still searched for whole, where upstream takes their first byte |
 
 The upstream README follows.
 
