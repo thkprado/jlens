@@ -300,7 +300,7 @@ Found by the outside review of jlens's `c1b1996` (0.35.5):
 
 ## Ported from upstream
 
-Last upstream commit reviewed: `f60b126` (2026-12-21, unreleased after 0.12.0).
+Last upstream commit reviewed: `eb4509e` (2026-12-21, unreleased after 0.12.0).
 
 jlens reviews upstream's new commits when `regress` publishes a release, and otherwise once per
 jlens minor version. Each commit is ported or skipped with its reason in the table below. A port
@@ -385,6 +385,7 @@ skips commits changes this README, which ships with the next version.
 | `53d4281` | Don't let a backreference split a surrogate pair | Skipped: fixed here in 0.35.3 and 0.35.4, without `u` too (see above) |
 | `4107e69` | Look past assertions and optional prefixes for the start predicate | Ported: a search for `\bstatus\b`, `^x` with `m` or `-?\d+` looks for the first bytes that may start a match, where it tried every position. Each node the walk visits counts, as those it visited before; with `utf16`, the fork's literals are still searched for whole, where upstream takes their first byte |
 | `f60b126` | Walk alternation chains in the start predicate instead of recursing | Ported: a chain has at most 64 terms here, more being a balanced tree (see above), and each alternation of it still counts as a node visited |
+| `eb4509e` | Improve start predicates test | Ported: with `utf16`, the test asks for whole literals, as without it |
 
 The upstream README follows.
 
