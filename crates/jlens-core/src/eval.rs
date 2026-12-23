@@ -941,6 +941,14 @@ fn evaluate_above<'t, 'a, 'v, R>(
         let out = finish(output)?;
         Ok((v, out))
     });
+    // What was read after the last step counts where an error ends the evaluation too: a
+    // predicate evaluated once counts it at once ([`Evaluator::taken`]) (0.40 #14).
+    if ev.ropes
+        && let Err(e) = &result
+        && let Some(spent) = ev.spent_by(e)
+    {
+        result = Err(spent);
+    }
     // A level of the input that could not be read fails the evaluation, whatever it gave. The
     // result is replaced only then: moved through a `match` at every evaluation, it cost a
     // dozen instructions (0.40 #13).
@@ -1150,6 +1158,22 @@ impl<'a> Evaluator<'_, 'a> {
         self.copied
             .set(now.wrapping_sub(bytes % ROPE_BYTES_PER_VISIT));
         self.visit(usize::try_from(bytes / ROPE_BYTES_PER_VISIT).unwrap_or(usize::MAX))
+    }
+
+    /// Counts the bytes read after the last step of an evaluation that `error` ended: `U1006`, at
+    /// the error's place, when they pass the step limit. An evaluation that a limit or the host
+    /// stopped keeps its error.
+    #[cold]
+    #[inline(never)]
+    fn spent_by(&self, error: &Error) -> Option<Error> {
+        if matches!(error.code(), "U1003" | "U1006" | "D1012") {
+            return None;
+        }
+        let spent = self.ropes_read().err().filter(|e| e.code() == "U1006")?;
+        Some(match (error.span(), error.position()) {
+            (Some(span), Some(position)) => spent.at(span, position),
+            _ => spent,
+        })
     }
 
     /// Counts `bytes` read where no error can be returned, at the next step, as rope reads are.

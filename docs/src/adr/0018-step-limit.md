@@ -129,7 +129,8 @@ timeout, a limit an application does not set changes nothing.
    keys of a single object given to `$keys`; a range counts its items before it allocates
    them. A string that `&` joins into a rope is made when something reads it, wherever that
    is, out of the evaluation's sight: the bytes each read copies are counted on the thread,
-   and the evaluation counts them, a visit for each 16, at its next step and when it ends,
+   and the evaluation counts them, a visit for each 16, at its next step and when it ends (in
+   an error too since 0.40 #14, as a predicate evaluated once counts them before the error),
    once it has made a rope. An audit captures a rope's prefix without making its text, so
    that it moves no read and counts the same steps.
 

@@ -273,7 +273,11 @@ All notable changes are recorded here. The format follows
   within 10,000 steps), the text each `next()` of a match searches (4.6 s within 20,000), and
   the text `$replace` and `$split` read for the offsets a function gives. An offset inside a
   surrogate pair no longer copies the whole text (1,000 matches: 890 → 4 ms), and a predicate's
-  positions are checked against `max_array_length` before they are collected and sorted.
+  positions are checked against `max_array_length` before they are collected and sorted. The
+  text read after the last step counts when an evaluation ends in an error too, as when it gives
+  a result: an audit of an expression that fails right after it reads a literal of kilobytes
+  counted some steps fewer, and could give the error where the evaluation gave `U1006`
+  (0.40 #14).
 - Compiling a regular expression takes memory in proportion to its pattern (`jlens-regress`
   0.35.5, 0.40 #56). `\p{C}` written 50,000 times, in 250 KB, held 653 MB in a class with the
   `u` flag and 398 MB outside one, and 65,000 named groups below 254 others 268 MB: they hold

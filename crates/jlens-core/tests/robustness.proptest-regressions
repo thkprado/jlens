@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 71fa420f950e095f9c637c0ae2a0f22aba96ce060216f2ab5e95fd738eb7c24e # shrinks to source = "($clone := 1; ((items@$x.a)[%.a]; $x) ~> |a|{'p': 1}|)"
 cc f48900b4434b16752723c447644565cb31262a573ee47bc2d2f4afcbe59929f1 # shrinks to source = "items.«{%.a}-{($clone := a; ((items@$x.a)[%.a]; (price ? $x : a)) ~> |a|{'p': a}|)}»"
+cc dc83b55ec59be651a40bdc6bc92cb44be6d780e1b452ab85abda930c5c2d3349 # shrinks to source = "[|a|{'p': a}|(?)(1['p']), /a|$/(?, a)(1['p']), /a/(1['p']).next(?)(a)]", limit = 0, beside = Some(0)
+cc d74c384fdecc8f5903a0310aaa80af78a544cf11d2ef9f558e62501411b56792 # shrinks to source = "function($y)<>{ a }({1['p']: a})", limit = 0, beside = Some(0)

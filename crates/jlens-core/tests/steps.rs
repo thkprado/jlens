@@ -238,3 +238,45 @@ fn a_constant_predicate_counts_its_steps_across_a_clock_read() {
     );
     assert_eq!(fewer.unwrap_err().code(), "U1006");
 }
+
+/// What an evaluation read after its last step counts when an error ends it, as when a result
+/// does: a predicate evaluated once counts the long literal it read at once, and an audit, which
+/// takes the general path, left it to a next step that did not come (found with
+/// `PROPTEST_CASES=100000`, 0.40 #14).
+#[test]
+fn what_is_read_before_an_error_counts() {
+    let long = "p".repeat(40_000);
+    for source in [
+        "{1['LONG']: a}",
+        "{1['LONG'][0]: a}",
+        "[1, 2]{$['LONG']: a}",
+        "($a := 'LONG' & '1'; {1[$a = $a]: 2})",
+        "{('LONG'; 1): 2}",
+        "$sum(1['LONG'] & '')",
+    ] {
+        let expr = Expression::compile(&source.replace("LONG", &long)).unwrap();
+        let audited = |options: &Options| {
+            let level = AuditOptions::decisions();
+            expr.evaluate_audited(Some(&input()), &Bindings::new(), options, &level)
+        };
+        let (result, audit) = audited(&Options::new());
+        let failed = result.unwrap_err().code().to_owned();
+        let steps = audit.header.steps;
+        // Two steps' worth of the literal's bytes, or more, among them.
+        for (limit, code) in [
+            (steps, &*failed),
+            (steps - 1, "U1006"),
+            (steps - 2, "U1006"),
+        ] {
+            let plain = evaluate(&expr, &input(), &Bindings::new(), limit).unwrap_err();
+            assert_eq!(plain.code(), code, "{source} within {limit}");
+            let (result, audit) = audited(&Options::new().max_steps(limit));
+            assert_eq!(
+                result.unwrap_err().code(),
+                code,
+                "{source} within {limit}, audited"
+            );
+            assert!(audit.header.steps <= limit, "{source} within {limit}");
+        }
+    }
+}

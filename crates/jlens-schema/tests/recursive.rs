@@ -576,7 +576,13 @@ proptest! {
             "items" => (std::cmp::max(levels, 1), link, back),
             _ => (levels, link, back),
         };
-        let links: Vec<_> = links.into_iter().map(apart).collect();
+        // The path of the last field is an expression, of 1,000 steps at most.
+        let mut steps = 0;
+        let within = |(levels, ..): &(usize, &str, Option<usize>)| {
+            steps += levels + 1;
+            steps < 1_000
+        };
+        let links: Vec<_> = links.into_iter().map(apart).take_while(within).collect();
         let (document, path) = chain(&links);
         let schema = Schema::from_json_schema(&document);
         prop_assert!(schema.is_ok(), "{:?}", schema.err());
