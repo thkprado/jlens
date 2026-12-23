@@ -4746,15 +4746,14 @@ fn outside_copy<'a>(
         if !seen.insert(at) {
             continue;
         }
+        // The copy was made whole: it holds no level of the input, read or not.
         match &v {
-            // An array or object not read yet holds only values of the input, none of which
-            // exists before its parent is read, so none is a match.
-            Value::Object(o) if !o.is_unread() => {
+            Value::Object(o) => {
                 let o = o.borrow();
                 visits.add(1 + o.len())?;
                 stack.extend(o.values().cloned());
             }
-            Value::Array(a) if !a.is_unread() => {
+            Value::Array(a) => {
                 visits.add(1 + a.items().len())?;
                 stack.extend(a.items().iter().cloned());
             }
@@ -4768,6 +4767,10 @@ fn outside_copy<'a>(
 /// objects, or else whether a function can be. Shared substructures are visited once, so this is
 /// linear in the size of `values`, each array or object and each of its items or fields a visit:
 /// a list of 200,000 stored in each of twenty matches was walked with none (0.38 #31).
+///
+/// A value of the input holds only others, neither `object`, which is part of a copy, nor a
+/// function. None is walked, whether something read it before or not: an audit reads those it
+/// records, and counted a step more for each 1,024 of their items (0.40 #14).
 fn reaches<'v, 'a: 'v>(
     values: impl Iterator<Item = &'v Value<'a>>,
     object: &Rc<Object<'a>>,
@@ -4780,10 +4783,8 @@ fn reaches<'v, 'a: 'v>(
         match &v {
             Value::Object(o) if Rc::ptr_eq(o, object) => return Ok(Reach::Itself),
             Value::Function(_) => function = true,
-            // An array or object not read yet holds only values of the input, none of which
-            // exists before its parent is read.
-            Value::Object(o) if o.is_unread() => {}
-            Value::Array(a) if a.is_unread() => {}
+            Value::Object(o) if o.is_input() => {}
+            Value::Array(a) if a.is_input() => {}
             Value::Object(o) if seen.insert(Rc::as_ptr(o) as *const ()) => {
                 let o = o.borrow();
                 visits.add(1 + o.len())?;

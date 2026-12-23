@@ -277,7 +277,10 @@ All notable changes are recorded here. The format follows
   text read after the last step counts when an evaluation ends in an error too, as when it gives
   a result: an audit of an expression that fails right after it reads a literal of kilobytes
   counted some steps fewer, and could give the error where the evaluation gave `U1006`
-  (0.40 #14).
+  (0.40 #14). A transform that stores a long list of the input in a match
+  (`$ ~> |order|{"lines": $lines}|`) takes the same steps audited: the audit counted a step
+  more for each 1,024 items, for each match, where it had read the list to record it. No value
+  of the input is walked now, but for those of a `Document`.
 - Compiling a regular expression takes memory in proportion to its pattern (`jlens-regress`
   0.35.5, 0.40 #56). `\p{C}` written 50,000 times, in 250 KB, held 653 MB in a class with the
   `u` flag and 398 MB outside one, and 65,000 named groups below 254 others 268 MB: they hold

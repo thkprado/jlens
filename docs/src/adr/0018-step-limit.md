@@ -181,6 +181,12 @@ timeout, a limit an application does not set changes nothing.
    `max_array_length` and the step limit at once, `U1006` may come without a tracer where an
    audit gives `U1001`.
 
+   Since 0.40 #14 what a transform stores in a match is not walked, in search of the match
+   itself or of a function, where it is a value of the input, which can hold neither. Only one
+   not read yet was skipped, and an audit reads what it records, so the count depended on it.
+   Against a `Document` nothing tells the values of the input from those the evaluation made, and
+   the walk counts them.
+
    Looking up a key of the input among a group-by's groups or an object's fields counts its
    bytes twice, as it is hashed and compared: in a group-by, an object constructor, `$merge`,
    `$sift` and a transform. Each search of a regular expression counts the bytes it goes over,

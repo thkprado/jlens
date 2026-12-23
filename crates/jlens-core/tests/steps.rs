@@ -280,3 +280,27 @@ fn what_is_read_before_an_error_counts() {
         }
     }
 }
+
+/// A transform walks what it stores for the object it is stored in and for functions, but no
+/// value of the input, which can hold neither, whether something read it before or not: an audit
+/// reads the arrays it records, and counted their items (0.40 #14).
+#[test]
+fn storing_a_value_of_the_input_takes_the_same_steps_read_or_not() {
+    let input = json!({"list": (0..5_000).collect::<Vec<_>>()});
+    let bindings = Bindings::new().var("list", input["list"].clone());
+    for (source, steps) in [
+        ("{} ~> |$|{'k': $list}|", 11),
+        ("($k := $list; {} ~> |$|{'k': $k}|)", 14),
+        ("($count($list); {} ~> |$|{'k': $list}|)", 15),
+        ("{} ~> |$|{'k': $$.list}|", 13),
+        // An array the evaluation made is walked, its items visits.
+        ("($k := [1..5000]; {} ~> |$|{'k': $k}|)", 30),
+    ] {
+        let failures = check(source, &input, &bindings, steps);
+        assert!(failures.is_empty(), "{failures:#?}");
+        let expr = Expression::compile(source).unwrap();
+        let full = AuditOptions::full();
+        let (_, audit) = expr.evaluate_audited(Some(&input), &bindings, &Options::new(), &full);
+        assert_eq!(audit.header.steps, steps, "{source}, audited in full");
+    }
+}

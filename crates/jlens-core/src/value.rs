@@ -538,10 +538,11 @@ impl<'a> Array<'a> {
         }
     }
 
-    /// Whether nothing of the array has been read from the input yet. Such an array holds only
-    /// values of the input.
-    pub fn is_unread(&self) -> bool {
-        self.lazy.as_ref().is_some_and(|lazy| lazy.is_unread())
+    /// Whether the array is one of the input, or of a variable, read as the evaluation reaches
+    /// it. Such an array holds only values of the input, as no evaluation changes them. False for
+    /// those of a [`crate::Document`], which nothing tells from an array the evaluation made.
+    pub fn is_input(&self) -> bool {
+        self.lazy.is_some()
     }
 
     pub fn has(&self, flag: u8) -> bool {
@@ -760,10 +761,9 @@ impl<'a> Object<'a> {
         }
     }
 
-    /// Whether nothing of the object has been read from the input yet. Such an object holds
-    /// only values of the input.
-    pub fn is_unread(&self) -> bool {
-        self.pending.is_some() && self.read.get() == Read::Nothing
+    /// Whether the object is one of the input, or of a variable, as [`Array::is_input`] tells.
+    pub fn is_input(&self) -> bool {
+        self.pending.is_some()
     }
 }
 
@@ -3540,7 +3540,7 @@ mod tests {
             panic!("fields");
         };
         assert!(o.get("missing").is_undefined());
-        assert!(!o.is_unread());
+        assert!(o.unread().is_none());
         let Value::Object(again) = o.get("a") else {
             panic!("a field");
         };
@@ -3562,13 +3562,13 @@ mod tests {
             panic!("an array");
         };
         assert_eq!(a.len(), 4);
-        assert!(a.is_unread());
+        assert!(a.unread().is_some());
         assert_eq!(a.item(2).as_str(), Some("x"));
-        assert!(a.is_unread());
+        assert!(a.unread().is_some());
         let (Value::Object(first), Value::Array(second)) = (a.item(0), a.item(1)) else {
             panic!("items");
         };
-        assert!(!a.is_unread());
+        assert!(a.unread().is_none());
         let Value::Object(again) = a.item(0) else {
             panic!("an item");
         };

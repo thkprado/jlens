@@ -5294,6 +5294,81 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+
+    /// Lists of more items than a step counts visits take the same steps without a tracer and
+    /// audited, at either level: what a tracer reads of them as it records them, of an input
+    /// read as the expression reaches it, changes no count (0.40 #14).
+    #[test]
+    fn long_lists_take_the_same_steps_when_audited(
+        form in prop::sample::select(vec![
+            "({} ~> |$|{'k': LIST}|).k = 1",
+            "$count([one, one] ~> |$|{'k': LIST, 'j': 1}|)",
+            "($k := LIST; {} ~> |$|{'k': $k}|)",
+            "($k := LIST; ($ ~> |one|{'k': $k, 'f': function(){$k}}|).one.a)",
+            "$count(LIST ~> |$|{'k': one}|)",
+            "$count(LIST ~> |$[n < 2]|{'k': $v.deep}, 's'|)",
+            "$sum((LIST).n)",
+            "$count((LIST).l)",
+            "$length($string(LIST))",
+            "($k := LIST; $count($k) = $count(LIST))",
+            "one.{'k': $count(LIST)}",
+            "$exists((LIST)[0])",
+            "$count((LIST)[one])",
+            "$count($clone(LIST))",
+            "$count($append(LIST, 1))",
+        ]),
+        list in prop::sample::select(vec![
+            "big", "$v.big", "$w", "deep.list", "$v.deep.list", "deep", "$v", "nested", "$",
+            "big.n", "$v.deep.o.list", "[big]", "[$w, 1]", "big[n > 3]", "big[[0..1400]]",
+            "$w[true]", "deep.*", "nested[0]", "nested[1].n", "$$.big", "$append(big, $w)",
+            "$map(big, function($e){$e})", "$filter(big, function($e){$e.n > 2})", "big^(>n)",
+            "big@$b.$b", "big#$i", "$reverse(big)", "$distinct(big.n)",
+            "$each(deep, function($e){$e})",
+            "{'k': big}", "$merge([deep, one])", "$spread(deep)", "$lookup(deep, 'list')",
+        ]),
+        len in prop::sample::select(vec![3usize, 1_022, 1_023, 1_024, 1_100]),
+    ) {
+        let items = |n: usize| -> serde_json::Value {
+            (0..n).map(|i| json!({"n": i, "s": "s", "l": [i, {"m": i}]})).collect()
+        };
+        let numbers: Vec<usize> = (0..len).collect();
+        let input = json!({
+            "big": items(len),
+            "deep": {"list": items(len), "o": {"list": numbers}},
+            "one": {"a": 1},
+            "nested": [items(len / 2), items(len / 2), []],
+        });
+        let bindings = Bindings::new().var("v", input.clone()).var("w", items(len));
+        let source = form.replace("LIST", list);
+        let expr = Expression::compile(&source).unwrap();
+        let options = Options::new();
+        let audited = |level: &AuditOptions| {
+            expr.evaluate_audited(Some(&input), &bindings, &options, level).1.header.steps
+        };
+        let steps = audited(&AuditOptions::decisions());
+        prop_assert_eq!(audited(&AuditOptions::full()), steps, "{}, level `full`", source);
+        let code = |limit: Option<u64>| {
+            let options = limit.map_or(options.clone(), |n| options.clone().max_steps(n));
+            let result = expr.evaluate_with(Some(&input), &bindings, &options);
+            result.err().map(|e| e.code().to_owned())
+        };
+        let free = code(None);
+        prop_assert_eq!(&code(Some(steps)), &free, "{} within its {} steps", source, steps);
+        // An error keeps its code when the steps run out as its detail is written.
+        let fewer = code(Some(steps - 1));
+        prop_assert!(
+            fewer.as_deref() == Some("U1006") || fewer.is_some() && fewer == free,
+            "{} within {} steps of {}: {:?}",
+            source,
+            steps - 1,
+            steps,
+            fewer
+        );
+    }
+}
+
+proptest! {
     // The default count of cases too: these take milliseconds each.
 
     /// [`step_limits_give_the_result_or_u1006`] with texts of 40,000 bytes, as literals, keys and
