@@ -51,6 +51,114 @@ fn nested_quantifiers_stop() {
     }
 }
 
+/// Compiling asks the interrupt in proportion to its work, whatever the work is, and the same
+/// number of times each time. The counts change only on purpose: jlens charges them as steps.
+#[test]
+#[cfg(not(feature = "utf16"))]
+fn compiling_asks_the_interrupt() {
+    // A class with a property and two characters of its own, `n` of them.
+    let classes = |n: u32| -> String {
+        let c = |c: u32| char::from_u32(c).unwrap();
+        (0..n)
+            .map(|i| format!(r"[\p{{C}}{}{}]", c(0x4e00 + i), c(0x20000 + i)))
+            .collect()
+    };
+    let nested = |body: &str| format!("{}{body}{}", "(?:".repeat(200), "x)".repeat(200));
+    let cases: Vec<(&str, String, &str, u32)> = vec![
+        ("characters", "a".repeat(10_000), "", 107),
+        ("characters", "a".repeat(10_000), "i", 126),
+        ("nodes", "a.".repeat(5_000), "", 126),
+        ("nested groups", nested(&"a.".repeat(5_000)), "", 142),
+        ("alternatives", "a|".repeat(5_000), "", 166),
+        (
+            "lookbehind",
+            format!("(?<={})", "ab.".repeat(3_000)),
+            "",
+            105,
+        ),
+        (
+            "unrolled loops",
+            format!("(?:{}){{5}}", ".".repeat(250)).repeat(20),
+            "",
+            201,
+        ),
+        ("groups", "(?<=(a))".repeat(1_000), "", 64),
+        ("a property", r"\p{C}".repeat(2_000), "u", 757),
+        ("a property, closed", r"\p{C}".repeat(2_000), "iu", 1119),
+        ("alternative properties", r"\p{C}|".repeat(2_000), "u", 972),
+        ("classes", classes(200), "u", 95),
+        ("classes, closed", classes(200), "iu", 171),
+        ("class sets", r"[\p{L}--\P{Lu}]".repeat(500), "iv", 490),
+        ("ranges", "[\0-\u{ffff}]".repeat(500), "i", 11),
+        (
+            "different ranges",
+            (0..500u32)
+                .map(|i| format!("[\0-{}]", char::from_u32(0xe000 + i).unwrap()))
+                .collect(),
+            "i",
+            761,
+        ),
+        ("strings", r"\p{RGI_Emoji}".repeat(3), "v", 382),
+        (
+            "different ranges folded",
+            (0..500u32)
+                .map(|i| format!("[a-{}]", char::from_u32(0xe000 + i).unwrap()))
+                .collect(),
+            "iv",
+            931,
+        ),
+        (
+            "strings in common",
+            r"[\p{RGI_Emoji}&&\p{RGI_Emoji}]".repeat(3),
+            "v",
+            896,
+        ),
+        (
+            "sets of strings",
+            r"[\p{RGI_Emoji}--\q{ab}]".repeat(3),
+            "v",
+            452,
+        ),
+    ];
+    let mut changed = Vec::new();
+    for (name, pattern, flags, expected) in &cases {
+        let compile = |stop_at: u32| {
+            let calls = Cell::new(0);
+            let re = Regex::with_flags_interruptible(pattern, *flags, || {
+                calls.set(calls.get() + 1);
+                calls.get() == stop_at
+            });
+            (re.map(|re| re.map(|re| format!("{re:?}"))), calls.get())
+        };
+        let (compiled, calls) = compile(0);
+        if calls != *expected {
+            changed.push(format!("{name}, /{flags}: {calls}, not {expected}"));
+        }
+        let uninterruptible = Regex::with_flags(pattern, *flags);
+        assert!(
+            compiled == Ok(uninterruptible.map(|re| format!("{re:?}"))),
+            "{name}, /{flags}"
+        );
+        for stop_at in [1, calls / 2, calls] {
+            assert_eq!(compile(stop_at), (Err(Interrupted), stop_at), "{name}");
+        }
+    }
+    assert!(changed.is_empty(), "{}", changed.join("\n"));
+}
+
+#[test]
+fn compiling_a_short_pattern_never_calls_the_interrupt() {
+    for (pattern, flags) in [
+        (r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$", "i"),
+        (r"(?<year>\d{4})-(?<month>\d\d)", ""),
+        (r"^\p{Lu}[\p{L}\d]*$", "u"),
+        (r"(", ""),
+    ] {
+        let re = Regex::with_flags_interruptible(pattern, flags, || panic!("called"));
+        assert_eq!(re.unwrap().is_ok(), pattern != "(");
+    }
+}
+
 #[test]
 fn backreferences_stop() {
     let (result, calls) = run(r"^(a+)+\1$", &catastrophic_text(64), 2);

@@ -128,6 +128,68 @@ fn catastrophic_regexes_stop_on_steps() {
     );
 }
 
+/// A regular expression literal spends the steps compiling it takes the first time an evaluation
+/// meets it, whether that evaluation compiles it or an earlier one did, so that the count does
+/// not tell which came first (0.40 #64).
+#[test]
+fn compiling_a_regex_spends_the_same_steps_each_time() {
+    let pattern = r"\p{C}".repeat(500);
+    for (source, times) in [
+        (format!("$contains('a', /{pattern}/iu)"), 1),
+        (format!("[1..3].$contains('a', /{pattern}/iu)"), 1),
+        (
+            format!("[$contains('a', /{pattern}/iu), $contains('a', /{pattern}/iu)]"),
+            2,
+        ),
+        // Its error too, found where the pattern ends.
+        (format!("$contains('a', /{pattern}**/iu)"), 1),
+        // The text `$eval` parses is another tree each time.
+        (
+            format!(
+                "$eval(\"$contains('a', /{}/iu)\")",
+                pattern.replace('\\', r"\\")
+            ),
+            1,
+        ),
+    ] {
+        let short = source
+            .replace(&pattern, "x")
+            .replace(&pattern.replace('\\', r"\\"), "x");
+        let count = |source: &str| {
+            let expr = Expression::compile(source).unwrap();
+            let counts = [(); 3].map(|()| {
+                let (_, audit) = expr.evaluate_audited(
+                    None,
+                    &Bindings::new(),
+                    &Options::new(),
+                    &AuditOptions::decisions(),
+                );
+                audit.header.steps
+            });
+            assert_eq!(counts, [counts[0]; 3], "{}", &source[..20]);
+            counts[0]
+        };
+        let steps = count(&source);
+        // The pattern takes hundreds of steps, once for each literal, and what reading its text
+        // takes.
+        let compiling = steps - count(&short);
+        assert!(
+            (150 * times..300 * times).contains(&compiling),
+            "{compiling}"
+        );
+
+        // The same budget is enough, or not, for the evaluation that compiles it and the next.
+        for (budget, enough) in [(steps, true), (steps - 1, false), (steps / 2, false)] {
+            let expr = Expression::compile(&source).unwrap();
+            for evaluation in ["first", "second"] {
+                let result = evaluate(&expr, &Value::Null, &Bindings::new(), budget);
+                let stopped = result.as_ref().is_err_and(|e| e.code() == "U1006");
+                assert_eq!(stopped, !enough, "{evaluation}, {budget}: {result:?}");
+            }
+        }
+    }
+}
+
 /// The review of `ab70df7`'s cases: a failure that takes the bounds of 65,000 groups off the
 /// backtrack stack counted one step, so the first ran 0.7 s under 100 steps and found no match,
 /// and the second matched, the failures of its loop's iterations popping what they had pushed;

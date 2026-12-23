@@ -1,4 +1,5 @@
 use crate::codepointset::{CodePointSet, Interval};
+use crate::interrupt::Steps;
 use crate::unicodetables::{
     FOLDS, TO_UPPERCASE, binary_property_ranges, general_category_property_value_ranges,
     script_extensions_value_ranges, script_value_ranges, string_property_sets,
@@ -8,7 +9,7 @@ use crate::unicodetables::{
 use crate::util::SliceHelp;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use core::cmp::Ordering;
+use core::{cmp::Ordering, mem};
 
 // CodePointRange packs a code point and a length together into a u32.
 // We currently do not need to store any information about code points in plane 16 (U+100000),
@@ -217,12 +218,11 @@ fn fold_interval(table: &[FoldRange], iv: Interval, recv: &mut Vec<Interval>) {
         let modulo = fr.predicate_mask() + 1;
         if modulo == 1 {
             // Optimization: when modulo is 1, every character in range gets transformed
-            for cu in first_trans..(last_trans + 1) {
-                let cs = fr.add_delta(cu);
-                if cs != cu {
-                    recv.push(Interval::new(cs, cs));
-                }
-            }
+            // jlens-regress: by the same delta, so that they make one interval.
+            recv.push(Interval::new(
+                fr.add_delta(first_trans),
+                fr.add_delta(last_trans),
+            ));
         } else {
             // Optimization: walk by modulo amount instead of checking every character
             let offset_start = first_trans - fr.first();
@@ -238,39 +238,29 @@ fn fold_interval(table: &[FoldRange], iv: Interval, recv: &mut Vec<Interval>) {
     }
 }
 
-/// Find all characters that fold into the given interval and add them to the given code point set.
+/// Find all characters that fold into the given set and add them to `recv`.
 /// This skips characters which fold to themselves.
-fn unfold_interval(table: &[FoldRange], iv: Interval, recv: &mut Vec<Interval>) {
-    // Note: We still need to check all ranges because the relationship between
-    // transformed_from and transformed_to intervals can be complex
-    for tr in table.iter() {
-        if !iv.overlaps(tr.transformed_to()) {
-            continue;
-        }
-
-        let modulo = tr.predicate_mask() + 1;
-        let first_source = tr.first();
-        let last_source = tr.last();
-
-        let mut process_cp = |cp| {
-            let tcp = tr.apply(cp);
-            if tcp != cp && iv.contains(tcp) {
-                recv.push(Interval::new(cp, cp));
+///
+/// jlens-regress: the whole set at once, looking up the intervals that each range of the table
+/// folds into. Each interval went over the whole table, and each character of the ranges it
+/// meets: 0.18 ms for the 741 of `\p{C}`. The characters come in ascending order.
+fn unfold_set(table: &[FoldRange], set: &CodePointSet, recv: &mut Vec<Interval>) {
+    let ivs = set.intervals();
+    for tr in table {
+        let to = tr.transformed_to();
+        let step = (tr.predicate_mask() + 1) as usize;
+        let start = ivs.partition_point(|iv| iv.last < to.first);
+        for iv in ivs[start..].iter().take_while(|iv| iv.first <= to.last) {
+            // The part of the range whose characters fold into the interval.
+            let first = tr.first() + (iv.first.max(to.first) - to.first);
+            let last = tr.first() + (iv.last.min(to.last) - to.first);
+            if step == 1 {
+                recv.push(Interval::new(first, last));
+                continue;
             }
-        };
-
-        if modulo == 1 {
-            // Optimization: when modulo is 1, every character in range gets transformed
-            for cp in first_source..(last_source + 1) {
-                process_cp(cp);
-            }
-        } else {
-            // Walk by modulo amount instead of checking every character
-            let mut cp = first_source;
-            while cp <= last_source {
-                process_cp(cp);
-                cp += modulo;
-            }
+            // Of these, one in `step` folds, from the range's first.
+            let first = tr.first() + (first - tr.first()).next_multiple_of(step as u32);
+            recv.extend((first..=last).step_by(step).map(|cp| Interval::new(cp, cp)));
         }
     }
 }
@@ -337,36 +327,47 @@ pub(crate) fn expand_code_point(c: u32, icase: bool, unicode: bool) -> Vec<u32> 
 }
 
 // Fold every character in \p input, then find all the prefolds.
-pub fn add_icase_code_points(input: CodePointSet) -> CodePointSet {
-    add_case_variants(input, true)
+/// jlens-regress: the parser asks for them through its `Closings`.
+#[cfg(test)]
+fn add_icase_code_points(input: CodePointSet) -> CodePointSet {
+    add_case_variants(input, true, &Steps::new(&mut || false))
 }
 
 /// jlens-regress: `add_icase_code_points` in either mode. Without `u` or `v`, the variants are
 /// those of Canonicalize's uppercase, not of case folding: `[k]` matches `K`, not the Kelvin sign.
-pub(crate) fn add_case_variants(input: CodePointSet, unicode: bool) -> CodePointSet {
+pub(crate) fn add_case_variants(
+    mut set: CodePointSet,
+    unicode: bool,
+    steps: &Steps<'_>,
+) -> CodePointSet {
     let table: &[FoldRange] = if unicode { &FOLDS } else { &TO_UPPERCASE };
-    let mut ivs = input.intervals().to_vec();
-    for iv in input.intervals() {
-        fold_interval(table, *iv, &mut ivs)
+    let mut variants = Vec::new();
+    for iv in set.intervals() {
+        fold_interval(table, *iv, &mut variants)
     }
-    let folded = CodePointSet::from_intervals(ivs);
-
-    let mut ivs = folded.intervals().to_vec();
-    for iv in folded.intervals() {
-        unfold_interval(table, *iv, &mut ivs);
-    }
-    CodePointSet::from_intervals(ivs)
+    steps.count_intervals(set.intervals().len());
+    steps.count(table.len() + variants.len());
+    set.add_set(CodePointSet::from_intervals(mem::take(&mut variants)));
+    unfold_set(table, &set, &mut variants);
+    steps.count_intervals(set.intervals().len());
+    steps.count(variants.len());
+    set.add_set(CodePointSet::from_intervals(variants));
+    set
 }
 
 /// jlens-regress: MaybeSimpleCaseFolding of a set, for a class set with the `v` and `i` flags:
 /// the simple case folding of each of its characters.
-pub(crate) fn fold_set(mut cps: CodePointSet) -> CodePointSet {
+pub(crate) fn fold_set(mut cps: CodePointSet, steps: &Steps<'_>) -> CodePointSet {
     let mut ivs = Vec::new();
     for iv in cps.intervals() {
         fold_interval(&FOLDS, *iv, &mut ivs);
     }
+    steps.count(ivs.len());
     let mut folded = CodePointSet::from_intervals(ivs);
-    with_folding_characters(|folding| cps.remove(folding.intervals()));
+    with_folding_characters(|folding| {
+        steps.count_intervals(folding.intervals().len());
+        cps.remove(folding.intervals())
+    });
     folded.add_set(cps);
     folded
 }
@@ -611,6 +612,52 @@ mod tests {
                 let folded = add_icase_code_points(input);
                 assert_eq!(folded, expected);
                 from = last;
+            }
+        }
+    }
+
+    /// jlens-regress: sets of several intervals, in both modes, against the definition: a
+    /// character is in the closed set when one with its folding is in the set.
+    #[test]
+    fn test_add_case_variants_of_sets() {
+        // The characters that change with case, and those around them, are below U+20000.
+        const END: u32 = 0x20000;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |below: u32| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32 % below
+        };
+        for unicode in [false, true] {
+            let foldings: Vec<u32> = (0..END).map(|c| fold_code_point(c, unicode)).collect();
+            for round in 0..60 {
+                // Few long intervals, or many short ones where most cases are.
+                let (count, longest, below) = match round % 3 {
+                    0 => (3, 3_000, END - 3_000),
+                    1 => (300, 6, 0x3000),
+                    _ => (300, 6, END - 6),
+                };
+                let set = CodePointSet::from_intervals(
+                    (0..count)
+                        .map(|_| {
+                            let first = random(below);
+                            Interval::new(first, first + random(longest))
+                        })
+                        .collect(),
+                );
+                let mut folded = vec![false; END as usize];
+                for c in set.intervals().iter().flat_map(|iv| iv.codepoints()) {
+                    folded[foldings[c as usize] as usize] = true;
+                }
+                let expected = CodePointSet::from_intervals(
+                    (0..END)
+                        .filter(|&c| folded[foldings[c as usize] as usize])
+                        .map(|c| Interval::new(c, c))
+                        .collect(),
+                );
+                let closed = add_case_variants(set, unicode, &Steps::new(&mut || false));
+                assert_eq!(closed, expected, "unicode: {unicode}, round {round}");
             }
         }
     }

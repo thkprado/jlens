@@ -3,6 +3,7 @@ use crate::emit;
 use crate::exec;
 use crate::indexing;
 use crate::insn::CompiledRegex;
+use crate::interrupt::Steps;
 use crate::optimizer;
 use crate::parse;
 use crate::types::MAX_CAPTURE_GROUPS;
@@ -395,6 +396,23 @@ impl From<CompiledRegex> for Regex {
     }
 }
 
+/// jlens-regress: the regex of `pattern`, or its error; neither means anything once `steps` has
+/// stopped.
+fn compile<I>(pattern: I, mut flags: Flags, steps: &Steps<'_>) -> Result<Regex, Error>
+where
+    I: Iterator<Item = u32> + Clone,
+{
+    // jlens-regress: `v` is Unicode mode too, with `u`'s syntax and matching (code points,
+    // simple case folding), and its own classes on top.
+    flags.unicode |= flags.unicode_sets;
+    let mut ire = parse::try_parse_counting(pattern, flags, steps)?;
+    if !flags.no_opt {
+        optimizer::optimize_counting(&mut ire, steps);
+    }
+    let cr = emit::emit_counting(&ire, steps)?;
+    Ok(Regex { cr })
+}
+
 impl Regex {
     /// Construct a regex by parsing `pattern` using the default flags.
     /// An Error may be returned if the syntax is invalid.
@@ -428,16 +446,45 @@ impl Regex {
         I: Iterator<Item = u32> + Clone,
         F: Into<Flags>,
     {
-        let mut flags: Flags = flags.into();
-        // jlens-regress: `v` is Unicode mode too, with `u`'s syntax and matching (code points,
-        // simple case folding), and its own classes on top.
-        flags.unicode |= flags.unicode_sets;
-        let mut ire = parse::try_parse(pattern, flags)?;
-        if !flags.no_opt {
-            optimizer::optimize(&mut ire);
+        compile(pattern, flags.into(), &Steps::new(&mut || false))
+    }
+
+    /// Compiles `pattern` with `flags`, as [`with_flags`](Regex::with_flags) does, and calls
+    /// `interrupt` while it does, once for each
+    /// [`INTERRUPT_INTERVAL`](crate::INTERRUPT_INTERVAL) steps: the characters it reads, the nodes
+    /// it visits and the intervals of the classes it merges. When `interrupt` returns `true`, the
+    /// compilation stops and returns [`Interrupted`](crate::Interrupted). How many times it is
+    /// called depends on the pattern and the flags alone: never for most short patterns, a few times
+    /// for one with a property closed over case (`/\p{L}/iu`).
+    ///
+    /// jlens-regress only; not in regress 0.12.0.
+    ///
+    ///  ```rust
+    ///   use regress::Regex;
+    ///   let pattern = r"\p{L}".repeat(10_000);
+    ///   assert!(Regex::with_flags_interruptible(&pattern, "iu", || true).is_err());
+    ///   let re = Regex::with_flags_interruptible(&pattern, "iu", || false).unwrap().unwrap();
+    ///   assert!(re.find(&"é".repeat(10_000)).is_some());
+    ///   // The syntax error of a pattern that compiles to its end.
+    ///   assert!(Regex::with_flags_interruptible("(", "", || true).unwrap().is_err());
+    ///   ```
+    pub fn with_flags_interruptible<F, I>(
+        pattern: &str,
+        flags: F,
+        mut interrupt: I,
+    ) -> Result<Result<Regex, Error>, crate::Interrupted>
+    where
+        F: Into<Flags>,
+        I: crate::Interrupt,
+    {
+        let mut interrupt = || interrupt.should_stop();
+        let steps = Steps::new(&mut interrupt);
+        let compiled = compile(pattern.chars().map(u32::from), flags.into(), &steps);
+        if steps.stopped() {
+            Err(crate::Interrupted)
+        } else {
+            Ok(compiled)
         }
-        let cr = emit::emit(&ire)?;
-        Ok(Regex { cr })
     }
 
     /// Searches `text` to find the first match.
@@ -1148,4 +1195,59 @@ pub fn escape(text: &str) -> String {
     }
 
     result
+}
+
+/// jlens-regress: a compilation that stops at each of its steps.
+#[cfg(test)]
+mod interrupted_compilations {
+    use super::{Flags, compile};
+    use crate::interrupt::Steps;
+
+    #[test]
+    fn any_step_stops_the_compilation() {
+        let patterns = [
+            (r"^\w+@(\d{2,3}|[^a-c]*?)\.\u{2}[\]\x41-z]$", ""),
+            (r"(?<y>\d{4})-(?<m>\d\d)|(?<y>b)\k<y>\1", "i"),
+            (r"(?<=(a)b|c)(?<!d)(?=e(?!f))(?i:g|(?-i:h))", "m"),
+            (r"(?:(?:(?:ab)c){3}x{0}[a-z]{2}){5}", ""),
+            (
+                r"[\W\s][^\S\D]\p{Lu}\P{sc=Greek}\u{1F600}\uD83D\uDE00",
+                "iu",
+            ),
+            (r"[[\p{L}--[a-z]]&&[^\P{Lu}x]][\q{ab|c|}\d]", "iv"),
+            (
+                r"\p{Emoji_Keycap_Sequence}[\p{Emoji_Keycap_Sequence}--\q{0}]",
+                "v",
+            ),
+            ("a|b|c|(d|e|f)|", ""),
+            (r"(a", ""),
+            (r"[a-", "u"),
+            (r"\p{Nothing}", "u"),
+            (r"(?<n>a)(?<n>b)", ""),
+        ];
+        for (pattern, flags) in patterns {
+            let compile = |stop_at: u32| {
+                let mut asked = 0;
+                let mut interrupt = || {
+                    asked += 1;
+                    asked == stop_at
+                };
+                let steps = Steps::every(1, &mut interrupt);
+                let compiled = compile(pattern.chars().map(u32::from), Flags::from(flags), &steps);
+                let stopped = steps.stopped();
+                (compiled.map(|re| format!("{re:?}")), stopped, asked)
+            };
+            let (whole, stopped, all) = compile(0);
+            assert!(!stopped);
+            assert_eq!(compile(0), (whole, false, all), "/{pattern}/{flags}");
+            // Every step while they are few, then some of them: a property has hundreds.
+            let mut stop_at = 1;
+            while stop_at <= all {
+                let (_, stopped, asked) = compile(stop_at);
+                assert!(stopped, "/{pattern}/{flags} at {stop_at} of {all}");
+                assert_eq!(asked, stop_at, "/{pattern}/{flags}: asked after it stopped");
+                stop_at += 1 + stop_at / 500;
+            }
+        }
+    }
 }

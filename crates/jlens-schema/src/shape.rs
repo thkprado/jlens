@@ -431,10 +431,17 @@ static UNKNOWN: LazyLock<Shape> = LazyLock::new(Shape::default);
 /// match: four times [`regress::INTERRUPT_INTERVAL`], well under a millisecond.
 const PATTERN_BUDGET: u32 = 4;
 
+/// The same steps that compiling a pattern of `patternProperties` may take before it is taken to
+/// match any name: some 50 ms, which a pattern of plain characters takes at about 400 KB, and one
+/// of properties (`\p{L}`) at 50.
+const COMPILE_BUDGET: u32 = 4096;
+
 /// Whether `pattern` matches `name`; `None` when that cannot be told: the pattern is not a
-/// regular expression, or it runs out of steps (or, on WebAssembly, of stack).
+/// regular expression, or it runs out of steps, compiling or matching (or, on WebAssembly, of
+/// stack).
 fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
-    /// Patterns compiled on this thread, `None` for one that is not a regular expression:
+    /// Patterns compiled on this thread, `None` for one that is not a regular expression or ran
+    /// out of steps:
     /// compiling took most of a field's look-up, made at each keystroke. Emptied when full.
     type Compiled = HashMap<String, Option<Rc<regress::Regex>>>;
     const CAPACITY: usize = 256;
@@ -451,7 +458,12 @@ fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
         // `regress` recurses without a guard, past the headroom of `grow` (0.40 #26).
         let headroom = jlens_core::stack::regex_compile_headroom(pattern);
         let re = jlens_core::stack::with_headroom(headroom, || {
-            regress::Regex::with_flags(pattern, "u").ok().map(Rc::new)
+            let mut budget = COMPILE_BUDGET;
+            let compiled = regress::Regex::with_flags_interruptible(pattern, "u", || {
+                budget = budget.saturating_sub(1);
+                budget == 0
+            });
+            compiled.ok()?.ok().map(Rc::new)
         })?;
         compiled.insert(pattern.to_owned(), re.clone());
         re
@@ -1744,6 +1756,24 @@ fn detect_format(s: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A pattern that takes too many steps, to match or to compile (0.40 #64), cannot be told to
+    /// match a name or not.
+    #[test]
+    fn patterns_stop_at_their_budget() {
+        assert_eq!(pattern_matches("^x-", "x-a"), Some(true));
+        assert_eq!(pattern_matches("^x-", "a"), Some(false));
+        assert_eq!(pattern_matches("(", "a"), None);
+        assert_eq!(
+            pattern_matches("^(a+)+$", &format!("{}!", "a".repeat(40))),
+            None
+        );
+        let properties = |n: usize| format!("^{}", r"\p{C}".repeat(n));
+        assert_eq!(pattern_matches(&properties(1_000), "a"), Some(false));
+        assert_eq!(pattern_matches(&properties(50_000), "a"), None);
+        // Kept as such, so that it is not compiled again.
+        assert_eq!(pattern_matches(&properties(50_000), "a"), None);
+    }
 
     #[test]
     fn infers_types_presence_and_items() {

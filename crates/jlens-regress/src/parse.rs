@@ -4,6 +4,7 @@ use crate::{
     api, charclasses,
     codepointset::{CODE_POINT_MAX, CodePoint, CodePointSet, Interval, interval_contains},
     insn::MAX_CHAR_SET_LENGTH,
+    interrupt::Steps,
     ir,
     types::{
         BracketContents, CaptureGroupID, CaptureGroupName, CharacterClassType, MAX_CAPTURE_GROUPS,
@@ -107,21 +108,17 @@ impl ClassSet {
         Ok(())
     }
 
+    /// jlens-regress: `icase` is for the strings: the code points are closed over case already.
     fn node(
         mut self,
         icase: bool,
         negate_set: bool,
         brackets: &mut Brackets,
     ) -> Result<ir::Node, Error> {
-        let codepoints = if icase {
-            unicode::add_icase_code_points(self.codepoints)
-        } else {
-            self.codepoints
-        };
-        let codepoints_empty = codepoints.is_empty();
+        let codepoints_empty = self.codepoints.is_empty();
         let bracket = brackets.node(BracketContents {
             invert: negate_set,
-            cps: codepoints,
+            cps: self.codepoints,
         })?;
         Ok(if self.alternatives.0.is_empty() {
             bracket
@@ -188,6 +185,56 @@ impl Brackets {
     }
 }
 
+/// jlens-regress: what a class takes of its characters' cases.
+#[derive(Clone, Copy)]
+enum Closing {
+    /// The variants of `unicode::add_case_variants` without the `u` flag.
+    Uppercase,
+    /// The same with it.
+    Folding,
+    /// The case foldings of `unicode::fold_set`, for a class set of the `v` flag.
+    Fold,
+}
+
+/// jlens-regress: the most intervals the sets of `Closings` hold, 1 MiB. It starts again past them.
+const MAX_CLOSED_INTERVALS: usize = 1 << 17;
+
+/// jlens-regress: the sets of a pattern closed over case so far, so that one it writes again is
+/// looked up: 50,000 `\p{C}` with `iu` took 8 s, each closed anew.
+#[derive(Default)]
+struct Closings {
+    /// Where the set each one closes to is in `sets`; of the type of `Brackets`' map.
+    seen: [BTreeMap<Rc<BracketContents>, u32>; 3],
+    sets: Vec<CodePointSet>,
+    intervals: usize,
+}
+
+impl Closings {
+    fn close(&mut self, closing: Closing, cps: CodePointSet, steps: &Steps<'_>) -> CodePointSet {
+        let contents = BracketContents { invert: false, cps };
+        if let Some(&index) = self.seen[closing as usize].get(&contents) {
+            let closed = &self.sets[index as usize];
+            steps.count_intervals(contents.cps.intervals().len() + closed.intervals().len());
+            return closed.clone();
+        }
+        let cps = contents.cps.clone();
+        let closed = match closing {
+            Closing::Uppercase => unicode::add_case_variants(cps, false, steps),
+            Closing::Folding => unicode::add_case_variants(cps, true, steps),
+            Closing::Fold => unicode::fold_set(cps, steps),
+        };
+        // An entry of the map takes the room of a few intervals too.
+        self.intervals += contents.cps.intervals().len() + closed.intervals().len() + 16;
+        if self.intervals > MAX_CLOSED_INTERVALS {
+            *self = Closings::default();
+        } else {
+            self.seen[closing as usize].insert(Rc::new(contents), self.sets.len() as u32);
+            self.sets.push(closed.clone());
+        }
+        closed
+    }
+}
+
 #[cfg(test)]
 mod bracket_tests {
     use super::*;
@@ -243,16 +290,20 @@ const MIN_PENDING_INTERVALS: usize = 1024;
 /// - a string of one code point is kept with the code points (it matches what the code point
 ///   does), so that code points and strings never meet in an operation, and the strings are
 ///   deduplicated at `]`.
-struct ClassSetBuilder {
+///
+/// The intervals merged and the strings compared count toward the interrupt.
+struct ClassSetBuilder<'p, 'i> {
+    steps: &'p Steps<'i>,
     set: ClassSet,
     op: ClassSetOperator,
     pending: Vec<Interval>,
     removed: Vec<Box<[CodePoint]>>,
 }
 
-impl ClassSetBuilder {
-    fn new(op: ClassSetOperator) -> Self {
+impl<'p, 'i> ClassSetBuilder<'p, 'i> {
+    fn new(op: ClassSetOperator, steps: &'p Steps<'i>) -> Self {
         ClassSetBuilder {
+            steps,
             set: ClassSet::new(),
             op,
             pending: Vec::new(),
@@ -261,8 +312,8 @@ impl ClassSetBuilder {
     }
 
     /// Start with the first operand.
-    fn first(op: ClassSetOperator, operand: ClassSetOperand) -> Self {
-        let mut builder = ClassSetBuilder::new(op);
+    fn first(op: ClassSetOperator, operand: ClassSetOperand, steps: &'p Steps<'i>) -> Self {
+        let mut builder = ClassSetBuilder::new(op, steps);
         builder.set.may_contain_strings = operand.may_contain_strings();
         let (codepoints, strings) = operand.into_parts();
         builder.set.codepoints = codepoints;
@@ -288,6 +339,8 @@ impl ClassSetBuilder {
             }
             ClassSetOperator::Intersection => {
                 self.set.may_contain_strings &= may_contain_strings;
+                self.steps
+                    .count_strings(self.set.alternatives.len() + strings.len());
                 self.pending
                     .extend_from_slice(codepoints.inverted().intervals());
                 self.set.alternatives.intersect(&strings);
@@ -317,6 +370,8 @@ impl ClassSetBuilder {
         if self.pending.is_empty() {
             return;
         }
+        let set = self.set.codepoints.intervals().len();
+        self.steps.count_intervals(set + self.pending.len());
         let pending = CodePointSet::from_intervals(mem::take(&mut self.pending));
         match self.op {
             ClassSetOperator::Union => self.set.codepoints.add_set(pending),
@@ -329,6 +384,8 @@ impl ClassSetBuilder {
     /// The set, at `]`.
     fn finish(mut self) -> ClassSet {
         self.flush();
+        self.steps
+            .count_strings(self.set.alternatives.len() + self.removed.len());
         if !self.removed.is_empty() {
             self.set.alternatives.remove(&self.removed);
         }
@@ -501,10 +558,16 @@ const MAX_CHAINED_ALT_DEPTH: u32 = 256;
 /// tried in the same order. Shorter disjunctions keep upstream's chain, unless the chains of the
 /// disjunctions it nests in would pass `MAX_CHAINED_ALT_DEPTH`: 254 disjunctions of 64 terms,
 /// nested, made a tree 16,000 alternations deep.
-fn make_alt(mut nodes: ir::NodeList, depths: &[u32]) -> (ir::Node, u32) {
+///
+/// Takes `depths.len()` of `nodes`, each moved once: splitting their list in two at each level of
+/// the tree moved them again.
+fn make_alt(
+    nodes: &mut impl Iterator<Item = ir::Node>,
+    depths: &[u32],
+    steps: &Steps<'_>,
+) -> (ir::Node, u32) {
     const CHAIN: usize = 64;
-    debug_assert_eq!(nodes.len(), depths.len());
-    let last = nodes.len().saturating_sub(1);
+    let last = depths.len().saturating_sub(1);
     // A chain puts its `i`th term below `i + 1` alternations, and its last below `last`.
     let chained = depths
         .iter()
@@ -512,17 +575,19 @@ fn make_alt(mut nodes: ir::NodeList, depths: &[u32]) -> (ir::Node, u32) {
         .map(|(i, depth)| depth + (i + 1).min(last) as u32)
         .max()
         .unwrap_or(0);
-    if nodes.len() > 1 && (nodes.len() > CHAIN || chained > MAX_CHAINED_ALT_DEPTH) {
-        let half = nodes.len() / 2;
-        let right = nodes.split_off(half);
-        let (left, left_depth) = make_alt(nodes, &depths[..half]);
-        let (right, right_depth) = make_alt(right, &depths[half..]);
+    if steps.count(depths.len()) {
+        return (ir::Node::Empty, 0);
+    }
+    if depths.len() > 1 && (depths.len() > CHAIN || chained > MAX_CHAINED_ALT_DEPTH) {
+        let (first, second) = depths.split_at(depths.len() / 2);
+        let (left, left_depth) = make_alt(nodes, first, steps);
+        let (right, right_depth) = make_alt(nodes, second, steps);
         return (
             ir::Node::Alt(Box::new(left), Box::new(right)),
             1 + left_depth.max(right_depth),
         );
     }
-    (make_alt_chain(nodes), chained)
+    (make_alt_chain(nodes.take(depths.len()).collect()), chained)
 }
 
 fn make_alt_chain(nodes: ir::NodeList) -> ir::Node {
@@ -569,62 +634,20 @@ fn codepoints_from_class(ct: CharacterClassType, positive: bool) -> CodePointSet
 fn make_bracket_class(
     ct: CharacterClassType,
     positive: bool,
-    icase: bool,
-    unicode: bool,
+    close: impl FnOnce(CodePointSet) -> CodePointSet,
 ) -> BracketContents {
     // Get the positive (non-inverted) set, perform any icase expansion, then maybe invert.
-    let mut cps = codepoints_from_class_positive(ct);
-    if icase {
-        cps = unicode::add_case_variants(cps, unicode);
-    }
+    // jlens-regress: `close` performs it.
+    let mut cps = close(codepoints_from_class_positive(ct));
     if !positive {
         cps = cps.inverted();
     }
     BracketContents { invert: false, cps }
 }
 
-/// jlens-regress: an operand of a class set with the `v` flag, with the `i` flag folded
-/// (MaybeSimpleCaseFolding), so that unions, intersections and subtractions compare characters
-/// by their case folding. A nested class and the complement of an escape are folded already.
-fn fold_operand(icase: bool, operand: ClassSetOperand) -> ClassSetOperand {
-    if !icase {
-        return operand;
-    }
-    match operand {
-        ClassSetOperand::ClassSetCharacter(c) => {
-            ClassSetOperand::ClassSetCharacter(unicode::fold(c))
-        }
-        ClassSetOperand::CharacterClassEscape(cps) => {
-            ClassSetOperand::CharacterClassEscape(unicode::fold_set(cps))
-        }
-        ClassSetOperand::Class(class) => ClassSetOperand::Class(class),
-        ClassSetOperand::ClassStringDisjunction(strings, may_contain_strings) => {
-            let folded = strings
-                .0
-                .into_iter()
-                .map(|s| s.iter().map(|&c| unicode::fold(c)).collect())
-                .collect();
-            ClassSetOperand::ClassStringDisjunction(
-                ClassSetAlternativeStrings(folded),
-                may_contain_strings,
-            )
-        }
-    }
-}
-
-/// jlens-regress: the range `first-last` of a class set, folded with the `i` flag.
-fn fold_range(icase: bool, first: CodePoint, last: CodePoint) -> CodePointSet {
-    let range = CodePointSet::from_sorted_disjoint_intervals(Vec::from([Interval { first, last }]));
-    if icase {
-        unicode::fold_set(range)
-    } else {
-        range
-    }
-}
-
 /// jlens-regress: the intervals of a class's atoms are collected, and merged when they are many
 /// and at the class's end, as a class set's are.
-fn add_class_atom(ivs: &mut ClassSetBuilder, atom: ClassAtom) {
+fn add_class_atom(ivs: &mut ClassSetBuilder<'_, '_>, atom: ClassAtom) {
     match atom {
         ClassAtom::CodePoint(c) => ivs.add_intervals(&[Interval { first: c, last: c }]),
         ClassAtom::CharacterClass {
@@ -726,8 +749,28 @@ impl AlternativePaths {
     }
 }
 
+/// jlens-regress: a pattern whose characters count toward the interrupt, each time one is read.
+/// It ends where the interrupt stops the compilation, for good.
+#[derive(Clone)]
+struct Counted<'p, 'i, I> {
+    pattern: I,
+    steps: &'p Steps<'i>,
+}
+
+impl<I: Iterator<Item = u32>> Iterator for Counted<'_, '_, I> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.steps.count(1) {
+            return None;
+        }
+        self.pattern.next()
+    }
+}
+
 /// Represents the state used to parse a regex.
-struct Parser<I>
+struct Parser<'p, 'i, I>
 where
     I: Iterator<Item = u32>,
 {
@@ -772,9 +815,15 @@ where
 
     /// jlens-regress: the brackets made so far that others may share.
     brackets: Brackets,
+
+    /// jlens-regress: the sets closed over case so far.
+    closings: Closings,
+
+    /// jlens-regress: the steps of the compilation.
+    steps: &'p Steps<'i>,
 }
 
-impl<I> Parser<I>
+impl<I> Parser<'_, '_, I>
 where
     I: Iterator<Item = u32> + Clone,
 {
@@ -814,6 +863,72 @@ where
             1 => ir::Node::Char { c: class[0] },
             2..=MAX_CHAR_SET_LENGTH => ir::Node::CharSet(class),
             _ => panic!("Unicode case fold exceeded maximum expansion"),
+        }
+    }
+
+    /// jlens-regress: a class's characters with the `i` flag, those it matches in every case.
+    fn close_class(&mut self, cps: CodePointSet) -> CodePointSet {
+        if !self.flags.icase {
+            return cps;
+        }
+        let closing = if self.flags.unicode {
+            Closing::Folding
+        } else {
+            Closing::Uppercase
+        };
+        self.closings.close(closing, cps, self.steps)
+    }
+
+    /// jlens-regress: the node of a class escape, such as `\d`.
+    fn class_escape(&mut self, ct: CharacterClassType, positive: bool) -> Result<ir::Node, Error> {
+        let contents = make_bracket_class(ct, positive, |cps| self.close_class(cps));
+        self.brackets.node(contents)
+    }
+
+    /// jlens-regress: the node of a class, whose intervals are compared with those of the brackets
+    /// made so far.
+    fn bracket(&mut self, contents: BracketContents) -> Result<ir::Node, Error> {
+        self.steps.count_intervals(contents.cps.intervals().len());
+        self.brackets.node(contents)
+    }
+
+    /// jlens-regress: an operand of a class set with the `v` flag, with the `i` flag folded
+    /// (MaybeSimpleCaseFolding), so that unions, intersections and subtractions compare characters
+    /// by their case folding. A nested class and the complement of an escape are folded already.
+    fn fold_operand(&mut self, operand: ClassSetOperand) -> ClassSetOperand {
+        if !self.flags.icase {
+            return operand;
+        }
+        match operand {
+            ClassSetOperand::ClassSetCharacter(c) => {
+                ClassSetOperand::ClassSetCharacter(unicode::fold(c))
+            }
+            ClassSetOperand::CharacterClassEscape(cps) => ClassSetOperand::CharacterClassEscape(
+                self.closings.close(Closing::Fold, cps, self.steps),
+            ),
+            ClassSetOperand::Class(class) => ClassSetOperand::Class(class),
+            ClassSetOperand::ClassStringDisjunction(strings, may_contain_strings) => {
+                let folded = strings
+                    .0
+                    .into_iter()
+                    .map(|s| s.iter().map(|&c| unicode::fold(c)).collect())
+                    .collect();
+                ClassSetOperand::ClassStringDisjunction(
+                    ClassSetAlternativeStrings(folded),
+                    may_contain_strings,
+                )
+            }
+        }
+    }
+
+    /// jlens-regress: the range `first-last` of a class set, folded with the `i` flag.
+    fn fold_range(&mut self, first: CodePoint, last: CodePoint) -> CodePointSet {
+        let range = Vec::from([Interval { first, last }]);
+        let range = CodePointSet::from_sorted_disjoint_intervals(range);
+        if self.flags.icase {
+            self.closings.close(Closing::Fold, range, self.steps)
+        } else {
+            range
         }
     }
 
@@ -873,7 +988,11 @@ where
             depths.push(core::mem::take(&mut self.alt_depth));
         }
         self.depth -= 1;
-        let (node, depth) = make_alt(terms, &depths);
+        let (node, depth) = if terms.len() == 1 {
+            (terms.remove(0), depths[0])
+        } else {
+            make_alt(&mut terms.into_iter(), &depths, self.steps)
+        };
         self.alt_depth = outer.max(depth);
         Ok(node)
     }
@@ -1046,6 +1165,10 @@ where
                     if negate_set {
                         class_set.prepare_negation()?;
                     }
+                    // jlens-regress: `class_set.node` closed the code points.
+                    class_set.codepoints = self.close_class(class_set.codepoints);
+                    let intervals = class_set.codepoints.intervals().len();
+                    self.steps.count_intervals(intervals);
                     let icase = self.flags.icase;
                     result.push(class_set.node(icase, negate_set, &mut self.brackets)?);
                 }
@@ -1203,7 +1326,7 @@ where
             cps: CodePointSet::default(),
         };
         // jlens-regress: the intervals of the atoms.
-        let mut atoms = ClassSetBuilder::new(ClassSetOperator::Union);
+        let mut atoms = ClassSetBuilder::new(ClassSetOperator::Union, self.steps);
 
         loop {
             match self.peek().map(to_char_sat) {
@@ -1214,10 +1337,8 @@ where
                     self.consume(']');
                     atoms.flush();
                     result.cps = atoms.set.codepoints;
-                    if self.flags.icase {
-                        result.cps = unicode::add_case_variants(result.cps, self.flags.unicode);
-                    }
-                    return self.brackets.node(result);
+                    result.cps = self.close_class(result.cps);
+                    return self.bracket(result);
                 }
                 _ => {}
             }
@@ -1364,7 +1485,7 @@ where
                         // Kelvin sign and the long s (WordCharacters), so `\W` leaves them out.
                         if self.flags.unicode && self.flags.icase {
                             return Ok(Some(ClassAtom::Range {
-                                iv: unicode::add_icase_code_points(codepoints_from_class_positive(
+                                iv: self.close_class(codepoints_from_class_positive(
                                     CharacterClassType::Words,
                                 )),
                                 negate: true,
@@ -1402,8 +1523,6 @@ where
 
     // CharacterClass :: ClassContents :: ClassSetExpression
     fn consume_class_set_expression(&mut self) -> Result<ClassSet, Error> {
-        let icase = self.flags.icase;
-
         let first = match self.peek() {
             Some(0x5D /* ] */) => {
                 self.consume(']');
@@ -1421,23 +1540,27 @@ where
                 self.consume(']');
                 return Ok(ClassSetBuilder::first(
                     ClassSetOperator::Union,
-                    fold_operand(icase, first),
+                    self.fold_operand(first),
+                    self.steps,
                 )
                 .finish());
             }
-            Some(0x26 /* & */) if self.try_consume_str("&&") => {
-                ClassSetBuilder::first(ClassSetOperator::Intersection, fold_operand(icase, first))
-            }
+            Some(0x26 /* & */) if self.try_consume_str("&&") => ClassSetBuilder::first(
+                ClassSetOperator::Intersection,
+                self.fold_operand(first),
+                self.steps,
+            ),
             Some(0x2D /* - */) => {
                 self.consume('-');
                 if self.peek() == Some(0x2D /* - */) {
                     self.consume('-');
                     ClassSetBuilder::first(
                         ClassSetOperator::Subtraction,
-                        fold_operand(icase, first),
+                        self.fold_operand(first),
+                        self.steps,
                     )
                 } else {
-                    let mut result = ClassSetBuilder::new(ClassSetOperator::Union);
+                    let mut result = ClassSetBuilder::new(ClassSetOperator::Union, self.steps);
                     match first {
                         ClassSetOperand::ClassSetCharacter(first) => {
                             let ClassSetOperand::ClassSetCharacter(last) =
@@ -1448,7 +1571,7 @@ where
                             if first > last {
                                 return error("Invalid class set range");
                             }
-                            result.add_intervals(fold_range(icase, first, last).intervals());
+                            result.add_intervals(self.fold_range(first, last).intervals());
                         }
                         _ => {
                             return error("Invalid class set range");
@@ -1457,7 +1580,11 @@ where
                     result
                 }
             }
-            Some(_) => ClassSetBuilder::first(ClassSetOperator::Union, fold_operand(icase, first)),
+            Some(_) => ClassSetBuilder::first(
+                ClassSetOperator::Union,
+                self.fold_operand(first),
+                self.steps,
+            ),
             None => {
                 return error("Unbalanced class set bracket");
             }
@@ -1485,14 +1612,14 @@ where
                             if first > last {
                                 return error("Invalid class set range");
                             }
-                            result.add_intervals(fold_range(icase, first, last).intervals());
+                            result.add_intervals(self.fold_range(first, last).intervals());
                         }
                         _ => {
                             return error("Invalid class set range");
                         }
                     };
                 } else {
-                    match fold_operand(icase, operand) {
+                    match self.fold_operand(operand) {
                         ClassSetOperand::ClassSetCharacter(c) => {
                             result.add_intervals(&[Interval { first: c, last: c }])
                         }
@@ -1508,7 +1635,7 @@ where
                         return error("Unexpected character in class set intersection");
                     }
                     let operand = self.consume_class_set_operand()?;
-                    result.apply(fold_operand(icase, operand));
+                    result.apply(self.fold_operand(operand));
                     match self.next() {
                         Some(0x5D /* ] */) => return Ok(result.finish()),
                         Some(0x26 /* & */) => {}
@@ -1524,7 +1651,7 @@ where
             ClassSetOperator::Subtraction => {
                 loop {
                     let operand = self.consume_class_set_operand()?;
-                    result.apply(fold_operand(icase, operand));
+                    result.apply(self.fold_operand(operand));
                     match self.next() {
                         Some(0x5D /* ] */) => return Ok(result.finish()),
                         Some(0x2D /* - */) => {}
@@ -1729,9 +1856,9 @@ where
     /// jlens-regress: the complement of a class escape (`\D`, `\S`, `\W`, `\P{...}`) in a class
     /// set. With the `i` flag, it is computed after case folding (CharacterComplement of
     /// MaybeSimpleCaseFolding), among the characters that fold to themselves.
-    fn class_set_complement(&self, cps: CodePointSet) -> CodePointSet {
+    fn class_set_complement(&mut self, cps: CodePointSet) -> CodePointSet {
         if self.flags.icase {
-            unicode::folded_complement(unicode::fold_set(cps))
+            unicode::folded_complement(self.closings.close(Closing::Fold, cps, self.steps))
         } else {
             cps.inverted()
         }
@@ -2001,32 +2128,17 @@ where
         match to_char_sat(c) {
             'd' | 'D' => {
                 self.consume(c);
-                self.brackets.node(make_bracket_class(
-                    CharacterClassType::Digits,
-                    c == 'd' as u32,
-                    self.flags.icase,
-                    self.flags.unicode,
-                ))
+                self.class_escape(CharacterClassType::Digits, c == 'd' as u32)
             }
 
             's' | 'S' => {
                 self.consume(c);
-                self.brackets.node(make_bracket_class(
-                    CharacterClassType::Spaces,
-                    c == 's' as u32,
-                    self.flags.icase,
-                    self.flags.unicode,
-                ))
+                self.class_escape(CharacterClassType::Spaces, c == 's' as u32)
             }
 
             'w' | 'W' => {
                 self.consume(c);
-                self.brackets.node(make_bracket_class(
-                    CharacterClassType::Words,
-                    c == 'w' as u32,
-                    self.flags.icase,
-                    self.flags.unicode,
-                ))
+                self.class_escape(CharacterClassType::Words, c == 'w' as u32)
             }
 
             // ClassEscape :: CharacterClassEscape :: [+UnicodeMode] p{ UnicodePropertyValueExpression }
@@ -2044,15 +2156,15 @@ where
                             // variants of the complement are included (existential quantifier).
                             // jlens-regress: with `v`, the complement comes after case folding.
                             if negate && self.flags.unicode_sets {
-                                cps = unicode::add_icase_code_points(cps).inverted();
+                                cps = self.close_class(cps).inverted();
                             } else if negate {
-                                cps = unicode::add_icase_code_points(cps.inverted());
+                                cps = self.close_class(cps.inverted());
                             } else {
-                                cps = unicode::add_icase_code_points(cps);
+                                cps = self.close_class(cps);
                             }
-                            self.brackets.node(BracketContents { invert: false, cps })
+                            self.bracket(BracketContents { invert: false, cps })
                         } else {
-                            self.brackets.node(BracketContents {
+                            self.bracket(BracketContents {
                                 invert: negate,
                                 cps,
                             })
@@ -2498,6 +2610,16 @@ where
                     else {
                         break;
                     };
+                    // jlens-regress: a few characters give hundreds of intervals, or thousands
+                    // of strings, each copied.
+                    match value {
+                        PropertyEscapeKind::CharacterClass(intervals) => {
+                            self.steps.count_intervals(intervals.len())
+                        }
+                        PropertyEscapeKind::StringSet(strings) => {
+                            self.steps.count_strings(strings.len())
+                        }
+                    };
                     return Ok(value);
                 }
                 '=' if name.is_none() => {
@@ -2527,7 +2649,13 @@ where
                 false,
                 re.flags.unicode,
                 &mut re.node,
-                &mut ir::Node::reverse_cats,
+                // jlens-regress: each node counts.
+                &mut |n: &mut ir::Node, walk: &mut ir::Walk| {
+                    walk.stopped = self.steps.count(1);
+                    if !walk.stopped {
+                        n.reverse_cats(walk);
+                    }
+                },
             );
         }
         Ok(re)
@@ -2540,6 +2668,18 @@ pub fn try_parse<I>(pattern: I, flags: api::Flags) -> Result<ir::Regex, Error>
 where
     I: Iterator<Item = u32> + Clone,
 {
+    try_parse_counting(pattern, flags, &Steps::new(&mut || false))
+}
+
+/// jlens-regress: `try_parse`, whose result means nothing once `steps` has stopped.
+pub(crate) fn try_parse_counting<I>(
+    pattern: I,
+    flags: api::Flags,
+    steps: &Steps<'_>,
+) -> Result<ir::Regex, Error>
+where
+    I: Iterator<Item = u32> + Clone,
+{
     // jlens-regress: `Regex::from_unicode` takes any `u32`, and a value past U+10FFFF broke the
     // invariants of a code point set (`[^` and `u32::MAX` wrapped around) and of a packed
     // instruction.
@@ -2547,7 +2687,7 @@ where
         return error(format!("Invalid code point: {c:#X}"));
     }
     let mut p = Parser {
-        input: pattern.peekable(),
+        input: Counted { pattern, steps }.peekable(),
         flags,
         loop_count: 0,
         group_count: 0,
@@ -2560,6 +2700,8 @@ where
         lookaround_saved_groups: 0,
         class_strings: 0,
         brackets: Brackets::default(),
+        closings: Closings::default(),
+        steps,
     };
     p.try_parse()
 }

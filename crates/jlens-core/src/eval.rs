@@ -2655,14 +2655,9 @@ impl<'a> Evaluator<'_, 'a> {
         {
             return Ok(re.clone());
         }
-        let compiled = match self
-            .patterns
-            .and_then(|(ast, patterns)| patterns.get(ast, node, pattern, flags))
-        {
-            Some(compiled) => compiled,
-            None => Pattern::new(pattern, flags).map(Arc::new),
-        }
-        .map_err(|e| e.at(node.span, node.position))?;
+        let compiled = self
+            .pattern(node, pattern, flags)
+            .map_err(|e| e.at(node.span, node.position))?;
         let keys = self
             .regex_keys
             .get_or_insert_with(|| Rc::new(regex::Keys::new()));
@@ -2677,6 +2672,31 @@ impl<'a> Evaluator<'_, 'a> {
             self.regexes[id] = Some(re.clone());
         }
         Ok(re)
+    }
+
+    /// The compiled pattern of a regex literal the evaluation meets, compiled now if no other
+    /// evaluation has. Either way it spends the steps compiling it takes, so that the count does
+    /// not tell which evaluation came first (ADR 0018); a limit stops the compilation as it does
+    /// a match (0.40 #64).
+    #[cold]
+    #[inline(never)]
+    fn pattern(&self, node: &Node, pattern: &str, flags: &str) -> Result<Arc<Pattern>> {
+        let slot = self
+            .patterns
+            .and_then(|(ast, patterns)| patterns.slot(ast, node));
+        if let Some(compiled) = slot.and_then(regex::Slot::compiled) {
+            self.charge(compiled.steps)?;
+            return Ok(compiled);
+        }
+        let compiled = Pattern::new(pattern, flags, &mut || {
+            self.charge(1)?;
+            self.timeout()?;
+            self.cancelled()
+        })?;
+        Ok(match slot {
+            Some(slot) => slot.keep(compiled),
+            None => Arc::new(compiled),
+        })
     }
 
     /// [`Self::guardrails`] of a literal evaluated one level below the current node.

@@ -5,6 +5,7 @@ use crate::insn::{
     CompiledRegex, InlineLoopBounds, Insn, LoopBounds, MAX_CHAR_SET_LENGTH,
     MAX_INLINE_BYTE_SEQ_LENGTH, pack_char_set,
 };
+use crate::interrupt::Steps;
 use crate::ir;
 use crate::ir::Node;
 #[cfg(not(feature = "utf16"))]
@@ -17,7 +18,12 @@ use crate::unicode;
 #[cfg(not(feature = "std"))]
 use alloc::collections::BTreeMap;
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, rc::Rc, string::ToString, vec::Vec};
+use alloc::{
+    boxed::Box,
+    rc::Rc,
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::convert::TryInto;
 use core::ops::Range;
 #[cfg(feature = "std")]
@@ -85,7 +91,11 @@ fn bracket_as_ranges(bc: &BracketContents) -> Option<Insn> {
 }
 
 /// Type which wraps up the context needed to emit a CompiledRegex.
-struct Emitter {
+struct Emitter<'p, 'i> {
+    // jlens-regress: the steps of the compilation, one for each node or string emitted, and for
+    // each interval of a bracket looked up.
+    steps: &'p Steps<'i>,
+
     result: CompiledRegex,
 
     // Number of loops seen so far.
@@ -101,7 +111,7 @@ struct Emitter {
     brackets: BTreeMap<Rc<BracketContents>, u32>,
 }
 
-impl Emitter {
+impl Emitter<'_, '_> {
     /// Emit a ByteSet instruction.
     /// We awkwardly optimize it like so.
     fn emit_byte_set_insn(&mut self, bytes: &[u8]) {
@@ -237,6 +247,9 @@ impl Emitter {
         let mut jump_fixups: Vec<u32> = Vec::new();
         // Iterate over all alternatives but the last.
         for cps in priors.iter() {
+            if self.steps.count_strings(1) {
+                return Self::stopped();
+            }
             // Start with an alt jumping to the next string.
             let alt_idx = self.emit_insn_offset(Insn::Alt { secondary: 0 });
             self.emit_code_point_sequence(cps, icase, backwards)?;
@@ -261,6 +274,13 @@ impl Emitter {
             }
         }
         Ok(())
+    }
+
+    /// jlens-regress: the error of an emitter that stops because `steps` has, which nothing shows.
+    fn stopped() -> Result<(), Error> {
+        Err(Error {
+            text: String::new(),
+        })
     }
 
     /// Emit an instruction.
@@ -351,6 +371,9 @@ impl Emitter {
         let mut in_lookbehind = false;
 
         while let Some(inst) = stack.pop() {
+            if self.steps.count(1) {
+                return Self::stopped();
+            }
             match inst {
                 Emitter::NodeLoopFinish {
                     loop_instruction_index,
@@ -439,6 +462,7 @@ impl Emitter {
                             // jlens-regress: a bracket like one stored is not stored again.
                             // Each `\p{L}` of a pattern, or each copy an unrolled loop makes,
                             // stored its hundreds of intervals.
+                            self.steps.count_intervals(contents.cps.intervals().len());
                             let idx = match self.brackets.get(contents) {
                                 Some(&idx) => idx,
                                 None => {
@@ -586,7 +610,13 @@ impl Emitter {
 
 /// Compile the given IR to a CompiledRegex, or fail if it is too large.
 pub fn emit(n: &ir::Regex) -> Result<CompiledRegex, Error> {
+    emit_counting(n, &Steps::new(&mut || false))
+}
+
+/// jlens-regress: `emit`, whose result means nothing once `steps` has stopped.
+pub(crate) fn emit_counting(n: &ir::Regex, steps: &Steps<'_>) -> Result<CompiledRegex, Error> {
     let mut emitter = Emitter {
+        steps,
         next_loop_id: 0,
         group_names: Vec::new(),
         byte_literals: BTreeMap::new(),
@@ -601,7 +631,7 @@ pub fn emit(n: &ir::Regex) -> Result<CompiledRegex, Error> {
             groups: 0,
             group_names: Box::new([]),
             flags: n.flags,
-            start_pred: startpredicate::predicate_for_re(n),
+            start_pred: startpredicate::predicate_for_re(n, steps),
             #[cfg(feature = "utf16")]
             unit_start_pred: startpredicate::unit_predicate_for_re(n),
         },

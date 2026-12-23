@@ -857,7 +857,7 @@ with it, in one piece, and so are the arrays of a `new Document(value)`, of the 
 A timeout reads the clock, so the same evaluation can pass natively and fail in WebAssembly,
 which is slower, or pass on one machine and fail on another. `maxSteps` does not depend on the
 machine: each node evaluated is a step, and so is each function a built-in or a host function
-calls back, each 1,024 steps of a regular expression's backtracking, and each 1,024 values a
+calls back, each 1,024 steps of compiling or matching a regular expression, and each 1,024 values a
 walk over arrays and objects visits. The same expression,
 input and options take the same steps in every browser, in Node.js and natively, and fail with
 `U1006` once the budget is spent; the error's `value` is the limit. The header of an audit

@@ -12,6 +12,10 @@ evaluation's timeout or when it is cancelled. Without an interrupt, the backtrac
 the upstream code. The design is in jlens's
 [ADR 0009](https://github.com/thkprado/jlens/blob/main/docs/src/adr/0009-bounded-regex.md).
 
+`Regex::with_flags_interruptible(pattern, flags, interrupt)` compiles a pattern the same way: it
+calls `interrupt` every `INTERRUPT_INTERVAL` characters read, nodes visited or ranges merged, and
+returns `Err(Interrupted)` when it returns `true`. A pattern of 1 MB takes some 0.1 to 0.5 s to compile.
+
 With the `utf16` feature, `find_from_utf16_interruptible` and `find_from_ucs2_interruptible`
 search `&[u16]` text the same way, as `find_from_utf16(text, start).next()` and
 `find_from_ucs2(text, start).next()` do, with positions in code units. jlens itself searches
@@ -31,9 +35,9 @@ search fails, where every other search keeps `MAX_BACKTRACK_STACK`: jlens passes
 application set.
 
 Compiling and matching recurse on the caller's stack, as upstream's code does, within the
-parser's limit of 256 nested levels. Measured on x86-64 (jlens 0.40 #26): compiling 254 nested
-groups of 4,096 alternatives takes about 600 KiB of stack in a release build and 1.4 MiB in a
-debug one; matching 255 nested lookarounds about 130 KiB in release and 8.7 MiB in debug, where
+parser's limit of 256 nested levels. Measured on x86-64 (jlens 0.40 #26 and #64): compiling 254
+nested groups of 4,096 alternatives takes up to 760 KiB of stack in a release build and 3.4 MiB in
+a debug one; matching 255 nested lookarounds about 130 KiB in release and 8.7 MiB in debug, where
 a pattern without lookarounds needs no more than the matcher's own frame. A caller on a small
 thread, or one that keeps only some headroom free, runs them on a stack large enough, as jlens
 does: `jlens_core::stack::with_headroom` grows the stack (with `stacker`) by what
@@ -285,6 +289,12 @@ Found by the outside review of jlens's `c1b1996` (0.35.5):
   65,536, to ask the interrupt. It looks at the stack's limit when it takes another.
 - `prohibit-unsafe` turns `index-positions` on: alone, it left the arithmetic of positions as
   pointers, which is `unsafe`.
+- Compiling can be interrupted (`with_flags_interruptible`), and takes time in proportion to the
+  pattern. A class or a property is closed over case once for each pattern that repeats it
+  (`\p{C}` 50,000 times with `iu`: 6.5 s, 0.2 now), in one walk over the table of foldings
+  (`/\p{L}+/iu`: 164 µs, 30 now); and the pass that joins nested sequences moves each node once,
+  where it had moved it once for each group around it (250 groups around 1 MB: 984 ms, 81 now).
+  The programs are the same.
 
 ## Ported from upstream
 

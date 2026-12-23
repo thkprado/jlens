@@ -1,6 +1,7 @@
 //! Optimizations on regex IR
 
 use crate::insn::MAX_CHAR_SET_LENGTH;
+use crate::interrupt::Steps;
 use crate::ir::*;
 use crate::types::BracketContents;
 #[cfg(not(feature = "std"))]
@@ -63,8 +64,7 @@ pub enum PassAction {
     Replace(Node),
 }
 
-#[derive(Debug)]
-struct Pass<'a, F>
+struct Pass<'a, 'i, F>
 where
     F: FnMut(&mut Node, &Walk) -> PassAction,
 {
@@ -76,37 +76,41 @@ where
 
     // If the regex is in unicode mode.
     unicode: bool,
+
+    // jlens-regress: whether the children of a node come before it.
+    postorder: bool,
+
+    // jlens-regress: the steps of the compilation, one for each node visited.
+    steps: &'a Steps<'i>,
 }
 
-impl<'a, F> Pass<'a, F>
+impl<F> Pass<'_, '_, F>
 where
     F: FnMut(&mut Node, &Walk) -> PassAction,
 {
-    fn new(func: &'a mut F, unicode: bool) -> Self {
-        Pass {
-            func,
-            changed: false,
-            unicode,
-        }
-    }
-
-    fn run_postorder(&mut self, start: &mut Node) {
+    fn run(&mut self, start: &mut Node) {
         walk_mut(
-            true,
+            self.postorder,
             self.unicode,
             start,
-            &mut |n: &mut Node, walk: &mut Walk| match (self.func)(n, walk) {
-                PassAction::Keep => {}
-                PassAction::Modified => {
-                    self.changed = true;
+            &mut |n: &mut Node, walk: &mut Walk| {
+                if self.steps.count(1) {
+                    walk.stopped = true;
+                    return;
                 }
-                PassAction::Remove => {
-                    *n = Node::Empty;
-                    self.changed = true;
-                }
-                PassAction::Replace(newnode) => {
-                    *n = newnode;
-                    self.changed = true;
+                match (self.func)(n, walk) {
+                    PassAction::Keep => {}
+                    PassAction::Modified => {
+                        self.changed = true;
+                    }
+                    PassAction::Remove => {
+                        *n = Node::Empty;
+                        self.changed = true;
+                    }
+                    PassAction::Replace(newnode) => {
+                        *n = newnode;
+                        self.changed = true;
+                    }
                 }
             },
         )
@@ -120,7 +124,7 @@ where
         let mut changed = false;
         loop {
             self.changed = false;
-            self.run_postorder(n);
+            self.run(n);
             if !self.changed {
                 break;
             }
@@ -132,11 +136,25 @@ where
 
 /// Run a "pass" on a regex, which is a function that takes a Node and maybe
 /// returns a new node. \return true if something changed, false if nothing did.
-fn run_pass<F>(r: &mut Regex, func: &mut F) -> bool
+fn run_pass<F>(r: &mut Regex, steps: &Steps<'_>, func: &mut F) -> bool
 where
     F: FnMut(&mut Node, &Walk) -> PassAction,
 {
-    let mut p = Pass::new(func, r.flags.unicode);
+    run_pass_in(r, steps, true, func)
+}
+
+/// jlens-regress: `run_pass`, which visits a node after its children, or before them.
+fn run_pass_in<F>(r: &mut Regex, steps: &Steps<'_>, postorder: bool, func: &mut F) -> bool
+where
+    F: FnMut(&mut Node, &Walk) -> PassAction,
+{
+    let mut p = Pass {
+        func,
+        changed: false,
+        unicode: r.flags.unicode,
+        postorder,
+        steps,
+    };
     p.run_to_fixpoint(&mut r.node)
 }
 
@@ -299,45 +317,48 @@ fn propagate_early_fails(n: &mut Node, w: &Walk, groups: &mut Vec<bool>) -> Pass
     }
 }
 
-// Remove excess cats.
-fn decat(n: &mut Node, _w: &Walk) -> PassAction {
-    match n {
-        Node::Cat(nodes) => {
-            if nodes.is_empty() {
-                PassAction::Remove
-            } else if nodes.len() == 1 {
-                PassAction::Replace(nodes.pop().unwrap())
-            } else if nodes.iter().any(|nn| nn.is_cat()) {
-                // Flatmap child cats.
-                // Unfortunately we can't use flatmap() because there's no single iterator type
-                // we can return.
-                // Avoid copying nodes by switching them into owned vec.
-                let mut catted = Vec::new();
-                core::mem::swap(nodes, &mut catted);
-
-                // Decat them.
-                let mut decatted = Vec::new();
-                for nn in catted {
-                    match nn {
-                        Node::Cat(mut nnodes) => {
-                            decatted.append(&mut nnodes);
-                        }
-                        _ => decatted.push(nn),
-                    }
-                }
-                PassAction::Replace(Node::Cat(decatted))
-            } else {
-                PassAction::Keep
-            }
+/// jlens-regress: move the nodes of a cat to `decatted`, and those of the cats among them, which
+/// nest no deeper than the parser's groups.
+fn append_decatted(nodes: NodeList, decatted: &mut NodeList, steps: &Steps<'_>) {
+    if steps.count(nodes.len()) {
+        return;
+    }
+    for node in nodes {
+        match node {
+            Node::Cat(nodes) => append_decatted(nodes, decatted, steps),
+            node => decatted.push(node),
         }
-        _ => PassAction::Keep,
+    }
+}
+
+// Remove excess cats.
+// jlens-regress: a cat takes the nodes of all the cats below it at once, so that the pass visits a
+// node before its children. From the innermost cat, each of 250 nested groups moved the nodes of
+// those in it: 5 s for a pattern of 1 MB.
+fn decat(n: &mut Node, steps: &Steps<'_>) -> PassAction {
+    let Node::Cat(nodes) = n else {
+        return PassAction::Keep;
+    };
+    if nodes.len() > 1 && !nodes.iter().any(|nn| nn.is_cat()) {
+        return PassAction::Keep;
+    }
+    let room = nodes.iter().map(|nn| match nn {
+        Node::Cat(nodes) => nodes.len(),
+        _ => 1,
+    });
+    let mut decatted = Vec::with_capacity(room.sum());
+    append_decatted(core::mem::take(nodes), &mut decatted, steps);
+    match decatted.len() {
+        0 => PassAction::Remove,
+        1 => PassAction::Replace(decatted.pop().unwrap()),
+        _ => PassAction::Replace(Node::Cat(decatted)),
     }
 }
 
 // Perform simple unrolling of loops that have a minimum.
 // jlens-regress: `refused` tells whether a body was found holding a loop, which another pass may
 // remove.
-fn unroll_loops(n: &mut Node, _w: &Walk, refused: &mut bool) -> PassAction {
+fn unroll_loops(n: &mut Node, refused: &mut bool, steps: &Steps<'_>) -> PassAction {
     match n {
         Node::Loop {
             loopee,
@@ -356,6 +377,11 @@ fn unroll_loops(n: &mut Node, _w: &Walk, refused: &mut bool) -> PassAction {
             // be worth duplicating; both would multiply loops (issue #141).
             let mut budget = UNROLL_BODY_BUDGET;
             if !is_unrollable(loopee, &mut budget, refused) {
+                return PassAction::Keep;
+            }
+
+            // jlens-regress: the body is copied `min` times.
+            if steps.count(quant.min * (UNROLL_BODY_BUDGET - budget)) {
                 return PassAction::Keep;
             }
 
@@ -534,9 +560,10 @@ fn try_reduce_bracket(bc: &BracketContents) -> Option<Node> {
 /// Invert a bracket if it would *reduce* the number of ranges.
 /// Note we only run this once.
 /// jlens-regress: the parser inverts the brackets it shares.
-fn simplify_brackets(n: &mut Node, _walk: &Walk) -> PassAction {
+fn simplify_brackets(n: &mut Node, steps: &Steps<'_>) -> PassAction {
     match n {
         Node::Bracket(bc) => {
+            steps.count_intervals(bc.cps.intervals().len());
             if let Some(new_node) = try_reduce_bracket(bc) {
                 return PassAction::Replace(new_node);
             }
@@ -554,22 +581,31 @@ fn simplify_brackets(n: &mut Node, _walk: &Walk) -> PassAction {
 }
 
 pub fn optimize(r: &mut Regex) {
-    run_pass(r, &mut simplify_brackets);
+    optimize_counting(r, &Steps::new(&mut || false));
+}
+
+/// jlens-regress: `optimize`, whose passes visit no node once `steps` has stopped.
+pub(crate) fn optimize_counting(r: &mut Regex, steps: &Steps<'_>) {
+    run_pass(r, steps, &mut |n: &mut Node, _w: &Walk| {
+        simplify_brackets(n, steps)
+    });
     loop {
         let mut changed = false;
-        changed |= run_pass(r, &mut decat);
-        let mut refused = false;
-        changed |= run_pass(r, &mut |n: &mut Node, w: &Walk| {
-            unroll_loops(n, w, &mut refused)
+        changed |= run_pass_in(r, steps, false, &mut |n: &mut Node, _w: &Walk| {
+            decat(n, steps)
         });
-        changed |= run_pass(r, &mut promote_1char_loops);
+        let mut refused = false;
+        changed |= run_pass(r, steps, &mut |n: &mut Node, _w: &Walk| {
+            unroll_loops(n, &mut refused, steps)
+        });
+        changed |= run_pass(r, steps, &mut promote_1char_loops);
         #[cfg(not(feature = "utf16"))]
         {
-            changed |= run_pass(r, &mut form_literal_bytes);
+            changed |= run_pass(r, steps, &mut form_literal_bytes);
         }
-        changed |= run_pass(r, &mut remove_empties);
+        changed |= run_pass(r, steps, &mut remove_empties);
         let mut groups = Vec::new();
-        changed |= run_pass(r, &mut |n: &mut Node, w: &Walk| {
+        changed |= run_pass(r, steps, &mut |n: &mut Node, w: &Walk| {
             propagate_early_fails(n, w, &mut groups)
         });
         // jlens-regress: another round only if it may unroll a loop this one did not. Nearly

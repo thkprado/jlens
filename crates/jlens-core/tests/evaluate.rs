@@ -855,14 +855,23 @@ fn regular_expressions_run_on_small_stacks() {
         format!("(b|{}a", "b|".repeat(1022)).repeat(254),
         ")+".repeat(254)
     );
+    // Where a match may begin is looked for in every group, as none starts with a character of
+    // its own (0.40 #64): what takes the most stack, tried on the smallest alone, as it is 2 MB.
+    let starts = format!(
+        "{}a{}",
+        format!("(?:{}", "b|".repeat(4095)).repeat(254),
+        ")".repeat(254)
+    );
     let cases = [
         (nested("(?=", ")", 255), true),
         (nested("(?<=", ")", 255), true),
         (nested("(?!(?!", "))", 127), true),
         (alternatives, false),
     ];
+    let largest = (starts, true);
     for kib in [192, 256, 384, 512, 1024] {
-        for (pattern, expected) in &cases {
+        let smallest = (kib == 192).then_some(&largest);
+        for (pattern, expected) in cases.iter().chain(smallest) {
             let source = format!(
                 "$contains(\"{}\", /{pattern}/)",
                 if *expected { "a" } else { "x" }
@@ -920,6 +929,66 @@ fn guardrails_stop_catastrophic_regexes() {
         .unwrap_err();
     assert_eq!(err.code(), "U1003");
     canceller.join().unwrap();
+}
+
+/// Compiling a regular expression asks the limits as a match does: under a timeout of 50 ms the
+/// first pattern stopped at 9.3 s and the second at 2.4 (0.40 #64). What a limit stopped is
+/// compiled again by the next evaluation.
+#[test]
+fn guardrails_stop_a_regex_being_compiled() {
+    let classes = |n: u32| -> String {
+        let c = |c: u32| char::from_u32(c).unwrap();
+        (0..n)
+            .map(|i| format!(r"[\p{{C}}{}{}]", c(0x4e00 + i), c(0x20000 + i)))
+            .collect()
+    };
+    let nested = |body: &str| format!("{}{body}{}", "(?:".repeat(250), "x)".repeat(250));
+    for (pattern, flags) in [
+        (r"\p{C}".repeat(50_000), "iu"),
+        (classes(11_000), "iu"),
+        (nested(&"a.".repeat(100_000)), ""),
+        ("[a]|".repeat(50_000), "i"),
+        (r"\p{RGI_Emoji}".repeat(25), "iv"),
+    ] {
+        let literal = format!("/{pattern}/{flags}");
+        for source in [format!("$contains('a', {literal})"), "$eval($text)".into()] {
+            let expr = Expression::compile(&source).unwrap();
+            let bindings = Bindings::new().var("text", json!(format!("$contains('a', {literal})")));
+            let stops = |options: &Options, code: &str| {
+                let started = std::time::Instant::now();
+                let err = expr.evaluate_with(None, &bindings, options).unwrap_err();
+                assert_eq!(err.code(), code, "{}", &literal[..12]);
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "{}",
+                    &literal[..12]
+                );
+            };
+            let timeout = Options::new().timeout(Duration::from_millis(50));
+            stops(&timeout, "D1012");
+            stops(&timeout, "D1012");
+            stops(&Options::new().max_steps(1_000), "U1006");
+            let token = jlens_core::CancelToken::new();
+            let canceller = {
+                let token = token.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    token.cancel();
+                })
+            };
+            stops(&Options::new().cancel_token(token), "U1003");
+            canceller.join().unwrap();
+        }
+    }
+
+    let pattern = r"\p{L}".repeat(500);
+    let expr = Expression::compile(&format!("$contains($, /^{pattern}$/iu)")).unwrap();
+    let text = json!("é".repeat(500));
+    let evaluate = |options: &Options| expr.evaluate_with(Some(&text), &Bindings::new(), options);
+    let token = jlens_core::CancelToken::new();
+    let stopped = evaluate(&Options::new().max_steps(100).cancel_token(token));
+    assert_eq!(stopped.unwrap_err().code(), "U1006");
+    assert_eq!(evaluate(&Options::new()).unwrap(), Some(json!(true)));
 }
 
 #[test]

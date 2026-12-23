@@ -39,9 +39,9 @@ export interface EvaluateOptions {
   maxDepth?: number | null;
   /**
    * Maximum number of evaluation steps (error `U1006`): each node evaluated, each function
-   * called back, each 1,024 steps of a regular expression's backtracking and each 1,024 values
-   * a walk over arrays and objects visits. The same
-   * expression, input and options take the same steps on every machine and natively.
+   * called back, each 1,024 steps of compiling or matching a regular expression and each 1,024
+   * values a walk over arrays and objects visits. The same expression, input and options take the
+   * same steps on every machine and natively.
    */
   maxSteps?: number | null;
   /** Maximum length, in bytes of UTF-8, of a string the evaluation builds (default 256 MiB; error `U1001`). */

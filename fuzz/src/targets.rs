@@ -118,7 +118,12 @@ pub fn regex(data: &[u8]) {
         .map(|(_, c)| c)
         .collect();
     on_small_stack(|| {
-        let Ok(re) = regress::Regex::with_flags(pattern, flags.as_str()) else {
+        let mut polls = 0;
+        let compiled = regress::Regex::with_flags_interruptible(pattern, flags.as_str(), || {
+            polls += 1;
+            polls > POLLS
+        });
+        let Ok(Ok(re)) = compiled else {
             return;
         };
         let mut polls = 0;

@@ -1958,9 +1958,7 @@ fn catastrophic_regexes_stop_within_the_timeout() {
             let expr = Expression::compile(&source).unwrap();
             let options = Options::new().timeout(Duration::from_millis(20));
             let started = std::time::Instant::now();
-            eprintln!("M6");
             let result = expr.evaluate_with(None, &Bindings::new(), &options);
-            eprintln!("M7");
             let code = result.err().map(|e| e.code().to_string());
             prop_assert_eq!(code.as_deref(), Some("D1012"), "{}", source);
             prop_assert!(
@@ -1972,6 +1970,68 @@ fn catastrophic_regexes_stop_within_the_timeout() {
         });
     if let Err(e) = result {
         panic!("{e}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// A regular expression whose compilation takes steps gives the same result, or the same
+    /// error at the same step, to the evaluation that compiles it and to the next, with and
+    /// without a tracer, wherever the budget ends; and none of them keeps what a limit stopped
+    /// (0.40 #64).
+    #[test]
+    fn compiling_a_regex_stops_at_the_same_step_each_time(
+        pieces in prop::collection::vec(
+            (
+                prop::sample::select(&[
+                    "a", "é", ".", "k|", r"\d", r"\W", "[a-z]", "[^k]", "(b)", "(?:a.)", r"\p{L}",
+                    r"\P{Lu}", r"[\p{C}x]", r"[^\p{L}\d]", "(?=a)", "(?<=[k])", "x{3}", r"[\w]*",
+                    r"[\p{L}--a]", r"\p{Emoji_Keycap_Sequence}", "+", "[b-a]", r"\p{X}", r"\1",
+                ][..]),
+                prop::sample::select(&[1usize, 2, 30, 400][..]),
+            ),
+            1..6,
+        ),
+        flags in prop::sample::select(&["", "i", "u", "iu", "v", "iv"][..]),
+        source in prop::sample::select(&[
+            "$contains('ak', RE)", "$match('ak é', RE)", "RE('ak')", "[1..3].$contains('ak', RE)",
+            "$eval($text)",
+        ][..]),
+        at in prop::sample::select(&[0u64, 1, 25, 50, 75, 99, 100][..]),
+    ) {
+        let pattern: String = pieces.iter().map(|(piece, times)| piece.repeat(*times)).collect();
+        let literal = format!("/{pattern}/{flags}");
+        let bindings = Bindings::new().var("text", json!(format!("$contains('ak', {literal})")));
+        let source = source.replace("RE", &literal);
+        let compile = || Expression::compile(&source).unwrap();
+        let audit_options = AuditOptions::decisions();
+        let audited = |expr: &Expression, options: &Options| {
+            expr.evaluate_audited(None, &bindings, options, &audit_options)
+        };
+        let expr = compile();
+        let free = expr.evaluate_with(None, &bindings, &Options::new());
+        let (whole, audit) = audited(&compile(), &Options::new());
+        prop_assert_eq!(format!("{free:?}"), format!("{whole:?}"));
+        let steps = audit.header.steps;
+        let (_, again) = audited(&expr, &Options::new());
+        prop_assert_eq!(again.header.steps, steps);
+
+        // A budget that ends as the pattern compiles, more often than not.
+        let budget = steps * at / 100;
+        let limited = Options::new().max_steps(budget);
+        let first = compile();
+        let outcomes = [
+            first.evaluate_with(None, &bindings, &limited),
+            first.evaluate_with(None, &bindings, &limited),
+            expr.evaluate_with(None, &bindings, &limited),
+            audited(&compile(), &limited).0,
+            audited(&expr, &limited).0,
+        ]
+        .map(|outcome| limited_outcome(&outcome));
+        prop_assert_eq!(&outcomes, &[(); 5].map(|()| outcomes[0].clone()));
+        let after = first.evaluate_with(None, &bindings, &Options::new());
+        prop_assert_eq!(format!("{after:?}"), format!("{free:?}"));
     }
 }
 

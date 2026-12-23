@@ -10,7 +10,14 @@
 //!
 //! The backtrack stack holds at most about [`MAX_BACKTRACK_STACK`] entries, whether the match
 //! has an interrupt or not, unless a [`Searcher`](crate::Searcher) sets another limit.
+//!
+//! Compiling counts steps too ([`Steps`]): each character the parser reads, each node a pass of
+//! the optimizer or the emitter visits, and the intervals and strings of the classes merged,
+//! compared or closed over case, so that
+//! [`Regex::with_flags_interruptible`](crate::Regex::with_flags_interruptible) asks its
+//! interrupt as a match does.
 
+use core::cell::{Cell, RefCell};
 use core::fmt;
 
 /// How many steps the backtracker takes between two calls to [`Interrupt::should_stop`].
@@ -87,18 +94,94 @@ impl<I> fmt::Debug for Callback<I> {
     }
 }
 
-/// The result of a match that its [`Interrupt`] stopped before it completed.
+/// The result of a match, or of a compilation, that its [`Interrupt`] stopped before it completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interrupted;
 
 impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the match was interrupted")
+        f.write_str("the regular expression was interrupted")
     }
 }
 
 #[cfg(feature = "std")]
 impl std::error::Error for Interrupted {}
+
+/// The step counter of one compilation, which the parser, the optimizer and the emitter share.
+/// The interrupt is behind a pointer: compiling is not the place to have the code of each
+/// interrupt for its own.
+///
+/// Once the interrupt has stopped the compilation, every count says so: the parser reads the end
+/// of the pattern, the passes end and the emitter fails, whatever they return, and
+/// [`Steps::stopped`] tells their caller.
+pub(crate) struct Steps<'i> {
+    interrupt: RefCell<&'i mut dyn FnMut() -> bool>,
+    /// The steps between two questions: [`INTERRUPT_INTERVAL`], but in tests.
+    interval: u32,
+    /// The steps left before the next question; 0 once stopped.
+    countdown: Cell<u32>,
+}
+
+impl<'i> Steps<'i> {
+    pub(crate) fn new(interrupt: &'i mut dyn FnMut() -> bool) -> Self {
+        Self::every(INTERRUPT_INTERVAL, interrupt)
+    }
+
+    pub(crate) fn every(interval: u32, interrupt: &'i mut dyn FnMut() -> bool) -> Self {
+        Steps {
+            interrupt: RefCell::new(interrupt),
+            interval,
+            countdown: Cell::new(interval),
+        }
+    }
+
+    /// Counts `n` steps, and returns whether the compilation stops.
+    #[inline]
+    pub(crate) fn count(&self, n: usize) -> bool {
+        let left = self.countdown.get();
+        if n < left as usize {
+            self.countdown.set(left - n as u32);
+            false
+        } else {
+            self.ask(n)
+        }
+    }
+
+    /// Counts the `n` intervals of a set copied, merged or compared: a step for each eight, which
+    /// take about what a step elsewhere does.
+    #[inline]
+    pub(crate) fn count_intervals(&self, n: usize) -> bool {
+        self.count(n / 8)
+    }
+
+    /// Counts `n` strings of a class copied, sorted or emitted, each of which takes its own
+    /// allocations: 16 steps for each.
+    pub(crate) fn count_strings(&self, n: usize) -> bool {
+        self.count(16 * n)
+    }
+
+    /// Whether the interrupt stopped the compilation.
+    pub(crate) fn stopped(&self) -> bool {
+        self.countdown.get() == 0
+    }
+
+    /// Asks the interrupt once for each interval that `n` steps complete.
+    #[cold]
+    #[inline(never)]
+    fn ask(&self, mut n: usize) -> bool {
+        while !self.stopped() {
+            let left = self.countdown.get() as usize;
+            if n < left {
+                self.countdown.set((left - n) as u32);
+                return false;
+            }
+            n -= left;
+            let stop = (*self.interrupt.borrow_mut())();
+            self.countdown.set(if stop { 0 } else { self.interval });
+        }
+        true
+    }
+}
 
 /// The step counter of one match.
 pub(crate) struct Poll<I> {

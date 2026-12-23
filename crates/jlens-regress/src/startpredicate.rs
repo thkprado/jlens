@@ -2,6 +2,7 @@
 use crate::bytesearch::ByteBitmap;
 use crate::codepointset;
 use crate::insn::StartPredicate;
+use crate::interrupt::Steps;
 use crate::ir;
 use crate::ir::Node;
 use crate::util::{add_utf8_first_bytes_to_bitmap, utf8_first_byte};
@@ -115,8 +116,12 @@ impl AbstractStartPredicate {
 /// If this returns None, then the instruction is conceptually zero-width (e.g.
 /// lookahead assertion) and does not contribute to the predicate.
 /// If this returns StartPredicate::Arbitrary, then there is no predicate.
-fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
+fn compute_start_predicate(n: &Node, steps: &Steps<'_>) -> Option<AbstractStartPredicate> {
     let arbitrary = Some(AbstractStartPredicate::Arbitrary);
+    // jlens-regress: each node visited counts, and each interval of a bracket.
+    if steps.count(1) {
+        return arbitrary;
+    }
     match n {
         Node::ByteSequence(bytevec) => Some(AbstractStartPredicate::Sequence(bytevec.clone())),
         Node::ByteSet(bytes) => Some(AbstractStartPredicate::Set(Box::new(ByteBitmap::new(
@@ -157,7 +162,10 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
 
         // Cats return the first non-None value, if any.
         #[cfg(not(feature = "utf16"))]
-        Node::Cat(nodes) => nodes.iter().filter_map(compute_start_predicate).next(),
+        Node::Cat(nodes) => nodes
+            .iter()
+            .filter_map(|node| compute_start_predicate(node, steps))
+            .next(),
 
         // jlens-regress: and a run of chars is taken whole, as it would form literal bytes
         // without UTF-16 support, and as the code unit predicate takes it.
@@ -174,7 +182,7 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
                 if !seq.is_empty() {
                     break;
                 }
-                if let Some(pred) = compute_start_predicate(node) {
+                if let Some(pred) = compute_start_predicate(node, steps) {
                     return Some(pred);
                 }
             }
@@ -192,7 +200,7 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
         Node::WordBoundary { .. } => arbitrary,
 
         // Capture groups delegate to their contents.
-        Node::CaptureGroup { contents, .. } => compute_start_predicate(contents),
+        Node::CaptureGroup { contents, .. } => compute_start_predicate(contents, steps),
 
         // Zero-width assertions are one of the few instructions that impose no start predicate.
         Node::LookaroundAssertion { .. } => None,
@@ -200,7 +208,7 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
         Node::Loop { loopee, quant, .. } => {
             // TODO: we could try to join two predicates if the loop were optional.
             if quant.min > 0 {
-                compute_start_predicate(loopee)
+                compute_start_predicate(loopee, steps)
             } else {
                 arbitrary
             }
@@ -209,7 +217,7 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
         Node::Loop1CharBody { loopee, quant } => {
             // TODO: we could try to join two predicates if the loop were optional.
             if quant.min > 0 {
-                compute_start_predicate(loopee)
+                compute_start_predicate(loopee, steps)
             } else {
                 arbitrary
             }
@@ -218,8 +226,8 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
         // This one is interesting - we compute the disjunction of the predicates of our two arms.
         Node::Alt(left, right) => {
             if let (Some(x), Some(y)) = (
-                compute_start_predicate(left),
-                compute_start_predicate(right),
+                compute_start_predicate(left, steps),
+                compute_start_predicate(right, steps),
             ) {
                 Some(AbstractStartPredicate::disjunction(x, y))
             } else {
@@ -231,6 +239,7 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
         // Brackets get a bitmap.
         Node::Bracket(bc) => {
             // If our bracket is inverted, construct the set of code points not contained.
+            steps.count_intervals(bc.cps.intervals().len());
             let storage;
             let cps = if bc.invert {
                 storage = bc.cps.inverted();
@@ -252,7 +261,7 @@ fn utf8_bytes(c: u32) -> Option<Vec<u8>> {
 }
 
 /// \return the start predicate for a Regex.
-pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
+pub(crate) fn predicate_for_re(re: &ir::Regex, steps: &Steps<'_>) -> StartPredicate {
     // Check if the regex is anchored to the start - if so, we can optimize
     // by avoiding string searching entirely. However, only do this when
     // multiline mode is disabled, since in multiline mode ^ can match
@@ -261,7 +270,7 @@ pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
         return StartPredicate::StartAnchored;
     }
 
-    compute_start_predicate(&re.node)
+    compute_start_predicate(&re.node, steps)
         .unwrap_or(AbstractStartPredicate::Arbitrary)
         .resolve_to_insn()
 }

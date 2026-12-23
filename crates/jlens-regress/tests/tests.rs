@@ -3514,6 +3514,25 @@ fn test_class_set_operations_compile_quickly() {
     }
 }
 
+// jlens-regress: a set is closed over case once for each pattern (each `\p{C}` took 0.18 ms, in a
+// release build), and the nodes of nested groups are moved once, not once for each group around
+// them (250 groups around 1 MB took 5 s).
+#[test]
+fn test_repeated_work_compiles_quickly() {
+    for flags in ["iu", "iv"] {
+        for piece in [r"\p{C}", r"[\p{C}]", r"[^\P{L}x]", r"[a-z]", r"\W"] {
+            assert_compiles_quickly(&piece.repeat(1_500), flags);
+        }
+    }
+    let nested = |body: &str| format!("{}{body}{}", "(?:".repeat(250), "x)".repeat(250));
+    let pattern = nested(&"a.".repeat(20_000));
+    assert_compiles_quickly(&pattern, "");
+    let re = Regex::new(&nested("ab")).unwrap();
+    let text = format!("ab{}", "x".repeat(250));
+    assert_eq!(re.find(&text).map(|m| m.range()), Some(0..252));
+    assert!(re.find(&text[..251]).is_none());
+}
+
 // jlens-regress: an unrolled loop counts a bracket's intervals and a sequence's bytes, so that
 // unrolling copies in proportion to the pattern: four loops `{5}` nested around a bracket of
 // 30,720 characters copied it 625 times, 274 MiB. A bracket like another is stored once.

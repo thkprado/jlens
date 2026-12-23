@@ -25,6 +25,9 @@ pub(crate) struct Pattern {
     pub flags: String,
     /// The stack a match needs ([`crate::stack::regex_match_headroom`]), 0 without a lookaround.
     pub headroom: usize,
+    /// The steps compiling it took, 0 for most short patterns: they depend on the pattern and
+    /// its flags alone.
+    pub steps: u64,
 }
 
 /// A regular expression literal as one evaluation holds it: its compiled pattern, and the keys
@@ -63,7 +66,15 @@ impl Pattern {
     /// mode, and Unicode mode with set operations on classes); matching is always global, as in
     /// jsonata-js. Another flag, a flag given twice, or `u` with `v`, is a syntax error, as in
     /// JavaScript.
-    pub fn new(pattern: &str, flags: &str) -> Result<Pattern> {
+    ///
+    /// Each step of the compilation calls `step`, whose error stops it: one stands for
+    /// [`regress::INTERRUPT_INTERVAL`] characters read, nodes visited and ranges of classes
+    /// merged, 5 to 90 µs.
+    pub fn new(
+        pattern: &str,
+        flags: &str,
+        step: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Pattern> {
         if let Some(message) = invalid_flags(flags) {
             return Err(Error::new("S0302")
                 .with("value", pattern)
@@ -71,10 +82,18 @@ impl Pattern {
                 .with("message", message));
         }
         // `regress` recurses without a guard, past the headroom the evaluator keeps (0.40 #26).
+        let mut steps = 0;
+        let mut stopped = Ok(());
         let compiled = stack::with_headroom(stack::regex_compile_headroom(pattern), || {
-            regress::Regex::with_flags(pattern, flags)
+            regress::Regex::with_flags_interruptible(pattern, flags, || {
+                steps += 1;
+                stopped = step();
+                stopped.is_err()
+            })
         })
         .ok_or_else(|| Error::new("D1011"))?;
+        stopped?;
+        let compiled = compiled.expect("only an error of `step` interrupts it");
         let re = compiled.map_err(|e| {
             // jsonata-js surfaces the JavaScript SyntaxError; jlens reports it as a regex
             // syntax error.
@@ -88,6 +107,7 @@ impl Pattern {
             source: pattern.to_owned(),
             flags: flags.to_owned(),
             headroom: stack::regex_match_headroom(pattern),
+            steps,
         })
     }
 }
@@ -99,7 +119,8 @@ impl Pattern {
 #[derive(Default)]
 pub(crate) struct Patterns(OnceLock<Box<[Slot]>>);
 
-struct Slot {
+/// The place of a regex literal's compiled pattern.
+pub(crate) struct Slot {
     id: NodeId,
     /// The node's address in the expression's tree, which an `Expression` never moves or
     /// changes; only compared.
@@ -108,15 +129,8 @@ struct Slot {
 }
 
 impl Patterns {
-    /// The compiled pattern of `node`, a regex literal of `ast`, compiled now if no evaluation
-    /// has. `None` for a node of another tree.
-    pub fn get(
-        &self,
-        ast: &Ast,
-        node: &Node,
-        pattern: &str,
-        flags: &str,
-    ) -> Option<Result<Arc<Pattern>>> {
+    /// The place of `node`, a regex literal of `ast`. `None` for a node of another tree.
+    pub fn slot(&self, ast: &Ast, node: &Node) -> Option<&Slot> {
         let slots = self.0.get_or_init(|| {
             let mut slots = Vec::new();
             ast.root.walk(&mut |n| {
@@ -132,18 +146,21 @@ impl Patterns {
             slots.into_boxed_slice()
         });
         let slot = &slots[slots.binary_search_by_key(&node.id, |s| s.id).ok()?];
-        if slot.node != std::ptr::from_ref(node).addr() {
-            return None;
-        }
-        if let Some(compiled) = slot.pattern.get() {
-            return Some(Ok(compiled.clone()));
-        }
-        // Two threads may both compile it; the first to finish is kept. An invalid pattern is
-        // not kept: its error is the rare path.
-        Some(
-            Pattern::new(pattern, flags)
-                .map(|compiled| slot.pattern.get_or_init(|| Arc::new(compiled)).clone()),
-        )
+        (slot.node == std::ptr::from_ref(node).addr()).then_some(slot)
+    }
+}
+
+impl Slot {
+    /// The pattern, if an evaluation has compiled it.
+    pub fn compiled(&self) -> Option<Arc<Pattern>> {
+        self.pattern.get().cloned()
+    }
+
+    /// Keeps the pattern an evaluation compiled. Two threads may both compile it; the first to
+    /// finish is kept. An invalid pattern is not kept, as its error is the rare path, nor one a
+    /// limit stopped, which the next evaluation compiles again.
+    pub fn keep(&self, compiled: Pattern) -> Arc<Pattern> {
+        self.pattern.get_or_init(|| Arc::new(compiled)).clone()
     }
 }
 
@@ -453,9 +470,11 @@ mod tests {
         let b = crate::parse("/b/").unwrap();
         assert_eq!(a.root.id, b.root.id);
         let patterns = Patterns::default();
-        assert!(patterns.get(&a, &b.root, "b", "").is_none());
-        let found = patterns.get(&a, &a.root, "a", "").unwrap().unwrap();
-        assert_eq!(found.source, "a");
+        assert!(patterns.slot(&a, &b.root).is_none());
+        let slot = patterns.slot(&a, &a.root).unwrap();
+        assert!(slot.compiled().is_none());
+        slot.keep(Pattern::new("a", "", &mut || Ok(())).unwrap());
+        assert_eq!(slot.compiled().unwrap().source, "a");
     }
 
     #[test]

@@ -288,6 +288,9 @@ pub struct Walk {
 
     // If the regex is in unicode mode.
     pub unicode: bool,
+
+    // jlens-regress: if set to true, the walk visits no other node.
+    pub stopped: bool,
 }
 
 impl Walk {
@@ -297,6 +300,7 @@ impl Walk {
             depth: 0,
             in_lookbehind: false,
             unicode,
+            stopped: false,
         }
     }
 }
@@ -432,12 +436,13 @@ where
         if !self.postorder {
             (self.func)(n, &mut self.walk);
         }
-        if !self.walk.skip_children {
+        // jlens-regress: nor once the walk has stopped.
+        if !self.walk.skip_children && !self.walk.stopped {
             self.walk.depth += 1;
             self.process_children(n);
             self.walk.depth -= 1;
         }
-        if self.postorder {
+        if self.postorder && !self.walk.stopped {
             (self.func)(n, &mut self.walk);
         }
     }

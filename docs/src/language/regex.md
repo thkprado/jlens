@@ -30,8 +30,9 @@ verdict on a pattern and its flags.
 Like JavaScript's, the engine backtracks, so some patterns take exponential time on inputs they
 almost match: `/^(a+)+$/` on thirty `a` followed by `!` tries half a billion ways to split the
 run. When the evaluation has a timeout or a cancellation token, a match stops with `D1012` or
-`U1003` like any other step ([ADR 0009](../adr/0009-bounded-regex.md)). Set a timeout when
-the expressions come from users.
+`U1003` like any other step ([ADR 0009](../adr/0009-bounded-regex.md)). So does compiling the
+pattern, which happens when the first evaluation reaches the literal and can take long for a
+pattern of hundreds of kilobytes. Set a timeout when the expressions come from users.
 
 A match also remembers each place it may backtrack to, such as each iteration of `(a|b)*`. It
 holds about eight million of them at most, with or without a timeout, and fails with `U1001`

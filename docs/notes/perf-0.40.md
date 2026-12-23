@@ -1806,3 +1806,56 @@ of `$` and `object constructor`, whose runs vary by 4 to 24% with either JAR.
 and slow ones, so the median follows how many of each a series has. The case before it, which reads
 the same level, gave −5.1%. Thirteen rounds do not tell whether the change moves the odds of a slow
 run; #14's measure has the case again.
+
+## #64: compiling a regular expression within the limits
+
+**The stops.** `jlens eval --timeout 50`, a release build on the Ryzen under Windows, the time of the
+whole process less that of `/b/` (8 ms), the best of three; before, on `68007d8` (#56):
+
+| Pattern | Size | Before | After | With no limit, after |
+|---|---:|---:|---:|---:|
+| `\p{C}` 50,000 times, `iu` | 244 KB | 9.3 s | 52 ms | 165 ms |
+| 11,000 different `[\p{C}xy]`, `iu` | 150 KB | 2.4 s | 52 ms | 641 ms |
+| 250 groups around `a.` 500,000 times | 1 MB | | 102 ms | 162 ms |
+| `[a]\|` 250,000 times, `i` | 1 MB | | 63 ms | 161 ms |
+| `a` 1,000,000 times, `i` | 1 MB | | 61 ms | 337 ms |
+
+A step stands for 6 to 90 µs, whatever the pattern: what takes longest between two questions is
+freeing the tree of a pattern of 1 MB, 5 to 31 ms.
+
+**Compiling, on the M1** (the fork alone, `lto = "fat"`, before is `fd2ca89`; the best of up to five):
+
+| Pattern | Flags | Before | After |
+|---|---|---:|---:|
+| `\p{C}` 50,000 times | `iu` | 6,512 ms | 198 ms |
+| The same | `u` | 150 ms | 152 ms |
+| 11,000 different `[\p{C}xy]` | `iu` | 1,935 ms | 736 ms |
+| The same | `u` | 532 ms | 532 ms |
+| `[^\p{C}]` 40,000 times | `iv` | 5,691 ms | 206 ms |
+| `[\p{L}--\p{Lu}]` 20,000 times | `iv` | 3,650 ms | 162 ms |
+| `[\0-\uffff]` 50,000 times | `i` | 945 ms | 11 ms |
+| 250 groups around `a.` 500,000 times | | 984 ms | 81 ms |
+| `a` 1,000,000 times | | 67.5 ms | 73.8 ms |
+| `a\|` 500,000 times | | 140.5 ms | 135.8 ms |
+
+Seventeen short patterns, the best of four runs of each build in turn: the three with a property and
+`iu` or `iv` −79 to −82% (`/\p{L}+/iu` 164 → 30 µs), the two with classes under `i` −30 and −43%
+(an e-mail's 6.9 → 4.8 µs), and the other twelve +2.1 to +12.9%, 14 to 400 ns (`/abc/` 674 → 688 ns,
+`/^\d+$/` 746 → 842, `/(error|warn|info|debug): (.*)/i` 7.4 → 7.8 µs): the counting, and the walk that
+now finds the sequences to join from the root down.
+
+**The evaluator** (`cargo xtask ab fd2ca89 .`, ten rounds, on the M1): `evaluate` −1.9 to +1.8% at the
+median and −1.0 to +1.2% in the fastest rounds, `regex` −1.9 and −0.3%; `source`, which compiles the
+expression and its pattern each time, −1.6 to +2.3% and −0.9 to +2.1%, `regex` +0.2 and +0.4%.
+The two cases furthest up, run again with twenty rounds: `path` −1.0 and +0.3%, `names over items` +0.4
+and −2.4%, where `fd2ca89` against itself reads −1.0 and +1.0%, +0.6 and +0.5%.
+
+**The stack** a level of nesting takes to compile (release, x86-64): 1.9 KiB, 1.8 before, of the 4 that
+`regex_compile_headroom` counts; in a debug build 7.0, 6.9 before, of 10. With 4,096 alternatives at each level, the group the
+last, 3.0 (760 KiB for 254 groups), as before; in a debug build 13.6, 13.0 before, which passed the 10:
+it is 20 now.
+
+**The same programs.** The engine before and after wrote the same program, or the same error, for
+55,920 patterns: the corpus's and random ones, 21,529 of them valid.
+
+**Size.** 774.7 KiB gzipped, of the 800 of the budget.

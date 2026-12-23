@@ -91,6 +91,17 @@ timeout, a limit an application does not set changes nothing.
    same positions with or without SIMD). A catastrophic pattern therefore stops under a step
    limit alone, about every 10 µs of matching per step charged (ADR 0009's measurements).
 
+   Compiling the pattern costs steps too, since 0.40 #64: one per 1,024 of the compiler's own,
+   which are the characters it reads, the nodes its passes visit and, for eight each, the
+   ranges of the classes it merges. A literal is compiled by the first evaluation that meets
+   it, for all, so the count is kept with the compiled pattern and every evaluation spends it
+   the first time it meets the literal: a budget is enough for the first evaluation when it is
+   enough for the others. Most short patterns cost nothing; `/\p{L}/iu` costs two steps, and
+   `\p{C}` written 50,000 times 28,000. Leaving it uncounted, since the compiled pattern is
+   shared, was the other choice: `$eval` compiles a pattern the expression builds at each
+   iteration of a loop, which the step limit would not have seen, and an application that sets
+   no timeout would have had no limit on it.
+
    A walk over values costs the same way, one step per 1,024 visits (0.38 #5). A value can hold
    one array many times over, so forty levels of `[$a, $a]` take forty arrays of memory and
    2^40 visits to walk, all within a single node's step. The walks of `$boolean`, `$keys`,

@@ -280,6 +280,22 @@ All notable changes are recorded here. The format follows
   less than 1 MB, 7 and 15 now. A pattern whose different classes hold more than 8,388,608
   ranges (64 MiB), which took 480 MB for a pattern of 300 KB, fails with `S0302`, and one past
   65,535 groups at the first one more.
+- Compiling a regular expression stops within the evaluation's limits (`jlens-regress` 0.35.5,
+  0.40 #64). A literal compiles when an evaluation first meets it, and nothing asked the timeout,
+  the cancellation token or the step limit until it was done: under a timeout of 50 ms, a pattern
+  of 244 KB (`\p{C}` 50,000 times, flags `iu`) stopped at 9.3 s, and one of 11,000 different
+  classes at 2.4 s. Both stop at 52 ms now, and patterns of 1 MB at 61 to 102; the next evaluation
+  compiles the pattern again. Compiling is faster too: a class or a property is closed over case
+  once for each pattern that repeats it (the first pattern: 6.5 s → 0.2 s), a property with `iu`
+  or `iv` takes a fifth of the time (`/\p{L}+/iu`: 164 → 30 µs), and nested groups are no longer
+  walked once for each group around them (250 groups around 1 MB: 984 → 81 ms). Other
+  short patterns take 2 to 13% more (14 to 400 ns, once for each expression), but for those with
+  classes under `i`, which take 30 to 43% less. A pattern of a schema's `patternProperties` that
+  takes more than some 50 ms to compile is taken to match any name, as one that takes too long to
+  match is.
+- In a debug build, compiling a regular expression of hundreds of nested groups, each the last of
+  thousands of alternatives, ended the process on a small thread: `regex_compile_headroom` gives
+  what it takes (0.40 #64). A release build had room for it.
 - `max_backtrack_stack` counts the same with and without a timeout, a step limit or an audit
   (0.40 #56): with one, a loop over one character, such as `/a*/`, held an entry more for each
   65,536 characters, and did not look at the limit. It holds one, as without them.
@@ -591,6 +607,10 @@ All notable changes are recorded here. The format follows
   8 (0.40 #55): `$contains($pad("", 100000, "c"), /d/)` takes 27 steps, 21 before, and
   `$keys([1..2000]{"a-group-key": 1})` 2,015, 2,013 before. Without an audit, the paths above
   take the steps an audit counts, which did not change.
+- Compiling a regular expression literal counts a step for each 1,024 characters read, nodes
+  visited and ranges merged, the first time each evaluation meets the literal, whether it
+  compiles it or an earlier one did (0.40 #64). Short patterns take the steps they took, but for
+  a property with a flag that folds case: `$contains("é", /^\p{L}$/iu)` takes 7 steps, 5 before.
 
 ### Migration from 0.39
 

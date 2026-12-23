@@ -26,8 +26,8 @@ pub struct TestArgs {
     #[arg(long, value_name = "MS")]
     timeout: Option<u64>,
     /// Stop an evaluation after this many steps (error U1006): each node evaluated, each
-    /// function called back, each 1,024 steps of a regular expression's backtracking and each
-    /// 1,024 values a walk over arrays and objects visits. The same expression, input and
+    /// function called back, each 1,024 steps of compiling or matching a regular expression and
+    /// each 1,024 values a walk over arrays and objects visits. The same expression, input and
     /// options take the same steps on every machine.
     #[arg(long, value_name = "N")]
     max_steps: Option<u64>,

@@ -215,3 +215,33 @@ count from the pattern's text (its `(` and `[`, its lookarounds), measured in bo
 room for other targets. A match without lookarounds goes through no guard, so ordinary matches
 cost what they did. `cargo xtask stack-check` keeps `jlens-regress::*` among its exceptions, its
 reason naming the callers' guard, which a test on threads of 192 KiB to 1 MiB checks.
+
+### Follow-up: compiling a pattern (0.40 #64)
+
+The interrupt covered matches alone. A literal is compiled when an evaluation first meets it, and
+`\p{C}` written 50,000 times with the flags `iu`, 244 KB, compiled for 9.3 s under a timeout of
+50 ms; closing each property's ranges over case took 0.18 ms, and was done again for each.
+
+`Regex::with_flags_interruptible` asks an interrupt every `INTERRUPT_INTERVAL` steps of the
+compilation: the parser counts the characters it reads, each pass of the optimizer and the emitter
+the nodes they visit, and all of them the ranges and strings of classes they copy, merge or close.
+Once stopped, the parser reads the end of the pattern and the passes end, so that no stage needs an
+error of its own; what they built is dropped, and `Interrupted` returned. The parser, the optimizer
+and the emitter share one counter behind a `&mut dyn FnMut`, not a type parameter as a match has:
+the compiler is not a hot loop, and its code exists once. `jlens-core` charges a step at each
+question and asks the timeout and the token, as it does for a match; a pattern stopped is not kept,
+so the next evaluation compiles it again ([ADR 0018](0018-step-limit.md) says how the steps count).
+
+Two costs that grew faster than the pattern went with it. A class is closed over case once for each
+pattern that repeats it, kept up to 131,072 ranges (1 MiB) while the pattern is parsed; and the
+pass that joins nested sequences moves each node once, not once for each group around it. A test
+compiles 20 shapes of pattern and holds how many times each asks the interrupt, and another stops
+a compilation at each of its steps.
+
+The deepest shape was not the one #26 measured: where no group starts with a character of its own,
+finding where a match may begin goes down every one, and 254 groups, each the last of 4,096
+alternatives, take 760 KiB in a release build, of the 1,080 `regex_compile_headroom` gives, and
+3.4 MiB in a debug one, which gave 2.7 and now gives 5.
+
+What a compilation holds when it is stopped is freed after it, up to some 30 ms for the tree of a
+pattern of 1 MB. `check_regex`, which an editor calls outside any evaluation, asks nothing.
