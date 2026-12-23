@@ -185,6 +185,10 @@ channel lacks the version and fix it apart.
    (cd crates/jlens-wasm/pkg && npm pack --dry-run)
    ```
 
+   Run `cargo test --workspace` on a Mac with Apple silicon too: CI runs it on macOS on Intel
+   only, as GitHub often has no ARM64 runner to give. What is released for Apple silicon is still
+   built there by CI, and the wheels and the JAR are tested there.
+
 5. Before the tag, check that Maven Central has room for one more release
    ([its limits](#publishing-the-java-package)). Commit, push the commit to `main`, tag it
    `vX.Y.Z`, and push the tag. The `Release` workflow
@@ -192,11 +196,13 @@ channel lacks the version and fix it apart.
    source distribution, and the Java package's JAR with the libraries of its seven targets,
    each tested on its platform (CI builds all three on each push to `main` too), and waits for
    the CI run of the tagged commit on `main`: nothing is published unless it passed, and a tag
-   on a commit not pushed to `main` publishes nothing. When that CI run failed for a reason
-   outside the code and passes when run again, "Re-run failed jobs" on the `Release` run
-   resumes it. Then the workflow publishes `jlens-regress` (when crates.io does not have its
-   version yet), `jlens-core`, `jlens-schema`, `jlens-lsp` and `jlens-cli` to crates.io, in that
-   order, and to npm with provenance
+   on a commit not pushed to `main` publishes nothing. When jobs of that CI run got no runner,
+   the `Retry CI` workflow runs them again, up to 5 attempts, while the commit is the latest of
+   `main`, and the `Release` run waits for it. When the CI run failed for another reason outside
+   the code and passes when run again, or a job of the `Release` run itself got no runner,
+   "Re-run failed jobs" on the `Release` run resumes it. Then the workflow publishes
+   `jlens-regress` (when crates.io does not have its version yet), `jlens-core`, `jlens-schema`,
+   `jlens-lsp` and `jlens-cli` to crates.io, in that order, and to npm with provenance
    `jlens-wasm` and the packages of the CLI (ADR 0012: the five `jlens-cli-<os>-<cpu>` packages
    built by `cargo xtask npm-cli` from the archives, then `jlens-cli`; only when the repository
    variable `PUBLISH_NPM_CLI` is `true`), and to PyPI the Python package `jlens` (ADR 0014:

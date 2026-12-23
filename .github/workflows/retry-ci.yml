@@ -1,0 +1,109 @@
+name: Retry CI
+
+# Runs again the jobs of CI that got no runner. When GitHub has no macOS ARM64 runner to give, a
+# job waits for 15 to 25 minutes and is then cancelled without having started, which fails the run
+# and skips the jobs that need it, those of the other systems too. This workflow asks for the
+# failed jobs again, up to 5 attempts in all, for the latest commit of main only: older runs would
+# take the runners from it (an account has 5 macOS jobs at a time). A run where a job started and
+# failed, or that somebody cancelled, is left as it is.
+#
+# One job follows the run through its attempts, instead of one run of this workflow per attempt:
+# an event caused by the GITHUB_TOKEN may start no workflow, and the attempts asked for here are.
+# When it does start one, that run waits for this one (`concurrency`) and finds nothing to do, as
+# everything is read from the API and not from the event.
+#
+# It checks out no code and reads nothing that a pull request writes: `workflow_run` runs with the
+# permissions of main.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: retry-ci-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Run again the jobs that got no runner
+    # `branches` also matches a pull request from a fork's branch called main.
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          MAX_ATTEMPTS: 5
+          POLL_SECONDS: 60
+        run: |
+          # The API answers 502 now and then: ask again before giving up. `gh` prints the body of
+          # an error too, so only the output of a call that succeeded is passed on.
+          api() {
+            local try out
+            for try in 1 2 3 4 5; do
+              if out=$(gh api "$@"); then
+                printf '%s\n' "$out"
+                return
+              fi
+              sleep $(( try * 5 ))
+            done
+            return 1
+          }
+
+          asked=0   # the last attempt this job asked for
+          refused=0 # how many times GitHub refused one
+          while true; do
+            run=$(api "repos/$GH_REPO/actions/runs/$RUN_ID" \
+              --jq '{status, conclusion, run_attempt, head_sha}')
+            attempt=$(jq -r .run_attempt <<< "$run")
+            if (( attempt < asked )) || [[ $(jq -r .status <<< "$run") != completed ]]; then
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+
+            conclusion=$(jq -r .conclusion <<< "$run")
+            if [[ "$conclusion" != failure ]]; then
+              echo "Attempt $attempt ended: $conclusion"
+              exit 0
+            fi
+            # A job that got no runner is cancelled with no runner and no step.
+            jobs=$(api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '
+              .jobs[] | select(.conclusion | IN("success", "skipped", "neutral") | not)
+              | {name, started: (.conclusion != "cancelled" or (.steps | length) > 0
+                                 or (.runner_id // 0) != 0)}')
+            started=$(jq -r 'select(.started) | .name' <<< "$jobs")
+            if [[ -z "$jobs" || -n "$started" ]]; then
+              echo "Attempt $attempt failed in jobs that started, nothing to retry:"
+              echo "$started"
+              exit 0
+            fi
+            echo "Attempt $attempt: no runner for"
+            jq -r '"  " + .name' <<< "$jobs"
+            if (( attempt >= MAX_ATTEMPTS )); then
+              echo "::warning::No runner after $attempt attempts: gh run rerun $RUN_ID --failed"
+              exit 0
+            fi
+            head=$(api "repos/$GH_REPO/commits/main" --jq .sha)
+            if [[ "$head" != $(jq -r .head_sha <<< "$run") ]]; then
+              echo "main has a newer commit, $head: its run is the one to retry"
+              exit 0
+            fi
+
+            # After an error, the run's state says whether GitHub took the request anyway.
+            if ! gh run rerun "$RUN_ID" --failed; then
+              (( ++refused < 5 )) || exit 1
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+            asked=$(( attempt + 1 ))
+            echo "Asked for attempt $asked"
+          done

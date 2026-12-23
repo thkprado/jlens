@@ -70,14 +70,15 @@ jobs:
   # Nothing is published from a commit whose CI failed: CI checks what the release does not,
   # such as the lints and the docs. The tag is usually pushed with main, so the job waits for the CI run
   # of the commit to finish, while the binaries and the wheels build. A tag on a commit never
-  # pushed to main has no CI run and fails here. After a CI run that failed and passed when run
-  # again, "Re-run failed jobs" resumes the release.
+  # pushed to main has no CI run and fails here. A CI run that failed gets 10 minutes to start
+  # again: retry-ci.yml asks again for the jobs that got no runner, for hours if need be. After a
+  # CI run that failed and passed when run again later, "Re-run failed jobs" resumes the release.
   ci:
     name: CI passed on the tagged commit
     needs: tag
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 300
     permissions:
       actions: read
     steps:
@@ -86,9 +87,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           missing=0
+          failed=0
+          errors=0
           while true; do
-            run=$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" \
-              --limit 1 --json status,conclusion,url --jq '.[0] // empty')
+            # The API answers 502 now and then.
+            if ! run=$(gh run list --workflow ci.yml --branch main --event push \
+                --commit "$GITHUB_SHA" --limit 1 --json status,conclusion,url \
+                --jq '.[0] // empty'); then
+              (( ++errors <= 20 )) || exit 1
+              sleep 30
+              continue
+            fi
+            errors=0
             if [[ -z "$run" ]]; then
               if (( ++missing > 20 )); then
                 echo "::error::No CI run on main for $GITHUB_SHA: tag a commit pushed to main"
@@ -100,8 +110,12 @@ jobs:
                 echo "CI passed: $url"
                 exit 0
               fi
-              echo "::error::CI did not pass on $GITHUB_SHA: $url"
-              exit 1
+              if (( ++failed > 20 )); then
+                echo "::error::CI did not pass on $GITHUB_SHA: $url"
+                exit 1
+              fi
+            else
+              failed=0
             fi
             sleep 30
           done
