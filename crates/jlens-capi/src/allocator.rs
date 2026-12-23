@@ -15,7 +15,9 @@
 //! (`MI_STAT`), one atomic addition when it commits or decommits memory from the operating
 //! system, not at each allocation, so it costs the evaluation nothing. Memory that mimalloc
 //! keeps for its next allocations, freed by jlens but not yet returned, still counts. It is the
-//! memory mimalloc made writable, which the kernel may not have backed yet.
+//! memory mimalloc made writable, which the kernel may not have backed yet. It raises the peak
+//! after it adds to the count, so a read while another thread commits memory may find the peak
+//! behind: the peak given is never below the count read with it.
 //!
 //! Every target builds mimalloc 2 (0.40 #39). On Windows it commits a segment of 32 MiB whole
 //! (a later thread's first as it fills), so the count starts at 32 MiB and grows in such steps;
@@ -44,7 +46,7 @@ pub fn native_memory() -> (usize, usize) {
             null,
         )
     };
-    (current, peak)
+    (current, peak.max(current))
 }
 
 /// mimalloc 2's `mi_stats_t` (`mimalloc-stats.h`, `MI_STAT_VERSION` 4), which every target
@@ -108,7 +110,8 @@ pub fn native_memory() -> (usize, usize) {
         return (0, 0);
     }
     let bytes = |count: i64| usize::try_from(count).unwrap_or(0);
-    (bytes(stats.committed.current), bytes(stats.committed.peak))
+    let current = bytes(stats.committed.current);
+    (current, bytes(stats.committed.peak).max(current))
 }
 
 /// The native memory the library's allocator holds now, in bytes.
@@ -141,5 +144,26 @@ mod tests {
         assert!(peak >= current, "{peak} {current}");
         // The test binary's own memory, far less than the process's commit.
         assert!(current < 256 << 20, "{current}");
+    }
+
+    /// Read while other threads commit memory, the peak is never below the count.
+    #[test]
+    fn the_peak_is_at_least_the_count() {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    // More at each turn, so that the peak keeps rising.
+                    for blocks in 1..=24 {
+                        drop(vec![vec![1u8; 1 << 20]; blocks]);
+                    }
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let (current, peak) = native_memory();
+                assert!(peak >= current, "{peak} {current}");
+            }
+        });
     }
 }

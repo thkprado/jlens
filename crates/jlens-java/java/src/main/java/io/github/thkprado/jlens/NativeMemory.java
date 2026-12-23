@@ -33,7 +33,8 @@ public record NativeMemory(long current, long peak) {
      */
     public static NativeMemory read() {
         long current = Native.nativeMemory();
-        // Read after: the peak only grows, so it is never below the current.
-        return new NativeMemory(current, Native.nativeMemoryPeak());
+        // Read after, as the peak only grows; the allocator raises it just after the count, so a
+        // thread that takes memory meanwhile may leave it behind.
+        return new NativeMemory(current, Math.max(current, Native.nativeMemoryPeak()));
     }
 }
