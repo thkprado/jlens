@@ -1650,6 +1650,29 @@ export const cases = [
     }
   }],
 
+  // The reader recurses as deep as this on V8's stack (0.40 #61).
+  ["the deepest schema and a long chain of definitions", (j) => {
+    const codes = (schema, text) => new j.LanguageService({ schema }).diagnostics(text).map((d) => d.code);
+    const levels = (count) => {
+      let schema = { type: "string" };
+      for (let i = 0; i < count; i++) {
+        schema = { anyOf: [{ type: "object", properties: { a: schema } }, { type: "object", properties: { b: { type: "number" } } }] };
+      }
+      return schema;
+    };
+    equal(codes(levels(64), "a.a.z"), ["W0201"]);
+    throws(() => new j.LanguageService({ schema: levels(65) }), (e) => ok(e instanceof TypeError, String(e)));
+    const $defs = {};
+    for (let i = 0; i < 200; i++) {
+      $defs[`d${i}`] = { type: "object", properties: { a: { $ref: `#/$defs/d${i + 1}` } } };
+    }
+    $defs.d200 = { type: "object", properties: { last: { type: "string" } } };
+    const chain = { $defs, $ref: "#/$defs/d150" };
+    equal(codes(chain, `${"a.".repeat(50)}last`), []);
+    equal(codes(chain, `${"a.".repeat(50)}lost`), ["W0201"]);
+    equal(codes({ $defs, $ref: "#/$defs/d0" }, "a.z"), ["W0201"]);
+  }],
+
   ["schema sources and schemaReport", (j) => {
     const person = { type: "object", properties: { name: { type: "string" } } };
     const documents = { "https://example.com/s/common.json": { $defs: { person } } };

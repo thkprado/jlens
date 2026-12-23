@@ -817,3 +817,108 @@ fn a_load_that_asks_fails_with_the_answer_s_error_and_stops_asking() {
     assert_eq!(asked, 256);
     assert_eq!(report.documents().len(), 44);
 }
+
+/// The documents a load asks for are each read once, and the schema once, whatever their number
+/// (0.40 #61): reading them all again for each answer took this one minutes.
+#[test]
+fn a_long_chain_of_documents_is_read_once() {
+    let mut properties: serde_json::Map<String, Value> = (0..20_000)
+        .map(|i| (format!("p{i}"), json!({"type": "string"})))
+        .collect();
+    properties.insert("first".into(), json!({"$ref": "d0.json"}));
+    let main = json!({"type": "object", "properties": properties});
+    // Each refers twice to the next: copied in place, they would be 2^250.
+    let mut asked = Vec::new();
+    let started = std::time::Instant::now();
+    let (schema, report) = SchemaLoader::new()
+        .load_asking("file:///work/main.json", &main, |uri, relative| {
+            asked.push(uri.to_owned());
+            let next = format!("d{}.json", asked.len());
+            assert_eq!(
+                relative,
+                Some(format!("d{}.json", asked.len() - 1).as_str())
+            );
+            Ok(Some(match asked.len() {
+                250 => json!({"properties": {"n": {"type": "number"}}}),
+                _ => json!({"properties": {"a": {"$ref": next}, "b": {"$ref": next}}}),
+            }))
+        })
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 10, "{elapsed:?}");
+    assert_eq!(asked.len(), 250);
+    assert!(report.is_empty(), "{report:?}");
+    let service = LanguageService::new(Some(schema));
+    let path = format!("first.{}", "a.b.a.".repeat(83));
+    assert!(service.diagnostics(&format!("{path}n")).is_empty());
+    assert_eq!(service.diagnostics(&format!("{path}m"))[0].code, "W0201");
+}
+
+/// What a load does not read is not asked for: the keywords another takes the place of, and
+/// the schemas nothing leads to.
+#[test]
+fn a_load_asks_for_no_document_it_would_not_read() {
+    let to = |name: &str| json!({"$ref": format!("{name}.json")});
+    let main = json!({
+        "properties": {
+            "list": {"items": to("read1"), "additionalItems": to("no1"), "unevaluatedItems": to("no2")},
+            "tuple": {"prefixItems": [to("read2")], "items": to("read3"), "additionalItems": to("no3")},
+            "old": {"items": [to("read4")], "additionalItems": to("read5")},
+            "some": {"contains": to("no4"), "unevaluatedItems": to("no5")},
+            "object": {"additionalProperties": true, "unevaluatedProperties": to("no6")},
+            "branch": {"then": to("no7"), "not": to("no8"), "enum": [to("no9")]},
+            "scope": {"$dynamicRef": "#x", "$ref": "no10.json", "properties": {"a": to("no11")}}
+        },
+        "$defs": {"unused": to("no12"), "used": to("read6")},
+        "anyOf": [{"$ref": "#/$defs/used"}]
+    });
+    let mut asked = Vec::new();
+    let load = SchemaLoader::new().load_asking("", &main, |uri, _| {
+        asked.push(uri.trim_end_matches(".json").to_owned());
+        Ok(None)
+    });
+    load.unwrap();
+    asked.sort();
+    assert_eq!(
+        asked,
+        ["read1", "read2", "read3", "read4", "read5", "read6"]
+    );
+}
+
+/// A document given later may hold a schema that another was missing for: one with the URI of
+/// a document no one gave, or an `$anchor` of a document that has none.
+#[test]
+fn a_document_given_later_answers_for_another() {
+    let main = json!({"properties": {
+        "a": {"$ref": "gone.json#/properties/x"},
+        "b": {"$ref": "#later"},
+        "c": {"$ref": "bundle.json"}
+    }});
+    let bundle = json!({"$defs": {
+        "gone": {"$id": "gone.json", "properties": {"x": {"$ref": "last.json"}}},
+        "more": {"$id": "main.json", "$defs": {"l": {"$anchor": "later", "$ref": "other.json"}}}
+    }});
+    let mut asked = Vec::new();
+    let (schema, report) = SchemaLoader::new()
+        .load_asking("https://example.com/main.json", &main, |uri, relative| {
+            asked.push(uri.rsplit('/').next().unwrap_or_default().to_owned());
+            Ok(match relative {
+                Some("bundle.json") => Some(bundle.clone()),
+                Some("last.json" | "other.json") => {
+                    Some(json!({"properties": {"n": {"type": "number"}}}))
+                }
+                _ => None,
+            })
+        })
+        .unwrap();
+    // The last two are asked for together, in no order that is promised.
+    asked[2..].sort();
+    assert_eq!(
+        asked,
+        ["gone.json", "bundle.json", "last.json", "other.json"]
+    );
+    assert!(report.is_empty(), "{report:?}");
+    let service = LanguageService::new(Some(schema));
+    assert!(service.diagnostics("[a.n, b.n]").is_empty());
+    assert_eq!(service.diagnostics("[a.m, b.m]").len(), 2);
+}

@@ -449,6 +449,150 @@ proptest! {
     }
 }
 
+/// How a definition of [`chain`] refers to the next.
+const LINKS: [&str; 6] = ["alone", "beside", "allOf", "anyOf", "items", "twice"];
+
+/// A chain of definitions, each with a number of levels of its own (`a.a.a`) above the `$ref` to
+/// the next, written as one of [`LINKS`], and maybe a `$ref` back to one before it; the last has
+/// the field `last`. Answers with the schema and the path of that field.
+fn chain(links: &[(usize, &str, Option<usize>)]) -> (Value, String) {
+    let mut definitions = serde_json::Map::new();
+    let mut path = String::new();
+    for (index, (levels, link, back)) in links.iter().enumerate() {
+        let next = json!({"$ref": format!("#/$defs/d{}", index + 1)});
+        let own = json!({"own": {"type": "string"}});
+        let mut definition = match *link {
+            "alone" => next,
+            "beside" => json!({"$ref": next["$ref"], "type": "object", "properties": own}),
+            "allOf" => json!({"allOf": [next], "type": "object", "properties": own}),
+            "anyOf" => json!({"anyOf": [next, {"type": "null"}]}),
+            "items" => json!({"type": "array", "items": next}),
+            _ => json!({"type": "object", "properties": {"a": next, "b": next}}),
+        };
+        path.push_str(if *link == "twice" { "a." } else { "" });
+        for level in 0..*levels {
+            let mut properties = json!({"a": definition});
+            if let (0, Some(back)) = (level, back) {
+                let back = format!("#/$defs/d{}", back % (index + 1));
+                properties["back"] = json!({"$ref": back});
+            }
+            definition = json!({"type": "object", "properties": properties});
+        }
+        path.push_str(&"a.".repeat(*levels));
+        definitions.insert(format!("d{index}"), definition);
+    }
+    let last = json!({"type": "object", "properties": {"last": {"type": "number"}}});
+    definitions.insert(format!("d{}", links.len()), last);
+    let schema = json!({"$ref": "#/$defs/d0", "$defs": definitions});
+    (schema, path + "last")
+}
+
+/// Definitions that lead one to the next load whatever their number, though the copies of 33
+/// passed the levels a load reads until 0.40 #61: the copy that would pass them is a
+/// definition, and every level is known.
+#[test]
+fn a_chain_of_definitions_is_known_whatever_its_length() {
+    for link in LINKS {
+        for (count, levels) in [
+            (33, 1),
+            (64, 1),
+            (65, 1),
+            (400, 1),
+            (30, 7),
+            (3, 63),
+            (200, 0),
+        ] {
+            let (document, path) = chain(&vec![(levels, link, None); count]);
+            let schema = Schema::from_json_schema(&document)
+                .unwrap_or_else(|e| panic!("{link}, {count} of {levels}: {e}"));
+            let service = LanguageService::new(Some(schema));
+            let known = service.diagnostics(&path);
+            assert!(known.is_empty(), "{link}, {count} of {levels}: {known:?}");
+            // Of arrays inside arrays, the service steps through so many and no more.
+            if link == "items" && levels == 0 {
+                continue;
+            }
+            let unknown = service.diagnostics(&format!("{path}t"));
+            assert_eq!(unknown.len(), 1, "{link}, {count} of {levels}");
+            assert_eq!(unknown[0].code, "W0201");
+        }
+    }
+    // A chain whose copies fit is copied, as before.
+    let (short, _) = chain(&[(1, "alone", None); 32]);
+    assert!(
+        Schema::from_json_schema(&short)
+            .unwrap()
+            .definitions
+            .is_empty()
+    );
+    let (long, _) = chain(&[(1, "alone", None); 65]);
+    assert_eq!(
+        Schema::from_json_schema(&long).unwrap().definitions.len(),
+        1
+    );
+    // The levels of one document or definition are bounded as they were.
+    let (deep, _) = chain(&[(65, "alone", None)]);
+    assert!(Schema::from_json_schema(&deep).is_err());
+}
+
+/// A schema as deep as a load reads is written as one that loads: the `anyOf` of a shape that
+/// has its definition's shape or its own is no level, nor is a field that is only required,
+/// written as `{}` (0.40 #61).
+#[test]
+fn the_deepest_schema_is_written_as_one_that_loads() {
+    let under = |levels: usize, schema: Value| {
+        (0..levels).fold(
+            schema,
+            |s, _| json!({"type": "object", "properties": {"a": s}}),
+        )
+    };
+    let own = json!({"type": "object", "properties": {"own": {"type": "string"}}});
+    let either = json!({"anyOf": [{"$ref": "#"}, own]});
+    let both = json!({"allOf": [{"$ref": "#"}], "properties": own["properties"]});
+    let required = json!({"type": "object", "required": ["name"]});
+    for (deepest, levels) in [(either, 63), (both, 63), (required, 64)] {
+        let schema = Schema::from_json_schema(&under(levels, deepest.clone())).unwrap();
+        let written = schema.to_json_schema();
+        let again = Schema::from_json_schema(&written).unwrap_or_else(|e| panic!("{e}: {deepest}"));
+        assert_eq!(again.to_json_schema(), written);
+        assert!(Schema::from_json_schema(&under(levels + 2, deepest)).is_err());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+
+    /// A chain of definitions of any length and form loads, knows its last field, and is
+    /// written back as itself.
+    #[test]
+    fn a_chain_of_definitions_loads(
+        links in prop::collection::vec(
+            (0..40usize, prop::sample::select(LINKS.to_vec()), prop::option::weighted(0.2, 0..40usize)),
+            1..40,
+        ),
+    ) {
+        // An array where the definition before says an object is no value at all.
+        let apart = |(levels, link, back)| match link {
+            "items" => (std::cmp::max(levels, 1), link, back),
+            _ => (levels, link, back),
+        };
+        let links: Vec<_> = links.into_iter().map(apart).collect();
+        let (document, path) = chain(&links);
+        let schema = Schema::from_json_schema(&document);
+        prop_assert!(schema.is_ok(), "{:?}", schema.err());
+        let schema = schema.unwrap();
+        let service = LanguageService::new(Some(schema.clone()));
+        let known = service.diagnostics(&path);
+        prop_assert!(known.is_empty(), "{:?}", known);
+        let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+        let twice = Schema::from_json_schema(&again.to_json_schema()).unwrap();
+        prop_assert_eq!(&twice, &again);
+        let service = LanguageService::new(Some(again));
+        let known = service.diagnostics(&path);
+        prop_assert!(known.is_empty(), "{:?}", known);
+    }
+}
+
 /// What `shapes` of `schema` mean together, `depth` steps deep: the types any of them gives
 /// (`any` when one says nothing of its type), their descriptions, and the same of the shapes of
 /// their fields (as the typing reads them, with those of the members open to a field) and of

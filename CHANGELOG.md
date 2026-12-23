@@ -349,6 +349,24 @@ All notable changes are recorded here. The format follows
 - The rows that a sort gives stay whole for what reads them, as those of a filter do:
   `(rows^($[0]))[0]` was typed as the items of a row; and a filter whose test is an array of
   numbers takes positions, which may take one value twice (`name[[0, 0]]`) (0.40 #60).
+- A schema in several documents is read once (0.40 #61). `SchemaLoader::load_asking`, which the
+  CLI and the language server load every schema with, read the schema again, and every document
+  found so far, after each answer: 21 s and 620 MiB for a schema of 2.3 MB beside a chain of 120
+  documents, now 0.3 s and 190 MiB. It asks for the same documents, though those that one answer
+  leads to may come in another order, and no longer for one that only a keyword the load does
+  not read leads to (`additionalItems` without a tuple).
+- A chain of definitions or documents loads whatever its length (0.40 #61). Each `$ref` counted
+  as a level of the 64 a schema may nest, so 33 definitions, one in a field of the other, failed
+  as nested too deep. The levels are now those of the fields and items of one document or
+  definition, and a copy that would pass them is a reference to the definition. A schema read
+  close to that limit is also written back as one that loads, which it was not where a shape
+  is a definition's or its own (`anyOf`).
+- In a workspace that is not trusted (`jlens lsp --untrusted`), nothing outside the folder is
+  looked at through a link (0.40 #61). A link was followed before it was refused, so a
+  repository could have the server ask a network share about a file; and a `$ref` through a link
+  out of the folder dropped the whole schema when its file was there, and only its place when it
+  was not. The place alone is now unknown in both cases, and a `jlens.json` or a `schema` behind
+  such a link is refused in both.
 
 ### Changed
 

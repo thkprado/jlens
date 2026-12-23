@@ -358,7 +358,7 @@ fn override_paths_take_at_most_1000_steps() {
 
 #[test]
 fn a_schema_as_deep_as_the_reader_allows_loads_within_the_stack() {
-    // Each level two schemas deep: a branch of `anyOf`, and a field of it.
+    // Each level two schemas deep: a branch of `anyOf`, which counts none, and a field of it.
     let branches = |levels: usize| {
         let mut doc = json!({"type": "string"});
         for _ in 0..levels {
@@ -372,6 +372,14 @@ fn a_schema_as_deep_as_the_reader_allows_loads_within_the_stack() {
         }
         doc
     };
+    // The same through `allOf`.
+    let parts = |levels: usize| {
+        let mut doc = json!({"type": "string"});
+        for _ in 0..levels {
+            doc = json!({"allOf": [{"type": "object", "properties": {"a": doc}}]});
+        }
+        doc
+    };
     // And through the fields of `then`, which hold for some values only.
     let conditions = |levels: usize| {
         let mut doc = json!({"type": "string"});
@@ -381,14 +389,16 @@ fn a_schema_as_deep_as_the_reader_allows_loads_within_the_stack() {
         doc
     };
     // Built here: a document this deep takes more stack to build than to read.
-    let (shallow, deep, conditional) = (branches(32), branches(48), conditions(30));
+    let (deepest, deeper) = (branches(64), branches(65));
+    let (merged, conditional) = (parts(64), conditions(64));
     let loaded = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(256 << 10)
             .spawn_scoped(scope, || {
                 (
-                    Schema::from_json_schema(&shallow).is_ok(),
-                    Schema::from_json_schema(&deep).is_err(),
+                    Schema::from_json_schema(&deepest).is_ok(),
+                    Schema::from_json_schema(&deeper).is_err(),
+                    Schema::from_json_schema(&merged).is_ok(),
                     Schema::from_json_schema(&conditional).is_ok(),
                 )
             })
@@ -396,7 +406,7 @@ fn a_schema_as_deep_as_the_reader_allows_loads_within_the_stack() {
             .join()
             .unwrap()
     });
-    assert_eq!(loaded, (true, true, true), "{loaded:?}");
+    assert_eq!(loaded, (true, true, true, true));
 }
 
 /// A value `levels` deep: arrays, or objects of one field.

@@ -94,7 +94,7 @@ about 330 lines with their tests) and the index of `$id`s and `$anchor`s in the 
 - **Its failures are not jlens's.** Its README says that it resolves every external reference
   eagerly, and `RegistryBuilder::prepare` fails when a retrieval fails. jlens loads the schema
   without the document, leaves each place that needs it unknown and lists them, and the CLI
-  asks for the documents and loads again (`load_asking`). A `Retrieve` that records what it was
+  asks for the documents (`load_asking`). A `Retrieve` that records what it was
   asked and returns a placeholder could imitate that, but the placeholder would be read as a
   schema.
 - **Its dependencies.** `referencing` 0.61.2 brings `ahash`, `fluent-uri`, `getrandom`,

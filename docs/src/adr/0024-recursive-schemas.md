@@ -78,4 +78,9 @@ Three ways to hold a recursive schema were weighed:
   two schemas: a change inside a definition shows in the one place it is listed. Where that
   place is does not depend on the order the schema is written in.
 - A schema nested more than 64 levels without recursion still fails, now with `the schema is
-  nested too deep`.
+  nested too deep`. (Since 0.40 #61, the levels are those of one document or definition, counted
+  in fields and items, as a shape nests: a `$ref`, a branch of `allOf` or `anyOf` and a condition
+  say something of the same value and count none; they have a bound of their own, 128 one
+  inside another, which keeps the reading within the stack. A copy that would pass them is a definition
+  instead, so a chain of definitions of any length loads. Before, each `$ref` counted a level,
+  and 33 definitions, one in a field of the other, failed.)

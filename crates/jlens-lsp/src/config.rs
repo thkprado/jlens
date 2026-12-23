@@ -125,7 +125,8 @@ pub enum Trust {
     #[default]
     Trusted,
     /// Only files inside the configuration's folder, symbolic links resolved: a workspace the
-    /// editor does not trust (`jlens lsp --untrusted`).
+    /// editor does not trust (`jlens lsp --untrusted`). Nothing outside is looked at, not even
+    /// to tell whether it is there: a link that leads out is not followed.
     Untrusted,
 }
 
@@ -198,24 +199,19 @@ fn folder_uri(folder: &Path) -> String {
 pub const MAX_LOAD_BYTES: u64 = 64 << 20;
 
 /// Reads the documents of one load: the bytes left of [`MAX_LOAD_BYTES`], and the folder the
-/// files must be in, if any, as given and canonical.
+/// files must be in, if any.
 struct Reader {
     left: u64,
-    within: Option<(PathBuf, PathBuf)>,
+    within: Option<Folder>,
 }
 
 impl Reader {
     fn new(within: Option<&Path>) -> Result<Reader, String> {
-        let within = match within {
-            Some(folder) => Some((
-                folder.to_owned(),
-                std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?,
-            )),
-            None => None,
-        };
+        let within = within
+            .map(|folder| Folder::new(folder).map_err(|e| format!("{}: {e}", folder.display())));
         Ok(Reader {
             left: MAX_LOAD_BYTES,
-            within,
+            within: within.transpose()?,
         })
     }
 
@@ -229,46 +225,32 @@ impl Reader {
             return Ok(None);
         }
         let path = folder.join(relative);
-        if !self.may_read(&path) || !path.is_file() {
-            return Ok(None);
+        let file = match &self.within {
+            Some(folder) => folder.file(&path).ok().flatten(),
+            None => Some(path.clone()),
+        };
+        match file {
+            Some(file) if file.is_file() => self.read_file(&path, &file).map(Some),
+            _ => Ok(None),
         }
-        self.read(&path).map(Some)
     }
 
-    /// Whether `path` is inside the folder, before its symbolic links are resolved; then
-    /// [`Reader::read`] checks the file it names.
-    fn may_read(&self, path: &Path) -> bool {
-        self.within
-            .as_ref()
-            .is_none_or(|(within, _)| lexically_inside(path, within))
-    }
-
-    /// Fails unless `path` is inside the folder, if any: by its names first, so that nothing
-    /// outside is looked at, then with its symbolic links resolved.
-    fn check(&self, path: &Path) -> Result<(), String> {
-        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-        if let Some((given, within)) = &self.within {
-            let outside = || {
-                failed(&format!(
-                    "outside the folder {}, in a workspace that is not trusted",
-                    given.display()
-                ))
-            };
-            if !lexically_inside(path, given) {
-                return Err(outside());
-            }
-            let inside = std::fs::canonicalize(path).map_err(|e| failed(&e))?;
-            if !inside.starts_with(within) {
-                return Err(outside());
-            }
-        }
-        Ok(())
-    }
-
+    /// Reads the document at `path`, which must be one this reader may read.
     fn read(&mut self, path: &Path) -> Result<Value, String> {
+        let file = match &self.within {
+            Some(folder) => folder
+                .file(path)
+                .map(|file| file.ok_or_else(|| folder.outside(path))),
+            None => Ok(Ok(path.to_owned())),
+        };
+        let file = file.map_err(|e| format!("{}: {e}", path.display()))??;
+        self.read_file(path, &file)
+    }
+
+    /// Reads the document in `file`, the one that `path` names.
+    fn read_file(&mut self, path: &Path, file: &Path) -> Result<Value, String> {
         let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-        self.check(path)?;
-        let text = read_text(path).map_err(|e| failed(&e))?;
+        let text = read_text(file).map_err(|e| failed(&e))?;
         let size = text.len() as u64;
         if size > self.left {
             return Err(failed(&format!(
@@ -281,10 +263,110 @@ impl Reader {
     }
 }
 
-/// Whether `path`, its `.` and `..` resolved by their names, is `folder` or inside it, both
-/// absolute; on Windows whatever the case of their ASCII letters, and a verbatim prefix
-/// (`\\?\C:\`) the same as the drive it names.
-fn lexically_inside(path: &Path, folder: &Path) -> bool {
+/// The folder whose files alone are read, in a workspace that is not trusted.
+struct Folder {
+    given: PathBuf,
+    /// The same with its links resolved.
+    real: PathBuf,
+}
+
+impl Folder {
+    /// The links on the way to one file, at most: more, or links that lead to each other, are
+    /// an error, as they are for the system.
+    const LINKS: usize = 40;
+
+    fn new(folder: &Path) -> std::io::Result<Folder> {
+        Ok(Folder {
+            given: folder.to_owned(),
+            real: std::fs::canonicalize(folder)?,
+        })
+    }
+
+    /// The file that `path` names, with its links resolved, and on Windows its junctions;
+    /// `None` when it, or a link on the way to it, leads out of the folder. The links are
+    /// resolved here, one at a time, and a name is looked at only once it is known to be
+    /// inside: `canonicalize` would ask the system about what is outside, which may be a server
+    /// that a repository chose, and tell a file that is there from one that is not (0.40 #61).
+    ///
+    /// It is this file that is opened, so that what is read is what was checked.
+    fn file(&self, path: &Path) -> std::io::Result<Option<PathBuf>> {
+        let names = |path: &Path| -> Vec<std::ffi::OsString> {
+            let names = path.components().map(|c| c.as_os_str().to_owned());
+            names.rev().collect()
+        };
+        let Some(rest) = after(path, &self.given) else {
+            return Ok(None);
+        };
+        let mut rest = names(&rest);
+        let mut file = self.real.clone();
+        let mut links = 0;
+        while let Some(name) = rest.pop() {
+            match name.to_str() {
+                Some(".") => continue,
+                // No link is left in `file`, so its parent is the folder it is in.
+                Some("..") => {
+                    file.pop();
+                    continue;
+                }
+                _ => file.push(&name),
+            }
+            // On the way back to the folder, after a `..`: a folder it is in, and no link.
+            if relative_to(&self.real, &file).is_some() {
+                continue;
+            }
+            if relative_to(&file, &self.real).is_none() {
+                return Ok(None);
+            }
+            if !std::fs::symlink_metadata(&file)?.is_symlink() {
+                continue;
+            }
+            links += 1;
+            if links > Folder::LINKS {
+                return Err(std::io::Error::other("too many symbolic links"));
+            }
+            let target = std::fs::read_link(&file)?;
+            file.pop();
+            if target.has_root() {
+                let inside = after(&target, &self.given).or_else(|| after(&target, &self.real));
+                let Some(inside) = inside else {
+                    return Ok(None);
+                };
+                file.clone_from(&self.real);
+                rest.extend(names(&inside));
+            } else {
+                rest.extend(names(&target));
+            }
+        }
+        Ok(relative_to(&file, &self.real).is_some().then_some(file))
+    }
+
+    /// Why `path`, which has no [`Folder::file`], is not read.
+    fn outside(&self, path: &Path) -> String {
+        format!(
+            "{}: outside the folder {}, in a workspace that is not trusted",
+            path.display(),
+            self.given.display()
+        )
+    }
+}
+
+/// What is left of `path` after `folder`, both absolute, when it starts with it by its names. On
+/// Windows, a `..` takes back the name before it, link or not, as the system reads a path, the
+/// case of ASCII letters does not count, and a verbatim prefix (`\\?\C:\`) is the drive it names.
+fn after(path: &Path, folder: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return path.strip_prefix(folder).ok().map(Path::to_owned);
+    }
+    let plain = |path: &Path| uri_of(path).map(|uri| uri.to_lowercase());
+    let (names, inside) = (plain(path)?, plain(folder)?);
+    let rest = names.strip_prefix(inside.trim_end_matches('/'))?;
+    let folders = folder.components().count();
+    (rest.is_empty() || rest.starts_with('/'))
+        .then(|| by_name(path).components().skip(folders).collect())
+}
+
+/// `path` with its `.` and `..` resolved by their names.
+fn by_name(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut resolved = PathBuf::new();
     for component in path.components() {
@@ -296,14 +378,7 @@ fn lexically_inside(path: &Path, folder: &Path) -> bool {
             other => resolved.push(other),
         }
     }
-    let plain = |p: &Path| uri_of(p).map(|u| if cfg!(windows) { u.to_lowercase() } else { u });
-    match (plain(&resolved), plain(folder)) {
-        (Some(file), Some(folder)) => {
-            let folder = folder.trim_end_matches('/');
-            file == folder || file.starts_with(&format!("{folder}/"))
-        }
-        _ => false,
-    }
+    resolved
 }
 
 /// Fails unless `path` is relative and plain: names, `.` and `..`, with no root, drive, share or
@@ -559,25 +634,34 @@ pub fn load(root: &Path) -> Result<Vec<Entry>, String> {
 }
 
 /// Reads `jlens.json` in `root` as [`load`] does, and when `trust` is [`Trust::Untrusted`],
-/// only if the file, its symbolic links resolved, is inside `root`.
+/// only if the file, its symbolic links resolved, is inside `root`: a link that leads out is an
+/// error, whether there is a file at its end or not.
 pub fn load_with(root: &Path, trust: Trust) -> Result<Vec<Entry>, String> {
     let path = root.join(FILE_NAME);
-    match std::fs::metadata(&path) {
+    let file = match trust {
+        Trust::Trusted => std::fs::metadata(&path).map(|_| Ok(path.clone())),
+        Trust::Untrusted => Folder::new(root).and_then(|folder| {
+            let file = folder.file(&path)?;
+            Ok(file.ok_or_else(|| folder.outside(&path)))
+        }),
+    };
+    match file {
+        Ok(file) => read_configuration(&path, &file?, root),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        _ => {
-            if trust == Trust::Untrusted {
-                Reader::new(Some(root))?.check(&path)?;
-            }
-            load_file(&path, root)
-        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
 /// Reads the configuration in the file `path`, whose paths are relative to `root`, as [`load`]
 /// reads `jlens.json`: only a regular file of at most [`MAX_FILE_BYTES`] is read.
 pub fn load_file(path: &Path, root: &Path) -> Result<Vec<Entry>, String> {
+    read_configuration(path, path, root)
+}
+
+/// Reads the configuration in `file`, the one that `path` names, as [`load_file`] does.
+fn read_configuration(path: &Path, file: &Path, root: &Path) -> Result<Vec<Entry>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let text = read_text(path).map_err(|e| failed(&e))?;
+    let text = read_text(file).map_err(|e| failed(&e))?;
     let value: Value = serde_json::from_str(&text).map_err(|e| failed(&e))?;
     parse(&value, root).map_err(|e| failed(&e))
 }
@@ -816,7 +900,133 @@ mod tests {
             let err = load_with(&work, Trust::Untrusted).unwrap_err();
             assert!(err.contains("outside the folder"), "{err}");
             assert!(!err.contains("token"), "{err}");
+            // Whether the file is there or not is not told (0.40 #61).
+            std::fs::remove_file(root.join("secret.json")).unwrap();
+            assert!(load_with(&work, Trust::Trusted).unwrap().is_empty());
+            assert_eq!(load_with(&work, Trust::Untrusted).unwrap_err(), err);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Makes `link` lead to the folder `target`: a symbolic link, and on Windows a junction,
+    /// which anyone may make there.
+    fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let mklink = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                // Its separators are its own, and a `/` is an option.
+                .args([link, target].map(|path| path.components().collect::<PathBuf>()))
+                .output()
+                .unwrap();
+            assert!(mklink.status.success(), "{mklink:?}");
+        }
+    }
+
+    /// In a workspace that is not trusted, a `$ref` through a link that leads out of the folder
+    /// is not followed, whether there is a file at its end or not, and leaves its place unknown
+    /// and no other; one through a link that stays inside is followed (0.40 #61).
+    #[test]
+    fn a_link_out_of_an_untrusted_workspace_is_not_followed() {
+        let root = std::env::temp_dir().join(format!("jlens-lsp-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("shared/deep")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        let field = r#"{"type": "object", "properties": {"known": {"type": "string"}}}"#;
+        for file in [
+            "outside/there.json",
+            "work/shared/deep/a.json",
+            "work/b.json",
+        ] {
+            std::fs::write(root.join(file), field).unwrap();
+        }
+        link_folder(&root.join("outside"), &work.join("out"));
+        // Through another link, and back in by the way out.
+        link_folder(&work.join("out"), &work.join("again"));
+        link_folder(&root, &work.join("above"));
+        link_folder(&work.join("shared"), &work.join("in"));
+        link_folder(&work.join("in/deep"), &work.join("chain"));
+        link_folder(&work.join("gone"), &work.join("nowhere"));
+        // A link that leads to itself.
+        std::fs::create_dir(work.join("loop")).unwrap();
+        link_folder(&work.join("loop"), &work.join("other"));
+        std::fs::remove_dir(work.join("loop")).unwrap();
+        link_folder(&work.join("other"), &work.join("loop"));
+
+        let folder = Folder::new(&work).unwrap();
+        let file = |path: &str| folder.file(&work.join(path));
+        for path in [
+            "out/there.json",
+            "out/missing.json",
+            "out",
+            "again/there.json",
+            "again/missing.json",
+            "above/outside/there.json",
+            "../outside/there.json",
+            "../missing.json",
+            "..",
+        ] {
+            assert_eq!(file(path).unwrap(), None, "{path}");
+        }
+        let a = folder.real.join("shared").join("deep").join("a.json");
+        for path in [
+            "shared/deep/a.json",
+            "in/deep/a.json",
+            "chain/a.json",
+            "../work/in/deep/a.json",
+            "./shared/../in/deep/./a.json",
+        ] {
+            assert_eq!(file(path).unwrap().as_ref(), Some(&a), "{path}");
+        }
+        // As the system reads it: on Windows, `..` takes back the name of the link.
+        let back = file("chain/../../b.json");
+        match cfg!(windows) {
+            true => assert_eq!(back.unwrap(), None),
+            false => assert_eq!(back.unwrap(), Some(folder.real.join("b.json"))),
+        }
+        assert!(file("nowhere/a.json").is_err());
+        assert!(file("loop/a.json").is_err());
+        // A relative link, which a junction is not: what is not there would be an error, were it
+        // looked for.
+        #[cfg(unix)]
+        for (link, target) in [("up", "../outside"), ("up-in", "shared/../../missing")] {
+            std::os::unix::fs::symlink(target, work.join(link)).unwrap();
+            assert_eq!(
+                file(&format!("{link}/missing.json")).unwrap(),
+                None,
+                "{link}"
+            );
+        }
+
+        let schema = r#"{"type": "object", "properties": {
+            "a": {"$ref": "in/deep/a.json"}, "b": {"$ref": "b.json"},
+            "there": {"$ref": "out/there.json"}, "missing": {"$ref": "out/missing.json"},
+            "loop": {"$ref": "loop/a.json"}}}"#;
+        std::fs::write(work.join("order.json"), schema).unwrap();
+        let path = work.join("order.json");
+        let (schema, report) = load_schema_within(&path, Some(&work)).unwrap();
+        let unresolved: Vec<&str> = (report.unresolved.iter())
+            .map(|u| u.reference.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            ["out/there.json", "out/missing.json", "loop/a.json"]
+        );
+        let service = LanguageService::new(Some(schema));
+        let warned = service.diagnostics("[a.other, b.other, there.other, missing.other, other]");
+        assert_eq!(warned.len(), 3, "{warned:?}");
+        // The schema's own file, through a link: refused, there or not.
+        for name in ["out/there.json", "out/missing.json"] {
+            let err = load_schema_within(&work.join(name), Some(&work)).unwrap_err();
+            assert!(err.contains("outside the folder"), "{err}");
+        }
+        assert!(load_schema_within(&work.join("chain/a.json"), Some(&work)).is_ok());
+        // Trusted, every link is followed.
+        let (_, report) = load_schema(&path).unwrap();
+        assert_eq!(report.unresolved.len(), 2, "{report:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

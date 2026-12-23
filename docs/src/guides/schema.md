@@ -87,9 +87,11 @@ is completed or warned about under it, and the rest of the schema is checked as 
 report beside the schema lists each one: where it is written, what it resolves to, and the
 document that was not given (`report.documents()` lists them, each once). What an expression
 uses marks such a place `unknown`, so a document given later shows as a change. Only a
-document that is not a schema, or one nested more than 64 levels deep, fails to load; so does a
-value the schema keeps (one of `enum` or `examples`, `const`, or a keyword of the application's
-own) nested more than 64 levels deep, in an override too.
+document that is not a schema, or one whose fields and items nest more than 64 levels deep (or
+its branches, `allOf` inside `anyOf` and so on, more than 128), fails to load; so does a value
+the schema keeps (one of `enum` or `examples`, `const`, or a keyword of the application's own)
+nested more than 64 levels deep, in an override too. Each definition and each document has levels
+of its own, so `$ref`s may lead through any number of them.
 
 `Schema::from_json_schema` is that load with no other document and without the report.
 
@@ -126,9 +128,10 @@ open tuples and one that names the schemas simplified, and the language server s
 expressions only. A file that is there and is not JSON fails the command, as a schema that
 is not JSON does.
 
-In the Rust crate, `SchemaLoader::load_asking` is that loop: it asks a function for each
+In the Rust crate, `SchemaLoader::load_asking` does the same: it asks a function for each
 document the load misses, with its URI and its relative path from the schema, then for the
-documents those refer to, each URI once and no more than 256. A `file:` document that only
+documents those refer to, each URI once and no more than 256, and reads the schema once it has
+them all. A `file:` document that only
 `$ref`s written as absolute paths lead to, or resolved against an `$id` written as one, comes
 without a relative path.
 

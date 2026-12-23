@@ -14,7 +14,7 @@
 //! | `x-jlens-domain` | An open domain: an identifier the application fetches the values of |
 //! | `x-jlens-samples` | (root) Number of sample documents inferred from |
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use indexmap::{IndexMap, IndexSet};
@@ -104,7 +104,8 @@ impl Schema {
     /// itself, cannot be: its target becomes a definition of the schema
     /// ([`Schema::definitions`]) that the shape refers to by name ([`Shape::references`]), and
     /// the language service follows it as deep as an expression goes. So does a target whose
-    /// copies would make the schema much larger than its document. Where keywords beside the
+    /// copies would make the schema much larger than its document, or nest it deeper than a
+    /// load reads ([`SchemaLoader::load`]). Where keywords beside the
     /// `$ref` hold for its target too (`required`, `properties`, `type`), the target is copied
     /// in its place all the same, as long as that size allows, and a place whose copy leads
     /// back to it is a definition of its own.
@@ -195,8 +196,11 @@ impl<'d> SchemaLoader<'d> {
     /// reference to another document is taken as written (`common.json#/$defs/person` is a
     /// place of the document given as `common.json`).
     ///
-    /// Fails for a document that is not a schema, one nested more than 64 levels deep, or one
-    /// with a value it keeps (of `enum`, `const`, `examples` or an `x-` keyword) as deep.
+    /// Fails for a document that is not a schema, one whose fields and items nest more than 64
+    /// levels deep, or its branches (`allOf` inside `anyOf`, and so on) more than 128, or one
+    /// with a value it keeps (of `enum`, `const`, `examples` or an `x-` keyword) more than 64
+    /// levels deep. Each definition has levels of its own: a `$ref` whose copy would pass
+    /// them refers to it by name.
     pub fn load(&self, document: &JsonValue) -> Result<(Schema, LoadReport), String> {
         self.load_at("", document)
     }
@@ -204,31 +208,18 @@ impl<'d> SchemaLoader<'d> {
     /// Reads `document` as the one that `uri` names: its `$ref`s are resolved against `uri`
     /// where no `$id` says otherwise.
     pub fn load_at(&self, uri: &str, document: &JsonValue) -> Result<(Schema, LoadReport), String> {
-        if !document.is_object() && !document.is_boolean() {
-            return Err("a JSON Schema must be an object or a boolean".into());
+        is_schema(document)?;
+        Importer::new(self.index(uri, document), document).read(document)
+    }
+
+    /// The index of `document`, the one a load reads, named by `uri`, and of the loader's.
+    fn index<'a>(&'a self, uri: &'a str, document: &'a JsonValue) -> Index<'a> {
+        let mut index = Index::default();
+        index.add(uri, document);
+        for (uri, document) in &self.documents {
+            index.add(uri, document);
         }
-        let mut importer = Importer::new(uri, document, &self.documents);
-        let root = match importer.root {
-            Some(root) if importer.kept[root] => Shape::referring(importer.define(root, ROOT)),
-            _ => importer.import(document, 0)?,
-        };
-        // The definitions found on the way, and those their own shapes refer to.
-        while let Some((name, target)) = importer.pending.pop() {
-            let shape = importer.import(target, 0)?;
-            importer.definitions.insert(name, shape);
-        }
-        drop_unreferenced(&root, &mut importer.definitions);
-        let samples = document
-            .get("x-jlens-samples")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-        let report = importer.report();
-        let schema = Schema {
-            root,
-            samples,
-            definitions: importer.definitions,
-        };
-        Ok((schema, report))
+        index
     }
 
     /// Reads `document` as [`SchemaLoader::load_at`] does, asking `give` for each document a
@@ -240,7 +231,7 @@ impl<'d> SchemaLoader<'d> {
     /// other (`common.json`, `../shared/common.json`), which is where a file kept beside the
     /// schema's is. It answers with the document, `None` for one it does not have, which the
     /// report then names, or an error, which fails the load. Each URI is asked for once, and no
-    /// more than 256 of them. A `file:` document that only `$ref`s written as absolute paths
+    /// more than 256 of them; the schema is read once, when no document is left to ask for. A `file:` document that only `$ref`s written as absolute paths
     /// lead to (`/etc/common.json`, `file:///etc/common.json`), or resolved against an `$id`
     /// written as one (`"$id": "file:///etc/anchor.json"` above `"$ref": "common.json"`), is
     /// asked for without a path: such a `$ref` names a place of the file system, not one
@@ -276,50 +267,71 @@ impl<'d> SchemaLoader<'d> {
         document: &JsonValue,
         mut give: impl FnMut(&str, Option<&str>) -> Result<Option<JsonValue>, String>,
     ) -> Result<(Schema, LoadReport), String> {
-        /// The documents one load asks for, at most.
-        const ASKED: usize = 256;
+        is_schema(document)?;
         let base = match document.get("$id").and_then(JsonValue::as_str) {
             Some(id) => resolve(uri, split_fragment(id).0),
             None => uri.to_owned(),
         };
-        /// The documents given, as deep as they are: dropped without recursion (0.40 #57).
-        struct Given(Vec<(String, JsonValue)>);
-        impl Drop for Given {
-            fn drop(&mut self) {
-                let documents = self.0.drain(..).map(|(_, document)| document);
-                documents.for_each(jlens_core::drop_json);
-            }
-        }
-        let mut given = Given(Vec::new());
-        let mut asked: Vec<String> = Vec::new();
+        // The documents are found before any is read: each is indexed once, when it is given,
+        // and the schema imported once, at the end (0.40 #61).
+        let given = Given::default();
+        let mut answers = given.0.iter();
+        let mut asked: HashSet<String> = HashSet::new();
+        let mut index = self.index(uri, document);
+        let mut reached = Reached::new(document);
         loop {
-            let (schema, report) = {
-                let mut loader: SchemaLoader<'_> = self.clone();
-                for (uri, document) in &given.0 {
-                    loader = loader.document(uri, document);
-                }
-                loader.load_at(uri, document)?
-            };
-            let before = given.0.len();
-            for missing in report.documents() {
-                if asked.len() == ASKED || asked.iter().any(|uri| uri == missing) {
+            let documents = index.documents.len();
+            for (missing, by_path) in reached.missing(&index) {
+                if asked.contains(&missing) {
                     continue;
                 }
-                asked.push(missing.to_owned());
+                let Some(answer) = answers.next() else {
+                    break;
+                };
                 // A `file:` document that only absolute paths lead to, written so or through an
                 // `$id`, is not beside the schema.
-                let beside = !is_file(missing)
-                    || (report.unresolved.iter())
-                        .any(|u| u.document.as_deref() == Some(missing) && u.by_path);
-                let relative = beside.then(|| relative(&base, missing)).flatten();
-                if let Some(document) = give(missing, relative.as_deref())? {
-                    given.0.push((missing.to_owned(), document));
+                let beside = by_path || !is_file(&missing);
+                let relative = beside.then(|| relative(&base, &missing)).flatten();
+                if let Some(document) = give(&missing, relative.as_deref())? {
+                    let (uri, document) = answer.get_or_init(|| (missing.clone(), document));
+                    index.add(uri, document);
                 }
+                asked.insert(missing);
             }
-            if given.0.len() == before {
-                return Ok((schema, report));
+            if index.documents.len() == documents {
+                break;
             }
         }
+        Importer::new(index, document).read(document)
+    }
+}
+
+/// Fails for a document that is not a JSON Schema.
+fn is_schema(document: &JsonValue) -> Result<(), String> {
+    match document.is_object() || document.is_boolean() {
+        true => Ok(()),
+        false => Err("a JSON Schema must be an object or a boolean".into()),
+    }
+}
+
+/// The documents one load asks for, at most.
+const ASKED: usize = 256;
+
+/// The answers to what a load asks, each a document with its URI, in the place its question
+/// was given: they stay there while the load reads them. As deep as they are, they are dropped
+/// without recursion (0.40 #57).
+struct Given(Vec<OnceCell<(String, JsonValue)>>);
+
+impl Default for Given {
+    fn default() -> Self {
+        Given((0..ASKED).map(|_| OnceCell::new()).collect())
+    }
+}
+
+impl Drop for Given {
+    fn drop(&mut self) {
+        let answers = self.0.drain(..).filter_map(OnceCell::into_inner);
+        answers.for_each(|(_, document)| jlens_core::drop_json(document));
     }
 }
 
@@ -782,49 +794,67 @@ fn address(node: &JsonValue) -> usize {
     std::ptr::from_ref(node) as usize
 }
 
-/// The schemas directly under the schema `map` that the import reads. Keep it in step with
-/// [`Importer::import`]: a `$ref` under a keyword that is missing here is not seen by the
-/// search for recursion.
-fn subschemas<'d>(map: &'d Map<String, JsonValue>, out: &mut Vec<&'d JsonValue>) {
-    if unread_keyword(map).is_some() {
-        return;
-    }
-    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+/// The schemas directly under the schema `map` that the import reads, in the order it reads
+/// them. Keep it in step with [`Importer::import`]: a `$ref` under a keyword that is missing
+/// here is not seen by the search for recursion, nor the document it leads to asked for; one
+/// under a keyword that the import does not read would ask for a document in vain. `map` has no
+/// [`unread_keyword`], with which nothing of it is read, and is at `depth`.
+fn subschemas<'d>(
+    map: &'d Map<String, JsonValue>,
+    depth: Depth,
+    out: &mut Vec<(&'d JsonValue, Depth)>,
+) {
+    let (same, inside) = (depth.same(), depth.inside());
+    for key in ["allOf", "anyOf", "oneOf"] {
         if let Some(JsonValue::Array(branches)) = map.get(key) {
-            out.extend(branches);
+            out.extend(branches.iter().map(|s| (s, same)));
         }
     }
-    for key in [
-        "properties",
-        "patternProperties",
-        "dependentSchemas",
-        "dependencies",
-    ] {
-        if let Some(JsonValue::Object(properties)) = map.get(key) {
-            out.extend(properties.values().filter(|p| p.is_object()));
-        }
-    }
-    let conditional: &[&str] = if map.contains_key("if") {
-        &["then", "else"]
-    } else {
-        &[]
+    let named = |keys: [&'static str; 2]| {
+        let maps = keys.into_iter().filter_map(|key| map.get(key)?.as_object());
+        maps.flat_map(Map::values).filter(|s| s.is_object())
     };
-    let others = [
-        "additionalProperties",
-        "unevaluatedProperties",
-        "additionalItems",
-        "unevaluatedItems",
-    ];
-    for key in others.iter().chain(conditional) {
-        if let Some(schema @ JsonValue::Object(_)) = map.get(*key) {
-            out.push(schema);
-        }
+    let fields = named(["properties", "patternProperties"]);
+    out.extend(fields.map(|s| (s, inside)));
+    let (tuple, rest) = tuple_and_rest(map);
+    let others = other_properties(map).filter(|s| s.is_object());
+    let items = tuple.into_iter().flatten();
+    let items = items.chain(rest.filter(|s| s.is_object()));
+    out.extend(others.into_iter().chain(items).map(|s| (s, inside)));
+    if map.contains_key("if") {
+        let conditions = ["then", "else"].into_iter().filter_map(|key| map.get(key));
+        let conditions = conditions.filter(|s| s.is_object());
+        out.extend(conditions.map(|s| (s, same)));
     }
-    match map.get("items") {
-        Some(items @ JsonValue::Object(_)) => out.push(items),
-        Some(JsonValue::Array(tuple)) => out.extend(tuple),
-        _ => {}
-    }
+    let conditions = named(["dependentSchemas", "dependencies"]);
+    out.extend(conditions.map(|s| (s, same)));
+}
+
+/// What the object schema `map` says of the fields it does not list, in no pattern either.
+/// `unevaluatedProperties` also sees the fields of the branches, which the shape has merged by
+/// the time this is read.
+fn other_properties(map: &Map<String, JsonValue>) -> Option<&JsonValue> {
+    map.get("additionalProperties")
+        .or_else(|| map.get("unevaluatedProperties"))
+}
+
+/// The schemas of the first items in the array schema `map` (`prefixItems`, or `items` as an
+/// array until draft-07), and what it says of the items after them (`items` after `prefixItems`,
+/// `additionalItems`), or of every item without a tuple.
+fn tuple_and_rest(map: &Map<String, JsonValue>) -> (Option<&Vec<JsonValue>>, Option<&JsonValue>) {
+    let (tuple, rest) = match (map.get("prefixItems"), map.get("items")) {
+        (Some(JsonValue::Array(tuple)), rest) => (Some(tuple), rest),
+        (_, Some(JsonValue::Array(tuple))) => (Some(tuple), map.get("additionalItems")),
+        (_, items) => (None, items),
+    };
+    // `unevaluatedItems` is the rest where nothing else is; an item `contains` matches
+    // escapes it.
+    let rest = rest.or_else(|| {
+        (!map.contains_key("contains"))
+            .then(|| map.get("unevaluatedItems"))
+            .flatten()
+    });
+    (tuple, rest)
 }
 
 /// The keyword of the schema `map` that the load does not read and that leaves its place
@@ -1102,6 +1132,57 @@ fn kept_as_definitions(
     pass(budget / written.max(1))
 }
 
+/// How deep a schema is in the document or the definition read, with those copied in the
+/// places of its `$ref`s.
+#[derive(Debug, Clone, Copy, Default)]
+struct Depth {
+    /// The values around its own, each a field or an item of the one before: the levels of the
+    /// shape read, which are those of its schema once written back.
+    values: usize,
+    /// The schemas around it that say something of the value they are in too: a branch, a
+    /// condition, the target of a `$ref`.
+    schemas: usize,
+}
+
+impl Depth {
+    /// The levels of values a document or a definition may nest.
+    const VALUES: usize = 64;
+    /// The schemas of a value, one inside another, that a load reads, all values taken
+    /// together. It bounds the recursion alone, and leaves room for the `anyOf` that each level
+    /// of a shape may be written with ([`export`]).
+    const SCHEMAS: usize = 2 * Depth::VALUES;
+
+    /// The depth of a schema of the same value, inside the one at this depth.
+    fn same(self) -> Depth {
+        Depth {
+            schemas: self.schemas + 1,
+            ..self
+        }
+    }
+
+    /// The depth of the schema of a value inside that of the one at this depth.
+    fn inside(self) -> Depth {
+        Depth {
+            values: self.values + 1,
+            ..self
+        }
+    }
+
+    /// The deeper of two, in each way.
+    fn max(self, other: Depth) -> Depth {
+        Depth {
+            values: self.values.max(other.values),
+            schemas: self.schemas.max(other.schemas),
+        }
+    }
+
+    /// Whether a load reads a schema at this depth, and those under it as deep as `under`.
+    fn fits(self, under: Depth) -> bool {
+        self.values + under.values <= Depth::VALUES
+            && self.schemas + under.schemas <= Depth::SCHEMAS
+    }
+}
+
 /// What a `$ref` leads to.
 #[derive(Clone, Copy)]
 enum Target {
@@ -1112,23 +1193,36 @@ enum Target {
 }
 
 /// The places of the documents that a URI may name, and their `$ref`s.
+#[derive(Default)]
 struct Index<'d> {
+    /// The documents with the URIs they were given with, the one to read first.
+    documents: Vec<(&'d str, &'d JsonValue)>,
     /// From the URI of each document and of each schema with an `$id` to its root, and from
-    /// `uri#anchor` to the schema with that `$anchor`.
-    places: HashMap<String, &'d JsonValue>,
-    /// Each schema with a `$ref`, the base it is resolved against, its text, and whether it
-    /// is a relative path that no `$id` but relative paths stands between it and its document
-    /// (see [`UnresolvedRef::by_path`]).
-    references: Vec<(&'d JsonValue, String, &'d str, bool)>,
+    /// `uri#anchor` to the schema with that `$anchor`, in the order they were added: the first
+    /// of two with the same name counts, so that a place never changes once it is here.
+    places: IndexMap<String, &'d JsonValue>,
+    references: Vec<Reference<'d>>,
     /// The number of JSON values, with the weight of what the shapes keep of them as written
     /// ([`kept_weight`]).
     values: u64,
 }
 
+/// A schema with a `$ref`.
+struct Reference<'d> {
+    schema: &'d JsonValue,
+    /// The `$ref` resolved against its base.
+    uri: String,
+    /// Whether it is a relative path that no `$id` but relative paths stands between it and
+    /// its document (see [`UnresolvedRef::by_path`]).
+    by_path: bool,
+}
+
 impl<'d> Index<'d> {
-    /// Reads `document`, given as the one `uri` names. When it is `first`, the document a load
-    /// reads, its own `$id` is the base [`SchemaLoader::load_asking`] gives paths from.
-    fn add(&mut self, uri: &str, document: &'d JsonValue, first: bool) {
+    /// Reads `document`, given as the one `uri` names. The first added is the document a load
+    /// reads: its own `$id` is the base [`SchemaLoader::load_asking`] gives paths from.
+    fn add(&mut self, uri: &'d str, document: &'d JsonValue) {
+        let first = self.documents.is_empty();
+        self.documents.push((uri, document));
         let base = split_fragment(&resolve("", uri)).0.to_owned();
         self.places.entry(base.clone()).or_insert(document);
         // Iterative, so that a deep document cannot overflow the stack. A value is read as a
@@ -1164,9 +1258,11 @@ impl<'d> Index<'d> {
                         self.places.entry(place).or_insert(node);
                     }
                     if let Some(reference) = text("$ref") {
-                        let by_path = by_path && is_relative_path(reference);
-                        self.references
-                            .push((node, base.to_string(), reference, by_path));
+                        self.references.push(Reference {
+                            schema: node,
+                            uri: resolve(&base, reference),
+                            by_path: by_path && is_relative_path(reference),
+                        });
                     }
                     for (key, value) in map {
                         match key.as_str() {
@@ -1216,6 +1312,99 @@ impl<'d> Index<'d> {
     }
 }
 
+/// The schemas that the import of a document reads, found without reading them, so that the
+/// documents a load misses are known before it: each schema is looked at once, whatever the
+/// number of documents given on the way.
+struct Reached<'d> {
+    /// The schemas looked at, by their addresses.
+    seen: HashSet<usize>,
+    /// Those to look at, whose depths are not asked for.
+    pending: Vec<(&'d JsonValue, Depth)>,
+    /// The `$ref`s that led to nothing, by their places among the index's, each under the name
+    /// that would change that, once the index has it: the URI of the document that is missing,
+    /// or that of the `$anchor` its document does not have, as another document may hold a
+    /// schema with that document's `$id`.
+    waiting: HashMap<String, Vec<usize>>,
+    /// The place of each schema with a `$ref` among those of the index, by its address.
+    references: HashMap<usize, usize>,
+    /// How many of the index's names, and how many of its `$ref`s, were looked at.
+    looked_at: (usize, usize),
+}
+
+impl<'d> Reached<'d> {
+    fn new(document: &'d JsonValue) -> Self {
+        Reached {
+            seen: HashSet::new(),
+            pending: vec![(document, Depth::default())],
+            waiting: HashMap::new(),
+            references: HashMap::new(),
+            looked_at: (0, 0),
+        }
+    }
+
+    /// Goes on from where the last call stopped, with the documents `index` was given since:
+    /// the URIs of the documents missing for the `$ref`s met now, in that order, each with
+    /// whether one of them leads there as a path ([`Reference::by_path`]).
+    fn missing(&mut self, index: &Index<'d>) -> IndexMap<String, bool> {
+        let mut missing = IndexMap::new();
+        let (names, references) = self.looked_at;
+        for (at, reference) in index.references.iter().enumerate().skip(references) {
+            self.references.insert(address(reference.schema), at);
+        }
+        self.looked_at = (index.places.len(), index.references.len());
+        self.look(index, &mut missing);
+        for name in index.places.keys().skip(names) {
+            for at in self.waiting.remove(name).unwrap_or_default() {
+                self.follow(index, at, &mut missing);
+                self.look(index, &mut missing);
+            }
+        }
+        missing
+    }
+
+    /// Looks at the pending schemas, and at those they lead to, in the order the import reads
+    /// them.
+    fn look(&mut self, index: &Index<'d>, missing: &mut IndexMap<String, bool>) {
+        while let Some((schema, depth)) = self.pending.pop() {
+            let Some(map) = schema.as_object() else {
+                continue;
+            };
+            if !self.seen.insert(address(schema)) || unread_keyword(map).is_some() {
+                continue;
+            }
+            let first = self.pending.len();
+            subschemas(map, depth, &mut self.pending);
+            self.pending[first..].reverse();
+            // The target of a `$ref` is read before what is beside it.
+            if map.get("$ref").is_some_and(JsonValue::is_string)
+                && let Some(at) = self.references.get(&address(schema))
+            {
+                self.follow(index, *at, missing);
+            }
+        }
+    }
+
+    /// Follows the `$ref` at `at` among those of `index`.
+    fn follow(&mut self, index: &Index<'d>, at: usize, missing: &mut IndexMap<String, bool>) {
+        let Reference { uri, by_path, .. } = &index.references[at];
+        let name = match index.find(uri) {
+            Ok(target) => return self.pending.push((target, Depth::default())),
+            Err(Some(document)) => {
+                *missing.entry(document.clone()).or_default() |= by_path;
+                document
+            }
+            Err(None) => {
+                let (document, fragment) = split_fragment(uri);
+                match percent_decode(fragment) {
+                    Some(anchor) => format!("{document}#{anchor}"),
+                    None => return,
+                }
+            }
+        };
+        self.waiting.entry(name).or_default().push(at);
+    }
+}
+
 /// The reading of one JSON Schema, and of the documents its `$ref`s lead to.
 struct Importer<'d> {
     /// The documents with the URIs they were given with, the one to read first.
@@ -1251,6 +1440,8 @@ struct Importer<'d> {
     pending: Vec<(String, &'d JsonValue)>,
     /// The number of values each target reads.
     sizes: Vec<u64>,
+    /// How deep the schemas under each target are, without those of the targets it copies.
+    levels: Vec<Depth>,
     /// The values left to read in copies of definitions beside the keywords of their `$ref`
     /// ([`BESIDE`]), within the load's budget.
     copies: u64,
@@ -1272,35 +1463,22 @@ struct Importer<'d> {
 }
 
 impl<'d> Importer<'d> {
-    fn new(uri: &'d str, document: &'d JsonValue, others: &'d [(String, &'d JsonValue)]) -> Self {
-        let mut documents = vec![(uri, document)];
-        documents.extend(
-            others
-                .iter()
-                .map(|(uri, document)| (uri.as_str(), *document)),
-        );
-        let mut index = Index {
-            places: HashMap::new(),
-            references: Vec::new(),
-            values: 0,
-        };
-        for (i, (uri, document)) in documents.iter().enumerate() {
-            index.add(uri, document, i == 0);
-        }
+    /// The import of `document`, the first of `index`.
+    fn new(mut index: Index<'d>, document: &'d JsonValue) -> Self {
         let mut targets: IndexMap<usize, &'d JsonValue> = IndexMap::new();
         let mut missing = IndexMap::new();
         let mut references = HashMap::with_capacity(index.references.len());
         let mut by_path = HashSet::new();
-        for (node, base, reference, path) in &index.references {
-            if *path {
-                by_path.insert(address(node));
+        for reference in std::mem::take(&mut index.references) {
+            let schema = address(reference.schema);
+            if reference.by_path {
+                by_path.insert(schema);
             }
-            let uri = resolve(base, reference);
-            let target = match index.find(&uri) {
+            let target = match index.find(&reference.uri) {
                 Ok(target) => Target::Found(targets.insert_full(address(target), target).0),
-                Err(document) => Target::Missing(missing.insert_full(uri, document).0),
+                Err(document) => Target::Missing(missing.insert_full(reference.uri, document).0),
             };
-            references.insert(address(node), target);
+            references.insert(schema, target);
         }
         let root = targets.get_index_of(&address(document));
         let target_at: HashMap<usize, usize> = (targets.keys().enumerate())
@@ -1314,26 +1492,35 @@ impl<'d> Importer<'d> {
         // document is its last node, unless it is a target itself.
         let mut edges = Vec::with_capacity(targets.len() + 1);
         let mut own = Vec::with_capacity(targets.len() + 1);
+        let mut levels = Vec::with_capacity(targets.len() + 1);
         let top = root.is_none().then_some(document);
         for node in targets.iter().copied().chain(top) {
             let mut under = Vec::new();
             let mut values = 0_u64;
-            let mut pending = vec![node];
-            while let Some(node) = pending.pop() {
+            let mut deepest = Depth::default();
+            let mut pending = vec![(node, deepest)];
+            while let Some((node, depth)) = pending.pop() {
                 values += 1;
                 let JsonValue::Object(map) = node else {
                     continue;
                 };
                 values = values.saturating_add(kept_weight(map));
+                if !map.is_empty() {
+                    deepest = deepest.max(depth);
+                }
+                if unread_keyword(map).is_some() {
+                    continue;
+                }
                 if let Some(Target::Found(target)) = references.get(&address(node))
                     && only_refers(node)
                 {
                     under.push(*target);
                 }
-                subschemas(map, &mut pending);
+                subschemas(map, depth, &mut pending);
             }
             edges.push(under);
             own.push(values);
+            levels.push(deepest);
         }
         let budget = LEAST_BUDGET.max(index.values.saturating_mul(BUDGET_FACTOR));
         let (mut kept, mut sizes, total) =
@@ -1341,7 +1528,7 @@ impl<'d> Importer<'d> {
         kept.truncate(targets.len());
         sizes.truncate(targets.len());
         Importer {
-            documents,
+            documents: index.documents,
             references,
             names: vec![None; targets.len()],
             targets,
@@ -1355,6 +1542,7 @@ impl<'d> Importer<'d> {
             definitions: Definitions::new(),
             pending: Vec::new(),
             sizes,
+            levels,
             copies: budget.saturating_sub(total),
             copying: Vec::new(),
             beside: HashMap::new(),
@@ -1363,6 +1551,31 @@ impl<'d> Importer<'d> {
             shape_copies: Copies::new(budget),
             simplified: IndexSet::new(),
         }
+    }
+
+    /// Reads `document`, the first of the index, and the definitions found on the way.
+    fn read(mut self, document: &'d JsonValue) -> Result<(Schema, LoadReport), String> {
+        let root = match self.root {
+            Some(root) if self.kept[root] => Shape::referring(self.define(root, ROOT)),
+            _ => self.import(document, Depth::default())?,
+        };
+        // The definitions found on the way, and those their own shapes refer to.
+        while let Some((name, target)) = self.pending.pop() {
+            let shape = self.import(target, Depth::default())?;
+            self.definitions.insert(name, shape);
+        }
+        drop_unreferenced(&root, &mut self.definitions);
+        let samples = document
+            .get("x-jlens-samples")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let report = self.report();
+        let schema = Schema {
+            root,
+            samples,
+            definitions: self.definitions,
+        };
+        Ok((schema, report))
     }
 
     /// The name of the definition that target `target` is, which is read later. `reference`
@@ -1400,12 +1613,13 @@ impl<'d> Importer<'d> {
     /// requires without listing them, as [`Importer::import_part`] gives them. A definition is
     /// copied where `node` has keywords `beside` the `$ref` ([`BESIDE`]), which hold for it
     /// too, while the load's budget allows. They hold beside the `$ref` of the copy too, a
-    /// target that only refers to another.
+    /// target that only refers to another. A copy that would nest deeper than a load reads is
+    /// a reference to a definition, whose own levels start at none.
     fn follow(
         &mut self,
         node: &'d JsonValue,
         reference: &'d str,
-        depth: usize,
+        depth: Depth,
         beside: bool,
     ) -> Result<(Shape, Vec<String>), String> {
         let name = match self.references.get(&address(node)).copied() {
@@ -1413,19 +1627,21 @@ impl<'d> Importer<'d> {
             // `import_part`); past the budget, the target is a definition.
             Some(Target::Found(target)) if beside => {
                 let size = self.sizes[target];
-                if size <= self.copies {
+                if size <= self.copies && self.fits(target, depth) {
                     self.copies -= size;
                     self.copying.push(address(node));
                     self.inherit = Some(address(self.targets[target]));
-                    let copy = self.import_part(self.targets[target], depth + 1);
+                    let copy = self.import_part(self.targets[target], depth.same());
                     self.copying.pop();
                     return copy;
                 }
                 self.define(target, reference)
             }
-            Some(Target::Found(target)) if self.kept[target] => self.define(target, reference),
+            Some(Target::Found(target)) if self.kept[target] || !self.fits(target, depth) => {
+                self.define(target, reference)
+            }
             Some(Target::Found(target)) => {
-                return self.import_part(self.targets[target], depth + 1);
+                return self.import_part(self.targets[target], depth.same());
             }
             // A name that the schema does not define: the place is unknown.
             Some(Target::Missing(missing)) => {
@@ -1444,6 +1660,13 @@ impl<'d> Importer<'d> {
             }
         };
         Ok((Shape::referring(name), Vec::new()))
+    }
+
+    /// Whether a load reads a copy of `target` in the place of a `$ref` at `depth`. The targets
+    /// it copies in turn are each asked about in their own places, so that a schema written
+    /// back, where the copies are written whole, reads as itself.
+    fn fits(&self, target: usize, depth: Depth) -> bool {
+        depth.same().fits(self.levels[target])
     }
 
     /// Whether the copy of the target of schema `node`'s `$ref` would be cut short at once, as
@@ -1547,7 +1770,7 @@ impl<'d> Importer<'d> {
 
     /// The shape of schema `node` in a place of its own: a field, the items of an array, a
     /// definition, the document.
-    fn import(&mut self, node: &'d JsonValue, depth: usize) -> Result<Shape, String> {
+    fn import(&mut self, node: &'d JsonValue, depth: Depth) -> Result<Shape, String> {
         let outer = std::mem::take(&mut self.shape_copies.cut);
         let (mut shape, unlisted) = self.import_part(node, depth)?;
         place_required(&mut shape, unlisted, &mut self.shape_copies);
@@ -1570,7 +1793,7 @@ impl<'d> Importer<'d> {
     fn import_part(
         &mut self,
         node: &'d JsonValue,
-        depth: usize,
+        depth: Depth,
     ) -> Result<(Shape, Vec<String>), String> {
         // Besides the depth, the stack bounds the recursion: grown natively, checked in Wasm.
         if jlens_core::stack::exhausted() {
@@ -1585,17 +1808,19 @@ impl<'d> Importer<'d> {
     fn import_part_inner(
         &mut self,
         node: &'d JsonValue,
-        depth: usize,
+        depth: Depth,
     ) -> Result<(Shape, Vec<String>), String> {
         // Whether the schema is copied beside the keywords of another, which hold for it too.
         let inherited = self.inherit.take() == Some(address(node));
-        if depth > 64 {
+        let map = match node {
+            JsonValue::Object(map) if !map.is_empty() => map,
+            // `true`, `false` or `{}`: nothing known. No level is counted for one, as a field
+            // that is only required is written so, under the deepest that were read.
+            _ => return Ok((Shape::default(), Vec::new())),
+        };
+        if !depth.fits(Depth::default()) {
             return Err("the schema is nested too deep".into());
         }
-        let JsonValue::Object(map) = node else {
-            // `true` / `false`: nothing known
-            return Ok((Shape::default(), Vec::new()));
-        };
         // A schema with a keyword the load does not read says nothing of its place, as the
         // rest of it could forbid what the keyword allows.
         if let Some(keyword) = unread_keyword(map) {
@@ -1641,7 +1866,7 @@ impl<'d> Importer<'d> {
         // one branch or another.
         if let Some(JsonValue::Array(branches)) = map.get("allOf") {
             for branch in branches {
-                let (b, names) = self.import_part(branch, depth + 1)?;
+                let (b, names) = self.import_part(branch, depth.same())?;
                 merge_all(&mut shape, b, &mut self.shape_copies);
                 required.extend(names);
             }
@@ -1653,7 +1878,7 @@ impl<'d> Importer<'d> {
                 let mut every: Option<Vec<String>> = None;
                 // A branch `false` holds for no value.
                 for branch in branches.iter().filter(|b| **b != JsonValue::Bool(false)) {
-                    let (b, mut names) = self.import_part(branch, depth + 1)?;
+                    let (b, mut names) = self.import_part(branch, depth.same())?;
                     let listed = b.fields.iter().filter(|(_, f)| f.required);
                     names.extend(listed.map(|(name, _)| name.clone()));
                     every = Some(match every {
@@ -1687,7 +1912,7 @@ impl<'d> Importer<'d> {
             .unwrap_or_default();
         if let Some(JsonValue::Object(props)) = map.get("properties") {
             for (name, p) in props {
-                let mut field_shape = self.import(p, depth + 1)?;
+                let mut field_shape = self.import(p, depth.inside())?;
                 let is_required = own.contains(&name.as_str());
                 let presence = p
                     .get("x-jlens-presence")
@@ -1719,21 +1944,17 @@ impl<'d> Importer<'d> {
         // No pattern says nothing of the other fields: the object stays as open as it was.
         let patterns = (map.get("patternProperties").and_then(JsonValue::as_object))
             .filter(|patterns| !patterns.is_empty());
-        // `unevaluatedProperties` also sees the fields of the branches, which the shape has
-        // merged by now.
-        let additional = map
-            .get("additionalProperties")
-            .or_else(|| map.get("unevaluatedProperties"));
+        let additional = other_properties(map);
         if patterns.is_some() || additional.is_some() {
             let mut other = OtherFields::default();
             for (pattern, p) in patterns.into_iter().flatten() {
                 other
                     .patterns
-                    .push((pattern.clone(), self.import(p, depth + 1)?));
+                    .push((pattern.clone(), self.import(p, depth.inside())?));
             }
             other.rest = match additional {
                 Some(JsonValue::Bool(false)) => None,
-                Some(rest) => Some(Box::new(self.import(rest, depth + 1)?)),
+                Some(rest) => Some(Box::new(self.import(rest, depth.inside())?)),
                 // A schema of patterns alone says nothing of the other fields.
                 None => (!other.patterns.is_empty()).then(Box::default),
             };
@@ -1756,7 +1977,7 @@ impl<'d> Importer<'d> {
         if map.contains_key("if") {
             for key in ["then", "else"] {
                 if let Some(condition) = map.get(key) {
-                    conditions.push(self.import(condition, depth + 1)?);
+                    conditions.push(self.import(condition, depth.same())?);
                 }
             }
         }
@@ -1765,7 +1986,7 @@ impl<'d> Importer<'d> {
         for key in ["dependentSchemas", "dependencies"] {
             if let Some(JsonValue::Object(schemas)) = map.get(key) {
                 for condition in schemas.values().filter(|s| !s.is_array()) {
-                    conditions.push(self.import(condition, depth + 1)?);
+                    conditions.push(self.import(condition, depth.same())?);
                 }
             }
         }
@@ -1887,25 +2108,14 @@ impl<'d> Importer<'d> {
         &mut self,
         map: &'d Map<String, JsonValue>,
         shape: &mut Shape,
-        depth: usize,
+        depth: Depth,
     ) -> Result<bool, String> {
-        let (tuple, rest) = match (map.get("prefixItems"), map.get("items")) {
-            (Some(JsonValue::Array(tuple)), rest) => (Some(tuple), rest),
-            (_, Some(JsonValue::Array(tuple))) => (Some(tuple), map.get("additionalItems")),
-            (_, items) => (None, items),
-        };
-        // `unevaluatedItems` is the rest where nothing else is; an item `contains` matches
-        // escapes it.
-        let rest = rest.or_else(|| {
-            (!map.contains_key("contains"))
-                .then(|| map.get("unevaluatedItems"))
-                .flatten()
-        });
+        let (tuple, rest) = tuple_and_rest(map);
         let Some(tuple) = tuple else {
             if let Some(items @ JsonValue::Object(_)) = map.get("items") {
                 // What a `$ref` or a branch says of the items holds too, and these items hold
                 // at the positions it gives.
-                let mut own = self.import(items, depth + 1)?;
+                let mut own = self.import(items, depth.inside())?;
                 for position in &mut shape.prefix_items {
                     let copy = self.shape_copies.copy(&own);
                     merge_all(position, copy, &mut self.shape_copies);
@@ -1919,7 +2129,7 @@ impl<'d> Importer<'d> {
                 // `unevaluatedItems` alone: the items after the positions of the branches, or
                 // else every item. Where a branch gives the items, those of another that may be
                 // anything are left to it: an item has the shape of one or the other.
-                let rest = self.import(rest, depth + 1)?;
+                let rest = self.import(rest, depth.inside())?;
                 let items = match shape.items.take() {
                     Some(items) => either(vec![*items, rest], &mut self.shape_copies),
                     None => tuple_items(&shape.prefix_items, Some(rest), &mut self.shape_copies),
@@ -1947,7 +2157,7 @@ impl<'d> Importer<'d> {
         };
         let mut positions = Vec::with_capacity(tuple.len());
         for item in tuple {
-            positions.push(self.import(item, depth + 1)?);
+            positions.push(self.import(item, depth.inside())?);
         }
         let closed = map
             .get("maxItems")
@@ -1961,7 +2171,7 @@ impl<'d> Importer<'d> {
             && !map.contains_key("unevaluatedItems")
             && shape.items.is_none();
         let rest = match rest {
-            Some(rest @ JsonValue::Object(_)) => Some(Some(self.import(rest, depth + 1)?)),
+            Some(rest @ JsonValue::Object(_)) => Some(Some(self.import(rest, depth.inside())?)),
             Some(JsonValue::Bool(false)) => {
                 // No item follows the tuple.
                 let length = tuple.len() as u64;
@@ -2738,6 +2948,8 @@ impl Shape {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -3093,5 +3305,195 @@ mod tests {
         // An inferred object never seen with a field has none known.
         let schema = Schema::infer(&[json!({"meta": {}})]);
         assert_eq!(schema.shape_at("meta.any").unwrap().types, []);
+    }
+
+    /// What [`SchemaLoader::load_asking`] was until 0.40 #61: the whole load again after each
+    /// round of questions, whose report names the documents to ask for. Those of one round are
+    /// asked for in the order of `questions`: of two documents that claim one URI, the first
+    /// given counts.
+    fn loading_again(
+        uri: &str,
+        document: &JsonValue,
+        questions: &[(String, Option<String>)],
+        mut give: impl FnMut(&str, Option<&str>) -> Option<JsonValue>,
+    ) -> Result<(Schema, LoadReport), String> {
+        let base = match document.get("$id").and_then(JsonValue::as_str) {
+            Some(id) => resolve(uri, split_fragment(id).0),
+            None => uri.to_owned(),
+        };
+        let mut given: Vec<(String, JsonValue)> = Vec::new();
+        let mut asked: Vec<String> = Vec::new();
+        loop {
+            let (schema, report) = (given.iter())
+                .fold(SchemaLoader::new(), |loader, (uri, document)| {
+                    loader.document(uri, document)
+                })
+                .load_at(uri, document)?;
+            let before = given.len();
+            let mut documents = report.documents();
+            documents.sort_by_key(|uri| questions.iter().position(|(asked, _)| asked == uri));
+            for missing in documents {
+                if asked.len() == ASKED || asked.iter().any(|uri| uri == missing) {
+                    continue;
+                }
+                asked.push(missing.to_owned());
+                let beside = !is_file(missing)
+                    || (report.unresolved.iter())
+                        .any(|u| u.document.as_deref() == Some(missing) && u.by_path);
+                let relative = beside.then(|| relative(&base, missing)).flatten();
+                if let Some(document) = give(missing, relative.as_deref()) {
+                    given.push((missing.to_owned(), document));
+                }
+            }
+            if given.len() == before {
+                return Ok((schema, report));
+            }
+        }
+    }
+
+    /// The documents of [`asking_is_loading_again`], by the names their `$ref`s give them.
+    const NAMES: [&str; 6] = [
+        "main.json",
+        "a.json",
+        "sub/b.json",
+        "c.json",
+        "/etc/d.json",
+        "e.json",
+    ];
+
+    /// A schema with `$ref`s to those documents, under every keyword that holds schemas, read
+    /// or not, and names of its own (`$id`, `$anchor`), those of the documents among them.
+    fn schemas() -> impl Strategy<Value = JsonValue> {
+        let id = prop::sample::select(vec![
+            "c.json",
+            "e.json",
+            "sub/x.json",
+            "/etc/d.json",
+            "file:///etc/anchor.json",
+            "https://example.com/z.json",
+            "#t",
+        ]);
+        let target = prop::sample::select(vec![
+            "#",
+            "#t",
+            "#/$defs/k",
+            "a.json",
+            "a.json#t",
+            "a.json#/$defs/k",
+            "sub/b.json",
+            "sub/b.json#t",
+            "b.json",
+            "../a.json",
+            "c.json",
+            "c.json#t",
+            "c.json#/$defs/k",
+            "/etc/d.json",
+            "../../etc/d.json",
+            "e.json#%74",
+            "e.json#/$defs/none",
+            "z.json",
+            "anchor.json",
+            "file:///work/s/a.json",
+            "gone.json",
+        ]);
+        let leaf = prop_oneof![
+            6 => target.prop_map(|target| json!({"$ref": target})),
+            1 => Just(json!({"type": "string"})),
+            1 => Just(json!({"$anchor": "t", "type": "number"})),
+            1 => Just(json!(false)),
+        ];
+        leaf.prop_recursive(3, 12, 3, move |inner| {
+            let keys = prop::sample::select(vec![
+                "properties",
+                "patternProperties",
+                "dependentSchemas",
+                "dependencies",
+                "$defs",
+                "additionalProperties",
+                "unevaluatedProperties",
+                "additionalItems",
+                "unevaluatedItems",
+                "contains",
+                "if",
+                "then",
+                "else",
+                "items",
+                "not",
+                "examples",
+                "allOf",
+                "anyOf",
+                "oneOf",
+                "prefixItems",
+                "items[]",
+                "type",
+                "$dynamicRef",
+            ]);
+            let member = (keys, prop::collection::vec(inner.clone(), 1..3));
+            let members = prop::collection::vec(member, 1..5);
+            (members, prop::option::weighted(0.3, id.clone()), inner).prop_map(
+                |(members, id, first)| {
+                    let mut map = Map::new();
+                    if let JsonValue::Object(first) = first {
+                        map.extend(first);
+                    }
+                    for (key, schemas) in members {
+                        let value = match key {
+                            "properties" | "patternProperties" | "dependentSchemas"
+                            | "dependencies" | "$defs" => ["k", "l"]
+                                .into_iter()
+                                .map(str::to_owned)
+                                .zip(schemas)
+                                .collect::<Map<_, _>>()
+                                .into(),
+                            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items[]"
+                            | "examples" => schemas.into(),
+                            // Not read, rarely: the schema then says nothing of its place.
+                            "type" if schemas.len() == 2 => json!("text"),
+                            "type" => json!("object"),
+                            "$dynamicRef" if schemas.len() == 2 => json!("#t"),
+                            "$dynamicRef" => continue,
+                            _ => schemas.into_iter().next().unwrap_or_default(),
+                        };
+                        map.insert(key.trim_end_matches("[]").into(), value);
+                    }
+                    if let Some(id) = id {
+                        map.insert("$id".into(), id.into());
+                    }
+                    map.into()
+                },
+            )
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// A load that finds its documents before it reads any asks for those it asked for when
+        /// it read the schema again after each answer, with the same paths, and gives the same
+        /// schema and report (0.40 #61).
+        #[test]
+        fn asking_is_loading_again(
+            documents in prop::collection::vec(schemas(), NAMES.len()),
+            given in prop::collection::vec(prop::bool::weighted(0.8), NAMES.len()),
+        ) {
+            let base = "file:///work/s/main.json";
+            let uris: Vec<String> = NAMES.iter().map(|name| resolve(base, name)).collect();
+            let answer = |uri: &str| {
+                let at = uris.iter().position(|u| u == uri).filter(|at| given[*at]);
+                at.map(|at| documents[at].clone())
+            };
+            let mut asked = Vec::new();
+            let loaded = SchemaLoader::new().load_asking(base, &documents[0], |uri, relative| {
+                asked.push((uri.to_owned(), relative.map(str::to_owned)));
+                Ok(answer(uri))
+            });
+            let mut again = Vec::new();
+            let expected = loading_again(base, &documents[0], &asked, |uri, relative| {
+                again.push((uri.to_owned(), relative.map(str::to_owned)));
+                answer(uri)
+            });
+            prop_assert_eq!(&asked, &again);
+            prop_assert_eq!(loaded, expected);
+        }
     }
 }

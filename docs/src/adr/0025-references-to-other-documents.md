@@ -121,12 +121,20 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
   resolved against a subschema's `$id` written as an absolute path is refused as the absolute
   `$ref` it amounts to; the schema's own `$id` stays the base of the paths. `jlens.json` itself
   passes the untrusted check, and a path is checked by its names before the file system is
-  asked about it.) A variable's schema, written in
+  asked about it. 0.40 #61: there, the server resolves the links itself, one name at a time, and
+  looks at none outside the folder, where `canonicalize` followed them all first. A link that
+  leads out is not followed, whether a file is at its end or not: a `$ref` through one leaves its
+  place unknown, where it failed the whole schema when the file was there, and `jlens.json` or a
+  `schema` through one is an error in both cases.) A variable's schema, written in
   `jlens.json`, refers to files from that folder. `SchemaLoader::load_asking`, in
   `jlens-schema`, is the loop behind it: load, ask a function for the documents the report
   names, load again with those it gave, until none is new; each URI is asked for once and no
-  more than 256, so that links between folders cannot make it endless. A chain of documents
-  more than 64 deep still fails as a schema nested too deep.
+  more than 256, so that links between folders cannot make it endless. (0.40 #61: it no longer
+  loads again. It looks at the schemas a load would read, without reading them, asks for the
+  documents their `$ref`s miss, and goes on from those `$ref`s with each answer; the schema is
+  read once, at the end. The same documents are asked for, and a load that asked for 120 of
+  them beside a schema of 2.3 MB took 21 s, and takes 0.3 s. A chain of documents more than 64
+  deep, which failed as nested too deep, loads: ADR 0024.)
 - **What is not followed is a warning, not a failure**: a line on standard error for each
   document not found, with the number of `$ref`s to it, and one for each `$ref` to a place
   its document does not have; a message in the language server, once for each service it

@@ -1731,3 +1731,30 @@ kept, where each node made its own.
 median of 60 evaluations, four runs alternated): 187 to 188 ns a call before, 183 to 189 after. One
 of the outer evaluation, called from a host function of an evaluation nested in it: 190 to 191 ns
 before, 223 to 246 after, as it runs with the outer evaluation's host, bound for the call.
+
+## #61: a schema in several documents
+
+On the Ryzen, `jlens check` with a schema of 2.3 MB (16,000 fields, each an object of two) whose
+field `first` leads to a chain of small documents; the whole process, three runs alternated, one
+for the last base; memory at its peak.
+
+| Documents | Before | After |
+|---|---:|---:|
+| 1 | 226 to 257 ms, 116 MiB | 184 to 206 ms, 113 MiB |
+| A chain of 30 | 2.7 s | 187 to 220 ms |
+| A chain of 120, each referred to twice | 21.1 s, 618 MiB | 319 to 336 ms, 188 MiB |
+
+The base read the schema and every document found again after each answer. The same questions are
+now answered by a walk over the schemas a load reads, which looks at each once, and one read at
+the end.
+
+**The same schemas.** A property compares the load with the old loop, kept in the tests: the same
+questions but for their order within a round, the same schema and report, or the same error
+(100,000 cases). The library and the base's, linked in one program, over 52,000 random schemas of
+recursive and chained definitions: none that the base loads is refused, those of the keywords a
+load reads give the same schema, and each that is loaded is written back as one that loads, where
+15 of the base's were not.
+
+**Nothing looked at outside.** `jlens lsp --untrusted` on Linux under `gdb`, which stopped at each
+system call that takes a path, on a workspace with an absolute link and a relative one out of it: it
+read the links themselves and nothing past them.

@@ -78,8 +78,9 @@ device or a pipe. Workspace folders added or removed while the editor runs bring
 
 For a workspace the editor does not trust, `jlens lsp --untrusted` reads `jlens.json` and
 schemas only from files inside the workspace folder whose configuration names them: a
-`jlens.json`, a `schema` or a `$ref` that leads out of it through `..`, or through a symbolic
-link, is reported and not read, a path through `..` before anything outside is looked at. The VS Code
+`jlens.json`, a `schema` or a `$ref` that leads out of it, through `..` or a symbolic link (on
+Windows, a junction too), is reported and not read, and nothing outside is looked at, not even
+whether a file is there. A `$ref` that leads out leaves only its own place unknown. The VS Code
 extension passes it until the workspace is trusted.
 
 The client can also pass the same object as `initializationOptions`, relative to the first
