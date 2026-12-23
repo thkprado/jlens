@@ -3,7 +3,7 @@
 
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { runInThisContext } from "node:vm";
+import { runInNewContext, runInThisContext } from "node:vm";
 
 import init, * as jlens from "../pkg/jlens.js";
 import { cases } from "./suite.mjs";
@@ -18,11 +18,12 @@ runInThisContext(await load("../pkg/jlens.global.js"), { filename: "jlens.global
 const global = globalThis.jlens;
 await global.init();
 
+const env = { virtualTime: false, load, realm: (source) => runInNewContext(source) };
 for (const [name, run] of cases) {
-  test(name, () => run(jlens, { virtualTime: false, load }));
+  test(name, () => run(jlens, env));
 }
 for (const [name, run] of cases) {
-  test(`global: ${name}`, () => run(global, { virtualTime: false, load }));
+  test(`global: ${name}`, () => run(global, env));
 }
 
 test("global: the exports of the module, with init for its default", () => {

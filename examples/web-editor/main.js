@@ -30,7 +30,10 @@ $("status").textContent = `jlens ${version()} (WebAssembly)`;
 async function fromAddress() {
   try {
     const shared = await decodeShare(location.hash);
-    if (shared) return { id: "", ...shared };
+    if (shared) {
+      inputTexts(shared); // throws for a value nested deeper than the page can write
+      return { id: "", ...shared };
+    }
   } catch (err) {
     $("share-status").textContent = `This shared address is damaged: ${err.message}`;
   }
@@ -46,24 +49,36 @@ let schema = null;
 
 /**
  * Rebuilds the language service from the input document, the bindings and the schema overrides.
- * Overrides that `inferSchema` rejects are shown as the panel's error, and left out.
+ * What `inferSchema` rejects (malformed overrides, a value nested more than 1,000 levels) is shown
+ * as the panel's error and left out, so that the editor goes on with the rest.
  */
 function updateService() {
+  const errors = [];
+  /** The schema of `value`; `null`, which declares that nothing is known of it, when it has none. */
+  const schemaOf = (value, what) => {
+    try {
+      return inferSchema([value]);
+    } catch (err) {
+      errors.push(`${what}: ${err.message}`);
+      return null;
+    }
+  };
+  let missing = [];
   try {
     schema = inferSchema([input], overrides);
-    $("input-error").textContent = "";
-    showMissingPaths(missingOverridePaths([input], overrides));
+    missing = missingOverridePaths([input], overrides);
   } catch (err) {
-    showMissingPaths([]);
-    $("input-error").textContent = err.message; // "invalid overrides: ..."
-    schema = inferSchema([input]);
+    schema = schemaOf(input, "Input document");
+    if (schema) errors.push(err.message); // "invalid overrides: ..."
   }
   const variables = Object.fromEntries(
-    Object.entries(bindings).map(([name, value]) => [name, inferSchema([value])]),
+    Object.entries(bindings).map(([name, value]) => [name, schemaOf(value, `Binding ${name}`)]),
   );
   service.free();
   service = new LanguageService({ schema, variables, functions: hostDeclarations });
-  $("schema").textContent = JSON.stringify(schema, null, 2);
+  showMissingPaths(missing);
+  $("input-error").textContent = errors.join("; ");
+  $("schema").textContent = schema ? JSON.stringify(schema, null, 2) : "";
 }
 
 /**
@@ -139,14 +154,20 @@ function evaluate() {
     };
     worker = current;
   }
-  busy = true;
-  worker.postMessage({
-    id: ++latest,
-    source: editor.state.doc.toString(),
-    input,
-    bindings,
-    level: $("level").value,
-  });
+  try {
+    const request = {
+      id: ++latest,
+      source: editor.state.doc.toString(),
+      input,
+      bindings,
+      level: $("level").value,
+    };
+    worker.postMessage(JSON.stringify(request));
+    busy = true;
+  } catch (err) {
+    // `JSON.stringify` does not write a value nested thousands of levels.
+    show({ error: { message: `The input document or a binding cannot be evaluated: ${err.message}` } });
+  }
 }
 
 let timer;
@@ -247,11 +268,16 @@ function readInputs() {
   schedule();
 }
 
+/** The texts of the input document, the bindings and the schema overrides, by text area. */
+function inputTexts({ input, bindings, overrides }) {
+  const text = (value) => JSON.stringify(value, null, 2);
+  return { input: text(input), bindings: text(bindings), overrides: text(overrides) };
+}
+
 /** Shows the input document, the bindings and the schema overrides in their text areas. */
 function showInputs() {
-  $("input").value = JSON.stringify(input, null, 2);
-  $("bindings").value = JSON.stringify(bindings, null, 2);
-  $("overrides").value = JSON.stringify(overrides, null, 2);
+  const texts = inputTexts({ input, bindings, overrides });
+  for (const [id, text] of Object.entries(texts)) $(id).value = text;
 }
 
 /** Replaces the expression, the input, the bindings and the overrides with an example's. */

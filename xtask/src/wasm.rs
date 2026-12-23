@@ -285,8 +285,9 @@ fn gzip_len(bytes: &[u8]) -> Result<u64> {
 /// Builds the package, then runs the JavaScript test suite in Node.js and in a headless
 /// browser (Chrome, Chromium or Edge; set `JLENS_BROWSER` to choose the executable). With
 /// `example`, also tests the shared addresses of `examples/web-editor` in Node.js, and checks
-/// that the editor loads, evaluates its sample and restores a shared address with its schema
-/// overrides (warning about a path the input lacks), both from the repository and as `cargo xtask site` assembles it (this loads
+/// that the editor loads, evaluates its sample, restores a shared address with its schema
+/// overrides (warning about a path the input lacks), and goes on with an input it cannot infer a
+/// schema from, both from the repository and as `cargo xtask site` assembles it (this loads
 /// CodeMirror from esm.sh, so it needs network access).
 pub fn test(require_browser: bool, example: bool) -> Result<()> {
     build(false)?;
@@ -374,17 +375,22 @@ pub fn test(require_browser: bool, example: bool) -> Result<()> {
 /// A page that loads the web editor named by `?editor=` in a frame and copies its result once
 /// the editor is ready, then loads it again from a shared address (`#s=`) and copies that result
 /// and schema too; that expression calls the editor's host function `$try`, and the address
-/// carries schema overrides. The editor evaluates in a Web Worker, and the headless browser's
-/// virtual time does not wait for a worker: it would dump the page before the worker has loaded
-/// the package. Each fetch pauses virtual time, so the page fetches until the editor is ready.
+/// carries schema overrides. Two more addresses hold an input nested more levels than a schema
+/// describes, and one nested more than jlens reads, which stopped the page (0.40 #62). The editor
+/// evaluates in a Web Worker, and the headless browser's virtual time does not wait for a worker:
+/// it would dump the page before the worker has loaded the package. Each fetch pauses virtual time, so the page fetches until the editor is ready.
 const EDITOR_CHECK: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <iframe id="editor"></iframe>
 <iframe id="shared"></iframe>
+<iframe id="deep"></iframe>
+<iframe id="deeper"></iframe>
 <pre id="result"></pre>
 <pre id="shared-result"></pre>
 <pre id="shared-schema"></pre>
 <pre id="shared-warnings"></pre>
+<pre id="deep-result"></pre>
+<pre id="deeper-result"></pre>
 <script type="module">
   const editor = new URLSearchParams(location.search).get("editor");
   async function pageOf(frame, src) {
@@ -410,6 +416,12 @@ const EDITOR_CHECK: &str = r#"<!doctype html>
   $("shared-result").textContent = text(shared, "result");
   $("shared-schema").textContent = text(shared, "schema");
   $("shared-warnings").textContent = text(shared, "overrides-warnings");
+  const nested = (levels) => JSON.parse('{"a":'.repeat(levels) + '"jlens"' + "}".repeat(levels));
+  for (const [id, levels] of [["deep", 100], ["deeper", 1001]]) {
+    const state = { expression: "$x & '!'", input: nested(levels), bindings: { x: id, y: nested(levels) } };
+    const page = await pageOf($(id), editor + (await encodeShare(state)));
+    $(`${id}-result`).textContent = `${id}: ${text(page, "result")} [${text(page, "input-error")}]`;
+  }
   document.body.dataset.ready = "true";
 </script>
 "#;
@@ -425,6 +437,12 @@ fn check_editor(browser: &Path, url: &str) -> Result<()> {
         "did not apply the schema overrides of a shared address"
     } else if !dom.contains("did you mean name?") {
         "did not warn about an override path the input lacks"
+    } else if !dom.contains("deep: \"deep!\" []") {
+        "did not go on with an input nested more levels than a schema describes"
+    } else if !dom.contains("[Input document: samples is not valid JSON: a value is nested")
+        || !dom.contains("Binding y: samples is not")
+    {
+        "did not show the error of an input nested deeper than jlens reads, or stopped there"
     } else {
         return Ok(());
     };

@@ -64,7 +64,7 @@ pub use document::{Charge, Document, DocumentOptions, MemoryBudget, ParseError};
 pub use error::{Diagnostic, Error, Result, Severity};
 pub use functions::{Category, FunctionInfo, catalog as function_catalog};
 pub use host::{Callable, HostCall, HostFunction};
-pub use json::{clone_json, deserialize_json, drop_json, format_json};
+pub use json::{FromObject, clone_json, deserialize_json, drop_json, format_json};
 pub use offsets::Offsets;
 
 use std::sync::atomic::{AtomicBool, Ordering};

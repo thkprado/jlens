@@ -23,7 +23,9 @@ use serde::Serialize;
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::kept::{keep, keyword_copies, value_copies};
-use crate::shape::{Definitions, Field, JsonType, OtherFields, Schema, Shape, same_value};
+use crate::shape::{
+    Definitions, Field, JsonType, MAX_LEVELS, OtherFields, Schema, Shape, same_value,
+};
 use crate::uri::{is_file, is_relative_path, percent_decode, relative, resolve, split_fragment};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -41,10 +43,10 @@ const READ_EXTENSIONS: [&str; 6] = [
 impl Schema {
     /// Converts to a JSON Schema document.
     ///
-    /// The document nests two levels for each step of a path (`properties` and the field), up
-    /// to 2,000 for an override of 1,000 steps, which `serde_json`'s recursive drop overflows a
-    /// small stack with: drop it with [`jlens_core::drop_json`] on a thread of less than a
-    /// few hundred KiB.
+    /// The document nests two levels for each step of a path (`properties` and the field), and
+    /// one more where a place is written with `anyOf`: some 200 in all, besides what the values
+    /// it keeps nest. `serde_json` drops it by recursion: use [`jlens_core::drop_json`] on a
+    /// thread of a small stack.
     ///
     /// ```
     /// use jlens_schema::Schema;
@@ -1146,7 +1148,7 @@ struct Depth {
 
 impl Depth {
     /// The levels of values a document or a definition may nest.
-    const VALUES: usize = 64;
+    const VALUES: usize = MAX_LEVELS;
     /// The schemas of a value, one inside another, that a load reads, all values taken
     /// together. It bounds the recursion alone, and leaves room for the `anyOf` that each level
     /// of a shape may be written with ([`export`]).

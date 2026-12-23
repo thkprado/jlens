@@ -361,6 +361,26 @@ All notable changes are recorded here. The format follows
   definition, and a copy that would pass them is a reference to the definition. A schema read
   close to that limit is also written back as one that loads, which it was not where a shape
   is a definition's or its own (`anyOf`).
+- WebAssembly reads a boxed primitive as `JSON.stringify` does (0.40 #62). `new Number(42)` made in
+  another realm (a frame, `node:vm`) read as `{}`, and an object that only inherits from
+  `Number.prototype`, or a `Proxy` of a `Number`, threw in a small object and not in a large one.
+  A value of `JSON.rawJSON` is read as the text it holds. Plain objects take the same time.
+- The schema inferred from samples always loads (0.40 #62): it describes 64 levels of fields and
+  items, those a schema is read down to, and leaves what is deeper unknown. From a sample nested
+  65 levels or more, `jlens schema infer` and WebAssembly's `inferSchema` wrote a schema that every
+  load refused as nested too deep. `inferSchema` takes samples of 1,000 levels, as `evaluate` takes
+  its input; it refused the last one.
+- In WebAssembly, a function or a symbol given where data is taken (the `overrides` of `inferSchema`,
+  the options of `LanguageService`, the `level` and `limits` of an audit, a `Read`, the names to
+  rename) throws a `TypeError` that names it, where it was as if not given (0.40 #62). `null`
+  overrides are as `undefined` in `missingOverridePaths` too, which threw, and `types.d.ts` says
+  where `null` is taken: the options, each evaluation option, and a function's signature.
+- A declared function needs a name, and a declaration, a `Reads`, a `jlens.json` and a file of
+  `jlens test` cases are objects (0.40 #62). An array was taken for an object's fields in their
+  order, in every package, and WebAssembly's `functions: [{}]` declared a function `$`.
+- The web editor example goes on past a document or a binding it cannot infer a schema from, and
+  shows the error (0.40 #62). It stopped at a document nested 65 levels or more, and waited for
+  ever for the result of one too deep for its worker's stack.
 - In a workspace that is not trusted (`jlens lsp --untrusted`), nothing outside the folder is
   looked at through a link (0.40 #61). A link was followed before it was refused, so a
   repository could have the server ask a network share about a file; and a `$ref` through a link
@@ -370,6 +390,10 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- The path of an override takes at most 64 steps, where it took 1,000: past 64, the schema written
+  was one that no load took (0.40 #62).
+- In Rust, `jlens_core::FromObject<T>` reads a `T` from an object alone, where a derived
+  `Deserialize` also takes an array of the fields in their order (0.40 #62).
 - A schema refuses a value it keeps (one of `enum` or `examples`, `const`, or a keyword of the
   application's own) that is nested more than 64 levels deep, the levels a schema itself may
   have (0.40 #57), as do an override and a `Uses` read from JSON. Such a value was copied by
@@ -552,6 +576,9 @@ All notable changes are recorded here. The format follows
 | Rust, `jlens_core::audit::FilterAudit` built by a struct literal | `label`, then `tested` | `check_id` between them |
 | Rust, `jlens_core::Ast` and `jlens_core::audit::EvalInfo` built by a struct literal | allowed | not outside the crate: each has a private field, where the comments of the source are |
 | A context path that is not written as a path (`contextPath`, `--context-path`), such as `items..price` | read as the document's root | refused: a problem of `jlens.json`, exit code 2, a `TypeError` in WebAssembly, `U2005` in Java |
+| An override whose path has more than 64 steps | taken up to 1,000, for a schema no load took | refused, as a malformed path is |
+| WebAssembly, a function or a symbol in place of overrides, of an option of `LanguageService` or of an audit's `level` or `limits`, or inside one | as if not given | a `TypeError` |
+| A declared function, a `Reads`, a `jlens.json` or a file of `jlens test` cases written as an array of its fields | taken | refused |
 | Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
 | Java, a host function or a Java input read with less than 256 KiB of the thread's stack left (a thread of 128 KiB; past about 160 to 200 levels of recursion on a thread of 1 MiB) | called on a stack segment, which could end the JVM | `U1001` for the function, `U1004` for the input: use a thread with a larger stack |
 

@@ -1728,7 +1728,25 @@ fn function_declarations_deserialize_from_json() {
     let decl: FunctionDecl =
         serde_json::from_value(json!({"name": "tax", "signature": "<n:n>"})).unwrap();
     assert_eq!(decl, FunctionDecl::new("tax", "").signature("<n:n>"));
-    assert!(serde_json::from_value::<FunctionDecl>(json!({"name": "x", "sig": "<n>"})).is_err());
+    // An object with a name alone: an array was taken for the fields in their order, and
+    // `{}` declared a function `$` (0.40 #62).
+    for refused in [
+        json!({"name": "x", "sig": "<n>"}),
+        json!(["tax", "<n:n>", ["x"], "A tax"]),
+        json!([]),
+        json!({}),
+        json!({"signature": "<n:n>"}),
+        json!({"name": ""}),
+        json!({"name": "$"}),
+        json!({"name": null}),
+        json!("tax"),
+        json!(null),
+    ] {
+        let read = serde_json::from_value::<FunctionDecl>(refused.clone());
+        assert!(read.is_err(), "{refused}: {read:?}");
+        let text = serde_json::from_str::<FunctionDecl>(&refused.to_string());
+        assert!(text.is_err(), "{refused} as text: {text:?}");
+    }
 }
 
 /// An order: `total` always there, `notes` optional, `status` a string or null, `items` an

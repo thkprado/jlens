@@ -41,7 +41,8 @@ Inference has needs of its own. It records more than the schema a GenSON-style t
 required (`x-jlens-presence`), string formats, number ranges, small enumerations
 (`x-jlens-enum-inferred`), `minItems: 1` for arrays never seen empty
 (`x-jlens-min-items-inferred`) and examples. It observes samples into the same `Shape` the load
-builds, so an inferred schema, written and read again, answers the same.
+builds, so an inferred schema, written and read again, answers the same; it describes the 64
+levels of fields and items a load reads, whatever the depth of the samples (0.40 #62).
 
 ### The crates checked
 

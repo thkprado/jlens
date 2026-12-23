@@ -377,6 +377,20 @@ fn eval_reproducible() {
     assert!(out.contains("now must"), "{out}");
 }
 
+/// An array was taken for the fields of a case, or of the file, in their order (0.40 #62).
+#[test]
+fn a_case_file_and_its_cases_are_objects() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("array-cases.json");
+    for text in [
+        r#"{"expr": "1", "cases": [["one", null, {}, 1, false, null]]}"#,
+        r#"["1", null, {}, null, null, [{"result": 1}]]"#,
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let out = jlens(&["test", file.to_str().unwrap()], None);
+        assert!(out.contains("expected an object"), "{out}");
+    }
+}
+
 #[test]
 fn eval_size_caps() {
     snapshot!(

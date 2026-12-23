@@ -1758,3 +1758,28 @@ load reads give the same schema, and each that is loaded is written back as one 
 **Nothing looked at outside.** `jlens lsp --untrusted` on Linux under `gdb`, which stopped at each
 system call that takes a path, on a workspace with an absolute link and a relative one out of it: it
 read the links themselves and nothing past them.
+
+## #62: a boxed primitive told as `JSON.stringify` tells it
+
+Each object and array the WebAssembly package reads was asked whether it is an `instanceof`
+`Number`, `String`, `Boolean` or `BigInt`, which is wrong for a boxed primitive of another realm and
+for what only inherits from those prototypes. Two forms were tried, each against the package built
+before the change, on the M1 (Node.js 24.23.0, each package in a process of its own, alternated, five
+rounds; µs per evaluation, the median):
+
+| Case | Before | The tag of each object | | The prototypes first | |
+|---|---:|---:|---:|---:|---:|
+| A path into a small object | 2.13 | 2.16 | +1.8% | 2.14 | +0.5% |
+| 12 objects, one in another | 7.37 | 7.48 | +1.4% | 7.31 | 0.0% |
+| 1,000 plain objects, 3 fields each | 767 | 791 | +3.1% | 766 | −0.3% |
+| 1,000 of a class, 3 fields each | 770 | 792 | +2.9% | 774 | +0.1% |
+| 1,000 with no prototype, 3 fields each | 761 | 793 | +4.2% | 772 | +1.3% |
+| 1,000 arrays of 2 | 219 | 220 | +0.2% | 220 | +0.2% |
+| Control: 1,000 numbers | 123 | 121 | −1.5% | 124 | +1.0% |
+
+The percentages are of the "before" of the same run; the column shows that of the first. The first
+form asked `Object.prototype.toString` of every object. The second, kept, asks the four
+`instanceof` as before and one more, of `Object`: only what they do not clear goes to
+`JSON.stringify` itself, given the object by a `toJSON` and asked for no key, which writes `{}`
+for what boxes nothing (220 ns on the Ryzen, however large the object). An object with no
+prototype is told by its tag, which spares it that.

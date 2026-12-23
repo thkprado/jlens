@@ -82,7 +82,8 @@ evaluations.
      objects, so the cost does not grow with the number of crossings between Wasm and
      JavaScript.
    - The helper follows `JSON.stringify`: `toJSON` is called, as for a `Date`; boxed
-     primitives are unwrapped; `undefined`, functions and symbols are left out of objects and
+     primitives are unwrapped, told by what `JSON.stringify` itself makes of them where their
+     prototype does not say that they box nothing (0.40 #62); `undefined`, functions and symbols are left out of objects and
      become `null` in arrays; `NaN` and the infinities become `null`.
    - The cases where `JSON.stringify` throws (a cycle, a `BigInt`, a `toJSON` that throws)
      throw the same `TypeError`, when the part of the input that holds them is read.

@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
+use jlens_core::FromObject;
 use jlens_schema::{FunctionDecl, JsonType, LanguageService, LoadReport, Schema, SchemaLoader};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -621,8 +622,10 @@ pub fn parse(value: &Value, root: &Path) -> Result<Vec<Entry>, String> {
             Ok(Entry {
                 root: root.to_owned(),
                 pattern: Pattern::new(pattern).map_err(|e| format!("pattern {pattern:?}: {e}"))?,
-                settings: Settings::deserialize(settings)
-                    .map_err(|e| format!("pattern {pattern:?}: {e}"))?,
+                // A derived `Deserialize` would take an array for its fields in order.
+                settings: FromObject::<Settings>::deserialize(settings)
+                    .map_err(|e| format!("pattern {pattern:?}: {e}"))?
+                    .0,
             })
         })
         .collect()
@@ -782,6 +785,18 @@ mod tests {
             assert!(err.contains(&format!("`{old}` is now `{new}`")), "{err}");
         }
         assert!(parse(&json!({"[": {}}), root).is_err());
+        // An array was taken for the settings in their order, and so was a function's; one with
+        // no name was completed as `$` (0.40 #62).
+        for settings in [
+            json!(["order.schema.json"]),
+            json!([]),
+            json!({"functions": [["tax", "<n:n>"]]}),
+            json!({"functions": [{"signature": "<n:n>"}]}),
+            json!({"functions": [{"name": "$"}]}),
+        ] {
+            let err = parse(&json!({"*.jsonata": settings}), root).unwrap_err();
+            assert!(err.contains("*.jsonata"), "{err}");
+        }
     }
 
     /// Only regular files of at most `MAX_FILE_BYTES` are read (roadmap 0.39 #27): a device

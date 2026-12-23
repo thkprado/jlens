@@ -417,12 +417,8 @@ impl Document {
     #[wasm_bindgen(js_name = fromJson, skip_typescript)]
     pub fn from_json(text: &str, read: Option<JsValue>) -> Result<Document, JsValue> {
         convert::install_hooks();
-        let read = match read
-            .map(|read| from_js(&read, "read"))
-            .transpose()?
-            .flatten()
-        {
-            None | Some(Value::Null) => None,
+        let read = match convert::given(&read.unwrap_or(JsValue::UNDEFINED), "read")? {
+            None => None,
             Some(read) => Some(
                 jlens_core::deserialize_json::<Read>(read)
                     .map_err(|e| type_error(&format!("invalid read: {e}")))?,
@@ -480,13 +476,13 @@ fn audit_options(options: Option<&JsValue>) -> Result<AuditOptions, JsValue> {
     // Read by reference, and dropped without recursion on every way out (0.40 #57).
     let get = |key: &str| -> Result<Owned, JsValue> {
         let value = js_sys::Reflect::get(options, &JsValue::from_str(key))?;
-        from_js(&value, &format!("options.{key}")).map(Owned)
+        convert::given(&value, &format!("options.{key}")).map(Owned)
     };
-    if let Some(level) = get("level")?.0.as_ref().filter(|v| !v.is_null()) {
+    if let Some(level) = &get("level")?.0 {
         out.level = AuditLevel::deserialize(level)
             .map_err(|_| type_error("options.level must be \"off\", \"decisions\" or \"full\""))?;
     }
-    if let Some(limits) = get("limits")?.0.as_ref().filter(|v| !v.is_null()) {
+    if let Some(limits) = &get("limits")?.0 {
         let Value::Object(given) = limits else {
             return Err(type_error("options.limits must be an object"));
         };

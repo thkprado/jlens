@@ -65,6 +65,15 @@ export async function check(): Promise<void> {
   const limits: EvaluateOptions = { maxStringLength: 1024, maxArrayLength: 100, maxResultSize: 4096, maxBacktrackStack: 100000 };
   const clock: EvaluateOptions = { now: new Date(0), seed: 7 };
   expr.evaluate(null, null, { ...limits, ...clock, now: "2024-01-02T03:04:05Z" });
+  // `null` is as `undefined`, for the options and for each of them.
+  const defaults: EvaluateOptions = { timeout: null, maxDepth: null, maxSteps: null, now: null, seed: null };
+  expr.evaluate(null, null, defaults);
+  expr.evaluate(null, null, null);
+  expr.evaluateJson(null, null, null);
+  expr.evaluateDocument(Document.fromJson("1", null), null, null);
+  expr.evaluateWithAudit(null, null, null);
+  expr.evaluateWithAudit(null, null, { level: null, limits: null });
+  expr.registerFunction("f", () => 1, null);
   const r3: string | undefined = expr.evaluateJson('{"items": []}');
   const audit: AuditResult = expr.evaluateWithAudit({}, null, {
     level: "full",
@@ -129,6 +138,10 @@ export async function check(): Promise<void> {
   });
   // @ts-expect-error: the names of before 0.40 are refused
   inferSchema([{ a: "x" }], { a: { label: "A" } });
+  inferSchema([{ a: "x" }], null);
+  missingOverridePaths([{ a: "x" }], null);
+  schemaReport({}, null);
+  valueLiteral("x", null);
   const missing: MissingOverridePath[] = missingOverridePaths([{ a: 1 }], { b: { title: "B" } });
   const meant: string | undefined = missing[0]?.suggestion;
   const hover = service.hover("a", 0)?.contents;

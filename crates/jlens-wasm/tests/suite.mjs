@@ -1,7 +1,8 @@
 // Tests of the jlens WebAssembly package, shared by the Node.js runner (node.test.mjs) and the
 // browser runner (browser.html). Each case receives the initialized module and the environment:
-// `virtualTime` is true under headless Chrome's virtual time (`--virtual-time-budget`), and
-// `load(path)` reads a file of the repository, relative to the tests directory, as text.
+// `virtualTime` is true under headless Chrome's virtual time (`--virtual-time-budget`),
+// `load(path)` reads a file of the repository, relative to the tests directory, as text, and
+// `realm(source)` gives the value of a script run in another realm (a frame, a `vm` context).
 
 const order = {
   number: "SO-12345",
@@ -174,6 +175,83 @@ export const cases = [
     // A toJSON that throws: its own exception.
     const boom = new Error("boom");
     throws(() => value("x", { x: { toJSON() { throw boom; } } }), (e) => ok(e === boom, "the same exception"));
+  }],
+
+  ["a boxed primitive is told as JSON.stringify tells it (0.40 #62)", (j, env) => {
+    const tagged = (v, tag) => Object.defineProperty(v, Symbol.toStringTag, { value: tag });
+    const inherits = (proto) => Object.assign(Object.create(proto), { x: 1 });
+    let calls = 0;
+    class Money extends Number {
+      toJSON() { calls++; return this; }
+    }
+    const values = {
+      "a Number": () => new Number(42),
+      "a Number that is not finite": () => new Number(NaN),
+      "a String": () => new String("s"),
+      "a Boolean": () => new Boolean(false),
+      "a BigInt": () => Object(1n),
+      "a Symbol": () => Object(Symbol("s")),
+      // `instanceof` told none of another realm: they read as objects.
+      "another realm's Number": () => env.realm("new Number(42)"),
+      "another realm's String": () => env.realm("new String('s')"),
+      "another realm's Boolean": () => env.realm("new Boolean(true)"),
+      "another realm's BigInt": () => env.realm("Object(1n)"),
+      "another realm's object": () => env.realm("({ x: [1] })"),
+      // And took these for boxed primitives, whose methods throw.
+      "an object that inherits from Number.prototype": () => inherits(Number.prototype),
+      "an object that inherits from String.prototype": () => inherits(String.prototype),
+      "an object that inherits from Boolean.prototype": () => inherits(Boolean.prototype),
+      "an object that inherits from BigInt.prototype": () => inherits(BigInt.prototype),
+      "an array that inherits from Number.prototype": () => Object.setPrototypeOf([1], Number.prototype),
+      "a Proxy of a Number": () => new Proxy(new Number(42), {}),
+      "a Proxy of a String": () => new Proxy(new String("ab"), {}),
+      // The conversions JSON.stringify makes: of a Boolean, none.
+      "a subclass's Number": () => new (class extends Number {})(7),
+      "a Number with a valueOf": () => Object.assign(new Number(1), { valueOf: () => 2 }),
+      "a Number whose valueOf gives a BigInt": () => Object.assign(new Number(1), { valueOf: () => 2n }),
+      "a String with a toString": () => Object.assign(new String("a"), { toString: () => "b" }),
+      "a Boolean with a valueOf": () => Object.assign(new Boolean(true), { valueOf: () => false }),
+      "a Number with no prototype": () => Object.setPrototypeOf(new Number(42), null),
+      // What the objects say of themselves.
+      "a Number with a tag": () => tagged(new Number(42), "X"),
+      "an object with a Number's tag": () => tagged({ x: 1 }, "Number"),
+      "an array with a Number's tag": () => tagged([1, { x: 1 }], "Number"),
+      "an object whose tag throws": () => ({ x: 1, get [Symbol.toStringTag]() { throw new Error("tag"); } }),
+      "an object with no prototype": () => Object.assign(Object.create(null), { x: 1 }),
+      "a Map": () => new Map([[1, 2]]),
+      // `toJSON` is called once, and what it returns is told too.
+      "a toJSON that gives a Number": () => ({ toJSON: () => new Number(5) }),
+      "a toJSON that gives its own object": () => new Money(9),
+    };
+    if (JSON.rawJSON) {
+      for (const text of ["42", '"s"', "null"]) values[`the raw JSON ${text}`] = () => JSON.rawJSON(text);
+    }
+    const outcome = (f) => {
+      try {
+        return JSON.stringify(f()) ?? "undefined";
+      } catch (e) {
+        ok(e instanceof TypeError || e.name === "TypeError", `${e}`);
+        return "a TypeError";
+      }
+    };
+    const value = (source, input) => new j.Expression(source).evaluate(input);
+    for (const [name, make] of Object.entries(values)) {
+      const expected = outcome(() => JSON.parse(JSON.stringify({ a: make() })).a);
+      for (const [where, read] of Object.entries({
+        "a field": () => value("a", { a: make() }),
+        "a field of a level": () => value("$", { a: make() }).a,
+        "an item an index picks": () => value("$[1]", [0, make()]),
+        "a field of a long array's objects": () => value('$.{"v": x}', Array.from({ length: 20 }, () => ({ x: make() })))[0].v,
+        "the input": () => value("$", make()),
+        "a level read whole": () => value("$", Array.from({ length: 20 }, () => make()))[0],
+        "a variable": () => new j.Expression("$v").evaluate(null, { v: make() }),
+      })) {
+        equal(outcome(read), expected, `${name}, ${where}`);
+      }
+    }
+    calls = 0;
+    equal(value("a", { a: new Money(9) }), 9);
+    equal(calls, 1, "calls to toJSON");
   }],
 
   ["evaluate reads the items an index picks, alone", (j) => {
@@ -1383,7 +1461,8 @@ export const cases = [
     equal(union, { input: { a: { b: true }, c: {} }, bindings: { x: { y: true } } });
     equal(j.unionReads([{ input: { a: { b: true } }, bindings: {} }, { input: true }]).input, true);
     equal(j.unionReads([]), { bindings: {} }, "empty union");
-    for (const bad of [{}, [{ input: false }], [{ inputs: true }]]) {
+    // An array was taken for the members of a `Reads` in their order (0.40 #62).
+    for (const bad of [{}, [{ input: false }], [{ inputs: true }], [[true, { x: true }, true]], [[]]]) {
       throws(() => j.unionReads(bad), (e) => ok(e instanceof TypeError, "a TypeError"));
     }
   }],
@@ -1443,16 +1522,39 @@ export const cases = [
     throws(() => j.inferSchema([order], { number: { "x-jlens-hiden": true } }), (e) => {
       ok(e instanceof TypeError && e.message.includes("x-jlens-hiden"), e.message);
     });
-    // A path takes at most 1,000 steps: each is a shape inside the one before, and a longer
-    // one built shapes deeper than the stack walked (a RangeError; 0.39 #20).
+    // A path takes at most 64 steps, the levels the language service reads of a schema: a
+    // longer one gave a schema it refused (0.40 #62), or shapes deeper than the stack walked (a
+    // RangeError; 0.39 #20).
     const deepPath = (steps) => "a.".repeat(steps - 1) + "a";
-    let deepest = j.inferSchema([{}], { [deepPath(1000)]: { description: "deep" } });
-    for (let i = 0; i < 1000; i++) deepest = deepest.properties.a;
-    equal(deepest.description, "deep", "1,000 steps");
-    for (const steps of [1001, 6000]) {
-      throws(() => j.inferSchema([{}], { [deepPath(steps)]: { description: "deep" } }), (e) => {
+    const written = j.inferSchema([{}], { [deepPath(64)]: { description: "deep" } });
+    let deepest = written;
+    for (let i = 0; i < 64; i++) deepest = deepest.properties.a;
+    equal(deepest.description, "deep", "64 steps");
+    equal(new j.LanguageService({ schema: written }).fields().at(-1).description, "deep", "read back");
+    for (const steps of [65, 1000, 6000]) {
+      const overrides = { [deepPath(steps)]: { description: "deep" } };
+      throws(() => j.inferSchema([{}], overrides), (e) => {
         ok(e instanceof TypeError, `${steps} steps: ${e}`);
       });
+      equal(j.missingOverridePaths([{}], overrides), [], `${steps} steps: not declared`);
+    }
+  }],
+
+  ["the schema of any document the input may be is one the language service takes (0.40 #62)", (j) => {
+    const array = (levels) => { let v = 1; for (let i = 0; i < levels; i++) v = [v]; return v; };
+    const object = (levels) => { let v = 1; for (let i = 0; i < levels; i++) v = { a: v }; return v; };
+    for (const levels of [1, 64, 65, 200, 1000]) {
+      for (const document of [array(levels), object(levels)]) {
+        const schema = j.inferSchema([document, document]);
+        const service = new j.LanguageService({ schema, variables: { v: schema } });
+        ok(service.fields().length <= 65, `${levels} levels`);
+        equal(service.diagnostics("a.a & $v.a.a").filter((d) => d.severity === "error"), []);
+        equal(new j.Expression("$exists($)").evaluate(document), true, `${levels} levels evaluate`);
+      }
+    }
+    // As deep as the input of an evaluation, and no deeper.
+    for (const document of [array(1001), object(1001)]) {
+      throws(() => j.inferSchema([document]), (e) => ok(e instanceof TypeError && /1000 levels/.test(e.message), e.message));
     }
   }],
 
@@ -1793,6 +1895,66 @@ export const cases = [
     refused([{ schema }, undefined], "the options and another argument");
     refused([{ schema }, { resultType: "boolean" }], "the options in two objects");
     refused([{ schema, option: 1 }], "a member the options do not have");
+    // A function is an object with a name: `{}` declared `$`, and an array was taken for the
+    // members in their order (0.40 #62).
+    for (const decl of [{}, { signature: "<n:n>" }, { name: "" }, { name: "$" }, ["tax", "<n:n>"], []]) {
+      refused([{ functions: [decl] }], `the function ${JSON.stringify(decl)}`);
+    }
+  }],
+
+  ["a function given for options or declarations is refused, and null is as undefined (0.40 #62)", (j) => {
+    // JSON.stringify leaves a function out, so each was as if it had not been given.
+    const f = () => ({ a: true });
+    const schema = { type: "object", properties: { a: { type: "string" } } };
+    const service = new j.LanguageService({ schema });
+    const expr = new j.Expression("a");
+    const text = '{"a": 1, "b": 2}';
+    const calls = {
+      "overrides": () => j.inferSchema([{ a: 1 }], f),
+      "overrides.a": () => j.inferSchema([{ a: 1 }], { a: f }),
+      "overrides ": () => j.missingOverridePaths([{ a: 1 }], f),
+      "overrides.a ": () => j.missingOverridePaths([{ a: 1 }], { a: f }),
+      "read": () => j.Document.fromJson(text, f),
+      "read.a": () => j.Document.fromJson(text, { a: f }),
+      "sources": () => j.schemaReport(schema, f),
+      "sources.documents": () => j.schemaReport(schema, { documents: f }),
+      "sources.documents.b.json": () => j.schemaReport(schema, { documents: { "b.json": f } }),
+      "options": () => new j.LanguageService(f),
+      "options.schema": () => new j.LanguageService({ schema: f }),
+      "options.variables": () => new j.LanguageService({ variables: f }),
+      "options.variables.rate": () => new j.LanguageService({ variables: { rate: f } }),
+      "options.functions": () => new j.LanguageService({ functions: f }),
+      "options.sources": () => new j.LanguageService({ sources: f }),
+      "options.sources.documents": () => new j.LanguageService({ sources: { documents: f } }),
+      "options.sources.documents.b.json": () => new j.LanguageService({ sources: { documents: { "b.json": f } } }),
+      "options.resultType": () => new j.LanguageService({ resultType: Symbol("boolean") }),
+      "options.level": () => expr.evaluateWithAudit({}, null, { level: f }),
+      "options.limits": () => expr.evaluateWithAudit({}, null, { limits: f }),
+      "options.limits.maxNodes": () => expr.evaluateWithAudit({}, null, { limits: { maxNodes: f } }),
+      "reads": () => service.uses(f),
+      "reads.input": () => service.uses({ input: f, bindings: {} }),
+      "renames": () => service.rename("a", f),
+      "renames.a": () => service.rename("a", { a: f }),
+    };
+    for (const [name, call] of Object.entries(calls)) {
+      throws(call, (e) => {
+        ok(e instanceof TypeError && e.message.startsWith(`${name.trim()} is a function or a symbol`), `${name}: ${e}`);
+      });
+    }
+    // One whose toJSON gives nothing has no JSON either.
+    throws(() => j.inferSchema([], { toJSON() {} }), (e) => ok(e instanceof TypeError, `${e}`));
+    for (const none of [undefined, null]) {
+      equal(j.inferSchema([{ a: 1 }], none), j.inferSchema([{ a: 1 }]), "overrides");
+      equal(j.missingOverridePaths([{ a: 1 }], none), [], "missing paths");
+      equal(j.Document.fromJson(text, none).toJSON(), { a: 1, b: 2 }, "read");
+      equal(j.schemaReport(schema, none), {}, "sources");
+      equal(j.schemaReport(schema, { uri: none, documents: none }), {}, "the sources' members");
+      equal(new j.LanguageService(none).fields(), [], "a service");
+      equal(expr.evaluateWithAudit({ a: 1 }, none, none).result, 1, "audit options");
+      equal(expr.evaluateWithAudit({ a: 1 }, none, { level: none, limits: none }).result, 1, "their members");
+      equal(j.valueLiteral("a", none), '"a"', "a quote");
+      expr.registerFunction("f", f, none);
+    }
   }],
 
   ["uses and usesChanges", (j) => {

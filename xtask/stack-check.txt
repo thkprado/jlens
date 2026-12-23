@@ -126,7 +126,7 @@ json: jlens-schema::service::value_items  Values of a shape.
 json: jlens-schema::service::value_literal  Writes a scalar: an array or an object goes through `format_json`.
 json: jlens-schema::shape::<Override as *>  Values read through `Kept`.
 json: jlens-schema::shape::<Shape as *>  Values of a shape.
-json: jlens-schema::shape::Shape::observe  Clones a string or a number of a sample.
+json: jlens-schema::shape::Shape::observe_within  Clones a string or a number of a sample.
 json: jlens-schema::uses::<ListedField as *>  Values of a shape.
 json: jlens-schema::uses::<Use as *>  Values of a shape.
 

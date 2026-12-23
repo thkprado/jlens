@@ -1,5 +1,9 @@
 //! JSON text with JavaScript number formatting.
 
+use std::marker::PhantomData;
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value as JsonValue;
 
 use crate::value::{js_number, nest, write_json_string};
@@ -80,6 +84,45 @@ pub fn deserialize_json<T: serde::de::DeserializeOwned>(
     let read = T::deserialize(&value);
     drop_json(value);
     read
+}
+
+/// A `T` read from an object alone. The `Deserialize` that `serde` derives for a struct takes an
+/// array too, as its fields in their order, so that `["tax", "<n:n>"]` would be read where
+/// `{"name": "tax", "signature": "<n:n>"}` is meant, and `[]` where every field is optional.
+///
+/// ```
+/// use jlens_core::FromObject;
+///
+/// #[derive(serde::Deserialize)]
+/// struct Limits {
+///     nodes: u32,
+/// }
+/// let FromObject(limits) = serde_json::from_str::<FromObject<Limits>>(r#"{"nodes": 5}"#).unwrap();
+/// assert_eq!(limits.nodes, 5);
+/// assert!(serde_json::from_str::<Limits>("[5]").is_ok());
+/// assert!(serde_json::from_str::<FromObject<Limits>>("[5]").is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FromObject<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for FromObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Members<T> {
+            type Value = T;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer
+            .deserialize_map(Members(PhantomData))
+            .map(FromObject)
+    }
 }
 
 /// A JSON value `depth` levels below the value serialized first, serialized as `serde_json`

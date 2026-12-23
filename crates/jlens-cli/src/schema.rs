@@ -205,7 +205,7 @@ fn infer(args: InferArgs) -> Result<ExitCode> {
             eprintln!("warning: override path {failed} could not be applied");
         }
     }
-    // Up to 2,000 levels for a path of 1,000 steps: dropped without recursion (0.39 #40).
+    // Dropped without recursion: it nests two levels for each step of a path (0.39 #40).
     let doc = schema.to_json_schema();
     let text = serde_json::to_string_pretty(&doc);
     jlens_core::drop_json(doc);

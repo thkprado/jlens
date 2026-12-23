@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use jlens_core::{Bindings, Expression, Options};
+use jlens_core::{Bindings, Expression, FromObject, Options};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
@@ -50,7 +50,8 @@ struct CaseFile {
     now: Option<Value>,
     /// The seed of `$random()` and `$shuffle()`.
     seed: Option<u64>,
-    cases: Vec<Case>,
+    // From objects alone: a derived `Deserialize` takes an array for the fields in their order.
+    cases: Vec<FromObject<Case>>,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +175,7 @@ pub fn run(args: TestArgs) -> Result<ExitCode> {
 /// Reads a case file, its expression, and checks that every case expects one outcome.
 fn load(path: PathBuf, args: &TestArgs) -> Result<Suite> {
     let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let file: CaseFile =
+    let FromObject(file): FromObject<CaseFile> =
         crate::parse_json(&text).with_context(|| format!("parsing {}", path.display()))?;
     let source = match (file.expr, &file.file) {
         (Some(expr), None) => expr,
@@ -207,7 +208,7 @@ fn load(path: PathBuf, args: &TestArgs) -> Result<Suite> {
         );
     }
     let mut cases = Vec::new();
-    for (index, case) in file.cases.into_iter().enumerate() {
+    for (index, FromObject(case)) in file.cases.into_iter().enumerate() {
         let expected = match (case.result, case.undefined, case.error) {
             (Some(value), false, None) => Expected::Result(value),
             (None, true, None) => Expected::Undefined,

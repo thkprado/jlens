@@ -62,7 +62,7 @@ use crate::ast::{
 };
 use crate::functions::{self, Native};
 use crate::signature::{Repeat, Signature};
-use crate::{Bindings, Document};
+use crate::{Bindings, Document, FromObject};
 
 /// The most field names a [`Read`] nests. The analysis reads a value whole at this depth, and
 /// deserializing a deeper `Read` fails.
@@ -213,15 +213,37 @@ impl<'de> Visitor<'de> for ReadSeed {
 ///
 /// Its JSON form is `{"input": Read, "bindings": {name: Read}, "everyBinding": true}`, without
 /// `input` when the expression does not read it and without `everyBinding` when it is false.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Reads {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<Read>,
-    #[serde(default)]
     bindings: BTreeMap<String, Read>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     every_binding: bool,
+}
+
+// From an object alone, whoever reads it: a derived `Deserialize` would take an array for the
+// fields in their order.
+impl<'de> Deserialize<'de> for Reads {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Given {
+            #[serde(default)]
+            input: Option<Read>,
+            #[serde(default)]
+            bindings: BTreeMap<String, Read>,
+            #[serde(default)]
+            every_binding: bool,
+        }
+        let FromObject(given) = FromObject::<Given>::deserialize(deserializer)?;
+        Ok(Reads {
+            input: given.input,
+            bindings: given.bindings,
+            every_binding: given.every_binding,
+        })
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2407,6 +2429,11 @@ mod tests {
         assert!(!reads.every_binding());
         assert!(serde_json::from_str::<Reads>(r#"{"input": false}"#).is_err());
         assert!(serde_json::from_str::<Reads>(r#"{"inputs": true}"#).is_err());
+        // An array was taken for the fields in their order (0.40 #62).
+        for refused in [json!([true, {"x": true}, true]), json!([]), json!(null)] {
+            assert!(serde_json::from_str::<Reads>(&refused.to_string()).is_err());
+            assert!(serde_json::from_value::<Reads>(refused).is_err());
+        }
         let deep = format!(
             "{}{}",
             "{\"a\":".repeat(MAX_DEPTH + 2),

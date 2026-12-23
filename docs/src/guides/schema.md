@@ -33,6 +33,9 @@ Inference records, for every place in the documents:
 | Enumerations | When the values come from a small set (at most 10) and repeat |
 | Examples | Up to three distinct values |
 
+It describes 64 levels of fields and items, as many as jlens reads of a schema: what is deeper in a
+sample is left unknown, so that nothing is completed or warned about there.
+
 The result is a standard **JSON Schema 2020-12** document. [JSON Schema](https://json-schema.org/)
 is a specification for describing the shape of JSON documents; new to it, start with its
 [step-by-step introduction](https://json-schema.org/learn/getting-started-step-by-step) or the
@@ -265,7 +268,7 @@ may still be absent.
 
 Samples tell jlens what fields exist, but not what they mean. Overrides add that information.
 An overrides file maps paths to settings; `[]` steps into array items. A path takes at most
-1,000 steps, its fields and its `[]` together, as deep as a value nests. The settings of a path
+64 steps, its fields and its `[]` together, the levels a schema is read down to. The settings of a path
 are a fragment of JSON Schema, with the keywords of the schema jlens writes, so that an override
 and the schema written from it say the same:
 

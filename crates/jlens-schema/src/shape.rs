@@ -688,6 +688,10 @@ impl Schema {
 
     /// Infers a schema from sample documents.
     ///
+    /// It describes 64 levels of fields and items, those that the load of a JSON Schema reads
+    /// ([`crate::SchemaLoader::load`]), so that the schema written from it loads: what a value
+    /// at the last one holds is left unknown.
+    ///
     /// ```
     /// use jlens_schema::Schema;
     /// use serde_json::json;
@@ -839,6 +843,13 @@ impl Schema {
         self.chosen(&places, None)
     }
 
+    /// Where `path` leads ([`Schema::locate`]), when it is no deeper than the levels a schema
+    /// describes: deeper, the schema written would not load.
+    fn place(&self, path: &str) -> Option<Location> {
+        let location = self.locate(path)?;
+        (location.steps.len() + location.rest.len() <= MAX_LEVELS).then_some(location)
+    }
+
     /// The shapes `shape` stands for ([`Schema::members`]), or itself when its references
     /// lead nowhere.
     fn stood_for<'a>(&'a self, shape: &'a Shape) -> Vec<&'a Shape> {
@@ -968,8 +979,9 @@ impl Schema {
     /// Applies overrides: a map from paths (see [`Schema::shape_at`]) to settings. Unknown
     /// paths are created, so overrides can also declare fields the samples did not contain
     /// ([`Schema::missing_override_paths`] lists them first, to catch misspelt paths).
-    /// Returns the paths that could not be applied, a path of more than 1,000 steps (fields and
-    /// `[]` together) among them. A path that goes through a reference to a definition changes
+    /// Returns the paths that could not be applied, among them a path of more than 64 steps
+    /// (fields and `[]` together), the levels a schema loads ([`Schema::infer`]); through a
+    /// reference to a definition, the steps are those inside the definition. A path that goes through a reference to a definition changes
     /// the definition, and so every place that refers to it: of several, the one where
     /// [`Schema::shape_at`] finds the path, or, where none has it whole, the first that has the
     /// most of it.
@@ -990,7 +1002,7 @@ impl Schema {
     pub fn apply_overrides(&mut self, overrides: &BTreeMap<String, Override>) -> Vec<String> {
         let mut failed = Vec::new();
         for (path, o) in overrides {
-            let Some(location) = self.locate(path) else {
+            let Some(location) = self.place(path) else {
                 failed.push(path.clone());
                 continue;
             };
@@ -1012,8 +1024,8 @@ impl Schema {
     /// The override paths the schema does not contain yet, in path order: the ones
     /// [`Schema::apply_overrides`] would create. Call it before applying them. Declaring a field the
     /// samples lack is allowed, but it is also what a misspelt path does, so each comes with the
-    /// existing path it most likely meant, if any. Malformed paths are left out (`apply_overrides`
-    /// returns them).
+    /// existing path it most likely meant, if any. Paths that cannot be applied are left out
+    /// (`apply_overrides` returns them).
     ///
     /// ```
     /// use jlens_schema::{Override, Schema};
@@ -1039,7 +1051,7 @@ impl Schema {
     ) -> Vec<MissingPath> {
         overrides
             .keys()
-            .filter(|path| parse_path(path).is_some() && self.shape_at(path).is_none())
+            .filter(|path| self.place(path).is_some() && self.shape_at(path).is_none())
             .map(|path| MissingPath {
                 path: path.clone(),
                 suggestion: self.suggest_path(path),
@@ -1337,10 +1349,13 @@ where
 }
 
 /// The most steps a path takes, its fields and its `[]` together: as many as a value nests
-/// (1,000 levels). Each step of a path [`Schema::apply_overrides`] creates is a shape inside the
-/// one before, so a longer path, such as `"a.".repeat(6000)`, would build a chain of shapes
-/// deeper than any value, which the stack could not walk.
+/// (1,000 levels).
 pub(crate) const MAX_PATH_STEPS: usize = 1_000;
+
+/// The levels of fields and items, one inside another, that a schema describes: those of a
+/// document or a definition that a load reads, which inference and the overrides keep to, for
+/// what they write to load (0.40 #62).
+pub(crate) const MAX_LEVELS: usize = 64;
 
 /// Whether two JSON values are equal as JSONata and JSON Schema compare them: numbers by value,
 /// at any depth, so that `2` and `2.0` are the same, and `0` and `-0.0`. It keeps a stack of its
@@ -1443,8 +1458,14 @@ fn split_path(path: &str) -> Vec<&str> {
 }
 
 impl Shape {
-    /// Records one value.
+    /// Records one value, down to 64 levels of fields and items inside it ([`Schema::infer`]).
     pub fn observe(&mut self, value: &JsonValue) {
+        self.observe_within(value, MAX_LEVELS);
+    }
+
+    /// Records one value, with `levels` levels of what it holds: with none left, an object is
+    /// one whose fields are not known, and an array one whose items are not.
+    fn observe_within(&mut self, value: &JsonValue, levels: usize) {
         self.count += 1;
         let ty = match value {
             JsonValue::Null => JsonType::Null,
@@ -1478,17 +1499,21 @@ impl Shape {
                     self.min_items = (!items.is_empty()).then_some(1);
                     self.min_items_inferred = self.min_items.is_some();
                 }
-                let item_shape = self.items.get_or_insert_with(Default::default);
-                for item in items {
-                    jlens_core::stack::grow(|| item_shape.observe(item));
+                if let Some(inside) = levels.checked_sub(1) {
+                    let item_shape = self.items.get_or_insert_with(Default::default);
+                    for item in items {
+                        jlens_core::stack::grow(|| item_shape.observe_within(item, inside));
+                    }
                 }
                 JsonType::Array
             }
             JsonValue::Object(map) => {
                 self.objects += 1;
-                for (k, v) in map {
-                    let shape = &mut self.fields.entry(k.clone()).or_default().shape;
-                    jlens_core::stack::grow(|| shape.observe(v));
+                if let Some(inside) = levels.checked_sub(1) {
+                    for (k, v) in map {
+                        let shape = &mut self.fields.entry(k.clone()).or_default().shape;
+                        jlens_core::stack::grow(|| shape.observe_within(v, inside));
+                    }
                 }
                 for field in self.fields.values_mut() {
                     field.required = field.shape.count == self.objects;

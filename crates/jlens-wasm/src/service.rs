@@ -8,14 +8,16 @@ use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 use crate::convert::{
-    self, Owned, convert_bounds, convert_spans, from_js, ser_to_js, to_js, type_error,
+    self, LEVELS, Owned, convert_bounds, convert_spans, from_js, from_js_within, ser_to_js, to_js,
+    type_error,
 };
 use jlens_core::{Offsets, drop_json};
 
 /// Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
 /// `overrides` adds titles, descriptions, allowed values and hidden fields by path, such as
 /// `"items[].type"`.
-/// Paths missing from the samples are declared; a malformed path or override throws a `TypeError`.
+/// Paths missing from the samples are declared; a malformed path or override, or a path of more
+/// than 64 steps, throws a `TypeError`.
 #[wasm_bindgen(js_name = inferSchema, skip_typescript)]
 pub fn infer_schema(samples: JsValue, overrides: Option<JsValue>) -> Result<JsValue, JsValue> {
     crate::convert::install_hooks();
@@ -24,19 +26,18 @@ pub fn infer_schema(samples: JsValue, overrides: Option<JsValue>) -> Result<JsVa
         let failed = schema.apply_overrides(&overrides);
         if !failed.is_empty() {
             return Err(type_error(&format!(
-                "malformed override paths: {}",
+                "override paths that are malformed, or of more than 64 steps: {}",
                 failed.join(", ")
             )));
         }
     }
-    // Up to 2,000 levels for a path of 1,000 steps (0.39 #40).
     let doc = Owned(Some(schema.to_json_schema()));
     to_js(doc.0.as_ref().unwrap_or(&Value::Null))
 }
 
 /// The paths of `overrides` that the samples lack, which `inferSchema` declares: each as
 /// `{path, suggestion?}`, the suggestion being an existing path it most likely meant. Throws as
-/// `inferSchema` does for invalid samples or overrides; malformed paths are left out.
+/// `inferSchema` does for invalid samples or overrides; the paths it refuses are left out.
 #[wasm_bindgen(js_name = missingOverridePaths, skip_typescript)]
 pub fn missing_override_paths(samples: JsValue, overrides: JsValue) -> Result<JsValue, JsValue> {
     crate::convert::install_hooks();
@@ -50,9 +51,9 @@ fn read_samples(
     samples: &JsValue,
     overrides: Option<&JsValue>,
 ) -> Result<(Schema, Option<BTreeMap<String, Override>>), JsValue> {
-    // Each sample nests up to 1,000 levels: dropped without recursion on every way out
-    // (0.39 #40).
-    let samples = match from_js(samples, "samples")? {
+    // Each sample nests up to 1,000 levels, as the input of `evaluate`, inside the array of them:
+    // dropped without recursion on every way out (0.39 #40).
+    let samples = match from_js_within(samples, "samples", LEVELS + 1)? {
         Some(samples @ Value::Array(_)) => Owned(Some(samples)),
         other => {
             drop(Owned(other));
@@ -60,7 +61,7 @@ fn read_samples(
         }
     };
     let overrides = match overrides {
-        Some(overrides) => from_js(overrides, "overrides")?,
+        Some(overrides) => convert::given(overrides, "overrides")?,
         None => None,
     };
     let overrides = overrides
@@ -120,8 +121,15 @@ impl Drop for Sources {
 }
 
 impl Sources {
-    /// The sources in `sources`, as JSON: none in `null`, or in none at all. Its members are
-    /// moved out of it, not deserialized: that would copy each document by recursion.
+    /// Refuses a function or a symbol in `sources`, named `what`, or among its documents.
+    fn refuse_left_out(sources: &JsValue, what: &str) -> Result<(), JsValue> {
+        let documents = convert::member(sources, "documents");
+        convert::refuse_left_out(&documents, &format!("{what}.documents"))?;
+        convert::refuse_left_out(sources, what)
+    }
+
+    /// The sources in `sources`, as JSON. Its members are moved out of it, not deserialized: that
+    /// would copy each document by recursion.
     fn read(sources: Option<Value>) -> Result<Sources, JsValue> {
         let mut given = Owned(sources);
         let mut sources = Sources::default();
@@ -193,9 +201,12 @@ const OPTIONS_FORM: &str = "{schema, variables, functions, sources, resultType, 
 /// The options are dropped without recursion on every way out, the constructor's too: a schema
 /// among them nests up to 1,000 levels (0.40 #57).
 fn read_options(options: &JsValue) -> Result<Owned, JsValue> {
-    let options = Owned(from_js(options, "options")?);
+    let variables = convert::member(options, "variables");
+    convert::refuse_left_out(&variables, "options.variables")?;
+    Sources::refuse_left_out(&convert::member(options, "sources"), "options.sources")?;
+    let options = Owned(convert::given(options, "options")?);
     let unknown = match &options.0 {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::Object(options)) => {
             (options.keys()).find(|name| !OPTIONS.contains(&name.as_str()))
         }
@@ -221,10 +232,9 @@ fn read_options(options: &JsValue) -> Result<Owned, JsValue> {
 #[wasm_bindgen(js_name = schemaReport, skip_typescript)]
 pub fn schema_report(schema: JsValue, sources: Option<JsValue>) -> Result<JsValue, JsValue> {
     crate::convert::install_hooks();
-    let sources = match &sources {
-        Some(sources) => Sources::read(from_js(sources, "sources")?)?,
-        None => Sources::default(),
-    };
+    let sources = sources.unwrap_or(JsValue::UNDEFINED);
+    Sources::refuse_left_out(&sources, "sources")?;
+    let sources = Sources::read(convert::given(&sources, "sources")?)?;
     let doc = Owned(from_js(&schema, "schema")?);
     let doc = (doc.0.as_ref()).ok_or_else(|| type_error("schema has no JSON form"))?;
     let (_, report) = sources.load(doc, true, "schema")?;
@@ -402,8 +412,7 @@ impl LanguageService {
     /// Throws a `TypeError` when `reads` is not in the form `reads()` returns.
     #[wasm_bindgen(skip_typescript)]
     pub fn uses(&self, reads: JsValue) -> Result<JsValue, JsValue> {
-        let reads = match from_js(&reads, "reads")? {
-            // A derived `Deserialize` would take an array for its fields in order.
+        let reads = match convert::given(&reads, "reads")? {
             Some(reads @ Value::Object(_)) => {
                 jlens_core::deserialize_json::<jlens_core::reads::Reads>(reads)
                     .map_err(|e| type_error(&format!("invalid reads: {e}")))?
@@ -433,7 +442,7 @@ impl LanguageService {
         let expression = jlens_core::Expression::compile(text)
             .map_err(|e| crate::convert::js_error(&e, &offsets))?;
         // Held in `Owned`, which drops it without recursion when a new path is not a string.
-        let renames = match from_js(&renames, "renames")? {
+        let renames = match convert::given(&renames, "renames")? {
             Some(table @ Value::Object(_)) => Owned(Some(table)),
             other => {
                 drop(Owned(other));

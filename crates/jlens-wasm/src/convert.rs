@@ -74,17 +74,61 @@ pub fn optional_text(value: Option<&JsValue>, what: &str) -> Result<Option<Strin
     }
 }
 
+/// The levels of arrays and objects a value nests, as many as `Document::parse` reads.
+pub const LEVELS: usize = 1_000;
+
 /// Converts a JS value to JSON, through `JSON.stringify`. `undefined` (and values that
-/// stringify to nothing, such as functions) become `None`.
+/// stringify to nothing, such as functions) become `None`: for a value of the expression's, its
+/// input or a variable. The options and declarations of a call are read by [`given`].
 pub fn from_js(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
+    from_js_within(value, what, LEVELS)
+}
+
+/// As [`from_js`], of a value that nests at most `levels` levels.
+pub fn from_js_within(
+    value: &JsValue,
+    what: &str,
+    levels: usize,
+) -> Result<Option<Value>, JsValue> {
     if value.is_undefined() {
         return Ok(None);
     }
     let text = stringify(value, what)?;
     match text.as_string() {
-        Some(text) => parse_json(&text, what).map(Some),
+        Some(text) => parse_json(&text, what, levels).map(Some),
         None => Ok(None),
     }
+}
+
+/// The JSON of `value`, the options or declarations of a call named `what`: `None` for
+/// `undefined` and `null`, which both mean that none are given. A function or a symbol in their
+/// place, or in that of one of their members, is a `TypeError`: `JSON.stringify` leaves it out,
+/// so the call would go on as if it had not been given (0.40 #62).
+pub fn given(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    refuse_left_out(value, what)?;
+    match from_js(value, what)? {
+        Some(Value::Null) => Ok(None),
+        Some(json) => Ok(Some(json)),
+        None => Err(type_error(&format!("{what} has no JSON form"))),
+    }
+}
+
+/// A `TypeError` when `value`, named `what`, or one of its members is a function or a symbol.
+pub fn refuse_left_out(value: &JsValue, what: &str) -> Result<(), JsValue> {
+    match left_out(value, what)?.as_string() {
+        Some(name) => Err(type_error(&format!(
+            "{name} is a function or a symbol, which has no JSON form"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Member `name` of `value`; `undefined` when it cannot be read.
+pub fn member(value: &JsValue, name: &str) -> JsValue {
+    js_sys::Reflect::get(value, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 
 /// `JSON.stringify(value)`, its exception a `TypeError` that names `what`. The exception's
@@ -130,12 +174,12 @@ pub fn document(value: &JsValue, what: &str) -> Result<Option<jlens_core::Docume
 }
 
 /// Parses the JSON text of a JavaScript value as the input is read: arrays and objects nested
-/// up to 1,000 levels (`serde_json` alone stops at 128), and a lone surrogate U+FFFD.
-pub fn parse_json(text: &str, what: &str) -> Result<Value, JsValue> {
+/// up to `levels` levels (`serde_json` alone stops at 128), and a lone surrogate U+FFFD.
+fn parse_json(text: &str, what: &str, levels: usize) -> Result<Value, JsValue> {
     well_formed(text, |text| {
         let mut deserializer = serde_json::Deserializer::from_str(text);
         deserializer.disable_recursion_limit();
-        let value = serde::de::DeserializeSeed::deserialize(Deep(0), &mut deserializer)?;
+        let value = serde::de::DeserializeSeed::deserialize(Deep(levels), &mut deserializer)?;
         deserializer.end()?;
         Ok(value)
     })
@@ -196,22 +240,23 @@ fn replace_lone_surrogates(text: &str) -> Option<String> {
     (copied > 0).then(|| out + &text[copied..])
 }
 
-/// Deserializes a `serde_json::Value` at depth `.0`: an array or object nested more than 1,000
-/// levels deep fails, as in `Document::parse`, and so does one for which the stack is too small
+/// Deserializes a `serde_json::Value` that nests at most `.0` levels: an array or object nested
+/// deeper fails, as in `Document::parse`, and so does one for which the stack is too small
 /// (WebAssembly's cannot grow).
 struct Deep(usize);
 
 impl Deep {
+    /// The levels left inside an array or object at this one.
     fn deeper<E: serde::de::Error>(&self) -> Result<usize, E> {
-        if self.0 >= 1_000 {
+        let Some(left) = self.0.checked_sub(1) else {
             return Err(E::custom("a value is nested more than 1000 levels deep"));
-        }
+        };
         if jlens_core::stack::exhausted() {
             return Err(E::custom(
                 "the stack is too small for a value nested so deeply",
             ));
         }
-        Ok(self.0 + 1)
+        Ok(left)
     }
 }
 
@@ -260,10 +305,10 @@ impl<'de> serde::de::Visitor<'de> for Deep {
 
     // What was read before an error is dropped without recursion (0.39 #40).
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let depth = self.deeper()?;
+        let left = self.deeper()?;
         let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
         loop {
-            match seq.next_element_seed(Deep(depth)) {
+            match seq.next_element_seed(Deep(left)) {
                 Ok(Some(item)) => items.push(item),
                 Ok(None) => return Ok(Value::Array(items)),
                 Err(e) => {
@@ -275,11 +320,11 @@ impl<'de> serde::de::Visitor<'de> for Deep {
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let depth = self.deeper()?;
+        let left = self.deeper()?;
         let mut fields = serde_json::Map::new();
         loop {
             let field = map.next_key::<String>().and_then(|key| match key {
-                Some(key) => Ok(Some((key, map.next_value_seed(Deep(depth))?))),
+                Some(key) => Ok(Some((key, map.next_value_seed(Deep(left))?))),
                 None => Ok(None),
             });
             match field {
@@ -381,7 +426,7 @@ let set = 0;
 
 // Writes the tag and number of option `i` into `read`. The tag is 0 for undefined or null, 1 for
 // a number, 2 for a Date (`now` only: its time, NaN when invalid), 3 for a string (`now` only,
-// kept for jlensNow) and 4 for anything else. No code of the caller runs here: a Date is told
+// kept until jlensNow gives it) and 4 for anything else. No code of the caller runs here: a Date is told
 // by `getTime`, which throws for anything else, not by `Object.prototype.toString`, which reads
 // `Symbol.toStringTag` (a getter there could evaluate, and write the options of its call).
 function put(i, v) {
@@ -442,7 +487,19 @@ export function jlensOptionsRead() {
 }
 
 export function jlensNow() {
-  return nowText;
+  const text = nowText;
+  nowText = "";
+  return text;
+}
+
+// `what`, the name of `value`, when it is a function or a symbol, or `what.key` for the first of
+// its members that is one; undefined when there is none.
+export function jlensLeftOut(value, what) {
+  const leftOut = (v) => typeof v === "function" || typeof v === "symbol";
+  if (leftOut(value)) return what;
+  if (typeof value !== "object" || value === null) return undefined;
+  const key = Object.keys(value).find((key) => leftOut(value[key]));
+  return key === undefined ? undefined : `${what}.${key}`;
 }
 "#)]
 extern "C" {
@@ -454,6 +511,8 @@ extern "C" {
     fn options_read() -> js_sys::Float64Array;
     #[wasm_bindgen(js_name = jlensNow)]
     fn options_now() -> String;
+    #[wasm_bindgen(catch, js_name = jlensLeftOut)]
+    fn left_out(value: &JsValue, what: &str) -> Result<JsValue, JsValue>;
 }
 
 thread_local! {
@@ -497,6 +556,8 @@ pub fn options(options: Option<&JsValue>) -> Result<Options, JsValue> {
         3 => Opt::Text,
         _ => Opt::Other,
     };
+    // Taken here, for the helper not to keep it when an option before it is refused.
+    let now_text = matches!(get(6), Opt::Text).then(options_now);
     // A non-negative integer below 2^64.
     let integer = |i: usize, key: &str| -> Result<Option<u64>, JsValue> {
         match get(i) {
@@ -533,7 +594,7 @@ pub fn options(options: Option<&JsValue>) -> Result<Options, JsValue> {
     let now = match get(6) {
         Opt::Unset => None,
         Opt::Number(ms) | Opt::Date(ms) => Some(millis(ms)),
-        Opt::Text => Some(timestamp(&options_now())),
+        Opt::Text => Some(timestamp(&now_text.unwrap_or_default())),
         Opt::Other => Some(None),
     };
     if let Some(now) = now {

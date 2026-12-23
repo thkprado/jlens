@@ -56,20 +56,42 @@ const MAX_NESTING = 1000;
 // The `n` of a level read again value by value, its JSON text refused.
 const AGAIN = 0xffffffff;
 
+const tagOf = Object.prototype.toString;
+const isRawJSON = JSON.isRawJSON ?? (() => false);
+const NO_KEYS = [];
+
 // The value JSON.stringify writes for `v`, the value of `key`: what `toJSON` returns, and a
-// boxed primitive unwrapped.
+// boxed primitive unwrapped. The prototypes tell the objects that box nothing, almost all of them,
+// at no cost V8 shows (asking each object for its tag cost 3% of a sum, 0.40 #62); `unbox` tells
+// those they cannot. Only a boxed primitive given the prototype of a plain object is missed.
 function unwrap(v, key) {
   if ((typeof v === "object" && v !== null) || typeof v === "bigint") {
     const toJSON = v.toJSON;
     if (typeof toJSON === "function") v = toJSON.call(v, key);
   }
-  if (typeof v === "object" && v !== null) {
-    if (v instanceof Number) v = Number(v);
-    else if (v instanceof String) v = String(v);
-    else if (v instanceof Boolean) v = v.valueOf();
-    else if (v instanceof BigInt) throw new TypeError(BIGINT);
-  }
+  if (typeof v === "object" && v !== null && (!(v instanceof Object) || v instanceof Number
+    || v instanceof String || v instanceof Boolean || v instanceof BigInt)) v = unbox(v);
   return v;
+}
+
+// The primitive that the object `v` boxes, or `v` when it boxes none, as JSON.stringify tells
+// it: by an internal slot, which a boxed primitive of another realm has, and a Proxy of one or an
+// object that inherits from Number.prototype has not. It is asked for no key, so that an object
+// is `{}`, and is given `v` by a `toJSON`, so that it does not call that of `v` again. Of a
+// boxed BigInt it throws, as of any.
+function unbox(v) {
+  if (Array.isArray(v)) return v;
+  // An object of another realm, or with no prototype, as most here are: its tag is enough, and
+  // takes a tenth of the time.
+  if (!(v instanceof Object) && !isRawJSON(v)) {
+    try {
+      if (tagOf.call(v) === "[object Object]") return v;
+    } catch {
+      // Its own Symbol.toStringTag threw, which JSON.stringify does not read.
+    }
+  }
+  const json = JSON.stringify({ toJSON: () => v }, NO_KEYS);
+  return json === "{}" ? v : JSON.parse(json);
 }
 
 // `s` for the text of a level: its last code unit replaced with U+FFFD, as a string alone reads

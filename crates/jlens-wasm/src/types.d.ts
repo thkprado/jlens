@@ -34,38 +34,38 @@ export type Callable = ((...args: any[]) => unknown) & { readonly arity: number 
  */
 export interface EvaluateOptions {
   /** Maximum duration of one evaluation, in milliseconds (error `D1012`). */
-  timeout?: number;
+  timeout?: number | null;
   /** Maximum evaluation depth (default 500; error `D1011`). */
-  maxDepth?: number;
+  maxDepth?: number | null;
   /**
    * Maximum number of evaluation steps (error `U1006`): each node evaluated, each function
    * called back, each 1,024 steps of a regular expression's backtracking and each 1,024 values
    * a walk over arrays and objects visits. The same
    * expression, input and options take the same steps on every machine and natively.
    */
-  maxSteps?: number;
+  maxSteps?: number | null;
   /** Maximum length, in bytes of UTF-8, of a string the evaluation builds (default 256 MiB; error `U1001`). */
-  maxStringLength?: number;
+  maxStringLength?: number | null;
   /** Maximum number of items of an array the evaluation builds (default 16,777,216; error `U1001`). */
-  maxArrayLength?: number;
+  maxArrayLength?: number | null;
   /**
    * Maximum size of the result as compact JSON text, in bytes (default 256 MiB; error `U1001`).
    * It also limits the arguments of a host function. A value that appears several times counts
    * each time.
    */
-  maxResultSize?: number;
+  maxResultSize?: number | null;
   /**
    * Maximum number of entries in the backtrack stack of a regular expression's match (default
    * 7,864,320, about five a character for `^(a|b)*$`; error `U1001`).
    */
-  maxBacktrackStack?: number;
+  maxBacktrackStack?: number | null;
   /**
    * The evaluation's timestamp for `$now()` and `$millis()`: an integer number of milliseconds
    * since the epoch, a valid `Date` or an ISO 8601 timestamp. Default: the system clock.
    */
-  now?: number | Date | string;
+  now?: number | Date | string | null;
   /** Seed for `$random()` and `$shuffle()`: the same seed gives the same results. */
-  seed?: number;
+  seed?: number | null;
 }
 
 /** A range of the expression source, in UTF-16 code units (`end` is exclusive). */
@@ -132,8 +132,8 @@ export interface CaptureLimits {
 /** Options of `evaluateWithAudit`. */
 export interface AuditOptions extends EvaluateOptions {
   /** Default `"decisions"`. */
-  level?: AuditLevel;
-  limits?: Partial<CaptureLimits>;
+  level?: AuditLevel | null;
+  limits?: Partial<CaptureLimits> | null;
 }
 
 /** The result of `evaluateWithAudit`. */
@@ -796,7 +796,7 @@ export class Expression {
    * input document). Returns `undefined` when the result is undefined; throws a `JlensError`
    * when the evaluation fails.
    */
-  evaluate(input?: unknown, bindings?: Bindings | null, options?: EvaluateOptions): unknown;
+  evaluate(input?: unknown, bindings?: Bindings | null, options?: EvaluateOptions | null): unknown;
   /**
    * Like `evaluate`, with the input document and the result as JSON text. This avoids
    * converting large documents to and from JavaScript objects. The fields of the input that the
@@ -805,19 +805,27 @@ export class Expression {
   evaluateJson(
     input?: string | null,
     bindings?: Bindings | null,
-    options?: EvaluateOptions,
+    options?: EvaluateOptions | null,
   ): string | undefined;
   /**
    * Evaluates the expression against a `Document` converted beforehand, which avoids converting
    * the input on every call. Use it to evaluate several expressions against one document.
    */
-  evaluateDocument(document: Document, bindings?: Bindings | null, options?: EvaluateOptions): unknown;
+  evaluateDocument(
+    document: Document,
+    bindings?: Bindings | null,
+    options?: EvaluateOptions | null,
+  ): unknown;
   /**
    * Evaluates the expression and records how the result was reached. Evaluation errors are
    * reported in the returned `error`, not thrown; an exception of a host function is reported
    * with its `code` (or its `name`) and its `message`.
    */
-  evaluateWithAudit(input?: unknown, bindings?: Bindings | null, options?: AuditOptions): AuditResult;
+  evaluateWithAudit(
+    input?: unknown,
+    bindings?: Bindings | null,
+    options?: AuditOptions | null,
+  ): AuditResult;
   /**
    * Makes `implementation` available as `$name` in every evaluation, as jsonata-js does. With a
    * `signature` (such as `<n-n?:n>`), arguments are checked before each call, as for built-in
@@ -825,7 +833,7 @@ export class Expression {
    * `JlensError` when the signature is invalid, and a `TypeError` when `implementation` is not
    * a function. A function registered during an evaluation serves the next ones.
    */
-  registerFunction(name: string, implementation: HostFunction, signature?: string): void;
+  registerFunction(name: string, implementation: HostFunction, signature?: string | null): void;
   /**
    * The fields of the input and of the bindings the expression reads: an input cut down to them
    * gives the same result. The functions in `bindings`, and those registered on the expression,
@@ -1035,11 +1043,13 @@ export function usesChanges(old: Uses, current: Uses): UsesChanges;
  * Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
  * `overrides` adds titles, descriptions, allowed values and hidden fields by path, such as
  * `"items[].type"`.
- * Paths missing from the samples are declared; a malformed path or override throws a `TypeError`.
+ * Paths missing from the samples are declared; a malformed path or override, or a path of more
+ * than 64 steps, throws a `TypeError`. The schema describes 64 levels of fields and items, those
+ * a `LanguageService` reads: what is deeper in a sample is left unknown.
  */
 export function inferSchema(
   samples: unknown[],
-  overrides?: Record<string, SchemaOverride>,
+  overrides?: Record<string, SchemaOverride> | null,
 ): JsonSchema;
 
 /** An override path the samples lack (see `missingOverridePaths`). */
@@ -1053,12 +1063,12 @@ export interface MissingOverridePath {
 /**
  * The paths of `overrides` that the samples lack, in path order: the fields `inferSchema`
  * declares for them. A field may be declared on purpose, but a misspelt path does the same, so
- * show them as warnings. Throws as `inferSchema` does for invalid samples or overrides; malformed
- * paths are left out.
+ * show them as warnings. Throws as `inferSchema` does for invalid samples or overrides; the
+ * paths it refuses are left out.
  */
 export function missingOverridePaths(
   samples: unknown[],
-  overrides: Record<string, SchemaOverride>,
+  overrides?: Record<string, SchemaOverride> | null,
 ): MissingOverridePath[];
 
 /**
@@ -1066,4 +1076,4 @@ export function missingOverridePaths(
  * `quote` when it can be, other values as JSON. Throws a `TypeError` for another quote, or a value
  * without a JSON form (`undefined`, a function).
  */
-export function valueLiteral(value: unknown, quote?: '"' | "'"): string;
+export function valueLiteral(value: unknown, quote?: '"' | "'" | null): string;

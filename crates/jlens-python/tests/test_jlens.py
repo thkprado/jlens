@@ -1489,7 +1489,8 @@ def test_reads_and_union_reads():
     assert jlens.union_reads([]) == {"bindings": {}}
     with pytest.raises(TypeError):
         jlens.union_reads({})
-    for bad in [[{"input": False}], [{"inputs": True}], [1]]:
+    # An array was taken for the members of a `Reads` in their order (0.40 #62).
+    for bad in [[{"input": False}], [{"inputs": True}], [1], [[True, {"x": True}, True]], [[]]]:
         with pytest.raises(ValueError):
             jlens.union_reads(bad)
     with pytest.raises(TypeError):

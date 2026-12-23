@@ -20,6 +20,10 @@
       if (!response.ok) throw new Error(`${path}: ${response.status}`);
       return response.text();
     };
+    // A frame has the page's objects under constructors of its own.
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    const env = { virtualTime: true, load, realm: (source) => frame.contentWindow.eval(source) };
     const global = new URLSearchParams(location.search).has("global");
     let jlens = module;
     let failed = 0;
@@ -41,7 +45,7 @@
         // Shown by `cargo xtask wasm-test` when the page hangs.
         console.log(`jlens test: ${name}`);
         try {
-          await run(jlens, { virtualTime: true, load });
+          await run(jlens, env);
           log.textContent += `ok   ${name}\n`;
         } catch (err) {
           failed++;

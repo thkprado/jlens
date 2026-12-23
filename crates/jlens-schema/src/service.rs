@@ -6,7 +6,7 @@
 
 use jlens_core::ast::{BinaryOp, Node, NodeKind, Span, Stage};
 use jlens_core::signature::{Repeat, Signature, match_arguments};
-use jlens_core::{Ast, Diagnostic, Severity, parse_recover_as_body};
+use jlens_core::{Ast, Diagnostic, FromObject, Severity, parse_recover_as_body};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -382,10 +382,9 @@ pub struct SignatureHelp {
 /// A function the host application provides (a `jlens_core::HostFunction`), declared to the
 /// language service so that it is completed and documented like a built-in function.
 ///
-/// It deserializes from `{"name", "signature", "params", "summary"}`; all but `name` are
-/// optional.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// It deserializes from an object, `{"name", "signature", "params", "summary"}`; all but `name`
+/// are optional, and a name that is empty, or `$` alone, is refused.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct FunctionDecl {
     /// The name, without the leading `$`.
     pub name: String,
@@ -396,6 +395,37 @@ pub struct FunctionDecl {
     pub params: Vec<String>,
     /// One-line description.
     pub summary: String,
+}
+
+// From an object alone, whoever reads it: a derived `Deserialize` would take an array for the
+// fields in their order.
+impl<'de> Deserialize<'de> for FunctionDecl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Given {
+            name: String,
+            #[serde(default)]
+            signature: Option<String>,
+            #[serde(default)]
+            params: Vec<String>,
+            #[serde(default)]
+            summary: String,
+        }
+        let FromObject(given) = FromObject::<Given>::deserialize(deserializer)?;
+        // An empty one would be completed as `$`, which is the context value.
+        if matches!(given.name.as_str(), "" | "$") {
+            return Err(serde::de::Error::custom(
+                "the `name` of a function is empty",
+            ));
+        }
+        Ok(FunctionDecl {
+            name: given.name,
+            signature: given.signature,
+            params: given.params,
+            summary: given.summary,
+        })
+    }
 }
 
 impl FunctionDecl {

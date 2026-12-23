@@ -316,20 +316,23 @@ fn deep_shapes_are_walked_within_the_stack() {
 }
 
 #[test]
-fn override_paths_take_at_most_1000_steps() {
+fn override_paths_take_at_most_64_steps() {
     // Each step of a path that an override creates is a shape inside the one before: a longer
-    // path built a chain of shapes deeper than any value, which overflowed the stack (0.39 #20).
+    // path built a chain of shapes deeper than any value, which overflowed the stack (0.39 #20),
+    // and past 64 one whose schema did not load (0.40 #62).
     let path = |steps: usize| format!("{}a", "a.".repeat(steps - 1));
     let overrides = |path: &str| -> BTreeMap<String, Override> {
         let described = serde_json::from_value(json!({"description": "deep"})).unwrap();
         BTreeMap::from([(path.to_owned(), described)])
     };
     let mut schema = Schema::default();
-    assert!(schema.apply_overrides(&overrides(&path(1000))).is_empty());
-    let deepest = schema.shape_at(&path(1000)).unwrap();
+    assert!(schema.apply_overrides(&overrides(&path(64))).is_empty());
+    let deepest = schema.shape_at(&path(64)).unwrap();
     assert_eq!(deepest.description.as_deref(), Some("deep"));
+    let loaded = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+    assert_eq!(loaded.root, schema.root);
     // `[]` is a step too.
-    for longer in [format!("{}[]", path(1000)), path(1001), path(6000)] {
+    for longer in [format!("{}[]", path(64)), path(65), path(1000), path(6000)] {
         assert_eq!(
             schema.apply_overrides(&overrides(&longer)),
             std::slice::from_ref(&longer)
@@ -340,7 +343,21 @@ fn override_paths_take_at_most_1000_steps() {
                 .is_empty()
         );
     }
-    // The chain of 1,000 shapes compares, serializes and drops on a small stack (0.40 #9).
+    // Through a reference, the steps are those inside the definition: a recursive schema's
+    // paths may be longer.
+    let tree = json!({"type": "object", "properties": {"a": {"$ref": "#"}}});
+    let mut tree = Schema::from_json_schema(&tree).unwrap();
+    assert!(tree.apply_overrides(&overrides(&path(900))).is_empty());
+    let node = tree.shape_at(&path(900)).unwrap();
+    assert_eq!(node.description.as_deref(), Some("deep"));
+    // A chain of 1,000 shapes, made in code, compares, serializes and drops on a small stack
+    // (0.40 #9).
+    let mut schema = Schema::default();
+    let mut deepest = &mut schema.root;
+    for _ in 0..1000 {
+        deepest = &mut deepest.fields.entry("a".to_owned()).or_default().shape;
+    }
+    deepest.description = Some("deep".to_owned());
     for kib in [128, 256] {
         let (schema, copy) = (schema.clone(), schema.clone());
         std::thread::Builder::new()
@@ -354,6 +371,44 @@ fn override_paths_take_at_most_1000_steps() {
             .join()
             .unwrap();
     }
+}
+
+#[test]
+fn the_schema_inferred_from_a_sample_of_any_depth_loads() {
+    // A sample nested more than 64 levels gave a schema that the load refused as nested too deep
+    // (0.40 #62).
+    fn nest(kind: usize, level: usize, inside: Value) -> Value {
+        match (kind, level % 3) {
+            (0, _) | (2, 1 | 2) => json!({"a": inside, "b": 1}),
+            _ => json!([inside, {"c": "x"}]),
+        }
+    }
+    for levels in [1, 62, 63, 64, 65, 66, 200, 1000] {
+        for kind in 0..3 {
+            let sample = (0..levels).fold(json!("x"), |inside, i| nest(kind, i, inside));
+            let samples = [sample, json!(null)];
+            let schema = Schema::infer(&samples);
+            let written = schema.to_json_schema();
+            let loaded = Schema::from_json_schema(&written)
+                .unwrap_or_else(|e| panic!("{levels} levels of kind {kind}: {e}"));
+            assert_eq!(loaded.root, schema.root.without_state(), "{levels}, {kind}");
+            jlens_core::drop_json(written);
+            samples.into_iter().for_each(jlens_core::drop_json);
+        }
+    }
+    // The last level tells an object and an array, not what they hold.
+    let sample = (0..65).fold(json!({"deep": 1}), |inside, _| json!({ "a": inside }));
+    let schema = Schema::infer(&[sample]);
+    let path = |steps: usize| format!("{}a", "a.".repeat(steps - 1));
+    let last = schema.shape_at(&path(64)).unwrap();
+    assert_eq!(last.type_summary(), "object");
+    assert!(last.fields.is_empty());
+    let service = LanguageService::new(Some(schema));
+    let read = format!("{}.any", path(65));
+    assert!(
+        service.diagnostics(&read).is_empty(),
+        "nothing is known there"
+    );
 }
 
 #[test]

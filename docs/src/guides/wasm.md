@@ -185,7 +185,8 @@ expr.free();                                 // release it (or let the garbage c
 
 - **`input`** can be any JSON-compatible value. `undefined`, or no argument, means there is no
   input document, so `$` is undefined. Values are read as `JSON.stringify` reads them. As a
-  result, `Date` objects become strings, and functions and `undefined` fields are dropped. See
+  result, `Date` objects become strings, functions and `undefined` fields are dropped, and a boxed
+  primitive (`new Number(42)`) is its value, one of another realm (a frame, `node:vm`) too. See
   [how the input is read](#how-the-input-is-read).
 - **`bindings`** is an object of variables and functions: `{limit: 10}` makes `$limit`
   available, and a function becomes a [host function](#host-functions). A variable, like a
@@ -197,7 +198,7 @@ expr.free();                                 // release it (or let the garbage c
   a `Date` or an ISO 8601 timestamp, within 8.64e15 ms of 1970 as a JavaScript date), and `seed` fixes `$random()` and `$shuffle()`. The
   options are read from the object, unlike the input: each once, as a property, so a getter
   or an inherited option works, and `toJSON` is not called. `undefined` and `null` mean the
-  default; a number must be finite, so `NaN` or `Infinity` throws a `TypeError`, as an invalid
+  default, for one option and for all of them; a number must be finite, so `NaN` or `Infinity` throws a `TypeError`, as an invalid
   `Date` does.
 - **The result** is a plain value, or `undefined` when the expression evaluates to undefined.
   Numbers are the same as in jsonata-js. An object of the result is a JavaScript object, so its
@@ -514,7 +515,13 @@ const schema = inferSchema([doc1, doc2], {
 
 An override with another key throws a `TypeError`, and one with the names of before 0.40
 (`label`, `hidden`, `domain`) names the keyword that replaced them (`title`, `x-jlens-hidden`,
-`x-jlens-domain`).
+`x-jlens-domain`). A path takes at most 64 steps, and a sample may nest 1,000 levels, as the input
+of `evaluate`: the schema describes the first 64, those a `LanguageService` reads.
+
+What the functions of this section and the options of the language service take is data, read as
+`JSON.stringify` reads it, with one difference: a function or a symbol, which has no JSON form and
+would be left out without a word, throws a `TypeError` that names it (`overrides.a is a function or
+a symbol, …`). `null` is as `undefined` for an argument or an option that may be left out.
 
 The result is an ordinary JSON Schema object. Store it, edit it by hand, or pass it to
 `LanguageService`.
@@ -559,7 +566,7 @@ The constructor takes one object of options, each optional:
 |---|---|
 | `schema` | The JSON Schema of the input documents. Without one, functions and variables are still completed |
 | `variables` | The variables the expressions are evaluated with: its keys are their names, with or without `$`, and its values are schemas, or `null` when the shape is unknown |
-| `functions` | The host functions, as `{name, signature, params, summary}` objects. They are completed first, and hover and signature help show them |
+| `functions` | The host functions, as `{name, signature, params, summary}` objects, of which `name` alone is required. They are completed first, and hover and signature help show them |
 | `sources` | The documents that the `$ref`s of the schemas lead to, [below](#a-schema-in-several-documents) |
 | `resultType`, `contextPath` | What the expressions are, [below](#the-type-of-the-result-and-the-context) |
 
@@ -924,7 +931,9 @@ complete page with no build step, published with this book as the
   by a schema inferred from the input document;
 - a panel of schema overrides, passed to `inferSchema` with the input document, so that the
   structure still follows the document and the overrides add titles, descriptions, hidden fields
-  and domains, and a shared link made before 0.40 opens with its overrides' keys renamed; the "Free shipping" example has some;
+  and domains, and a shared link made before 0.40 opens with its overrides' keys renamed; the "Free shipping" example has some.
+  What `inferSchema` refuses, malformed overrides or a document nested more than 1,000 levels, is
+  shown as an error, and the editor goes on without it;
 - live evaluation, in a Web Worker (`worker.js`), so that a slow expression never blocks
   typing;
 - the explanation and an audit tree viewer; clicking a node selects its source;
