@@ -51,6 +51,9 @@ final class Writer {
      */
     private IdentityHashMap<Object, Boolean> open;
 
+    /** The longest array every JVM can make, as the JDK's own collections count it. */
+    static final int LONGEST = Integer.MAX_VALUE - 8;
+
     /** The depth to which a cycle is looked for in the stack, with no set. */
     private static final int SCAN = 32;
 
@@ -227,7 +230,7 @@ final class Writer {
 
     private void text(String s) {
         byte[] utf8 = Native.utf8(s);
-        room(4 + utf8.length);
+        room(4L + utf8.length);
         u32(utf8.length);
         System.arraycopy(utf8, 0, out, at, utf8.length);
         at += utf8.length;
@@ -238,8 +241,22 @@ final class Writer {
         at += 4;
     }
 
-    private void room(int more) {
-        if (at + more > out.length) out = Arrays.copyOf(out, Math.max(out.length * 2, at + more));
+    private void room(long more) {
+        if (more > out.length - at) out = Arrays.copyOf(out, longer(out.length, at + more));
+    }
+
+    /**
+     * The length of the array that takes the place of one of {@code length} items and holds
+     * {@code needed}: at least twice as long, up to {@link #LONGEST}. In {@code int}, the sums
+     * passed 2 GiB as negative numbers, and the array did not grow (0.40 #63).
+     *
+     * @throws OutOfMemoryError when no array holds as many
+     */
+    static int longer(int length, long needed) {
+        if (needed > LONGEST) {
+            throw new OutOfMemoryError("jlens: an array of " + needed + " items, past the longest");
+        }
+        return (int) Math.max(needed, Math.min(length * 2L, LONGEST));
     }
 
     private IllegalArgumentException fail(String message) {

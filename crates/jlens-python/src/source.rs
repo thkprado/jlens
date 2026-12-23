@@ -12,10 +12,10 @@
 //! values read by the functions of the built-in types, never by the items' own methods, which a
 //! subclass may define (`convert::scalar`): an `int` beyond 64 bits by `int.__float__`, a `str`
 //! with a lone surrogate by `str.encode`. Nor does a collection run its finalizers there: since
-//! Python 3.12 it runs only between bytecodes, never when an object is allocated. Two cases are
-//! left, neither on free-threaded Python, where the lock is nothing more than the GIL: on Python
-//! 3.10, the name of a type in an error message is its `__name__`, which a metaclass can define,
-//! and the read stops at that error; and on 3.10 and 3.11, the rare items that allocate Python
+//! Python 3.12 it runs only between bytecodes, never when an object is allocated. The name of a
+//! type in an error message is what `type` tells of it, not the `__name__` that a metaclass can
+//! define (`convert::type_name`, 0.40 #63). One case is left, not on free-threaded Python, where
+//! the lock is more than the GIL: on Python 3.10 and 3.11, the rare items that allocate Python
 //! objects (those two, and error messages) can start a collection.
 //!
 //! The arrays and objects of a level are written as members of one [`Level`], so that each
@@ -28,7 +28,7 @@
 //! a `str` nor hashes it. That lookup can call the `__eq__` of a key that is not a `str`, whose
 //! hash collides with the key's; such a `dict` fails when it is read whole. An exception that
 //! `__eq__` raises stops the evaluation with `U1004`, and one that is not an `Exception`
-//! (`KeyboardInterrupt`) is raised instead ([`Reading`]). An index into a
+//! (`KeyboardInterrupt`), or that its text raises, is raised instead ([`Reading`]). An index into a
 //! `list` or a `tuple` not read whole yet reads the items it picks (`length`, `read_item`).
 
 use std::cell::RefCell;
@@ -77,12 +77,27 @@ impl<'k> Reading<'k> {
     }
 
     /// The message of `err`, raised by Python code a read ran, which stops the evaluation
-    /// with `U1004`; one that is not an `Exception` is kept, to be raised.
+    /// with `U1004`; one that is not an `Exception` is kept, to be raised, and none of its code
+    /// runs. One raised as the text of `err` is read takes its place. PyO3's own text of an
+    /// exception lost it, and panicked on a type whose name it could not read (0.40 #63).
     fn failed(&self, py: Python<'_>, err: PyErr) -> String {
-        let message = err.to_string();
-        if !err.is_instance_of::<PyException>(py) {
-            self.fatal.borrow_mut().get_or_insert(err);
-        }
+        let value = err.value(py);
+        let mut message = convert::type_name(value);
+        let fatal = if err.is_instance_of::<PyException>(py) {
+            match convert::text_read(py, value.str().map(Bound::into_any)) {
+                Ok(text) => {
+                    if let Some(text) = text.filter(|text| !text.is_empty()) {
+                        message.push_str(": ");
+                        message.push_str(&text);
+                    }
+                    return message;
+                }
+                Err(fatal) => fatal,
+            }
+        } else {
+            err
+        };
+        self.fatal.borrow_mut().get_or_insert(fatal);
         message
     }
 }

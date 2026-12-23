@@ -41,7 +41,8 @@
 //! which: `options`, `read`, `reads`, `result`, `reader`, `functions`, `variables`, `values`,
 //! `function`, `reply`, `audit`, `schema`, `sources`, `service`, `uses`, `renames`, `input` or
 //! `documents`), and `U1001` when a table of handles is full. An unknown handle is reported
-//! before anything wrong with what the other handles hold. A reply handle of 0 means that no
+//! before anything wrong with what the other handles hold; those a buffer lists, once the list
+//! is in its form. A reply handle of 0 means that no
 //! buffer could be made for the reply. A reader that fails, or writes a level not in its form,
 //! fails the evaluation with `U1004`.
 //!

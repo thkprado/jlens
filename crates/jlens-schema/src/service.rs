@@ -1860,22 +1860,27 @@ impl LanguageService {
     }
 
     /// Declares a variable the expression is evaluated with (a binding), optionally with the
-    /// shape of its value. A shape that refers to the definitions of a schema
-    /// ([`Shape::references`]), as a recursive one does, is declared with that schema by
-    /// [`LanguageService::with_variable_schema`]: here its references are unknown.
-    pub fn with_variable(mut self, name: impl Into<String>, shape: Option<Shape>) -> Self {
+    /// shape of its value, in place of one of the same name. A shape that refers to the
+    /// definitions of a schema ([`Shape::references`]), as a recursive one does, is declared with
+    /// that schema by [`LanguageService::with_variable_schema`]: here its references are unknown.
+    pub fn with_variable(self, name: impl Into<String>, shape: Option<Shape>) -> Self {
         let schema = shape.map(|root| Schema {
             root,
             ..Schema::default()
         });
-        self.variables.push((name.into(), schema));
-        self
+        self.declare_variable(name.into(), schema)
     }
 
     /// Declares a variable the expression is evaluated with (a binding), whose value `schema`
-    /// describes.
-    pub fn with_variable_schema(mut self, name: impl Into<String>, schema: Schema) -> Self {
-        self.variables.push((name.into(), Some(schema)));
+    /// describes, in place of one of the same name.
+    pub fn with_variable_schema(self, name: impl Into<String>, schema: Schema) -> Self {
+        self.declare_variable(name.into(), Some(schema))
+    }
+
+    /// One variable for each name, the last declared, as an evaluation keeps the last bound.
+    fn declare_variable(mut self, name: String, schema: Option<Schema>) -> Self {
+        self.variables.retain(|(n, _)| *n != name);
+        self.variables.push((name, schema));
         self
     }
 

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use jlens_core::Options;
+use jlens_core::{FromObject, Options};
 use serde::Deserialize;
 
 use crate::handles::Table;
@@ -38,7 +38,8 @@ const MAX_NOW: u64 = 8_640_000_000_000_000;
 /// `maxSteps`, `maxStringLength`, `maxArrayLength`, `maxResultSize`, `maxBacktrackStack`, `now`
 /// (milliseconds since the epoch, within 8.64e15 either way) and `seed`. The error is a message.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Options, String> {
-    let given: Given = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let FromObject(given) =
+        serde_json::from_slice::<FromObject<Given>>(bytes).map_err(|e| e.to_string())?;
     let timeout = given
         .timeout
         .map(|ms| {

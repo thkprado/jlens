@@ -116,7 +116,10 @@ public final class Bindings implements AutoCloseable {
         cleanable.clean();
     }
 
-    /** Builds {@link Bindings}. A name is given with or without its leading {@code $}. */
+    /**
+     * Builds {@link Bindings}. A name is given with or without its leading {@code $}. A lone
+     * surrogate in it is U+FFFD, as in the expression; two names that become one are the same.
+     */
     public static final class Builder {
         /** The values, and the host functions as {@link Entry}s, by name. */
         private final Map<String, Object> entries = new LinkedHashMap<>();
@@ -176,7 +179,9 @@ public final class Bindings implements AutoCloseable {
         }
 
         private void put(String name, Object entry) {
-            String key = name.startsWith("$") ? name.substring(1) : name;
+            // As the engine has it, each lone surrogate U+FFFD: two names that are one there are
+            // one here, and the last one bound wins (0.40 #63).
+            String key = Json.wellFormed(name.startsWith("$") ? name.substring(1) : name);
             entries.remove(key);
             entries.put(key, entry);
         }

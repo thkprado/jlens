@@ -381,6 +381,35 @@ All notable changes are recorded here. The format follows
 - The web editor example goes on past a document or a binding it cannot infer a schema from, and
   shows the error (0.40 #62). It stopped at a document nested 65 levels or more, and waited for
   ever for the result of one too deep for its worker's stack.
+- Python names a type without running the code of its metaclass (0.40 #63). The published wheel
+  for Python with the GIL read `__name__` through it and lost what it raised, `KeyboardInterrupt`
+  included: a value with no JSON form was an `Object of type ?`, an audit gave a host function's
+  exception the code `Exception`, and one raised by the `__eq__` of a key of the input ended in a
+  `PanicException`. What the text of that exception raises, when it is not an `Exception`, is
+  raised in its place, as it is for a host function's; it was lost.
+- In Python, no code runs of an exception that is not an `Exception` (0.40 #63). It still has the
+  `position` and `token` of the call of the host function that raised it, now set without its
+  `__getattr__`, its `__setattr__` or a property; what its class gives of the two stays.
+- A lone surrogate in the text of a Python exception is one U+FFFD in an audit, where it was
+  three, and one in its `code` no longer loses the code (0.40 #63).
+- In Python, `timeout` and `now` take an `int` by its value: the `__float__` of a subclass was
+  called, and its exception lost. One too large for a `float` raises a `ValueError`, where it
+  raised a `TypeError`, and an option past 64 bits is no longer told as negative (0.40 #63).
+- In Java, two names of `Bindings` that differ in a lone surrogate, which are one name in an
+  expression, are one in the builder too, and the last one bound is kept, as in Python and
+  WebAssembly: the host function won over a variable bound after it (0.40 #63).
+- The language service keeps the last of two variables declared with one name (`x` and `$x` in a
+  `jlens.json`), as it does of two functions, and an evaluation of two bindings: the first one's
+  schema was used (0.40 #63).
+- In Java, a buffer near 2 GiB grows as far as an array can (0.40 #63). Its new length was
+  computed in an `int`, which passed 2 GiB as a negative number: variables that take more failed
+  with an `ArrayIndexOutOfBoundsException`, now an `OutOfMemoryError` that tells the length, and a
+  map or a list of the input whose values do, and that is read whole, fails with a `U1004` that
+  says so.
+- The C API takes the options and the host functions of `jlens_bindings_new` from objects alone,
+  not from arrays of their members in order, and tells an unknown handle before anything wrong
+  with what the others hold in `jlens_bindings_new`, `jlens_schema_new` and
+  `jlens_uses_changes` too, as every other export does (0.40 #63).
 - In a workspace that is not trusted (`jlens lsp --untrusted`), nothing outside the folder is
   looked at through a link (0.40 #61). A link was followed before it was refused, so a
   repository could have the server ask a network share about a file; and a `$ref` through a link

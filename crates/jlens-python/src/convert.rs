@@ -9,7 +9,7 @@ use jlens_core::{Bindings, Options};
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{PyTypeInfo, intern};
 use serde_json::Value as Json;
 
@@ -66,19 +66,7 @@ pub fn scalar<'v>(value: &'v Bound<'_, PyAny>) -> Result<Option<Scalar<'v>>, Inv
     } else if value.is_instance_of::<PyInt>() {
         match value.extract::<i64>() {
             Ok(n) => Scalar::Int(n),
-            Err(_) if value.is_exact_instance_of::<PyInt>() => float(
-                value
-                    .extract::<f64>()
-                    .map_err(|e| Invalid::Value(e.to_string()))?,
-            ),
-            // `int.__float__` itself: `extract::<f64>` (`PyFloat_AsDouble`) would call the
-            // `__float__` of a subclass, Python code while a level is read (`source.rs`).
-            Err(_) => float(
-                PyInt::type_object(value.py())
-                    .call_method1(intern!(value.py(), "__float__"), (value,))
-                    .and_then(|n| n.extract::<f64>())
-                    .map_err(|e| Invalid::Value(e.to_string()))?,
-            ),
+            Err(_) => float(int_to_float(value).map_err(|e| Invalid::Value(e.to_string()))?),
         }
     } else if value.is_instance_of::<PyFloat>() {
         float(
@@ -99,6 +87,18 @@ pub fn scalar<'v>(value: &'v Bound<'_, PyAny>) -> Result<Option<Scalar<'v>>, Inv
             type_name(value)
         )));
     }))
+}
+
+/// The nearest `float` of an `int`, an error past the largest: by `int.__float__` itself, as
+/// `extract::<f64>` (`PyFloat_AsDouble`) would call the `__float__` of a subclass, Python code
+/// while a level is read (`source.rs`).
+fn int_to_float(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if value.is_exact_instance_of::<PyInt>() {
+        return value.extract();
+    }
+    PyInt::type_object(value.py())
+        .call_method1(intern!(value.py(), "__float__"), (value,))?
+        .extract()
 }
 
 fn float(n: f64) -> Scalar<'static> {
@@ -150,11 +150,41 @@ pub fn key<'v>(key: &'v Bound<'_, PyAny>) -> Result<Cow<'v, str>, String> {
     }
 }
 
-fn type_name(value: &Bound<'_, PyAny>) -> String {
-    value
-        .get_type()
-        .name()
-        .map_or_else(|_| "?".into(), |name| name.to_string())
+/// The attribute `name` of `value` as the built-in type `T`, which `value` is of, defines it. No
+/// Python code runs, where `value.name` could call the code of the value's own type.
+pub fn built_in<'py, T: PyTypeInfo>(
+    value: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = value.py();
+    T::type_object(py)
+        .getattr(intern!(py, "__dict__"))?
+        .get_item(name)?
+        .call_method1(intern!(py, "__get__"), (value,))
+}
+
+/// The name of the type of `value`. No Python code runs, since a level may be read under a lock
+/// (`source.rs`): PyO3's `name` calls the metaclass's before Python 3.11, and in the abi3 wheel
+/// on any Python, and what it raised was lost (0.40 #63).
+pub fn type_name(value: &Bound<'_, PyAny>) -> String {
+    built_in::<PyType>(value.get_type().as_any(), "__name__")
+        .ok()
+        .and_then(|name| Some(text(name.cast::<PyString>().ok()?).ok()?.into_owned()))
+        .unwrap_or_else(|| "?".into())
+}
+
+/// The text of `read`, what reading an attribute or the `str` of an exception gave: `None` when
+/// it is not a `str`, or when reading it raised an `Exception`. An exception raised that is not
+/// an `Exception` is the error, which takes the place of the exception read.
+pub fn text_read(py: Python<'_>, read: PyResult<Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+    match read {
+        Ok(read) => Ok(read
+            .cast::<PyString>()
+            .ok()
+            .and_then(|s| Some(text(s).ok()?.into_owned()))),
+        Err(e) if e.is_instance_of::<PyException>(py) => Ok(None),
+        Err(fatal) => Err(fatal),
+    }
 }
 
 /// A JSON value converted from Python, dropped without recursion: it nests up to 1,000 levels,
@@ -400,13 +430,7 @@ pub fn options(args: OptionArgs<'_, '_>) -> PyResult<Options> {
         let Some(value) = given(value) else {
             return Ok(None);
         };
-        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
-            return Err(PyTypeError::new_err(format!("{name} must be an int")));
-        }
-        value
-            .extract()
-            .map(Some)
-            .map_err(|_| PyValueError::new_err(format!("{name} must not be negative")))
+        whole(name, value).map(Some)
     };
     let mut out = Options::default();
     if let Some(value) = given(args.timeout) {
@@ -429,12 +453,23 @@ pub fn options(args: OptionArgs<'_, '_>) -> PyResult<Options> {
     Ok(out)
 }
 
-/// An `int` or a `float`, not a `bool`.
+/// An `int`, not a `bool`, from 0 to the largest `usize`; `what` names it in the exceptions.
+pub fn whole(what: &str, value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!("{what} must be an int")));
+    }
+    value
+        .extract()
+        .map_err(|_| PyValueError::new_err(format!("{what} must be from 0 to {}", usize::MAX)))
+}
+
+/// An `int` or a `float`, not a `bool`; an `int` past the largest `float` is infinite.
 fn number(value: &Bound<'_, PyAny>) -> Option<f64> {
     if value.is_instance_of::<PyBool>() {
-        return None;
-    }
-    if value.is_instance_of::<PyInt>() || value.is_instance_of::<PyFloat>() {
+        None
+    } else if value.is_instance_of::<PyInt>() {
+        Some(int_to_float(value).unwrap_or(f64::INFINITY))
+    } else if value.is_instance_of::<PyFloat>() {
         value.extract().ok()
     } else {
         None
@@ -566,12 +601,7 @@ pub fn audit_options(
         let name = key(&name)
             .map_err(|_| PyTypeError::new_err("the names of the limits must be str"))?
             .into_owned();
-        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
-            return Err(PyTypeError::new_err(format!("limit {name} must be an int")));
-        }
-        let value: usize = value
-            .extract()
-            .map_err(|_| PyValueError::new_err(format!("limit {name} must not be negative")))?;
+        let value = whole(&format!("limit {name}"), &value)?;
         let limits = &mut out.limits;
         *match name.as_str() {
             "max_items" => &mut limits.max_items,

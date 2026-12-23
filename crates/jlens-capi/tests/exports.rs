@@ -442,6 +442,8 @@ fn options_not_in_their_form_fail_with_u2005() {
         r#"{"now": 8640000000000001}"#,
         r#"{"now": -8640000000000001}"#,
         "[]",
+        // The members in their order, taken for an object's (0.40 #63).
+        "[null, null, null, null, null, null, null, null, 7]",
         "{",
     ] {
         let error = with_buffer(given, |b| jlens_options_new(b));
@@ -465,6 +467,135 @@ fn options_not_in_their_form_fail_with_u2005() {
         (&error["code"], &error["token"]),
         (&json!("U2002"), &json!("options"))
     );
+}
+
+/// What an argument of an export names.
+#[derive(Clone, Copy, PartialEq)]
+enum Named {
+    /// A buffer, which holds bytes in no form an export takes.
+    Garbage,
+    Expression,
+    Bindings,
+    Options,
+    Document,
+    Schema,
+    Service,
+}
+
+/// An export of more than one handle, called with those of its arguments.
+type Export = (&'static str, &'static [Named], fn(&[u64]) -> u64);
+
+/// Every export of more than one handle.
+const EXPORTS: &[Export] = {
+    use Named::*;
+    &[
+        ("reads", &[Expression, Bindings], |h| {
+            jlens_reads(h[0], h[1])
+        }),
+        ("document_new", &[Garbage, Garbage], |h| {
+            jlens_document_new(h[0], h[1], 8)
+        }),
+        ("document_take", &[Garbage, Garbage], |h| {
+            jlens_document_take(h[0], h[1], 8)
+        }),
+        ("bindings_new", &[Garbage, Garbage], |h| {
+            jlens_bindings_new(h[0], h[1], None, 0)
+        }),
+        ("evaluate", &[Expression, Garbage, Bindings, Options], |h| {
+            jlens_evaluate(h[0], h[1], 2, h[2], h[3], 0, 0)
+        }),
+        (
+            "evaluate_document",
+            &[Expression, Document, Bindings, Options],
+            |h| jlens_evaluate_document(h[0], h[1], h[2], h[3], 0, 0),
+        ),
+        (
+            "evaluate_document_with",
+            &[Expression, Document, Garbage, Bindings, Options],
+            |h| jlens_evaluate_document_with(h[0], h[1], h[2], h[3], h[4], 0, 0),
+        ),
+        (
+            "evaluate_source",
+            &[Expression, Garbage, Bindings, Options],
+            |h| jlens_evaluate_source(h[0], h[1], None, 0, h[2], h[3], 0, 0),
+        ),
+        (
+            "evaluate_audited",
+            &[Expression, Garbage, Bindings, Options, Garbage],
+            |h| jlens_evaluate_audited(h[0], h[1], h[2], h[3], h[4]),
+        ),
+        ("schema_new", &[Garbage, Garbage], |h| {
+            jlens_schema_new(h[0], h[1])
+        }),
+        ("service_new", &[Schema, Garbage], |h| {
+            jlens_service_new(h[0], h[1])
+        }),
+        ("service_diagnostics", &[Service, Garbage], |h| {
+            jlens_service_diagnostics(h[0], h[1])
+        }),
+        ("service_result_type", &[Service, Garbage], |h| {
+            jlens_service_result_type(h[0], h[1])
+        }),
+        ("service_uses", &[Service, Expression], |h| {
+            jlens_service_uses(h[0], h[1])
+        }),
+        ("service_rename", &[Service, Expression, Garbage], |h| {
+            jlens_service_rename(h[0], h[1], h[2])
+        }),
+        ("uses_changes", &[Garbage, Garbage], |h| {
+            jlens_uses_changes(h[0], h[1])
+        }),
+    ]
+};
+
+#[test]
+fn an_unknown_handle_is_told_before_what_the_others_hold() {
+    let expression = compile("a");
+    let bindings = handle(reply(jlens_bindings_new(0, 0, None, 0)));
+    let options = options("{}");
+    let document = document("{}", None);
+    let schema = handle(with_buffer("{}", |text| jlens_schema_new(text, 0)));
+    let service = handle(reply(jlens_service_new(schema, 0)));
+    let garbage = || buffers::insert(b"\xff{".to_vec());
+    for &(name, arguments, export) in EXPORTS {
+        let call = |unknown: Option<usize>| {
+            let handles: Vec<u64> = arguments
+                .iter()
+                .enumerate()
+                .map(|(i, named)| match named {
+                    _ if unknown == Some(i) => u64::MAX,
+                    Named::Garbage => garbage(),
+                    Named::Expression => expression,
+                    Named::Bindings => bindings,
+                    Named::Options => options,
+                    Named::Document => document,
+                    Named::Schema => schema,
+                    Named::Service => service,
+                })
+                .collect();
+            let replied = reply(export(&handles));
+            for (handle, named) in handles.iter().zip(arguments) {
+                if *named == Named::Garbage {
+                    // `document_take` has freed its first.
+                    jlens_buffer_free(*handle);
+                }
+            }
+            replied
+        };
+        for i in 0..arguments.len() {
+            assert_eq!(code(&call(Some(i))), "U2002", "{name}, argument {i}");
+        }
+        // What the garbage is told as, when every handle is known.
+        if arguments.contains(&Named::Garbage) {
+            assert_ne!(code(&call(None)), "U2002", "{name}");
+        }
+    }
+    assert_eq!(jlens_service_free(service), 1);
+    assert_eq!(jlens_schema_free(schema), 1);
+    assert_eq!(jlens_document_free(document), 1);
+    assert_eq!(jlens_options_free(options), 1);
+    assert_eq!(jlens_bindings_free(bindings), 1);
+    assert_eq!(jlens_expression_free(expression), 1);
 }
 
 #[test]

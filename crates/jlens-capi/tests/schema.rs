@@ -672,6 +672,19 @@ fn sources_fail_with_the_codes_of_the_c_api() {
         error(reply(jlens_schema_new(text, freed))),
         ("U2002".to_owned(), Some("buffer".to_owned()))
     );
+    // A document's unknown handle is told before what the schema and the others hold (0.40 #63).
+    for (first, second) in [(not_json, freed), (freed, not_json)] {
+        let sources = json!({"documents": {"a.json": first, "b.json": second}}).to_string();
+        for text in [text, not_json] {
+            let failed = with_buffer(sources.as_bytes(), |sources| {
+                jlens_schema_new(text, sources)
+            });
+            assert_eq!(
+                error(failed),
+                ("U2002".to_owned(), Some("buffer".to_owned()))
+            );
+        }
+    }
     // Members that are null give nothing, and a document may be any JSON.
     let nothing = handle(new(b"{\"uri\": null, \"documents\": null}"));
     assert_eq!(jlens_schema_free(nothing), 1);

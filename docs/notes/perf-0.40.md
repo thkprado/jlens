@@ -1783,3 +1783,26 @@ form asked `Object.prototype.toString` of every object. The second, kept, asks t
 `JSON.stringify` itself, given the object by a `toJSON` and asked for no key, which writes `{}`
 for what boxes nothing (220 ns on the Ryzen, however large the object). An object with no
 prototype is told by its tag, which spares it that.
+
+## #63: the Java package's buffers grow in `long`
+
+`Reader` and `Writer`, which write a level of the host's objects and the variables, ask for room
+before each value. The sum and the comparison are in `long` now, as two texts of 1.2 GB passed 2 GiB
+as a negative `int`. The JAR of `2ff998f` against the one with the change, on the M1
+(`java-compare ab`, engines `jlens` and `jlens-objects`, five rounds; the median of each against
+the other's):
+
+| What | Java objects | A `Document`, or JSON text |
+|---|---:|---:|
+| The spike's documents, 1,000 items, 6 expressions | −1.5 to +2.0% | −6.2 to +0.2% |
+| `benches/cases.json`, 17 cases, but for the one below | −4.9 to +1.5% | −7.8 to +1.3% |
+| `filter + aggregate`, objects converted before | +10.7% | −0.7 to −0.5% |
+
+No difference was one that every run agreed on. The largest ones, all in favour of the new JAR, are
+of `$` and `object constructor`, whose runs vary by 4 to 24% with either JAR.
+
+`filter + aggregate` was run again, after the two cases that precede it, eight rounds: +4.3%
+(56.2 → 58.7 µs), the runs of the old JAR 15.0% apart and those of the new 13.1%. Both have fast runs
+and slow ones, so the median follows how many of each a series has. The case before it, which reads
+the same level, gave −5.1%. Thirteen rounds do not tell whether the change moves the odds of a slow
+run; #14's measure has the case again.

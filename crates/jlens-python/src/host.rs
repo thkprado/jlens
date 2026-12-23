@@ -22,10 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use jlens_core::{Error, HostCall, HostFunction, drop_json};
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::{PyBaseException, PyException};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use scoped_tls_hkt::scoped_thread_local;
 use serde_json::Value as Json;
 
@@ -126,32 +126,22 @@ impl Host {
             return failure.clone();
         }
         let fatal = !err.is_instance_of::<PyException>(py);
-        let type_name = || {
-            value
-                .get_type()
-                .name()
-                .map_or_else(|_| "Exception".into(), |name| name.to_string())
-        };
         // Reading the exception runs Python code, which may call a `Function`: not under the lock.
         let error = match failure {
             Some(failure) => failure,
-            None if fatal => Error::new(type_name()),
+            None if fatal => Error::new(convert::type_name(value)),
             None => {
-                let code = match value.getattr("code") {
-                    Ok(code) => code.extract::<String>().ok(),
-                    Err(e) if !e.is_instance_of::<PyException>(py) => {
-                        return jlens_core::stack::grow(|| self.keep(py, e));
+                let read = convert::text_read(py, value.getattr("code")).and_then(|code| {
+                    let message = convert::text_read(py, value.str().map(Bound::into_any))?;
+                    Ok((code, message.unwrap_or_default()))
+                });
+                match read {
+                    Ok((code, message)) => {
+                        Error::new(code.unwrap_or_else(|| convert::type_name(value)))
+                            .with("message", message)
                     }
-                    Err(_) => None,
-                };
-                let message = match value.str() {
-                    Ok(message) => message.to_string(),
-                    Err(e) if !e.is_instance_of::<PyException>(py) => {
-                        return jlens_core::stack::grow(|| self.keep(py, e));
-                    }
-                    Err(_) => String::new(),
-                };
-                Error::new(code.unwrap_or_else(type_name)).with("message", message)
+                    Err(e) => return jlens_core::stack::grow(|| self.keep(py, e)),
+                }
             }
         };
         let mut state = self.state();
@@ -178,7 +168,8 @@ impl Host {
 
 /// `exception`, given the `position` and `token` of `err`, an error of the expression `source`,
 /// that it has not set itself. An exception that is not an `Exception`, raised while its
-/// attributes are read or set, is returned in its place.
+/// attributes are read or set, is returned in its place; one that is not an `Exception` itself
+/// is given them without running its code ([`mark`]).
 fn locate(py: Python<'_>, exception: PyErr, err: &Error, source: &str) -> PyErr {
     let value = exception.value(py);
     let fields = [
@@ -197,6 +188,11 @@ fn locate(py: Python<'_>, exception: PyErr, err: &Error, source: &str) -> PyErr 
         ),
     ];
     let fatal = |e: PyErr| (!e.is_instance_of::<PyException>(py)).then_some(e);
+    if !exception.is_instance_of::<PyException>(py) {
+        // Only memory can fail it: the exception matters more than its location.
+        let _ = mark(value, fields);
+        return exception;
+    }
     for (name, field) in fields {
         let Some(field) = field else { continue };
         let set = match value.hasattr(name) {
@@ -209,6 +205,30 @@ fn locate(py: Python<'_>, exception: PyErr, err: &Error, source: &str) -> PyErr 
         }
     }
     exception
+}
+
+/// Sets the attributes `fields` of `value` that neither it nor its type has, straight in its
+/// `__dict__`: `hasattr` and `setattr` would run its code (a `__getattr__`, a property), and
+/// none of an exception that is not an `Exception` runs (0.40 #63).
+fn mark(
+    value: &Bound<'_, PyBaseException>,
+    fields: [(&str, Option<Bound<'_, PyAny>>); 2],
+) -> PyResult<()> {
+    let own = convert::built_in::<PyBaseException>(value, "__dict__")?.cast_into::<PyDict>()?;
+    let types = convert::built_in::<PyType>(value.get_type().as_any(), "__mro__")?;
+    let types = types.cast_into::<PyTuple>()?;
+    'fields: for (name, field) in fields {
+        let Some(field) = field else { continue };
+        for class in types.iter() {
+            if convert::built_in::<PyType>(&class, "__dict__")?.contains(name)? {
+                continue 'fields;
+            }
+        }
+        if !own.contains(name)? {
+            own.set_item(name, field)?;
+        }
+    }
+    Ok(())
 }
 
 /// A host function that calls `function`, bound as `$name`, with `arity` parameters unless it

@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::api::{
-    EXPRESSIONS, failure, handle_reply, invalid, json_reply, not_json, reply, unknown,
+    EXPRESSIONS, failure, handle_reply, invalid, json_reply, known, not_json, reply, unknown,
 };
 use crate::buffers;
 use crate::handles::Table;
@@ -81,7 +81,9 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
     let json = |buffer: u64| {
         buffers::with(buffer, |bytes| Owned::read(bytes)).ok_or_else(|| unknown("buffer", buffer))
     };
-    let document = json(text)?.map_err(|e| not_json(e.to_string()))?;
+    // The handles are checked before what they hold, so that an unknown one is always `U2002`:
+    // the sources are read first, for those they list.
+    known(text)?;
     let sources = match sources {
         0 => None,
         sources => Some(json(sources)?.map_err(|e| not_json(e.to_string()))?),
@@ -95,7 +97,7 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
         None => Ok(Sources::default()),
     }
     .map_err(|message| invalid("sources", message))?;
-    let mut documents = Vec::new();
+    let mut listed = Vec::new();
     for (uri, buffer) in sources.documents.iter().flatten() {
         let buffer = buffer.as_u64().ok_or_else(|| {
             invalid(
@@ -103,6 +105,14 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
                 format!("document {uri} must be a buffer's handle"),
             )
         })?;
+        listed.push((uri, buffer));
+    }
+    for &(_, buffer) in &listed {
+        known(buffer)?;
+    }
+    let document = json(text)?.map_err(|e| not_json(e.to_string()))?;
+    let mut documents = Vec::with_capacity(listed.len());
+    for (uri, buffer) in listed {
         let document = json(buffer)?.map_err(|e| not_json(format!("document {uri}: {e}")))?;
         documents.push((uri, document));
     }
@@ -446,6 +456,9 @@ fn changes_text(old: u64, new: u64) -> Result<Vec<u8>, Vec<u8>> {
             .map_err(|e| not_json(e.to_string()))?;
         Uses::from_json(&value.0).map_err(|message| invalid("uses", message))
     };
+    // Both handles are checked before what they hold.
+    known(old)?;
+    known(new)?;
     let changes = read(old)?.changes(&read(new)?);
     Ok(json_reply(&Owned::of(&changes).0))
 }

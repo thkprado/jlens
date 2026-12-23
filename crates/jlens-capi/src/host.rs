@@ -47,12 +47,12 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jlens_core::{Bindings, Error, HostCall, HostFunction, drop_json};
+use jlens_core::{Bindings, Error, FromObject, HostCall, HostFunction, drop_json};
 use scoped_tls_hkt::scoped_thread_local;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::{envelope, failure, handle_reply, invalid, reply, unknown};
+use crate::api::{envelope, failure, handle_reply, invalid, known, reply, unknown};
 use crate::handles::Table;
 use crate::owned::Owned;
 use crate::values::{Decoder, Encoder, FUNCTION, OBJECT, UNDEFINED, drop_arguments};
@@ -125,7 +125,13 @@ fn make(
     function: Option<Function>,
     context: u64,
 ) -> Result<Vec<u8>, Vec<u8>> {
-    let specs: Vec<Spec> = match functions {
+    // The handles are checked before what they hold, so that an unknown one is always `U2002`.
+    for buffer in [functions, variables] {
+        if buffer != 0 {
+            known(buffer)?;
+        }
+    }
+    let specs: Vec<FromObject<Spec>> = match functions {
         0 => Vec::new(),
         functions => buffers::with(functions, |bytes| serde_json::from_slice(bytes))
             .ok_or_else(|| unknown("buffer", functions))?
@@ -159,7 +165,7 @@ fn make(
     let functions_key: Arc<str> = serde_json::to_string(
         &specs
             .iter()
-            .map(|spec| (&spec.name, &spec.signature))
+            .map(|FromObject(spec)| (&spec.name, &spec.signature))
             .collect::<Vec<_>>(),
     )
     .unwrap_or_default()
@@ -167,7 +173,7 @@ fn make(
     if functions && function.is_none() {
         return Err(invalid("functions", "no function to run them".into()));
     }
-    for (index, spec) in specs.into_iter().enumerate() {
+    for (index, FromObject(spec)) in specs.into_iter().enumerate() {
         let Some(function) = function else { break };
         let index = u32::try_from(index).map_err(|_| invalid("functions", "too many".into()))?;
         let name = spec.name.clone();

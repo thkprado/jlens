@@ -3588,3 +3588,33 @@ fn callbacks_over_arrays_of_arrays_and_functions_among_values() {
     assert_eq!(shown("($v := tags[0] ?? /s/; $v)"), "`$v`");
     assert_eq!(shown("($v := $uppercase ~> $count; $v)"), "`$v`");
 }
+
+#[test]
+fn a_variable_declared_again_replaces_the_first() {
+    // `x` and `$x` in a `jlens.json` are one name, and an evaluation keeps the last bound: the
+    // service kept the first declared (0.40 #63).
+    let schema = |field: &str| {
+        let properties = json!({ field: {"type": "string"} });
+        Schema::from_json_schema(&json!({"type": "object", "properties": properties,
+            "additionalProperties": false}))
+        .unwrap()
+    };
+    let service = LanguageService::new(None)
+        .with_variable_schema("x", schema("a"))
+        .with_variable_schema("x", schema("b"));
+    let codes = |text: &str| -> Vec<String> {
+        let found = service.diagnostics(text);
+        found.iter().map(|d| d.code.to_string()).collect()
+    };
+    assert_eq!(codes("$x.b"), [""; 0]);
+    assert_eq!(codes("$x.a"), ["W0201"]);
+    let uses = |text: &str| {
+        let uses = service.uses_of(&jlens_core::Expression::compile(text).unwrap());
+        serde_json::to_value(uses).unwrap()["bindings"]["x"].clone()
+    };
+    assert_eq!(uses("$x.b")["b"]["types"], json!(["string"]));
+    assert_eq!(uses("$x.a")["a"]["unknown"], json!(true));
+    // A variable with no schema replaces one that has one.
+    let service = service.with_variable("x", None);
+    assert_eq!(service.diagnostics("$x.a").len(), 0);
+}

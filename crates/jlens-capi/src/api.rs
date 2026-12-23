@@ -247,7 +247,7 @@ fn document_text(text: u64, read: u64, flags: u32, take: bool) -> Result<Vec<u8>
     let taken = match take {
         true => Some(buffers::take(text).ok_or_else(|| unknown("buffer", text))?),
         false => {
-            buffers::with(text, |_| ()).ok_or_else(|| unknown("buffer", text))?;
+            known(text)?;
             None
         }
     };
@@ -621,9 +621,7 @@ pub fn evaluate_source_into(
             let compiled = find_expression(expression)?;
             let bindings = find_bindings(bindings)?;
             let options = find_options(options)?;
-            if !buffers::is_live(input) {
-                return Err(unknown("buffer", input));
-            }
+            known(input)?;
             let reader = reader.ok_or_else(|| invalid("reader", "no reader".into()))?;
             let host = Host::new(reader, context);
             run(
@@ -826,6 +824,15 @@ pub(crate) fn invalid(kind: &str, message: String) -> Vec<u8> {
             .with("message", message),
         "",
     )
+}
+
+/// Fails for a handle that names no live buffer: asked before what the call's handles hold is
+/// read, so that an unknown one is always `U2002`.
+pub(crate) fn known(buffer: u64) -> Result<(), Vec<u8>> {
+    match buffers::is_live(buffer) {
+        true => Ok(()),
+        false => Err(unknown("buffer", buffer)),
+    }
 }
 
 /// The `U2002` reply for a handle that names no live object of its `kind`.

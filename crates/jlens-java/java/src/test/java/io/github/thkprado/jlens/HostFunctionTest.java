@@ -151,6 +151,41 @@ class HostFunctionTest {
     }
 
     @Test
+    void namesTheEngineTakesForOneAreOne() {
+        // 0.40 #63: each lone surrogate is U+FFFD to the engine, so these names are one there,
+        // and a function won over the variable bound after it. The last one bound wins.
+        try (Bindings value = Bindings.builder().function("\uD800", 0, a -> "function")
+                        .value("$\uD801", "value").build();
+                Bindings function = Bindings.builder().value("\uDC00", "value")
+                        .function("\uFFFD", 0, a -> "function").build();
+                Bindings second = Bindings.builder().function("a\uD800", 0, a -> "first")
+                        .function("a\uDFFF", 0, a -> "second").build();
+                Bindings pair = Bindings.builder().value("\uD83D\uDE00", "pair")
+                        .value("\uD83D", "lone").build()) {
+            assertEquals("value", evaluate("$\uFFFD", value));
+            assertThrows(JlensException.class, () -> evaluate("$\uFFFD()", value));
+            assertFalse(value.functions);
+            assertEquals("function", evaluate("$\uFFFD()", function));
+            assertEquals("second", evaluate("$a\uFFFD()", second));
+            assertEquals(1, second.hosted.length);
+            assertEquals(List.of("pair", "lone"), evaluate("[$\uD83D\uDE00, $\uFFFD]", pair));
+        }
+    }
+
+    @Test
+    void aBufferGrowsUpToTheLongestArray() {
+        // 0.40 #63: past 1 GiB, twice its length was a negative `int`, and past 2 GiB so was the
+        // length asked for, so that it did not grow.
+        assertEquals(128, Writer.longer(64, 65));
+        assertEquals(1000, Writer.longer(64, 1000));
+        assertEquals(Writer.LONGEST, Writer.longer(1 << 30, (1L << 30) + 1));
+        assertEquals(Writer.LONGEST, Writer.longer(Writer.LONGEST - 1, Writer.LONGEST));
+        assertThrows(OutOfMemoryError.class,
+                () -> Writer.longer(Writer.LONGEST, Writer.LONGEST + 1L));
+        assertThrows(OutOfMemoryError.class, () -> Writer.longer(1 << 30, 1L << 31));
+    }
+
+    @Test
     void aCycleIsFoundInConstantTimePerLevel() {
         // Each level looked through those around it for itself, O(depth²): seconds for a cycle
         // 300,000 levels down (0.40 #10).

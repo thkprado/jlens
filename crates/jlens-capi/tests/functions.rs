@@ -717,6 +717,9 @@ fn bindings_not_in_their_form_fail_cleanly() {
     assert_eq!(code(not_json), (json!("U2005"), json!("functions")));
     let unknown_field = make(Some(r#"[{"name": "f", "arty": 1}]"#), None);
     assert_eq!(code(unknown_field), (json!("U2005"), json!("functions")));
+    // The members in their order, taken for an object's (0.40 #63).
+    let array = make(Some(r#"[["f", 1, null]]"#), None);
+    assert_eq!(code(array), (json!("U2005"), json!("functions")));
     let not_an_object = make(None, Some(&json!([1])));
     assert_eq!(code(not_an_object), (json!("U2005"), json!("variables")));
     let garbage = buffer(&[OBJECT_TAG, 9]);

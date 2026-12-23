@@ -1,0 +1,10 @@
+# In the abi3 wheel, PyO3 reads each of these by the attribute of the class, which a metaclass can
+# define: Python code runs, under a lock perhaps, and what it raises is lost (0.40 #63).
+disallowed-methods = [
+    { path = "pyo3::types::PyTypeMethods::name", reason = "a metaclass's code may run: use `convert::type_name`" },
+    { path = "pyo3::types::PyTypeMethods::qualname", reason = "a metaclass's code may run: use `convert::type_name`" },
+    { path = "pyo3::types::PyTypeMethods::fully_qualified_name", reason = "a metaclass's code may run: use `convert::type_name`" },
+    { path = "pyo3::types::PyTypeMethods::module", reason = "a metaclass's code may run: use `convert::built_in`" },
+    { path = "pyo3::types::PyTypeMethods::mro", reason = "a metaclass's code may run: use `convert::built_in`" },
+    { path = "pyo3::types::PyTypeMethods::bases", reason = "a metaclass's code may run: use `convert::built_in`" },
+]

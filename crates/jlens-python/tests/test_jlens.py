@@ -557,6 +557,21 @@ def test_invalid_options():
         expr.evaluate(now=[1])
     assert expr.evaluate(timeout=None, max_depth=None) == 1
 
+    # An int is taken by its value: its class's `__float__` is not called, and what it raised
+    # was lost. One too large is an invalid value, not one of another type (0.40 #63).
+    class Number(int):
+        def __float__(self):
+            raise KeyboardInterrupt
+
+    assert expr.evaluate(timeout=Number(5), now=Number(0)) == 1
+    for options in ({"timeout": 10**400}, {"now": 10**400}, {"now": -(10**400)}):
+        with pytest.raises(ValueError):
+            expr.evaluate(**options)
+    with pytest.raises(ValueError, match="max_steps must be from 0 to "):
+        expr.evaluate(max_steps=2**64)
+    with pytest.raises(ValueError, match="limit max_nodes must be from 0 to "):
+        expr.evaluate_with_audit(limits={"max_nodes": 2**64})
+
 
 def test_options_of_every_evaluate_method():
     expr = Expression("[1..5].$random()")
@@ -1147,6 +1162,19 @@ def test_exceptions_that_are_not_exception_keep_their_location():
         assert (info.value.position, info.value.token) == (10, "stop")
 
 
+class Key:
+    """A key of a dict whose hash is that of `"a"`: looking `"a"` up calls its `__eq__`."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __hash__(self):
+        return hash("a")
+
+    def __eq__(self, other):
+        raise self.error
+
+
 def test_exceptions_that_are_not_exception_are_never_swallowed():
     class Code(Exception):
         @property
@@ -1176,19 +1204,12 @@ def test_exceptions_that_are_not_exception_are_never_swallowed():
                 evaluate()
 
     # Raised by the `__eq__` of a key whose hash collides with a field's: raised, not `U1004`.
-    class Key:
-        def __init__(self, error):
-            self.error = error
-
-        def __hash__(self):
-            return hash("a")
-
-        def __eq__(self, other):
-            raise self.error
-
     raises("U1004", Expression("a").evaluate, {Key(ValueError()): 1})
     with pytest.raises(KeyboardInterrupt):
         Expression("a").evaluate({Key(KeyboardInterrupt()): 1})
+    # Or by the text of an `Exception` that it raised, read for the message (0.40 #63).
+    with pytest.raises(SystemExit):
+        Expression("a").evaluate({Key(Text()): 1})
     # Even when a host function catches the error it stood for, as a failed read ends the
     # evaluation all the same.
     def catch(f):
@@ -1201,6 +1222,135 @@ def test_exceptions_that_are_not_exception_are_never_swallowed():
     raises("U1004", caught.evaluate, {Key(ValueError()): 1}, {"catch": catch})
     with pytest.raises(KeyboardInterrupt):
         caught.evaluate({Key(KeyboardInterrupt()): 1}, {"catch": catch})
+
+
+def test_no_code_runs_of_an_exception_that_is_not_exception():
+    calls = []
+
+    class Tracked(BaseException):
+        def __getattribute__(self, name):
+            calls.append(name)
+            return super().__getattribute__(name)
+
+        def __getattr__(self, name):
+            calls.append(name)
+            raise AttributeError(name)
+
+        def __setattr__(self, name, value):
+            calls.append(name)
+            super().__setattr__(name, value)
+
+        def __str__(self):
+            calls.append("str")
+            return "text"
+
+    class Property(Tracked):
+        @property
+        def position(self):
+            calls.append("position")
+
+    class Attribute(Tracked):
+        token = None
+
+    def caught(call, *args):
+        try:
+            call(*args)
+        except BaseException as e:
+            assert calls == [], type(e)
+            return object.__getattribute__(e, "__dict__")
+
+    expression = Expression("1 + $stop()")
+    # It has the location of the call, but for what it or its class gives (0.40 #63).
+    for exception, given in (
+        (Tracked, {"position": 10, "token": "stop"}),
+        (Property, {"token": "stop"}),
+        (Attribute, {"position": 10}),
+    ):
+
+        def stop():
+            raise exception
+
+        bindings = {"stop": stop}
+        assert caught(expression.evaluate, None, bindings) == given
+        assert caught(expression.evaluate_json, None, bindings) == given
+        assert caught(expression.evaluate_document, Document(None), bindings) == given
+        assert caught(expression.evaluate_with_audit, None, bindings) == given
+
+    located = KeyboardInterrupt()
+    located.position = 3
+
+    def interrupt():
+        raise located
+
+    assert caught(expression.evaluate, None, {"stop": interrupt}) == {
+        "position": 3,
+        "token": "stop",
+    }
+    assert caught(Expression("a").evaluate, {Key(Tracked()): 1}) == {}
+
+
+def test_a_type_is_named_without_its_metaclass():
+    # Before Python 3.11, and in the abi3 wheel on any Python, a type's name was read through
+    # its metaclass, whose exception was lost, `KeyboardInterrupt` included (0.40 #63).
+    calls = []
+
+    class Meta(type):
+        def __getattribute__(cls, name):
+            if name in ("__name__", "__qualname__"):
+                calls.append(name)
+                raise KeyboardInterrupt
+            return super().__getattribute__(name)
+
+    class Odd(metaclass=Meta):
+        pass
+
+    class OddError(Exception, metaclass=Meta):
+        pass
+
+    class OddExit(BaseException, metaclass=Meta):
+        pass
+
+    def raiser(exception):
+        def f():
+            raise exception
+
+        return f
+
+    with pytest.raises(TypeError, match="Object of type Odd is not JSON serializable"):
+        Document(Odd())
+    with pytest.raises(TypeError, match="keys must be str, not Odd"):
+        Document({Odd(): 1})
+    for value in ({"a": Odd()}, {"a": {Odd(): 1}}, {"a": [Odd()]}):
+        assert " Odd" in str(raises("U1004", Expression("a").evaluate, value))
+    audited = Expression("$f()").evaluate_with_audit(None, {"f": raiser(OddError("text"))})
+    assert (audited["error"]["code"], audited["error"]["message"]) == ("OddError", "text")
+    with pytest.raises(OddExit):
+        Expression("$f()").evaluate_with_audit(None, {"f": raiser(OddExit())})
+    failed = raises("U1004", Expression("a").evaluate, {Key(OddError("text")): 1})
+    assert "OddError: text" in str(failed)
+    with pytest.raises(OddExit):
+        Expression("a").evaluate({Key(OddExit()): 1})
+    assert calls == []
+
+
+def test_a_lone_surrogate_in_an_exception_is_one_replacement():
+    # It was three in the text, and an exception with one in its `code` lost it (0.40 #63).
+    class Odd(Exception):
+        code = "E\ud800"
+
+        def __str__(self):
+            return "text \udc00\ud800"
+
+    def f():
+        raise Odd
+
+    audited = Expression("$f()").evaluate_with_audit(None, {"f": f})
+    assert (audited["error"]["code"], audited["error"]["message"]) == (
+        "E\ufffd",
+        "text \ufffd\ufffd",
+    )
+    failed = raises("U1004", Expression("a").evaluate, {Key(Odd()): 1})
+    assert str(failed).endswith("Odd: text \ufffd\ufffd")
 
 
 def test_a_lone_surrogate_in_an_option_is_an_invalid_value():
@@ -1627,6 +1777,21 @@ def test_documents_count_against_one_limit():
     # The limit is the process's: in a new interpreter, where no other test holds documents.
     run = subprocess.run([sys.executable, "-c", DOCUMENTS_MEMORY_LIMIT], capture_output=True)
     assert run.returncode == 0, run.stderr.decode(errors="replace")
+
+
+def test_the_documents_memory_limit_is_a_whole_number():
+    # `False` was a limit of 0 bytes, and a negative one an `OverflowError` (0.40 #63).
+    try:
+        for limit in (True, False, 1.5, "1000", [1]):
+            with pytest.raises(TypeError):
+                jlens.set_documents_memory_limit(limit)
+        for limit in (-1, 2**64):
+            with pytest.raises(ValueError):
+                jlens.set_documents_memory_limit(limit)
+        # None of them set a limit.
+        assert Expression("a").evaluate_document(Document({"a": 1})) == 1
+    finally:
+        jlens.set_documents_memory_limit(None)
 
 
 def test_the_stubs_all_names_every_public_name():

@@ -352,7 +352,7 @@ final class Reader {
 
     /** A text already in UTF-8. */
     private void key(byte[] utf8) {
-        room(4 + utf8.length);
+        room(4L + utf8.length);
         I32.set(out, at, utf8.length);
         at += 4;
         System.arraycopy(utf8, 0, out, at, utf8.length);
@@ -369,9 +369,10 @@ final class Reader {
             if (nodes[up] == value) throw new Unreadable("Circular reference detected");
         }
         if (count == nodes.length) {
-            nodes = Arrays.copyOf(nodes, count * 2);
-            parents = Arrays.copyOf(parents, count * 2);
-            shapes = Arrays.copyOf(shapes, count * 2);
+            int length = Writer.longer(count, count + 1L);
+            nodes = Arrays.copyOf(nodes, length);
+            parents = Arrays.copyOf(parents, length);
+            shapes = Arrays.copyOf(shapes, length);
         }
         nodes[count] = value;
         parents[count] = parent;
@@ -379,8 +380,16 @@ final class Reader {
         return count++;
     }
 
-    private void room(int more) {
-        if (at + more > out.length) out = Arrays.copyOf(out, Math.max(out.length * 2, at + more));
+    /**
+     * Makes room for {@code more} bytes of the level. A level past the longest array cannot be
+     * written: the contents that made it so are left to be read alone ({@link #value}).
+     */
+    private void room(long more) {
+        if (more <= out.length - at) return;
+        if (at + more > Writer.LONGEST) {
+            throw new Unreadable("the values of a map or list take more than 2 GiB");
+        }
+        out = Arrays.copyOf(out, Writer.longer(out.length, at + more));
     }
 
     /**

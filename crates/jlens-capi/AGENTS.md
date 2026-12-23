@@ -54,6 +54,9 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
 
 ## Rules
 
+- **An unknown handle is told first.** An export with more than one handle checks them all
+  (`api::known` for a buffer) before it reads what any of them holds, and has a line in the table
+  of `tests/exports.rs` that checks it (`EXPORTS`, 0.40 #63).
 - **`unsafe_code` is `deny` here**, as in the Python package: it is allowed only on
   `src/exports.rs` for `#[unsafe(no_mangle)]`, and on `src/allocator.rs` for its one call to
   mimalloc on each platform, `mi_process_info` (0.40 #1), and on Windows `mi_stats_get`, which

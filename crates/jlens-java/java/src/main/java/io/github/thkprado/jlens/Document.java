@@ -219,14 +219,14 @@ public final class Document implements AutoCloseable {
             byte[] name = Native.utf8(key.startsWith("$") ? key.substring(1) : key);
             Document document = entry.getValue();
             long handle = document.live();
-            int end = at + 12 + name.length;
-            if (end > list.length) list = Arrays.copyOf(list, Math.max(end, list.length * 2));
+            long end = at + 12L + name.length;
+            if (end > list.length) list = Arrays.copyOf(list, Writer.longer(list.length, end));
             I64.set(list, at, handle);
             I32.set(list, at + 8, name.length);
             System.arraycopy(name, 0, list, at + 12, name.length);
             if (count == named.length) named = Arrays.copyOf(named, count * 2 + 1);
             named[count] = document;
-            at = end;
+            at = (int) end;
             count++;
         }
         I32.set(list, 0, count);

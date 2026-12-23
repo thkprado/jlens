@@ -264,9 +264,10 @@ type) and its text. Inside `$eval`, it becomes the error of `$eval` (`D3121`).
 An exception that is not an `Exception`, such as `KeyboardInterrupt` or `SystemExit`, ends the
 evaluation: every method raises the first one, `evaluate_with_audit` too, even inside `$eval` or
 when a host function caught it, and no host function is called after it. Unless a host function
-caught it or `$eval` wrapped it, it has the `position` and `token` of the call. One raised while
-jlens reads the `code` or the text of an `Exception` takes that exception's place, and so does
-one raised by the `__eq__` of a key of `evaluate`'s input, instead of `U1004`.
+caught it or `$eval` wrapped it, it has the `position` and `token` of the call, which are set
+without running its code; one that its class gives is left. One raised while jlens reads the
+`code` or the text of an `Exception` takes that exception's place, and so does one raised by the
+`__eq__` of a key of `evaluate`'s input, instead of `U1004`.
 
 ### Functions as arguments
 

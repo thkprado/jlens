@@ -10,6 +10,10 @@ Guidance for working in the Python package. The repository-wide rules are in the
 - `src/host.rs` calls Python functions as host functions.
 - `python/jlens/` holds the package, the stubs (`_jlens.pyi`), the audit types (`_types.py`)
   and `py.typed`.
+- `src/convert.rs` reads what Python gives. A type's name comes from `type_name`, never from
+  PyO3's `name`, which runs a metaclass's code in the abi3 wheel (`clippy.toml` refuses it), and
+  an exception's text from `text_read`, never from `PyErr`'s `to_string`, which does the same and
+  panics when that code raises (0.40 #63).
 - `src/allocator.rs` is the crate's one exception to `unsafe_code = "deny"`, a call that reads
   mimalloc's counters (ADR 0014, amendment of 0.40 #1); `jlens-capi`'s `tests/no_unsafe.rs`
   checks this crate's files, as `cargo test` does not build it.
@@ -19,7 +23,9 @@ Guidance for working in the Python package. The repository-wide rules are in the
 ## Testing
 
 Its Rust code is not unit-tested by `cargo test`: `maturin develop` in a virtual environment,
-then `python -m pytest -p no:cacheprovider tests`.
+then `python -m pytest -p no:cacheprovider tests`. PyO3 takes other paths before Python 3.11, and
+so does the abi3 wheel on any Python: run the suite on Python 3.10 too after a change to what is
+read of a type or an exception.
 
 `.github/workflows/wheels.yml` builds the abi3 and abi3t wheels of every release target and the
 source distribution, and tests each (CI, on pushes to `main`); the `Release` workflow publishes

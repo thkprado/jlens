@@ -795,11 +795,13 @@ static BUDGET: LazyLock<Arc<MemoryBudget>> =
 /// each, counted before it allocates. `None` removes the limit. A document that would pass it
 /// is not made, and an evaluation whose thread's conversion would pass it fails: both raise a
 /// `JlensError` with the code `U1001`, holding nothing, while the other documents and
-/// evaluations go on.
+/// evaluations go on. Raises a `TypeError` when `limit` is not an `int` (a `bool` is not one),
+/// and a `ValueError` when it is negative, or past 64 bits.
 #[pyfunction]
 #[pyo3(signature = (limit))]
-fn set_documents_memory_limit(limit: Option<usize>) -> PyResult<()> {
-    BUDGET.set_limit(limit.unwrap_or(usize::MAX));
+fn set_documents_memory_limit(limit: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    let limit = limit.map(|limit| convert::whole("limit", limit));
+    BUDGET.set_limit(limit.transpose()?.unwrap_or(usize::MAX));
     Ok(())
 }
 
