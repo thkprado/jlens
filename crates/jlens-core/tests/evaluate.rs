@@ -957,11 +957,14 @@ fn guardrails_stop_a_regex_being_compiled() {
             let stops = |options: &Options, code: &str| {
                 let started = std::time::Instant::now();
                 let err = expr.evaluate_with(None, &bindings, options).unwrap_err();
-                assert_eq!(err.code(), code, "{}", &literal[..12]);
+                let (taken, start) = (started.elapsed(), literal.chars().take(12));
+                let start: String = start.collect();
+                assert_eq!(err.code(), code, "{start}, {taken:?}");
+                // Steps bound the work, not the time: 1,000 take a second in a debug build.
+                let timed = code != "U1006";
                 assert!(
-                    started.elapsed() < Duration::from_secs(2),
-                    "{}",
-                    &literal[..12]
+                    !timed || taken < Duration::from_secs(2),
+                    "{start}, {code}, {taken:?}"
                 );
             };
             let timeout = Options::new().timeout(Duration::from_millis(50));
