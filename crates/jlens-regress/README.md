@@ -35,8 +35,8 @@ search fails, where every other search keeps `MAX_BACKTRACK_STACK`: jlens passes
 application set.
 
 Compiling and matching recurse on the caller's stack, as upstream's code does, within the
-parser's limit of 256 nested levels. Measured on x86-64 (jlens 0.40 #26 and #64): compiling 254
-nested groups of 4,096 alternatives takes up to 760 KiB of stack in a release build and 3.4 MiB in
+parser's limit of 256 nested levels. Measured on x86-64 (jlens 0.40 #26 and #65): compiling 254
+nested groups of 4,096 alternatives takes up to 490 KiB of stack in a release build and 1.5 MiB in
 a debug one; matching 255 nested lookarounds about 130 KiB in release and 8.7 MiB in debug, where
 a pattern without lookarounds needs no more than the matcher's own frame. A caller on a small
 thread, or one that keeps only some headroom free, runs them on a stack large enough, as jlens
@@ -108,7 +108,7 @@ pattern and search each input as `String.prototype.matchAll` does; whether a pat
 every match and every group must agree. jlens's `Differential` workflow runs 20,000 patterns every week. What it found is fixed
 below, and recorded in the corpus by `tests/v8_differential.rs`, V8's bugs included.
 
-A benchmark, `cargo bench --bench engine`, times 17 searches and 3 compilations, with and
+A benchmark, `cargo bench --bench engine`, times 23 searches and 3 compilations, with and
 without an interrupt, also in UTF-16 with the `utf16` feature and `JLENS_REGRESS_UTF16` set at
 build time, and `benches/engine.mjs` times the same in V8. How to run it so that its
 numbers can be compared, and the numbers, are on jlens's
@@ -384,9 +384,9 @@ skips commits changes this README, which ships with the next version.
 | `1b92fc1` | Keep a \u escape that follows an unpaired high surrogate | Skipped: the differential test had already fixed this here |
 | `53d4281` | Don't let a backreference split a surrogate pair | Skipped: fixed here in 0.35.3 and 0.35.4, without `u` too (see above) |
 | `4107e69` | Look past assertions and optional prefixes for the start predicate | Ported: a search for `\bstatus\b`, `^x` with `m` or `-?\d+` looks for the first bytes that may start a match, where it tried every position. Each node the walk visits counts, as those it visited before; with `utf16`, the fork's literals are still searched for whole, where upstream takes their first byte |
-| `f60b126` | Walk alternation chains in the start predicate instead of recursing | Ported: a chain has at most 64 terms here, more being a balanced tree (see above), and each alternation of it still counts as a node visited |
+| `f60b126` | Walk alternation chains in the start predicate instead of recursing | Ported, and extended: more than 64 terms are a balanced tree here (see above), whose left arms are walked too, so that 254 nested groups of 4,096 alternatives take 490 KiB of stack to compile where they took 820. Each alternation still counts as a node visited |
 | `eb4509e` | Improve start predicates test | Ported: with `utf16`, the test asks for whole literals, as without it |
-| `a0dceab` | Simplify the alternation walk in compute_first | Ported |
+| `a0dceab` | Simplify the alternation walk in compute_first | Ported, for the walk above |
 
 The upstream README follows.
 

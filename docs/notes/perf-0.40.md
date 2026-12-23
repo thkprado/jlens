@@ -1859,3 +1859,53 @@ it is 20 now.
 55,920 patterns: the corpus's and random ones, 21,529 of them valid.
 
 **Size.** 774.7 KiB gzipped, of the 800 of the budget.
+
+## #65: where a match may begin
+
+**The engine alone, on the M1** (`cargo bench -p jlens-regress --bench engine`, aligned, with the
+features jlens builds it with; before is `975d824`, after the four ports and the walk over balanced
+alternations; the median of three rounds alternated, each on a copy of its program):
+
+| Case | Pattern | Before | After | With an interrupt, before | After |
+|---|---|---:|---:|---:|---:|
+| word boundary, literal | `\bstatus\b` | 101.9 µs | 5.8 µs | 137.6 µs | 5.8 µs |
+| start of a line, literal | `^2026`, `m` | 73.4 µs | 5.0 µs | 78.0 µs | 5.1 µs |
+| start or a space | `(?:^\|\s)id=` | 202.4 µs | 36.1 µs | 206.5 µs | 35.7 µs |
+| optional sign, digits | `-?\d+` | 219.9 µs | 117.3 µs | 233.0 µs | 126.8 µs |
+| alternation of words | `\b(?:fox\|dog\|cat)s?\b` | 146.0 µs | 31.0 µs | 154.0 µs | 31.2 µs |
+| words | `\b\w+\b` | 181.7 µs | 163.7 µs | 183.1 µs | 164.9 µs |
+| digits | `\d+` | 103.4 µs | 103.4 µs | 104.5 µs | 104.5 µs |
+| words around a sign, no match | `\w+@\w+` | 188.9 µs | 188.9 µs | 194.2 µs | 194.3 µs |
+
+The last row is the median of fifteen rounds: two builds of the after read one round in fifteen 17%
+slower, and three rounds had drawn two of them. The other fourteen searches and the compilations move
+by −1.6 to +2.6%. The first four rows, `digits` and `words around a sign` are new in `engine.json`.
+
+**The two patterns the trial on the Ryzen found slower** (`\w+@\w+` +27%, `\d+` +8%) compile to the
+same program and run the same instructions: under callgrind on x86-64, a search of the text above
+takes 4,579,315 and 2,080,473 before and after, where `\bstatus\b` goes from 2,259,400 to 115,180
+and `-?\d+` from 5,079,822 to 2,621,005. What the trial read was where the build had put the code.
+
+**The evaluator** (`cargo xtask ab 975d824 .`, ten rounds, on the M1): `evaluate` −2.6 to +0.2% at the
+median and −2.2 to +0.5% in the fastest rounds; `source`, which compiles the expression and its
+pattern each time, −2.1 to +1.8% and −1.6 to +1.4%, `regex` +0.5 and +1.3%.
+
+**The steps.** `$contains($pad("", 1000000, "c "), /\bstatus\b/)` takes 192 steps, the visits of the
+text it goes over, where it took 1,168 (1,046 in 0.39.0). `find` in `regex.rs` counts the bytes from
+the start of a search to the end of its match, whatever the engine skips of them.
+
+**The stack** to compile 254 nested groups, x86-64, each group the first or the last of the
+alternatives of the one around it (the headroom kept is 1,080 KiB, and 5,208 in a debug build):
+
+| Alternatives | | Release, before | The ports | After | Debug, before | The ports | After |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | | 448 KiB | 448 KiB | 448 KiB | 1,476 KiB | 1,476 KiB | 1,476 KiB |
+| 4,096 | last | 820 KiB | 492 KiB | 492 KiB | 3,724 KiB | 1,476 KiB | 1,480 KiB |
+| 4,096 | first | 756 KiB | 908 KiB | 452 KiB | 3,428 KiB | 4,352 KiB | 1,480 KiB |
+| 16,384 | last | 936 KiB | | 560 KiB | 4,264 KiB | | 1,480 KiB |
+| 16,384 | first | 880 KiB | | 528 KiB | 4,000 KiB | | 1,480 KiB |
+
+Upstream walks the right arms of a chain without recursing. Past 64 terms the fork's alternatives are
+a balanced tree, whose left arms still recursed, with a larger frame than before: the fork walks both.
+
+**Size.** 775.6 KiB gzipped, of the 800 of the budget, 774.7 before.

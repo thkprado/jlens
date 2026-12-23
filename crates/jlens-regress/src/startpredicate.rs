@@ -266,18 +266,26 @@ fn compute_first(n: &Node, steps: &Steps<'_>) -> First {
         // This one is interesting - we compute the disjunction of the predicates of our two arms.
         // A list of alternatives is a chain leaning right, and can be thousands deep: walk it
         // rather than recurse down it.
+        // jlens-regress: or a balanced tree, so its left arms are walked too: 254 groups nested,
+        // each the first of 4,096 alternatives, took 910 KiB of stack, half of it here.
         Node::Alt(left, right) => {
-            let mut first = compute_first(left, steps);
-            let mut rest = right.as_ref();
-            while let Node::Alt(left, right) = rest {
-                // jlens-regress: an alternation walked counts, as one recursed into does.
-                if steps.count(1) {
-                    return First::arbitrary();
+            let mut first = First {
+                pred: None,
+                nullable: false,
+            };
+            let mut rest = Vec::from([right.as_ref(), left.as_ref()]);
+            while let Some(arm) = rest.pop() {
+                if let Node::Alt(left, right) = arm {
+                    // An alternation walked counts, as one recursed into does.
+                    if steps.count(1) {
+                        return First::arbitrary();
+                    }
+                    rest.extend([right.as_ref(), left.as_ref()]);
+                } else {
+                    first = first.or(compute_first(arm, steps));
                 }
-                first = first.or(compute_first(left, steps));
-                rest = right.as_ref();
             }
-            first.or(compute_first(rest, steps))
+            first
         }
 
         // Brackets get a bitmap.

@@ -98,7 +98,14 @@
       "counts": [
         ["$contains(\"aaaaaaaaaaaaaaaaaa!\", /^(a+)+$/)", 2180],
         ["$contains($pad(\"\", 3000, \"a\"), /[a-z]{1500}b/)", 3310],
-        ["$contains($pad(\"\", 10000, \"c\"), /a*b{1000000}/)", 29]
+        ["$contains($pad(\"\", 10000, \"c\"), /cb{1000000}/)", 29]
+      ]
+    },
+    {
+      "note": "A search looks for the bytes a match may start with, past assertions and an optional start, and tries the match only there: the text it skips counts a visit for each 16 bytes, with no step of the backtracker.",
+      "counts": [
+        ["$contains($pad(\"\", 10000, \"c\"), /a*b{1000000}/)", 10],
+        ["$contains($pad(\"\", 100000, \"c \"), /\\bd/)", 27]
       ]
     },
     {

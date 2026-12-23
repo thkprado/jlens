@@ -456,6 +456,14 @@ All notable changes are recorded here. The format follows
 - Formatting and reading dates with a picture is faster, as the picture is read without copies
   (0.40 #54): on a Ryzen, `$fromMillis` takes half the time (8.3 → 3.7 µs with the default
   picture) and `$toMillis` with a picture 19% less.
+- A search for a regular expression that begins with an assertion or with something optional
+  looks for the bytes a match may start with, where it tried every position (`jlens-regress`
+  0.35.5, a port of four of regress's commits, 0.40 #65). Over 15 KB of a log on an M1,
+  `/\bstatus\b/` takes 5.8 µs where it took 102, `/^2026/m` 5.0 where it took 73,
+  `/(?:^|\s)id=/` 36 where it took 202 and `/-?\d+/` 117 where it took 220;
+  `/\b(?:fox|dog|cat)s?\b/` over 12 KB of prose takes 31 where it took 146. Other patterns take
+  the time they took. Compiling nested groups of thousands of alternatives takes 60% of the
+  stack it took.
 - An index that is a variable or an expression (`items[$i]`) picks its item 5 to 9% faster on an
   M1, with no list made for one position (0.40 #55).
 - `$base64decode` ignores a character outside Latin-1 as it ignores any other that is not a
@@ -597,7 +605,7 @@ All notable changes are recorded here. The format follows
   `$contains("aaaaaaaaaaaaaaaaaa!", /^(a+)+$/)` takes 2,180 steps, 1,604 before.
 - The bytes of strings compared, ordered, hashed or written, and those a built-in's string
   parameters take, count a visit for each 16 (0.40 #29), so an expression that reads strings
-  of 16 KiB or more in all takes more steps: `$contains($pad("", 10000, "c"), /a*b{1000000}/)`
+  of 16 KiB or more in all takes more steps: `$contains($pad("", 10000, "c"), /cb{1000000}/)`
   takes 29 steps, 28 before. One that reads only short strings takes the steps it took. The
   aggregates `$sum`, `$max`, `$min` and `$average` of a field take the steps an audit counts:
   one more than before from 1,022 values, and about two more for each 1,024 after (`$sum(items.p)`
@@ -611,6 +619,9 @@ All notable changes are recorded here. The format follows
   8 (0.40 #55): `$contains($pad("", 100000, "c"), /d/)` takes 27 steps, 21 before, and
   `$keys([1..2000]{"a-group-key": 1})` 2,015, 2,013 before. Without an audit, the paths above
   take the steps an audit counts, which did not change.
+- A search that finds where a match may start without trying each position, as above, takes only
+  the visits of the text it goes over (0.40 #65):
+  `$contains($pad("", 1000000, "c "), /\bstatus\b/)` takes 192 steps, 1,046 before.
 - Compiling a regular expression literal counts a step for each 1,024 characters read, nodes
   visited and ranges merged, the first time each evaluation meets the literal, whether it
   compiles it or an earlier one did (0.40 #64). Short patterns take the steps they took, but for

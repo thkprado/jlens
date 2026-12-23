@@ -227,9 +227,9 @@ const REGEX_NESTING: usize = 256;
 /// The stack bytes compiling `pattern` with `jlens-regress` may need, for [`with_headroom`]. Its
 /// parser and the walks of its tree recurse once or more for each group and class a group or
 /// class is in, which its `(` and `[` bound; a disjunction adds the logarithm of its terms to
-/// that. Measured: 254 groups nested, each the last of 4,096 alternatives of the one around it,
-/// take 760 KiB in a release build and 3.4 MiB in a debug one, most of it to find where a match may
-/// begin.
+/// that. Measured: 254 groups nested take 450 KiB in a release build and 1.5 MiB in a debug one,
+/// and each the last of 4,096 alternatives of the one around it, 490 KiB and 1.5 MiB (0.40 #65;
+/// 820 KiB and 3.7 MiB before, most of it to find where a match may begin).
 pub fn regex_compile_headroom(pattern: &str) -> usize {
     use regex_frames::*;
     let openers = pattern.bytes().filter(|b| matches!(b, b'(' | b'[')).count();
