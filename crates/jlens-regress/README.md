@@ -83,27 +83,29 @@ Besides upstream's tests, a corpus of V8's own answers checks the engine
 `cargo xtask regex-corpus` runs test262's `built-ins/RegExp` and `annexB/built-ins/RegExp`
 tests in Node.js, recording every pattern they compile and every `exec` they call, and the
 patterns and searches of this crate's own tests; then it asks V8 for its answer to each. The
-corpus holds 19,108 cases from test262 commit `d53ebc8` and Node.js 24.19 (V8 13.6): 3,987
-patterns that compile or not, and 15,121 searches with their match and groups. 7,350 of them
-(38 %) have neither the `u` nor the `v` flag, the mode JavaScript uses by default.
+corpus holds 19,615 cases from test262 commit `d53ebc8` and Node.js 24.24 (V8 13.6): 4,186
+patterns that compile or not, and 15,429 searches with their match and groups. 7,609 of them
+(39 %) have neither the `u` nor the `v` flag, the mode JavaScript uses by default.
 
-`cargo test` runs every case, through `find_from_interruptible` on a `&str`. 60 cases are not
+`cargo test` runs every case, through `find_from_interruptible` on a `&str`. 61 cases are not
 compared, because a `&str` cannot hold them: a lone surrogate in the pattern or the input, or a
-match that starts or ends between the halves of a surrogate pair. 18 cases differ, each listed
+match that starts or ends between the halves of a surrogate pair. 23 cases differ, each listed
 with its reason in `differences.txt`. In 11, without `u` or `v`, JavaScript matches UTF-16 code
-units and this crate matches characters, so `/^.$/` does not match `"𐌀"` in V8. The other 7
+units and this crate matches characters, so `/^.$/` does not match `"𐌀"` in V8. The other 12
 are V8 bugs, where this crate follows the specification: with the flags `v` and `i`, V8 does
-not fold the strings of `\q{...}` for some characters, nor `\p{ASCII}`; it accepts two groups of
-the same name that both take part in a match when one is in an alternative of a group the
-other is not in; and after a group `(?-i:...)`, `\W` loses the `i` flag.
+not fold the strings of `\q{...}` for some characters or in a negated class, nor `\p{ASCII}`;
+it accepts two groups of the same name that both take part in a match when one is in an
+alternative of a group the other is not in; and around a group `(?-i:...)` it folds case wrongly
+in places.
 
 A differential test compares the engine with V8 beyond the corpus: `cargo xtask
 regex-differential` generates patterns from the grammar of ECMAScript's regular expressions,
 with Annex B's leniencies and pieces that are syntax errors, and inputs from the characters they
 name, among them the letters whose case folding differs between the modes. Most patterns have
-neither `u` nor `v`. Both engines compile each pattern and search each input as
-`String.prototype.matchAll` does; whether a pattern compiles, every match and every group must
-agree. jlens's `Differential` workflow runs 20,000 patterns every week. What it found is fixed
+neither `u` nor `v`; V8 runs those with a character of the BMP that has no case standing in for
+each character outside it, which it would match as two code units. Both engines compile each
+pattern and search each input as `String.prototype.matchAll` does; whether a pattern compiles,
+every match and every group must agree. jlens's `Differential` workflow runs 20,000 patterns every week. What it found is fixed
 below, and recorded in the corpus by `tests/v8_differential.rs`, V8's bugs included.
 
 A benchmark, `cargo bench --bench engine`, times 17 searches and 3 compilations, with and
@@ -298,7 +300,7 @@ Found by the outside review of jlens's `c1b1996` (0.35.5):
 
 ## Ported from upstream
 
-Last upstream commit reviewed: `b1f6521` (2026-11-24, unreleased after 0.12.0).
+Last upstream commit reviewed: `53d4281` (2026-12-20, unreleased after 0.12.0).
 
 jlens reviews upstream's new commits when `regress` publishes a release, and otherwise once per
 jlens minor version. Each commit is ported or skipped with its reason in the table below. A port
@@ -367,6 +369,20 @@ skips commits changes this README, which ships with the next version.
 | `a103e90` | Insn: store small brackets as inline ranges | Ported |
 | `371ab39` | Insn: replace Char with CodePointRange | Ported. It replaces the fork's fix for a lone surrogate in a loop (above): a range of code points never matches a surrogate in a `&str`, so such a loop that allows zero iterations matches it zero times, as the fix made it, and upstream now behaves the same |
 | `b1f6521` | Fix inverted prohibit-unsafe cfg in uppercase() | Ported: jlens builds with `prohibit-unsafe`, and the build that prohibits `unsafe` read the table of upper cases unchecked |
+| `97a01f6` | Support non-unicode canonicalization | Ported: its table of upper cases leaves out what the fork's had since the differential test (see above), and the characters above U+FFFF, which the fork's still related without `u`: `/𐐀/i` matched `𐐨`. The generator of the tables is not in the fork |
+| `7a8808d` | Rename the uppercase table and functions after legacy Canonicalize | Skipped: a rename |
+| `0d4e344` | Improve UTF-16 code unit test coverage | Skipped: tests of patterns given in code units, half of them ignored upstream |
+| `8b6a3c8` | Test raw u16 input through the shared test configs | Skipped: `0d4e344`'s tests on another harness |
+| `9e28d4d` | Scan for capture groups in a single loop | Skipped: a refactoring of the parser, which reads the same groups |
+| `eb0398a` | Reject pattern values above U+10FFFF | Skipped: fixed here in 0.35.4 (see above), with another message |
+| `8709be8` | Add Regex::match_at | Skipped: a feature jlens does not need |
+| `06849c9` | Parse \u{...} as a code point escape only with u | Skipped: the corpus had already fixed this here |
+| `4eb030c` | Reject quantifiers on \b and \B | Skipped: the differential test had already fixed this here |
+| `531b9e4` | Fold /i classes by the legacy Canonicalize without u | Test ported, and it passes: the differential test had already fixed this here |
+| `ebeea6d` | Fold \w before inverting it for [\W] under /iu | Test ported, and it passes: as `531b9e4` |
+| `445dc5f` | Document that the u flag is no longer assumed | Skipped: upstream's documentation |
+| `1b92fc1` | Keep a \u escape that follows an unpaired high surrogate | Skipped: the differential test had already fixed this here |
+| `53d4281` | Don't let a backreference split a surrogate pair | Skipped: fixed here in 0.35.3 and 0.35.4, without `u` too (see above) |
 
 The upstream README follows.
 

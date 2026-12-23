@@ -1681,6 +1681,27 @@ fn a_regex_in_a_variable_serves_each_call_alike() {
     );
 }
 
+/// Without `u` or `v`, `i` relates no two characters outside the Basic Multilingual Plane, as in
+/// jsonata-js, whose patterns match UTF-16 code units; with them it does. The letters are
+/// Deseret's long I, capital and small.
+#[test]
+fn case_outside_the_bmp_is_ignored_with_u_alone() {
+    let text = json!("𐐀𐐨");
+    let cases = [
+        (r"$contains('𐐨', /𐐀/i)", json!(false)),
+        (r"$match($, /[𐐨x]/i).index", json!(2)),
+        (r"$contains($, /(𐐀)\1/i)", json!(false)),
+        (r"$contains('𐐨', /𐐀/iu)", json!(true)),
+        (r"$match($, /[𐐨x]/iu).index", json!([0, 2])),
+        (r"$contains($, /(𐐀)\1/iv)", json!(true)),
+        // In the BMP, `i` alone ignores case in any script.
+        (r"$contains('ω', /Ω/i)", json!(true)),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(eval(expr, text.clone()), Some(expected), "{expr}");
+    }
+}
+
 /// The flags `u` and `v`, an extension (jsonata-js rejects both with `S0202`): Unicode
 /// properties for text in any script, `\w` still ASCII, and with `v` set operations on classes
 /// and emoji sequences. A repeated flag, or `u` with `v`, is `S0302`, as JavaScript rejects them.

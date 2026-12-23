@@ -66,6 +66,46 @@ fn canonicalize_without_unicode() {
     test_with_configs(canonicalize_without_unicode_tc)
 }
 
+fn characters_outside_the_bmp_have_no_case_without_unicode_tc(tc: TestConfig) {
+    // Canonicalize takes a UTF-16 code unit, and no surrogate has an uppercase. The letters are
+    // Deseret's long I and Adlam's alif, capital and small.
+    for (upper, lower) in [("\u{10400}", "\u{10428}"), ("\u{1E900}", "\u{1E922}")] {
+        for (a, b) in [(upper, lower), (lower, upper)] {
+            tc.compilef(a, "i").test_fails(b);
+            tc.compilef(a, "i").test_succeeds(a);
+            tc.compilef(&format!("^[{a}x]$"), "i").test_fails(b);
+            tc.compilef(&format!("^[^{a}]$"), "i").test_fails(a);
+            tc.compilef(&format!("^({a})\\1$"), "i")
+                .test_fails(&format!("{a}{b}"));
+            tc.compilef(&format!("^({a})\\1$"), "i")
+                .test_succeeds(&format!("{a}{a}"));
+            // With `u`, case folding relates them.
+            tc.compilef(a, "iu").test_succeeds(b);
+            tc.compilef(&format!("^[{a}x]$"), "iu").test_succeeds(b);
+            tc.compilef(&format!("^[^{a}]$"), "iu").test_fails(b);
+            tc.compilef(&format!("^({a})\\1$"), "iu")
+                .test_succeeds(&format!("{a}{b}"));
+        }
+    }
+}
+
+#[test]
+fn characters_outside_the_bmp_have_no_case_without_unicode() {
+    test_with_configs(characters_outside_the_bmp_have_no_case_without_unicode_tc)
+}
+
+/// A class matches a character, where V8 matches one unit of its pair: the letter of the other
+/// case is not in it, and is in its complement.
+#[test]
+fn classes_outside_the_bmp_have_no_case_without_unicode() {
+    test_with_configs_no_ascii(|tc| {
+        tc.compilef("[^\u{10400}]", "i").test_succeeds("\u{10428}");
+        tc.compilef("^[^\u{10400}]$", "iu").test_fails("\u{10428}");
+        tc.compilef("^[\u{10400}-\u{10427}]$", "iu")
+            .test_succeeds("\u{10428}");
+    })
+}
+
 fn word_complement_with_unicode_tc(tc: TestConfig) {
     // With `u` and `i`, the word characters include the Kelvin sign and the long s.
     tc.compilef("[\\W]", "iu").test_fails("\u{212A}");

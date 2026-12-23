@@ -96,7 +96,7 @@ fn compiling_asks_the_interrupt() {
                 .map(|i| format!("[\0-{}]", char::from_u32(0xe000 + i).unwrap()))
                 .collect(),
             "i",
-            761,
+            755,
         ),
         ("strings", r"\p{RGI_Emoji}".repeat(3), "v", 382),
         (

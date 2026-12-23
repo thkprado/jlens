@@ -8,8 +8,9 @@
 // {"matches": [...], "split": <bool>}. Each input is searched as `String.prototype.matchAll`
 // does, up to `max` matches; a match is {"ranges": [...], "groups": {...}}, the UTF-16 ranges of
 // the match and of its groups (`null` for a group that did not take part), read with the `d`
-// flag. "split" is true when the search stopped because V8 would go on, or a match would start
-// or end, inside a surrogate pair, which jlens-regress cannot.
+// flag. "split" is true when the search stopped because a match would start or end inside a
+// surrogate pair, which jlens-regress cannot: with `u` or `v`, V8 finds empty ones there. Without
+// them, the xtask writes no character outside the BMP: V8 would match its two code units.
 //
 // The searches run in their own realm, under `vm`'s timeout, which interrupts a match.
 
@@ -68,7 +69,6 @@ function run({ pattern, flags, inputs }, max) {
         // AdvanceStringIndex, as matchAll does after an empty match.
         const i = re.lastIndex;
         re.lastIndex = unicode && i < input.length ? i + (input.codePointAt(i) > 0xffff ? 2 : 1) : i + 1;
-        if (insidePair(input, re.lastIndex)) return { matches, split: true };
       }
     }
     return { matches, split: false };

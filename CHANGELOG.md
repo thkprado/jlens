@@ -293,6 +293,10 @@ All notable changes are recorded here. The format follows
   classes under `i`, which take 30 to 43% less. A pattern of a schema's `patternProperties` that
   takes more than some 50 ms to compile is taken to match any name, as one that takes too long to
   match is.
+- Without the flag `u` or `v`, `i` no longer relates two characters outside the Basic
+  Multilingual Plane, as in jsonata-js, whose patterns match UTF-16 code units (`jlens-regress`
+  0.35.5, a port of regress's `97a01f6`, 0.40 #65): `$contains("𐐨", /𐐀/i)` gave `true`, for the
+  small and the capital letter of a script such as Deseret, Osage or Adlam. `/𐐀/iu` relates them.
 - In a debug build, compiling a regular expression of hundreds of nested groups, each the last of
   thousands of alternatives, ended the process on a small thread: `regex_compile_headroom` gives
   what it takes (0.40 #64). A release build had room for it.

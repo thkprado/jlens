@@ -291,21 +291,25 @@ Whether the pattern compiles, and every match with the ranges of its groups in U
 units, must agree. The divergences are printed and written to
 `target/regex-differential/divergences.json`, and the command fails when there are any.
 
-Four kinds of disagreement are counted apart:
+Without `u` or `v`, V8 matches a character outside the BMP as two code units and jlens-regress
+as one character. V8 runs such a case with an unassigned character of the BMP standing in for
+each, which has no case, as neither code unit has one, and must find the same matches. A pair of
+escapes such as `\uD834\uDD1E`, which jlens-regress reads as one character in any mode, has a
+stand-in too. The command says how many patterns were compared so.
+
+Three kinds of disagreement are counted apart:
 
 - **V8 timed out**, or **jlens-regress was interrupted**: a search did not finish within a
   second in V8, or within about ten million backtracking steps in jlens-regress.
-- **UTF-16 code units**: without `u` or `v`, the case has a character outside the BMP, which V8
-  matches as two code units and jlens-regress as one character. The pattern may write it as a
-  surrogate pair of escapes, `𝄞`, which V8 reads as two characters: in a class,
-  `[﻿-𝄞]` is then a range out of order. A search that V8 would go on
-  inside a surrogate pair is compared up to there.
 - **Known V8 bugs**, where jlens-regress follows the specification, each recorded in the corpus:
   two groups of the same name that both take part in a match, which V8 accepts when one is in an
   alternative of a group the other is not in; a group that changes the `i` flag, around which
   V8 folds case wrongly in places; and, with the flags `v` and `i`, `\p{ASCII}` and the strings
   of `\q{...}`, which V8 does not always fold. The first counts only where jlens-regress refuses
   the pattern and V8 does not, the others only where both compile it.
+
+With `u` or `v`, V8 finds empty matches inside a surrogate pair (`/(?!a)/u` over `𝄞`), where
+jlens-regress has no position: such a search is compared up to there.
 
 The `Differential` workflow runs 20,000 patterns from a new seed every week, next to the
 JSONata expressions. Its first runs found ten bugs in the engine, among them the case folding

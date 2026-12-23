@@ -10,11 +10,16 @@
 //! of each match, one character on after an empty one, up to `MAX_MATCHES` matches. A match is
 //! the UTF-16 ranges of the whole match, of each group and of each named group.
 //!
-//! Four kinds of disagreement are not divergences, and are counted apart: a search V8 did not
-//! finish within the timeout; a search jlens-regress did not finish within `POLLS`; without the
-//! `u` or `v` flag, a case with a character outside the BMP, which V8 matches as two UTF-16 code
-//! units and jlens-regress as one character (see `tests/corpus/differences.txt`); and a case that
-//! may meet one of V8's bugs (`v8_bug`). A search that V8 would go on inside a surrogate pair is
+//! Without the `u` or `v` flag, V8 matches a character outside the BMP as two UTF-16 code units
+//! and jlens-regress as one character (see `tests/corpus/differences.txt`), a character that has
+//! no case, as neither code unit has one. V8 then runs the case with a character of the BMP that
+//! has no case standing in for each (`stand_in`), and must find the same matches, a stand-in
+//! counted as one unit on both sides.
+//!
+//! Three kinds of disagreement are not divergences, and are counted apart: a search V8 did not
+//! finish within the timeout; a search jlens-regress did not finish within `POLLS`; and a case
+//! that may meet one of V8's bugs (`v8_bug`). With `u` or `v`, V8 finds empty matches inside a
+//! surrogate pair (`/(?!a)/u` at 1 in `𝄞`), where jlens-regress has no position: such a search is
 //! compared up to there.
 
 use std::fs;
@@ -168,11 +173,85 @@ const PROPERTIES: &[&str] = &[
     "Changes_When_Casefolded",
 ];
 
+/// The characters of `ALPHABET` and `ODD` outside the BMP, in order. `stand_in` gives each a
+/// character of the BMP.
+const ASTRAL: [char; 4] = ['\u{10400}', '\u{10428}', '\u{1D11E}', '\u{1F600}'];
+
 /// One generated case: a pattern, its flags, and the inputs it searches.
 struct Case {
     pattern: String,
     flags: String,
     inputs: Vec<String>,
+}
+
+impl Case {
+    fn unicode(&self) -> bool {
+        self.flags.contains(['u', 'v'])
+    }
+
+    /// The case as V8 runs it: without `u` or `v`, with a stand-in for each character outside
+    /// the BMP.
+    fn for_v8(&self) -> Case {
+        let (pattern, inputs) = if self.unicode() {
+            (self.pattern.clone(), self.inputs.clone())
+        } else {
+            (
+                stand_in_escapes(&self.pattern)
+                    .chars()
+                    .map(stand_in)
+                    .collect(),
+                self.inputs
+                    .iter()
+                    .map(|input| input.chars().map(stand_in).collect())
+                    .collect(),
+            )
+        };
+        Case {
+            pattern,
+            flags: self.flags.clone(),
+            inputs,
+        }
+    }
+}
+
+/// What stands in for `c` where V8 would match its two UTF-16 code units: for a character
+/// outside the BMP, an unassigned one that is in no class but the negated ones, has no case, and
+/// comes, as `c` does, after every other character of `ALPHABET`.
+fn stand_in(c: char) -> char {
+    match ASTRAL.iter().position(|astral| *astral == c) {
+        Some(i) => char::from_u32(0xFFF0 + i as u32).expect("U+FFF0 to U+FFF3 are characters"),
+        None => {
+            assert!(c <= '\u{FFFF}', "{c:?} has no stand-in");
+            c
+        }
+    }
+}
+
+/// `pattern` with the character it makes for each `\u` escape of a high surrogate followed by one
+/// of a low surrogate, which jlens-regress reads as that character in any mode.
+fn stand_in_escapes(pattern: &str) -> String {
+    let unit = |text: &str| {
+        text.strip_prefix("\\u")
+            .and_then(|rest| rest.get(..4))
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+    };
+    let mut result = String::new();
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        let pair = unit(rest).zip(rest.get(6..).and_then(unit));
+        match pair.and_then(|(high, low)| char::decode_utf16([high, low]).next()?.ok()) {
+            Some(astral) if astral > '\u{FFFF}' => {
+                result.push(astral);
+                rest = &rest[12..];
+            }
+            _ => {
+                result.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    result
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -184,6 +263,7 @@ pub fn run(args: &[String]) -> Result<()> {
 
     let mut rng = Rng(seed);
     let cases: Vec<Case> = (0..count).map(|_| case(&mut rng)).collect();
+    let for_v8: Vec<Case> = cases.iter().map(Case::for_v8).collect();
 
     let dir = root().join("target/regex-differential");
     fs::create_dir_all(&dir)?;
@@ -195,7 +275,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "seed": seed,
         "timeout": TIMEOUT_MS,
         "max": MAX_MATCHES,
-        "cases": cases
+        "cases": for_v8
             .iter()
             .map(|c| json!({"pattern": c.pattern, "flags": c.flags, "inputs": c.inputs}))
             .collect::<Vec<_>>(),
@@ -220,10 +300,10 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
 
-    let (mut agreed, mut hung, mut interrupted, mut code_units, mut compiled) = (0, 0, 0, 0, 0);
-    let mut v8_bugs = 0;
+    let (mut agreed, mut hung, mut interrupted, mut compiled) = (0, 0, 0, 0);
+    let (mut stood_in, mut v8_bugs) = (0, 0);
     let mut divergences = Vec::new();
-    for (case, expected) in cases.iter().zip(&reference) {
+    for ((case, v8_case), expected) in cases.iter().zip(&for_v8).zip(&reference) {
         if expected["hung"] == true {
             hung += 1;
             continue;
@@ -235,10 +315,12 @@ pub fn run(args: &[String]) -> Result<()> {
         if actual["error"] != true {
             compiled += 1;
         }
+        let stands_in = v8_case.pattern != case.pattern || v8_case.inputs != case.inputs;
+        if stands_in {
+            stood_in += 1;
+        }
         if agree(&actual, expected) {
             agreed += 1;
-        } else if code_unit_case(case) {
-            code_units += 1;
         } else if v8_bug(case, &actual, expected) {
             v8_bugs += 1;
         } else {
@@ -248,6 +330,10 @@ pub fn run(args: &[String]) -> Result<()> {
                 "inputs": case.inputs,
                 "jlens-regress": actual,
                 "v8": expected,
+                "v8 ran": stands_in.then(|| json!({
+                    "pattern": v8_case.pattern,
+                    "inputs": v8_case.inputs,
+                })),
             }));
         }
     }
@@ -259,16 +345,19 @@ pub fn run(args: &[String]) -> Result<()> {
             d["flags"]
         );
         println!("  inputs:        {}", d["inputs"]);
+        if !d["v8 ran"].is_null() {
+            println!("  V8 ran:        {}", d["v8 ran"]);
+        }
         println!("  jlens-regress: {}", d["jlens-regress"]);
         println!("  V8:            {}\n", d["v8"]);
     }
     println!(
-        "{count} patterns (seed {seed}), {compiled} of them valid: {agreed} agree, {} differ",
+        "{count} patterns (seed {seed}), {compiled} of them valid: {agreed} agree, {} differ \
+         ({stood_in} compared with stand-ins for characters outside the BMP)",
         divergences.len()
     );
     println!(
         "skipped: {hung} (V8 timed out), {interrupted} (jlens-regress interrupted), \
-         {code_units} (UTF-16 code units without u or v), \
          {v8_bugs} (known V8 bugs)"
     );
     if !divergences.is_empty() {
@@ -288,22 +377,22 @@ fn outcome(case: &Case) -> Option<Value> {
     let Ok(re) = Regex::with_flags(&case.pattern, case.flags.as_str()) else {
         return Some(json!({ "error": true }));
     };
-    let unicode = case.flags.contains(['u', 'v']);
     let results = case
         .inputs
         .iter()
-        .map(|input| search(&re, input, unicode))
+        .map(|input| search(&re, input, case.unicode()))
         .collect::<Option<Vec<_>>>()?;
     Some(json!({ "results": results }))
 }
 
-/// The matches of `re` in `text`, as `String.prototype.matchAll` finds them.
+/// The matches of `re` in `text`, as `String.prototype.matchAll` finds them. Their ranges are in
+/// the UTF-16 code units of the text V8 searched, where a stand-in is one.
 fn search(re: &Regex, text: &str, unicode: bool) -> Option<Value> {
     let mut offsets = vec![0; text.len() + 1];
     let mut u16 = 0;
     for (byte, c) in text.char_indices() {
         offsets[byte] = u16;
-        u16 += c.len_utf16();
+        u16 += if unicode { c.len_utf16() } else { 1 };
     }
     offsets[text.len()] = u16;
     let to16 = |r: regress::Range| json!([offsets[r.start], offsets[r.end]]);
@@ -314,7 +403,6 @@ fn search(re: &Regex, text: &str, unicode: bool) -> Option<Value> {
         polls > POLLS
     };
     let mut matches = Vec::new();
-    let mut split = false;
     let mut start = 0;
     while matches.len() < MAX_MATCHES {
         let Some(m) = re.find_from_interruptible(text, start, &mut stop).ok()? else {
@@ -331,18 +419,13 @@ fn search(re: &Regex, text: &str, unicode: bool) -> Option<Value> {
             start = m.end();
             continue;
         }
-        // An empty match moves on by one character, or one UTF-16 code unit without u or v,
-        // which inside a surrogate pair is where the comparison stops.
+        // An empty match moves on by one character.
         match text[m.end()..].chars().next() {
             None => break,
-            Some(c) if !unicode && c.len_utf16() == 2 => {
-                split = true;
-                break;
-            }
             Some(c) => start = m.end() + c.len_utf8(),
         }
     }
-    Some(json!({ "matches": matches, "split": split }))
+    Some(json!({ "matches": matches }))
 }
 
 /// Whether the outcomes agree. A search that V8 stopped inside a surrogate pair agrees when
@@ -363,35 +446,8 @@ fn agree(actual: &Value, expected: &Value) -> bool {
         if e["split"] == true {
             am.len() >= em.len() && am[..em.len()] == em[..]
         } else {
-            a == e
+            am == em
         }
-    })
-}
-
-/// Whether V8 may see the case as UTF-16 code units where jlens-regress sees characters: it has
-/// no `u` or `v` flag, and a character outside the BMP in its pattern or inputs, written plainly
-/// or, in the pattern, as a surrogate pair of escapes: `𝄞` is two characters to V8,
-/// so `[﻿-𝄞]` is a range out of order.
-fn code_unit_case(case: &Case) -> bool {
-    let astral = |text: &str| text.chars().any(|c| c > '\u{FFFF}');
-    !case.flags.contains(['u', 'v'])
-        && (astral(&case.pattern)
-            || surrogate_pair_escape(&case.pattern)
-            || case.inputs.iter().any(|i| astral(i)))
-}
-
-/// Whether `pattern` has a `\u` escape of a high surrogate followed by one of a low surrogate.
-fn surrogate_pair_escape(pattern: &str) -> bool {
-    let unit = |text: &str| {
-        text.strip_prefix("\\u")
-            .and_then(|rest| rest.get(..4))
-            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|hex| u16::from_str_radix(hex, 16).ok())
-    };
-    pattern.match_indices("\\u").any(|(i, _)| {
-        let rest = &pattern[i..];
-        matches!(unit(rest), Some(0xD800..=0xDBFF))
-            && matches!(rest.get(6..).and_then(unit), Some(0xDC00..=0xDFFF))
     })
 }
 
@@ -723,8 +779,8 @@ mod tests {
             inputs: vec![],
         };
         let refused = json!({"error": true});
-        let matched = json!({"results": [{"matches": [], "split": false}]});
-        let other = json!({"results": [{"matches": [["a"]], "split": false}]});
+        let matched = json!({"results": [{"matches": []}]});
+        let other = json!({"results": [{"matches": [["a"]]}]});
 
         // Patterns both compile whose matches differ.
         assert!(v8_bug(&case("(?i:a)", ""), &matched, &other));
@@ -736,5 +792,35 @@ mod tests {
         // jlens-regress refuses two groups of a name that V8 accepts.
         assert!(v8_bug(&case("(?<a>)(?=b|(?<a>))", ""), &refused, &other));
         assert!(!v8_bug(&case("(?<a>)(?=b|(?<a>))", ""), &matched, &other));
+    }
+
+    #[test]
+    fn v8_runs_a_character_of_the_bmp_for_one_outside_it() {
+        let astral: Vec<char> = ALPHABET
+            .iter()
+            .copied()
+            .filter(|c| *c > '\u{FFFF}')
+            .collect();
+        for c in &astral {
+            assert!(ASTRAL.contains(c));
+        }
+        assert!(ASTRAL.is_sorted());
+        for c in ALPHABET.iter().filter(|c| !astral.contains(c)) {
+            assert_eq!(stand_in(*c), *c);
+            assert!(*c < stand_in(ASTRAL[0]));
+        }
+        let case = |flags: &str| Case {
+            pattern: "\u{10400}[a-\\uD83D\\uDE00]\\uD83D\\uD83D\\uDE00\\uDE00\\u".into(),
+            flags: flags.into(),
+            inputs: vec!["a\u{1D11E}".into()],
+        };
+        let run = case("i").for_v8();
+        assert_eq!(run.pattern, "\u{FFF0}[a-\u{FFF3}]\\uD83D\u{FFF3}\\uDE00\\u");
+        assert_eq!(run.inputs, ["a\u{FFF2}"]);
+        for flags in ["iu", "v"] {
+            let run = case(flags).for_v8();
+            assert_eq!(run.pattern, case(flags).pattern);
+            assert_eq!(run.inputs, case(flags).inputs);
+        }
     }
 }

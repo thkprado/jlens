@@ -89,9 +89,22 @@ A property names hundreds of ranges of characters. A pattern holds a class it wr
 and its different classes hold at most 8,388,608 ranges together, 64 MiB: some 11,000 classes with
 a property in each, past which it fails with `S0302`.
 
-`i` ignores case in any script, with or without `u`. With `u` or `v` it follows Unicode's case
+`i` ignores case in any script, with or without `u`, except that without `u` or `v` a character
+outside the Basic Multilingual Plane has no case, as in JavaScript. A few scripts with two cases
+lie there, such as Adlam, Osage and Deseret, and need `u`. With `u` or `v`, `i` follows Unicode's case
 folding, so that `/k/iu` also matches the Kelvin sign `K` (U+212A), which JavaScript's default
 mode keeps apart.
+
+```jsonata-example
+$contains("𐐨", /𐐀/i)
+=> false
+```
+
+```jsonata-example
+differs: jsonata-js rejects the flag u (S0202)
+$contains("𐐨", /𐐀/iu)
+=> true
+```
 
 The flag `v` adds operations on classes: `--` takes the characters of one class out of another,
 `&&` keeps those in both, and classes nest. It also adds the properties of strings, which match
