@@ -551,3 +551,37 @@ two leads: the Windows build's cost on short evaluations and the placement of th
 wheel. How it was measured is in
 [`docs/notes/perf-0.39.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.39.md).
 ([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0390))
+
+## 0.40
+
+*What the Java adoption shows.* The plan began with what the first applications in Java reported,
+and grew from there: their reports came while it ran, two outside reviews read its code, and it
+closed 63 items. For the adoption: the native memory a document holds, and the process's, in
+every package; a limit on what the documents hold together, whose passing fails one conversion
+where it ended the process; a document read without its `null` fields; the built-in functions an
+expression names; the union of what several expressions read; the type of a call to a declared
+function; an audit's filter with its predicate's `@id`; and overrides in JSON Schema's
+vocabulary, with an application's own `x-` keywords. The adoption's reproductions showed what the
+benchmark never had: thousands of rules evaluated in turn, whose trees have left the processor's
+caches (a node takes 104 bytes, 288 before, and each thread remembers every expression it used),
+and threads that waited for one another at the C API's table of buffers (a host function's call,
+an evaluation's input and its reply cross in the thread's own memory, with no lock). A check in
+CI, `cargo xtask stack-check`, now finds the recursions without the stack's guard that each
+review had found one at a time. The reviews, of `ab70df7` (52 findings) and `c1b1996` (44), had
+no false finding, and three of the second's were regressions of the plan's own fixes: `reads`
+follows what a step repeated for each item leaves for the next, functions defined in it included;
+bytes compared, written, searched and hashed count as steps, the same with and without a tracer;
+regular expressions compile and match within the stack, the memory and the limits; host functions
+run only on a stack the JVM knows of, and a call back keeps its own floor; WebAssembly asks V8 for
+room and fails with `D1011`; a schema's documents are read once, and an untrusted workspace's
+links are not followed; and the type of a result says what the evaluation gives, checked by a
+property that joins random expressions. mimalloc 2 replaced mimalloc 3 on Windows in the Java and
+Python packages, where a new thread's first allocation could end the process. `jlens-regress`
+0.35.5 took upstream's searches for where a match may begin. jsonata-js released nothing; its
+main branch merged one more fix, taken by #67, and jlens passes its suite but for six documented
+differences. The release's measure left no native case more than 2% slower than 0.39.0 on the M1,
+the rules in turn taking 36 to 43% less, Java level or faster in every case and WebAssembly
+within 4%; the x86_64 check found nothing to change. ADR 0015, a result kept as a `Document` and
+mimalloc 3 from upstream's own crates went to the next plan. How it was measured is in
+[`docs/notes/perf-0.40.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.40.md).
+([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0400))

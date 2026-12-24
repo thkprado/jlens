@@ -6,6 +6,23 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.40.0]
+
+What the first applications in Java asked for, and the fixes of two outside reviews, each
+finding checked first and fixed with a test that failed before. An application reads the native
+memory its documents hold and sets a limit on it, reads a document without its `null` fields,
+learns which built-in functions an expression names, and unites what several expressions read.
+Many expressions evaluated in turn take 36 to 46% less time on an Apple M1, a compiled one a
+third of the memory, and Java's threads no longer wait for one another at a lock, but for inputs
+and results past 64 KiB. The reviews' fixes: `reads` names what an evaluation reads wherever a
+step runs again; the limits count work they missed, compiling a regular expression included, so
+some expressions take more steps (*Step counts*, below); recursions without the stack's guard are
+found by a check in CI; an evaluation too deep for the JavaScript engine's stack fails with
+`D1011`; and the language service types more, with fewer false warnings. Overrides are written in
+JSON Schema's vocabulary, a breaking change (*Migration from 0.39*, below). jlens follows
+jsonata-js 2.3.3 and three fixes of its main branch after it, whose suite it passes but for six
+documented differences. `jlens-regress` 0.35.5.
+
 ### Added
 
 - The memory a document holds, and what jlens holds in all, for an application that sizes a
@@ -610,6 +627,9 @@ All notable changes are recorded here. The format follows
   the Java guide's *Measuring it* says how to read them.
 - The test suite comes from jsonata-js's main branch at `6c3971e` (0.40 #67), with the two cases of
   its pull request #904 (*Fixed*): jlens passes 2,024 of its 2,030 cases.
+- `rustix` 1.1.7, which only the musl builds use, fixes three advisories of low severity
+  (GHSA-f5c4-f93f-qm56, GHSA-86qc-xh4f-cmm7 and GHSA-2q8x-hw2c-gjj5), none in a function that
+  jlens calls (0.40 #15).
 
 ### Step counts
 
@@ -3457,7 +3477,8 @@ The first release.
   crates, WebAssembly, auditing and schemas, plus the architecture, performance and decision
   records.
 
-[Unreleased]: https://github.com/thkprado/jlens/compare/v0.39.0...HEAD
+[Unreleased]: https://github.com/thkprado/jlens/compare/v0.40.0...HEAD
+[0.40.0]: https://github.com/thkprado/jlens/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/thkprado/jlens/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/thkprado/jlens/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/thkprado/jlens/compare/v0.36.0...v0.37.0
