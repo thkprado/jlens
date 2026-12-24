@@ -46,8 +46,8 @@ The `wasm-bindgen` CLI must be the exact version in `Cargo.lock`, and the task c
 |---|---|
 | `jlens.js` | The ES module |
 | `jlens.d.ts` | TypeScript declarations |
-| `jlens_bg.wasm` | The WebAssembly module: about 2.0 MiB, 776 KiB gzipped |
-| `jlens.global.js` | The package as one classic script, the module embedded: about 2.7 MiB, 1,102 KiB gzipped |
+| `jlens_bg.wasm` | The WebAssembly module: about 2.0 MiB, 771 KiB gzipped |
+| `jlens.global.js` | The package as one classic script, the module embedded: about 2.7 MiB, 1,106 KiB gzipped |
 | `jlens.global.d.ts` | TypeScript declarations of its global, `jlens` |
 | `package.json` | npm metadata: `"type": "module"`, `exports`, `types` |
 
@@ -106,8 +106,8 @@ It also serves what cannot resolve the `.wasm` file: a classic worker loads it w
 import declares it too; a classic script references it with
 `/// <reference types="jlens-wasm/global" />`.
 
-Its cost is size: the `.wasm` in base64 is a third larger, about 2.7 MiB, and 1,102 KiB gzipped
-against 776 KiB for `jlens_bg.wasm`, as base64 compresses less well
+Its cost is size: the `.wasm` in base64 is a third larger, about 2.7 MiB, and 1,106 KiB gzipped
+against 771 KiB for `jlens_bg.wasm`, as base64 compresses less well
 ([serving the module](#serving-the-module) compares them). A page that loads it pays for the
 whole module even if it never calls `init`, and the npm package unpacks to 5.0 MB, of which the
 script takes 2.8 MB. Starting is no slower: in Node.js 22, reading
@@ -157,8 +157,8 @@ These were tried with the policies above sent as headers, in Edge 158 and Firefo
 
 | What the page loads | Size | gzip | brotli |
 |---|---|---|---|
-| `jlens.js` and `jlens_bg.wasm` | 44 KiB + 2.0 MiB | 9 + 776 KiB | 8 + 570 KiB |
-| `jlens.global.js` | 2.7 MiB | 1,102 KiB | 781 KiB |
+| `jlens.js` and `jlens_bg.wasm` | 44 KiB + 2.0 MiB | 9 + 771 KiB | 8 + 567 KiB |
+| `jlens.global.js` | 2.7 MiB | 1,106 KiB | 780 KiB |
 
 The sizes of 0.40, brotli at its highest quality, 11. To serve the module small:
 

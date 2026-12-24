@@ -235,37 +235,6 @@ impl Closings {
     }
 }
 
-#[cfg(test)]
-mod bracket_tests {
-    use super::*;
-
-    /// A bracket of every second character, `n` of them.
-    fn bracket(n: u32) -> BracketContents {
-        let characters = (0..n).map(|i| Interval::new(2 * i, 2 * i));
-        BracketContents {
-            invert: false,
-            cps: CodePointSet::from_sorted_disjoint_intervals(characters.collect()),
-        }
-    }
-
-    #[test]
-    fn different_brackets_have_a_limit() {
-        let mut brackets = Brackets {
-            intervals: MAX_SHARED_INTERVALS - 50,
-            ..Default::default()
-        };
-        // One held already takes nothing more, and a small one is not counted.
-        assert!(brackets.node(bracket(30)).is_ok());
-        assert!(brackets.node(bracket(30)).is_ok());
-        assert!(brackets.node(bracket(15)).is_ok());
-        assert_eq!(brackets.intervals, MAX_SHARED_INTERVALS - 20);
-        assert_eq!(
-            brackets.node(bracket(31)).unwrap_err().text,
-            "Character class limit exceeded"
-        );
-    }
-}
-
 /// jlens-regress: the operation of a class set expression.
 #[derive(Clone, Copy)]
 enum ClassSetOperator {
@@ -2704,4 +2673,35 @@ where
         steps,
     };
     p.try_parse()
+}
+
+#[cfg(test)]
+mod bracket_tests {
+    use super::*;
+
+    /// A bracket of every second character, `n` of them.
+    fn bracket(n: u32) -> BracketContents {
+        let characters = (0..n).map(|i| Interval::new(2 * i, 2 * i));
+        BracketContents {
+            invert: false,
+            cps: CodePointSet::from_sorted_disjoint_intervals(characters.collect()),
+        }
+    }
+
+    #[test]
+    fn different_brackets_have_a_limit() {
+        let mut brackets = Brackets {
+            intervals: MAX_SHARED_INTERVALS - 50,
+            ..Default::default()
+        };
+        // One held already takes nothing more, and a small one is not counted.
+        assert!(brackets.node(bracket(30)).is_ok());
+        assert!(brackets.node(bracket(30)).is_ok());
+        assert!(brackets.node(bracket(15)).is_ok());
+        assert_eq!(brackets.intervals, MAX_SHARED_INTERVALS - 20);
+        assert_eq!(
+            brackets.node(bracket(31)).unwrap_err().text,
+            "Character class limit exceeded"
+        );
+    }
 }

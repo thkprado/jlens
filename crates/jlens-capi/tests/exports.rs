@@ -1,6 +1,10 @@
 //! The exports, called as the host calls them. The host writes buffers through their address;
 //! these tests fill them with `buffers::insert`, which needs no pointer.
 
+// An `extern` function is an `Fn` only since Rust 1.101, and jlens supports 1.88: the closures
+// around the exports stay.
+#![allow(clippy::redundant_closure)]
+
 use jlens_capi::documents::DROP_NULL_FIELDS;
 use jlens_capi::exports::*;
 use jlens_capi::source::{

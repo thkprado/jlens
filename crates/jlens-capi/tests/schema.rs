@@ -1,6 +1,10 @@
 //! Schemas and language services through the exports (ADR 0023), called as the host calls
 //! them.
 
+// An `extern` function is an `Fn` only since Rust 1.101, and jlens supports 1.88: the closures
+// around the exports stay.
+#![allow(clippy::redundant_closure)]
+
 use jlens_capi::exports::*;
 use jlens_capi::{REPLY_ERROR, REPLY_HANDLE, REPLY_JSON, buffers};
 use serde_json::{Value, json};

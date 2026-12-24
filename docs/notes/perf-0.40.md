@@ -2118,3 +2118,18 @@ processes of each revision alternated under Windows; the instructions under Linu
 The probe is not #13's, so its counts are 66 or more higher; what #13 cut is the same (48). Since
 #13, `1` took 22 instructions back and `customer.name` lost 16 more; the times of one revision spread
 by 10%, so between 0.39.0 and now they say level. The allocations are the same in all: one and two.
+
+## #15: the release's compiler, Rust 1.101.0
+
+Rust 1.101.0 came out on the release's day (2026-12-24), after #14 and #66 had measured with
+1.100.1; CI and the `Release` workflow build with the newest stable. On the M1, idle,
+`cargo xtask ab 9f5d8f2 01375d5`, ten rounds, A built with 1.100.1 and B with 1.101.0 (each program
+names its compiler: `strings -a <program> | grep rustc/`); the library's code is the same in both.
+
+- Against a `Document`: from −1.1% (`max and min`) to +1.1% (`index in a variable`, −0.3% in the
+  fastest rounds).
+- With `evaluate`: from −3.1% (`index in a variable`) to +0.5% (`number formatting`); the fastest
+  rounds from −1.9 to +1.4%.
+
+So the tables of 1.100.1 stand. The module is smaller: 2,055,384 bytes, 771 KiB gzipped (775.8 with
+1.100.1) and 567 with brotli; `jlens.global.js` 1,106 KiB gzipped (1,101.5) and 780 with brotli.
