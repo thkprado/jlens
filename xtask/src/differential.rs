@@ -188,6 +188,9 @@ pub fn run(args: &[String]) -> Result<()> {
         } else if overflowed_in_js(&actual, expected)
             || rounded_past_infinity(expr, &actual, expected)
             || no_date_written(expr, &actual, expected)
+            || date_read_back(expr, &actual, expected, &|expr| {
+                outcome(expr, input.map(|i| &inputs[i]), &bindings, &options)
+            })
         {
             // jlens raises D1001 where a number overflows to infinity (`1 / 0`), which
             // jsonata-js passes on: to its result, where JSON writes `null`, or to an operator
@@ -196,7 +199,8 @@ pub fn run(args: &[String]) -> Result<()> {
             // range, which jsonata-js writes as "NaN". `$round` to a precision whose shift
             // overflows (`$round(3, 1e3)`) gives NaN in jsonata-js, `null` in JSON, and the
             // number unchanged in jlens (compatibility.md). A picture of `$fromMillis` that
-            // writes no part of the date shows no "NaN" in jsonata-js's text.
+            // writes no part of the date shows no "NaN" in jsonata-js's text, nor does a text
+            // that `$toMillis` reads back.
             overflowed += 1;
         } else if timezone_nan(expr, &actual, expected) {
             // jlens raises D3150 where `$fromMillis` or `$now` is given a timezone that is not a
@@ -659,6 +663,43 @@ fn no_date_written(expr: &str, actual: &JsonValue, expected: &JsonValue) -> bool
         }
     });
     found
+}
+
+/// Whether jlens raised D1001 for a date that `$toMillis` would have read back in jsonata-js: its
+/// `$fromMillis` writes a NaN as "0NaN-NaN-NaN", which no picture matches, so that
+/// `$toMillis($fromMillis(…), …)` is undefined there and the NaN shows nowhere (0.40 #67). With
+/// `()`, which is undefined, in the call's place, jlens gives (`evaluate`) what jsonata-js gave.
+fn date_read_back(
+    expr: &str,
+    actual: &JsonValue,
+    expected: &JsonValue,
+    evaluate: &dyn Fn(&str) -> JsonValue,
+) -> bool {
+    if actual["error"] != "D1001" || expected["error"].is_string() {
+        return false;
+    }
+    let Ok(compiled) = Expression::compile(expr) else {
+        return false;
+    };
+    let call = |node: &Node, called: &str| match &node.kind {
+        NodeKind::Function { procedure, .. } => {
+            matches!(&procedure.kind, NodeKind::Variable { name, .. } if name == called)
+        }
+        _ => false,
+    };
+    let mut spans = Vec::new();
+    compiled.ast().root.walk(&mut |node: &Node| {
+        if let NodeKind::Function { args, .. } = &node.kind
+            && call(node, "toMillis")
+            && args.first().is_some_and(|date| call(date, "fromMillis"))
+        {
+            spans.push(node.span);
+        }
+    });
+    spans.iter().any(|span| {
+        let without = format!("{}(){}", &expr[..span.start], &expr[span.end..]);
+        same(&evaluate(&without), expected)
+    })
 }
 
 /// Whether every marker of a date picture is the time zone's, `[Z…]` or `[z…]`; `[[` is a
@@ -1215,6 +1256,37 @@ mod tests {
         assert!(!overflowed_in_js(
             &json!({"error": "D3150"}),
             &json!({"value": null})
+        ));
+
+        // `$toMillis` reads no date in the text of a NaN, so that nothing shows it (0.40 #67).
+        let evaluate = |expr: &str| outcome(expr, None, &Bindings::new(), &Options::new());
+        let read =
+            "$toMillis($fromMillis($toMillis('2024-13-01'), '[Y0001][M01]'), '[Y0001][M01]')";
+        for (expr, js, excused) in [
+            (read.to_owned(), json!({"undefined": true}), true),
+            (format!("[{read}, 1]"), json!({"value": [1]}), true),
+            (format!("{read} ?? 'a'"), json!({"value": "a"}), true),
+            (read.to_owned(), json!({"value": 42}), false),
+            (format!("[{read}, 1 / 0]"), json!({"value": [2]}), false),
+            (
+                "$toMillis('2024') + 1 / 0".to_owned(),
+                json!({"undefined": true}),
+                false,
+            ),
+        ] {
+            assert_eq!(evaluate(&expr), d1001, "{expr}");
+            assert_eq!(
+                date_read_back(&expr, &d1001, &js, &evaluate),
+                excused,
+                "{expr}"
+            );
+        }
+        let d3150 = json!({"error": "D3150"});
+        assert!(!date_read_back(
+            read,
+            &d3150,
+            &json!({"undefined": true}),
+            &evaluate
         ));
 
         // A picture that writes the time zone alone, or no marker, shows no NaN (0.40 #46).

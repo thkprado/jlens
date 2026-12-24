@@ -2228,7 +2228,7 @@ fn parse_datetime(
     let time_b = !time_a && is_type(47, mask);
 
     let date_comps = if date_b {
-        "YD"
+        "Yd"
     } else if date_c {
         "XxwF"
     } else if date_d {

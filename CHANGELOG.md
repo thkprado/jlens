@@ -443,6 +443,10 @@ All notable changes are recorded here. The format follows
   out of the folder dropped the whole schema when its file was there, and only its place when it
   was not. The place alone is now unknown in both cases, and a `jlens.json` or a `schema` behind
   such a link is refused in both.
+- `$toMillis` reads a day of the year followed by a time (0.40 #67):
+  `$toMillis('2024-060T12:34:56', '[Y0001]-[d001]T[H01]:[m01]:[s01]')` is 1709210096000, where it
+  failed with `D3136` as if a part were missing, jsonata-js 2.3.3's answer, which its pull request
+  #904 fixed after the release. Minutes with no hours still fail.
 
 ### Changed
 
@@ -604,6 +608,8 @@ All notable changes are recorded here. The format follows
   `jlens.native_memory()` read 32 MiB there once the library is loaded and grow 32 MiB at a
   time, and may read below what the process still holds after threads end or documents close:
   the Java guide's *Measuring it* says how to read them.
+- The test suite comes from jsonata-js's main branch at `6c3971e` (0.40 #67), with the two cases of
+  its pull request #904 (*Fixed*): jlens passes 2,024 of its 2,030 cases.
 
 ### Step counts
 

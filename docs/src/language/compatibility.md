@@ -28,9 +28,10 @@ to their result (#892), as jlens's did, and `$substring` with an undefined start
 since 0.39. jsonata-js 2.3.3 changed no result: it matches a call's arguments to the
 parameters of a signature without backtracking (#898, advisory GHSA-rh36-2cjc-63v9), as jlens has
 done since 0.38, in time in proportion to the parameters times the arguments. jsonata-js's
-main branch after 2.3.3 changes two results, which jlens gives already, below: `$toMillis` reads
-month and day names in any case (#875, which jlens took in 0.36, before its merge), and an
-exponent picture such as `'#e0'` keeps its fractional digit (#896, since 0.39).
+main branch after 2.3.3 changes three results, which jlens gives already, below: `$toMillis` reads
+month and day names in any case (#875, which jlens took in 0.36, before its merge), an
+exponent picture such as `'#e0'` keeps its fractional digit (#896, since 0.39), and `$toMillis`
+reads a day of the year followed by a time (#904, since 0.40).
 
 ## Differences
 
@@ -111,6 +112,7 @@ input or that result, so it skips those six cases.
 | `$fromMillis` or `$now` with a timezone that does not start with a number (`$fromMillis(0, undefined, "two")`, `""`) | `parseInt` gives NaN, and every component is written as "NaN": "0NaN-NaN-NaNTNaN:NaN:NaN.NaN0N:aN" | `D3150`. The text exposes JavaScript's NaN. A timezone that starts with a number is read as far as its digits go, as `parseInt` reads it in both engines (`"+0530x"` is +05:30) |
 | `$formatInteger` with grouping separators in front of more `#` than the number has digits (`$formatInteger(12, '::###0')`) | The separators are placed with `substr`, whose negative start counts from the end of the text, so digits are lost: ":2", and "a1" for 1 with `'aaa###0'` | Every digit kept, the separators in front of them: "::12" |
 | Words or letters for NaN or infinity, which only a `Source` can give jlens: letters or words for infinity (in jsonata-js, `$formatInteger(1e308 * 10, 'a')`) | Words recurse until the stack overflows (`RangeError`); letters loop forever | Nothing (""), as roman numerals and letters write for `NaN` in both engines; digits write "NaN" |
+| `$toMillis` with the day of the year and a time (`$toMillis('2024-060T12:34:56', '[Y0001]-[d001]T[H01]:[m01]:[s01]')`) | `D3136`: it looks for the day of the month, which such a date does not give, and takes the time for parts after a gap. Pull request #904, merged after 2.3.3, looks for the day of the year | 1709210096000, 29 February 2024 at 12:34:56, as #904 gives. A real gap, minutes without hours, stays `D3136` in both engines |
 | A month or day name, or `am` and `pm`, that `$toMillis` reads in another case than its title case (`$toMillis('27 APRIL 2008', '[D1] [MN] [Y0001]')`, `'Pm'` with `[P]`) | Not read: the name is missing, so the picture lacks a part (`D3136`), even where `[MN]` asks for upper case. Pull request #875, merged after 2.3.3, reads names in any case | Read in any case, as the timestamp is matched case-insensitively and as #875 reads them: `'APRIL'` and `'april'` are April. Before 0.36 jlens read such a name as January, a wrong date that looks valid, and ignored an unknown `[P]` word |
 | Roman numerals in another case than the picture's (`$toMillis('mmxviii-12', '[YI]-[M01]')`) | Matched, as the timestamp is matched case-insensitively, but read as NaN: "0NaN-NaN-NaNTNaN:NaN:NaN.NaNZ" once written | Read in any case: 2018, as names are. NaN would leak a JavaScript internal |
 | `$split(s, "")` | Splits into UTF-16 code units | Splits into characters (astral characters stay whole) |
