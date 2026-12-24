@@ -2049,3 +2049,70 @@ regular expression engine, aligned, three runs of each variant: `alternation of 
 and compiling the e-mail pattern 8.6 → 6.6 µs (#65), the others within 4% of 0.39.0's table. The
 interrupt costs 5.2% over the 17 cases of that table, where it cost 3.1% (4.4% without the two cases
 of a literal with `i`), and 4.7% over the 23.
+
+## #66: the release on x86_64
+
+On the Ryzen, left idle (2026-12-24), v0.39.0 against `82373ec`, whose library code is the one #14
+measured on the M1 (`3e58909`; the commits after it change tests and documents). Rust 1.100.1,
+Windows 11 and Ubuntu 26.04 under WSL 2, Python 3.14.11. Nothing found asks for a change.
+
+**Natively**, `cargo xtask ab v0.39.0 HEAD` under Windows, 10 rounds, twice in each mode, plain and
+built aligned: twelve comparisons. The medians:
+
+| Case | Plain | Aligned | Instructions |
+|---|---:|---:|---:|
+| 2,000 rules in turn | −25.8 to −33.4% | −24.4 to −30.5% | — |
+| index in a variable, the fastest rounds | −6.2 to −12.8% | −4.5 to −10.5% | −5.5 and −7.9% |
+| number formatting | −6.1 to −7.6% | −4.5 to −6.5% | −2.7 and −2.9% |
+| filter + aggregate, the fastest rounds | −2.7 to −7.2% | −4.4 to −6.9% | −5.1 and −7.7% |
+| max and min | −7.1 to +0.4% | −3.0 to −14.8% | −4.4 and −7.4% |
+| shipping rule, the fastest rounds | −1.4 to −6.9% | −7.2 to −9.5% | −4.3 and −6.2% |
+| `path` against a `Document` | −4.7 and −5.8% | −2.8 and −3.9% | −2.7% |
+| recursion | +2.3 to +3.6% | −5.2 to −5.7% | −5.4% |
+| regex over a long text | −1.2 to −2.5% | +3.6 to +5.3% | +0.8% |
+| distinct items, `evaluate` | +3.7 and +4.0% | +1.1 and +1.2% | −0.9% |
+| transform against a `Document` | +1.4 and +1.5% | +3.9 and +4.2% | +1.1% |
+
+A program is now and then slow for whole rounds there, on either side (`path` with `evaluate`, +28.7%
+at the median of one comparison, −1.4% in its fastest round, −1.8% in the next one), so three rows
+have the fastest rounds. The last column counts an evaluation's instructions with `evaluate` and
+against a `Document`, under callgrind in WSL (40 evaluations less 20, a probe of each revision over
+`cases.json`): every case runs as many as in 0.39.0 or fewer, within 0.1%, but two.
+
+**The numbers that read slower**, followed one by one, each case alone in its process, 40 rounds:
+
+- **`transform`**: +1.6 to +2.7% in every form, with the system's allocator, built aligned and with
+  `mimalloc` on both sides, and 1.1% more instructions: work. It came with #29 (3.08 → 3.12 million):
+  the text of the strings and of the keys a result writes counts toward the steps
+  (`Value::write_spending`), where strings of 8 MiB went out within 200 steps. Kept: it is what
+  makes the limit hold.
+- **`regex over a long text`**: 0.6% more instructions came with #55 (2.027 → 2.039 million), which
+  counts the bytes each of the 1,560 searches goes over. The sign of the time follows the build.
+- **`distinct items`** with `evaluate`: +5 to +6% alone, with fewer instructions and as many
+  allocations (1,046): Windows' heap. With `mimalloc` on both sides, +0.3 and +1.0%.
+- **`recursion`**: the plain build's placement. Aligned −5.5%, and the plain one with `mimalloc` too.
+- **`object constructor`** and **`index into 10,000 items`** (+0.3 to +1.5% alone): as many
+  instructions, within `ab`'s noise.
+
+**Python under Linux**, `python.py ab`, five rounds, twice plain and twice aligned: no number is marked
+slower. Marked faster: `object constructor` (−3.9 to −7.7%), `shipping rule` (to −8.0%), `filter +
+aggregate`, `max and min` (to −12.9%, aligned, against a `Document`), `index in a variable`, `number
+formatting`, `group-by`, `strings`, `path`, `tuples`, `names over items` with Python values and,
+aligned, `regex over a long text` (−6 to −7.5%). `names over items` against a `Document` reads +5.2 and +6.4% plain, +1.4 and +1.9% aligned,
+with 1.5% fewer instructions, and level natively: placement, as #13 explains it for this wheel.
+
+**An evaluation's fixed cost**, which #13 cut, read again with a probe of `evaluate_document` on
+`orders-200.json` (a counting allocator, the median of 15 samples of 200,000 evaluations, six
+processes of each revision alternated under Windows; the instructions under Linux):
+
+| Revision | `1` | Instructions | `customer.name` | Instructions |
+|---|---:|---:|---:|---:|
+| 0.37.0 | 139 ns | 1,008 | 229 ns | 1,498 |
+| 0.38.0 | 156 ns | 1,092 | 250 ns | 1,603 |
+| 0.39.0 | 164 ns | 1,141 | 251 ns | 1,652 |
+| `93eb68a`, after #13 | 155 ns | 1,093 | 251 ns | 1,604 |
+| `82373ec` | 162 ns | 1,115 | 257 ns | 1,588 |
+
+The probe is not #13's, so its counts are 66 or more higher; what #13 cut is the same (48). Since
+#13, `1` took 22 instructions back and `customer.name` lost 16 more; the times of one revision spread
+by 10%, so between 0.39.0 and now they say level. The allocations are the same in all: one and two.
