@@ -348,7 +348,7 @@ jobs:
       - working-directory: editors/vscode
         run: npm ci
       - run: cargo xtask vscode dist
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -361,7 +361,7 @@ jobs:
       - name: Open VSX
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: npx --yes ovsx@1.4.0 publish --skip-duplicate --packagePath target/vscode/*.vsix
+        run: npx --yes ovsx@1.5.0 publish --skip-duplicate --packagePath target/vscode/*.vsix
 
   # The Python package (ADR 0014) on PyPI: the wheels and the source distribution that wheels.yml
   # built and tested, through trusted publishing (this run's OIDC token, from the environment
