@@ -1350,11 +1350,11 @@ impl<'a> Evaluator<'_, 'a> {
         &self,
         searcher: &mut regress::Searcher<'_, '_>,
         from: usize,
-        headroom: usize,
+        headroom: Option<crate::stack::Headroom>,
     ) -> Result<Option<regress::Match>> {
-        if headroom == 0 {
+        let Some(headroom) = headroom else {
             return self.search(searcher, from);
-        }
+        };
         crate::stack::with_headroom(headroom, || self.search(searcher, from))
             .unwrap_or_else(|| Err(Error::new("D1011")))
     }

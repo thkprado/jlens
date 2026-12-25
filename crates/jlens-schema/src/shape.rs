@@ -440,6 +440,7 @@ const COMPILE_BUDGET: u32 = 4096;
 /// regular expression, or it runs out of steps, compiling or matching (or, on WebAssembly, of
 /// stack).
 fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
+    use jlens_core::stack::{regex_compile_headroom, regex_match_headroom, with_headroom};
     /// Patterns compiled on this thread, `None` for one that is not a regular expression or ran
     /// out of steps:
     /// compiling took most of a field's look-up, made at each keystroke. Emptied when full.
@@ -456,10 +457,11 @@ fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
             compiled.clear();
         }
         // `regress` recurses without a guard, past the headroom of `grow` (0.40 #26).
-        let headroom = jlens_core::stack::regex_compile_headroom(pattern);
-        let re = jlens_core::stack::with_headroom(headroom, || {
+        const FLAGS: &str = "u";
+        let headroom = regex_compile_headroom(pattern, FLAGS);
+        let re = with_headroom(headroom, || {
             let mut budget = COMPILE_BUDGET;
-            let compiled = regress::Regex::with_flags_interruptible(pattern, "u", || {
+            let compiled = regress::Regex::with_flags_interruptible(pattern, FLAGS, || {
                 budget = budget.saturating_sub(1);
                 budget == 0
             });
@@ -469,13 +471,16 @@ fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
         re
     })?;
     let mut budget = PATTERN_BUDGET;
-    let headroom = jlens_core::stack::regex_match_headroom(pattern);
-    let found = jlens_core::stack::with_headroom(headroom, || {
+    let mut find = || {
         re.find_from_interruptible(name, 0, || {
             budget = budget.saturating_sub(1);
             budget == 0
         })
-    })?;
+    };
+    let found = match regex_match_headroom(re.lookaround_depth()) {
+        Some(headroom) => with_headroom(headroom, find)?,
+        None => find(),
+    };
     found.ok().map(|m| m.is_some())
 }
 

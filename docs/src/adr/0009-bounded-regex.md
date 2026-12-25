@@ -211,10 +211,11 @@ in a release build (x86-64), but well past the 128 KiB that the evaluator keeps 
 255 nested lookarounds). The guard is in the caller, so that the fork's diff does not grow:
 `jlens-core` compiles a pattern, and matches one that has lookarounds, under
 `stack::with_headroom`, with the stack that `regex_compile_headroom` and `regex_match_headroom`
-count from the pattern's text (its `(` and `[`, its lookarounds), measured in both profiles with
-room for other targets. A match without lookarounds goes through no guard, so ordinary matches
-cost what they did. `cargo xtask stack-check` keeps `jlens-regress::*` among its exceptions, its
-reason naming the callers' guard, which a test on threads of 192 KiB to 1 MiB checks.
+give for how deep the pattern nests ([below](#follow-up-how-deep-a-pattern-nests-040-70)),
+measured in both profiles with room for other targets. A match without lookarounds goes through
+no guard, so ordinary matches cost what they did. `cargo xtask stack-check` keeps
+`jlens-regress::*` among its exceptions, its reason naming the callers' guard, which a test on
+threads of 192 KiB to 1 MiB checks.
 
 ### Follow-up: compiling a pattern (0.40 #64)
 
@@ -245,3 +246,37 @@ alternatives, take 760 KiB in a release build, of the 1,080 `regex_compile_headr
 
 What a compilation holds when it is stopped is freed after it, up to some 30 ms for the tree of a
 pattern of 1 MB. `check_regex`, which an editor calls outside any evaluation, asks nothing.
+
+### Follow-up: how deep a pattern nests (0.40 #70)
+
+The stack asked for before a pattern compiled counted every `(` and `[` of its text as a level,
+and before a match every `(?=` and the like. Natively that only grew the stack sooner than it
+needed. On WebAssembly, where the room is asked of the JavaScript engine and nothing grows, a
+pattern of some 100 groups side by side, or of 100 escaped parentheses, failed with `D1011`,
+though it takes no more stack than `1 + 1`.
+
+Both guards go by the deepest nesting now. The fork tells it, as what nests is the parser's to
+say: a class nests in a class only with the `v` flag, and an escape or a group's name holds none.
+`Nesting::of` reads the text once, without compiling it, and gives the groups, lookarounds and
+nested classes open at once, and a bound on the alternations above any term, which the walks over
+the tree recurse for too. A test holds it to the parser: around each valid pattern of V8's tests,
+as many groups fit as its levels leave of the parser's 255, and one more is refused.
+`Regex::lookaround_depth`, counted as the program is written, gives what a match recurses for.
+
+WebAssembly has two stacks to keep: the module's own, in its linear memory, and the engine's,
+whose frames are of other sizes. The evaluator's guard asks the engine for twice what it takes of
+the first, which its own recursions keep to; the parser's do not, so a pattern's stack is counted
+on each apart, in a `Headroom` of two parts. Measured in V8 with neither guard, in both of its
+compilers and in some twenty shapes of pattern: up to 0.56 KiB of the engine's stack for each
+level and 0.16 for each alternation, and 0.67 KiB for each level in linear memory. The guard asks
+for 0.75, 0.19 and 1 KiB, and a part whatever the pattern. V8's default stack, 984 KiB, takes 250
+nested groups inside 160 calls, as deep as the evaluator goes there. Where one does not fit, the
+evaluation fails with `D1011`; in 0.39.0 the engine's `RangeError` went through the module without
+running a destructor.
+
+The memory a compiled pattern takes grew faster than its text in three more places. Loops of a
+fixed count are unrolled, and those one within another multiplied: each body had a budget, the
+pattern none, and 655 KB of them held 2.1 GB. Unrolling copies 2^16 nodes at most for a whole
+pattern now, in some 5 MB, and what is past them runs as the loop it is, with the same matches. A
+class keeps room for the ranges it ends with, not for those it read. And a loop clears the groups
+in it with one instruction, not one for each, so it charges a step for each 16 it clears.

@@ -466,6 +466,29 @@ fn a_large_loop_body_stops_at_once() {
 }
 
 #[test]
+fn loops_count_the_groups_they_clear() {
+    // Each iteration clears the 10,000 groups of the alternative it does not take, which pushes
+    // nothing on the backtrack stack: ten million groups counted a thousand steps.
+    let pattern = format!("^(?:a|{})*$", "()".repeat(10_000));
+    let (result, calls) = run(&pattern, &"a".repeat(1_000), u32::MAX);
+    assert_eq!(result.unwrap().unwrap().range(), 0..1_000);
+    assert!(calls >= 500, "{calls} calls");
+    // So does each loop one within another, as it is entered.
+    let pattern = format!(
+        "{}{}{}",
+        "(?:".repeat(250),
+        "()".repeat(10_000),
+        ")*".repeat(250)
+    );
+    let (result, calls) = run(&pattern, "", u32::MAX);
+    assert_eq!(result.unwrap().unwrap().range(), 0..0);
+    assert!(calls >= 150, "{calls} calls");
+    // A loop of a few groups counts what it did.
+    let (_, calls) = run(r"^(?:(a)|(b)|(c))*$", &"abc".repeat(1_000), u32::MAX);
+    assert_eq!(calls, 28);
+}
+
+#[test]
 fn failures_count_what_they_take_off_the_stack() {
     // The review of `ab70df7`'s cases, smaller: each failure takes the bounds of 2,000 groups off
     // the stack, set outside any loop, and counted one step. 65 failures of `a*` asked the

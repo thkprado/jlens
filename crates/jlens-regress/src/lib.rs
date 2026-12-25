@@ -168,6 +168,7 @@ pub use crate::api::*;
 pub use crate::interrupt::{
     INTERRUPT_INTERVAL, Interrupt, Interrupted, MAX_BACKTRACK_STACK, NoInterrupt,
 };
+pub use crate::nesting::Nesting;
 
 #[macro_use]
 mod util;
@@ -189,6 +190,7 @@ mod ir;
 #[cfg(not(feature = "utf16"))]
 mod literal;
 mod matchers;
+mod nesting;
 mod optimizer;
 mod parse;
 mod position;

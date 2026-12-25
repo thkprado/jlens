@@ -35,13 +35,18 @@ search fails, where every other search keeps `MAX_BACKTRACK_STACK`: jlens passes
 application set.
 
 Compiling and matching recurse on the caller's stack, as upstream's code does, within the
-parser's limit of 256 nested levels. Measured on x86-64 (jlens 0.40 #26 and #65): compiling 254
-nested groups of 4,096 alternatives takes up to 490 KiB of stack in a release build and 1.5 MiB in
-a debug one; matching 255 nested lookarounds about 130 KiB in release and 8.7 MiB in debug, where
-a pattern without lookarounds needs no more than the matcher's own frame. A caller on a small
-thread, or one that keeps only some headroom free, runs them on a stack large enough, as jlens
-does: `jlens_core::stack::with_headroom` grows the stack (with `stacker`) by what
-`regex_compile_headroom` and `regex_match_headroom` give for the pattern.
+parser's limit of 256 nested levels. `Nesting::of(pattern, flags)` reads from a pattern's text how
+deep compiling it goes, without compiling it: the most groups and classes one within another, and
+the most alternations above a term. `Regex::lookaround_depth()` gives how deep a match goes, as
+only lookarounds recurse, each within the one it is in: a pattern without any needs no more than
+the matcher's own frame. Measured on x86-64 (jlens 0.40 #26, #65 and #70): compiling 253 nested
+groups takes 460 to 560 KiB of stack in a release build, each with a loop or with 4,096
+alternatives included, and 1.4 to 1.7 MiB in a debug one; matching 255 nested lookarounds about
+130 KiB in release and 8.7 MiB in debug. On WebAssembly, up to 0.6 KiB of V8's stack for each level,
+and 0.17 more for each alternation. A caller on a small thread, or one that keeps only some headroom
+free, runs them on a stack large enough, as jlens does: `jlens_core::stack::with_headroom` grows the
+stack (with `stacker`) by what `regex_compile_headroom` and `regex_match_headroom` give for the
+pattern.
 
 ```rust
 use regress::Regex;
@@ -297,6 +302,22 @@ Found by the outside review of jlens's `c1b1996` (0.35.5):
   (`/\p{L}+/iu`: 164 µs, 30 now); and the pass that joins nested sequences moves each node once,
   where it had moved it once for each group around it (250 groups around 1 MB: 984 ms, 81 now).
   The programs are the same.
+
+Found by the outside review of jlens's `ba442a4` (0.35.5):
+
+- Unrolling loops adds at most 2^16 nodes to a whole pattern; past them a loop runs as a loop. Each
+  loop had a budget of its own, so that `(?:(?:(?:.........){5}){5}){5}`, 30 characters, made
+  1,281 nodes: written over 655 KB, it held 2,152 MB and compiled for 3.5 s, 39 MB and 0.14 s now.
+- A class gives back the room of the ranges that merged: `[\p{C}\P{C}]`, which matches everything
+  with a few ranges, kept room for the 1,480 it had read, 998 MB over a pattern of 1 MB, 14 now.
+- A loop clears the groups in it with one instruction, where it had one for each group, written
+  again for each loop around them (65,535 groups within 253 loops: 409 MB, 16 now), and counts a
+  step for each 16 groups it clears.
+- The matches of a pattern share the names of its groups (`Match::named_groups`), which each match
+  had copied.
+- `Nesting` and `Regex::lookaround_depth` give what a caller needs to run a pattern on a stack large
+  enough. `tests/corpus.rs` holds `Nesting` to the parser: around each pattern of V8's tests, as many
+  groups fit as it says.
 
 ## Ported from upstream
 

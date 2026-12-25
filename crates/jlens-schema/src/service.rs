@@ -571,11 +571,15 @@ impl RegexVerdicts {
             let verdict = match verdicts.get(&key) {
                 Some(verdict) => Option::clone(verdict),
                 None => {
-                    let verdict = last.remove(&key).unwrap_or_else(|| {
-                        jlens_core::check_regex(pattern, flags)
-                            .err()
-                            .map(|e| e.message())
-                    });
+                    let verdict = match last.remove(&key) {
+                        Some(verdict) => verdict,
+                        None => match jlens_core::check_regex(pattern, flags) {
+                            Ok(()) => None,
+                            Err(e) if e.code() == "S0302" => Some(e.message()),
+                            // No room on WebAssembly's stack to compile it: nothing is known.
+                            Err(_) => continue,
+                        },
+                    };
                     verdicts.insert(key, verdict.clone());
                     verdict
                 }

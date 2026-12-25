@@ -790,6 +790,81 @@ export const cases = [
     for (const expr of [add, bad, calls, sums, sorts]) expr.free();
   }],
 
+  ["patterns of hundreds of groups, classes and lookarounds match as RegExp's do (0.40 #70)", (j) => {
+    // The stack asked for before a pattern compiled counted every `(` and `[` of it as a level of
+    // nesting: 100 of them side by side, escaped or in a class failed with D1011.
+    const code = (i) => String.fromCharCode(65 + (i % 26)) + i;
+    const list = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+    const around = (open, n, close, body = "a") => open.repeat(n) + body + close.repeat(n);
+    const codes = `^(?:${list(130, (i) => `(${code(i)})`).join("|")})$`;
+    const pieces = ["(a)?", "\\(?", "\\[?", "[a-c]?", "[()]?", "(?:b|)", "(?=a)", "(?!b)", "(?<=^)", "(?<!b)"];
+    const patterns = [
+      ...pieces.flatMap((piece) => [120, 2000].map((n) => [piece.repeat(n) + "a"])),
+      [list(120, (i) => `(?<n${i}>a)?`).join("")],
+      [codes, "", code(129)],
+      ...["(", "(?:", "(?=", "(?<=a|", "(?:b|c|"].map((open) => [around(open, 250, ")")]),
+      [around("(?!(?!", 125, "))")],
+      [around("(?:b?", 250, "c?)*")],
+      [around("[", 250, "]"), "v"],
+      [around("(?:", 125, ")+", around("[", 125, "]")), "v"],
+      // Each level the last of 200 alternatives, which takes some 400 KiB of V8's stack.
+      [around(`(?:${list(199, (i) => `${code(i)}|`).join("")}`, 250, ")"), "", "a", 100],
+    ];
+    // Within nearly as many calls as the stack lets nest, 163.
+    for (const [pattern, flags = "", text = "a", calls = 160] of patterns) {
+      const name = `/${pattern.slice(0, 24)}…/${flags}, ${pattern.length} long`;
+      // V8 takes most of a second to compile the long ones, and refuses some in a browser.
+      if (pattern.length < 3000) ok(new RegExp(pattern, flags).test(text), `${name} in JavaScript`);
+      const source = `$contains(text, /${pattern}/${flags})`;
+      equal(new j.Expression(source).evaluate({ text }), true, name);
+      const nested = `($f := function($n) { $n = 0 ? (${source} ? 0 : 1000) : 1 + $f($n - 1) }; $f(${calls}))`;
+      equal(new j.Expression(nested).evaluate({ text }), calls, `${name}, in calls`);
+      equal(new j.LanguageService().diagnostics(source), [], `${name}, checked`);
+    }
+    // The names of a schema's `patternProperties`, checked with such a pattern.
+    const schema = { type: "object", patternProperties: { [codes]: { type: "number" } }, additionalProperties: false };
+    const service = new j.LanguageService({ schema });
+    equal(service.diagnostics(`[${code(129)}, ${code(130)}]`).map((d) => [d.code, d.span.start]), [["W0201", 7]], "names checked");
+  }],
+
+  ["a nested pattern short of the engine's stack fails with D1011 and holds nothing (0.40 #70)", (j) => {
+    // A call with `n` arguments leaves so many values of 8 bytes on the engine's stack.
+    const { apply } = Reflect;
+    const slots = (n) => new Array(n).fill(0);
+    const fits = (n) => { try { apply(Array.isArray, undefined, slots(n)); return true; } catch { return false; } };
+    let room = 0;
+    for (let step = 1 << 18; step >= 1; step /= 2) if (fits(room + step)) room += step;
+    const within = (kib, run) => apply(() => run(), undefined, slots(room - kib * 128));
+    const around = (open, n, close) => open.repeat(n) + "a" + close.repeat(n);
+    const patterns = [
+      [around("(", 250, ")")], [around("(?:b?", 250, "c?)+")], [around("(?=", 250, ")")], [around("(?<=a|", 250, ")")],
+      [around("[", 250, "]"), "v"], [around("(?:b|c|d|e|f|g|h|i|", 250, ")")],
+    ];
+    const outcome = (run) => { try { return run(); } catch (e) { return e.name === "JlensError" ? e.code : String(e); } };
+    const failed = new Set();
+    // Again and again, so that the engine's optimizing compiler, whose frames are larger, has its turn.
+    for (let i = 0; i < 6; i++) {
+      for (const [n, [pattern, flags = ""]] of patterns.entries()) {
+        const source = `$contains(text, /${pattern}/${flags})`;
+        const compiled = new j.Expression(source);
+        equal(compiled.evaluate({ text: "a" }), true, "compiled with room");
+        for (const kib of [64, 80, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768]) {
+          for (const [what, expr] of [["compiling", new j.Expression(source)], ["matching", compiled]]) {
+            const result = outcome(() => within(kib, () => expr.evaluate({ text: "a" })));
+            ok(result === true || (kib < 640 && result === "D1011"), `${what} pattern ${n} within ${kib} KiB: ${result}`);
+            if (result !== true) failed.add(what);
+            equal(expr.evaluate({ text: "a" }), true, `${what} pattern ${n} after ${kib} KiB`);
+            expr === compiled || expr.free();
+          }
+          const checked = outcome(() => within(kib, () => new j.LanguageService().diagnostics(source).length));
+          ok(checked === 0 || checked === "D1011", `diagnostics of pattern ${n} within ${kib} KiB: ${checked}`);
+        }
+        compiled.free();
+      }
+    }
+    equal([...failed].sort(), ["compiling", "matching"], "both stopped for want of stack");
+  }],
+
   ["a host function's exception wins over a level's kept one (0.39 #23)", (j) => {
     // $distinct reads the object to hash it, in case it is needed, and goes on without it
     // when the getter throws.

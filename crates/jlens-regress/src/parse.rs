@@ -165,6 +165,8 @@ struct Brackets {
 impl Brackets {
     fn node(&mut self, mut contents: BracketContents) -> Result<ir::Node, Error> {
         if contents.cps.intervals().len() < MIN_SHARED_INTERVALS {
+            // What it merged may have taken the room of many more: each `[\p{C}\P{C}]` kept 12 KB.
+            contents.cps.shrink_to_fit();
             return Ok(ir::Node::Bracket(Rc::new(contents)));
         }
         // As the optimizer does, which would make a copy for each node.
@@ -211,7 +213,7 @@ struct Closings {
 
 impl Closings {
     fn close(&mut self, closing: Closing, cps: CodePointSet, steps: &Steps<'_>) -> CodePointSet {
-        let contents = BracketContents { invert: false, cps };
+        let mut contents = BracketContents { invert: false, cps };
         if let Some(&index) = self.seen[closing as usize].get(&contents) {
             let closed = &self.sets[index as usize];
             steps.count_intervals(contents.cps.intervals().len() + closed.intervals().len());
@@ -228,6 +230,7 @@ impl Closings {
         if self.intervals > MAX_CLOSED_INTERVALS {
             *self = Closings::default();
         } else {
+            contents.cps.shrink_to_fit();
             self.seen[closing as usize].insert(Rc::new(contents), self.sets.len() as u32);
             self.sets.push(closed.clone());
         }
@@ -517,6 +520,9 @@ const MAX_LOOKAROUND_SAVED_GROUPS: usize = 1 << 20;
 /// jlens-regress: the deepest a chain of alternations may leave the alternations of a tree.
 const MAX_CHAINED_ALT_DEPTH: u32 = 256;
 
+/// jlens-regress: the most terms `make_alt` chains.
+const CHAIN: usize = 64;
+
 /// jlens-regress: the alternation of `nodes`, whose own alternations are `depths` deep, and the
 /// depth of alternations it makes.
 ///
@@ -535,7 +541,6 @@ fn make_alt(
     depths: &[u32],
     steps: &Steps<'_>,
 ) -> (ir::Node, u32) {
-    const CHAIN: usize = 64;
     let last = depths.len().saturating_sub(1);
     // A chain puts its `i`th term below `i + 1` alternations, and its last below `last`.
     let chained = depths
@@ -557,6 +562,22 @@ fn make_alt(
         );
     }
     (make_alt_chain(nodes.take(depths.len()).collect()), chained)
+}
+
+/// jlens-regress: at least the depth of alternations of the tree `make_alt` makes of `terms`, of
+/// which the deepest holds `inner`: a few more at most, when that one is the last.
+pub(crate) fn alternation_depth(terms: usize, inner: usize) -> usize {
+    // How many times the terms halve until each is alone, and until each part may be chained.
+    let halvings = (usize::BITS - (terms - 1).leading_zeros()) as usize;
+    let to_chains = halvings.saturating_sub(CHAIN.ilog2() as usize);
+    let chained = inner + terms.min(CHAIN) - 1;
+    let most = MAX_CHAINED_ALT_DEPTH as usize;
+    if chained <= most {
+        to_chains + chained
+    } else {
+        // Terms are chained while their tree is no deeper than `most`.
+        halvings + inner.max(most)
+    }
 }
 
 fn make_alt_chain(nodes: ir::NodeList) -> ir::Node {

@@ -14,8 +14,8 @@ use std::sync::{Arc, OnceLock};
 use crate::ast::{Ast, Node, NodeId, NodeKind};
 use crate::error::{Error, Result};
 use crate::eval::Evaluator;
-use crate::stack;
-use crate::value::{Function, Map, Value};
+use crate::stack::{self, Headroom};
+use crate::value::{Function, Map, Poll, Value};
 
 /// A regular expression literal, compiled: shared by the evaluations of an expression
 /// ([`Patterns`]).
@@ -23,8 +23,8 @@ pub(crate) struct Pattern {
     pub re: regress::Regex,
     pub source: String,
     pub flags: String,
-    /// The stack a match needs ([`crate::stack::regex_match_headroom`]), 0 without a lookaround.
-    pub headroom: usize,
+    /// The stack a match needs ([`stack::regex_match_headroom`]), `None` without a lookaround.
+    pub headroom: Option<Headroom>,
     /// The steps compiling it took, 0 for most short patterns: they depend on the pattern and
     /// its flags alone.
     pub steps: u64,
@@ -84,7 +84,8 @@ impl Pattern {
         // `regress` recurses without a guard, past the headroom the evaluator keeps (0.40 #26).
         let mut steps = 0;
         let mut stopped = Ok(());
-        let compiled = stack::with_headroom(stack::regex_compile_headroom(pattern), || {
+        let headroom = stack::regex_compile_headroom(pattern, flags);
+        let compiled = stack::with_headroom(headroom, || {
             regress::Regex::with_flags_interruptible(pattern, flags, || {
                 steps += 1;
                 stopped = step();
@@ -103,10 +104,10 @@ impl Pattern {
                 .with("message", e.to_string())
         })?;
         Ok(Pattern {
+            headroom: stack::regex_match_headroom(re.lookaround_depth()),
             re,
             source: pattern.to_owned(),
             flags: flags.to_owned(),
-            headroom: stack::regex_match_headroom(pattern),
             steps,
         })
     }
@@ -249,12 +250,25 @@ impl Found {
         self.groups.get(i)?.clone().map(|r| &text[r])
     }
 
-    /// The groups as a match object holds them: a string each, undefined where a group took no
-    /// part.
-    pub fn group_values<'a>(&self, text: &str) -> Vec<Value<'a>> {
-        (0..self.groups.len())
-            .map(|i| self.group(text, i).map_or(Value::Undefined, Value::string))
-            .collect()
+    /// The groups as a match object holds them, an array of a string each, undefined where a
+    /// group took no part. Fails with `U1001` past the size limit of an array. [`find`] counted
+    /// the bytes of their texts, so copying them only looks at the clock.
+    pub fn group_values<'a>(&self, ev: &Evaluator<'_, '_>, text: &str) -> Result<Value<'a>> {
+        /// The bytes copied between two looks, some 10 µs.
+        const LOOK_EVERY: usize = 1 << 16;
+        ev.check_array(self.groups.len())?;
+        let mut values = Vec::with_capacity(self.groups.len());
+        let mut copied = 0;
+        for i in 0..self.groups.len() {
+            let group = self.group(text, i);
+            values.push(group.map_or(Value::Undefined, Value::string));
+            copied += group.map_or(0, str::len);
+            if copied >= LOOK_EVERY {
+                copied = 0;
+                ev.poll(0)?;
+            }
+        }
+        Ok(Value::array(values, 0))
     }
 }
 
@@ -262,7 +276,9 @@ impl Found {
 /// search goes over, to the end of the match or of the text, are counted, here where every
 /// search passes: the backtracker counts its own steps, not the text a pattern's first
 /// characters are looked for in, nor the UTF-16 offsets counted through it, and 1,000 calls of
-/// one `next()` read 4 GB within 20,000 steps (0.40 #55).
+/// one `next()` read 4 GB within 20,000 steps (0.40 #55). So are the groups of the match, one by
+/// one, and the bytes of their texts, which a match object copies: 1,000 matches of 65,500
+/// groups took 2.6 GB within 5,000 steps (0.40 #70).
 fn find(
     ev: &Evaluator<'_, '_>,
     re: &Regex,
@@ -276,6 +292,9 @@ fn find(
     let Some(m) = found else {
         return Ok(None);
     };
+    let texts = m.captures.iter().flatten().map(|r| r.len());
+    ev.visit(m.captures.len())?;
+    ev.visit_bytes(texts.fold(0, usize::saturating_add))?;
     let range = m.range();
     let start = from.advanced_to(text, range.start);
     let end = start.advanced_to(text, range.end);
@@ -307,19 +326,21 @@ fn find_next(
 }
 
 /// The match object of a match, `{match, start, end, groups, next}`.
-fn object<'a>(re: &Rc<Regex>, text: &Rc<str>, found: Option<Found>) -> Value<'a> {
+fn object<'a>(
+    ev: &Evaluator<'_, 'a>,
+    re: &Rc<Regex>,
+    text: &Rc<str>,
+    found: Option<Found>,
+) -> Result<Value<'a>> {
     let Some(found) = found else {
-        return Value::Undefined;
+        return Ok(Value::Undefined);
     };
     let keys = &re.keys;
     let mut obj = Map::with_capacity(5);
     obj.insert(keys.match_.clone(), Value::string(found.matched(text)));
     obj.insert(keys.start.clone(), Value::Number(found.start.utf16 as f64));
     obj.insert(keys.end.clone(), Value::Number(found.end.utf16 as f64));
-    obj.insert(
-        keys.groups.clone(),
-        Value::array(found.group_values(text), 0),
-    );
+    obj.insert(keys.groups.clone(), found.group_values(ev, text)?);
     obj.insert(
         keys.next.clone(),
         Value::function(Function::RegexNext {
@@ -328,7 +349,7 @@ fn object<'a>(re: &Rc<Regex>, text: &Rc<str>, found: Option<Found>) -> Value<'a>
             last: found.end,
         }),
     );
-    Value::object(obj)
+    Ok(Value::object(obj))
 }
 
 /// A regex literal applied to a text: the match object of the first match at or after `from`.
@@ -339,7 +360,7 @@ pub(crate) fn exec<'a>(
     from: Offset,
 ) -> Result<Value<'a>> {
     let found = find(ev, re, &mut ev.searcher(&re.pattern.re, text), text, from)?;
-    Ok(object(re, text, found))
+    object(ev, re, text, found)
 }
 
 /// The `next()` of a match object: the following match, or undefined at the end.
@@ -350,14 +371,15 @@ pub(crate) fn next<'a>(
     last: Offset,
 ) -> Result<Value<'a>> {
     let found = find_next(ev, re, &mut ev.searcher(&re.pattern.re, text), text, last)?;
-    Ok(object(re, text, found))
+    object(ev, re, text, found)
 }
 
 /// The matches of a regex literal over a text, for `$match`, `$replace`, `$split` and
 /// `$contains` to run without a match object each. Each match costs what the matcher called
 /// back costs, its step and its checks included ([`Evaluator::callback_step`]), and is found as
 /// the regex and the `next()` of its match objects find it, with the same errors; so a function
-/// gives the same results, errors and step count as it does through match objects.
+/// gives the same results, errors and step count as it does through match objects, but for the
+/// size limit of an array, which only a list of groups made is checked against.
 pub(crate) struct Matches<'r> {
     re: &'r Regex,
     text: &'r str,

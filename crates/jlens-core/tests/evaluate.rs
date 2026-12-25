@@ -845,7 +845,9 @@ fn near_the_floor<R>(f: impl FnOnce() -> R) -> R {
 /// The patterns of the review of `ab70df7` whose compiling or matching recursed past the stack
 /// the evaluator keeps, which `jlens-regress` does without a guard: each runs on threads of 192
 /// KiB to 1 MiB, from the thread's start and from a little above the evaluator's floor
-/// (0.40 #26).
+/// (0.40 #26). So do patterns whose groups hold a `)` that closes none, escaped or in a class,
+/// which would hide how deep they nest; the `(` in a class after it is for the scan of the
+/// literal, which looks for its end where they balance (0.40 #70).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn regular_expressions_run_on_small_stacks() {
@@ -866,6 +868,8 @@ fn regular_expressions_run_on_small_stacks() {
         (nested("(?=", ")", 255), true),
         (nested("(?<=", ")", 255), true),
         (nested("(?!(?!", "))", 127), true),
+        (nested("([)]?", "[(]?)", 250), true),
+        (nested("(?:\\)?[\\])]?", "[(]?)", 250), true),
         (alternatives, false),
     ];
     let largest = (starts, true);
@@ -876,25 +880,34 @@ fn regular_expressions_run_on_small_stacks() {
                 "$contains(\"{}\", /{pattern}/)",
                 if *expected { "a" } else { "x" }
             );
-            for at_the_floor in [false, true] {
+            let runs = [(false, false), (true, false), (false, true), (true, true)];
+            let runs = runs.map(|(at_the_floor, limited)| {
                 // Compiled again each time, so that its literal compiles where it is evaluated.
                 let expr = Expression::compile(&source).unwrap();
                 let run = move || {
-                    let evaluate = || expr.evaluate(None, &Bindings::new()).unwrap();
+                    // With a limit the matcher polls it, in frames of another size.
+                    let options = match limited {
+                        true => Options::new().timeout(Duration::from_secs(600)),
+                        false => Options::new(),
+                    };
+                    let evaluate = || {
+                        expr.evaluate_with(None, &Bindings::new(), &options)
+                            .unwrap()
+                    };
                     if at_the_floor {
                         near_the_floor(evaluate)
                     } else {
                         evaluate()
                     }
                 };
-                let result = std::thread::Builder::new()
+                std::thread::Builder::new()
                     .stack_size(kib << 10)
                     .spawn(run)
                     .unwrap()
-                    .join()
-                    .unwrap();
+            });
+            for run in runs {
                 assert_eq!(
-                    result,
+                    run.join().unwrap(),
                     Some(json!(expected)),
                     "{kib} KiB, {}",
                     &pattern[..12]
@@ -929,6 +942,32 @@ fn guardrails_stop_catastrophic_regexes() {
         .unwrap_err();
     assert_eq!(err.code(), "U1003");
     canceller.join().unwrap();
+}
+
+/// A match object copies the text of each of its groups: 250 of them one within another over 2 MB
+/// copied 500 MB after the last look at the clock, in 0.2 s under a timeout of 50 ms (0.40 #70).
+#[test]
+fn copying_the_groups_of_a_match_reads_the_clock() {
+    // A backreference compares its text at once, so that the search takes little of the time in a
+    // debug build too.
+    let re = format!(r"/{}(a{{1000}})\250*{}/", "(".repeat(249), ")".repeat(249));
+    let input = json!("a".repeat(2_000_000));
+    let run = |source: String, options: Options| {
+        let expr = Expression::compile(&source).unwrap();
+        let started = std::time::Instant::now();
+        let result = expr.evaluate_with(Some(&input), &Bindings::new(), &options);
+        (started.elapsed(), result)
+    };
+    // Time for the search, which reads the clock too, and for little more.
+    let (search, _) = run(format!("$contains($, {re})"), Options::new());
+    let timeout = search * 3 / 2;
+    let options = Options::new().timeout(timeout);
+    let (took, result) = run(format!("$count($match($, {re}, 1))"), options);
+    // A machine may copy them all in time.
+    assert!(
+        result.as_ref().is_err_and(|e| e.code() == "D1012") || took < 2 * timeout,
+        "{took:?} within {timeout:?}: {result:?}"
+    );
 }
 
 /// Compiling a regular expression asks the limits as a match does: under a timeout of 50 ms the

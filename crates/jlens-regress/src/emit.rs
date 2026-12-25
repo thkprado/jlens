@@ -306,7 +306,7 @@ impl Emitter<'_, '_> {
     }
 
     /// Emit the `EnterLoop` or `EnterLoopLarge` instruction for a loop,
-    /// followed by resets for the capture groups it contains.
+    /// followed by a reset of the capture groups it contains.
     /// \return the offset of the loop instruction.
     fn emit_enter_loop(&mut self, quant: &ir::Quantifier, enclosed_groups: Range<u16>) -> u32 {
         let loop_id = self.next_loop_id;
@@ -334,8 +334,11 @@ impl Emitter<'_, '_> {
             }
         };
         let loop_insn = self.emit_insn_offset(insn);
-        for gid in enclosed_groups {
-            self.emit_insn(Insn::ResetCaptureGroup(gid))
+        if !enclosed_groups.is_empty() {
+            self.emit_insn(Insn::ResetCaptureGroups {
+                start: enclosed_groups.start,
+                end: enclosed_groups.end,
+            })
         }
         loop_insn
     }
@@ -367,8 +370,10 @@ impl Emitter<'_, '_> {
         }
 
         let mut stack = vec![Emitter::Node(node)];
-        // jlens-regress: whether the node emitted is matched backwards, in a lookbehind.
+        // jlens-regress: whether the node emitted is matched backwards, in a lookbehind, and the
+        // lookarounds it is in.
         let mut in_lookbehind = false;
+        let mut lookarounds = 0;
 
         while let Some(inst) = stack.pop() {
             if self.steps.count(1) {
@@ -395,6 +400,7 @@ impl Emitter<'_, '_> {
                     outer_in_lookbehind,
                 } => {
                     in_lookbehind = outer_in_lookbehind;
+                    lookarounds -= 1;
                     self.emit_insn(Insn::Goal);
                     // Fix up the continuation.
                     let next_insn = self.next_offset();
@@ -566,6 +572,9 @@ impl Emitter<'_, '_> {
                             outer_in_lookbehind: in_lookbehind,
                         });
                         in_lookbehind = *backwards;
+                        lookarounds += 1;
+                        let deepest = &mut self.result.lookaround_depth;
+                        *deepest = lookarounds.max(*deepest);
                         stack.push(Emitter::Node(contents));
                     }
                     &Node::WordBoundary {
@@ -629,7 +638,8 @@ pub(crate) fn emit_counting(n: &ir::Regex, steps: &Steps<'_>) -> Result<Compiled
             byte_literal_buffer: Vec::new(),
             loops: 0,
             groups: 0,
-            group_names: Box::new([]),
+            lookaround_depth: 0,
+            group_names: None,
             flags: n.flags,
             start_pred: startpredicate::predicate_for_re(n, steps),
             #[cfg(feature = "utf16")]
@@ -646,14 +656,17 @@ pub(crate) fn emit_counting(n: &ir::Regex, steps: &Steps<'_>) -> Result<Compiled
     let mut result = emitter.result;
     // Populate group names, unless all are empty.
     debug_assert!(
-        result.group_names.is_empty(),
+        result.group_names.is_none(),
         "Group names should not be set"
     );
     if emitter.group_names.iter().any(|s| !s.is_empty()) {
-        result.group_names = emitter.group_names.into_boxed_slice();
+        result.group_names = Some(emitter.group_names.into());
     }
     debug_assert!(
-        result.group_names.is_empty() || result.group_names.len() == result.groups as usize
+        result
+            .group_names
+            .as_ref()
+            .is_none_or(|names| names.len() == result.groups as usize)
     );
     Ok(result)
 }

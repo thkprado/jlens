@@ -15,6 +15,13 @@ const LOOP_UNROLL_THRESHOLD: usize = 5;
 /// How many nodes we will inspect in a loop body before refusing to unroll it.
 const UNROLL_BODY_BUDGET: usize = 256;
 
+/// jlens-regress: how many nodes unrolling copies for a whole pattern, past which its loops stay
+/// loops, which match the same. Each body was limited alone, and loops one within another copy the
+/// copies of those within: 30 characters, `(?:(?:(?:.........){5}){5}){5}`, made 1,281 nodes, and
+/// 655 KB of them took 2.2 GB. The copies take some 5 MB at most, and a pattern no more memory
+/// than another as long; one of 20,000 alternatives with two loops each is searched as fast.
+const UNROLL_PATTERN_BUDGET: usize = 1 << 16;
+
 /// Check whether the body of a loop can be unrolled.
 /// The 'budget' indicates the numbers of nodes remaining before we give up.
 /// We also skip loops with nested loops.
@@ -357,8 +364,13 @@ fn decat(n: &mut Node, steps: &Steps<'_>) -> PassAction {
 
 // Perform simple unrolling of loops that have a minimum.
 // jlens-regress: `refused` tells whether a body was found holding a loop, which another pass may
-// remove.
-fn unroll_loops(n: &mut Node, refused: &mut bool, steps: &Steps<'_>) -> PassAction {
+// remove, and `left` how many nodes the pattern may still copy.
+fn unroll_loops(
+    n: &mut Node,
+    refused: &mut bool,
+    left: &mut usize,
+    steps: &Steps<'_>,
+) -> PassAction {
     match n {
         Node::Loop {
             loopee,
@@ -381,9 +393,11 @@ fn unroll_loops(n: &mut Node, refused: &mut bool, steps: &Steps<'_>) -> PassActi
             }
 
             // jlens-regress: the body is copied `min` times.
-            if steps.count(quant.min * (UNROLL_BODY_BUDGET - budget)) {
+            let copied = quant.min * (UNROLL_BODY_BUDGET - budget);
+            if copied > *left || steps.count(copied) {
                 return PassAction::Keep;
             }
+            *left -= copied;
 
             // We made it through. Replace us with a cat.
             let mut unrolled = Vec::new();
@@ -589,6 +603,7 @@ pub(crate) fn optimize_counting(r: &mut Regex, steps: &Steps<'_>) {
     run_pass(r, steps, &mut |n: &mut Node, _w: &Walk| {
         simplify_brackets(n, steps)
     });
+    let mut unrolling = UNROLL_PATTERN_BUDGET;
     loop {
         let mut changed = false;
         changed |= run_pass_in(r, steps, false, &mut |n: &mut Node, _w: &Walk| {
@@ -596,7 +611,7 @@ pub(crate) fn optimize_counting(r: &mut Regex, steps: &Steps<'_>) {
         });
         let mut refused = false;
         changed |= run_pass(r, steps, &mut |n: &mut Node, _w: &Walk| {
-            unroll_loops(n, &mut refused, steps)
+            unroll_loops(n, &mut refused, &mut unrolling, steps)
         });
         changed |= run_pass(r, steps, &mut promote_1char_loops);
         #[cfg(not(feature = "utf16"))]

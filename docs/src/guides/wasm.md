@@ -871,7 +871,9 @@ engine's stack, which is about 1 MiB in V8 and shared with the JavaScript that c
 evaluation that goes deep asks the engine whether there is room for more, and fails with `D1011`
 when there is not, whatever `maxDepth` says; the expression and the module stay usable. So do
 rules that evaluate one another through host functions without end, and a function passed to a
-host function that calls it back without end.
+host function that calls it back without end. A regular expression asks for what its deepest nesting
+takes, however many groups and classes it has side by side: V8's stack has room for one of 250
+groups one within another but where little of it is left.
 
 How deep an evaluation fits depends on the shape of the recursion and on V8's compiler. V8
 first runs the module with its baseline compiler (Liftoff), then recompiles the functions an

@@ -4662,6 +4662,38 @@ fn a_partial_application_checks_the_array_length() {
     }
 }
 
+/// The list of a match's groups is an array the evaluation builds: twelve groups came out under a
+/// limit of five (0.40 #70). A function that builds none, as it searches with a literal, checks
+/// none.
+#[test]
+fn the_groups_of_a_match_check_the_array_length() {
+    let re = format!("/{}a/", "()".repeat(12));
+    let code = |source: &str, most: usize| {
+        let options = Options::new().max_array_length(most);
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(None, &Bindings::new(), &options)
+            .map_err(|e| e.code().to_owned())
+            .err()
+    };
+    for source in [
+        format!("$match('ba', {re})"),
+        format!("{re}('ba')"),
+        format!("$match('ba', function($s){{ {re}($s) }})"),
+        format!("$replace('ba', {re}, function($m){{ $m.match }})"),
+    ] {
+        assert_eq!(code(&source, 11).as_deref(), Some("U1001"), "{source}");
+        assert_eq!(code(&source, 12), None, "{source}");
+    }
+    for source in [
+        format!("$contains('ba', {re})"),
+        format!("$replace('ba', {re}, '$12')"),
+        format!("$split('ba', {re})"),
+    ] {
+        assert_eq!(code(&source, 11), None, "{source}");
+    }
+}
+
 /// Built-ins check the size limits before they allocate their results, which were checked once
 /// built (0.38 #31).
 #[test]

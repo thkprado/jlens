@@ -440,7 +440,7 @@ pub(super) fn match_<'a>(
                     .get_or_insert_with(|| Value::array(Vec::new(), 0))
                     .clone()
             } else {
-                Value::array(f.group_values(&s), 0)
+                f.group_values(ev, &s)?
             };
             let mut m = Map::with_capacity(3);
             m.insert(keys.match_.clone(), Value::string(f.matched(&s)));

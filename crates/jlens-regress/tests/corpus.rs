@@ -14,7 +14,7 @@
 //! Every other difference fails the test, unless `tests/corpus/differences.txt` lists it with
 //! its reason; a listed case that no longer differs fails too, so that the list stays true.
 
-use regress::Regex;
+use regress::{Nesting, Regex};
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,4 +235,37 @@ fn corpus_matches_v8() {
             .collect::<Vec<_>>()
             .join("\n"),
     );
+}
+
+/// The levels `Nesting` reads in each pattern of the corpus are those the parser recurses: around
+/// it, groups fit up to the parser's limit of 255, and one more is refused.
+#[test]
+fn the_nesting_of_the_corpus_is_the_parsers() {
+    let corpus: Value = serde_json::from_str(CORPUS).expect("v8.json is JSON");
+    let patterns: BTreeSet<(&str, &str)> = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|case| Some((case["pattern"].as_str()?, case["flags"].as_str()?)))
+        .collect();
+    let mut compared = 0;
+    let mut wrong = Vec::new();
+    for (pattern, flags) in patterns {
+        if Regex::with_flags(pattern, flags).is_err() {
+            continue;
+        }
+        let around = |n: usize| {
+            let nested = format!("{}{pattern}{}", "(?:".repeat(n), ")".repeat(n));
+            Regex::with_flags(&nested, flags)
+        };
+        let levels = Nesting::of(pattern, flags).levels;
+        let fits = around(255 - levels).is_ok();
+        let refused = around(256 - levels).is_err_and(|e| e.text.contains("nested"));
+        if !(fits && refused) {
+            wrong.push(format!("/{pattern}/{flags}: {levels}"));
+        }
+        compared += 1;
+    }
+    assert!(compared > 1_000, "{compared} patterns");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

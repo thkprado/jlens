@@ -178,17 +178,17 @@ documented differences. `jlens-regress` 0.35.5.
   checked only when the call made it: `$lookup($, 'items')` and `$eval('items')` gave `U1001`
   for an array of the input past `max_array_length`, which `items` gives, and read a lazy array
   whole to count it.
-- Regular expressions on a small stack (0.40 #26): `jlens-regress` recurses as deep as a pattern
-  nests, past the 128 KiB of stack the evaluator keeps, so that matching 255 nested lookaheads
-  overflowed a thread of 192 to 384 KiB in a release build, and compiling 254 nested groups of
-  1,024 alternatives one of 256 or 512 KiB, ending the process. jlens now compiles and matches
-  a pattern with the stack it needs, counted from its groups, classes and lookarounds (none
-  more for a pattern without lookarounds), growing the stack where less is left; on
-  WebAssembly, whose stack cannot grow, it fails with `D1011` when the module's stack has less
-  left. The same guard
-  covers the patterns of a schema's `patternProperties` in `jlens-schema`, and Rust callers
-  have it as `stack::with_headroom`, `stack::regex_compile_headroom` and
-  `stack::regex_match_headroom`.
+- Regular expressions on a small stack (0.40 #26 and #70): `jlens-regress` recurses as deep as a
+  pattern nests, past the 128 KiB of stack the evaluator keeps, so that matching 255 nested
+  lookaheads overflowed a thread of 192 to 384 KiB in a release build, and compiling 254 nested
+  groups of 1,024 alternatives one of 256 or 512 KiB, ending the process. jlens now compiles and
+  matches a pattern with the stack it needs, counted from how deep its groups, classes and
+  lookarounds nest (none more to match one without lookarounds), growing the stack where less is
+  left. On WebAssembly, whose stacks cannot grow, it fails with `D1011` when the module's or the
+  JavaScript engine's has less left, where the engine's overflowed inside the module: V8's
+  default stack takes 250 nested groups. The same guard covers the patterns of a schema's
+  `patternProperties` in `jlens-schema`, and Rust callers have it as `stack::with_headroom`,
+  `stack::regex_compile_headroom` and `stack::regex_match_headroom`.
 - A regular expression's failure counts a step for each entry it takes off the backtrack stack
   that no loop's iteration counted (`jlens-regress` 0.35.5, 0.40 #26): `^a*` followed by 65,000
   empty groups and `x`, over 1,024 `a`, ran 0.7 s under `max_steps` 100 and gave `false`, as a
@@ -298,12 +298,24 @@ documented differences. `jlens-regress` 0.35.5.
   (`$ ~> |order|{"lines": $lines}|`) takes the same steps audited: the audit counted a step
   more for each 1,024 items, for each match, where it had read the list to record it. No value
   of the input is walked now, but for those of a `Document`.
+- The groups of a match count within the limits (0.40 #70). A list of more groups than
+  `max_array_length` fails with `U1001`: `$match("a", /()()()()()()a/)` gave its six under a limit
+  of 5. And each group, and each 16 bytes of its text, counts as a visit: 1,000 matches of 65,500
+  groups held 2.6 GB within 5,000 steps, and 250 groups one within another over a text of 2 MB
+  held 515 MB under 10,000 steps. Copying them looks at the clock, so a timeout stops it too. A loop
+  counts the groups it clears before each iteration, one step of the backtracker for each 16.
+  `$contains`, `$split`, and `$replace` with a text, which make no list of a match's groups, take a
+  pattern of any number of them.
 - Compiling a regular expression takes memory in proportion to its pattern (`jlens-regress`
-  0.35.5, 0.40 #56). `\p{C}` written 50,000 times, in 250 KB, held 653 MB in a class with the
-  `u` flag and 398 MB outside one, and 65,000 named groups below 254 others 268 MB: they hold
+  0.35.5, 0.40 #56 and #70). `\p{C}` written 50,000 times, in 250 KB, held 653 MB in a class with
+  the `u` flag and 398 MB outside one, and 65,000 named groups below 254 others 268 MB: they hold
   less than 1 MB, 7 and 15 now. A pattern whose different classes hold more than 8,388,608
   ranges (64 MiB), which took 480 MB for a pattern of 300 KB, fails with `S0302`, and one past
-  65,535 groups at the first one more.
+  65,535 groups at the first one more. Loops of a fixed count one within another
+  (`(?:(?:(?:.........){5}){5}){5}`), written over 655 KB, held 2,152 MB and compiled for 3.5 s:
+  39 MB and 0.14 s now, as a pattern unrolls to 65,536 nodes more at most, past which its loops run
+  as loops. Classes that match everything (`[\p{C}\P{C}]`), over 1 MB, held 998 MB, 14 now, and
+  65,535 groups within 253 loops 409 MB, 16 now.
 - Compiling a regular expression stops within the evaluation's limits (`jlens-regress` 0.35.5,
   0.40 #64). A literal compiles when an evaluation first meets it, and nothing asked the timeout,
   the cancellation token or the step limit until it was done: under a timeout of 50 ms, a pattern
@@ -652,6 +664,11 @@ documented differences. `jlens-regress` 0.35.5.
   8 (0.40 #55): `$contains($pad("", 100000, "c"), /d/)` takes 27 steps, 21 before, and
   `$keys([1..2000]{"a-group-key": 1})` 2,015, 2,013 before. Without an audit, the paths above
   take the steps an audit counts, which did not change.
+- A match counts a visit for each of its groups and for each 16 bytes of their texts, and a loop a
+  step of the backtracker for each 16 groups it clears (0.40 #70), so that only thousands of matches
+  with groups, long groups, or hundreds of groups take more steps:
+  `$count($match($pad("", 20000, "ab"), /(a)(b)/))` takes 10,032 steps, 10,013 before, and
+  `$contains($pad("", 100000, "c"), /(c*)/)` 130, 124 before.
 - A search that finds where a match may start without trying each position, as above, takes only
   the visits of the text it goes over (0.40 #65):
   `$contains($pad("", 1000000, "c "), /\bstatus\b/)` takes 192 steps, 1,046 before.

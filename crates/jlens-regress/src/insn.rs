@@ -1,7 +1,9 @@
 //! Bytecode instructions for a compiled regex
 
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+#[cfg(feature = "std")]
+use std::sync::Arc;
 
 use crate::api;
 use crate::bytesearch::{ByteArraySet, ByteBitmap, TruncatedAsciiBitmap};
@@ -163,8 +165,13 @@ pub enum Insn {
     /// Exit a capture group.
     EndCaptureGroup(CaptureGroupID),
 
-    /// Clear a capture group.
-    ResetCaptureGroup(CaptureGroupID),
+    /// Clear the capture groups in `start..end`, those of a loop as it iterates.
+    /// jlens-regress: one instruction for them all, where upstream has one for each: 253 loops
+    /// nested around 65,535 groups took 265 MB of instructions.
+    ResetCaptureGroups {
+        start: CaptureGroupID,
+        end: CaptureGroupID,
+    },
 
     /// Perform a backreference match.
     BackRef {
@@ -359,11 +366,15 @@ pub struct CompiledRegex {
     // Number of capture groups, used to populate capture group data.
     pub groups: u32,
 
+    // jlens-regress: the most lookarounds one within another, each of which recurses as it runs.
+    pub lookaround_depth: u32,
+
     // A list of capture group names. This is either:
-    //   - Empty, if there were no named capture groups.
+    //   - None, if there were no named capture groups.
     //   - A list of names with length `groups`, corresponding to the capture
     //     group names in order. Groups without names have an empty string.
-    pub group_names: Box<[Box<str>]>,
+    // jlens-regress: shared with the matches, each of which copied every name.
+    pub group_names: Option<Arc<[Box<str>]>>,
 
     // Flags controlling matching.
     pub flags: api::Flags,

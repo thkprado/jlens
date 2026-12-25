@@ -37,6 +37,8 @@
     { "name": "optional sign, digits", "pattern": "-?\\d+", "flags": "", "text": "log" },
     { "name": "digits", "pattern": "\\d+", "flags": "", "text": "log" },
     { "name": "words around a sign, no match", "pattern": "\\w+@\\w+", "flags": "", "text": "prose" },
+    { "name": "loop around a group", "pattern": "(?:(\\w+) )+", "flags": "", "text": "prose" },
+    { "name": "loop around groups in turn", "pattern": "(?:(\\d+)|([a-z]+)|(\\W))+", "flags": "i", "text": "log" },
     { "name": "anchored, short text", "pattern": "^1[0-9]$", "flags": "", "text": "short" }
   ],
   "compiles": [

@@ -92,11 +92,6 @@ pub fn type_error(message: &str) -> JsValue {
     build_type_error(message).unwrap_or_else(|e| e)
 }
 
-/// The bytes of V8's stack that code takes for each byte of the stack in linear memory: 1.2 to
-/// 1.9, measured in ten shapes of recursion, audited or not, in both of V8's compilers.
-#[cfg(target_arch = "wasm32")]
-const PER_BYTE: usize = 2;
-
 /// The bytes of the engine's stack left for what does not look at it: the last calls, and the
 /// frames of host functions, of which up to three run between two looks.
 #[cfg(target_arch = "wasm32")]
@@ -109,7 +104,7 @@ pub use jlens_core::stack::Entry;
 #[cfg(target_arch = "wasm32")]
 pub fn watch_stack() {
     jlens_core::stack::watch_engine(|bytes| {
-        has_room((bytes.saturating_mul(PER_BYTE).saturating_add(MARGIN) / 8) as u32).is_ok()
+        has_room((bytes.saturating_add(MARGIN) / 8) as u32).is_ok()
     });
 }
 

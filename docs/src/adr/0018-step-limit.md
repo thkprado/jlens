@@ -195,6 +195,11 @@ timeout, a limit an application does not set changes nothing.
    `$split` with a function as the matcher count the text they walk to find its offsets and
    the pieces they copy.
 
+   Since 0.40 #70 a match counts a visit for each of its groups, and the bytes of their texts,
+   where the search finds it, whether what called it makes a list of them or not: the backtracker's
+   steps do not tell them, as one step leaves 65,535 groups set, or 250 that each hold the whole
+   text.
+
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
    a size limit (`U1001`, which carries only a message) without reading the message, as it

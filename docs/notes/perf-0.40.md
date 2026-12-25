@@ -341,7 +341,7 @@ So a level of a lookaround costs about 0.5 KiB in release and 34 KiB in debug, a
 group or class about 1.5 KiB and 5.6 to 6.9 KiB; alternatives add the logarithm of their count.
 `regex_compile_headroom` takes 64 KiB and 4 KiB for each `(` and `[` (cap 1.5 MiB), debug 128
 KiB and 10 KiB (cap 4 MiB); `regex_match_headroom` 32 KiB and 2 KiB for each lookaround
-(at most 256), debug 128 KiB and 48 KiB. The test `regular_expressions_run_on_small_stacks`
+(at most 256), debug 128 KiB and 48 KiB. (Since #70 each level counts, not each `(`: see below.) The test `regular_expressions_run_on_small_stacks`
 overflows without the guard, in release and in debug.
 
 **The pops: three variants.** On the M1, `jlens-regress`'s engine benchmark aligned, as in
@@ -2133,3 +2133,86 @@ names its compiler: `strings -a <program> | grep rustc/`); the library's code is
 
 So the tables of 1.100.1 stand. The module is smaller: 2,055,384 bytes, 771 KiB gzipped (775.8 with
 1.100.1) and 567 with brotli; `jlens.global.js` 1,106 KiB gzipped (1,101.5) and 780 with brotli.
+
+## #70: the stack and the memory a regular expression takes
+
+**V8's stack** (Node 24.24, the package built without either guard; the least free stack on which
+`$contains(v, /…/)` works, found by calling it with thousands of arguments on the stack; KiB, by levels
+nested, in the optimizing compiler, whose frames are the larger):
+
+| Pattern | 32 | 64 | 128 | 253 |
+|---|---:|---:|---:|---:|
+| `/a/`, or any number of groups, classes and lookarounds side by side | 41 | 41 | 41 | 41 |
+| groups, loops or modifiers | 41 | 41 | 59 | 115 |
+| groups with loops, `(b?…c?)+` | 41 | 41 | 70 | 137 |
+| lookarounds | 41 | 41 | 73 | 143 |
+| classes within classes, `v` | | | | 72 |
+| groups of 8 alternatives | 46 | 69 | 115 | 205 |
+| groups of 200 | 83 | 129 | 221 | 401 |
+| groups of 200, with loops | 95 | 152 | 267 | 492 |
+| groups of 4,096, with loops | | | | 713 |
+| a match alone, of lookaheads | | | 59 | 117 |
+
+So up to 0.56 KiB for each level and 0.16 for each alternation above the deepest term, some
+log2(alternatives) at each level. Of the stack in linear memory, 253 levels take 158 KiB (groups) and 170
+(lookarounds) to compile, and 14 to match. The guard asks V8 for 16 KiB, 0.75 for each level and 0.19 for
+each alternation, and the 48 of margin that every question has.
+
+**How deep in calls.** The deepest `$f(n)` in which a pattern compiles and matches is 163, the depth the
+evaluator has there without one, in 0.39.0 and now, in both compilers, for: 2,000 groups side by side; 250
+nested groups, loops, lookarounds or classes; 250 groups of 3 or 8 alternatives; 50 and 120 groups of
+200. For 250 groups of 200 alternatives, 163 in 0.39.0 and 140 now: the guard asks 626 KiB where the
+pattern takes 401. Before #70, 100 groups side by side failed outside any call.
+
+**The native stack** (x86-64, KiB, with the features jlens builds the engine with), of the 1,076 that
+the guard asks to compile 253 levels in a release build and the 5,188 in a debug one:
+
+| Pattern, 253 levels | Release | Debug |
+|---|---:|---:|
+| groups, loops or modifiers | 462 | 1,467 to 1,619 |
+| lookarounds | 521 | 1,597 |
+| classes, `v` | 279 | 1,761 |
+| groups of 4,096 alternatives, without and with loops | 488, 559 | |
+| a match of 201 lookaheads | 95 | 6,829 |
+
+**The memory of a pattern** (the Ryzen, a counting allocator, one compilation each, MB):
+
+| Pattern | Size | Peak before | After | Time before | After |
+|---|---:|---:|---:|---:|---:|
+| `(?:(?:(?:.........){5}){5}){5}`, repeated | 655 KB | 2,152 | 39 | 3,466 ms | 142 ms |
+| the same | 120 KB | 448 | 11 | | |
+| `[\p{C}\P{C}]`, repeated, `u` or `v` | 1 MB | 998 | 14 | | |
+| 65,535 groups within 253 loops | 132 KB | 409 | 16 | | |
+
+Patterns written by hand hold 60 to 125 bytes for each of theirs, before and after. The budget of
+nodes that unrolling copies is 2^16: 2^18 held 54 MB for the first row, and 2^12 made a list of 20,000
+codes, each with two counted loops, some 20% slower to search. Ten usual patterns with `{n}` search as
+fast.
+
+**The groups of a match** (`jlens eval` on the Ryzen, the whole process):
+
+| `$count($match(…))` | Limit | Before | After |
+|---|---|---:|---:|
+| 1,000 matches of 65,500 groups | 5,000 steps | 1.9 s, 2,594 MB | `U1006`, 0.15 s, 129 MB |
+| the same | 50 ms | `D1012`, 0.50 s, 661 MB | `D1012`, 0.07 s, 71 MB |
+| 250 groups one within another over 2 MB | 10,000 steps | 0.18 s, 515 MB | `U1006`, 0.02 s, 12 MB |
+| the same | 50 ms | 0.18 s, 515 MB | `D1012`, 0.07 s, 172 MB |
+
+**On the M1**, the engine alone (`cargo bench -p jlens-regress --bench engine`, aligned, the median of five
+rounds alternated, each on a copy of its program): with an interrupt, searches −2.3 to +2.0% but for
+`lookbehind`, +5.1%; with none, −0.3 to +3.1% and +4.1% (+2.5% in the fastest rounds). `lookbehind`
+runs 0.8% more instructions with no interrupt, in as many cycles, and 3.8% more with one: nothing was
+added on its path, and it is how the compiler shares registers in the matcher's one large function. With
+the clearing of groups in a function of its own that goes away, and loops around groups, more common,
+take 3 to 9% more. Two rows are new in `engine.json`, `loop around a group` (+1.6 and +1.4%) and
+`loop around groups in turn` (+3.1 and −1.0%). Compiling seventeen patterns, −0.3 to +2.2% but for `/abc/`
+(+5.8%, +0.4% in the fastest rounds) and an e-mail's (+3.7%, 0.2 µs).
+
+**The evaluator** (`cargo xtask ab`, eight rounds): `evaluate` −1.6 to +1.4% at the median. `document` and
+`source` read +0.3 to +2.4% in every case, those with no pattern too, whichever side goes first, and
+level in the fastest rounds (`regex` +1.6 to +2.0%): the program's file. Counted instead (a fixed number of
+evaluations, `/usr/bin/time -l`), `regex` runs 0.1% fewer instructions in 0.9% fewer cycles, and
+`$replace(text, /(\w)(\w*)/, 'x')` 1.4% more of both: its two groups are counted at each match.
+`$match` with the same pattern runs 1.8% more instructions, and with no group in it 0.3% fewer.
+
+**Size.** 773 KiB gzipped, of the 800 of the budget, as before.

@@ -155,6 +155,9 @@ pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
 /// an evaluation reaches the literal. Tooling that checks an expression before it runs calls
 /// this for each [`NodeKind::Regex`] of its tree, as `jlens-schema`'s language service does.
 ///
+/// On WebAssembly, whose stack cannot grow, `D1011` tells that too little of it is left to compile a
+/// pattern nested so deep, and nothing of the pattern.
+///
 /// ```
 /// assert!(jlens_core::check_regex("a{1,2}", "i").is_ok());
 /// let err = jlens_core::check_regex("a{2,1}", "").unwrap_err();

@@ -55,6 +55,11 @@ mod engine {
     /// The stack in linear memory between two looks at the engine's.
     const STEP: usize = 32 * 1024;
 
+    /// The bytes of the engine's stack that an evaluation takes for each byte of the stack in
+    /// linear memory: 1.2 to 1.9 of V8's, measured in ten shapes of recursion, audited or not, in
+    /// both of its compilers.
+    pub(super) const PER_BYTE: usize = 2;
+
     /// The calls from the host, each within the one before, among which the engine's stack is
     /// looked at only as [`UNWATCHED`] says. The frames of the host's functions between them take
     /// none of the stack in linear memory, so past them one call in [`LOOK_EVERY`] looks.
@@ -71,8 +76,8 @@ mod engine {
         static ENTRIES: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Has `room` tell, from now on, whether the engine's stack has room for what takes the
-    /// bytes it is given of the stack in linear memory, and for what does not look.
+    /// Has `room` tell, from now on, whether the engine's stack has room for the bytes it is given,
+    /// of that stack, and for what does not look.
     pub fn watch_engine(room: Room) {
         if ROOM.replace(Some(room)).is_none() {
             LOOKED.set(unwatched());
@@ -93,17 +98,20 @@ mod engine {
     #[cold]
     #[inline(never)]
     pub(super) fn short(position: usize) -> bool {
-        if position < RED_ZONE || !has_room(STEP) {
+        if position < RED_ZONE || !has_room(STEP * PER_BYTE) {
             return true;
         }
         LOOKED.set(position.saturating_sub(STEP).max(RED_ZONE));
         false
     }
 
-    /// Whether the engine's stack has room for code that takes `headroom` bytes of the stack in
-    /// linear memory and does not look, called at `position`.
-    pub(super) fn has_headroom(position: usize, headroom: usize) -> bool {
-        position.saturating_sub(headroom) >= looked() || has_room(headroom)
+    /// Whether the engine's stack has room for code that takes `bytes` of it and does not look,
+    /// called at `position`. It has what an evaluation may take before it looks again. For more
+    /// than that takes between two looks it is asked, as the first look comes far down a stack
+    /// that the call from the host may have found nearly full.
+    pub(super) fn has_headroom(position: usize, bytes: usize) -> bool {
+        let unlooked = position.saturating_sub(looked()).min(STEP);
+        bytes <= unlooked * PER_BYTE || has_room(bytes)
     }
 
     /// What the host tells; `true` when nothing asks it.
@@ -175,84 +183,148 @@ fn on_new_segment<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_RED_ZONE: usize = 128 * 1024;
 
-/// Runs `f`, which needs `headroom` bytes of stack, such as [`regex_compile_headroom`] or
-/// [`regex_match_headroom`] gives: natively on a new segment of the stack when less is left,
-/// and on WebAssembly only when that much is left above the headroom [`exhausted`] keeps,
+/// The stack that code without a guard of its own needs, for [`with_headroom`]: a number of
+/// bytes, or what [`regex_compile_headroom`] and [`regex_match_headroom`] give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Headroom {
+    /// The bytes of the thread's stack; on WebAssembly, of the one in linear memory.
+    bytes: usize,
+    /// The bytes of the stack of the engine that runs the module.
+    #[cfg(target_arch = "wasm32")]
+    engine: usize,
+}
+
+impl From<usize> for Headroom {
+    /// `bytes` of stack, and on WebAssembly what an evaluation that takes as many of the stack in
+    /// linear memory takes of the engine's.
+    fn from(bytes: usize) -> Headroom {
+        Headroom {
+            bytes,
+            #[cfg(target_arch = "wasm32")]
+            engine: bytes.saturating_mul(engine::PER_BYTE),
+        }
+    }
+}
+
+/// Runs `f`, which needs `headroom` of stack: natively on a new segment of the stack when less is
+/// left, and on WebAssembly only when that much is left above the headroom [`exhausted`] keeps,
 /// `None` otherwise. For code that recurses without a guard of its own, as `jlens-regress`
 /// does: [`grow`] keeps 128 KiB, and a regular expression may need several times more.
 #[inline]
-pub fn with_headroom<R>(headroom: usize, f: impl FnOnce() -> R) -> Option<R> {
+pub fn with_headroom<R>(headroom: impl Into<Headroom>, f: impl FnOnce() -> R) -> Option<R> {
+    let headroom = headroom.into();
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     musl::map_main_stack();
     #[cfg(not(target_arch = "wasm32"))]
     {
         Some(stacker::maybe_grow(
-            headroom,
-            headroom.saturating_add(NATIVE_RED_ZONE),
+            headroom.bytes,
+            headroom.bytes.saturating_add(NATIVE_RED_ZONE),
             f,
         ))
     }
     #[cfg(target_arch = "wasm32")]
     {
         let position = position();
-        let room = position >= RED_ZONE.saturating_add(headroom)
-            && engine::has_headroom(position, headroom);
+        let room = position >= RED_ZONE.saturating_add(headroom.bytes)
+            && engine::has_headroom(position, headroom.engine);
         room.then(f)
     }
 }
 
-/// What the recursions of `jlens-regress` take of the stack for each level, measured (0.40 #26)
-/// with room to spare for other targets. An unoptimized build's frames are many times larger:
-/// matching nests a frame of about 34 KiB for each lookaround.
-#[cfg(not(debug_assertions))]
-mod regex_frames {
-    pub const COMPILE: usize = 64 * 1024;
-    pub const COMPILE_LEVEL: usize = 4 * 1024;
-    pub const COMPILE_MOST: usize = 1536 * 1024;
-    pub const MATCH: usize = 32 * 1024;
-    pub const MATCH_LEVEL: usize = 2 * 1024;
-}
-#[cfg(debug_assertions)]
-mod regex_frames {
-    pub const COMPILE: usize = 128 * 1024;
-    pub const COMPILE_LEVEL: usize = 20 * 1024;
-    pub const COMPILE_MOST: usize = 6 * 1024 * 1024;
-    pub const MATCH: usize = 128 * 1024;
-    pub const MATCH_LEVEL: usize = 48 * 1024;
+/// The bytes of a stack that a recursion of `jlens-regress` may take: a part whatever the
+/// pattern, and more for each level it nests and for each alternation above its deepest term.
+#[derive(Clone, Copy)]
+struct Frames {
+    fixed: usize,
+    level: usize,
+    alternation: usize,
 }
 
-/// The most levels `jlens-regress`'s parser nests (its `MAX_NESTING_DEPTH`).
-const REGEX_NESTING: usize = 256;
-
-/// The stack bytes compiling `pattern` with `jlens-regress` may need, for [`with_headroom`]. Its
-/// parser and the walks of its tree recurse once or more for each group and class a group or
-/// class is in, which its `(` and `[` bound; a disjunction adds the logarithm of its terms to
-/// that. Measured: 254 groups nested take 450 KiB in a release build and 1.5 MiB in a debug one,
-/// and each the last of 4,096 alternatives of the one around it, 490 KiB and 1.5 MiB (0.40 #65;
-/// 820 KiB and 3.7 MiB before, most of it to find where a match may begin).
-pub fn regex_compile_headroom(pattern: &str) -> usize {
-    use regex_frames::*;
-    let openers = pattern.bytes().filter(|b| matches!(b, b'(' | b'[')).count();
-    COMPILE
-        .saturating_add(openers.saturating_mul(COMPILE_LEVEL))
-        .min(COMPILE_MOST)
-}
-
-/// The stack bytes a match of `pattern` may need, for [`with_headroom`]: none past the
-/// matcher's own frame without a lookaround, as only lookarounds recurse, each within the one it
-/// is in. Counted from the pattern's `(?=`, `(?!`, `(?<=` and `(?<!`, a bound on how deep they
-/// nest. Measured: 255 lookaheads nested take 131 KiB in a release build, 8.7 MiB in a debug one.
-pub fn regex_match_headroom(pattern: &str) -> usize {
-    use regex_frames::*;
-    let lookarounds = pattern
-        .as_bytes()
-        .windows(3)
-        .filter(|w| matches!(w, [b'(', b'?', b'=' | b'!' | b'<']))
-        .count();
-    if lookarounds == 0 {
-        return 0;
+impl Frames {
+    const fn of(self, levels: usize, alternations: usize) -> usize {
+        self.fixed + levels * self.level + alternations * self.alternation
     }
-    MATCH.saturating_add(lookarounds.min(REGEX_NESTING) * MATCH_LEVEL)
+}
+
+/// What compiling and matching take, measured on x86-64 with room to spare for other targets
+/// (0.40 #26, #70): compiling, 1.8 to 2.1 KiB for each level, and 2.2 when each is the last of 4,096
+/// alternatives, whose walks the parser's larger frames leave room for. An unoptimized build's
+/// frames are many times larger: matching nests one of about 34 KiB for each lookaround.
+#[cfg(not(target_arch = "wasm32"))]
+mod regex_frames {
+    use super::Frames;
+
+    const fn frames(fixed: usize, level: usize) -> Frames {
+        Frames {
+            fixed: fixed * 1024,
+            level: level * 1024,
+            alternation: 0,
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub const COMPILE: Frames = frames(64, 4);
+    #[cfg(not(debug_assertions))]
+    pub const MATCH: Frames = frames(32, 2);
+    #[cfg(debug_assertions)]
+    pub const COMPILE: Frames = frames(128, 20);
+    #[cfg(debug_assertions)]
+    pub const MATCH: Frames = frames(128, 48);
+}
+
+/// What compiling and matching take on WebAssembly, measured in the package as it is published
+/// (0.40 #70): of the stack in linear memory, up to 0.67 KiB for each level; of V8's, in the
+/// larger frames of its optimizing compiler, up to 0.56 KiB for each level and 0.16 for each
+/// alternation, whose walks nest in it as deep as their tree. What a match takes besides its
+/// lookarounds is in the room every function called has.
+#[cfg(target_arch = "wasm32")]
+mod regex_frames {
+    use super::Frames;
+
+    pub const COMPILE: Frames = Frames {
+        fixed: 16 * 1024,
+        level: 1024,
+        alternation: 0,
+    };
+    pub const MATCH: Frames = Frames {
+        fixed: 0,
+        ..COMPILE
+    };
+    pub const ENGINE_COMPILE: Frames = Frames {
+        fixed: 16 * 1024,
+        level: 768,
+        alternation: 192,
+    };
+    pub const ENGINE_MATCH: Frames = Frames {
+        fixed: 0,
+        ..ENGINE_COMPILE
+    };
+}
+
+/// The stack that compiling `pattern` with `flags` in `jlens-regress` may need, for
+/// [`with_headroom`]: its parser, and the walks over the tree it makes, recurse for each group a
+/// group is in, and the walks for each alternation too ([`regress::Nesting`]). Groups and classes
+/// side by side, escaped or in a class take nothing.
+pub fn regex_compile_headroom(pattern: &str, flags: &str) -> Headroom {
+    let nesting = regress::Nesting::of(pattern, flags);
+    let of = |frames: Frames| frames.of(nesting.levels, nesting.alternations);
+    Headroom {
+        bytes: of(regex_frames::COMPILE),
+        #[cfg(target_arch = "wasm32")]
+        engine: of(regex_frames::ENGINE_COMPILE),
+    }
+}
+
+/// The stack that a match may need of a pattern whose lookarounds nest `lookarounds` deep
+/// ([`regress::Regex::lookaround_depth`]), for [`with_headroom`]: `None` without one, as only they
+/// recurse, each within the one it is in.
+pub fn regex_match_headroom(lookarounds: usize) -> Option<Headroom> {
+    (lookarounds > 0).then(|| Headroom {
+        bytes: regex_frames::MATCH.of(lookarounds, 0),
+        #[cfg(target_arch = "wasm32")]
+        engine: regex_frames::ENGINE_MATCH.of(lookarounds, 0),
+    })
 }
 
 /// The address below which a recursive step must go through [`grow`] (natively) or stop

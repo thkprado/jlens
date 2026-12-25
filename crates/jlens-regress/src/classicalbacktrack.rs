@@ -53,6 +53,10 @@ const LOOP1CHAR_CHUNK_ITERS: usize = if cfg!(debug_assertions) {
 /// Fewer in debug builds, and no divisor of LOOP1CHAR_CHUNK_ITERS, as that is.
 const LOOP1CHAR_POLL_ITERS: usize = if cfg!(debug_assertions) { 32 } else { 1 << 16 };
 
+/// jlens-regress: how many groups the reset of a loop's groups clears for a step, about what a
+/// step takes elsewhere. The usual loop, of a few groups, counts none.
+const RESET_GROUPS_PER_STEP: usize = 16;
+
 /// The code units from `from` to `to`, travelling in direction `Dir`.
 #[inline(always)]
 fn distance<Dir: Direction, P: PositionType>(from: P, to: P) -> usize {
@@ -1270,9 +1274,21 @@ impl<'a, Input: InputIndexer, I: Interrupt> MatchAttempter<'a, Input, I> {
                         next_or_bt!(true)
                     }
 
-                    &Insn::ResetCaptureGroup(cg_idx) => {
-                        self.set_capture_bound_with_bt(cg_idx, true, None);
-                        self.set_capture_bound_with_bt(cg_idx, false, None);
+                    &Insn::ResetCaptureGroups { start, end } => {
+                        // jlens-regress: the groups that are clear already push nothing for the
+                        // iteration to count.
+                        if I::ENABLED
+                            && self
+                                .poll
+                                .charge(countdown, (end - start) as usize / RESET_GROUPS_PER_STEP)
+                        {
+                            self.bts.truncate(1);
+                            return None;
+                        }
+                        for cg_idx in start..end {
+                            self.set_capture_bound_with_bt(cg_idx, true, None);
+                            self.set_capture_bound_with_bt(cg_idx, false, None);
+                        }
                         next_or_bt!(true)
                     }
 

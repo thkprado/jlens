@@ -15,8 +15,10 @@ use crate::scm::SingleCharMatcher;
 use crate::types::{GroupData, LoopData};
 use crate::util::DebugCheckIndex;
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::Range;
+#[cfg(feature = "std")]
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 struct State<Position: PositionType> {
@@ -216,8 +218,10 @@ fn try_match_state<Input: InputIndexer, Dir: Direction>(
             nextinsn_or_fail!(true)
         }
 
-        &Insn::ResetCaptureGroup(group_idx) => {
-            s.groups[group_idx as usize].reset();
+        &Insn::ResetCaptureGroups { start, end } => {
+            for group in &mut s.groups[start as usize..end as usize] {
+                group.reset();
+            }
             nextinsn_or_fail!(true)
         }
 
@@ -415,7 +419,7 @@ fn successful_match<Input: InputIndexer>(
     input: Input,
     start: Input::Position,
     state: &State<Input::Position>,
-    group_names: Box<[Box<str>]>,
+    group_names: Option<Arc<[Box<str>]>>,
 ) -> Match {
     let group_to_offset = |mr: &GroupData<Input::Position>| -> Option<Range<usize>> {
         mr.as_range().map(|r| Range {

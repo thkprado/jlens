@@ -22,9 +22,12 @@ use crate::util::to_char_sat;
 use alloc::{
     boxed::Box,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 use core::{fmt, iter::FusedIterator, str::FromStr};
+#[cfg(feature = "std")]
+use std::sync::Arc;
 
 pub use parse::Error;
 
@@ -156,13 +159,20 @@ pub struct Match {
     pub captures: Vec<Option<Range>>,
 
     // A list of capture group names. This is either:
-    //   - Empty, if there were no named capture groups.
+    //   - None, if there were no named capture groups.
     //   - A list of names with length `captures.len()`, corresponding to the
     //     capture group names in order. Groups without names have an empty string.
-    pub(crate) group_names: Box<[Box<str>]>,
+    // jlens-regress: the regex's own, shared by its matches.
+    pub(crate) group_names: Option<Arc<[Box<str>]>>,
 }
 
 impl Match {
+    /// jlens-regress: the names of the groups, none when no group has one.
+    #[inline]
+    fn names(&self) -> &[Box<str>] {
+        self.group_names.as_deref().unwrap_or_default()
+    }
+
     /// Access a group by index, using the convention of Python's group()
     /// function. Index 0 is the total match, index 1 is the first capture
     /// group.
@@ -186,7 +196,7 @@ impl Match {
         }
         // jlens-regress: of groups with the same name, the one that took part in the match, as
         // `named_groups` gives it.
-        self.group_names
+        self.names()
             .iter()
             .zip(&self.captures)
             .filter(|(s, _)| s.as_ref() == name)
@@ -329,25 +339,24 @@ impl<'m> Iterator for NamedGroups<'m> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         // Increment next_group_idx until we find a non-empty name that we haven't seen yet.
-        debug_assert!(self.next_group_idx <= self.mat.group_names.len());
-        let end = self.mat.group_names.len();
+        let names = self.mat.names();
+        debug_assert!(self.next_group_idx <= names.len());
+        let end = names.len();
 
         loop {
             let mut idx = self.next_group_idx;
             // Skip empty names
-            while idx < end && self.mat.group_names[idx].is_empty() {
+            while idx < end && names[idx].is_empty() {
                 idx += 1;
             }
             if idx == end {
                 return None;
             }
 
-            let name = self.mat.group_names[idx].as_ref();
+            let name = names[idx].as_ref();
 
             // Check if we've already returned this name (by looking backwards)
-            let already_seen = self.mat.group_names[..idx]
-                .iter()
-                .any(|n| n.as_ref() == name);
+            let already_seen = names[..idx].iter().any(|n| n.as_ref() == name);
 
             if already_seen {
                 // Skip this duplicate and continue to next
@@ -359,7 +368,7 @@ impl<'m> Iterator for NamedGroups<'m> {
             // Prefer a Some value over None when there are duplicate names.
             let mut best_range = self.mat.captures[idx].clone();
             for check_idx in (idx + 1)..end {
-                if self.mat.group_names[check_idx].as_ref() == name {
+                if names[check_idx].as_ref() == name {
                     // Found a duplicate name. Prefer a Some value over None.
                     if best_range.is_none() && self.mat.captures[check_idx].is_some() {
                         best_range = self.mat.captures[check_idx].clone();
@@ -564,6 +573,20 @@ impl Regex {
             crate::interrupt::Callback(interrupt),
         );
         first_match(executor, start)
+    }
+
+    /// The most lookarounds of the pattern one within another. A match recurses for each, and for
+    /// nothing else: 0 for a pattern without lookarounds.
+    ///
+    /// jlens-regress only; not in regress 0.12.0.
+    ///
+    ///  ```rust
+    ///   use regress::Regex;
+    ///   assert_eq!(Regex::new(r"(?<year>\d+)(?=a)(?!b)").unwrap().lookaround_depth(), 1);
+    ///   assert_eq!(Regex::new("(?=a(?<!b))").unwrap().lookaround_depth(), 2);
+    ///   ```
+    pub fn lookaround_depth(&self) -> usize {
+        self.cr.lookaround_depth as usize
     }
 
     /// Returns a [`Searcher`] of `text`, which searches it as

@@ -100,4 +100,52 @@ fn compiling_holds_memory_in_proportion_to_the_pattern() {
     assert!(re.is_ok());
     assert!(peak < 4 * MIB, "classes: {peak} bytes");
     assert!(kept < 2 * MIB, "classes: {kept} bytes kept");
+
+    // Classes that merge to a few ranges give back the room of all they read: 1,480 ranges, 12
+    // KB, for each that matches everything, once more for the set closed over case.
+    let subtracted = |i: u32| {
+        format!(
+            r"[[\p{{C}}\P{{C}}]--{}]",
+            char::from_u32(0x4e00 + i).unwrap()
+        )
+    };
+    for (pattern, flags) in [
+        (r"[\p{C}\P{C}]".repeat(1_000), "u"),
+        (r"[\p{C}\P{C}]".repeat(1_000), "v"),
+        (r"[\p{C}\P{C}]".repeat(1_000), "iu"),
+        ((0..1_000).map(subtracted).collect(), "v"),
+        ((0..500).map(subtracted).collect(), "iv"),
+        // Different sets, each closed over case once.
+        (
+            (0..1_000)
+                .map(|i| format!(r"[\p{{C}}\P{{C}}{}]", subtracted(i)))
+                .collect(),
+            "iv",
+        ),
+    ] {
+        let (re, peak, kept) = compile(&pattern, flags);
+        let name: String = pattern.chars().take(24).collect();
+        assert!(re.is_ok(), "{name}…/{flags}");
+        assert!(peak < 2 * MIB, "{name}…/{flags}: {peak} bytes");
+        assert!(kept < MIB, "{name}…/{flags}: {kept} bytes kept");
+    }
+
+    // Loops unrolled one within another copy a bounded number of nodes for a whole pattern: each
+    // of these 30 characters made 1,281 of them.
+    let (re, peak, kept) = compile(&"(?:(?:(?:.........){5}){5}){5}".repeat(1_000), "");
+    assert!(re.is_ok());
+    assert!(peak < 12 * MIB, "unrolled loops: {peak} bytes");
+    assert!(kept < 3 * MIB, "unrolled loops: {kept} bytes kept");
+
+    // A loop clears the groups in it with one instruction, whatever their number.
+    let groups = format!(
+        "{}{}{}",
+        "(?:".repeat(253),
+        "()".repeat(5_000),
+        ")*".repeat(253)
+    );
+    let (re, peak, kept) = compile(&groups, "");
+    assert!(re.is_ok());
+    assert!(peak < 2 * MIB, "loops around groups: {peak} bytes");
+    assert!(kept < MIB / 2, "loops around groups: {kept} bytes kept");
 }

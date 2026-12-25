@@ -210,6 +210,36 @@ fn failures_that_pop_many_groups_spend_steps() {
     }
 }
 
+/// Each group of a match is a visit, and so are the bytes of its text, which a match object
+/// copies: 1,000 matches of 65,500 groups held 2.6 GB within 5,000 steps, and 250 groups one
+/// within another over 2 MB copied 500 MB within a step (0.40 #70).
+#[test]
+fn the_groups_of_a_match_spend_steps() {
+    let groups = "()".repeat(20_000);
+    let nested = format!("{}a*{}b", "(".repeat(250), ")".repeat(250));
+    let short = json!("a".repeat(200));
+    let long = json!("a".repeat(200_000) + "b");
+    // What the search takes alone is well within these steps.
+    let cases = [
+        (&groups, "a", "", &short, 1_500),
+        (&nested, "", "?", &long, 1_500),
+    ];
+    for (groups, after, optional, input, budget) in cases {
+        let re = format!("/{groups}{after}{optional}/");
+        for source in [
+            format!("$count($match($, {re}))"),
+            format!("$replace($, {re}, 'x')"),
+            format!("$split($, {re})"),
+            format!("$match($, function($s){{ {re}($s) }}, 100)"),
+        ] {
+            let expr = Expression::compile(&source).unwrap();
+            let result = evaluate(&expr, input, &Bindings::new(), budget);
+            let code = result.map_err(|e| e.code().to_owned()).err();
+            assert_eq!(code.as_deref(), Some("U1006"), "{}", &source[..24]);
+        }
+    }
+}
+
 /// A predicate evaluated once for all the items spends the steps of each, also when a timeout's
 /// read of the clock falls inside it (found with `PROPTEST_CASES=100000`).
 #[test]
