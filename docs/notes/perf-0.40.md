@@ -2393,16 +2393,16 @@ others, from a tuple's position left without the `items` or the condition that o
 **What real schemas take of the budget**, for #75 (on the Ryzen, 27 of the 29). The copies: 672 at most,
 Vega-Lite's, and 0.1 for each value of the documents at most, OpenAPI 3.0's. What `$ref`s read again, for
 each value of the documents: 298 in Vega-Lite's, which is past the budget, so that 109 definitions are kept
-and it loads in 63 ms; 6.8 in ESLint's (53 KB, within the least budget); 3.2 in Renovate's, 2.7 in Cargo's,
+and it loads in 60 ms; 6.8 in ESLint's (53 KB, within the least budget); 3.2 in Renovate's, 2.7 in Cargo's,
 1.9 in GitLab's, 1.3 in Azure Pipelines', 1.1 in CloudFormation's; less than 1 in the others but
 Dependabot's (1.6). With another budget:
 
 | Values for each of the documents' | Renovate | Azure Pipelines | Vega-Lite | CloudFormation | SAM |
 |---|---:|---:|---:|---:|---:|
-| 16, as now | 745 ms, 265 MB | 748, 55 | 63, 11 | 278, 118 | 524, 162 |
-| 16, up to 500,000 | 508 ms, 180 MB | 773, 55 | 67, 11 | 280, 118 | 531, 162 |
-| 4 | 269 ms, 93 MB | 221, 20 | 37, 8 | 278, 118 | 523, 162 |
-| 1 | 76 ms, 22 MB | 26, 8 | 27, 7 | 132, 43 | 523, 162 |
+| 16, as now | 688 ms, 266 MB | 705, 55 | 60, 11 | 269, 118 | 477, 162 |
+| 16, up to 500,000 | 463 ms, 180 MB | 707, 55 | 60, 11 | 265, 118 | 475, 162 |
+| 4 | 248 ms, 93 MB | 202, 20 | 36, 8 | 267, 118 | 476, 162 |
+| 1 | 71 ms, 22 MB | 25, 8 | 26, 6 | 126, 43 | 478, 162 |
 
 None is simplified in any. The language service was asked, at up to 1,187 paths of each of eight schemas, for
 completions, a hover and the warnings of four expressions. Up to 500,000 values, all are the same (Renovate's,
