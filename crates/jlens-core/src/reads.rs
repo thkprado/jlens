@@ -36,7 +36,7 @@
 //! assert_eq!(cut, json!({"items": [{"type": "book", "price": 10, "quantity": 2}]}));
 //! ```
 //!
-//! Two rules of the analysis concern the application rather than the expression:
+//! Three rules of the analysis concern the application rather than the expression:
 //!
 //! - A call to a function that is not a built-in reads its context whole, since a host
 //!   function can read it ([`HostCall::input`](crate::HostCall::input)). `$tax(price)` at the
@@ -47,6 +47,10 @@
 //! - A binding or host function named after a built-in shadows it during the evaluation, but
 //!   the analysis takes the name as the built-in's. Such an application cannot cut its input
 //!   by the analysis.
+//! - A path binds the name of a label (`@$o`, `#$i`) once it reaches the step that has it. With
+//!   no orders, `orders.items@$o{$o.id: $count($)}` ends before, and its group then runs once,
+//!   for no item, with the `$o` around the path: [`Reads::bindings`] lists `o`, which an
+//!   application with no variable of that name can ignore.
 //!
 //! [ADR 0016]: https://github.com/thkprado/jlens/blob/main/docs/src/adr/0016-fields-read.md
 
@@ -262,7 +266,8 @@ impl Reads {
         self.bindings.get(name)
     }
 
-    /// The bindings the expression reads, by name.
+    /// The bindings the expression reads, by name; that of a label of its paths may be among
+    /// them (see the [module's documentation](self)).
     pub fn bindings(&self) -> &BTreeMap<String, Read> {
         &self.bindings
     }
@@ -438,6 +443,18 @@ type Places = Vec<Place>;
 struct Scope {
     parent: Option<usize>,
     vars: HashMap<String, Var>,
+    /// Whether what is being analysed here may run in the parent instead
+    /// ([`Analysis::in_either`]).
+    either: bool,
+}
+
+/// Where the predicates and the group of a path or block run when it gives no tuples: once, for
+/// no item, in the frame around it.
+#[derive(Clone, Copy)]
+struct Around {
+    scope: usize,
+    /// The clock before the tuples' variables were bound: one bound from then on may not be.
+    start: usize,
 }
 
 struct Var {
@@ -473,7 +490,17 @@ struct Deferred<'n> {
     /// The context of the definition.
     context: Places,
     scope: usize,
-    frontier: Vec<(usize, usize)>,
+    /// The frontier of the body, in [`Analysis::frontiers`].
+    frontier: usize,
+}
+
+/// A scope whose variables may not be bound where the analysis is: those bound from `seq` on, on
+/// the clock of [`Analysis::seq`]. A read of one also reaches past the scope.
+struct Frontier {
+    scope: usize,
+    seq: usize,
+    /// The frontier around, of the same scope or of one around it, in [`Analysis::frontiers`].
+    around: Option<usize>,
 }
 
 /// An argument of a call: a node, or the value on the left of `~>`.
@@ -500,10 +527,14 @@ struct Analysis<'n> {
     pending: HashMap<usize, usize>,
     /// How many bodies have been taken out of `queue`.
     taken: usize,
-    /// The scopes that held the definitions of the function bodies being analysed, with the
-    /// clock at each definition. A function can be called before a variable of those scopes
-    /// assigned after its definition is, and then reads the variable of an outer scope.
-    frontier: Vec<(usize, usize)>,
+    /// The innermost frontier here, in `frontiers`: of a scope that held the definition of the
+    /// function body being analysed, as a function can be called before a variable assigned
+    /// after its definition is, and then reads the one of an outer scope; or of the tuples of a
+    /// path that may give none ([`Analysis::in_either`]).
+    frontier: Option<usize>,
+    /// Every frontier so far. A definition keeps its own by its index, so that many of them
+    /// under a deep nest copy none.
+    frontiers: Vec<Frontier>,
     seq: usize,
     /// The lowest scope with a variable an assignment changed, since a repeated body's run
     /// began: `usize::MAX` for none.
@@ -696,11 +727,13 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
         scopes: vec![Scope {
             parent: None,
             vars: HashMap::new(),
+            either: false,
         }],
         queue: VecDeque::new(),
         pending: HashMap::new(),
         taken: 0,
-        frontier: Vec::new(),
+        frontier: None,
+        frontiers: Vec::new(),
         seq: 0,
         changed: usize::MAX,
         assigns: false,
@@ -792,7 +825,7 @@ impl<'n> Analysis<'n> {
     }
 
     fn body(&mut self, deferred: Deferred<'n>) {
-        self.frontier = deferred.frontier;
+        self.frontier = Some(deferred.frontier);
         let scope = self.new_scope(deferred.scope);
         match deferred.body {
             Body::Lambda(def) => {
@@ -854,6 +887,14 @@ impl<'n> Analysis<'n> {
     fn next_seq(&mut self) -> usize {
         self.seq += 1;
         self.seq
+    }
+
+    /// The frame around a node about to be analysed, whose value may have no tuples.
+    fn around(&self, scope: usize) -> Around {
+        Around {
+            scope,
+            start: self.seq + 1,
+        }
     }
 
     /// Records that a place is needed, or needed whole.
@@ -991,8 +1032,43 @@ impl<'n> Analysis<'n> {
         self.scopes.push(Scope {
             parent: Some(parent),
             vars: HashMap::new(),
+            either: false,
         });
         self.scopes.len() - 1
+    }
+
+    /// Analyses what runs in `scope`, for each tuple a path gives or, where it gives none, once
+    /// in the frame `around` it (0.40 #74). What the tuples carry may then be bound or not, so a
+    /// read of it also reaches what is outside, from a function defined there too; and what is
+    /// assigned may be assigned in either frame, so it is in both.
+    fn in_either<T>(
+        &mut self,
+        scope: usize,
+        around: Option<Around>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(around) = around else {
+            return run(self);
+        };
+        debug_assert!(scope == around.scope || self.scopes[scope].parent == Some(around.scope));
+        let inside = self.frontier_of(scope, around.start);
+        let outside = self.frontier.replace(inside);
+        let either = self.scopes[scope].either;
+        self.scopes[scope].either |= scope != around.scope;
+        let value = run(self);
+        self.scopes[scope].either = either;
+        self.frontier = outside;
+        value
+    }
+
+    /// A frontier of `scope`, where the analysis is, inside the one here.
+    fn frontier_of(&mut self, scope: usize, seq: usize) -> usize {
+        self.frontiers.push(Frontier {
+            scope,
+            seq,
+            around: self.frontier,
+        });
+        self.frontiers.len() - 1
     }
 
     fn bind(&mut self, scope: usize, name: &str, places: Places, seq: usize) {
@@ -1041,12 +1117,17 @@ impl<'n> Analysis<'n> {
         let mut out: Places = Vec::new();
         let mut found = false;
         let mut threshold: Option<usize> = None;
+        let mut frontier = self.frontier;
         let mut current = Some(scope);
         while let Some(id) = current {
-            for &(at, seq) in &self.frontier {
-                if at == id {
-                    threshold = Some(threshold.map_or(seq, |t| t.min(seq)));
-                }
+            // The scopes of the frontiers are among these, and a scope's number is higher than
+            // its parent's: both are followed outwards together.
+            while let Some(at) = frontier.map(|at| &self.frontiers[at])
+                && at.scope >= id
+            {
+                debug_assert_eq!(at.scope, id, "a frontier of a scope not around this one");
+                threshold = Some(threshold.map_or(at.seq, |t| t.min(at.seq)));
+                frontier = at.around;
             }
             if let Some(var) = self.scopes[id].vars.get(name) {
                 found = true;
@@ -1165,14 +1246,17 @@ impl<'n> Analysis<'n> {
         // A node that gives tuples, a path that binds `@`, `#` or `%` labels or a block around
         // one, binds their variables in the path or block that holds it. Held by neither, or
         // grouped, as what it gives then has no tuples, it binds them in a scope of its own,
-        // which its predicates and its group see (0.39 #38).
+        // which its predicates and its group see (0.39 #38). Any other node gives none, whatever
+        // labels it has (`$@$x[…]`).
         let grouped = node.attrs().group.is_some();
         let given = self.tuples.take();
+        let holds = matches!(node.kind, NodeKind::Path { .. } | NodeKind::Block { .. });
         let tuples = match given {
-            _ if !node.attrs().tuple => None,
+            _ if !holds || !node.attrs().tuple => None,
             Some(tuples) if !grouped => Some(tuples),
             _ => Some(self.new_scope(scope)),
         };
+        let around = self.around(scope);
         // Tuples nothing takes are the value (`function() { (a@$x.b)[%.k] }`): what they carry
         // may be read as their fields, or bound by a path the value reaches (0.40 #51).
         if given.is_none() && gives_tuple_stream(node) {
@@ -1207,7 +1291,7 @@ impl<'n> Analysis<'n> {
                 value
             }
             NodeKind::Object { pairs } => {
-                self.group(pairs, context, scope);
+                self.group(pairs, context, scope, None);
                 self.built()
             }
             NodeKind::Name { name } => {
@@ -1280,6 +1364,13 @@ impl<'n> Analysis<'n> {
                 if let NodeKind::Variable { name, .. } = &lhs.kind {
                     let sure = self.conditional == 0;
                     self.assign(scope, name, value.clone(), seq, sure);
+                    let mut scope = scope;
+                    while self.scopes[scope].either
+                        && let Some(around) = self.scopes[scope].parent
+                    {
+                        scope = around;
+                        self.assign(scope, name, value.clone(), seq, false);
+                    }
                 }
                 value
             }
@@ -1338,16 +1429,20 @@ impl<'n> Analysis<'n> {
         // A predicate or a group runs for each item of the value, maybe none, though the node
         // is a block, which runs what it holds (0.38 #23).
         let scope = tuples.unwrap_or(scope);
+        let around = tuples.and(match &node.kind {
+            NodeKind::Block { exprs, .. } if exprs.last().is_some_and(always_gives_tuples) => None,
+            _ => Some(around),
+        });
         self.conditional += 1;
         for stage in &node.attrs().predicate {
             if let Stage::Filter { expr, .. } = stage {
-                self.filter(expr, &value, scope);
+                self.in_either(scope, around, |this| this.filter(expr, &value, scope));
             }
         }
         if !matches!(node.kind, NodeKind::Path { .. })
             && let Some(group) = &node.attrs().group
         {
-            self.group(&group.pairs, &value, scope);
+            self.group(&group.pairs, &value, scope, around);
             value = self.built();
         }
         self.conditional -= 1;
@@ -1358,6 +1453,8 @@ impl<'n> Analysis<'n> {
     /// `%` label. The path then goes on with tuples, one for each item, which carry those
     /// variables, and what runs for a tuple runs in a frame of its own that binds them. They are
     /// bound in `tuples`, for the node that takes the path's tuples, or in a scope of the path's.
+    /// A step that gives nothing before them ends the path, whose group then runs for no item in
+    /// the frame around it.
     fn path(
         &mut self,
         node: &'n Node,
@@ -1366,6 +1463,7 @@ impl<'n> Analysis<'n> {
         scope: usize,
         tuples: Option<usize>,
     ) -> Places {
+        let around = self.around(scope);
         // The scope of the tuples' variables, from the first step that binds one.
         let mut carried = None;
         // Whether a step has made the tuples.
@@ -1402,7 +1500,8 @@ impl<'n> Analysis<'n> {
             self.stages(step, &context, carried, !constructed);
         }
         if let Some(group) = &node.attrs().group {
-            self.group(&group.pairs, &context, carried.unwrap_or(scope));
+            let around = carried.and((!starts_with_tuples(steps)).then_some(around));
+            self.group(&group.pairs, &context, carried.unwrap_or(scope), around);
             return self.built();
         }
         context
@@ -1500,21 +1599,57 @@ impl<'n> Analysis<'n> {
     }
 
     /// An object constructor or a group-by: keys with each item as their context, then values
-    /// with each group, every key before any value (0.40 #25).
-    fn group(&mut self, pairs: &'n [(Node, Node)], context: &[Place], scope: usize) {
+    /// with each group, every key before any value (0.40 #25). A group-by of a value that may
+    /// have no tuples runs in the frame `around` it then, for no item.
+    fn group(
+        &mut self,
+        pairs: &'n [(Node, Node)],
+        context: &[Place],
+        scope: usize,
+        around: Option<Around>,
+    ) {
         self.need(context);
         let binds = pairs.iter().any(|(key, _)| self.binds(key));
-        self.repeated(binds, |this| {
-            for (key, _) in pairs {
-                this.used(key, context, scope);
-            }
+        self.in_either(scope, around, |this| {
+            this.repeated(binds, |this| {
+                for (key, _) in pairs {
+                    this.used(key, context, scope);
+                }
+            });
         });
         let binds = pairs.iter().any(|(_, value)| self.binds(value));
         self.repeated(binds, |this| {
-            for (_, value) in pairs {
-                this.used(value, context, scope);
+            for (key, value) in pairs {
+                let around = around.filter(|_| !this.reads_the_item(key));
+                this.in_either(scope, around, |this| this.used(value, context, scope));
             }
         });
+    }
+
+    /// Whether a key of a group-by gives nothing for no item, so that its value is not evaluated
+    /// then: the item itself or a field of it, or `$string` of one, which a number takes to be a
+    /// key. It keeps `$o` in `orders@$o.items{sku: $o.id}` from reading a binding `o` as well.
+    fn reads_the_item(&self, key: &Node) -> bool {
+        let key = match &key.kind {
+            NodeKind::Function { procedure, args } if is_plain(key) => match args.as_slice() {
+                [arg] if self.builtin(procedure).is_some_and(|f| f.name == "string") => arg,
+                _ => return false,
+            },
+            _ => key,
+        };
+        let item = |node: &Node| {
+            is_plain(node)
+                && matches!(&node.kind, NodeKind::Variable { name, .. } if name.is_empty())
+        };
+        match &key.kind {
+            NodeKind::Path { steps, .. } => {
+                key.attrs().group.is_none()
+                    && steps.first().is_some_and(|step| {
+                        item(step) || is_plain(step) && matches!(step.kind, NodeKind::Name { .. })
+                    })
+            }
+            _ => item(key),
+        }
     }
 
     fn variable(&mut self, name: &str, context: &[Place], scope: usize) -> Places {
@@ -1556,8 +1691,7 @@ impl<'n> Analysis<'n> {
 
     fn defer(&mut self, body: Body<'n>, context: &[Place], scope: usize) {
         let seq = self.next_seq();
-        let mut frontier = self.frontier.clone();
-        frontier.push((scope, seq));
+        let frontier = self.frontier_of(scope, seq);
         let key = body.key();
         // A definition analysed again by a repeated body: its scopes hold at least what they
         // held the run before, so this body replaces the one waiting, with both contexts.
@@ -1832,6 +1966,9 @@ impl<'n> Analysis<'n> {
             };
             if let Some(init) = init {
                 acc = self.arg(init, context, scope);
+                // Whether it is undefined tells which items the function is called for, though
+                // it does not use its accumulator (0.40 #74).
+                self.need(&acc);
             }
             if init.is_none_or(|init| !matches!(init, Arg::Node(node) if never_undefined(node))) {
                 self.join(&mut acc, items.clone());
@@ -1895,25 +2032,37 @@ fn may_give_object(native: &Native) -> bool {
     !matches!(result, Some("s" | "n" | "b" | "a<s>" | "a<n>"))
 }
 
-/// Whether a step gives a stream of tuples, whose items carry their own `@` and variables: a
-/// path that binds `@`, `#` or `%` labels for a path around it, or a block whose last
-/// expression is one.
-fn gives_tuple_stream(step: &Node) -> bool {
-    let mut node = step;
+/// The steps of the path whose items a node gives as they are, tuples if a step makes them: a
+/// path that binds `@`, `#` or `%` labels for a path around it, or a block whose last expression
+/// is one.
+fn tuple_path(node: &Node) -> Option<&[Node]> {
+    let mut node = node;
     loop {
         // A group makes one object of them.
         if !node.attrs().tuple || node.attrs().group.is_some() {
-            return false;
+            return None;
         }
         match &node.kind {
-            NodeKind::Block { exprs, .. } => match exprs.last() {
-                Some(last) => node = last,
-                None => return false,
-            },
-            NodeKind::Path { steps, .. } => return steps.iter().any(|s| s.attrs().tuple),
-            _ => return false,
+            NodeKind::Block { exprs, .. } => node = exprs.last()?,
+            NodeKind::Path { steps, .. } => return Some(steps),
+            _ => return None,
         }
     }
+}
+
+/// Whether a step gives a stream of tuples, whose items carry their own `@` and variables.
+fn gives_tuple_stream(step: &Node) -> bool {
+    tuple_path(step).is_some_and(|steps| steps.iter().any(|s| s.attrs().tuple))
+}
+
+/// Whether a node always gives a stream of tuples, though it may be empty.
+fn always_gives_tuples(node: &Node) -> bool {
+    tuple_path(node).is_some_and(starts_with_tuples)
+}
+
+/// Whether a path makes its tuples at its first step, so that none before it can end the path.
+fn starts_with_tuples(steps: &[Node]) -> bool {
+    steps.first().is_some_and(|step| step.attrs().tuple)
 }
 
 /// A node evaluated as it is, without predicates, stages or a group.
@@ -2326,6 +2475,63 @@ mod tests {
         );
     }
 
+    /// A path that may end before the step that binds a label reads what the name is outside,
+    /// where its group or a predicate can run then, and only there (0.40 #74).
+    #[test]
+    fn a_label_is_read_outside_only_where_the_path_may_end_before_it() {
+        let none = json!({});
+        let o = json!({"o": {"id": true}});
+        let cases = [
+            // A key that is there for no item: a literal, one that reads the label.
+            ("orders.items@$o{'k': $o.id}", &o),
+            ("orders.items@$o{$string($o.id): 1}", &o),
+            ("orders.items@$o{sku & '': $o.id}", &o),
+            // A key read from the item gives nothing for none, so its value is not evaluated.
+            ("orders.items@$o{sku: $o.id}", &none),
+            ("orders.items@$o{sku.code: $o.id}", &none),
+            ("orders.items@$o{$string(sku): $o.id}", &none),
+            ("orders.items@$o{$: $o.id}", &none),
+            ("orders.items@$o{$string($): $o.id}", &none),
+            // The first step makes the tuples: no step before it can end the path.
+            ("orders@$o.items{'k': $o.id}", &none),
+            ("orders#$i@$o.items{'k': $o.id}", &none),
+            ("$x.((a@$o.b)[$exists(%.k)]{'k': $o.id})", &none),
+            // A step runs for a tuple, or not at all.
+            ("orders.items@$o.[$o.id]", &none),
+            ("orders.items@$o[$o.id = 1].sku", &none),
+            // The predicate and the group of a block.
+            ("(a.b@$o.c)[$exists(%.k) and $o.id = 1].d", &o),
+            ("r.((a.b@$o.c)[$exists(%.k)]{'k': $o.id})", &o),
+            ("r.((a.b@$o.c)[$exists(%.k)]{sku: $o.id})", &none),
+        ];
+        for (source, bindings) in cases {
+            let json = reads(source);
+            let found = json.get("bindings").cloned().unwrap_or_default();
+            let mut found = found.as_object().cloned().unwrap();
+            found.remove("x");
+            assert_eq!(&JsonValue::Object(found), bindings, "{source}");
+            assert_ne!(json["input"], json!(true), "{source}");
+        }
+        // The fields a label's item is read by stay the only ones read of the input.
+        assert_eq!(
+            reads("orders.items@$o{'k': $o.id}"),
+            json!({"input": {"orders": {"items": {"id": true}}}, "bindings": {"o": {"id": true}}})
+        );
+        assert_eq!(
+            reads("(a.b)[%.k = 1].c"),
+            json!({"input": {"a": {"b": {"c": true}, "k": true}}, "bindings": {}})
+        );
+        // Of the initial value of `$reduce`, whether it is there.
+        assert_eq!(
+            reads("$reduce(a, function($v, $w) { $w.q }, $start)"),
+            json!({"input": {"a": true}, "bindings": {"start": true}})
+        );
+        assert_eq!(
+            reads("($reduce(a, function($v, $w) { $assert($w.q) }, $start); 1)"),
+            json!({"input": {"a": {"q": true}}, "bindings": {"start": {}}})
+        );
+    }
+
     #[test]
     fn a_function_sees_variables_assigned_after_it() {
         // `$f` may run before `$y` is assigned, and then reads the binding `y`.
@@ -2405,6 +2611,38 @@ mod tests {
         assert_eq!(json["input"]["a127"]["f99"], json!(true));
         let expr = Expression::compile(&source).unwrap();
         assert!(!expr.sites_with(&Bindings::new()).complete);
+    }
+
+    /// A read looks once at each scope around it and at each function being defined around it
+    /// (0.40 #74); it compared each of the scopes with each of the functions.
+    #[test]
+    fn a_read_under_a_deep_nest_walks_it_once() {
+        let nest = |open: &str, close: &str| {
+            let reads = vec!["$x"; 1_500].join(", ");
+            let (open, close) = (open.repeat(240), close.repeat(240));
+            Expression::compile(&format!("($x := a; {open}[{reads}]{close})")).unwrap()
+        };
+        let nests = [
+            // A block has a scope, and neither a function nor a path that may end.
+            nest("($y := 1; ", ")"),
+            nest("(function(){ ", " })()"),
+            nest("a.b@$y{'k': ", "}"),
+        ];
+        // The shortest of five analyses of each, in turns, as other tests take the machine too.
+        let mut times = [std::time::Duration::MAX; 3];
+        for _ in 0..5 {
+            for (expr, shortest) in nests.iter().zip(&mut times) {
+                let started = std::time::Instant::now();
+                let reads = expr.reads();
+                *shortest = started.elapsed().min(*shortest);
+                assert!(matches!(reads.input(), Some(Read::Fields(f)) if f["a"].is_whole()));
+            }
+        }
+        let [blocks, functions, groups] = times;
+        assert!(
+            functions < blocks * 3 && groups < blocks * 3,
+            "{functions:?} under functions, {groups:?} under groups, {blocks:?} under blocks"
+        );
     }
 
     /// A plain name may end in a backquote, which `sites` takes as written (0.39 #10).

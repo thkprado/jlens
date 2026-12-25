@@ -481,3 +481,47 @@ A body analysed again thus never surely binds a variable of a scope around it, w
 assertion checks as the property tests run; that is what makes the places only grow from one run
 to the next. The property's generator writes these forms: the analysis before failed after 12 to
 540 cases, in ten runs.
+
+## Amendment: a path that ends before its labels (0.40 #74)
+
+A step that gives nothing ends its path. Where it comes before the step that binds a label, there
+are no tuples, and the evaluation runs what would run for each of them once, for no item, in the
+frame around the path: the group of the path, but for the pairs whose key is then undefined, and
+the predicates and the group of a block around it. A label there names what it did before the path:
+with no orders, `orders.items@$i{"k": $i.name}` gives the name of the variable `i` around it, or of
+the bindings. The analysis looked at them in the scope of the tuples alone, and `reads` left out
+what they read outside and what they assign there. They are now analysed for both frames at once:
+
+- **A read reaches both.** What the path bound is taken as maybe bound, by the clock that a
+  function's body uses for a variable assigned after its definition, so that a read of `$i` goes
+  on to the scopes outside and to the binding. A function defined there keeps that.
+- **An assignment is made in both**: in the scope of the tuples and, as maybe assigned, in the one
+  around it, as far out as the paths around may have ended too.
+- **Only where the path may end.** A path whose first step makes the tuples has them, or nothing
+  to group. The value of a pair whose key is a field of the item, the item, or `$string` of one
+  (`{sku: $i.name}`) is not evaluated for no item. What runs in a step after the label runs for a
+  tuple, or not at all.
+- **A label on what never gives tuples** (`$@$x[...]`) binds nothing: its predicates run in the
+  frame around it, and are analysed there.
+
+Analysing these parts twice, once in each scope, finds the same omissions, but a label is then a
+variable the analysis does not see, which makes it give up: a group as common as
+`Account.Order@$o.Product{Name: $o.OrderID}` would read the whole input. The time doubles with each
+group inside another, too: 18 of them took 172 ms, where one analysis takes 0.13.
+
+`reads` may so list the name of a label among the bindings. An application that reads its variables
+by those names ignores one it does not have. One that refuses an expression for the names it does
+not know refuses such an expression too, as the guides say. `uses`, which may be given the reads
+alone, lists it too, `unknown` if no variable of that name is declared; `LanguageService::rename`,
+given the expression, counts it only if one is.
+
+A read looked at every function being defined around it once for each scope around it. The two are
+now followed outwards together, and a definition keeps no copy of the list: 20,000 reads under 240
+functions, one inside another, take 19 ms on an Apple M1 where they took 1,450.
+
+The initial value of `$reduce` was not read when its function does not use its accumulator, though
+whether there is one decides if the function is called for the first item. It is now needed, with
+none of its fields.
+
+The property's generator writes eight of these forms, each of which finds an omission in the
+analysis before within 1,000 cases.

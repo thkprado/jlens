@@ -601,6 +601,9 @@ expressions.
   the bindings hold host functions, as [JSON text](#json-text) says, and by `reads()` otherwise.
 - **`everyBinding()`** says the expression may read any binding whole, as `$eval` can: keep them
   all. `toJson()` gives the JSON form, which the other packages and the CLI share.
+- **The name of a label counts as a binding** where the path that binds it may end before it
+  does: with no orders, the group of `orders.items@$o{$o.id: $count($)}` runs once, for no item,
+  with the variable `o` of the bindings. An application that has none can ignore the name.
 
 `Document.fromJson(text, read)` parses JSON text cut by a `Read`. It skips the fields the `Read`
 leaves out, and the document serves each expression that went into the union as the whole one
@@ -625,7 +628,8 @@ of the others, as `Reads.union` unites whole answers:
 
 An application that lets its users write expressions may allow only some built-in functions.
 `builtins()` gives those an expression names, without the `$`, sorted, and the bindings of its
-reads the variables it names that it does not bind itself: an expression that names others can be
+reads the variables it may read: those it does not bind itself and, in a group or a filter,
+[the name of a label](#the-fields-an-expression-reads). An expression that names others can be
 refused before it runs.
 
 ```java

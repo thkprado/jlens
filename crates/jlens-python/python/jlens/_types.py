@@ -78,7 +78,8 @@ the scalar). An empty `dict` needs the value but none of its fields, as `$count`
 
 class _ReadsBindings(TypedDict):
     bindings: Dict[str, Read]
-    """The bindings the expression reads, by name (without the `$`)."""
+    """The bindings the expression reads, by name (without the `$`). The name of a label (`@$o`)
+    may be among them, where the path that binds it may end before."""
 
 
 class Reads(_ReadsBindings, total=False):

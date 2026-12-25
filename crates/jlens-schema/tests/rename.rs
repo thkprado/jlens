@@ -420,6 +420,34 @@ fn a_step_written_as_a_string_is_renamed() {
     );
 }
 
+/// The group of a path that ends before the step that binds `@$i` runs once, where `$i` is what
+/// it was before: a variable of the expression, or one of the application's, which counts if
+/// the service declares it (0.40 #74).
+#[test]
+fn a_label_is_a_variable_of_the_application_if_declared() {
+    let table = [("orders[].items[].name", "orders[].items[].title")];
+    let grouped = "orders.items@$i{'k': $i.name}";
+    let by_index = "orders.items@$i#$n[$n < 9]{'k': $i.name}";
+    for text in [grouped, by_index] {
+        assert_eq!(renamed(text, &table), text.replace("$i.name", "$i.title"));
+    }
+    let mixed = [(
+        "name".to_owned(),
+        "orders[].items[].name".to_owned(),
+        UnsureReason::Mixed,
+    )];
+    let declared = LanguageService::new(None).with_variable("i", None);
+    let kept = |text: &str| (text.to_owned(), mixed.to_vec());
+    assert_eq!(rename_with(&declared, grouped, &table), kept(grouped));
+    let assigned = "($i := cfg; orders.items@$i{'k': $i.name})";
+    assert_eq!(rename(assigned, &table), kept(assigned));
+    // Nothing runs outside where a key is read from the item, or for a tuple alone.
+    for text in ["orders.items@$i{sku: $i.name}", "orders.items@$i.[$i.name]"] {
+        let expected = (text.replace("$i.name", "$i.title"), vec![]);
+        assert_eq!(rename_with(&declared, text, &table), expected);
+    }
+}
+
 #[test]
 fn a_step_over_an_object_the_expression_builds_is_listed() {
     let table = [("a.name", "a.title")];

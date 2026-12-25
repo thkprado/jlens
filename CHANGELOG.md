@@ -163,6 +163,18 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   (`[1, 2]#$i.[$i.c]`); and what the path's items carry when a function gives them, or `~>`
   takes them, before any path does (`(items.a)[%.p = 1] ~> $string`), which now reads
   everything.
+- `reads` left out what a path reads and assigns outside it when it ends before the step that
+  binds `@$i`, `#$i` or the parent of a `%` (0.40 #74), with the same wrong results. Its group, and
+  the filters and the group of a block around it, then run once, for no item, where `$i` is the
+  variable around the path or the binding: with no orders, `orders.items@$i{"k": $i.name}` gave
+  `{}` for a binding `i` with a name. `reads`, and `uses` with it, may so list the name of a label
+  as a binding (*Migration from 0.39*, below). It left out the initial value of `$reduce` too, when the
+  function does not use what it accumulates, though it decides whether the function is called for
+  the first item. `LanguageService::rename` counts a variable with a label's name only if the
+  service declares it.
+- `reads`, which compiling runs in the C API and in Java, took time that grew with the square of
+  how deep functions nest (0.40 #74): 20,000 reads of a variable under 240 functions, 100 KB of
+  text, took 1.4 seconds on an Apple M1, and take 19 ms.
 - Work the limits did not count (0.40 #29). Comparing, ordering, hashing and writing long
   strings counted no step: `s1 = s2`, `s1 < s2`, `in`, `^()` and `$string` over strings of
   megabytes, `$replace` over 200 MB and a regular expression called with an offset passed under
@@ -735,6 +747,7 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
 | WebAssembly, a function or a symbol in place of overrides, of an option of `LanguageService` or of an audit's `level` or `limits`, or inside one | as if not given | a `TypeError` |
 | A declared function, a `Reads`, a `jlens.json` or a file of `jlens test` cases written as an array of its fields | taken | refused |
 | Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
+| The bindings of `reads()` and of `uses`, for an expression such as `orders.items@$o{$o.id: $count($)}` | without the label `o` | with `o`, which is a variable of the application's when there are no orders: an application that has none of that name ignores it |
 | Java, a host function or a Java input read with less than 256 KiB of the thread's stack left (a thread of 128 KiB; past about 160 to 200 levels of recursion on a thread of 1 MiB) | called on a stack segment, which could end the JVM | `U1001` for the function, `U1004` for the input: use a thread with a larger stack |
 
 The web editor example opens a shared address made before 0.40 with its overrides' keys

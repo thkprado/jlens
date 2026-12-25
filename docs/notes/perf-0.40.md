@@ -2508,3 +2508,41 @@ a function that the module holds, so that a count that sees nothing fails. The `
 gzipped.
 
 Logs and scripts of the M1: `~/workspaces/logs/040-73`.
+
+## #74: the analysis of what an expression reads
+
+The analysis runs once for each expression: at `compile` in the C API and in Java, at the first
+`evaluateJson` or `evaluate_json` in WebAssembly and Python. A program that links the core before
+(`0a241209`) and after times `Expression::reads` in turns, the shortest of the rounds; microseconds on
+the M1:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| The suite's 1,978 expressions | 1,500.7 | 1,507.6 | +0.5% |
+| 178 of them with `@`, `#` or `%` | 209.9 | 210.5 | +0.3% |
+| `Account.Order@$o.Product{...}` | 4.3 | 4.4 | +1.9% |
+| 20 groups, one inside another, that read each other's labels | 86.4 | 97.8 | +13.2% |
+| 160 of them | 1,502.5 | 1,752.7 | +16.6% |
+| 160 of them whose keys are fields of the item | 1,908.2 | 1,896.4 | −0.6% |
+| 80 functions in groups | 1,750.2 | 1,212.7 | −30.7% |
+
+Three more runs read the suite at −0.1 to +0.3%.
+
+**The square of the depth.** For each scope around it, a read looked at every function being defined
+around it, and a definition copied that list. The first form of the fix put the groups in the same list, and
+160 of them took 4.5 times as long. The scopes and the list are now followed outwards together. Under 240
+levels, on the M1, in milliseconds:
+
+| | Text | Before | After |
+|---|---:|---:|---:|
+| 20,000 reads of a variable under functions | 101 KB | 1,449.5 | 19.5 |
+| 20,000 functions under functions | 297 KB | 10.9 | 3.4 |
+| 20,000 reads under groups | 101 KB | 52.5 | 58.1 |
+| 20,000 functions under groups | 296 KB | 4.1 | 4.1 |
+
+**The wrong answers.** The same program evaluates random expressions whole and cut by their reads. Of
+919,000 of them, 385,000 around paths of tuples, 1,168 differed before and none does. The review's draft, which
+analyses twice, left four wrong in 1.2 million around paths of tuples, gets two forms written by hand wrong (a
+filter on a path's first step, a function in nested groups) and reads the whole input 3 to 5% more often.
+
+Scripts of the M1: `~/workspaces/r74`; the program is in the notes' `probes/reads-dos-tres-lados`.

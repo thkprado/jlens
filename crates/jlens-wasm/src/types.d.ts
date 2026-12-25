@@ -258,7 +258,10 @@ export type Read = true | { [field: string]: Read };
 export interface Reads {
   /** Absent when the expression does not read its input. */
   input?: Read;
-  /** The bindings the expression reads, by name (without the `$`). */
+  /**
+   * The bindings the expression reads, by name (without the `$`). The name of a label (`@$o`)
+   * may be among them, where the path that binds it may end before.
+   */
   bindings: Record<string, Read>;
   /** Set when the expression may read any binding whole, as `$eval` can: keep all bindings. */
   everyBinding?: true;

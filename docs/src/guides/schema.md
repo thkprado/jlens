@@ -749,7 +749,9 @@ path the schema has under it is listed. `$eval` can also read any variable: the 
 `"everyBinding": true`, and every variable declared with a schema, whole, as is a variable it
 reads in part (in the union of the reads of several expressions, or in `Reads` given as JSON). The
 host functions declared to the service are not values, and are left out of `bindings`, unless a
-variable declared of the same name hides them.
+variable declared of the same name hides them. The name of a label is among them where the path
+that binds it may end before it does, as `o` in `orders.items@$o{$o.id: $count($)}`: `unknown`,
+unless the service declares a variable of that name.
 
 The call of a function that is not built in reads the context of its call whole, as a host
 function written in Rust can read it: `$describe(items[0])` at the top of an expression uses the
@@ -991,7 +993,7 @@ be sure of, in `unsure`, where it leaves the text as written for someone to look
 |---|---|
 | `whole` | A value that holds a renamed field is used whole: given to a function that may read the field or its name (`$keys(customer)`, `$sift`, `$string`, a function of the expression's own or a host function the service does not declare), iterated by `*` or `**`, an operand. `path` is the value |
 | `string` | A renamed field named by a string given to `$lookup`, as in `$lookup(customer, 'vip')` |
-| `mixed` | A step that reads a renamed field and another one, which keeps its name: `(x ? a : b).name` with `a.name` renamed alone, or `(x ? a : $sift(b, $f)).name`, where the other is a field of an object the expression builds or a function gives (a group-by, `$spread`, a function of the expression's) |
+| `mixed` | A step that reads a renamed field and another one, which keeps its name: `(x ? a : b).name` with `a.name` renamed alone, or `(x ? a : $sift(b, $f)).name`, where the other is a field of an object the expression builds or a function gives (a group-by, `$spread`, a function of the expression's). So does `$i.name` in the group of `orders.items@$i{'k': $i.name}` where `$i` is a variable too, assigned around the path or declared to the service: with no orders the group runs once, with that variable |
 | `lost` | The analysis gave up on part of the expression, as for `$eval`: a renamed field may be read anywhere |
 
 The result of the expression is not listed: an expression that returns an object holding a

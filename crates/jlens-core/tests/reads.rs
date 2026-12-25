@@ -554,6 +554,149 @@ fn reads_follow_the_frames_of_a_path_of_tuples() {
     check_whole_and_cut(&cases);
 }
 
+/// A path that ends before the step that binds `@$i`, `#$i` or a `%` label gives no tuples: its
+/// group, and the predicates and the group of a block around it, then run once in the frame
+/// around it, where the name is what it was before (0.40 #74). Each gives jsonata-js 2.3.3's
+/// result on its input and bindings whole, and cut by its reads.
+#[test]
+fn reads_follow_a_path_that_ends_before_its_labels() {
+    let a_b = r#"{"a": {"s": 1}, "b": {"s": 2}}"#;
+    let y = r#"{"y": {"s": 1}}"#;
+    let cases = [
+        // The review of `ba442a4`: a variable, a binding, an assignment in a group and in the
+        // predicate of a block, and a label on what is no path.
+        (
+            r#"($i := cfg; orders.items#$i{"k": $i.name})"#,
+            r#"{"cfg": {"name": "N"}, "orders": []}"#,
+            "{}",
+            r#"{"k": "N"}"#,
+        ),
+        (
+            r#"orders.items@$i{"k": $i.name}"#,
+            r#"{"orders": []}"#,
+            r#"{"i": {"name": "B"}}"#,
+            r#"{"k": "B"}"#,
+        ),
+        (
+            r#"($y := a; missing.a#$x{"k": $exists($y := $$.b)}; $y.s)"#,
+            a_b,
+            "{}",
+            "2",
+        ),
+        (
+            r#"root.($y := a; (missing.a@$y.b)[$exists(%.k)]{"k": $y.s})"#,
+            r#"{"root": {"a": {"s": 1}}}"#,
+            "{}",
+            r#"{"k": 1}"#,
+        ),
+        (
+            r#"root.($y := a; (missing.a@$x.b)[$exists(%.k) or $exists($y := $$.b)]{"k": 1}; $y.s)"#,
+            r#"{"root": {"a": {"s": 1}}, "b": {"s": 2}}"#,
+            "{}",
+            "2",
+        ),
+        ("($k := b; $@$x[$exists($k := a)]; $k.s)", a_b, "{}", "1"),
+        // The key of a group, a function called in it and one called from it.
+        (
+            "($i := a; missing.b@$i{$string($i.s): 1})",
+            a_b,
+            "{}",
+            r#"{"1": 1}"#,
+        ),
+        (
+            r#"($i := a; missing.b@$i{"k": (function() { $i.s })()})"#,
+            a_b,
+            "{}",
+            r#"{"k": 1}"#,
+        ),
+        (
+            r#"($i := a; ($f := function() { $i.s }; missing.b@$i{"k": $f()}))"#,
+            a_b,
+            "{}",
+            r#"{"k": 1}"#,
+        ),
+        // Groups in groups: what the inner one reads and assigns is of the frame around both.
+        (
+            r#"($i := a; missing.b@$i{"k": missing.b@$j{"k": $i.s}})"#,
+            a_b,
+            "{}",
+            r#"{"k": {"k": 1}}"#,
+        ),
+        (
+            r#"($y := a; missing.b@$i{"k": missing.b@$j{"k": $exists($y := $$.b)}}; $y.s)"#,
+            a_b,
+            "{}",
+            "2",
+        ),
+        // An assignment that the next item reads.
+        (
+            r#"($y := {"s": 0}; [1, 2].[$y.s, missing.b#$i{"k": $exists($y := $$.a)}])"#,
+            a_b,
+            "{}",
+            r#"[[0, {"k": true}], [1, {"k": true}]]"#,
+        ),
+        // The predicate of a block whose tuples the path that starts with it takes, and in a
+        // step of a path that binds the name itself.
+        (
+            r#"($y := a; (missing.b@$y.c)[$exists(%.k) or $assert($y.s = 1, "no")].d; "ok")"#,
+            a_b,
+            "{}",
+            r#""ok""#,
+        ),
+        (
+            r#"((missing.b@$y.c)[$exists(%.k) or $assert($y.s = 1, "no")].d; "ok")"#,
+            "{}",
+            y,
+            r#""ok""#,
+        ),
+        (
+            r#"b@$y.((missing.c@$y.d)[$exists(%.k)]{"k": $y.s})"#,
+            a_b,
+            "{}",
+            r#"{"k": 2}"#,
+        ),
+        // The first step binds the name: there are tuples, or nothing to group.
+        (r#"($i := b; a@$i{"k": $i.s})"#, a_b, "{}", r#"{"k": 1}"#),
+        (r#"($i := b; missing@$i{"k": $i.s})"#, a_b, "{}", "{}"),
+    ];
+    check_whole_and_cut(&cases);
+}
+
+/// Whether the initial value of `$reduce` is there tells which items its function is called
+/// for, though the function does not use its accumulator (0.40 #74): cut by its reads, each
+/// expression fails where jsonata-js 2.3.3 does, and only there.
+#[test]
+fn the_initial_value_of_reduce_is_read() {
+    let check = r#"function($v, $w) { $assert($w.q > 0, "bad quantity") }"#;
+    let cases = [
+        (format!(r#"($reduce(a, {check}, $start); "ok")"#), true),
+        (format!(r#"(a ~> $reduce({check}, $start); "ok")"#), true),
+        (format!(r#"($reduce(a, {check}, b.c); "ok")"#), true),
+        // Nothing starts it: one item is the result, and the function is not called.
+        (format!(r#"($reduce(a, {check}, $other); "ok")"#), false),
+        (format!(r#"($reduce(a, {check}); "ok")"#), false),
+    ];
+    let input = serde_json::json!({"a": [{"q": -1}], "b": {"c": 0}});
+    let mut values = Map::new();
+    values.insert("start".to_owned(), Value::Bool(true));
+    for (source, fails) in cases {
+        let expr = Expression::compile(&source).unwrap();
+        let reads = expr.reads();
+        let cut = Document::parse_cut(&input.to_string(), reads.input().unwrap()).unwrap();
+        let whole = bindings(&values, None);
+        let read = bindings(&values, Some(&reads));
+        for result in [
+            expr.evaluate_with(Some(&input), &whole, &Options::default()),
+            expr.evaluate_document(&cut, &read, &Options::default()),
+        ] {
+            match result {
+                Ok(value) => assert!(!fails && value == Some("ok".into()), "{source}"),
+                Err(e) => assert!(fails && e.code() == "D3141", "{source}: {e}"),
+            }
+        }
+    }
+}
+
 /// `T1007` names a binding, which the reads keep (it gave `T1008` once bindings were cut).
 #[test]
 fn a_partial_application_of_no_function_names_its_binding_when_cut() {

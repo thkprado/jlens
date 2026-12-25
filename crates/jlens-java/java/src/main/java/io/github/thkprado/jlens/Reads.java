@@ -10,7 +10,8 @@ import java.util.TreeMap;
  * Expression#reads()} (ADR 0016): an input cut down to {@link #input()} gives the same result.
  *
  * @param input what the expression reads of its input, {@code null} when it does not read it
- * @param bindings what it reads of each binding, by name (without the {@code $})
+ * @param bindings what it reads of each binding, by name (without the {@code $}); the name of
+ *     a label ({@code @$o}) may be among them, where the path that binds it may end before
  * @param everyBinding whether it may read any binding whole, as {@code $eval} can
  */
 public record Reads(Read input, Map<String, Read> bindings, boolean everyBinding) {

@@ -246,6 +246,51 @@ fn valid() -> impl Strategy<Value = String> {
                     "($f := function(){{ (items@$x.({p}))[%.%.o] }}; [$f(), $f()#$k.[$x.{f}, {v}]])"
                 )
             }),
+            // A path that may end before the step that binds `$x` or `$y`: its group, and the
+            // predicates of a block around it, then run once in the frame around it, where the
+            // name is the binding or the block's variable, and what they assign is read after
+            // (0.40 #74).
+            (start(), label(), field())
+                .prop_map(|(s, b, f)| format!("{s}.a{b}$x{{'k': $x.{f}, $string($x.{f}): 1}}")),
+            (inner.clone(), start(), label(), field()).prop_map(|(d, s, b, f)| {
+                format!("($y := {d}; {s}.a{b}$y{{'k': (function(){{ $y.{f} }})()}})")
+            }),
+            (
+                inner.clone(),
+                start(),
+                label(),
+                inner.clone(),
+                field()
+            )
+                .prop_map(|(d, s, b, r, f)| {
+                    format!("($y := {d}; {s}.a{b}$x{{'k': $exists($y := {r})}}; $y.{f})")
+                }),
+            (inner.clone(), start(), inner.clone(), field()).prop_map(|(d, s, p, f)| {
+                format!("$.($y := {d}; ({s}.a@$y.b)[$exists(%.{f}) or {p}]{{'k': $y.{f}}})")
+            }),
+            (inner.clone(), start(), field(), inner.clone()).prop_map(|(d, s, f, r)| {
+                format!(
+                    "$.($y := {d}; ({s}.a@$x.b)[$exists(%.q) or $exists($y := {r})]{{'k': 1}}; $y.{f})"
+                )
+            }),
+            (inner.clone(), start(), field()).prop_map(|(d, s, f)| {
+                format!("($y := {d}; ({s}.a@$y.b)[$exists(%.q) or $assert($exists($y.{f}))].c)")
+            }),
+            (inner.clone(), label(), inner.clone(), field()).prop_map(|(d, b, r, f)| {
+                format!("($y := {d}; ${b}$x[$exists($y := {r})]; $y.{f})")
+            }),
+            // An initial value of `$reduce` that its function does not use: of one item, it
+            // tells whether the function is called (0.40 #74).
+            (
+                prop::sample::select(&["o", "s", "items"][..]),
+                field(),
+                prop_oneof![Just("$x".to_owned()), inner.clone()]
+            )
+                .prop_map(|(l, f, i)| {
+                    format!(
+                        "($reduce({l}, function($v, $w){{ $assert($exists($w.{f})) }}, {i}); 1)"
+                    )
+                }),
             // `@` and `#` after a step that gives tuples, under `%` (0.40 #25).
             inner.clone().prop_map(|s| format!("(items.a)@$v.%.{s}")),
             inner.clone().prop_map(|s| format!("(o.p)#$x.%.[$x, {s}]")),
@@ -258,6 +303,11 @@ fn valid() -> impl Strategy<Value = String> {
 fn field() -> impl Strategy<Value = String> {
     prop::sample::select(&["a", "b", "p", "q", "r", "s", "price", "p.r", "o.p", "a.b"][..])
         .prop_map(str::to_owned)
+}
+
+/// The start of a path, which gives nothing half of the time.
+fn start() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(&["nope", "o.nope", "items", "$"][..])
 }
 
 /// What binds a variable to the items of a step, or to their positions.

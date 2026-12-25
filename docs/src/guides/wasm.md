@@ -404,6 +404,9 @@ unionReads([expr.reads({ rate }), new Expression("customer.name").reads()]);
 - **A binding named after a built-in function** shadows it during the evaluation, but the
   analysis takes the name as the built-in's: such an application cannot cut its input by it.
   `evaluateJson` checks this itself, and then parses the input whole.
+- **The name of a label counts as a binding** where the path that binds it may end before it
+  does: with no orders, the group of `orders.items@$o{$o.id: $count($)}` runs once, for no item,
+  with the variable `o` of the bindings. An application that has none can ignore the name.
 
 `Document.fromJson(text, read)` parses JSON text cut by a `Read`, the `input` of `reads()` or
 of `unionReads()`. It skips the fields the `Read` leaves out, which on a wide document is several
@@ -434,7 +437,8 @@ unionRead([big.reads().input, gold.reads().bindings.order]);
 
 An application that lets its users write expressions may allow only some built-in functions.
 `builtins()` gives those an expression names, without the `$`, sorted, and the bindings of its
-reads the variables it names that it does not bind itself: an expression that names others can be
+reads the variables it may read: those it does not bind itself and, in a group or a filter,
+[the name of a label](#the-fields-an-expression-reads). An expression that names others can be
 refused before it runs.
 
 ```js
