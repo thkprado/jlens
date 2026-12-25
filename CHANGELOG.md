@@ -298,6 +298,15 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   (`$ ~> |order|{"lines": $lines}|`) takes the same steps audited: the audit counted a step
   more for each 1,024 items, for each match, where it had read the list to record it. No value
   of the input is walked now, but for those of a `Document`.
+- Loading a schema whose branches list many fields takes memory and time in proportion to its size
+  (0.40 #72). Each branch of an `anyOf` or a `oneOf` gave a shape of its own to every field that
+  another lists, even where it says nothing of it, past the load's budget: 400 open objects of ten
+  fields each, 128 KB of schema, held 1.1 GB and loaded in 1.6 s, in the language server under
+  `--untrusted` too. A field keeps one alternative of which nothing is known, so that schema holds
+  15 MB, loads in 24 ms and is read whole. The budget counts as well the time of testing the names
+  of fields against the patterns of `patternProperties`, each of which is compiled once, and a load
+  stops copying where its budget ends: 800 required fields over 800 patterns, in 29 KB, take 52 ms
+  where they took 1.9 s.
 - `$eval` parses its text within the evaluation's limits (0.40 #71). The timeout, the cancellation
   token and the step limit were asked before the parse and after it, and the tree of a text takes
   up to 240 times its bytes: 20 MB stopped 3.4 s into a timeout of one second, or into 25,000
@@ -497,6 +506,12 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
 
 - The path of an override takes at most 64 steps, where it took 1,000: past 64, the schema written
   was one that no load took (0.40 #62).
+- A large JSON Schema with many branches loads in a fraction of the time (0.40 #72): on an Apple M1,
+  that of Azure Pipelines in 328 ms, from 1,621, that of AWS CloudFormation in 131, from 562, and
+  that of AWS SAM in 242, from 1,313; others in the time they took. A schema of hundreds of branches
+  with patterns of their own, which took half a second or more to read whole, may be listed under
+  `simplified` instead, and an object whose patterns are past the budget may have any field, of
+  which nothing is known.
 - In Rust, `jlens_core::FromObject<T>` reads a `T` from an object alone, where a derived
   `Deserialize` also takes an array of the fields in their order (0.40 #62).
 - A schema refuses a value it keeps (one of `enum` or `examples`, `const`, or a keyword of the

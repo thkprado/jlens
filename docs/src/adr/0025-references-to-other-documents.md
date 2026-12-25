@@ -54,6 +54,9 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
    Since 0.39 #48 a value weighs the text a shape keeps of it as well (its `description`, its
    `enum`, an extension's value), 256 bytes as one value, in the documents' size and in each
    copy: a schema of few values with long texts, copied often, took gigabytes.
+   Since 0.40 #72 the names of fields tested against the patterns of `patternProperties` count too,
+   by the steps each match takes, 128 to a value: a schema of 29 KB with 800 patterns copied little
+   and took 1.9 s.
 
 ## Consequences
 

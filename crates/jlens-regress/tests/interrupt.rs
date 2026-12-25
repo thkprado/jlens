@@ -341,6 +341,41 @@ fn one_character_loops_ask_the_interrupt_as_they_walk() {
     assert!(first * 4 < whole, "{first:?} of {whole:?}");
 }
 
+/// A search tells the steps it took, those that no question came after included: the same each
+/// time, and in proportion to its work.
+#[test]
+fn a_search_tells_its_steps() {
+    let re = Regex::new(r"^(a+)+$").unwrap();
+    let steps = |n: usize| {
+        let calls = Cell::new(0);
+        let (found, steps) = re.find_from_counted(&catastrophic_text(n), 0, || {
+            calls.set(calls.get() + 1);
+            false
+        });
+        assert!(found.unwrap().is_none(), "{n}");
+        assert_eq!(steps / u64::from(INTERRUPT_INTERVAL), calls.get(), "{n}");
+        steps
+    };
+    // Each character doubles the ways to divide the text, before the first question and after.
+    for n in 4..16 {
+        let ratio = steps(n + 1) as f64 / steps(n) as f64;
+        assert!((1.7..2.3).contains(&ratio), "{n}: {ratio}");
+    }
+    assert!(steps(6) < u64::from(INTERRUPT_INTERVAL) && steps(12) > u64::from(INTERRUPT_INTERVAL));
+    // A search that ends at its first character takes almost none, and one that the interrupt
+    // stops those of its questions.
+    let (found, few) = re.find_from_counted("!", 0, || true);
+    assert!(found.unwrap().is_none());
+    assert!(few < 8, "{few}");
+    let mut left = 3;
+    let (found, steps) = re.find_from_counted(&catastrophic_text(64), 0, || {
+        left -= 1;
+        left == 0
+    });
+    assert_eq!(found.unwrap_err(), Interrupted);
+    assert_eq!(steps, 3 * u64::from(INTERRUPT_INTERVAL));
+}
+
 #[test]
 fn short_matches_never_call_the_interrupt() {
     let (result, calls) = run(r"(\d+)-(\d+)", "tel 555-0100", 1);

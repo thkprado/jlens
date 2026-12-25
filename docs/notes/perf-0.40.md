@@ -2310,3 +2310,113 @@ instructions in −0.3 to +2.8% of cycles (`recursion` the most). With functions
 +0.3% in −0.6 to +0.8%: it is where the code was placed, not what it does.
 
 **Size.** 777 KiB gzipped, of the 800 of the budget; 773 before.
+
+## #72: a schema whose branches list many fields
+
+**What a load took** (on the Ryzen, one load by a program that counts what it allocates: its time, and
+the most it held). An object has ten fields of its own, strings, unless the row says otherwise, and the
+objects are branches of one `anyOf`:
+
+| The schema | KB | Before | After |
+|---|---:|---:|---:|
+| 400 objects, any other field | 128 | 1,571 ms, 1,097 MB | 24 ms, 15 MB, read whole now |
+| 400 objects, the other fields strings | 133 | 1,594, 1,097 | 73, 17 |
+| 400 objects, the other fields described | 135 | 1,690, 1,097 | 77, 17 |
+| 400 objects with a pattern that matches every name | 140 | 1,570, 1,097 | 178, 16 |
+| 800 closed objects | 236 | 1,632, 31 | 33, 30 |
+| 400 closed objects with one pattern, the same | 141 | 620, 16 | 15, 16 |
+| 800 closed objects with a pattern each | 285 | 2,608, 32 | 235, 32, simplified now |
+| 160 objects of one field, with a pattern each that runs out of steps | 26 | 1,116, 23 | 85, 1, simplified now |
+| 800 open objects beside one of 800 fields | 35 | 534, 436 | 4, 3, read whole now |
+| 1,600 open objects beside one of 1,600 patterns | 111 | 1,959, 3 | 113, 3 |
+| 800 required fields over 800 patterns | 29 | 1,944, 1 | 52, 2 |
+| 3,200 arrays beside a tuple of 3,200 positions | 97 | 3,408, 11 | 89, 7 |
+| 3,200 `items` of `allOf` beside such a tuple | 144 | 1,738, 5 | 105, 5 |
+| 3,200 objects of strings in `allOf` beside one of 3,200 patterns | 271 | 1,975, 3 | 127, 3 |
+| 1,600 conditions on the items of a tuple | 93 | 757, 11 | 80, 11 |
+| 1,600 conditions (`dependentSchemas`) with a pattern each | 156 | 757, 6 | 132, 6 |
+
+At twice the size, such a load took three to six times as long before, and takes twice as long now, up
+to documents of 4 MB.
+
+**What the budget counts.** On the Ryzen, copying a value takes 550 to 1,165 ns, testing a name against a
+pattern 73 to 85 (260 to 270 for one that is a class repeated), 1,024 steps of a match 6.2 to 7.9 µs,
+and compiling a pattern 2.4 µs for 4 characters and 6.4 for 24. So a value counts as 128 steps, a test as
+16 and the steps of its match, a pattern as 256 and 32 for each byte. The steps of a match come from the
+matcher (`Regex::find_from_counted`), as most end before the first question of an interrupt; the
+evaluator's searches do not go through it.
+
+**What a union takes longer over.** It tests each pattern once on every name that the branches list,
+where the load before stopped at the pattern that settles a name. On the Ryzen, 40 fields beside a branch
+of 40 patterns that run out of steps take 41 ms (1.5 before), and 800 beside 800 patterns whose first two
+match every name 52 (3.9 before). The budget ends it, at some 80 ms for a small schema, which is then
+listed under `simplified`. The fields that one object requires still stop at that pattern. Of the 29 real
+schemas below, three test names at all in a load: OpenAPI 3.0, 121 tests (131 before), and those of AWS
+CloudFormation and SAM, none (92 and 406 before).
+
+**On the M1**, the median of nine rounds alternated, each on a copy of its program (three for those of
+10 ms and more):
+
+| Schema | Before | After | Time |
+|---|---:|---:|---:|
+| 400 open objects, 142 KB | 565 ms, 1,046 MB | 6.6 ms, 15 MB | −98.8% |
+| 400 objects, the other fields strings, 147 KB | 564 ms, 1,046 MB | 30.9 ms, 16 MB | −94.5% |
+| 400 closed objects, 130 KB | 119 ms | 5.0 ms | −95.8% |
+| 400 closed objects with one pattern, 156 KB | 203 ms | 5.5 ms | −97.3% |
+| 400 closed objects with a pattern each, 157 KB | 204 ms | 40.8 ms | −80.0% |
+| 400 required fields over 400 patterns, 15 KB | 153 ms | 5.1 ms | −96.7% |
+| 1,600 arrays beside a tuple of 1,600, 106 KB | 268 ms | 29.1 ms | −89.2% |
+| Azure Pipelines, 1.6 MB | 1,621 ms | 328 ms | −79.8% |
+| AWS SAM, 18 MB | 1,313 ms, 155 MB | 242 ms, 161 MB | −81.6% |
+| AWS CloudFormation, 7.4 MB | 562 ms | 131 ms | −76.6% |
+| the session events of GitHub Copilot's SDK, 1.3 MB | 22.6 ms | 12.6 ms | −44.2% |
+| Renovate, 2.4 MB | 398 ms | 393 ms | −1.2% |
+| Vega-Lite, 1.8 MB | 34.1 ms | 33.5 ms | −2.0% |
+| four open objects of eight fields | 69.5 µs | 50.7 µs | −27.1% |
+| four with a pattern | 53.3 µs | 42.4 µs | −20.4% |
+| four closed | 44.8 µs | 38.3 µs | −14.6% |
+| one required field over a pattern | 2.1 µs | 2.2 µs | +1.3% |
+
+Eighteen more, of 0.6 KB to 1.1 MB (the repository's, two metaschemas, those of `package.json`, GitHub's
+workflows and actions, Compose, Cargo, TypeScript, ESLint, GitLab, OpenAPI 3.0 and Kubernetes among them),
+take from 1.9% less time to 1.0% more; the nine of them counted run −2.5 to +0.8% of instructions.
+
+**The same answers.** A program that links both loads compared them, the whole schema (its `Debug`) and the
+report, over 433,354 random schemas and 29 real ones, those of the table among them: none differs. With a
+budget of a few copies, a schema that the new load does not simplify is the one that the old gives with no
+budget. Past such a budget, over 22 expressions for each schema, it gives 557 warnings that the whole
+schema does not, where the old load gave 623, and 97,698 of the 108,194 that the whole schema gives,
+98,775 before. Reduced, nearly all of the 557 come from schemas whose parts contradict each other (a
+position that is an object, under `items` that are arrays), which the whole load reads as either; the
+others, from a tuple's position left without the `items` or the condition that opens it, as before.
+
+**What real schemas take of the budget**, for #75 (on the Ryzen, 27 of the 29). The copies: 672 at most,
+Vega-Lite's, and 0.1 for each value of the documents at most, OpenAPI 3.0's. What `$ref`s read again, for
+each value of the documents: 298 in Vega-Lite's, which is past the budget, so that 109 definitions are kept
+and it loads in 63 ms; 6.8 in ESLint's (53 KB, within the least budget); 3.2 in Renovate's, 2.7 in Cargo's,
+1.9 in GitLab's, 1.3 in Azure Pipelines', 1.1 in CloudFormation's; less than 1 in the others but
+Dependabot's (1.6). With another budget:
+
+| Values for each of the documents' | Renovate | Azure Pipelines | Vega-Lite | CloudFormation | SAM |
+|---|---:|---:|---:|---:|---:|
+| 16, as now | 745 ms, 265 MB | 748, 55 | 63, 11 | 278, 118 | 524, 162 |
+| 16, up to 500,000 | 508 ms, 180 MB | 773, 55 | 67, 11 | 280, 118 | 531, 162 |
+| 4 | 269 ms, 93 MB | 221, 20 | 37, 8 | 278, 118 | 523, 162 |
+| 1 | 76 ms, 22 MB | 26, 8 | 27, 7 | 132, 43 | 523, 162 |
+
+None is simplified in any. The language service was asked, at up to 1,187 paths of each of eight schemas, for
+completions, a hover and the warnings of four expressions. Up to 500,000 values, all are the same (Renovate's,
+SAM's and CloudFormation's asked, the others have the budget they had). With 4 and with 1, types and
+completions come in another order in places, as those of a kept definition come after the shape's own;
+with 1, Renovate's hovers lose the title of the whole schema; and with 4, `steps.task` of Azure Pipelines'
+is no longer a string but unknown.
+
+**An older test met the edge of the stack.** `shapes_that_repeat_their_parts_within_the_budget` went from
+0.2 to 1.9 s on Windows for one of its six loads, in a debug build, with as much work as before: the
+recursion ended right past the stack's guard, so that each of its last 46,883 calls opened a segment of
+the stack and closed it (18 before). In a release build the same load takes 58 ms, not 33, on a thread
+whose stack is within some 50 KB of one size. Its limit is 8 s now, as that of the new tests. An
+evaluation meets the same edge, before and after this change: one that calls a function 20,000 times at
+the bottom of a recursion takes 3.2 ms on the Ryzen under Windows and 1.4 on the M1, but 700 and 140 at
+one depth of the 700 tried (297 with a stack of 1 MB there, 370 here): 35 µs a segment under Windows,
+7 under macOS. It is among the roadmap's candidates.

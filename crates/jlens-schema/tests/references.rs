@@ -487,13 +487,159 @@ fn shapes_that_repeat_their_parts_within_the_budget() {
             let started = std::time::Instant::now();
             let (schema, report) = SchemaLoader::new().load(&document).unwrap();
             let elapsed = started.elapsed();
-            assert!(elapsed.as_millis() < 2_000, "{levels}: {elapsed:?}");
+            // It takes 0.2 s in a debug build, but 2 on Windows when the recursion ends right
+            // past the stack's guard, where each of its last calls opens a segment of the stack.
+            assert!(elapsed.as_secs() < 8, "{levels}: {elapsed:?}");
             assert!(!report.simplified.is_empty(), "{levels}");
             assert!(!report.is_empty());
             // Written back, it reads again.
             Schema::from_json_schema(&schema.to_json_schema()).unwrap();
         }
     }
+}
+
+/// `n` fields of an object, of strings, each named after `of` and its number.
+fn listed(of: usize, n: usize) -> Value {
+    let field = |i| (format!("f{of}_{i}"), json!({"type": "string"}));
+    Value::Object((0..n).map(field).collect())
+}
+
+/// `anyOf` of `n` objects that list four fields each and say `more` of the others.
+fn objects(n: usize, more: impl Fn(usize) -> Value) -> Value {
+    let branch = |b| {
+        let mut branch = json!({"type": "object", "properties": listed(b, 4)});
+        let more = more(b).as_object().unwrap().clone();
+        branch.as_object_mut().unwrap().extend(more);
+        branch
+    };
+    json!({"anyOf": (0..n).map(branch).collect::<Vec<_>>()})
+}
+
+/// `key` of `first`, then of `n` times `rest`.
+fn beside(key: &str, first: Value, n: usize, rest: Value) -> Value {
+    json!({key: std::iter::once(first).chain(vec![rest; n]).collect::<Vec<_>>()})
+}
+
+/// A tuple of `n` strings, to which more items may be added.
+fn tuple(n: usize) -> Value {
+    json!({"type": "array", "prefixItems": vec![json!({"type": "string"}); n], "maxItems": n + 1})
+}
+
+/// `key` of `n` objects with a pattern of their own beside their other fields.
+fn patterns(key: &str, n: usize) -> Value {
+    let branch = |i| {
+        json!({
+            "type": "object",
+            "patternProperties": {format!("^x{i}-"): {"type": "string"}},
+            "additionalProperties": {"type": "string"}
+        })
+    };
+    json!({key: (0..n).map(branch).collect::<Vec<_>>()})
+}
+
+/// A name, how many things the schema says side by side, whether it is read whole, and the
+/// schema.
+type SideBySide = (&'static str, usize, bool, fn(usize) -> Value);
+
+/// Schemas that say many things side by side, none nested: branches that list fields, positions
+/// or patterns of their own, and the fields an object requires. Each has as many as took over
+/// 10 s in a debug build before 0.40 #72, or was read whole where it is not now, or the reverse.
+const SIDE_BY_SIDE: &[SideBySide] = &[
+    ("closed objects", 1500, true, |n| objects(n, |_| json!({}))),
+    ("open objects", 600, true, |n| {
+        objects(n, |_| json!({"additionalProperties": true}))
+    }),
+    ("open objects beside one", 600, true, |n| {
+        let one = json!({"type": "object", "properties": listed(0, n)});
+        beside("anyOf", one, n, json!({"type": "object"}))
+    }),
+    ("objects of one pattern", 1200, true, |n| {
+        let more = json!({"patternProperties": {"^x-": {}}, "additionalProperties": false});
+        objects(n, |_| more.clone())
+    }),
+    ("fields required of patterns", 600, true, |n| {
+        // Long to compile, quick to match.
+        let pattern = |i| format!("^(x|extension|vendor)_{i}(_[a-z]+)*$");
+        let patterns = (0..n).map(|i| (pattern(i), json!({"type": "string"})));
+        json!({
+            "type": "object",
+            "patternProperties": Value::Object(patterns.collect()),
+            "required": (0..n).map(|i| format!("x_{i}")).collect::<Vec<_>>()
+        })
+    }),
+    ("objects of other strings", 1000, false, |n| {
+        objects(n, |_| json!({"additionalProperties": {"type": "string"}}))
+    }),
+    ("objects of a pattern each", 600, false, |n| {
+        objects(
+            n,
+            |b| json!({"patternProperties": {format!("^x{b}-"): {}}, "additionalProperties": false}),
+        )
+    }),
+    ("patterns", 2000, false, |n| patterns("anyOf", n)),
+    ("patterns of `allOf`", 3600, false, |n| patterns("allOf", n)),
+    ("arrays beside a tuple", 2400, false, |n| {
+        let strings = json!({"type": "array", "items": {"type": "string"}});
+        beside("anyOf", tuple(n), n, strings)
+    }),
+    ("items of `allOf` beside a tuple", 3000, false, |n| {
+        beside("allOf", tuple(n), n, json!({"items": {"minLength": 1}}))
+    }),
+    ("conditions on a tuple", 2800, false, |n| {
+        let condition = |i| (format!("d{i}"), json!({"items": {"properties": {"a": {}}}}));
+        let mut document = tuple(n);
+        document["dependentSchemas"] = Value::Object((0..n).map(condition).collect());
+        document
+    }),
+];
+
+/// The load of a schema takes a time in proportion to its size, whatever its branches list
+/// side by side. Each was asked for every field that another lists, each of its patterns
+/// compiled again for each, and the walks went on past the budget (0.40 #72).
+#[test]
+fn what_branches_list_side_by_side_loads_in_time() {
+    for &(name, n, whole, document) in SIDE_BY_SIDE {
+        let document = document(n);
+        let started = std::time::Instant::now();
+        let (_, report) = SchemaLoader::new().load(&document).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.simplified.is_empty(), whole, "{name}: {report:?}");
+        assert!(elapsed.as_secs() < 8, "{name}: {elapsed:?}");
+    }
+}
+
+/// A name tested against a pattern counts in the budget by the steps it takes, few as they are:
+/// these take hundreds each, and none enough to ask the interrupt of a match.
+#[test]
+fn slow_patterns_count_by_their_steps() {
+    let document = |pattern: fn(usize) -> String| {
+        objects(
+            300,
+            |b| json!({"patternProperties": {pattern(b): {}}, "additionalProperties": false}),
+        )
+    };
+    for (pattern, whole) in [
+        ((|b| format!("^\\w+-{b}$")) as fn(usize) -> String, true),
+        (|b| format!("^(\\w+)+-{b}$"), false),
+    ] {
+        let (_, report) = SchemaLoader::new().load(&document(pattern)).unwrap();
+        assert_eq!(report.simplified.is_empty(), whole, "{}", pattern(0));
+    }
+}
+
+/// A field that an object requires is asked of its patterns until one settles it, as nothing is
+/// known of a field whose name one may match: those after it do not count, however slow.
+#[test]
+fn required_fields_ask_no_pattern_past_the_one_that_settles_them() {
+    let patterns = (0..300).map(|i| (format!("^(a+)+b{i}$"), json!({})));
+    let document = json!({
+        "type": "object",
+        "patternProperties": Value::Object(patterns.collect()),
+        "required": (0..300).map(|i| format!("{}{i}", "a".repeat(40))).collect::<Vec<_>>()
+    });
+    let (schema, report) = SchemaLoader::new().load(&document).unwrap();
+    assert!(report.simplified.is_empty(), "{report:?}");
+    assert_eq!(schema.root.fields.len(), 300);
 }
 
 /// A copy weighs the text it keeps, not one value: a leaf with 200 KiB of `description` and of

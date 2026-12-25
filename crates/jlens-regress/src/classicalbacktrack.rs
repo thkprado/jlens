@@ -1611,6 +1611,11 @@ impl<Input: InputIndexer, I: Interrupt> BacktrackExecutor<'_, Input, I> {
         self.matcher.poll.interrupted
     }
 
+    /// jlens-regress: the steps counted since the interrupt was last asked.
+    pub(crate) fn steps_since_asked(&self) -> u32 {
+        crate::INTERRUPT_INTERVAL - self.matcher.poll.countdown
+    }
+
     fn successful_match(&mut self, start: Input::Position, end: Input::Position) -> Match {
         // We want to simultaneously map our groups to offsets, and clear the groups.
         // A for loop is the easiest way to do this while satisfying the borrow checker.

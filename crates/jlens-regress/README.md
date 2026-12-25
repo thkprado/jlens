@@ -11,6 +11,8 @@ jlens uses it to stop patterns that backtrack catastrophically, such as `/^(a+)+
 evaluation's timeout or when it is cancelled. Without an interrupt, the backtracker compiles to
 the upstream code. The design is in jlens's
 [ADR 0009](https://github.com/thkprado/jlens/blob/main/docs/src/adr/0009-bounded-regex.md).
+`Regex::find_from_counted` searches the same way and also returns the steps the search took, for a
+caller of many short searches, few of which ask the interrupt.
 
 `Regex::with_flags_interruptible(pattern, flags, interrupt)` compiles a pattern the same way: it
 calls `interrupt` every `INTERRUPT_INTERVAL` characters read, nodes visited or ranges merged, and

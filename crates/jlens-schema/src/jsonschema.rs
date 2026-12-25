@@ -24,7 +24,8 @@ use serde_json::{Map, Value as JsonValue, json};
 
 use crate::kept::{keep, keyword_copies, value_copies};
 use crate::shape::{
-    Definitions, Field, JsonType, MAX_LEVELS, OtherFields, Schema, Shape, same_value,
+    Definitions, Field, JsonType, MAX_LEVELS, OtherFields, Pattern, Schema, Shape, UNKNOWN,
+    same_value,
 };
 use crate::uri::{is_file, is_relative_path, percent_decode, relative, resolve, split_fragment};
 
@@ -1020,23 +1021,44 @@ fn shape_weight(shape: &Shape) -> u64 {
     values + bytes / TEXT_PER_VALUE
 }
 
+/// What takes time in a load past the reading of each value is counted in the steps of a match
+/// ([`regress::INTERRUPT_INTERVAL`] of them), by how long it takes: this many for a value of the
+/// budget, which is a copy.
+const STEPS_PER_VALUE: u64 = 128;
+/// The steps of testing a name against a pattern, or of finding what one gives to a name it
+/// matches, besides those of the match.
+const STEPS_PER_TEST: u64 = 16;
+/// The steps of compiling a pattern, besides those of each of its bytes
+/// ([`STEPS_PER_PATTERN_BYTE`]).
+const STEPS_PER_PATTERN: u64 = 256;
+/// The steps of compiling each byte of a pattern.
+const STEPS_PER_PATTERN_BYTE: u64 = 32;
+
 /// The shapes a load may still copy where a shape repeats a part of its own: the positions of
 /// a closed tuple as its items ([`tuple_items`]), the other fields of one schema beside each
 /// pattern of another ([`union_others`]), the items of a branch of `anyOf` at each position
-/// of another ([`positions_of_either`]). Nested, each repeats the copies inside it: a schema of
-/// a few hundred bytes would copy millions. Past the budget, a copy is left out, and the place
-/// it stood for is unknown.
+/// of another ([`positions_of_either`]), its other fields as each field another lists
+/// ([`given_to_fields`]). Nested, each repeats the copies inside it: a schema of a few hundred
+/// bytes would copy millions. Past the budget, a copy is left out, and the place it stood for is
+/// unknown.
+///
+/// The budget bounds the time of a load as well as its memory: the walks that copy at each step
+/// end where a copy is left out, those that tell where to copy (the fields a branch does not
+/// list) ask for room before they begin, and the names tested against patterns count by the
+/// steps they take.
 struct Copies {
-    /// The weight left to copy ([`shapes_within`]).
+    /// The steps left, [`STEPS_PER_VALUE`] for each value that may be copied
+    /// ([`shapes_within`]).
     left: u64,
     /// Whether a copy was left out since the schema being read began.
     cut: bool,
 }
 
 impl Copies {
-    fn new(budget: u64) -> Copies {
+    /// A budget of `values` copied.
+    fn new(values: u64) -> Copies {
         Copies {
-            left: budget,
+            left: values.saturating_mul(STEPS_PER_VALUE),
             cut: false,
         }
     }
@@ -1047,24 +1069,46 @@ impl Copies {
         Copies::new(u64::MAX)
     }
 
-    /// A copy of `shape`, or a shape of which nothing is known past the budget, which then
-    /// leaves out every copy after it: one shape too large to copy is walked once.
-    fn copy(&mut self, shape: &Shape) -> Shape {
-        // Once nothing is left, no shape is weighed again.
-        let within = (self.left > 0)
-            .then(|| shapes_within(shape, self.left))
-            .flatten();
-        match within {
-            Some(count) => {
-                self.left -= count;
-                shape.clone()
-            }
-            None => {
-                self.left = 0;
-                self.cut = true;
-                Shape::default()
-            }
+    /// A copy of `shape`; `None` past the budget, which then leaves out every copy after it.
+    fn copy(&mut self, shape: &Shape) -> Option<Shape> {
+        self.room_for(shape, 1).then(|| shape.clone())
+    }
+
+    /// Whether the budget has room for `count` copies of `shape`, which then count in it. Where
+    /// it has not, the weighing that tells so counts instead: a shape too large to copy even
+    /// once leaves nothing, and is not weighed again.
+    fn room_for(&mut self, shape: &Shape, count: usize) -> bool {
+        if count == 0 {
+            return true;
         }
+        let most = self.left / STEPS_PER_VALUE / count as u64;
+        let weight = (most > 0).then(|| shapes_within(shape, most)).flatten();
+        self.left -= weight.map_or(most, |weight| weight * count as u64) * STEPS_PER_VALUE;
+        self.cut |= weight.is_none();
+        weight.is_some()
+    }
+
+    /// Counts `steps` in the budget, and tells whether it had room for them.
+    fn spend(&mut self, steps: u64) -> bool {
+        let within = steps <= self.left;
+        self.left = self.left.saturating_sub(steps);
+        self.cut |= !within;
+        within
+    }
+
+    /// `pattern`, one of `patternProperties`, compiled; `None` past the budget.
+    fn compile(&mut self, pattern: &str) -> Option<Pattern> {
+        let steps = STEPS_PER_PATTERN + pattern.len() as u64 * STEPS_PER_PATTERN_BYTE;
+        self.spend(steps).then(|| Pattern::new(pattern))
+    }
+
+    /// Whether `pattern` matches `name`, as [`Pattern::matches`] tells it; `None` past the budget.
+    fn test(&mut self, pattern: &Pattern, name: &str) -> Option<Option<bool>> {
+        if !self.spend(STEPS_PER_TEST) {
+            return None;
+        }
+        let (matches, steps) = pattern.matches(name);
+        self.spend(steps).then_some(matches)
     }
 }
 
@@ -2118,10 +2162,7 @@ impl<'d> Importer<'d> {
                 // What a `$ref` or a branch says of the items holds too, and these items hold
                 // at the positions it gives.
                 let mut own = self.import(items, depth.inside())?;
-                for position in &mut shape.prefix_items {
-                    let copy = self.shape_copies.copy(&own);
-                    merge_all(position, copy, &mut self.shape_copies);
-                }
+                items_from(0, &mut shape.prefix_items, &own, &mut self.shape_copies);
                 if let Some(before) = shape.items.take() {
                     merge_all(&mut own, *before, &mut self.shape_copies);
                 }
@@ -2223,11 +2264,18 @@ fn place_required(shape: &mut Shape, names: Vec<String>, copies: &mut Copies) {
         return;
     }
     let open = shape.fields.is_empty() && shape.other_fields.is_none();
+    let other = shape.other_fields.as_deref();
+    // Compiled once for all the names. Past the budget, nothing is known of the fields.
+    let patterns: Option<Vec<Pattern>> = (other.iter().flat_map(|other| &other.patterns))
+        .map(|(pattern, _)| copies.compile(pattern))
+        .collect();
     for name in names {
+        let given = other.zip(patterns.as_ref()).and_then(|(other, patterns)| {
+            let given = other.given(|at| copies.test(&patterns[at], &name).flatten())?;
+            copies.copy(given)
+        });
         let field = Field {
-            shape: (shape.other_field(&name))
-                .map(|s| copies.copy(s))
-                .unwrap_or_default(),
+            shape: given.unwrap_or_default(),
             required: true,
             presence: 1.0,
         };
@@ -2293,8 +2341,11 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut 
         // The fields of a position are fields of the items, and of the position they are at.
         for (index, position) in shape.prefix_items.iter_mut().enumerate() {
             let at = condition.prefix_items.get(index);
-            let under = at.or(condition.items.as_deref()).map(|s| copies.copy(s));
-            add_conditions(position, under.into_iter().collect(), copies);
+            let under = at.or(condition.items.as_deref());
+            let Some(under) = under.and_then(|s| copies.copy(s)) else {
+                break;
+            };
+            add_conditions(position, vec![under], copies);
         }
         match condition.items.take() {
             Some(i) => items.push(*i),
@@ -2423,45 +2474,35 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     if branches.len() == 1 {
         return branches.pop().unwrap_or_default();
     }
-    let count = branches.len();
-    let mut unknown = branches.is_empty();
+    // A branch that gives no type leaves the value open, whatever the others say of its fields
+    // and items: they are not read.
+    let unknown = branches.is_empty()
+        || (branches.iter())
+            .any(|b| b.types.is_empty() && b.references.is_empty() && b.enumeration.is_none());
     // The values listed, where every branch lists them, a branch of `null` alone listing one.
     let mut values: Option<Vec<JsonValue>> = Some(Vec::new());
     let mut listed = false;
     let mut values_inferred = false;
-    // The shape of each field in the branches that have it, and whether all require it.
-    let mut fields: IndexMap<String, (Vec<Shape>, bool)> = IndexMap::new();
     // The items of the branches that are arrays; `None` where one of them does not say.
     let mut items: Option<Vec<Shape>> = Some(Vec::new());
-    let positions = positions_of_either(&mut branches, copies);
-    // A field one branch lists may be one of another's other fields: that branch gives it a
-    // shape too, by a copy. One that lists it, or that is no object, gives none; one that may be
-    // anything leaves the whole value unknown, below.
-    let mut given: IndexMap<String, Vec<Shape>> = IndexMap::new();
-    let names: IndexSet<&String> = branches.iter().flat_map(|b| b.fields.keys()).collect();
-    for branch in &branches {
-        if branch.types.is_empty() && branch.references.is_empty() && branch.enumeration.is_none() {
-            continue;
-        }
-        for name in names
-            .iter()
-            .filter(|n| !branch.fields.contains_key(n.as_str()))
-        {
-            let shape = branch.other_field(name).map(|s| copies.copy(s));
-            given.entry((*name).clone()).or_default().extend(shape);
+    if unknown {
+        // `merge` reads the rest of what they say.
+        for branch in &mut branches {
+            branch.fields.clear();
+            branch.other_fields = None;
+            branch.items = None;
+            branch.prefix_items.clear();
         }
     }
+    let positions = positions_of_either(&mut branches, copies);
+    let fields = fields_of_either(&mut branches, copies);
     let mut out = Shape::default();
     for mut branch in branches {
-        if branch.types.is_empty() {
-            match branch.enumeration.as_deref().map(value_copies) {
-                Some(values) => {
-                    for value in &values {
-                        add_type(&mut branch, value_type(value));
-                    }
-                }
-                None if branch.references.is_empty() => unknown = true,
-                None => {}
+        if branch.types.is_empty()
+            && let Some(values) = branch.enumeration.as_deref().map(value_copies)
+        {
+            for value in &values {
+                add_type(&mut branch, value_type(value));
             }
         }
         match (&mut values, branch.enumeration.take()) {
@@ -2481,16 +2522,10 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
             }
             _ => values = None,
         }
-        // The fields and the items are read as alternatives below, so their shapes are taken:
-        // `merge` reads the rest, and a field left with no shape still tells it that the
-        // object lists the field.
-        for (name, field) in &mut branch.fields {
-            let entry = fields
-                .entry(name.clone())
-                .or_insert_with(|| (Vec::new(), true));
-            entry.0.push(std::mem::take(&mut field.shape));
-            entry.1 &= field.required;
-        }
+        // The fields and the items are read as alternatives, so their shapes are taken: `merge`
+        // reads the rest, and a field left with no shape still tells it that the object lists
+        // the field.
+        branch.prefix_items.clear();
         let branch_items = branch.items.take();
         if branch.types.contains(&JsonType::Array) {
             match (&mut items, branch_items) {
@@ -2500,12 +2535,9 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
         }
         merge(&mut out, branch, copies);
     }
-    // `merge` read the other fields; the fields and items are read as alternatives.
-    for (name, (mut shapes, required)) in fields {
-        let required = required && shapes.len() == count;
-        shapes.extend(given.swap_remove(&name).unwrap_or_default());
+    for (name, (shape, required)) in fields {
         if let Some(field) = out.fields.get_mut(&name) {
-            field.shape = either(shapes, copies);
+            field.shape = shape;
             if field.required && !required {
                 field.presence = 0.0;
             }
@@ -2533,11 +2565,156 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     out
 }
 
+/// The fields that `branches` list, for an object that has the shape of one of them or another:
+/// the shape of each, which is that of one branch or another ([`either`]), and whether every one
+/// requires it. The shapes are taken from the branches, which list the fields still.
+fn fields_of_either(
+    branches: &mut [Shape],
+    copies: &mut Copies,
+) -> IndexMap<String, (Shape, bool)> {
+    let count = branches.len();
+    // The shape of each field in the branches that list it, and whether all of them require it.
+    let mut listed: IndexMap<String, (Vec<Shape>, bool)> = IndexMap::new();
+    for (name, field) in branches.iter_mut().flat_map(|b| &mut b.fields) {
+        let (shapes, required) = (listed.entry(name.clone())).or_insert_with(|| (vec![], true));
+        shapes.push(std::mem::take(&mut field.shape));
+        *required &= field.required;
+    }
+    let names: Vec<&str> = listed.keys().map(String::as_str).collect();
+    let given = given_to_fields(&names, branches, copies);
+    (listed.into_iter().zip(given))
+        .map(|((name, (mut shapes, required)), given)| {
+            let required = required && shapes.len() == count;
+            // Copied for one field at a time: what they take is given back before the next.
+            shapes.extend(given.into_iter().rev().cloned());
+            (name, (either(shapes, copies), required))
+        })
+        .collect()
+}
+
+/// The shapes that `branches` give to each of the fields `names`, all those that any of them
+/// lists: a field one lists may be one of another's other fields ([`Shape::other_field`]). One
+/// that lists it, that is no object or that is closed to it gives none. Those of the last branch
+/// come first, and the budget has room for a copy of each: past it, a branch says nothing of the
+/// fields it does not list.
+///
+/// A shape of which nothing is known says of a field what many of them do, so a field takes the
+/// first alone, that of the last branch that gives it one. Each branch may say nothing of any
+/// field it does not list: they are asked together for as many fields as they list, not each for
+/// every field.
+fn given_to_fields<'b>(
+    names: &[&str],
+    branches: &'b [Shape],
+    copies: &mut Copies,
+) -> Vec<Vec<&'b Shape>> {
+    let mut given: Vec<Vec<&Shape>> = vec![Vec::new(); names.len()];
+    // Whether each field has taken a shape of which nothing is known, and, by their indices, the
+    // fields that had not when a branch last gave them one.
+    let mut unknown = vec![false; names.len()];
+    let mut known: Vec<usize> = (0..names.len()).collect();
+    let mut tested = Tested::new(names);
+    for branch in branches.iter().rev() {
+        if !branch.is_object() || branch.fields.len() == names.len() {
+            continue;
+        }
+        // What its patterns give, and what it gives to the fields that no pattern matches.
+        let (mut matching, rest) = match branch.other_fields.as_deref() {
+            Some(other) => match tested.by(&other.patterns, copies) {
+                Some(matching) => (matching, other.rest.as_deref()),
+                None => (IndexMap::new(), Some(&*UNKNOWN)),
+            },
+            None => (
+                IndexMap::new(),
+                branch.fields.is_empty().then_some(&*UNKNOWN),
+            ),
+        };
+        let unlisted = |at: &usize| !branch.fields.contains_key(names[*at]);
+        matching.retain(|at, _| unlisted(at));
+        let unmatched = |at: &usize| unlisted(at) && !matching.contains_key(at);
+        let count = names.len() - branch.fields.len() - matching.len();
+        let mut shapes: Vec<(usize, &Shape)> = Vec::new();
+        match rest {
+            None => {}
+            Some(rest) if !rest.says_nothing() && copies.room_for(rest, count) => {
+                shapes.extend((0..names.len()).filter(unmatched).map(|at| (at, rest)));
+            }
+            Some(_) => {
+                known.retain(|at| !unknown[*at]);
+                let left = known.iter().copied().filter(unmatched);
+                shapes.extend(left.map(|at| (at, &*UNKNOWN)));
+            }
+        }
+        shapes.extend(matching.into_iter().map(|(at, shape)| {
+            let known = !shape.says_nothing() && copies.room_for(shape, 1);
+            (at, if known { shape } else { &UNKNOWN })
+        }));
+        for (at, shape) in shapes {
+            let nothing = shape.says_nothing();
+            if !(nothing && unknown[at]) {
+                given[at].push(shape);
+                unknown[at] |= nothing;
+            }
+        }
+    }
+    given
+}
+
+/// The names of fields, tested against the patterns of the objects that may have them: a
+/// pattern that many objects have (`^x-`) is tested once.
+struct Tested<'n> {
+    names: &'n [&'n str],
+    /// For each pattern, the names it matches or may match, by their indices, and whether it is
+    /// known to.
+    matching: HashMap<&'n str, Vec<(usize, bool)>>,
+}
+
+impl<'n> Tested<'n> {
+    fn new(names: &'n [&'n str]) -> Self {
+        Tested {
+            names,
+            matching: HashMap::new(),
+        }
+    }
+
+    /// The shapes that `patterns`, those of an object, give to the names they match, by their
+    /// indices ([`Shape::other_field`]); `None` where the tests pass the load's budget.
+    fn by<'s: 'n>(
+        &mut self,
+        patterns: &'s [(String, Shape)],
+        copies: &mut Copies,
+    ) -> Option<IndexMap<usize, &'s Shape>> {
+        let mut found: IndexMap<usize, &Shape> = IndexMap::new();
+        for (pattern, shape) in patterns {
+            if !self.matching.contains_key(pattern.as_str()) {
+                let compiled = copies.compile(pattern)?;
+                let mut matching = Vec::new();
+                for (at, name) in self.names.iter().enumerate() {
+                    let matches = copies.test(&compiled, name)?;
+                    if matches != Some(false) {
+                        matching.push((at, matches.is_some()));
+                    }
+                }
+                self.matching.insert(pattern, matching);
+            }
+            let matching = &self.matching[pattern.as_str()];
+            if !copies.spend(matching.len() as u64 * STEPS_PER_TEST) {
+                return None;
+            }
+            for &(at, told) in matching {
+                let known = told && !found.contains_key(&at);
+                found.insert(at, if known { shape } else { &UNKNOWN });
+            }
+        }
+        Some(found)
+    }
+}
+
 /// The positions of an array that has the shape of one of `branches` or another
 /// ([`Shape::prefix_items`]), of those that may be arrays: each position that every one of them
 /// gives, by its tuple or else by a copy of the shape of all its items, up to the first that
-/// one of them does not give; one whose tuple is closed before a position has no item there,
-/// and gives nothing. The positions given are taken from the branches.
+/// one of them does not give, or that the budget has no copy for: the items say what is known of
+/// those after it. One whose tuple is closed before a position has no item there, and gives
+/// nothing. The positions given are taken from the branches.
 fn positions_of_either(branches: &mut [Shape], copies: &mut Copies) -> Vec<Shape> {
     // A branch that gives no type may be an array too, of which nothing is known.
     let mut arrays: Vec<&mut Shape> = (branches.iter_mut())
@@ -2546,22 +2723,22 @@ fn positions_of_either(branches: &mut [Shape], copies: &mut Copies) -> Vec<Shape
     let length = arrays.iter().map(|a| a.prefix_items.len()).max();
     let mut out = Vec::new();
     for index in 0..length.unwrap_or(0) {
-        // An array that has no item there, as its tuple is closed before it, gives nothing.
-        let reaches = |a: &Shape| a.max_items.is_none_or(|m| (index as u64) < m);
+        // An array whose tuple is closed before a position gives nothing there, nor after it.
+        arrays.retain(|a| a.max_items.is_none_or(|m| (index as u64) < m));
         let given = |a: &Shape| index < a.prefix_items.len() || a.items.is_some();
-        let mut reaching: Vec<&mut Shape> = (arrays.iter_mut())
-            .filter(|a| reaches(a))
-            .map(|a| &mut **a)
-            .collect();
-        if reaching.is_empty() || !reaching.iter().all(|a| given(a)) {
+        if arrays.is_empty() || !arrays.iter().all(|a| given(a)) {
             break;
         }
-        let mut alternatives = Vec::with_capacity(reaching.len());
-        for array in &mut reaching {
-            alternatives.push(match array.prefix_items.get_mut(index) {
-                Some(position) => std::mem::take(position),
-                None => (array.items.as_deref()).map_or_else(Shape::default, |i| copies.copy(i)),
-            });
+        let mut alternatives = Vec::with_capacity(arrays.len());
+        for array in &mut arrays {
+            let position = match array.prefix_items.get_mut(index) {
+                Some(position) => Some(std::mem::take(position)),
+                None => (array.items.as_deref()).and_then(|i| copies.copy(i)),
+            };
+            let Some(position) = position else {
+                return out;
+            };
+            alternatives.push(position);
         }
         out.push(either(alternatives, copies));
     }
@@ -2572,9 +2749,12 @@ fn positions_of_either(branches: &mut [Shape], copies: &mut Copies) -> Vec<Shape
 /// the others that of `rest` (`None`: there are none). An item is at one position or another,
 /// as a value of `anyOf` has one branch or another ([`either`]): where the items are tuples
 /// themselves, a position of theirs is known only where every one of them gives it. The
-/// positions are copied, within the load's budget.
+/// positions are copied, within the load's budget: nothing is known of an item past it.
 fn tuple_items(positions: &[Shape], rest: Option<Shape>, copies: &mut Copies) -> Shape {
-    let mut alternatives: Vec<Shape> = positions.iter().map(|p| copies.copy(p)).collect();
+    let mut alternatives: Vec<Shape> = positions.iter().map_while(|p| copies.copy(p)).collect();
+    if alternatives.len() < positions.len() {
+        alternatives.push(Shape::default());
+    }
     alternatives.extend(rest);
     either(alternatives, copies)
 }
@@ -2597,19 +2777,26 @@ fn merge_positions(
 
 /// Where two shapes of an array both hold, the items of each hold at the positions the other
 /// gives past its own ([`Shape::prefix_items`]): `allOf` of a tuple and of `items` has a first
-/// item of both. Each position takes a copy of the other's items, within the load's budget,
-/// before the positions merge.
+/// item of both. Each position takes the other's items before the positions merge.
 fn items_at_positions(shape: &mut Shape, other: &mut Shape, copies: &mut Copies) {
     let (mine, theirs) = (shape.prefix_items.len(), other.prefix_items.len());
     if let Some(items) = other.items.as_deref() {
-        for position in shape.prefix_items.iter_mut().skip(theirs) {
-            merge_all(position, copies.copy(items), copies);
-        }
+        items_from(theirs, &mut shape.prefix_items, items, copies);
     }
     if let Some(items) = shape.items.as_deref() {
-        for position in other.prefix_items.iter_mut().skip(mine) {
-            merge_all(position, copies.copy(items), copies);
-        }
+        items_from(mine, &mut other.prefix_items, items, copies);
+    }
+}
+
+/// Merges `items`, which hold for every item of an array, into its `positions` from the one at
+/// `first` on, by a copy for each within the load's budget: the positions past it say what they
+/// did alone.
+fn items_from(first: usize, positions: &mut [Shape], items: &Shape, copies: &mut Copies) {
+    for position in positions.iter_mut().skip(first) {
+        let Some(items) = copies.copy(items) else {
+            break;
+        };
+        merge_all(position, items, copies);
     }
 }
 
@@ -2858,24 +3045,33 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
 /// other holds (`holds`), a field has the shape that one gives or the other ([`either`]): one
 /// that says nothing of it leaves it unknown; where both hold, a field has both shapes, and an
 /// object that one closes to other fields is closed. The rest a pattern takes is copied, within
-/// the load's budget.
+/// the load's budget: past it, the object may have any field, of which nothing is known.
 fn union_others(shape: &mut OtherFields, other: OtherFields, holds: Holds, copies: &mut Copies) {
     let join = |a: &mut Shape, b: Shape, copies: &mut Copies| match holds {
         Holds::Both => merge_all(a, b, copies),
         Holds::Either => *a = either(vec![std::mem::take(a), b], copies),
     };
-    let mut patterns = std::mem::take(&mut shape.patterns);
-    for (_, p) in &mut patterns {
-        if let Some(rest) = &other.rest {
-            let rest = copies.copy(rest);
-            join(p, rest, copies);
-        }
+    // Joins the rest of one to each pattern of the other; `false` past the budget.
+    let join_rest =
+        |patterns: &mut [(String, Shape)], rest: Option<&Shape>, copies: &mut Copies| {
+            rest.is_none_or(|rest| {
+                patterns.iter_mut().all(|(_, p)| {
+                    let rest = copies.copy(rest).map(|rest| join(p, rest, copies));
+                    rest.is_some()
+                })
+            })
+        };
+    let (mut patterns, mut theirs) = (std::mem::take(&mut shape.patterns), other.patterns);
+    let within = join_rest(&mut patterns, other.rest.as_deref(), copies)
+        && join_rest(&mut theirs, shape.rest.as_deref(), copies);
+    if !within {
+        // A pattern that every name matches: a schema that closes the object, which holds beside
+        // this one, does not take those names from it.
+        shape.patterns = vec![(String::new(), Shape::default())];
+        shape.rest = Some(Box::default());
+        return;
     }
-    for (pattern, mut p) in other.patterns {
-        if let Some(rest) = &shape.rest {
-            let rest = copies.copy(rest);
-            join(&mut p, rest, copies);
-        }
+    for (pattern, p) in theirs {
         match patterns.iter_mut().find(|(q, _)| *q == pattern) {
             Some((_, q)) => join(q, p, copies),
             None => patterns.push((pattern, p)),
@@ -3109,6 +3305,107 @@ mod tests {
             {"type": "array"}
         ]}));
         assert!(shape.items.is_none());
+    }
+
+    /// A branch of `anyOf`: an object that lists some of four fields and says one thing or
+    /// another of the rest, an array, a string.
+    fn branch() -> impl Strategy<Value = Shape> {
+        let others = prop::sample::select(vec![
+            json!({"type": "object"}),
+            json!({"type": "object", "additionalProperties": false}),
+            json!({"type": "object", "additionalProperties": true}),
+            json!({"type": "object", "additionalProperties": {"type": "string"}}),
+            json!({"type": "object", "additionalProperties": {"description": "any"}}),
+            json!({"type": "object", "additionalProperties": {"properties": {"a": {}}}}),
+            json!({
+                "type": "object",
+                "patternProperties": {"^x-": {"type": "number"}},
+                "additionalProperties": false
+            }),
+            // Two that may match one name, one of which nothing is known.
+            json!({
+                "type": "object",
+                "patternProperties": {"^x-": {}, "a$": {"type": "number"}},
+                "additionalProperties": {"type": "string"}
+            }),
+            // No regular expression, which may match any name.
+            json!({"type": "object", "patternProperties": {"(": {"type": "number"}}}),
+            json!({"type": "array", "prefixItems": [{"type": "string"}, {}], "items": false}),
+            json!({
+                "type": "array",
+                "prefixItems": [{"type": "string"}],
+                "items": {"type": "number"}
+            }),
+            json!({"type": ["array", "null"], "items": {"type": "object"}}),
+            json!({"type": "string"}),
+        ]);
+        let listed = prop::sample::subsequence(vec!["a", "b", "x-a", "x-b"], 0..=4);
+        let types = prop::sample::select(vec!["string", "number", "object"]);
+        (others, listed, types).prop_map(|(mut schema, listed, a_type)| {
+            if schema["type"] == "object" && !listed.is_empty() {
+                let fields = listed
+                    .iter()
+                    .map(|&n| (n.to_owned(), json!({"type": a_type})));
+                schema["properties"] = JsonValue::Object(fields.collect());
+            }
+            Schema::from_json_schema(&schema).unwrap().root
+        })
+    }
+
+    proptest! {
+        /// What the branches of `anyOf` give to the fields that others list is what each gives
+        /// when asked for each field ([`Shape::other_field`]), with one of the shapes of which
+        /// nothing is known, the last, for all of them: the field is the same (0.40 #72). Past
+        /// the budget, a shape left out leaves one that is not known in its place.
+        #[test]
+        fn branches_give_the_fields_that_others_list(
+            branches in prop::collection::vec(branch(), 2..7),
+            budget in 0u64..60,
+        ) {
+            let names: IndexSet<&str> = (branches.iter().flat_map(|b| b.fields.keys()))
+                .map(String::as_str)
+                .collect();
+            let names = Vec::from_iter(names);
+            let whole = given_to_fields(&names, &branches, &mut Copies::unlimited());
+            let mut copies = Copies::new(budget);
+            let within = given_to_fields(&names, &branches, &mut copies);
+            let either = |shapes: &[&Shape]| {
+                let shapes = shapes.iter().map(|&s| s.clone()).collect();
+                either(shapes, &mut Copies::unlimited())
+            };
+            for (at, name) in names.iter().enumerate() {
+                let each: Vec<&Shape> =
+                    branches.iter().filter_map(|b| b.other_field(name)).collect();
+                let last = each.iter().rposition(|s| s.says_nothing());
+                let one: Vec<&Shape> = (each.iter().enumerate())
+                    .filter(|(i, s)| !s.says_nothing() || Some(*i) == last)
+                    .map(|(_, s)| *s)
+                    .collect();
+                let given: Vec<&Shape> = whole[at].iter().rev().copied().collect();
+                prop_assert_eq!(&given, &one, "{}", name);
+                prop_assert_eq!(either(&each), either(&one), "{}", name);
+
+                let known = |given: &[&Shape]| given.iter().filter(|s| !s.says_nothing()).count();
+                let left_out = known(&whole[at]) - known(&within[at]);
+                let unknown = within[at].len() - known(&within[at]);
+                prop_assert!(left_out == 0 || (copies.cut && unknown == 1), "{}", name);
+            }
+            if !copies.cut {
+                prop_assert_eq!(whole, within);
+            }
+        }
+
+        /// A union that its budget leaves whole is the one read with none.
+        #[test]
+        fn a_union_within_its_budget_is_whole(
+            branches in prop::collection::vec(branch(), 2..7),
+            budget in 0u64..200,
+        ) {
+            let mut copies = Copies::new(budget);
+            let within = either(branches.clone(), &mut copies);
+            let whole = either(branches, &mut Copies::unlimited());
+            prop_assert!(copies.cut || within == whole, "{:?}\n{:?}", within, whole);
+        }
     }
 
     #[test]

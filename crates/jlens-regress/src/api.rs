@@ -567,12 +567,58 @@ impl Regex {
             start >= text.len() || text.is_char_boundary(start),
             "start index is not on a char boundary"
         );
-        let executor = classicalbacktrack::BacktrackExecutor::with_interrupt(
+        let mut executor = classicalbacktrack::BacktrackExecutor::with_interrupt(
             &self.cr,
             text,
             crate::interrupt::Callback(interrupt),
         );
-        first_match(executor, start)
+        first_match(&mut executor, start)
+    }
+
+    /// Searches `text` as [`find_from_interruptible`](Regex::find_from_interruptible) does, and
+    /// returns as well the steps the search took, those after the last call of `interrupt`
+    /// included. A search that ends within
+    /// [`INTERRUPT_INTERVAL`](crate::INTERRUPT_INTERVAL) steps calls no interrupt, so a caller
+    /// that makes many of them learns here what they take together.
+    ///
+    /// jlens-regress only; not in regress 0.12.0.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `start` is not on a UTF-8 character boundary of `text`, as `find_from` does.
+    ///
+    ///  ```rust
+    ///   use regress::Regex;
+    ///   let re = Regex::new(r"^(a+)+$").unwrap();
+    ///   let (found, few) = re.find_from_counted("a!", 0, || false);
+    ///   assert!(found.unwrap().is_none());
+    ///   let (_, many) = re.find_from_counted("aaaaaa!", 0, || false);
+    ///   assert!(many > 10 * few);
+    ///   ```
+    pub fn find_from_counted<I: crate::Interrupt>(
+        &self,
+        text: &str,
+        start: usize,
+        mut interrupt: I,
+    ) -> (Result<Option<Match>, crate::Interrupted>, u64) {
+        assert!(
+            start >= text.len() || text.is_char_boundary(start),
+            "start index is not on a char boundary"
+        );
+        let asked = core::cell::Cell::new(0_u64);
+        let counting = || {
+            asked.set(asked.get() + 1);
+            interrupt.should_stop()
+        };
+        let mut executor = classicalbacktrack::BacktrackExecutor::with_interrupt(
+            &self.cr,
+            text,
+            crate::interrupt::Callback(counting),
+        );
+        let found = first_match(&mut executor, start);
+        let since = u64::from(executor.steps_since_asked());
+        let steps = asked.get() * u64::from(crate::INTERRUPT_INTERVAL) + since;
+        (found, steps)
     }
 
     /// The most lookarounds of the pattern one within another. A match recurses for each, and for
@@ -694,7 +740,7 @@ impl Searcher<'_, '_> {
 
 /// jlens-regress: the first match of an interruptible search from offset `start`.
 fn first_match<Input: indexing::InputIndexer, I: crate::Interrupt>(
-    mut executor: classicalbacktrack::BacktrackExecutor<'_, Input, crate::interrupt::Callback<I>>,
+    executor: &mut classicalbacktrack::BacktrackExecutor<'_, Input, crate::interrupt::Callback<I>>,
     start: usize,
 ) -> Result<Option<Match>, crate::Interrupted> {
     use exec::MatchProducer;
@@ -803,7 +849,7 @@ impl Regex {
         interrupt: I,
     ) -> Result<Option<Match>, crate::Interrupted> {
         let input = Utf16Input::new(text, self.cr.flags.unicode);
-        let executor = classicalbacktrack::BacktrackExecutor::new(
+        let mut executor = classicalbacktrack::BacktrackExecutor::new(
             input,
             MatchAttempter::with_interrupt(
                 &self.cr,
@@ -811,7 +857,7 @@ impl Regex {
                 crate::interrupt::Callback(interrupt),
             ),
         );
-        first_match(executor, input.match_start(start))
+        first_match(&mut executor, input.match_start(start))
     }
 
     /// Searches UCS-2 `text` for the first match at or after code unit index `start`, like
@@ -829,7 +875,7 @@ impl Regex {
         interrupt: I,
     ) -> Result<Option<Match>, crate::Interrupted> {
         let input = Ucs2Input::new(text, self.cr.flags.unicode);
-        let executor = classicalbacktrack::BacktrackExecutor::new(
+        let mut executor = classicalbacktrack::BacktrackExecutor::new(
             input,
             MatchAttempter::with_interrupt(
                 &self.cr,
@@ -837,7 +883,7 @@ impl Regex {
                 crate::interrupt::Callback(interrupt),
             ),
         );
-        first_match(executor, start)
+        first_match(&mut executor, start)
     }
 
     /// Replaces the first match of the regex in `text` with the replacement string.

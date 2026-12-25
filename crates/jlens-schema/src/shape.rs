@@ -424,8 +424,26 @@ pub struct OtherFields {
     pub rest: Option<Box<Shape>>,
 }
 
+impl OtherFields {
+    /// The shape of one of these fields, by whether its name matches each of the patterns, which
+    /// `matches` tells of them by their indices: that of the one it matches, or [`Self::rest`]
+    /// when it matches none. Nothing is known of a field whose name several match, as its value
+    /// has the shapes of all, nor of one of which `matches` cannot tell.
+    pub(crate) fn given(&self, mut matches: impl FnMut(usize) -> Option<bool>) -> Option<&Shape> {
+        let mut found = None;
+        for (at, (_, shape)) in self.patterns.iter().enumerate() {
+            match matches(at) {
+                Some(false) => {}
+                Some(true) if found.is_none() => found = Some(shape),
+                _ => return Some(&UNKNOWN),
+            }
+        }
+        found.or(self.rest.as_deref())
+    }
+}
+
 /// The shape of a value the schema says nothing of.
-static UNKNOWN: LazyLock<Shape> = LazyLock::new(Shape::default);
+pub(crate) static UNKNOWN: LazyLock<Shape> = LazyLock::new(Shape::default);
 
 /// Steps a pattern of `patternProperties` may take on a field name before it is taken to
 /// match: four times [`regress::INTERRUPT_INTERVAL`], well under a millisecond.
@@ -436,52 +454,68 @@ const PATTERN_BUDGET: u32 = 4;
 /// of properties (`\p{L}`) at 50.
 const COMPILE_BUDGET: u32 = 4096;
 
-/// Whether `pattern` matches `name`; `None` when that cannot be told: the pattern is not a
-/// regular expression, or it runs out of steps, compiling or matching (or, on WebAssembly, of
-/// stack).
-fn pattern_matches(pattern: &str, name: &str) -> Option<bool> {
-    use jlens_core::stack::{regex_compile_headroom, regex_match_headroom, with_headroom};
-    /// Patterns compiled on this thread, `None` for one that is not a regular expression or ran
-    /// out of steps:
-    /// compiling took most of a field's look-up, made at each keystroke. Emptied when full.
-    type Compiled = HashMap<String, Option<Rc<regress::Regex>>>;
-    const CAPACITY: usize = 256;
-    thread_local! {
-        static COMPILED: RefCell<Compiled> = RefCell::default();
+/// A pattern of `patternProperties`, compiled: `None` when it is not a regular expression, or ran
+/// out of steps (or, on WebAssembly, of stack).
+#[derive(Clone)]
+pub(crate) struct Pattern(Option<Rc<regress::Regex>>);
+
+impl Pattern {
+    /// Compiles `pattern`, or takes it from those this thread compiled last.
+    pub(crate) fn new(pattern: &str) -> Pattern {
+        use jlens_core::stack::{regex_compile_headroom, with_headroom};
+        // Compiling took most of a field's look-up, made at each keystroke. Emptied when full.
+        const CAPACITY: usize = 256;
+        thread_local! {
+            static COMPILED: RefCell<HashMap<String, Pattern>> = RefCell::default();
+        }
+        COMPILED.with_borrow_mut(|compiled| {
+            if let Some(re) = compiled.get(pattern) {
+                return re.clone();
+            }
+            if compiled.len() >= CAPACITY {
+                compiled.clear();
+            }
+            // `regress` recurses without a guard, past the headroom of `grow` (0.40 #26).
+            const FLAGS: &str = "u";
+            let headroom = regex_compile_headroom(pattern, FLAGS);
+            let re = with_headroom(headroom, || {
+                let mut budget = COMPILE_BUDGET;
+                let compiled = regress::Regex::with_flags_interruptible(pattern, FLAGS, || {
+                    budget = budget.saturating_sub(1);
+                    budget == 0
+                });
+                compiled.ok()?.ok().map(Rc::new)
+            });
+            let Some(re) = re else {
+                return Pattern(None);
+            };
+            compiled.insert(pattern.to_owned(), Pattern(re.clone()));
+            Pattern(re)
+        })
     }
-    let re = COMPILED.with_borrow_mut(|compiled| {
-        if let Some(re) = compiled.get(pattern) {
-            return re.clone();
-        }
-        if compiled.len() >= CAPACITY {
-            compiled.clear();
-        }
-        // `regress` recurses without a guard, past the headroom of `grow` (0.40 #26).
-        const FLAGS: &str = "u";
-        let headroom = regex_compile_headroom(pattern, FLAGS);
-        let re = with_headroom(headroom, || {
-            let mut budget = COMPILE_BUDGET;
-            let compiled = regress::Regex::with_flags_interruptible(pattern, FLAGS, || {
+
+    /// Whether the pattern matches `name`, `None` when that cannot be told, as it was not compiled
+    /// or it runs out of steps (or, on WebAssembly, of stack); and the steps it took.
+    pub(crate) fn matches(&self, name: &str) -> (Option<bool>, u64) {
+        use jlens_core::stack::{regex_match_headroom, with_headroom};
+        let Some(re) = &self.0 else {
+            return (None, 0);
+        };
+        let mut budget = PATTERN_BUDGET;
+        let mut find = || {
+            re.find_from_counted(name, 0, || {
                 budget = budget.saturating_sub(1);
                 budget == 0
-            });
-            compiled.ok()?.ok().map(Rc::new)
-        })?;
-        compiled.insert(pattern.to_owned(), re.clone());
-        re
-    })?;
-    let mut budget = PATTERN_BUDGET;
-    let mut find = || {
-        re.find_from_interruptible(name, 0, || {
-            budget = budget.saturating_sub(1);
-            budget == 0
+            })
+        };
+        let found = match regex_match_headroom(re.lookaround_depth()) {
+            Some(headroom) => with_headroom(headroom, find),
+            None => Some(find()),
+        };
+        found.map_or((None, 0), |(found, steps)| {
+            (found.ok().map(|m| m.is_some()), steps)
         })
-    };
-    let found = match regex_match_headroom(re.lookaround_depth()) {
-        Some(headroom) => with_headroom(headroom, find)?,
-        None => find(),
-    };
-    found.ok().map(|m| m.is_some())
+    }
 }
 
 /// Structural metadata about a family of JSON documents.
@@ -1625,15 +1659,12 @@ impl Shape {
         let Some(other) = &self.other_fields else {
             return self.fields.is_empty().then(|| &*UNKNOWN);
         };
-        let mut found = None;
-        for (pattern, shape) in &other.patterns {
-            match pattern_matches(pattern, name) {
-                Some(false) => {}
-                Some(true) if found.is_none() => found = Some(shape),
-                _ => return Some(&UNKNOWN),
-            }
-        }
-        found.or(other.rest.as_deref())
+        other.given(|at| Pattern::new(&other.patterns[at].0).matches(name).0)
+    }
+
+    /// Whether the shape says nothing of its values, not even a description.
+    pub(crate) fn says_nothing(&self) -> bool {
+        std::ptr::eq(self, &*UNKNOWN) || *self == *UNKNOWN
     }
 
     /// The shape of field `name`: listed in [`Shape::fields`], or one of its
@@ -1766,18 +1797,16 @@ mod tests {
     /// match a name or not.
     #[test]
     fn patterns_stop_at_their_budget() {
-        assert_eq!(pattern_matches("^x-", "x-a"), Some(true));
-        assert_eq!(pattern_matches("^x-", "a"), Some(false));
-        assert_eq!(pattern_matches("(", "a"), None);
-        assert_eq!(
-            pattern_matches("^(a+)+$", &format!("{}!", "a".repeat(40))),
-            None
-        );
+        let matches = |pattern: &str, name: &str| Pattern::new(pattern).matches(name).0;
+        assert_eq!(matches("^x-", "x-a"), Some(true));
+        assert_eq!(matches("^x-", "a"), Some(false));
+        assert_eq!(matches("(", "a"), None);
+        assert_eq!(matches("^(a+)+$", &format!("{}!", "a".repeat(40))), None);
         let properties = |n: usize| format!("^{}", r"\p{C}".repeat(n));
-        assert_eq!(pattern_matches(&properties(1_000), "a"), Some(false));
-        assert_eq!(pattern_matches(&properties(50_000), "a"), None);
+        assert_eq!(matches(&properties(1_000), "a"), Some(false));
+        assert_eq!(matches(&properties(50_000), "a"), None);
         // Kept as such, so that it is not compiled again.
-        assert_eq!(pattern_matches(&properties(50_000), "a"), None);
+        assert_eq!(matches(&properties(50_000), "a"), None);
     }
 
     #[test]
