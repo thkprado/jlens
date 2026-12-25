@@ -178,8 +178,9 @@ public final class Schema implements AutoCloseable {
      * finished them. Their shapes repeat a part of their own (the positions of a closed tuple as
      * its items, the other fields of a branch of {@code allOf} beside each pattern), and the
      * copies of those parts would pass the load's budget, which is in proportion to the
-     * schema: a schema of a few hundred bytes, nested, would otherwise copy millions. The copies
-     * are left out, and the places they stood for are unknown: nothing is warned there.
+     * schema up to a limit: a schema of a few hundred bytes, nested, would otherwise copy
+     * millions. The copies are left out, and the places they stood for are unknown: nothing is
+     * warned there.
      *
      * <p>The list is read when the schema is made: it is there after the schema is closed.
      *

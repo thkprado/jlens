@@ -362,8 +362,9 @@ pub struct LoadReport {
     /// The schemas read less closely than they are written, in the order the load finished
     /// them: their shapes repeat a part of theirs (the positions of a closed tuple as its items,
     /// the other fields of a branch of `allOf` beside each pattern), and the copies of those
-    /// parts would pass the load's budget, which is in proportion to the schema. The copies are
-    /// left out, and the places they stood for are unknown, which a value can never contradict.
+    /// parts would pass the load's budget, which is in proportion to the schema up to a limit.
+    /// The copies are left out, and the places they stood for are unknown, which a value can
+    /// never contradict.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub simplified: Vec<Simplified>,
 }
@@ -569,7 +570,7 @@ struct Written<'a> {
 
 impl<'a> Written<'a> {
     /// The document of `root` and `definitions`, given a budget of copies as a load of it would
-    /// have ([`LEAST_BUDGET`], [`BUDGET_FACTOR`] times its weight).
+    /// have ([`load_budget`]).
     fn new(root: &Shape, definitions: &'a Definitions, moved: HashSet<&'a str>) -> Self {
         let weight = (std::iter::once(root).chain(definitions.values()))
             .map(|shape| shapes_within(shape, u64::MAX).unwrap_or(u64::MAX))
@@ -578,9 +579,7 @@ impl<'a> Written<'a> {
             definitions,
             moved,
             nowhere: RefCell::default(),
-            copies: RefCell::new(Copies::new(
-                LEAST_BUDGET.max(weight.saturating_mul(BUDGET_FACTOR)),
-            )),
+            copies: RefCell::new(Copies::new(load_budget(weight))),
         }
     }
 }
@@ -800,8 +799,9 @@ fn address(node: &JsonValue) -> usize {
 /// The schemas directly under the schema `map` that the import reads, in the order it reads
 /// them. Keep it in step with [`Importer::import`]: a `$ref` under a keyword that is missing
 /// here is not seen by the search for recursion, nor the document it leads to asked for; one
-/// under a keyword that the import does not read would ask for a document in vain. `map` has no
-/// [`unread_keyword`], with which nothing of it is read, and is at `depth`.
+/// under a keyword that the import does not read would ask for a document in vain. A schema that
+/// is `true` is one of them wherever a shape is made for it, as each weighs in the load's budget.
+/// `map` has no [`unread_keyword`], with which nothing of it is read, and is at `depth`.
 fn subschemas<'d>(
     map: &'d Map<String, JsonValue>,
     depth: Depth,
@@ -815,21 +815,20 @@ fn subschemas<'d>(
     }
     let named = |keys: [&'static str; 2]| {
         let maps = keys.into_iter().filter_map(|key| map.get(key)?.as_object());
-        maps.flat_map(Map::values).filter(|s| s.is_object())
+        maps.flat_map(Map::values)
     };
     let fields = named(["properties", "patternProperties"]);
     out.extend(fields.map(|s| (s, inside)));
     let (tuple, rest) = tuple_and_rest(map);
-    let others = other_properties(map).filter(|s| s.is_object());
+    let others = other_properties(map).filter(|s| **s != JsonValue::Bool(false));
     let items = tuple.into_iter().flatten();
     let items = items.chain(rest.filter(|s| s.is_object()));
     out.extend(others.into_iter().chain(items).map(|s| (s, inside)));
     if map.contains_key("if") {
         let conditions = ["then", "else"].into_iter().filter_map(|key| map.get(key));
-        let conditions = conditions.filter(|s| s.is_object());
         out.extend(conditions.map(|s| (s, same)));
     }
-    let conditions = named(["dependentSchemas", "dependencies"]);
+    let conditions = named(["dependentSchemas", "dependencies"]).filter(|s| !s.is_array());
     out.extend(conditions.map(|s| (s, same)));
 }
 
@@ -944,13 +943,32 @@ fn on_a_cycle(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
 /// The least number of JSON values that the shapes of a schema may be read from, whatever the
 /// size of its documents.
 const LEAST_BUDGET: u64 = 100_000;
-/// How many times the size of its documents, in JSON values, a schema may be read from.
+/// How many times the size of its documents, in JSON values, a schema may be read from, while
+/// that is no more than [`MOST_AGAIN`] over them.
 const BUDGET_FACTOR: u64 = 16;
+/// The most JSON values that a schema may be read from over those of its documents: what its
+/// `$ref`s read again has an end, whatever its size. The shapes of as many take some 300 MB. Of
+/// the public schemas looked at, two are read otherwise under a lower one: that of Vega-Lite under
+/// 373,000, and that of Azure Pipelines under 313,000.
+const MOST_AGAIN: u64 = 500_000;
+
+/// The JSON values that a schema may be read from, the load's budget, where its documents have
+/// `values` of them.
+fn load_budget(values: u64) -> u64 {
+    (values.saturating_mul(BUDGET_FACTOR))
+        .min(values.saturating_add(MOST_AGAIN))
+        .max(LEAST_BUDGET)
+}
+
 /// The bytes of text that weigh as much as one value in the load's budget, about what a shape
 /// takes of its own: a copy keeps the text it is given (a `description`, an `enum`, an
 /// extension's value), so a schema whose few values hold long texts copies them within the
 /// budget too, not as one value each.
 const TEXT_PER_VALUE: u64 = 256;
+
+/// The keywords of a schema that take as long to look at as one value to read, about half a
+/// microsecond: more than any schema has, unless it is made to.
+const LOOKS_PER_VALUE: u64 = 64;
 
 /// The weight in the load's budget of `value`, kept as written by a shape (`enum`, `const`,
 /// `examples`, an extension's value): one for each value, and one for each [`TEXT_PER_VALUE`]
@@ -977,24 +995,46 @@ fn value_weight(value: &JsonValue) -> u64 {
 
 /// The weight in the load's budget of what a shape keeps of schema `map` besides its own value
 /// and its subschemas: its texts (`description`, `title`, `format`...), the names of its fields
-/// and patterns, and the values it keeps as written ([`value_weight`]).
+/// and patterns, the values it keeps as written ([`value_weight`]), and the shapes that no
+/// subschema stands for: those of the fields it requires without listing them, each of which may
+/// be a field of its own ([`place_required`]), and that of the fields no pattern of it matches,
+/// where it says nothing of them. What each reading of `map` looks at and keeps nothing of weighs
+/// by its time: its keywords and the types it lists, [`LOOKS_PER_VALUE`] as one value, and one
+/// for each name it requires past as many as the fields it lists, which repeats another.
 fn kept_weight(map: &Map<String, JsonValue>) -> u64 {
     let (mut values, mut bytes) = (0_u64, 0_u64);
+    let mut looks = map.len() as u64;
     for (key, value) in map {
-        match value {
-            JsonValue::String(text) => bytes += text.len() as u64,
-            JsonValue::Object(names)
-                if matches!(key.as_str(), "properties" | "patternProperties") =>
-            {
-                bytes += names.keys().map(|name| name.len() as u64).sum::<u64>();
-            }
-            _ if matches!(key.as_str(), "enum" | "const" | "examples") || key.starts_with("x-") => {
+        match (key.as_str(), value) {
+            (keyword, _) if keyword.starts_with("x-") => {
+                bytes += keyword.len() as u64;
                 values += value_weight(value);
             }
+            (_, JsonValue::String(text)) => bytes += text.len() as u64,
+            ("enum" | "const" | "examples", _) => values += value_weight(value),
+            ("properties" | "patternProperties", JsonValue::Object(names)) => {
+                bytes += names.keys().map(|name| name.len() as u64).sum::<u64>();
+                let others = key == "patternProperties" && !names.is_empty();
+                values += u64::from(others && other_properties(map).is_none());
+            }
+            ("required", JsonValue::Array(names)) => {
+                let fields = map.get("properties").and_then(JsonValue::as_object);
+                let mut listed = fields.map_or(0, Map::len);
+                for name in names.iter().filter_map(JsonValue::as_str) {
+                    if listed > 0 && fields.is_some_and(|fields| fields.contains_key(name)) {
+                        listed -= 1;
+                    } else {
+                        values += 1;
+                        bytes += name.len() as u64;
+                    }
+                }
+            }
+            ("type", JsonValue::Array(types)) => looks += types.len() as u64,
+            ("dependencies", JsonValue::Object(names)) => looks += names.len() as u64,
             _ => {}
         }
     }
-    values + bytes / TEXT_PER_VALUE
+    values + bytes / TEXT_PER_VALUE + looks / LOOKS_PER_VALUE
 }
 
 /// The weight in the load's budget of what `shape` keeps itself, its shapes inside left out:
@@ -1568,7 +1608,7 @@ impl<'d> Importer<'d> {
             own.push(values);
             levels.push(deepest);
         }
-        let budget = LEAST_BUDGET.max(index.values.saturating_mul(BUDGET_FACTOR));
+        let budget = load_budget(index.values);
         let (mut kept, mut sizes, total) =
             kept_as_definitions(&edges, &own, root.unwrap_or(targets.len()), budget);
         kept.truncate(targets.len());
@@ -1820,6 +1860,7 @@ impl<'d> Importer<'d> {
         let outer = std::mem::take(&mut self.shape_copies.cut);
         let (mut shape, unlisted) = self.import_part(node, depth)?;
         place_required(&mut shape, unlisted, &mut self.shape_copies);
+        give_back(&mut shape);
         self.note_cut(node, outer);
         Ok(shape)
     }
@@ -1929,7 +1970,7 @@ impl<'d> Importer<'d> {
                     names.extend(listed.map(|(name, _)| name.clone()));
                     every = Some(match every {
                         None => names,
-                        Some(all) => all.into_iter().filter(|n| names.contains(n)).collect(),
+                        Some(all) => in_both(all, &names),
                     });
                     alternatives.push(b);
                 }
@@ -1951,19 +1992,15 @@ impl<'d> Importer<'d> {
         }
         let types = std::mem::take(&mut own.types);
         both_types(&mut shape, types);
-        let own: Vec<&str> = map
-            .get("required")
-            .and_then(JsonValue::as_array)
-            .map(|r| r.iter().filter_map(JsonValue::as_str).collect())
-            .unwrap_or_default();
         if let Some(JsonValue::Object(props)) = map.get("properties") {
+            let unlisted = |name: &&String| !shape.fields.contains_key(*name);
+            let added = props.keys().filter(unlisted).count();
+            make_room(&mut shape.fields, added);
             for (name, p) in props {
                 let mut field_shape = self.import(p, depth.inside())?;
-                let is_required = own.contains(&name.as_str());
-                let presence = p
-                    .get("x-jlens-presence")
-                    .and_then(JsonValue::as_f64)
-                    .unwrap_or(if is_required { 1.0 } else { 0.0 });
+                // Those required are marked last, whichever part of the schema requires them.
+                let presence = p.get("x-jlens-presence").and_then(JsonValue::as_f64);
+                let presence = presence.unwrap_or(0.0);
                 // What a `$ref` or a branch of `allOf` says of the field holds too; what is
                 // written here is said first.
                 match shape.fields.get_mut(name) {
@@ -1971,13 +2008,12 @@ impl<'d> Importer<'d> {
                         let before_shape = std::mem::take(&mut before.shape);
                         merge_all(&mut field_shape, before_shape, &mut self.shape_copies);
                         before.shape = field_shape;
-                        before.required |= is_required;
                         before.presence = if before.required { 1.0 } else { presence };
                     }
                     None => {
                         let field = Field {
                             shape: field_shape,
-                            required: is_required,
+                            required: false,
                             presence,
                         };
                         shape.fields.insert(name.clone(), field);
@@ -1986,13 +2022,16 @@ impl<'d> Importer<'d> {
             }
             add_type(&mut shape, "object");
         }
-        required.extend(own.into_iter().map(str::to_owned));
+        if let Some(JsonValue::Array(own)) = map.get("required") {
+            required.extend(own.iter().filter_map(JsonValue::as_str).map(str::to_owned));
+        }
         // No pattern says nothing of the other fields: the object stays as open as it was.
         let patterns = (map.get("patternProperties").and_then(JsonValue::as_object))
             .filter(|patterns| !patterns.is_empty());
         let additional = other_properties(map);
         if patterns.is_some() || additional.is_some() {
             let mut other = OtherFields::default();
+            other.patterns.reserve_exact(patterns.map_or(0, Map::len));
             for (pattern, p) in patterns.into_iter().flatten() {
                 other
                     .patterns
@@ -2128,17 +2167,7 @@ impl<'d> Importer<'d> {
         }
         // The fields required that the shape lists by now are marked; the others are left to
         // the schema this one is a part of, which may list them.
-        let mut unlisted: Vec<String> = Vec::new();
-        for name in required {
-            match shape.fields.get_mut(&name) {
-                Some(field) => {
-                    field.required = true;
-                    field.presence = 1.0;
-                }
-                None if !unlisted.contains(&name) => unlisted.push(name),
-                None => {}
-            }
-        }
+        let unlisted = mark_required(&mut shape, required);
         Ok((shape, unlisted))
     }
 
@@ -2254,6 +2283,34 @@ impl<'d> Importer<'d> {
     }
 }
 
+/// The names of `all` that `names` has too, in their order. Apart from the recursion that asks for
+/// them, as [`mark_required`] is: what it keeps would be in the frame of every level.
+#[inline(never)]
+fn in_both(mut all: Vec<String>, names: &[String]) -> Vec<String> {
+    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    all.retain(|name| names.contains(name.as_str()));
+    all
+}
+
+/// Marks the fields of `shape` that `names` says are required, and answers with the names of
+/// those it does not list, each once.
+#[inline(never)]
+fn mark_required(shape: &mut Shape, names: Vec<String>) -> Vec<String> {
+    let mut unlisted: IndexSet<String> = IndexSet::new();
+    for name in names {
+        match shape.fields.get_mut(&name) {
+            Some(field) => {
+                field.required = true;
+                field.presence = 1.0;
+            }
+            None => {
+                unlisted.insert(name);
+            }
+        }
+    }
+    unlisted.into_iter().collect()
+}
+
 /// Adds to `shape`, the shape of a schema in a place of its own, the fields it requires that
 /// no part of it lists (`names`), with the shape that its patterns or its other fields give
 /// them, if any. An object that listed no field before stays one whose other fields may be
@@ -2269,6 +2326,7 @@ fn place_required(shape: &mut Shape, names: Vec<String>, copies: &mut Copies) {
     let patterns: Option<Vec<Pattern>> = (other.iter().flat_map(|other| &other.patterns))
         .map(|(pattern, _)| copies.compile(pattern))
         .collect();
+    make_room(&mut shape.fields, names.len());
     for name in names {
         let given = other.zip(patterns.as_ref()).and_then(|(other, patterns)| {
             let given = other.given(|at| copies.test(&patterns[at], &name).flatten())?;
@@ -2286,6 +2344,28 @@ fn place_required(shape: &mut Shape, names: Vec<String>, copies: &mut Copies) {
             patterns: Vec::new(),
             rest: Some(Box::default()),
         }));
+    }
+}
+
+/// Makes room in `fields` for `added` more, and for them alone where they are as many as those
+/// there: a map grows by more than what it is asked. Fewer of them leave it to grow so, as each
+/// schema of a chain that says something of one value may add a field, and would move them all.
+fn make_room(fields: &mut IndexMap<String, Field>, added: usize) {
+    if added >= fields.len() {
+        fields.reserve_exact(added);
+    }
+}
+
+/// Gives back the room that `shape`, which is read, has for more fields, patterns and positions
+/// than it took: a map or a list grows by more than what it is given, and one that merged those
+/// of two branches may have room for three times as many. A field takes over half a kilobyte.
+fn give_back(shape: &mut Shape) {
+    if shape.fields.capacity() > shape.fields.len() {
+        shape.fields.shrink_to_fit();
+    }
+    shape.prefix_items.shrink_to_fit();
+    if let Some(other) = &mut shape.other_fields {
+        other.patterns.shrink_to_fit();
     }
 }
 
@@ -2371,6 +2451,7 @@ fn add_conditions_inner(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut 
             rest: Some(Box::default()),
         }));
     }
+    make_room(&mut shape.fields, added.len());
     for (name, shapes) in added {
         shape.fields.insert(
             name,
@@ -2905,6 +2986,9 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
             shape.references.push(name);
         }
     }
+    if shape.fields.is_empty() {
+        shape.fields = take(&mut other.fields);
+    }
     for (name, field) in take(&mut other.fields) {
         match shape.fields.get_mut(&name) {
             Some(existing) => {
@@ -3097,7 +3181,7 @@ impl Shape {
     fn without_state_inner(&self) -> Shape {
         let mut copy = Shape {
             types: self.types.clone(),
-            fields: Default::default(),
+            fields: IndexMap::with_capacity(self.fields.len()),
             items: self.items.as_ref().map(|i| Box::new(i.without_state())),
             prefix_items: self.prefix_items.iter().map(Shape::without_state).collect(),
             minimum: self.minimum,
@@ -3509,6 +3593,65 @@ mod tests {
         assert_eq!((a.min_items, a.min_items_inferred), (Some(2), false));
         assert_eq!(schema.shape_at("b").unwrap().min_items, Some(1));
         assert_eq!(schema.shape_at("c").unwrap().min_items, None);
+    }
+
+    #[test]
+    fn what_a_reading_takes_weighs() {
+        let long = "a".repeat(2560);
+        let keywords = |n: usize| (0..n).map(|i| (format!("k{i}"), json!(0)));
+        let cases = [
+            (json!({"type": "object", "minimum": 1, "allOf": [true]}), 0),
+            (json!({"description": long, "enum": [1, long]}), 23),
+            (json!({"x-a": [1, 2], "x-b": "", "x-c": long}), 15),
+            // A field that is not listed, and a name past those of the fields.
+            (
+                json!({"properties": {"a": {}, "b": true}, "required": ["a", "b"]}),
+                0,
+            ),
+            (json!({"properties": {"a": {}}, "required": ["a", "b"]}), 1),
+            (
+                json!({"properties": {"a": {}}, "required": ["a", "a", "a"]}),
+                2,
+            ),
+            (json!({"required": ["a", long]}), 12),
+            // The fields that no pattern matches.
+            (json!({"patternProperties": {"a": {}}}), 1),
+            (
+                json!({"patternProperties": {"a": {}}, "additionalProperties": false}),
+                0,
+            ),
+            (json!({"patternProperties": {}}), 0),
+            // What is only looked at.
+            (json!({"type": vec!["string"; 640]}), 10),
+            (
+                json!({"dependencies": JsonValue::Object(keywords(640).collect())}),
+                10,
+            ),
+            (JsonValue::Object(keywords(640).collect()), 10),
+        ];
+        for (at, (schema, weight)) in cases.iter().enumerate() {
+            assert_eq!(
+                kept_weight(schema.as_object().unwrap()),
+                *weight,
+                "case {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_budget_in_proportion_to_the_schema_up_to_a_ceiling() {
+        for (values, budget) in [
+            (0, 100_000),
+            (6_250, 100_000),
+            (10_000, 160_000),
+            (25_000, 400_000),
+            // The document once, and half a million values again.
+            (50_000, 550_000),
+            (2_000_000, 2_500_000),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(load_budget(values), budget, "{values}");
+        }
     }
 
     #[test]

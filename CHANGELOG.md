@@ -319,6 +319,15 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   of fields against the patterns of `patternProperties`, each of which is compiled once, and a load
   stops copying where its budget ends: 800 required fields over 800 patterns, in 29 KB, take 52 ms
   where they took 1.9 s.
+- What the `$ref`s of a JSON Schema may have a load read again has an end, and all of it counts
+  (0.40 #75). The load's budget was 16 times the schema, whatever its size: one of 1.4 MB made to
+  spend it took 2.5 GB in `jlens check`, in the language server under `--untrusted` too. It is now at
+  most half a million values over the schema's own, and that schema takes 0.8 GB, in a third of the
+  time. And what no schema stands for weighed nothing in it: a field that is required and not listed,
+  or whose schema is `true`, a pattern whose schema is `true`, the name of an application's keyword, a
+  name required twice. A thousand `$ref`s to an object that requires a thousand fields, in 34 KB, took
+  2.2 GB and 4.2 s, and take 19 MB and 30 ms. The names a schema requires are no longer looked for one
+  by one in a list: two branches that require the same 40,000, in 681 KB, load in 22 ms, not 10 s.
 - `$eval` parses its text within the evaluation's limits (0.40 #71). The timeout, the cancellation
   token and the step limit were asked before the parse and after it, and the tree of a text takes
   up to 240 times its bytes: 20 MB stopped 3.4 s into a timeout of one second, or into 25,000
@@ -524,6 +533,11 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   with patterns of their own, which took half a second or more to read whole, may be listed under
   `simplified` instead, and an object whose patterns are past the budget may have any field, of
   which nothing is known.
+- A JSON Schema takes less memory once it is loaded (0.40 #75): a shape holds the room its fields
+  take, where it kept up to three times as much. On an Apple M1, that of FHIR takes 11.7 MB, from
+  14.5, that of SARIF 9.0, from 12.2, and that of Renovate, whose copies are fewer too, 134, from 264,
+  and 226 ms to load, from 352. A large schema whose `$ref`s read again half a million values or more
+  keeps more of what they lead to as definitions, whose fields completion may list in another order.
 - In Rust, `jlens_core::FromObject<T>` reads a `T` from an object alone, where a derived
   `Deserialize` also takes an array of the fields in their order (0.40 #62).
 - A schema refuses a value it keeps (one of `enum` or `examples`, `const`, or a keyword of the

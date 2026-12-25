@@ -57,6 +57,15 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
    Since 0.40 #72 the names of fields tested against the patterns of `patternProperties` count too,
    by the steps each match takes, 128 to a value: a schema of 29 KB with 800 patterns copied little
    and took 1.9 s.
+   Since 0.40 #75 the budget has a ceiling, half a million values over those of the documents. With
+   none, the memory it allowed grew with them, to some 1,600 times their text: a schema of 1.4 MB
+   made to spend it held over a gigabyte. Of the 28 real schemas looked at, three read again a
+   hundred thousand values or more: Vega-Lite's is read otherwise under 373,000, Azure Pipelines'
+   under 313,000, and Renovate's, which leads back to itself, takes what it is given and answers the
+   same with 200,000. And all that a copy makes or looks at weighs in it, whether or not a schema
+   stands for it: a field that is required and not listed, or whose schema is `true`, a pattern
+   whose schema is `true`, the name of an application's keyword, a name required twice. A thousand
+   `$ref`s to an object of a thousand such fields, 34 KB, held a gigabyte and weighed nothing.
 
 ## Consequences
 
@@ -79,6 +88,9 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
   place what it kept, and answers the same.
 - The budget's worst case, a schema just under it, loads in about 40 ms (a doubling of 14
   levels; Ryzen, release build); the same schema with 20, 30 or 400 levels loads in 3 to 4 ms.
+  (That is the least budget, of a small schema. At the ceiling, since 0.40 #75, the schemas made to
+  spend it take 0.2 to 0.9 s and 130 to 350 MB, by their form, and one of 10 MB that spends it both
+  in its `$ref`s and in the parts its shapes repeat, 1.9 s and 840 MB.)
 - `$dynamicRef`, `$recursiveRef` and the `id` of draft-04 are not read; the survey of the
   keywords jlens ignores is roadmap 0.34.
 - The packages over `jlens-schema` (the CLI, the language server, the WebAssembly and Java

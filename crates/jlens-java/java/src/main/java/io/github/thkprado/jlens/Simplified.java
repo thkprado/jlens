@@ -7,8 +7,8 @@ import java.util.Objects;
  * A schema that a load of a {@link Schema} read less closely than it is written. Its shape
  * repeats a part of its own (the positions of a closed tuple as its items, the other fields of
  * a branch of {@code allOf} beside each pattern), and the copies of those parts would pass the
- * load's budget, which is in proportion to the schema: they are left out, and the places they
- * stood for are unknown, so that nothing is warned there.
+ * load's budget, which is in proportion to the schema up to a limit: they are left out, and the
+ * places they stood for are unknown, so that nothing is warned there.
  *
  * @param place where the schema is: the URI of its document, as it was given, and a JSON
  *     Pointer as its fragment ({@code #/properties/grid} in a schema given with no URI)

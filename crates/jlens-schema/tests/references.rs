@@ -567,6 +567,16 @@ const SIDE_BY_SIDE: &[SideBySide] = &[
             "required": (0..n).map(|i| format!("x_{i}")).collect::<Vec<_>>()
         })
     }),
+    ("fields required and not listed", 20_000, true, |n| {
+        let names = |of: &str| (0..n).map(|i| format!("{of}{i}")).collect::<Vec<_>>();
+        json!({"type": "object", "required": names("a"), "anyOf": [
+            {"required": names("b")}, {"required": names("b")}
+        ]})
+    }),
+    ("fields required and listed", 60_000, true, |n| {
+        let names = (0..n).map(|i| format!("f0_{i}")).collect::<Vec<_>>();
+        json!({"type": "object", "properties": listed(0, n), "required": names})
+    }),
     ("objects of other strings", 1000, false, |n| {
         objects(n, |_| json!({"additionalProperties": {"type": "string"}}))
     }),
@@ -672,6 +682,43 @@ fn copies_weigh_their_text() {
         let written = serde_json::to_string(&schema.to_json_schema()).unwrap();
         assert!(written.len() < 64 * 1024 * 1024, "{}", written.len());
         assert!(!schema.definitions.is_empty() || !report.simplified.is_empty());
+    }
+}
+
+/// So does all that it makes or looks at, whether or not a schema stands for it: a field that is
+/// required and not listed is a field of its own, as is one whose schema is `true`, and an
+/// application's keyword is kept with its name. Copied in a thousand places, each of these
+/// definitions would make a million of them, or hold 100 MB of names (0.40 #75).
+#[test]
+fn copies_weigh_all_they_take() {
+    let names = |of: &str| (0..1000).map(|i| format!("{of}{i}")).collect::<Vec<_>>();
+    let each = |of: &str, value: Value| {
+        let members = names(of).into_iter().map(|name| (name, value.clone()));
+        Value::Object(members.collect())
+    };
+    let definitions = [
+        json!({"type": "object", "required": names("r")}),
+        json!({"type": "object", "allOf": [{"required": names("r")}]}),
+        json!({"type": "object", "properties": {"a": {}}, "required": vec!["a"; 1000]}),
+        json!({"type": "object", "properties": each("f", json!(true))}),
+        json!({"type": "object", "patternProperties": each("^p", json!(true))}),
+        json!({"type": "object", "dependentSchemas": each("d", json!(true))}),
+        each("x-", json!("")),
+        json!({"type": "string", format!("x-{}", "k".repeat(100_000)): true}),
+    ];
+    for definition in definitions {
+        let load = |places: usize| {
+            let place = |i| (format!("p{i}"), json!({"$ref": "#/$defs/d"}));
+            let places = Value::Object((0..places).map(place).collect());
+            let document = json!({"$defs": {"d": definition}, "properties": places});
+            Schema::from_json_schema(&document).unwrap()
+        };
+        // In a few places it is copied, as always; in many it is read once.
+        let few = load(20);
+        assert!(few.definitions.is_empty());
+        let many = load(1000);
+        assert_eq!(many.definitions.len(), 1);
+        assert_eq!(many.definitions["d"], few.root.fields["p0"].shape);
     }
 }
 

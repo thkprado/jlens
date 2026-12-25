@@ -2546,3 +2546,99 @@ analyses twice, left four wrong in 1.2 million around paths of tuples, gets two 
 filter on a path's first step, a function in nested groups) and reads the whole input 3 to 5% more often.
 
 The program, on the M1: `~/workspaces/logs/040-74`.
+
+## #75: what a schema's load may read again
+
+**Where a ceiling changes a real schema.** The budget of a load is 16 values for each of its documents'
+and at least 100,000; it is now at most half a million over theirs. What the largest schemas read over
+their own values, and what a lower ceiling changes, asked at up to 1,187 paths for completions, a hover
+and the warnings of four expressions:
+
+| Schema | Its values | Read over them | Under a lower ceiling |
+|---|---:|---:|---|
+| Vega-Lite, 1.8 MB | 25,145 | 30,828, with 109 definitions kept (7.5 million whole) | at 365,000, 34 completions in another order and 31 hovers; at 275,000, 57, 51 and 3 warnings |
+| Azure Pipelines, 1.6 MB | 25,230 | 313,809 | at 305,000, 1 completion, 12 hovers and 13 warnings; at 275,000, 2, 24 and 26 |
+| Renovate, 2.4 MB | 47,988 | all it is given, as it leads back to itself | nothing, down to 152,000 |
+| AWS CloudFormation, 7.4 MB | 152,300 | 16,599 | nothing |
+
+AWS SAM's (18 MB), FHIR's (3.3 MB), Kubernetes' and the session events of GitHub Copilot's SDK read fewer
+values than they have, and 20 others have the least budget. The OpenAPI descriptions of GitHub, Stripe and
+Kubernetes (4 to 14 MB), read from each of their components in a sample, take 36,143 values at most. So the
+ceiling leaves Vega-Lite's a third more than it needs. The copies that shapes make of their own parts have
+the same ceiling in a pool of their own; the most a real schema takes there is 1,176 (AsyncAPI's).
+
+**What weighed nothing.** The peak of `jlens check --schema` on Windows, of memory committed, and its time,
+0.39.0's and now:
+
+| The schema | KB | Before | After |
+|---|---:|---:|---:|
+| 16 `$ref`s to an object of 30,000 fields | 341 | 1,113 MB, 0.60 s | 586 MB, 0.36 s |
+| 30,000 `$ref`s, with `required` beside, to one of 100 fields that leads back to itself | 1,397 | 2,540 MB, 2.65 s | 812 MB, 0.94 s |
+| 1,000 to an object that requires 1,000 fields and lists none | 34 | 2,210 MB, 4.15 s | 19 MB, 0.03 s |
+| 1,000 to one of 1,000 fields whose schema is `true` | 38 | 2,208 MB, 0.79 s | 21 MB, 0.03 s |
+| 1,000 to one of 1,000 patterns whose schema is `true` | 38 | 1,290 MB, 0.57 s | 22 MB, 0.02 s |
+| 4,000 to one that requires its one field 8,000 times | 143 | 55 MB, 0.59 s | 33 MB, 0.03 s |
+| 1,000 to one with a keyword of the application's of 100 KB | 124 | 237 MB, 0.12 s | 25 MB, 0.03 s |
+
+The command holds the schema twice, its own and the language service's. The first two spend the budget
+as they may: their shapes are what half a million values make.
+
+**What a value holds.** A `Shape` is 528 bytes and a field 576 in its map. A map of fields took room for as
+many as its table of hashes has places, three for one field, and kept it: a clone does the same. The room is
+exact now, but where a few fields join more of them: made exact at each level of a chain of `$ref`s with a
+field beside each, it moved them all at each, 40% slower. The same schemas on both sides, that read again
+half a million values, on the Ryzen by the count of what the load allocates:
+
+| What the `$ref`s lead to | Before | After | Bytes a value |
+|---|---:|---:|---:|
+| 1 field | 697 ms, 408 MB | 578, 195 | 893 → 427 |
+| 15 fields | 364, 456 | 298, 256 | 1,006 → 565 |
+| 100 fields | 292, 297 | 245, 265 | 650 → 580 |
+| 15,000 fields | 443, 507 | 195, 267 | 1,121 → 589 |
+| 1,000 fields required, not listed | 2,037, 478 | 189, 271 | not counted → 590 |
+| a chain of 60 fields, one inside another | 623, 793 | 542, 284 | 1,750 → 627 |
+| a chain of 60 patterns | 367, 623 | 275, 252 | 2,706 → 557 |
+| a chain of 30, each with `then` | 880, 523 | 829, 267 | 1,155 → 590 |
+| a chain of 30 `anyOf` of 8 objects | 772, 220 | 663, 128 | 516 → 300 |
+| a chain of 60 fields, with a keyword beside the `$ref` | 986, 1,033 | 813, 342 | 1,718 → 607 |
+| closed tuples, 30 one inside another | 282, 268 | 260, 268 | 438 → 521 |
+| such tuples of a chain of fields, 10 MB: both pools | 2,263, 1,906 | 1,870, 842 | 2,031 → 898 |
+
+(The bytes of the closed tuples grow as the budget they are divided by went down.)
+
+**Long lists of required names** were walked in order for each name. On the Ryzen, twice the names took five
+times as long, and take twice now: 40,000 names in each of two branches of `anyOf` (681 KB) 10,116 ms → 22, in
+the schema and in a branch of `allOf` 10,313 → 17, over `additionalProperties` (340 KB) 2,444 → 21, and 60,000
+of `properties` (2 MB) 4,935 → 80. Those of `enum`, `const` and `examples` are walked so still: two `enum`s of
+32,000 values in `allOf`, 540 KB, take 5.4 s.
+
+**On the M1**, the least of 27 rounds, alternated in three passes:
+
+| Schema | Before | After | Time | Memory once loaded |
+|---|---:|---:|---:|---:|
+| Renovate | 351.7 ms | 225.9 | −35.8% | 264.2 → 134.3 MB |
+| Azure Pipelines | 324.3 | 305.3 | −5.9% | 45.4 → 45.0 |
+| AWS SAM | 240.8 | 238.2 | −1.1% | 4.7 → 4.6 (161.5 → 124.2 at its peak) |
+| AWS CloudFormation | 126.4 | 124.5 | −1.5% | 4.2 → 4.2 (117.5 → 86.0) |
+| Vega-Lite | 32.5 | 30.7 | −5.5% | 10.8 → 8.2 |
+| FHIR | 24.9 | 24.2 | −2.8% | 14.5 → 11.7 |
+| SARIF | 14.1 | 13.9 | −1.4% | 12.2 → 9.0 |
+| the session events | 12.5 | 12.3 | −1.6% | 2.0 → 1.8 |
+| AsyncAPI | 11.7 | 11.5 | −1.7% | 2.3 → 1.5 |
+
+GitLab's, ESLint's, Cargo's, GitHub's workflows, OpenAPI 3.0, a metaschema and Kubernetes', of 4 ms and
+less, are within 0.1 ms.
+
+**The same answers.** A program that links both loads found the same schema and report in 27 real schemas of
+28, and in 324,910 random ones of 324,911; the other two spend the budget beside their `$ref`s and are cut
+where each load's weights say. Renovate's keeps 14 definitions where it kept 16, and at 900 paths gives the
+same completions, hovers and warnings; the random one, the same warnings. With a budget of a few copies for
+the shapes, none of 325,740 loads is simplified by one side alone, and their warnings are the same.
+
+**Two things tried and left.** Counting a text under `const` as a value, as one of an `enum` counts, and not by
+its bytes alone, made Vega-Lite's keep three more definitions, so it weighs as before. And the names that a part
+of a schema requires, handed up as a set and not as a list, are 48 bytes more in the frame of each level: a
+chain of 56 `items` or more then opened a segment of the stack at each call on the 1 MB that Windows gives a
+main thread, and took 220 ms where it takes 65. The sets are made in functions apart from the recursion.
+
+The program, on the M1: `~/workspaces/logs/040-75`.

@@ -425,7 +425,8 @@ export interface LoadReport {
    * absent when every one was read whole. Their shapes repeat a part of their own (the positions
    * of a closed tuple as its items, the other fields of a branch of `allOf` beside each
    * pattern), and the copies of those parts would pass the load's budget, which is in
-   * proportion to the schema: they are left out, and nothing is warned where they stood.
+   * proportion to the schema up to a limit: they are left out, and nothing is warned where they
+   * stood.
    */
   simplified?: Simplified[];
 }

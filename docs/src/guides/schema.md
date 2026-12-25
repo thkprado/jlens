@@ -63,6 +63,10 @@ reference to a definition of the schema
 through it changes the definition, and so every place that refers to it: in that tree,
 `children[].label` describes the `label` of every node.
 
+Any other `$ref` is read as a copy of what it leads to, while the load has the budget for it: 16
+values for each of its documents', 100,000 at least, and at most half a million over their own,
+which take some 300 MB. Past it, what many `$ref`s lead to is kept once, as a definition too.
+
 ### A schema in several documents
 
 A `$ref` may lead to another document (`"$ref": "common.json#/$defs/person"`). jlens never
@@ -255,13 +259,14 @@ pattern beside a branch of `allOf` takes that branch's other fields too, a tuple
 branch of `anyOf` takes the items of another at each position, and a field that one branch of
 `anyOf` lists takes what another says of the fields it does not list. Nested, each repeats the
 copies inside it, so a schema of a few hundred bytes would copy millions of shapes. A load copies
-no more than its budget allows, which is in proportion to its documents, as for the targets of
-`$ref`s, and counts the text each copy keeps (a long `description`, a large `enum`) and the time
-that testing names against the patterns of `patternProperties` takes; past it, the copies are left
-out, and the places they stood for are unknown, so that nothing is warned there. The report lists
-the schemas read this way under `simplified`, each with its `place`, and the CLI and the language
-server name them in one warning. Only a schema nested this way, or one with hundreds of branches or
-of patterns side by side, comes near the budget: that of AWS CloudFormation, 7 MB, does not.
+no more than its budget allows, one as large as that of the
+[copies of `$ref`s](#1-infer-a-schema-from-samples), and counts the text each copy keeps (a long
+`description`, a large `enum`) and the time that testing names against the patterns of
+`patternProperties` takes; past it, the copies are left out, and the places they stood for are
+unknown, so that nothing is warned there. The report lists the schemas read this way under
+`simplified`, each with its `place`, and the CLI and the language server name them in one warning.
+Only a schema nested this way, or one with hundreds of branches or of patterns side by side, comes
+near the budget: that of AWS CloudFormation, 7 MB, does not.
 
 Left out, a narrowing keyword can still leave the typing less sure than the schema is: with
 `not: {"type": "null"}`, a field may still be `null` to it, and a field that `then` requires

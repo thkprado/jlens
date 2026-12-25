@@ -227,10 +227,6 @@ pub struct Shape {
     pub(crate) common_format: Option<Option<&'static str>>,
 }
 
-/// A derived clone would copy the shapes inside (fields, items, other fields) with no check
-/// of the stack: a schema the reader allows, cloned by `either_of`, overflowed a 256 KiB
-/// debug thread on Linux. Each shape is copied through [`jlens_core::stack::grow`]; listing
-/// the fields keeps a new one from being left out.
 /// The compiler's drop would drop the shapes inside by recursion, a few frames per level: a
 /// chain of shapes as deep as a value nests overflows a small stack, and the WebAssembly
 /// package's (0.39 #20). The shapes inside that hold shapes of their own are moved to a list and
@@ -294,11 +290,15 @@ impl Shape {
     }
 }
 
+/// A derived clone would copy the shapes inside (fields, items, other fields) with no check
+/// of the stack: a schema the reader allows, cloned by `either_of`, overflowed a 256 KiB
+/// debug thread on Linux. Each shape is copied through [`jlens_core::stack::grow`]; listing
+/// the fields keeps a new one from being left out.
 impl Clone for Shape {
     fn clone(&self) -> Self {
         jlens_core::stack::grow(|| Shape {
             types: self.types.clone(),
-            fields: self.fields.clone(),
+            fields: field_copies(&self.fields),
             items: self.items.clone(),
             prefix_items: self.prefix_items.clone(),
             minimum: self.minimum,
@@ -325,6 +325,14 @@ impl Clone for Shape {
             common_format: self.common_format,
         })
     }
+}
+
+/// A copy of `fields` with room for them alone: the map's own clone takes as much as its table
+/// of hashes has places for, three fields for one.
+fn field_copies(fields: &IndexMap<String, Field>) -> IndexMap<String, Field> {
+    let mut copies = IndexMap::with_capacity(fields.len());
+    copies.clone_from(fields);
+    copies
 }
 
 /// A derived comparison or serialization would follow the shapes inside with no check of the
