@@ -2215,4 +2215,18 @@ evaluations, `/usr/bin/time -l`), `regex` runs 0.1% fewer instructions in 0.9% f
 `$replace(text, /(\w)(\w*)/, 'x')` 1.4% more of both: its two groups are counted at each match.
 `$match` with the same pattern runs 1.8% more instructions, and with no group in it 0.3% fewer.
 
+**On Windows** (`cargo xtask growth`, twelve runs of each side at 1,000 and 4,000 items): its 266 rows
+are level at the median (+0.2%), and no regular expression grows faster than its input. The slowest
+rows, on paths the change does not reach, read 11 to 15% slower (`$not` of an array, a long comment
+compiled) and 1 to 8% with functions and loops aligned. They run as many instructions as before, within
+0.01% (callgrind); compiling a long pattern runs 0.2% more, and `$match` with no group 0.3% fewer.
+
+One full run read `$each` against a `Document` 15 times slower at every size, and `$filter` by index and
+`$map` with the array 12 and 9 times; none of 64 later runs of either side did. The seven cases tried
+make the same allocations before and after, and it is Windows' heap: a program with no jlens in it that
+holds blocks of one size, and allocates and frees one more, takes 2.3 to 3.3 µs for the pair, and not
+0.04, at one number of blocks held in every few hundred to two thousand. The command line, the C API and
+the Python package allocate with mimalloc. A row of `growth` that jumps so at every size is to be run
+again before it is followed.
+
 **Size.** 773 KiB gzipped, of the 800 of the budget, as before.
