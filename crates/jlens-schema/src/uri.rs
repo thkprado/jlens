@@ -5,6 +5,8 @@
 //! normalized but the dot segments of a path. A base may be relative, or empty, as that of a
 //! document given with no URI is; a reference is then resolved against its path alone.
 
+use std::borrow::Cow;
+
 /// The components of a URI reference.
 struct Parts<'a> {
     scheme: Option<&'a str>,
@@ -116,7 +118,10 @@ pub(crate) fn resolve(base: &str, reference: &str) -> String {
             }
         }
     }
-    let mut out = String::new();
+    // A load keeps it: no more room than the text takes.
+    let parts = [scheme, authority, Some(&path), query, r.fragment];
+    let bytes: usize = parts.iter().flatten().map(|part| part.len() + 2).sum();
+    let mut out = String::with_capacity(bytes);
     if let Some(scheme) = scheme {
         out.push_str(scheme);
         out.push(':');
@@ -144,6 +149,11 @@ pub(crate) fn is_file(uri: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("file"))
 }
 
+/// Whether `reference` begins with a scheme, so that no base says anything of it.
+pub(crate) fn is_absolute(reference: &str) -> bool {
+    parse(reference).scheme.is_some()
+}
+
 /// Whether `reference` is a relative-path reference (`common.json`, `../shared/a.json#/x`):
 /// no scheme, no authority, and a path that does not start with a slash.
 pub(crate) fn is_relative_path(reference: &str) -> bool {
@@ -157,9 +167,9 @@ pub(crate) fn split_fragment(uri: &str) -> (&str, &str) {
 }
 
 /// `text` with its `%XX` escapes read; `None` when what they give is not UTF-8.
-pub(crate) fn percent_decode(text: &str) -> Option<String> {
+pub(crate) fn percent_decode(text: &str) -> Option<Cow<'_, str>> {
     if !text.contains('%') {
-        return Some(text.to_owned());
+        return Some(Cow::Borrowed(text));
     }
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -177,7 +187,7 @@ pub(crate) fn percent_decode(text: &str) -> Option<String> {
             }
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().map(Cow::Owned)
 }
 
 /// The path of the document `uri` from the folder of the document `base`, with `/` between

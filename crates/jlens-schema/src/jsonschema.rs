@@ -14,6 +14,7 @@
 //! | `x-jlens-domain` | An open domain: an identifier the application fetches the values of |
 //! | `x-jlens-samples` | (root) Number of sample documents inferred from |
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +28,9 @@ use crate::shape::{
     Definitions, Field, JsonType, MAX_LEVELS, OtherFields, Pattern, Schema, Shape, UNKNOWN,
     same_value,
 };
-use crate::uri::{is_file, is_relative_path, percent_decode, relative, resolve, split_fragment};
+use crate::uri::{
+    is_absolute, is_file, is_relative_path, percent_decode, relative, resolve, split_fragment,
+};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -279,7 +282,7 @@ impl<'d> SchemaLoader<'d> {
         // and the schema imported once, at the end (0.40 #61).
         let given = Given::default();
         let mut answers = given.0.iter();
-        let mut asked: HashSet<String> = HashSet::new();
+        let mut asked: HashSet<usize> = HashSet::new();
         let mut index = self.index(uri, document);
         let mut reached = Reached::new(document);
         loop {
@@ -291,12 +294,13 @@ impl<'d> SchemaLoader<'d> {
                 let Some(answer) = answers.next() else {
                     break;
                 };
+                let uri = index.uris[missing].clone();
                 // A `file:` document that only absolute paths lead to, written so or through an
                 // `$id`, is not beside the schema.
-                let beside = by_path || !is_file(&missing);
-                let relative = beside.then(|| relative(&base, &missing)).flatten();
-                if let Some(document) = give(&missing, relative.as_deref())? {
-                    let (uri, document) = answer.get_or_init(|| (missing.clone(), document));
+                let beside = by_path || !is_file(&uri);
+                let relative = beside.then(|| relative(&base, &uri)).flatten();
+                if let Some(document) = give(&uri, relative.as_deref())? {
+                    let (uri, document) = answer.get_or_init(|| (uri, document));
                     index.add(uri, document);
                 }
                 asked.insert(missing);
@@ -340,6 +344,11 @@ impl Drop for Given {
 
 /// What a load has to tell of its JSON Schema ([`SchemaLoader::load`]): what it did not read,
 /// and the tuples it read that say nothing of the items after them.
+///
+/// A text of the report repeats what the schema writes once: a place, the names of all that is
+/// around it, a URI, the `$id` it is resolved against. Those longer than 256 bytes count in a
+/// budget, in proportion to the schema up to a limit and of 25 MB at least. Past it, which no
+/// schema gets to unless it is made to, each has its two ends alone, with `…` between them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct LoadReport {
@@ -381,13 +390,9 @@ impl LoadReport {
     /// The URIs of the documents that were not given, each once: with them, the load would
     /// follow the `$ref`s that lead there.
     pub fn documents(&self) -> Vec<&str> {
-        let mut out = Vec::new();
-        for uri in self.unresolved.iter().filter_map(|u| u.document.as_deref()) {
-            if !out.contains(&uri) {
-                out.push(uri);
-            }
-        }
-        out
+        let documents = (self.unresolved.iter()).filter_map(|u| u.document.as_deref());
+        let each: IndexSet<&str> = documents.collect();
+        each.into_iter().collect()
     }
 }
 
@@ -471,6 +476,10 @@ pub struct Simplified {
 
 /// The `$ref` to the document itself.
 const ROOT: &str = "#";
+/// The name of a place that is missing, where the load has no name to give it: its `$ref` has no
+/// base that is known, or its URI would pass the budget ([`Texts`]). It leads nowhere, in a
+/// document written back too, and no definition has it.
+const NOWHERE: &str = "#/…";
 /// The keywords that, beside the `$ref` of a schema, hold for its target too: the target is
 /// copied in the place of the `$ref`, a definition too, as a shape that refers to a definition
 /// has its shape or its own ([`Shape::references`]), not both: those that hold of its
@@ -550,6 +559,35 @@ fn drop_unreferenced(root: &Shape, definitions: &mut Definitions) {
         let reached: HashSet<String> = reached.into_iter().map(str::to_owned).collect();
         definitions.retain(|name, _| reached.contains(name));
     }
+}
+
+/// A step of a JSON Pointer, from a value to one inside it.
+#[derive(Clone, Copy)]
+enum Step<'d> {
+    Field(&'d str),
+    Item(usize),
+}
+
+/// Adds `step` to a JSON Pointer.
+fn push_step(pointer: &mut String, step: Step<'_>) {
+    pointer.push('/');
+    match step {
+        Step::Field(mut name) => {
+            while let Some(at) = name.find(['~', '/']) {
+                let (before, rest) = name.split_at(at);
+                pointer.push_str(before);
+                pointer.push_str(if rest.starts_with('~') { "~0" } else { "~1" });
+                name = &rest[1..];
+            }
+            pointer.push_str(name);
+        }
+        Step::Item(at) => pointer.push_str(&at.to_string()),
+    }
+}
+
+/// Whether `value` may have others inside.
+fn holds_values(value: &JsonValue) -> bool {
+    value.is_object() || value.is_array()
 }
 
 /// Where [`Schema::to_json_schema`] writes the definitions.
@@ -1152,6 +1190,80 @@ impl Copies {
     }
 }
 
+/// The text that a load makes, which its documents do not hold as it is: the URIs that `$id`s and
+/// `$ref`s resolve to, the names of the places that are missing, and where the report says each
+/// thing is. The documents write once what each repeats, a long `$id` or the name of a field, and
+/// each place that needs it would have a copy: 4,000 `$ref`s under an `$id` of 200 KB took 1.8 GB
+/// (0.40 #77). So what one text can stand for is made once, and the rest weighs as the text of a
+/// copy does, [`TEXT_PER_VALUE`] bytes as a value of the load's budget, in a pool of its own. One
+/// no longer than that weighs nothing: the value that needs it is counted.
+#[derive(Default)]
+struct Texts {
+    /// The bytes made.
+    made: u64,
+    /// The bytes that may be.
+    most: u64,
+}
+
+impl Texts {
+    /// Takes the budget of documents that have `values`.
+    fn allow(&mut self, values: u64) {
+        self.most = load_budget(values).saturating_mul(TEXT_PER_VALUE);
+    }
+
+    /// Whether the budget has room for a text of `bytes`, which then counts in it.
+    fn room_for(&mut self, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        if bytes <= TEXT_PER_VALUE {
+            return true;
+        }
+        let made = self.made.saturating_add(bytes);
+        let within = made <= self.most;
+        if within {
+            self.made = made;
+        }
+        within
+    }
+
+    /// `parts`, one after another; past the budget, their two ends ([`ends`]).
+    fn join(&mut self, parts: &[&str]) -> String {
+        match self.room_for(parts.iter().map(|part| part.len()).sum()) {
+            true => parts.concat(),
+            false => ends(parts),
+        }
+    }
+}
+
+/// The bytes that [`ends`] keeps of each end of a text, at most.
+const END: usize = 100;
+
+/// The two ends of the text that `parts` are, one after another, with `…` between them.
+fn ends(parts: &[&str]) -> String {
+    let mut first = String::new();
+    for part in parts {
+        let mut end = part.len().min(END - first.len());
+        while !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        first.push_str(&part[..end]);
+        if end < part.len() {
+            break;
+        }
+    }
+    let mut last = String::new();
+    for part in parts.iter().rev() {
+        let mut start = part.len() - part.len().min(END - last.len());
+        while !part.is_char_boundary(start) {
+            start += 1;
+        }
+        last.insert_str(0, &part[start..]);
+        if start > 0 {
+            break;
+        }
+    }
+    first + "…" + &last
+}
+
 /// The weight of `shape` in the load's budget, the shapes inside included, while it is no more
 /// than `limit`: one for each shape, and the weight of what each keeps ([`shape_weight`]).
 fn shapes_within(shape: &Shape, limit: u64) -> Option<u64> {
@@ -1283,21 +1395,30 @@ enum Target {
 struct Index<'d> {
     /// The documents with the URIs they were given with, the one to read first.
     documents: Vec<(&'d str, &'d JsonValue)>,
-    /// From the URI of each document and of each schema with an `$id` to its root, and from
-    /// `uri#anchor` to the schema with that `$anchor`, in the order they were added: the first
-    /// of two with the same name counts, so that a place never changes once it is here.
-    places: IndexMap<String, &'d JsonValue>,
+    /// The URIs of the documents, of the schemas with an `$id` and of what the `$ref`s lead to,
+    /// without their fragments. All else tells one by its place here, so that each is kept
+    /// once, however many `$ref`s are resolved against it (0.40 #77).
+    uris: IndexSet<String>,
+    /// From each URI that a document or a schema with an `$id` has to its root, under no name,
+    /// and from the URI and an `$anchor` to the schema that has it, in the order they were
+    /// added: the first of two with the same name counts, so that a place never changes once it
+    /// is here.
+    places: IndexMap<(usize, &'d str), &'d JsonValue>,
     references: Vec<Reference<'d>>,
     /// The number of JSON values, with the weight of what the shapes keep of them as written
     /// ([`kept_weight`]).
     values: u64,
+    /// What the URIs take of the load's budget of text.
+    texts: Texts,
 }
 
 /// A schema with a `$ref`.
 struct Reference<'d> {
     schema: &'d JsonValue,
-    /// The `$ref` resolved against its base.
-    uri: String,
+    /// The document it leads to, by the place of its URI among the index's.
+    document: usize,
+    /// Its fragment as written, with its `#`; empty where it has none.
+    fragment: &'d str,
     /// Whether it is a relative path that no `$id` but relative paths stands between it and
     /// its document (see [`UnresolvedRef::by_path`]).
     by_path: bool,
@@ -1310,45 +1431,48 @@ impl<'d> Index<'d> {
         let first = self.documents.is_empty();
         self.documents.push((uri, document));
         let base = split_fragment(&resolve("", uri)).0.to_owned();
-        self.places.entry(base.clone()).or_insert(document);
+        let base = self.uris.insert_full(base).0;
+        self.places.entry((base, "")).or_insert(document);
         // Iterative, so that a deep document cannot overflow the stack. A value is read as a
         // schema, or as a map from names to schemas (`properties`), whose own names are not
         // keywords.
-        // With each value, whether every `$id` above it that is not the first document's own is
-        // a relative path, so that its base is still a path from the document's.
-        let mut pending = vec![(document, std::rc::Rc::<str>::from(base), true, true)];
+        // With each value, its base, unless the budget had no room for it; and whether every
+        // `$id` above it that is not the first document's own is a relative path, so that its
+        // base is still a path from the document's.
+        let mut pending = vec![(document, Some(base), true, true)];
         while let Some((node, mut base, schema, mut by_path)) = pending.pop() {
             self.values += 1;
             match node {
                 JsonValue::Object(map) if schema => {
                     self.values = self.values.saturating_add(kept_weight(map));
                     let text = |key: &str| map.get(key).and_then(JsonValue::as_str);
+                    let mut names = [None, text("$anchor")];
                     match text("$id").map(|id| (id, id.strip_prefix('#'))) {
                         // Until draft-07, an anchor was an `$id` that is a fragment alone.
-                        Some((_, Some(anchor))) => {
-                            let place = format!("{base}#{anchor}");
-                            self.places.entry(place).or_insert(node);
-                        }
+                        Some((_, anchor @ Some(_))) => names[0] = anchor,
                         Some((id, None)) => {
-                            let uri = resolve(&base, id);
-                            let uri = split_fragment(&uri).0;
-                            self.places.entry(uri.to_owned()).or_insert(node);
-                            base = uri.into();
+                            base = self.resolved(base, split_fragment(id).0);
+                            names[0] = Some("");
                             by_path &=
                                 is_relative_path(id) || (first && std::ptr::eq(node, document));
                         }
                         None => {}
                     }
-                    if let Some(anchor) = text("$anchor") {
-                        let place = format!("{base}#{anchor}");
-                        self.places.entry(place).or_insert(node);
+                    if let Some(base) = base {
+                        for name in names.into_iter().flatten() {
+                            self.places.entry((base, name)).or_insert(node);
+                        }
                     }
                     if let Some(reference) = text("$ref") {
-                        self.references.push(Reference {
-                            schema: node,
-                            uri: resolve(&base, reference),
-                            by_path: by_path && is_relative_path(reference),
-                        });
+                        let path = split_fragment(reference).0;
+                        if let Some(document) = self.resolved(base, path) {
+                            self.references.push(Reference {
+                                schema: node,
+                                document,
+                                fragment: &reference[path.len()..],
+                                by_path: by_path && is_relative_path(reference),
+                            });
+                        }
                     }
                     for (key, value) in map {
                         match key.as_str() {
@@ -1358,42 +1482,62 @@ impl<'d> Index<'d> {
                             _ if key.starts_with("x-") => {}
                             "properties" | "patternProperties" | "dependentSchemas"
                             | "dependencies" | "$defs" | "definitions" => {
-                                pending.push((value, base.clone(), false, by_path));
+                                pending.push((value, base, false, by_path));
                             }
-                            _ => pending.push((value, base.clone(), true, by_path)),
+                            _ => pending.push((value, base, true, by_path)),
                         }
                     }
                 }
                 JsonValue::Object(map) => {
                     let children = map.values();
-                    pending.extend(children.map(|value| (value, base.clone(), true, by_path)));
+                    pending.extend(children.map(|value| (value, base, true, by_path)));
                 }
                 JsonValue::Array(items) => {
                     let children = items.iter();
-                    pending.extend(children.map(|value| (value, base.clone(), true, by_path)));
+                    pending.extend(children.map(|value| (value, base, true, by_path)));
                 }
                 _ => {}
             }
         }
     }
 
-    /// The place `uri` names; otherwise the document that is missing, or `None` when the
-    /// document is there without that place.
-    fn find(&self, uri: &str) -> Result<&'d JsonValue, Option<String>> {
-        let (document, fragment) = split_fragment(uri);
-        let root = *self
-            .places
-            .get(document)
-            .ok_or_else(|| Some(document.to_owned()))?;
-        if fragment.is_empty() {
-            return Ok(root);
+    /// `reference`, which has no fragment, resolved against the URI at `base`: the place of what
+    /// it gives among the index's URIs, added when it is new. `None` when the base is not known
+    /// and the reference needs one, and when the budget has no room for the text.
+    fn resolved(&mut self, base: Option<usize>, reference: &str) -> Option<usize> {
+        // A fragment alone names a place of the base, whose text is not made again.
+        if reference.is_empty() {
+            return base;
         }
-        let fragment = percent_decode(fragment).ok_or(None)?;
-        if fragment.starts_with('/') {
-            root.pointer(&fragment).ok_or(None)
+        let base = match is_absolute(reference) {
+            true => "",
+            false => self.uris.get_index(base?)?,
+        };
+        self.texts.allow(self.values);
+        if !self.texts.room_for(base.len() + reference.len()) {
+            return None;
+        }
+        let uri = resolve(base, reference);
+        Some(self.uris.insert_full(uri).0)
+    }
+
+    /// Whether a document, or a schema with an `$id`, has the URI at `document`.
+    fn has(&self, document: usize) -> bool {
+        self.places.contains_key(&(document, ""))
+    }
+
+    /// The place that `reference` leads to; `None` when its document is missing
+    /// ([`Index::has`]), or is there without that place.
+    fn find(&self, reference: &Reference<'d>) -> Option<&'d JsonValue> {
+        let document = reference.document;
+        let root = *self.places.get(&(document, ""))?;
+        let fragment = percent_decode(split_fragment(reference.fragment).1)?;
+        if fragment.is_empty() {
+            Some(root)
+        } else if fragment.starts_with('/') {
+            root.pointer(&fragment)
         } else {
-            let anchor = format!("{document}#{fragment}");
-            self.places.get(&anchor).copied().ok_or(None)
+            self.places.get(&(document, &*fragment)).copied()
         }
     }
 }
@@ -1408,9 +1552,9 @@ struct Reached<'d> {
     pending: Vec<(&'d JsonValue, Depth)>,
     /// The `$ref`s that led to nothing, by their places among the index's, each under the name
     /// that would change that, once the index has it: the URI of the document that is missing,
-    /// or that of the `$anchor` its document does not have, as another document may hold a
+    /// or that URI and the `$anchor` its document does not have, as another document may hold a
     /// schema with that document's `$id`.
-    waiting: HashMap<String, Vec<usize>>,
+    waiting: HashMap<(usize, Cow<'d, str>), Vec<usize>>,
     /// The place of each schema with a `$ref` among those of the index, by its address.
     references: HashMap<usize, usize>,
     /// How many of the index's names, and how many of its `$ref`s, were looked at.
@@ -1429,9 +1573,10 @@ impl<'d> Reached<'d> {
     }
 
     /// Goes on from where the last call stopped, with the documents `index` was given since:
-    /// the URIs of the documents missing for the `$ref`s met now, in that order, each with
-    /// whether one of them leads there as a path ([`Reference::by_path`]).
-    fn missing(&mut self, index: &Index<'d>) -> IndexMap<String, bool> {
+    /// the documents missing for the `$ref`s met now, in that order, each by the place of its
+    /// URI among the index's, with whether one of the `$ref`s leads there as a path
+    /// ([`Reference::by_path`]).
+    fn missing(&mut self, index: &Index<'d>) -> IndexMap<usize, bool> {
         let mut missing = IndexMap::new();
         let (names, references) = self.looked_at;
         for (at, reference) in index.references.iter().enumerate().skip(references) {
@@ -1439,8 +1584,9 @@ impl<'d> Reached<'d> {
         }
         self.looked_at = (index.places.len(), index.references.len());
         self.look(index, &mut missing);
-        for name in index.places.keys().skip(names) {
-            for at in self.waiting.remove(name).unwrap_or_default() {
+        for &(document, name) in index.places.keys().skip(names) {
+            let waiting = self.waiting.remove(&(document, Cow::Borrowed(name)));
+            for at in waiting.unwrap_or_default() {
                 self.follow(index, at, &mut missing);
                 self.look(index, &mut missing);
             }
@@ -1450,7 +1596,7 @@ impl<'d> Reached<'d> {
 
     /// Looks at the pending schemas, and at those they lead to, in the order the import reads
     /// them.
-    fn look(&mut self, index: &Index<'d>, missing: &mut IndexMap<String, bool>) {
+    fn look(&mut self, index: &Index<'d>, missing: &mut IndexMap<usize, bool>) {
         while let Some((schema, depth)) = self.pending.pop() {
             let Some(map) = schema.as_object() else {
                 continue;
@@ -1471,23 +1617,22 @@ impl<'d> Reached<'d> {
     }
 
     /// Follows the `$ref` at `at` among those of `index`.
-    fn follow(&mut self, index: &Index<'d>, at: usize, missing: &mut IndexMap<String, bool>) {
-        let Reference { uri, by_path, .. } = &index.references[at];
-        let name = match index.find(uri) {
-            Ok(target) => return self.pending.push((target, Depth::default())),
-            Err(Some(document)) => {
-                *missing.entry(document.clone()).or_default() |= by_path;
-                document
+    fn follow(&mut self, index: &Index<'d>, at: usize, missing: &mut IndexMap<usize, bool>) {
+        let reference = &index.references[at];
+        if let Some(target) = index.find(reference) {
+            return self.pending.push((target, Depth::default()));
+        }
+        let document = reference.document;
+        let name = if index.has(document) {
+            match percent_decode(split_fragment(reference.fragment).1) {
+                Some(anchor) => anchor,
+                None => return,
             }
-            Err(None) => {
-                let (document, fragment) = split_fragment(uri);
-                match percent_decode(fragment) {
-                    Some(anchor) => format!("{document}#{anchor}"),
-                    None => return,
-                }
-            }
+        } else {
+            *missing.entry(document).or_default() |= reference.by_path;
+            Cow::Borrowed("")
         };
-        self.waiting.entry(name).or_default().push(at);
+        self.waiting.entry((document, name)).or_default().push(at);
     }
 }
 
@@ -1495,6 +1640,8 @@ impl<'d> Reached<'d> {
 struct Importer<'d> {
     /// The documents with the URIs they were given with, the one to read first.
     documents: Vec<(&'d str, &'d JsonValue)>,
+    /// The URIs of the index ([`Index::uris`]).
+    uris: IndexSet<String>,
     /// What the `$ref` of each schema leads to, by the schema's address.
     references: HashMap<usize, Target>,
     /// The places that `$ref`s lead to.
@@ -1506,9 +1653,10 @@ struct Importer<'d> {
     names: Vec<Option<String>>,
     /// The document itself among the targets, when a `$ref` leads to it.
     root: Option<usize>,
-    /// The URIs that lead to nothing, which are the names their places refer to, each with
-    /// the document that is missing.
-    missing: IndexMap<String, Option<String>>,
+    /// What `$ref`s lead to that is nowhere, whose places refer to it by its URI
+    /// ([`Importer::nowhere`]): the document, by the place of its URI in `uris`, and the
+    /// fragment as written; and whether it is the document that is missing.
+    missing: IndexMap<(usize, &'d str), bool>,
     /// The `$ref`s the import met that lead to nothing: the schema's address, and its text
     /// and what it is missing.
     unresolved: IndexMap<usize, (&'d str, Option<usize>)>,
@@ -1522,6 +1670,8 @@ struct Importer<'d> {
     /// addresses.
     open_tuples: IndexSet<usize>,
     definitions: Definitions,
+    /// How many times each name that was not free was asked for ([`Importer::free_name`]).
+    renamed: HashMap<String, usize>,
     /// The definitions still to read: their names and their targets.
     pending: Vec<(String, &'d JsonValue)>,
     /// The number of values each target reads.
@@ -1546,13 +1696,15 @@ struct Importer<'d> {
     /// The schemas read less closely than they are written, as copies were left out under
     /// them ([`Copies`]): their addresses.
     simplified: IndexSet<usize>,
+    /// The text the load may still make.
+    texts: Texts,
 }
 
 impl<'d> Importer<'d> {
     /// The import of `document`, the first of `index`.
     fn new(mut index: Index<'d>, document: &'d JsonValue) -> Self {
         let mut targets: IndexMap<usize, &'d JsonValue> = IndexMap::new();
-        let mut missing = IndexMap::new();
+        let mut missing: IndexMap<(usize, &'d str), bool> = IndexMap::new();
         let mut references = HashMap::with_capacity(index.references.len());
         let mut by_path = HashSet::new();
         for reference in std::mem::take(&mut index.references) {
@@ -1560,9 +1712,13 @@ impl<'d> Importer<'d> {
             if reference.by_path {
                 by_path.insert(schema);
             }
-            let target = match index.find(&reference.uri) {
-                Ok(target) => Target::Found(targets.insert_full(address(target), target).0),
-                Err(document) => Target::Missing(missing.insert_full(reference.uri, document).0),
+            let target = match index.find(&reference) {
+                Some(target) => Target::Found(targets.insert_full(address(target), target).0),
+                None => {
+                    let place = (reference.document, reference.fragment);
+                    let absent = !index.has(reference.document);
+                    Target::Missing(missing.insert_full(place, absent).0)
+                }
             };
             references.insert(schema, target);
         }
@@ -1609,12 +1765,15 @@ impl<'d> Importer<'d> {
             levels.push(deepest);
         }
         let budget = load_budget(index.values);
+        let mut texts = index.texts;
+        texts.allow(index.values);
         let (mut kept, mut sizes, total) =
             kept_as_definitions(&edges, &own, root.unwrap_or(targets.len()), budget);
         kept.truncate(targets.len());
         sizes.truncate(targets.len());
         Importer {
             documents: index.documents,
+            uris: index.uris,
             references,
             names: vec![None; targets.len()],
             targets,
@@ -1626,6 +1785,7 @@ impl<'d> Importer<'d> {
             unread: IndexMap::new(),
             open_tuples: IndexSet::new(),
             definitions: Definitions::new(),
+            renamed: HashMap::new(),
             pending: Vec::new(),
             sizes,
             levels,
@@ -1636,6 +1796,7 @@ impl<'d> Importer<'d> {
             inherit: None,
             shape_copies: Copies::new(budget),
             simplified: IndexSet::new(),
+            texts,
         }
     }
 
@@ -1681,18 +1842,69 @@ impl<'d> Importer<'d> {
         // `#/$defs/node` is named `node`, its escapes read, as the export writes it back; any
         // other by its text.
         let decoded = percent_decode(reference);
-        let mut name = match decoded.as_deref().and_then(|r| r.strip_prefix(DEFINITIONS)) {
+        let name = match decoded.as_deref().and_then(|r| r.strip_prefix(DEFINITIONS)) {
             Some(name) if !name.contains('/') => name.replace("~1", "/").replace("~0", "~"),
             _ => reference.to_owned(),
         };
-        // A name that leads to nothing must stay one.
-        while self.definitions.contains_key(&name) || self.missing.contains_key(&name) {
-            name.push('\'');
-        }
+        let name = self.free_name(name);
         // Its place among the definitions is that of the first reference to it.
         self.definitions.insert(name.clone(), Shape::default());
         self.pending.push((name.clone(), node));
         name
+    }
+
+    /// `name`, or one made from it when it is taken: with a `'` after it, and from the second time
+    /// on the number of times it was asked for. Every place that refers to the definition holds
+    /// its name, so none is longer than what weighs as one value: a longer one is cut to its two
+    /// ends.
+    fn free_name(&mut self, mut name: String) -> String {
+        const MOST: usize = TEXT_PER_VALUE as usize;
+        /// The room for a `'` and a number after it.
+        const NUMBER: usize = 21;
+        if name.len() > MOST {
+            name = ends(&[&name]);
+        }
+        if !self.is_taken(&name) {
+            return name;
+        }
+        if name.len() > MOST - NUMBER {
+            name = ends(&[&name]);
+        }
+        let mut times = self.renamed.remove(&name).unwrap_or(0);
+        let free = loop {
+            times += 1;
+            let free = match times {
+                1 => format!("{name}'"),
+                _ => format!("{name}'{times}"),
+            };
+            if !self.is_taken(&free) {
+                break free;
+            }
+        };
+        self.renamed.insert(name, times);
+        free
+    }
+
+    /// Whether a definition has `name`, or a `$ref` that leads to nothing, which must stay so.
+    fn is_taken(&self, name: &str) -> bool {
+        let (document, _) = split_fragment(name);
+        let fragment = &name[document.len()..];
+        self.definitions.contains_key(name)
+            || name == NOWHERE
+            || (self.uris.get_index_of(document))
+                .is_some_and(|document| self.missing.contains_key(&(document, fragment)))
+    }
+
+    /// The name that a place refers to where its `$ref` leads to nothing, the one at `missing`:
+    /// the URI it resolves to, or [`NOWHERE`] when the budget has no room for it.
+    fn nowhere(&mut self, missing: usize) -> String {
+        let place = self.missing.get_index(missing);
+        let uri = place.and_then(|((document, fragment), _)| {
+            let document = self.uris.get_index(*document)?;
+            let room = self.texts.room_for(document.len() + fragment.len());
+            room.then(|| [document, *fragment].concat())
+        });
+        uri.unwrap_or_else(|| NOWHERE.to_owned())
     }
 
     /// The shape in the place of the `$ref` of schema `node`, and the fields its target
@@ -1733,16 +1945,13 @@ impl<'d> Importer<'d> {
             Some(Target::Missing(missing)) => {
                 self.unresolved
                     .insert(address(node), (reference, Some(missing)));
-                self.missing
-                    .get_index(missing)
-                    .map(|m| m.0.clone())
-                    .unwrap_or_default()
+                self.nowhere(missing)
             }
-            // A schema where none is expected, under `examples` say, that a `$ref` led to: its
-            // base is not known.
+            // Its base is not known: a schema where none is expected, under `examples` say,
+            // that a `$ref` led to, or one whose URI the budget had no room for.
             None => {
                 self.unresolved.insert(address(node), (reference, None));
-                return Ok((Shape::default(), Vec::new()));
+                NOWHERE.to_owned()
             }
         };
         Ok((Shape::referring(name), Vec::new()))
@@ -1780,76 +1989,96 @@ impl<'d> Importer<'d> {
 
     /// What the import did not follow or read, and the open tuples it met, with the place of
     /// each schema.
-    fn report(&self) -> LoadReport {
+    fn report(&mut self) -> LoadReport {
+        let texts = &mut self.texts;
+        // Their places are looked for only once there are some, as most loads have nothing to
+        // report.
         let mut report = LoadReport::default();
-        // The places are looked for only now, as most loads have nothing to report.
-        let wanted: HashSet<usize> = (self.unresolved.keys())
-            .chain(self.unread.keys())
-            .chain(&self.open_tuples)
-            .chain(&self.simplified)
-            .copied()
-            .collect();
-        if wanted.is_empty() {
-            return report;
-        }
-        let mut places: HashMap<usize, String> = HashMap::new();
-        'documents: for (uri, document) in &self.documents {
-            let mut pending = vec![(*document, String::new())];
-            while let Some((node, pointer)) = pending.pop() {
-                let children: Vec<(&JsonValue, String)> = match node {
-                    JsonValue::Object(map) => map
-                        .iter()
-                        .map(|(key, value)| {
-                            let key = key.replace('~', "~0").replace('/', "~1");
-                            (value, format!("{pointer}/{key}"))
-                        })
-                        .collect(),
-                    JsonValue::Array(items) => items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, value)| (value, format!("{pointer}/{i}")))
-                        .collect(),
-                    _ => continue,
-                };
-                if wanted.contains(&address(node)) {
-                    places
-                        .entry(address(node))
-                        .or_insert_with(|| format!("{uri}#{pointer}"));
-                    if places.len() == wanted.len() {
-                        break 'documents;
-                    }
-                }
-                pending.extend(children);
-            }
-        }
         for (node, (reference, missing)) in &self.unresolved {
             let (uri, document) = match missing.and_then(|m| self.missing.get_index(m)) {
-                Some((uri, document)) => (uri.clone(), document.clone()),
+                Some(((document, fragment), absent)) => {
+                    let document = self.uris[*document].as_str();
+                    let uri = texts.join(&[document, fragment]);
+                    (uri, absent.then(|| texts.join(&[document])))
+                }
                 None => ((*reference).to_owned(), None),
             };
             report.unresolved.push(UnresolvedRef {
-                place: places.get(node).cloned().unwrap_or_default(),
+                place: String::new(),
                 reference: (*reference).to_owned(),
                 uri,
                 document,
                 by_path: self.by_path.contains(node),
             });
         }
-        for (node, keyword) in &self.unread {
+        for keyword in self.unread.values() {
             report.unread.push(UnreadKeyword {
-                place: places.get(node).cloned().unwrap_or_default(),
+                place: String::new(),
                 keyword: (*keyword).to_owned(),
             });
         }
-        for node in &self.open_tuples {
-            report.open_tuples.push(OpenTuple {
-                place: places.get(node).cloned().unwrap_or_default(),
-            });
+        for _ in &self.open_tuples {
+            let place = String::new();
+            report.open_tuples.push(OpenTuple { place });
         }
-        for node in &self.simplified {
-            report.simplified.push(Simplified {
-                place: places.get(node).cloned().unwrap_or_default(),
-            });
+        for _ in &self.simplified {
+            let place = String::new();
+            report.simplified.push(Simplified { place });
+        }
+        let mut wanted = self.unresolved.len()
+            + self.unread.len()
+            + self.open_tuples.len()
+            + self.simplified.len();
+        for (uri, document) in &self.documents {
+            // The JSON Pointer of the value looked at. It begins with those of the values around
+            // it, each of whose lengths comes with what is inside it, so no other is kept.
+            let mut pointer = String::new();
+            let mut pending = vec![(*document, 0, None)];
+            while wanted > 0
+                && let Some((node, around, step)) = pending.pop()
+            {
+                pointer.truncate(around);
+                if let Some(step) = step {
+                    push_step(&mut pointer, step);
+                }
+                let around = pointer.len();
+                let first = pending.len();
+                match node {
+                    JsonValue::Object(map) => {
+                        let schema = address(node);
+                        let mut found = |place: Option<&mut String>| {
+                            if let Some(place) = place
+                                && place.is_empty()
+                            {
+                                *place = texts.join(&[uri, "#", &pointer]);
+                                wanted -= 1;
+                            }
+                        };
+                        let at = self.unresolved.get_index_of(&schema);
+                        found(at.map(|at| &mut report.unresolved[at].place));
+                        let at = self.unread.get_index_of(&schema);
+                        found(at.map(|at| &mut report.unread[at].place));
+                        let at = self.open_tuples.get_index_of(&schema);
+                        found(at.map(|at| &mut report.open_tuples[at].place));
+                        let at = self.simplified.get_index_of(&schema);
+                        found(at.map(|at| &mut report.simplified[at].place));
+                        let children = map.iter().filter(|(_, value)| holds_values(value));
+                        pending.extend(
+                            children.map(|(name, value)| (value, around, Some(Step::Field(name)))),
+                        );
+                    }
+                    JsonValue::Array(items) => {
+                        let children = items.iter().enumerate();
+                        let children = children.filter(|(_, value)| holds_values(value));
+                        pending.extend(
+                            children.map(|(i, value)| (value, around, Some(Step::Item(i)))),
+                        );
+                    }
+                    _ => {}
+                }
+                // In their order, so that past the budget the first places are whole.
+                pending[first..].reverse();
+            }
         }
         report
     }
@@ -3636,6 +3865,39 @@ mod tests {
                 "case {at}"
             );
         }
+    }
+
+    #[test]
+    fn a_text_past_the_budget_has_its_two_ends() {
+        let long = "k".repeat(300);
+        let mut texts = Texts::default();
+        texts.allow(0);
+        assert_eq!(texts.most, LEAST_BUDGET * TEXT_PER_VALUE);
+        texts.made = texts.most - 700;
+        assert_eq!(texts.join(&[&long, "#", "/a"]), format!("{long}#/a"));
+        assert_eq!(texts.join(&[&long, "#", "/b"]), format!("{long}#/b"));
+        let cut = |first: &str, last: &str| format!("{first}…{last}");
+        let ks = |n: usize| "k".repeat(n);
+        assert_eq!(
+            texts.join(&[&long, "#", "/c"]),
+            cut(&ks(100), &format!("{}#/c", ks(97)))
+        );
+        // One that weighs no more than the value it is for is always whole.
+        assert_eq!(
+            texts.join(&[&ks(250), "#/dddd"]),
+            format!("{}#/dddd", ks(250))
+        );
+        assert_eq!(texts.most - texts.made, 94);
+        // A character is whole or left out, at the end of a part or inside one.
+        let accents = "é".repeat(150);
+        assert_eq!(
+            ends(&["a", &accents]),
+            cut(&format!("a{}", "é".repeat(49)), &"é".repeat(50))
+        );
+        assert_eq!(
+            ends(&[&accents, "a"]),
+            cut(&"é".repeat(50), &format!("{}a", "é".repeat(49)))
+        );
     }
 
     #[test]

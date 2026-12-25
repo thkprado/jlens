@@ -9,6 +9,10 @@
 //! the schema, with no end: one of 1.4 MB held two million shapes. And a field weighed nothing in
 //! it where no schema stands for it, one that is required and not listed or whose schema is `true`:
 //! 34 KB of them held a gigabyte.
+//!
+//! And a text that a schema writes once, a long `$id` or the name of a field, was made again for
+//! each place that needs it, and counted nowhere (0.40 #77): 4,000 `$ref`s under an `$id` of 100 KB,
+//! 200 KB of schema, held a gigabyte, and as many that lead nowhere two.
 
 use jlens_capi::exports::jlens_native_memory_peak;
 use jlens_schema::{Schema, SchemaLoader};
@@ -44,6 +48,42 @@ fn objects(others: &Value) -> Value {
         branch
     };
     json!({"anyOf": (0..400).map(branch).collect::<Vec<_>>()})
+}
+
+/// Schemas of 180 to 350 KB, each with a text of 100 KB that it writes once and 4,000 places need.
+fn repeating_a_text() -> Vec<Value> {
+    let long = "k".repeat(100_000);
+    let id = format!("https://example.com/{long}/s.json");
+    let each = |place: &dyn Fn(usize) -> Value| members(4000, |i| (format!("p{i}"), place(i)));
+    let string = json!({"type": "string"});
+    let under_id = |place: &dyn Fn(usize) -> Value| {
+        let definitions = json!({"d": string});
+        json!({"$id": id, "$defs": definitions, "properties": each(place)})
+    };
+    let under_name = |place: &dyn Fn(usize) -> Value| {
+        let mut fields = json!({"tuple": {"prefixItems": [{}]}});
+        fields[&long] = json!({"properties": each(place)});
+        json!({"properties": fields})
+    };
+    let recursive = json!({"$anchor": "a", "properties": {"a": {"$ref": "#a"}}});
+    let mut named = json!({"$defs": {}, "properties": each(&|_| json!({"$ref": "#a"}))});
+    named["$defs"][&long] = recursive;
+    named["properties"]["p0"] = json!({"$ref": format!("#/$defs/{long}")});
+    vec![
+        // The URI that a `$ref` resolves to: of a place, of one that is missing, and of a
+        // document that is.
+        under_id(&|_| json!({"$ref": "#/$defs/d"})),
+        under_id(&|i| json!({"$ref": format!("#/none{i}")})),
+        under_id(&|i| json!({"$ref": format!("none{i}.json")})),
+        // That of an `$anchor`, and of an `$id` under the other.
+        under_id(&|i| json!({"$anchor": format!("a{i}"), "type": "string"})),
+        under_id(&|i| json!({"$id": format!("s{i}.json"), "type": "string"})),
+        // Where a tuple that is open is, beside the places of other schemas, and of as many tuples.
+        under_name(&|_| string.clone()),
+        under_name(&|_| json!({"prefixItems": [{}]})),
+        // The name of a definition, which each place that refers to it has.
+        named,
+    ]
 }
 
 /// Loads `schema`, and checks that the process has held no more than `bound`.
@@ -91,6 +131,7 @@ fn a_load_takes_memory_in_proportion_to_its_schema() {
             "properties": members(1000, |i| (format!("p{i}"), json!({"$ref": "#/$defs/d"})))
         }));
     }
+    schemas.extend(repeating_a_text());
     for schema in &schemas {
         load_within(BOUND, schema);
     }

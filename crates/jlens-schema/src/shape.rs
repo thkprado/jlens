@@ -186,7 +186,8 @@ pub struct Shape {
     /// cannot be copied here. The value has the shape of any of them, and this one too when it
     /// has types of its own; [`Schema::members`] gives them. A name the schema does not
     /// define leaves the shape unknown: it is what a `$ref` that the load could not follow
-    /// becomes ([`crate::SchemaLoader`]), named by the URI it resolves to.
+    /// becomes ([`crate::SchemaLoader`]), named by the URI it resolves to, or `#/…` where the
+    /// load does not know it.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub references: Vec<String>,
     /// The fields an object may have besides those of `fields`, as a JSON Schema's

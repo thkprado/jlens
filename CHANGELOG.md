@@ -338,6 +338,16 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   name required twice. A thousand `$ref`s to an object that requires a thousand fields, in 34 KB, took
   2.2 GB and 4.2 s, and take 19 MB and 30 ms. The names a schema requires are no longer looked for one
   by one in a list: two branches that require the same 40,000, in 681 KB, load in 22 ms, not 10 s.
+- The texts that a schema writes once and its load needs in many places take memory in proportion
+  to the schema (0.40 #77): a long `$id`, the name of a field or that of a definition. Each `$ref`
+  under the `$id`, each place the report names and each place that refers to the definition had a
+  copy of its own, which the load's budget did not count: 4,000 `$ref`s under an `$id` of 200 KB,
+  307 KB of schema, took 1.8 GB in `jlens check`, in the language server under `--untrusted` too, and
+  take 31 MB. A URI is kept once, and a place's text is made for what the report names alone. What
+  is still made for each place counts in a budget of its own, 25 MB at least and more for a large
+  schema, which no real schema comes near; *Changed*, below, says what is past it.
+  `LoadReport::documents`, Java's `missingDocuments()` and the CLI's warnings no longer compare each
+  document missing with every other.
 - `$eval` parses its text within the evaluation's limits (0.40 #71). The timeout, the cancellation
   token and the step limit were asked before the parse and after it, and the tree of a text takes
   up to 240 times its bytes: 20 MB stopped 3.4 s into a timeout of one second, or into 25,000
@@ -548,6 +558,14 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   14.5, that of SARIF 9.0, from 12.2, and that of Renovate, whose copies are fewer too, 134, from 264,
   and 226 ms to load, from 352. A large schema whose `$ref`s read again half a million values or more
   keeps more of what they lead to as definitions, whose fields completion may list in another order.
+- A text longer than 256 bytes that the load of a JSON Schema makes may keep its first and last 100
+  alone, with `…` between them (0.40 #77): the name of a definition, always, and a text of the load's
+  report past the budget for them, 25 MB at least. Definitions that would have the same name are told
+  apart by a number, `x'2` and `x'3` after `x'`, not by one more `'` each.
+- A `$ref` whose base a load does not know, one under `examples` that another `$ref` leads to, leaves
+  its place unknown, as every `$ref` that is not followed does (0.40 #77): a shape beside it in an
+  `allOf` warned of the fields it does not list itself. In Rust, such a place refers to the name
+  `#/…`, and so does that of a `$ref` whose URI the budget above has no room for.
 - In Rust, `jlens_core::FromObject<T>` reads a `T` from an object alone, where a derived
   `Deserialize` also takes an array of the fields in their order (0.40 #62).
 - A schema refuses a value it keeps (one of `enum` or `examples`, `const`, or a keyword of the

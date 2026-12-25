@@ -102,6 +102,11 @@ of its own, so `$ref`s may lead through any number of them.
 
 `Schema::from_json_schema` is that load with no other document and without the report.
 
+The texts of the report repeat what the schema writes once: every place under a field has the
+field's name in its own. One of up to 256 bytes is always whole. The longer ones count in a budget
+of 25 MB, more for a large schema, and past it one keeps its first and its last 100 bytes, with `…`
+between them: only a schema made for that gets there.
+
 Every package that reads a schema takes its documents and gives the report, in the same JSON
 form (`{"unresolved": [{"place", "reference", "uri", "document"}], "unread": [{"place",
 "keyword"}], "openTuples": [{"place"}], "simplified": [{"place"}]}`, `{}` when every `$ref` was

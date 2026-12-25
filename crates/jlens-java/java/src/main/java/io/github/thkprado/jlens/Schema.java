@@ -3,9 +3,11 @@ package io.github.thkprado.jlens;
 import java.lang.ref.Cleaner;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * What a JSON Schema document says of the values some expressions are evaluated against: the
@@ -197,10 +199,9 @@ public final class Schema implements AutoCloseable {
      * @return the URIs, which cannot be changed; empty when no document is missing
      */
     public List<String> missingDocuments() {
-        List<String> documents = new ArrayList<>();
+        Set<String> documents = new LinkedHashSet<>();
         for (UnresolvedRef reference : unresolved) {
-            String document = reference.document();
-            if (document != null && !documents.contains(document)) documents.add(document);
+            if (reference.document() != null) documents.add(reference.document());
         }
         return List.copyOf(documents);
     }

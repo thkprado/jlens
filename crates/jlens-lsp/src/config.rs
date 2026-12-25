@@ -2,6 +2,7 @@
 //! expression files. `jlens check` reads it too, so that the command line and the editors check
 //! files alike.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
@@ -441,12 +442,12 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 /// names the schema.
 pub fn notes(what: &str, report: &LoadReport) -> Vec<String> {
     let mut notes = Vec::new();
+    let mut references: HashMap<&str, usize> = HashMap::new();
+    for document in (report.unresolved.iter()).filter_map(|u| u.document.as_deref()) {
+        *references.entry(document).or_default() += 1;
+    }
     for document in report.documents() {
-        let references = report
-            .unresolved
-            .iter()
-            .filter(|u| u.document.as_deref() == Some(document))
-            .count();
+        let references = references[document];
         notes.push(format!(
             "{what}: {references} $ref(s) to {document} not followed, as the document was not \
              found: nothing is checked under them"

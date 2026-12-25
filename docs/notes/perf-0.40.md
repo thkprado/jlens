@@ -2665,3 +2665,50 @@ its own, so a read is noted where the analysis already gives up on such a name, 
 **The module.** The `.wasm` went from 785 to 791 KiB gzipped, of a budget of 800: collecting names into a
 `BTreeSet<String>` brought a stable sort of texts, and `retain` the removal from a tree, 12 KB of code. Put in
 the set one by one they take it to 786, for the 1 or 2% above in expressions that bind tens of names.
+
+## #77: the texts a schema's load repeats
+
+**What had a copy for each place.** A schema writes a text of 100 KB once, and 2,000 places need it. The peak
+of `jlens check --schema` on Windows, of memory committed, with the load before (`3345a4da`) and after, and
+after at twice the text and the places:
+
+| The text, and what needs it | KB | Before | After | Twice both |
+|---|---:|---:|---:|---:|
+| an `$id`, `$ref`s to a place under it | 153 | 469 MB | 24 MB | 31 MB |
+| the same, `$ref`s that lead to nothing | 148 | 1,372 | 76 | 100 |
+| the same, `$ref`s to documents not given | 154 | 1,406 when stopped at 10 s | 61, in 0.06 s | 80 |
+| the same, `$anchor`s | 181 | 475 | 29 | 39 |
+| the same, schemas with an `$id` of their own | 173 | 261 | 56 | 88 |
+| the same, each with a `$ref` back to itself | 204 | 743 | 88 | 164 |
+| the name of a definition, `$ref`s to it | 237 | 465 | 25 | 31 |
+| the name of a field, open tuples under it | 153 | 482 | 65 | 96 |
+| the same, other schemas under it and one open tuple elsewhere | 147 | 469 | 25 | 28 |
+
+Before, twice both took four times the memory: 1.8 GB for the first, 307 KB of schema. The documents not
+given took their time in comparing each with every other, for the list of those to give and for the warnings.
+
+**On the M1**, the least of 45 rounds of both loads in one program (21 for the five largest), alternated in
+three passes:
+
+| Schema | Before | After | |
+|---|---:|---:|---:|
+| Azure Pipelines | 302.99 ms | 302.55 | −0.1% |
+| AWS SAM | 237.10 | 235.72 | −0.6% |
+| Renovate | 226.09 | 220.44 | −2.5% |
+| AWS CloudFormation | 124.67 | 122.63 | −1.6% |
+| Vega-Lite | 30.76 | 30.53 | −0.7% |
+| FHIR | 24.00 | 23.09 | −3.8% |
+| SARIF | 13.99 | 13.93 | −0.4% |
+| the session events | 12.30 | 12.21 | −0.7% |
+| AsyncAPI | 11.25 | 10.62 | −5.6% |
+| Stripe's OpenAPI | 7.46 | 7.12 | −4.6% |
+
+Kubernetes' takes 6% less, Cargo's 12% and the other 16, of 3.4 ms and less, up to 9% less: a `$ref` that is a
+fragment makes no URI any more. (Renovate's is of 100 rounds in a process of its own, four times the same. After
+the others in one process it took 3 to 4% more, by the state of the heap: 228.40 → 236.66.)
+
+**The same answers.** The schema, the report and the schema written back of 28 real schemas are the same, but for
+one name in Renovate's, `#'2` where it was `#''`. So are those of 100,262 loads of random documents, that lead to
+one another by `$id`s, `$anchor`s and `$ref`s of every form, given at once or asked for, and the questions those
+loads ask, but for such names in 494. Two that spend the budget beside their `$ref`s were not compared, as a name
+weighs in it and is shorter now.

@@ -66,6 +66,20 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
    stands for it: a field that is required and not listed, or whose schema is `true`, a pattern
    whose schema is `true`, the name of an application's keyword, a name required twice. A thousand
    `$ref`s to an object of a thousand such fields, 34 KB, held a gigabyte and weighed nothing.
+   Since 0.40 #77 the texts a load makes are bounded too. A document writes a long `$id`, the name
+   of a field or that of a definition once, and each place that needs one had a copy, which weighed
+   nothing: the URI of each `$ref` under the `$id`, the place of each thing the report names, the
+   name by which each place refers to a definition. 307 KB of schema held 1.8 GB. The load keeps
+   each URI once and tells it by a number, and makes the place of what it reports alone. What must
+   be made for each place, the URI of a `$ref` to nothing and the texts of the report, weighs 256
+   bytes as a value, in a pool of its own as large as the budget: 25.6 MB at least, and at most 128
+   MB over the 256 bytes of each value. Past it, a text of the report keeps its two ends, and a
+   `$ref` or an `$id` whose URI has no room leaves its place unknown, as one that leads nowhere
+   does, under the name `#/…`. A text of up to 256 bytes weighs nothing, as the value it is for is
+   counted, and the name of a definition, which every place that refers to it repeats, has no more:
+   a longer one keeps its two ends. Failing the load was dropped here too, and so was sharing the
+   names between the places, as `Shape::references` is a public list of texts. In 28 real schemas
+   the longest name of a definition has 88 bytes, and the longest text of a report 107.
 
 ## Consequences
 

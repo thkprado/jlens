@@ -722,6 +722,235 @@ fn copies_weigh_all_they_take() {
     }
 }
 
+/// `n` fields, `p0` and on, each as `field` gives it.
+fn each(n: usize, field: impl Fn(usize) -> Value) -> Value {
+    Value::Object((0..n).map(|i| (format!("p{i}"), field(i))).collect())
+}
+
+/// What a schema writes once and many of its places need is not made for each: the URI of a
+/// long `$id`, of which these would take 200 MB and more. What must have it weighs in the load's
+/// budget, and past that says less, while each place is read, or unknown, as before (0.40 #77).
+#[test]
+fn places_under_a_long_id() {
+    let id = format!("https://example.com/{}/s.json", "k".repeat(100_000));
+    let under = |field: &dyn Fn(usize) -> Value| {
+        json!({
+            "$id": id,
+            "$defs": {"d": {"$anchor": "a", "type": "object", "properties": {"x": {}}}},
+            "type": "object",
+            "properties": each(2000, field)
+        })
+    };
+    let load = |document: &Value| {
+        let started = std::time::Instant::now();
+        let (schema, report) = SchemaLoader::new().load(document).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+        (LanguageService::new(Some(schema)), report)
+    };
+    let none = [] as [&str; 0];
+
+    // Those that are there, by a pointer and by an anchor.
+    let there = ["#/$defs/d", "#a"];
+    let (service, report) = load(&under(&|i| json!({"$ref": there[i % 2]})));
+    assert!(report.is_empty());
+    for place in ["p0", "p1", "p1998", "p1999"] {
+        assert_eq!(codes(&service, &format!("{place}.x")), none);
+        assert_eq!(codes(&service, &format!("{place}.y")), ["W0201"]);
+    }
+
+    // Those that are not: each is told, and unknown whatever is beside it.
+    let own = json!({"type": "object", "properties": {"own": {}}});
+    let missing = |i: usize| json!({"allOf": [{"$ref": format!("#/no{i}")}, own]});
+    let (service, report) = load(&under(&missing));
+    assert_eq!(report.unresolved.len(), 2000);
+    for (i, unresolved) in report.unresolved.iter().enumerate() {
+        assert_eq!(unresolved.place, format!("#/properties/p{i}/allOf/0"));
+        assert_eq!(unresolved.reference, format!("#/no{i}"));
+        assert_eq!(unresolved.document, None);
+        let uri = &unresolved.uri;
+        let end = format!("/s.json#/no{i}");
+        assert!(uri.starts_with("https://example.com/kk") && uri.ends_with(&end));
+        assert!(uri.len() <= 256 && uri.contains('…') || *uri == format!("{id}#/no{i}"));
+    }
+    // The names of the places in the schema count in the same budget, and come first.
+    let whole = report.unresolved.iter().filter(|u| u.uri.len() > 256);
+    assert!(whole.count() < 1000);
+    for place in ["p0", "p1000", "p1999"] {
+        assert_eq!(codes(&service, &format!("{place}.any.more")), none);
+    }
+
+    // Documents that no one gave: past the budget one is told as its `$ref` is written.
+    let documents = |i: usize| json!({"allOf": [{"$ref": format!("a{i}.json")}, own]});
+    let (service, report) = load(&under(&documents));
+    assert_eq!(report.unresolved.len(), 2000);
+    let whole = |i: usize| id.replace("s.json", &format!("a{i}.json"));
+    let mut named = 0;
+    for (i, unresolved) in report.unresolved.iter().enumerate() {
+        assert_eq!(unresolved.reference, format!("a{i}.json"));
+        assert!(unresolved.uri.ends_with(&unresolved.reference));
+        if unresolved.document.as_ref() == Some(&whole(i)) {
+            assert_eq!(unresolved.uri, whole(i));
+            named += 1;
+        }
+    }
+    assert!(named < 1000, "{named}");
+    for place in ["p0", "p1000", "p1999"] {
+        assert_eq!(codes(&service, &format!("{place}.any.more")), none);
+    }
+
+    // Schemas with an `$id` of their own: past the budget, what is under one is unknown, and told.
+    let ids = |i: usize| {
+        json!({
+            "$id": format!("x{i}.json"),
+            "$defs": {"d": {"type": "object", "properties": {"x": {}}}},
+            "$ref": "#/$defs/d"
+        })
+    };
+    let (service, report) = load(&under(&ids));
+    let told: Vec<&str> = report.unresolved.iter().map(|u| &*u.place).collect();
+    assert!((1000..2000).contains(&told.len()), "{}", told.len());
+    for i in (0..2000).step_by(20) {
+        let known = !told.contains(&&*format!("#/properties/p{i}"));
+        let warned: &[&str] = if known { &["W0201"] } else { &[] };
+        assert_eq!(codes(&service, &format!("p{i}.x")), none);
+        assert_eq!(codes(&service, &format!("p{i}.y")), warned);
+    }
+}
+
+/// A URI as long as a real one gets, a kilobyte say of folders whose names are escaped, is whole
+/// everywhere.
+#[test]
+fn a_long_uri_within_the_budget_is_whole() {
+    let id = format!("file:///{}/s.json", "%E6%97%A5".repeat(120));
+    let document = json!({"$id": id, "type": "object", "properties": each(100, |i| {
+        let missing = ["#/none", "other.json#/x"][i % 2];
+        json!({"$ref": format!("{missing}{i}")})
+    })});
+    let (schema, report) = SchemaLoader::new().load(&document).unwrap();
+    let other = id.replace("s.json", "other.json");
+    assert_eq!(report.documents(), [&other]);
+    for (i, unresolved) in report.unresolved.iter().enumerate() {
+        let (uri, document) = match i % 2 {
+            0 => (format!("{id}#/none{i}"), None),
+            _ => (format!("{other}#/x{i}"), Some(other.clone())),
+        };
+        assert_eq!((&unresolved.uri, &unresolved.document), (&uri, &document));
+        assert_eq!(schema.root.fields[&format!("p{i}")].shape.references, [uri]);
+    }
+    let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+    assert_eq!(again, schema);
+}
+
+/// The places a report names are made only once each is found, however many others are around it
+/// under the same names, and past the budget keep their two ends.
+#[test]
+fn places_under_a_long_name() {
+    let long = "k".repeat(100_000);
+    let point = json!({"prefixItems": [{"type": "number"}]});
+    let document = json!({"properties": {
+        "first": point,
+        long.clone(): {"properties": each(2000, |_| point.clone())}
+    }});
+    let (_, report) = SchemaLoader::new().load(&document).unwrap();
+    assert_eq!(report.open_tuples.len(), 2001);
+    assert_eq!(report.open_tuples[0].place, "#/properties/first");
+    let around = format!("#/properties/{long}/properties");
+    assert_eq!(report.open_tuples[1].place, format!("{around}/p0"));
+    let last = &report.open_tuples[2000].place;
+    assert!(last.starts_with("#/properties/kk") && last.ends_with("kk/properties/p1999"));
+    assert!(last.contains('…') && last.len() <= 256, "{last}");
+    let whole = report.open_tuples.iter().filter(|t| t.place.len() > 256);
+    assert!((1..1000).contains(&whole.count()));
+}
+
+/// A definition's name is in every place that refers to it: a long one is cut, and those of many
+/// definitions that would have the same one are told apart by a number, not by as many quotes.
+#[test]
+fn names_of_definitions_are_short() {
+    let none = [] as [&str; 0];
+    let written_back = |schema: &Schema| {
+        assert!(schema.definitions.keys().all(|name| name.len() <= 256));
+        let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+        assert!(again == *schema);
+    };
+    // Two whose names have the same ends.
+    let long = |middle: &str| format!("{}{middle}{}", "k".repeat(50_000), "k".repeat(50_000));
+    let list = |field: &str, anchor: &str| {
+        json!({"$anchor": anchor, "type": "object", "properties": {
+            "next": {"$ref": format!("#{anchor}")},
+            field: {}
+        }})
+    };
+    let document = json!({
+        "$defs": {long("a"): list("x", "a"), long("b"): list("y", "b")},
+        "type": "object",
+        "properties": {
+            "a": {"$ref": format!("#/$defs/{}", long("a"))},
+            "b": {"$ref": format!("#/$defs/{}", long("b"))},
+            "places": {"type": "object", "properties": each(2000, |i| {
+                let anchor = ["#a", "#b"][i % 2];
+                json!({"$ref": anchor})
+            })}
+        }
+    });
+    let schema = Schema::from_json_schema(&document).unwrap();
+    assert_eq!(schema.definitions.len(), 2);
+    written_back(&schema);
+    let service = LanguageService::new(Some(schema));
+    for (place, has, not) in [
+        ("a", "x", "y"),
+        ("b", "y", "x"),
+        ("places.p1998", "x", "y"),
+        ("places.p1999", "y", "x"),
+    ] {
+        assert_eq!(codes(&service, &format!("{place}.next.next.{has}")), none);
+        assert_eq!(
+            codes(&service, &format!("{place}.next.next.{not}")),
+            ["W0201"]
+        );
+    }
+
+    // As many as there are schemas with an `$id`, each of which leads back to itself as `#`.
+    let document = json!({"type": "object", "properties": each(5000, |i| {
+        json!({"$id": format!("u{i}"), "type": "object", "properties": {
+            "next": {"$ref": "#"},
+            format!("x{i}"): {}
+        }})
+    })});
+    let started = std::time::Instant::now();
+    let schema = Schema::from_json_schema(&document).unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+    assert_eq!(schema.definitions.len(), 5000);
+    written_back(&schema);
+    let service = LanguageService::new(Some(schema));
+    assert_eq!(codes(&service, "p7.next.next.x7"), none);
+    assert_eq!(codes(&service, "p7.next.next.x8"), ["W0201"]);
+    assert_eq!(codes(&service, "p4999.next.next.x4999"), none);
+}
+
+/// A `$ref` whose base is not known, as it is under a keyword that holds no schemas, leaves its
+/// place unknown too: what is beside it does not say all there is.
+#[test]
+fn a_ref_of_no_known_base_leaves_its_place_unknown() {
+    let document = json!({
+        "type": "object",
+        "properties": {"a": {"allOf": [
+            {"$ref": "#/examples/0"},
+            {"type": "object", "properties": {"own": {"type": "string"}}}
+        ]}},
+        "examples": [{"$ref": "other.json"}]
+    });
+    let (schema, report) = SchemaLoader::new().load(&document).unwrap();
+    assert_eq!(report.unresolved.len(), 1);
+    assert_eq!(report.unresolved[0].place, "#/examples/0");
+    let service = LanguageService::new(Some(schema.clone()));
+    assert_eq!(codes(&service, "a.other"), [] as [&str; 0]);
+    let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+    assert_eq!(again, schema);
+}
+
 /// A target inside another, each read by one `$ref` alone, doubles as well.
 #[test]
 fn targets_inside_each_other() {
