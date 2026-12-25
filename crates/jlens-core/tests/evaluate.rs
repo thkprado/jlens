@@ -993,11 +993,8 @@ fn guardrails_stop_a_regex_being_compiled() {
         for source in [format!("$contains('a', {literal})"), "$eval($text)".into()] {
             let expr = Expression::compile(&source).unwrap();
             let bindings = Bindings::new().var("text", json!(format!("$contains('a', {literal})")));
-            let stops = |options: &Options, code: &str| {
-                let started = std::time::Instant::now();
-                let err = expr.evaluate_with(None, &bindings, options).unwrap_err();
-                let (taken, start) = (started.elapsed(), literal.chars().take(12));
-                let start: String = start.collect();
+            let stopped = |err: jlens_core::Error, taken: Duration, code: &str| {
+                let start: String = literal.chars().take(12).collect();
                 assert_eq!(err.code(), code, "{start}, {taken:?}");
                 // Steps bound the work, not the time: 1,000 take a second in a debug build.
                 let timed = code != "U1006";
@@ -1006,20 +1003,33 @@ fn guardrails_stop_a_regex_being_compiled() {
                     "{start}, {code}, {taken:?}"
                 );
             };
+            let stops = |options: &Options, code: &str| {
+                let started = std::time::Instant::now();
+                let err = expr.evaluate_with(None, &bindings, options).unwrap_err();
+                stopped(err, started.elapsed(), code);
+            };
             let timeout = Options::new().timeout(Duration::from_millis(50));
             stops(&timeout, "D1012");
             stops(&timeout, "D1012");
             stops(&Options::new().max_steps(1_000), "U1006");
-            let token = jlens_core::CancelToken::new();
-            let canceller = {
-                let token = token.clone();
-                std::thread::spawn(move || {
+            // Another thread cancels it. One that a busy machine wakes too late finds the pattern
+            // compiled, which the expression keeps, so a new one is tried again.
+            let cancelled = (0..5).find_map(|_| {
+                let expr = Expression::compile(&source).unwrap();
+                let token = jlens_core::CancelToken::new();
+                let options = Options::new().cancel_token(token.clone());
+                let canceller = std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(50));
                     token.cancel();
-                })
-            };
-            stops(&Options::new().cancel_token(token), "U1003");
-            canceller.join().unwrap();
+                });
+                let started = std::time::Instant::now();
+                let result = expr.evaluate_with(None, &bindings, &options);
+                let taken = started.elapsed();
+                canceller.join().unwrap();
+                Some((result.err()?, taken))
+            });
+            let (err, taken) = cancelled.expect("compiled before each of the cancels");
+            stopped(err, taken, "U1003");
         }
     }
 
