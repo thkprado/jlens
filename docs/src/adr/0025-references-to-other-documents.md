@@ -80,6 +80,21 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
    a longer one keeps its two ends. Failing the load was dropped here too, and so was sharing the
    names between the places, as `Shape::references` is a public list of texts. In 28 real schemas
    the longest name of a definition has 88 bytes, and the longest text of a report 107.
+   Since 0.40 #79 all that a load reads again counts, so that the bound above, the documents'
+   values plus the budget, holds for any schema. Two readings had escaped it. The target of a
+   `$ref` with a keyword beside it (`required`, `type`) is copied while the budget lasts, and past
+   it is a definition, read once more with all that its own `$ref`s copy: 2 KB of definitions that
+   each refer twice to the next, reached by one such `$ref`, took 2.8 GB in `jlens check`. That
+   reading of each target now counts before any is copied. And a target written inside others was
+   read again with each of them that was a definition: 60 objects, one inside another, each with a
+   `$ref` to it and the last with 30,000 fields, 800 KB, took 2.2 GB, and take 81 MB. Each value now
+   counts once, where it is written, and the share of a target is the budget divided by the `$ref`s
+   and the targets written inside others. One that reads more than its share is read once: the
+   place where it is written refers to its definition, as its `$ref`s do. So does the document, the
+   definition `#` past the budget where a `$ref` would have it read twice. What was read once and
+   looked at many times had no bound either: a place with a keyword beside its `$ref` followed the
+   chain of `$ref`s that it begins, to tell whether it leads back to what is being copied, and
+   20,000 places with a chain of as many, 1.6 MB, took 17 s. It now looks at the chain's end alone.
 
 ## Consequences
 
@@ -99,7 +114,10 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
   copy in what ADR 0024 lists: the keywords beside the `$ref` count only with a `type`, an
   override through one changes every place that refers to it, and under a value read whole,
   what is under one is listed once. Written back and read again, such a schema may copy in
-  place what it kept, and answers the same.
+  place what it kept, and answers the same. (Since 0.40 #79 the place where a target is written
+  inside another may be one of them: a branch of `allOf` is then read as a `$ref` to it is. The
+  definition and what is beside it are two shapes, where a copy is merged with it, so an expression
+  may be warned of a field that the whole schema leaves unknown.)
 - The budget's worst case, a schema just under it, loads in about 40 ms (a doubling of 14
   levels; Ryzen, release build); the same schema with 20, 30 or 400 levels loads in 3 to 4 ms.
   (That is the least budget, of a small schema. At the ceiling, since 0.40 #75, the schemas made to

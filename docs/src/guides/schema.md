@@ -65,7 +65,8 @@ through it changes the definition, and so every place that refers to it: in that
 
 Any other `$ref` is read as a copy of what it leads to, while the load has the budget for it: 16
 values for each of its documents', 100,000 at least, and at most half a million over their own,
-which take some 300 MB. Past it, what many `$ref`s lead to is kept once, as a definition too.
+which take some 300 MB. Past it, what many `$ref`s lead to is kept once, as a definition too, and
+the place where it is written may refer to that definition as they do.
 
 ### A schema in several documents
 

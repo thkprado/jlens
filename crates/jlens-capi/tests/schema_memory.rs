@@ -1,5 +1,5 @@
-//! The native memory a schema's load takes (0.40 #72, #75): a test binary of its own, since the
-//! allocator's peak is the process's and no other test's may count in it.
+//! The native memory a schema's load takes (0.40 #72, #75, #77, #79): a test binary of its own,
+//! since the allocator's peak is the process's and no other test's may count in it.
 //!
 //! A branch of `anyOf` may have the fields that another lists, and gives each a shape. Every
 //! branch gave one to every field, even where nothing is known of it: a schema of 128 KB, of 400
@@ -13,6 +13,11 @@
 //! And a text that a schema writes once, a long `$id` or the name of a field, was made again for
 //! each place that needs it, and counted nowhere (0.40 #77): 4,000 `$ref`s under an `$id` of 100 KB,
 //! 200 KB of schema, held a gigabyte, and as many that lead nowhere two.
+//!
+//! Two of the readings of the `$ref`s were not in the budget (0.40 #79): that of a target with a
+//! keyword beside its `$ref`, which is a definition where a copy has no room, 2 KB of schema that
+//! took 2.8 GB in the CLI; and that of a target inside others, which each of them read again, 800
+//! KB that took 2.2.
 
 use jlens_capi::exports::jlens_native_memory_peak;
 use jlens_schema::{Schema, SchemaLoader};
@@ -86,6 +91,38 @@ fn repeating_a_text() -> Vec<Value> {
     ]
 }
 
+/// Definitions that each refer twice to the next, 18 of them, the first with a keyword beside its
+/// `$ref`: 1.7 KB of schema.
+fn doubling_beside_a_keyword() -> Value {
+    let definition = |i: usize| {
+        let next = json!({"$ref": format!("#/$defs/d{}", i + 1)});
+        let fields = json!({"a": next, "b": next});
+        (
+            format!("d{i}"),
+            json!({"type": "object", "properties": fields}),
+        )
+    };
+    let mut definitions = members(18, definition);
+    definitions["d18"] = json!({"type": "string"});
+    let place = json!({"$ref": "#/$defs/d0", "required": ["a"]});
+    json!({"$defs": definitions, "properties": {"p": place}})
+}
+
+/// An object of 10,000 fields inside 60 others, each the target of the `$ref` of a `place`: 280 KB
+/// of schema.
+fn targets_inside_each_other(place: &Value) -> Value {
+    let mut target = json!({"properties": fields(0, 10_000)});
+    for _ in 0..60 {
+        target = json!({"properties": {"in": target}});
+    }
+    let place = |depth: usize| {
+        let mut place = place.clone();
+        place["$ref"] = json!(format!("#/$defs/d{}", "/properties/in".repeat(depth)));
+        (format!("p{depth}"), place)
+    };
+    json!({"$defs": {"d": target}, "properties": members(61, place)})
+}
+
 /// Loads `schema`, and checks that the process has held no more than `bound`.
 fn load_within(bound: u64, schema: &Value) -> Schema {
     let text = schema.to_string();
@@ -132,6 +169,9 @@ fn a_load_takes_memory_in_proportion_to_its_schema() {
         }));
     }
     schemas.extend(repeating_a_text());
+    schemas.push(doubling_beside_a_keyword());
+    schemas.push(targets_inside_each_other(&json!({})));
+    schemas.push(targets_inside_each_other(&json!({"required": ["f0_1"]})));
     for schema in &schemas {
         load_within(BOUND, schema);
     }

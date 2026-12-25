@@ -2712,3 +2712,65 @@ one name in Renovate's, `#'2` where it was `#''`. So are those of 100,262 loads 
 one another by `$id`s, `$anchor`s and `$ref`s of every form, given at once or asked for, and the questions those
 loads ask, but for such names in 494. Two that spend the budget beside their `$ref`s were not compared, as a name
 weighs in it and is shorter now.
+
+## #79: what a schema's load reads again
+
+**What was not counted.** A definition past the budget, reached by a `$ref` with a keyword beside it; a part
+that `$ref`s lead to inside another that they lead to; and the chain of `$ref`s that a place with a keyword
+beside its own begins. `jlens check --schema` on Windows, the peak of memory committed and the time, before
+(`29465c94`) and after:
+
+| The schema | KB | Before | After |
+|---|---:|---:|---:|
+| 16 definitions that each refer twice to the next, the first beside `required` | 2 | 180 MB, 0.34 s | 10 MB, 0.02 s |
+| the same, 20 of them | 2 | 2,779 MB, 4.8 s | 12 MB, 0.02 s |
+| 60 objects, one inside another, `$ref`s to each, 10,000 fields in the last | 278 | 734 MB, 0.73 s | 40 MB, 0.04 s |
+| the same, 30,000 fields | 806 | 2,244 MB, 2.2 s | 81 MB, 0.07 s |
+| the same under `items`, `allOf` or `additionalProperties`, at most | 820 | 2,244 MB, 2.2 s | 81 MB, 0.07 s |
+| the first of them, each `$ref` beside `required` | 280 | 730 MB, 0.73 s | 54 MB, 0.05 s |
+| 20,000 places beside `required`, a chain of 20,000 `$ref`s from each | 1,588 | 87 MB, 17.1 s | 95 MB, 0.17 s |
+| the same places, two `$ref`s that lead to each other, 20,000 others | 1,773 | 99 MB, 11.5 s | 126 MB, 0.18 s |
+
+**On the M1**, the least time of two passes of 16 rounds of both loads in one program, 8 for the four largest:
+
+| Schema | Before | After | |
+|---|---:|---:|---:|
+| Azure Pipelines | 289.3 ms | 290.9 | +0.5% |
+| AWS SAM | 233.2 | 233.0 | −0.1% |
+| Renovate | 218.5 | 219.2 | +0.3% |
+| AWS CloudFormation | 120.3 | 118.7 | −1.3% |
+| Vega-Lite | 28.91 | 29.41 | +1.7% |
+| FHIR | 21.88 | 22.13 | +1.2% |
+| SARIF | 13.52 | 13.52 | +0.1% |
+| the session events | 11.42 | 11.54 | +1.0% |
+| AsyncAPI | 10.20 | 10.25 | +0.5% |
+| Stripe's OpenAPI | 6.23 | 6.46 | +3.7% |
+
+Kubernetes' takes 0.05 ms more, 3.9%, and the other 17, of 3.2 ms and less, from 0.03 ms less to 0.02 more. What
+is new is one look for each schema, by its address, at whether a `$ref` leads to it: with clocks in the CLI, 0.04
+to 0.75 ms.
+
+**The program that measures.** That of #75 and #77 loads with the new code second, while what the old one gave is
+still in memory, and reads up to 2.7 points more on that side. This one drops each result before the next load
+and turns the order at each round: with the same code on both sides it reads 0.4% at most. It has one call of
+each load, too, so that the compiler may put all of a side in it: the index of the documents, which did not
+change, took up to 78% more on one side, and the same once its functions were pinned on both.
+
+**A build's own time.** On the M1, `jlens check` with this code takes 10 to 15% more over some large schemas:
+Kubernetes' 6.9 → 7.9 ms, FHIR's 43 → 48. It is of the build: with the same memory and pages and less than 1%
+more instructions, 10 to 20% more cycles, which go away with clocks in the crate that calls the loader, or with
+one function always inlined, and stay with padding in the CLI's own. On the Ryzen the two are level. The
+release's binary is another draw, to be measured.
+
+**What was tried and left.** The first form asked whether a place refers to its definition in a function around
+the one that reads it, two frames more for each level: 62 `items` one inside another then opened a segment of the
+stack at each call on the 1 MB of Windows' main thread, 45 ms where they take 20. It is asked in the reading
+itself. One table by address, not two, looks as often. A cheaper hash than the standard library's for them took
+1 to 3% off, but a document may choose how far apart its values lie, and so which of them would collide.
+
+**The same answers.** 28 real schemas load the same. So do 96,657 random ones at the limits of depth and, of 22,726
+loads of #77's random documents, the 22,705 where neither budget ran out; of the other 21, 17 keep other
+definitions. Definitions say less than copies (ADR 0024): in a budget made small on purpose, 0.88% of 52,679 random
+schemas have a warning that the whole load does not give, 0.80% before.
+
+**The module.** The `.wasm` goes from 788 to 791 KiB gzipped.

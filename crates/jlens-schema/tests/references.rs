@@ -968,6 +968,154 @@ fn targets_inside_each_other() {
     assert!(schema.shape_at(&format!("{path}loaf")).is_none());
 }
 
+/// The shapes of `schema`, those of its definitions included.
+fn shapes(schema: &Schema) -> usize {
+    let mut count = 0;
+    let mut pending = vec![&schema.root];
+    pending.extend(schema.definitions.values());
+    while let Some(shape) = pending.pop() {
+        count += 1;
+        pending.extend(shape.fields.values().map(|field| &field.shape));
+        pending.extend(shape.items.as_deref());
+        pending.extend(&shape.prefix_items);
+        if let Some(other) = &shape.other_fields {
+            pending.extend(other.patterns.iter().map(|(_, pattern)| pattern));
+            pending.extend(other.rest.as_deref());
+        }
+    }
+    count
+}
+
+/// The target of a `$ref` with a keyword beside it is a definition once the budget has no room for
+/// a copy, and its reading is in the budget too: the `$ref`s under it were all copied in place, so
+/// that 2 KB of definitions that double, reached by one such `$ref`, made two million shapes
+/// (0.40 #79).
+#[test]
+fn a_definition_beside_a_keyword_is_in_the_budget() {
+    for levels in [8, 17, 40, 400] {
+        let mut document = doubling(levels);
+        document["required"] = json!(["l"]);
+        let schema = Schema::from_json_schema(&document).unwrap();
+        assert_eq!(schema.definitions.is_empty(), levels == 8, "{levels}");
+        let shapes = shapes(&schema);
+        assert!(shapes < 105_000, "{levels}: {shapes}");
+        let service = LanguageService::new(Some(schema));
+        let down = "l.r.".repeat(levels / 2) + if levels % 2 == 0 { "" } else { "l." };
+        assert_eq!(codes(&service, &format!("{down}leaf")), [] as [&str; 0]);
+        assert_eq!(codes(&service, &format!("{down}leef")), ["W0201"]);
+    }
+}
+
+/// Past the budget a target inside others is read once, however many are around it: each of them
+/// was a definition, and read again all that is inside. 60 around an object of 30,000 fields,
+/// 800 KB of schema, held over two gigabytes (0.40 #79).
+#[test]
+fn targets_inside_each_other_are_read_once() {
+    const DEEP: usize = 40;
+    type Around = (&'static str, fn(Value) -> Value, &'static str);
+    let around: [Around; 4] = [
+        (
+            "/properties/in",
+            |inside| json!({"properties": {"in": inside}}),
+            ".in",
+        ),
+        ("/items", |inside| json!({"items": inside}), "[0]"),
+        ("/allOf/0", |inside| json!({"allOf": [inside]}), ""),
+        (
+            "/additionalProperties",
+            |inside| json!({"additionalProperties": inside}),
+            ".any",
+        ),
+    ];
+    for (pointer, wrap, step) in around {
+        for beside in [None, Some(json!(["f0"]))] {
+            let mut target = json!({"type": "object", "properties": listed(0, 4000)});
+            for _ in 0..DEEP {
+                target = wrap(target);
+            }
+            let place = |depth: usize| {
+                let mut place = json!({"$ref": format!("#/$defs/d{}", pointer.repeat(depth))});
+                if let Some(names) = &beside {
+                    place["required"] = names.clone();
+                }
+                (format!("p{depth}"), place)
+            };
+            let document = json!({
+                "$defs": {"d": target},
+                "properties": Value::Object((0..=DEEP).map(place).collect())
+            });
+            let schema = Schema::from_json_schema(&document).unwrap();
+            // The object alone is a definition, and those around it are copied.
+            assert_eq!(schema.definitions.len(), 1, "{pointer}");
+            let shapes = shapes(&schema);
+            assert!(shapes < 20_000, "{pointer}: {shapes}");
+            if beside.is_some() {
+                // Within the budget it is copied beside the keyword, which then holds for it.
+                let copy = &schema.root.fields[&format!("p{DEEP}")].shape;
+                assert!(copy.fields["f0"].required, "{pointer}");
+            }
+            let service = LanguageService::new(Some(schema));
+            for depth in [0, DEEP / 2, DEEP] {
+                let path = format!("p{depth}{}", step.repeat(DEEP - depth));
+                assert_eq!(
+                    codes(&service, &format!("{path}.f0_9")),
+                    [] as [&str; 0],
+                    "{path}"
+                );
+                assert_eq!(
+                    codes(&service, &format!("{path}.f9_0")),
+                    ["W0201"],
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+/// A place with a keyword beside its `$ref` asks whether its target is being copied, and asked it of
+/// every target on the way, where one only refers to another: 20,000 places and as many targets in
+/// a chain, 1.6 MB of schema, took 17 s (0.40 #79).
+#[test]
+fn a_chain_of_references_is_not_walked_for_each_place() {
+    const MANY: usize = 20_000;
+    let place = |target: &str| json!({"$ref": format!("#/$defs/{target}"), "required": ["a"]});
+    let places = |target: &str| {
+        (0..MANY)
+            .map(|i| (format!("p{i}"), place(target)))
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let next = |i: usize| {
+        (
+            format!("c{i}"),
+            json!({"$ref": format!("#/$defs/c{}", i + 1)}),
+        )
+    };
+    let mut chain: serde_json::Map<_, _> = (0..MANY).map(next).collect();
+    chain.insert(format!("c{MANY}"), json!({"properties": {"a": {}}}));
+    let chain = json!({"$defs": chain, "properties": places("c0")});
+    // Two that lead to each other, among others.
+    let mut others: serde_json::Map<_, _> =
+        (0..MANY).map(|i| (format!("t{i}"), json!({}))).collect();
+    others.insert("a".into(), json!({"$ref": "#/$defs/b"}));
+    others.insert("b".into(), json!({"$ref": "#/$defs/a"}));
+    let mut two = places("a");
+    two.extend((0..MANY).map(|i| (format!("q{i}"), json!({"$ref": format!("#/$defs/t{i}")}))));
+    let two = json!({"$defs": others, "properties": two});
+    for (document, unknown) in [(chain, false), (two, true)] {
+        let started = std::time::Instant::now();
+        let schema = Schema::from_json_schema(&document).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 8, "{elapsed:?}");
+        for path in ["p0", "p19999"] {
+            assert_eq!(
+                schema.shape_at(&format!("{path}.a")).is_none(),
+                unknown,
+                "{path}"
+            );
+        }
+    }
+}
+
 /// Two documents whose places refer to each other at random, by pointer, `$id` and anchor.
 fn documents() -> impl Strategy<Value = (Value, Value)> {
     let target = prop::sample::select(vec![

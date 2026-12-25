@@ -348,6 +348,14 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   schema, which no real schema comes near; *Changed*, below, says what is past it.
   `LoadReport::documents`, Java's `missingDocuments()` and the CLI's warnings no longer compare each
   document missing with every other.
+- All that the load of a JSON Schema reads again counts in its budget (0.40 #79). Two readings did
+  not: that of a definition past the budget, by a `$ref` with a keyword beside it (`required`), and
+  that of a part that `$ref`s lead to inside another that they lead to, read again with each. 2 KB
+  of definitions that each refer twice to the next took 2.8 GB and 4.8 s in `jlens check`, in the
+  language server under `--untrusted` too, and 806 KB of objects one inside another 2.2 GB and 2.2 s;
+  they take 12 MB and 20 ms, and 81 MB and 70 ms. And a place with a keyword beside its `$ref` no
+  longer follows a chain of `$ref`s to its end: 20,000 such places with a chain of as many, 1.6 MB,
+  load in 0.2 s, not 17.
 - `$eval` parses its text within the evaluation's limits (0.40 #71). The timeout, the cancellation
   token and the step limit were asked before the parse and after it, and the tree of a text takes
   up to 240 times its bytes: 20 MB stopped 3.4 s into a timeout of one second, or into 25,000
@@ -566,6 +574,10 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   its place unknown, as every `$ref` that is not followed does (0.40 #77): a shape beside it in an
   `allOf` warned of the fields it does not list itself. In Rust, such a place refers to the name
   `#/…`, and so does that of a `$ref` whose URI the budget above has no room for.
+- Past the load's budget, the place where a JSON Schema writes a part that its `$ref`s lead to may
+  refer to the definition that the part becomes, as they do, where it was read whole again (0.40
+  #79). In Rust, its shape then has that name among its `references`, and the shape of the documents
+  may refer to the definition `#`. None of 28 real schemas is read otherwise.
 - In Rust, `jlens_core::FromObject<T>` reads a `T` from an object alone, where a derived
   `Deserialize` also takes an array of the fields in their order (0.40 #62).
 - A schema refuses a value it keeps (one of `enum` or `examples`, `const`, or a keyword of the

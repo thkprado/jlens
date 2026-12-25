@@ -533,6 +533,19 @@ fn a_chain_of_definitions_is_known_whatever_its_length() {
     // The levels of one document or definition are bounded as they were.
     let (deep, _) = chain(&[(65, "alone", None)]);
     assert!(Schema::from_json_schema(&deep).is_err());
+    // A target that says nothing counts none where it is written, under the deepest of another.
+    let under = |levels: usize, schema: Value| {
+        (0..levels).fold(schema, |schema, _| json!({"properties": {"a": schema}}))
+    };
+    let last = format!("#/$defs/d{}", "/properties/a".repeat(41));
+    let within = |levels: usize| {
+        let mut document = under(levels, json!({"$ref": "#/$defs/d"}));
+        document["$defs"] = json!({"d": under(41, json!({}))});
+        document["properties"]["last"] = json!({"$ref": last});
+        Schema::from_json_schema(&document).unwrap()
+    };
+    assert_eq!(within(24).definitions.len(), 0);
+    assert_eq!(within(25).definitions.len(), 1);
 }
 
 /// A schema as deep as a load reads is written as one that loads: the `anyOf` of a shape that
@@ -1033,6 +1046,27 @@ fn open_branches_conditions_and_references_through_a_wrapper() {
     assert_eq!(codes(&service(&back), "x.a = 'wrong'"), ["W0206"]);
     let schema = Schema::from_json_schema(&wrapped).unwrap();
     assert!(schema.shape_at("y").unwrap().fields["a"].required);
+    // A copy that leads back to the wrapper being copied, whose place keeps its own keywords.
+    let back = json!({
+        "$defs": {
+            "node": {"type": "object", "properties": {
+                "a": {"type": "string"},
+                "next": {"$ref": "#/$defs/wrapper", "required": ["a"]}
+            }},
+            "wrapper": {"$ref": "#/$defs/node"}
+        },
+        "$ref": "#/$defs/wrapper",
+        "minProperties": 1,
+        "type": "object"
+    });
+    let schema = Schema::from_json_schema(&back).unwrap();
+    assert!(!schema.root.fields["a"].required);
+    for path in ["next", "next.next", "next.next.next"] {
+        assert!(
+            schema.shape_at(path).unwrap().fields["a"].required,
+            "{path}"
+        );
+    }
     // A copy cut where it leads back, through a wrapper, to a schema being copied.
     let cycle = json!({
         "$defs": {

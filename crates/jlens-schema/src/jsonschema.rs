@@ -110,8 +110,9 @@ impl Schema {
     /// itself, cannot be: its target becomes a definition of the schema
     /// ([`Schema::definitions`]) that the shape refers to by name ([`Shape::references`]), and
     /// the language service follows it as deep as an expression goes. So does a target whose
-    /// copies would make the schema much larger than its document, or nest it deeper than a
-    /// load reads ([`SchemaLoader::load`]). Where keywords beside the
+    /// copies would make the schema much larger than its document, which the place where it is
+    /// written may refer to as well, or nest it deeper than a load reads
+    /// ([`SchemaLoader::load`]). Where keywords beside the
     /// `$ref` hold for its target too (`required`, `properties`, `type`), the target is copied
     /// in its place all the same, as long as that size allows, and a place whose copy leads
     /// back to it is a definition of its own.
@@ -915,18 +916,44 @@ fn unread_keyword(map: &Map<String, JsonValue>) -> Option<&'static str> {
     }
 }
 
-/// For each node of a graph, whether a path leads from it back to it (Tarjan's strongly
-/// connected components, without recursion); and the nodes in an order where each comes after
-/// those it leads to, but for the ones on a cycle with it.
-fn on_a_cycle(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
+/// What a load reads of a target of `$ref`s, or of the document, but for the targets written
+/// inside it: a node of the graph that tells how much a load reads ([`Plan`]). Each value of the
+/// documents is in one area at most, however many targets are around it.
+#[derive(Debug, Default)]
+struct Area {
+    /// The number of its values, each with the weight of the text it keeps ([`kept_weight`]).
+    own: u64,
+    /// How deep its schemas are, and the targets written inside it. None that says nothing
+    /// (`true`, `false` or `{}`) counts a level ([`Importer::import_part_inner`]).
+    levels: Depth,
+    /// The targets written inside it, and how deep each is, if it counts a level.
+    inside: Vec<(usize, Depth)>,
+    /// The target of each `$ref` in it, once for each time it is written, but for those with
+    /// keywords beside them, whose targets are copied ([`BESIDE`]): a definition on a cycle through
+    /// them only would not be one once written back.
+    refers: Vec<usize>,
+}
+
+impl Area {
+    /// The target at `edge` among those that the area leads to.
+    fn leads(&self, edge: usize) -> Option<usize> {
+        let inside = || self.inside.get(edge - self.refers.len());
+        (self.refers.get(edge).copied()).or_else(|| inside().map(|(target, _)| *target))
+    }
+}
+
+/// For each of `areas`, whether a `$ref` leads back to it from what a reading of it reads (Tarjan's
+/// strongly connected components, without recursion). A target that is only written inside one on
+/// a cycle is not on it.
+fn on_a_cycle(areas: &[Area]) -> Vec<bool> {
     const UNSEEN: usize = usize::MAX;
-    let count = edges.len();
+    let count = areas.len();
     let mut index = vec![UNSEEN; count];
     let mut low = vec![0; count];
-    let mut on_stack = vec![false; count];
+    // One area of the component of each, the same for all, once the component is known: until
+    // then an area seen is on the stack.
+    let mut component = vec![UNSEEN; count];
     let mut stack = Vec::new();
-    let mut out = vec![false; count];
-    let mut order = Vec::with_capacity(count);
     let mut next = 0;
     for start in 0..count {
         if index[start] != UNSEEN {
@@ -937,9 +964,8 @@ fn on_a_cycle(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
         low[start] = next;
         next += 1;
         stack.push(start);
-        on_stack[start] = true;
         while let Some(&(node, edge)) = work.last() {
-            if let Some(&target) = edges[node].get(edge) {
+            if let Some(target) = areas[node].leads(edge) {
                 let top = work.len() - 1;
                 work[top].1 += 1;
                 if index[target] == UNSEEN {
@@ -947,9 +973,8 @@ fn on_a_cycle(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
                     low[target] = next;
                     next += 1;
                     stack.push(target);
-                    on_stack[target] = true;
                     work.push((target, 0));
-                } else if on_stack[target] {
+                } else if component[target] == UNSEEN {
                     low[node] = low[node].min(index[target]);
                 }
                 continue;
@@ -959,23 +984,65 @@ fn on_a_cycle(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
                 low[parent] = low[parent].min(low[node]);
             }
             if low[node] == index[node] {
-                let mut component = Vec::new();
                 while let Some(member) = stack.pop() {
-                    on_stack[member] = false;
-                    component.push(member);
+                    component[member] = node;
                     if member == node {
                         break;
                     }
                 }
-                let cycle = component.len() > 1 || edges[node].contains(&node);
-                for member in component {
-                    out[member] = cycle;
-                    order.push(member);
-                }
             }
         }
     }
-    (out, order)
+    let mut cyclic = vec![false; count];
+    for (node, area) in areas.iter().enumerate() {
+        for &target in &area.refers {
+            cyclic[target] |= component[target] == component[node];
+        }
+    }
+    cyclic
+}
+
+/// `areas` in an order where each comes after those that its size takes in: the targets inside it
+/// and those that its `$ref`s copy, which are not `cyclic` ([`on_a_cycle`]).
+fn in_order(areas: &[Area], cyclic: &[bool]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(areas.len());
+    let mut seen = vec![false; areas.len()];
+    let mut pending: Vec<(usize, bool)> = (0..areas.len()).map(|node| (node, false)).collect();
+    while let Some((node, after)) = pending.pop() {
+        if after {
+            order.push(node);
+        } else if !std::mem::replace(&mut seen[node], true) {
+            pending.push((node, true));
+            let area = &areas[node];
+            pending.extend(area.inside.iter().map(|(target, _)| (*target, false)));
+            let copied = area.refers.iter().filter(|target| !cyclic[**target]);
+            pending.extend(copied.map(|target| (*target, false)));
+        }
+    }
+    order
+}
+
+/// For each target that only refers to another, given what each leads to if so (`next`), the last
+/// of the chain it begins that does too: the one whose `$ref` leads out of the chain, or any of
+/// them where the chain leads back to itself.
+fn last_in_chain(next: &[Option<usize>]) -> Vec<Option<usize>> {
+    let mut last = vec![None; next.len()];
+    for start in 0..next.len() {
+        let mut chain = Vec::new();
+        let mut at = start;
+        while last[at].is_none()
+            && let Some(target) = next[at]
+        {
+            last[at] = Some(at);
+            chain.push(at);
+            at = target;
+        }
+        let end = last[at].or(chain.last().copied());
+        for target in chain {
+            last[target] = end;
+        }
+    }
+    last
 }
 
 /// The least number of JSON values that the shapes of a schema may be read from, whatever the
@@ -1285,54 +1352,101 @@ fn shapes_within(shape: &Shape, limit: u64) -> Option<u64> {
     Some(count)
 }
 
-/// Which targets of `$ref`s are kept as definitions, not copied in the place of each `$ref`:
-/// those on a cycle, which have no end; and, when the copies would read more than `budget`
-/// values, those that read more than their share of it.
+/// Which targets of `$ref`s a load copies and which are definitions, so that all it reads, each
+/// time it does, is no more than the values of its documents and its budget again.
 ///
-/// `edges` has, for each target, the target of each `$ref` under it, once for each time it is
-/// written; `own` has the number of values under it, each with the weight of the text it keeps
-/// ([`kept_weight`]); `root` is the document, read once.
-/// Answers with the number of values each target reads, and those of the whole load.
-fn kept_as_definitions(
-    edges: &[Vec<usize>],
-    own: &[u64],
-    root: usize,
-    budget: u64,
-) -> (Vec<bool>, Vec<u64>, u64) {
-    let (cyclic, order) = on_a_cycle(edges);
-    // What reading everything costs, with each target that reads more than `limit` kept.
-    let pass = |limit: u64| {
-        let mut kept = cyclic.clone();
-        let mut read = vec![0_u64; edges.len()];
-        let mut total = 0_u64;
-        for &node in &order {
-            let mut size = own[node];
-            for &target in &edges[node] {
-                // A target of the same cycle is kept, so its size is not asked for.
-                size = size.saturating_add(if kept[target] { 1 } else { read[target] });
+/// The document and each definition are read once, with what their `$ref`s copy. The target of a
+/// `$ref` with keywords beside it ([`BESIDE`]) is copied while the budget lasts, and past it, or
+/// where a copy would be too deep, it is a definition: each has room for that one reading.
+struct Plan {
+    /// For each target, whether it is a definition, which the shapes refer to by name; the
+    /// others are copied in the place of each `$ref`. Those on a cycle are, as they have no end;
+    /// and, when the copies would pass the budget, those that read more than their share of it.
+    kept: Vec<bool>,
+    /// For each target, whether the place where it is written refers to its definition too. One
+    /// that reads more than its share would be read again with each target around it.
+    apart: Vec<bool>,
+    /// The number of values each target reads.
+    sizes: Vec<u64>,
+    /// How deep the schemas under each target are, without those of the targets it copies.
+    levels: Vec<Depth>,
+    /// The values left to read in copies of targets beside the keywords of their `$ref`.
+    copies: u64,
+}
+
+impl Plan {
+    /// The plan of a load whose documents have `values`, within `budget` ([`load_budget`]).
+    /// `areas` has the area of each target and, at `root`, that of the document; `beside`, the
+    /// targets of `$ref`s with keywords beside them.
+    fn new(areas: &[Area], beside: &HashSet<usize>, root: usize, values: u64, budget: u64) -> Plan {
+        let cyclic = on_a_cycle(areas);
+        let order = in_order(areas, &cyclic);
+        // The plan where each target that reads more than `share` is a definition, and whether it
+        // is within the budget.
+        let plan = |share: Option<u64>| {
+            let mut plan = Plan {
+                kept: cyclic.clone(),
+                apart: vec![false; areas.len()],
+                sizes: vec![0; areas.len()],
+                levels: vec![Depth::default(); areas.len()],
+                copies: 0,
+            };
+            // What is read once, and what may be once more.
+            let (mut read, mut again) = (0_u64, 0_u64);
+            for &node in &order {
+                let area = &areas[node];
+                let (mut size, mut levels) = (area.own, area.levels);
+                for &(target, depth) in &area.inside {
+                    if plan.apart[target] {
+                        size = size.saturating_add(1);
+                    } else {
+                        size = size.saturating_add(plan.sizes[target]);
+                        levels = levels.max(depth.and(plan.levels[target]));
+                    }
+                }
+                for &target in &area.refers {
+                    let copied = if plan.kept[target] {
+                        1
+                    } else {
+                        plan.sizes[target]
+                    };
+                    size = size.saturating_add(copied);
+                }
+                plan.sizes[node] = size;
+                plan.levels[node] = levels;
+                if let Some(share) = share {
+                    plan.apart[node] = size > share;
+                    // The document is a definition rather than read twice.
+                    plan.kept[node] |= plan.apart[node] || (node == root && beside.contains(&node));
+                }
+                if plan.kept[node] || node == root {
+                    read = read.saturating_add(size);
+                }
+                if !plan.kept[node] && beside.contains(&node) {
+                    again = again.saturating_add(size);
+                }
             }
-            read[node] = size;
-            if size > limit && node != root {
-                kept[node] = true;
-            }
-            if kept[node] || node == root {
-                total = total.saturating_add(size);
-            }
+            let most = values.saturating_add(budget);
+            let all = read.saturating_add(again);
+            plan.copies = (budget.saturating_sub(read)).min(most.saturating_sub(all));
+            (plan, read <= budget && all <= most)
+        };
+        let (all, within) = plan(None);
+        if within {
+            return all;
         }
-        (kept, read, total)
-    };
-    let all = pass(u64::MAX);
-    if all.2 <= budget {
-        return all;
+        // Each target read at a place, by a `$ref` or where it is written, reads no more than its
+        // share there, or is a definition: no more than the budget between them all.
+        let places = areas
+            .iter()
+            .map(|area| area.refers.len() + area.inside.len());
+        plan(Some(budget / places.sum::<usize>().max(1) as u64)).0
     }
-    // Each `$ref` copies at most `limit` values: no more than the budget between them all.
-    let written: u64 = edges.iter().map(|e| e.len() as u64).sum();
-    pass(budget / written.max(1))
 }
 
 /// How deep a schema is in the document or the definition read, with those copied in the
 /// places of its `$ref`s.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Depth {
     /// The values around its own, each a field or an item of the one before: the levels of the
     /// shape read, which are those of its schema once written back.
@@ -1366,6 +1480,14 @@ impl Depth {
         }
     }
 
+    /// The depth of a schema that is `under` deep in the one at this depth.
+    fn and(self, under: Depth) -> Depth {
+        Depth {
+            values: self.values + under.values,
+            schemas: self.schemas + under.schemas,
+        }
+    }
+
     /// The deeper of two, in each way.
     fn max(self, other: Depth) -> Depth {
         Depth {
@@ -1376,8 +1498,8 @@ impl Depth {
 
     /// Whether a load reads a schema at this depth, and those under it as deep as `under`.
     fn fits(self, under: Depth) -> bool {
-        self.values + under.values <= Depth::VALUES
-            && self.schemas + under.schemas <= Depth::SCHEMAS
+        let deepest = self.and(under);
+        deepest.values <= Depth::VALUES && deepest.schemas <= Depth::SCHEMAS
     }
 }
 
@@ -1646,9 +1768,14 @@ struct Importer<'d> {
     references: HashMap<usize, Target>,
     /// The places that `$ref`s lead to.
     targets: Vec<&'d JsonValue>,
-    /// For each target, whether it is a definition, which the shapes refer to by name; the
-    /// others are copied in the place of each `$ref`.
-    kept: Vec<bool>,
+    /// Which of them are definitions, and what the others read.
+    plan: Plan,
+    /// The targets whose own places refer to their definitions too ([`Plan::apart`]), by their
+    /// addresses, each with the text of a `$ref` to it.
+    apart: HashMap<usize, (usize, &'d str)>,
+    /// For each target that only refers to another, the last such target of its chain
+    /// ([`last_in_chain`]).
+    chains: Vec<Option<usize>>,
     /// The name of each target's definition, once a shape refers to it.
     names: Vec<Option<String>>,
     /// The document itself among the targets, when a `$ref` leads to it.
@@ -1674,13 +1801,6 @@ struct Importer<'d> {
     renamed: HashMap<String, usize>,
     /// The definitions still to read: their names and their targets.
     pending: Vec<(String, &'d JsonValue)>,
-    /// The number of values each target reads.
-    sizes: Vec<u64>,
-    /// How deep the schemas under each target are, without those of the targets it copies.
-    levels: Vec<Depth>,
-    /// The values left to read in copies of definitions beside the keywords of their `$ref`
-    /// ([`BESIDE`]), within the load's budget.
-    copies: u64,
     /// The schemas whose `$ref` to a definition is being copied, by their addresses.
     copying: Vec<usize>,
     /// The name of the definition that each schema with a `$ref` and keywords beside it is,
@@ -1698,12 +1818,26 @@ struct Importer<'d> {
     simplified: IndexSet<usize>,
     /// The text the load may still make.
     texts: Texts,
+    /// The weight of all that the load read, each time it did.
+    #[cfg(test)]
+    readings: u64,
+    /// The weight of its areas, and the places of the targets they lead to.
+    #[cfg(test)]
+    areas: (u64, u64),
 }
 
 impl<'d> Importer<'d> {
     /// The import of `document`, the first of `index`.
-    fn new(mut index: Index<'d>, document: &'d JsonValue) -> Self {
+    fn new(index: Index<'d>, document: &'d JsonValue) -> Self {
+        let budget = load_budget(index.values);
+        Importer::within(index, document, budget)
+    }
+
+    /// The import of `document` within `budget`.
+    fn within(mut index: Index<'d>, document: &'d JsonValue, budget: u64) -> Self {
         let mut targets: IndexMap<usize, &'d JsonValue> = IndexMap::new();
+        // The text of the first `$ref` to each target.
+        let mut texts: Vec<&'d str> = Vec::new();
         let mut missing: IndexMap<(usize, &'d str), bool> = IndexMap::new();
         let mut references = HashMap::with_capacity(index.references.len());
         let mut by_path = HashSet::new();
@@ -1713,7 +1847,13 @@ impl<'d> Importer<'d> {
                 by_path.insert(schema);
             }
             let target = match index.find(&reference) {
-                Some(target) => Target::Found(targets.insert_full(address(target), target).0),
+                Some(target) => {
+                    let (target, before) = targets.insert_full(address(target), target);
+                    if before.is_none() {
+                        texts.push(reference.schema["$ref"].as_str().unwrap_or(ROOT));
+                    }
+                    Target::Found(target)
+                }
                 None => {
                     let place = (reference.document, reference.fragment);
                     let absent = !index.has(reference.document);
@@ -1728,56 +1868,75 @@ impl<'d> Importer<'d> {
             .collect();
         let targets: Vec<&'d JsonValue> = targets.into_values().collect();
 
-        // The graph of the targets: from each to those of the `$ref`s the import reads under
-        // it, but for those with keywords beside them, whose targets are copied ([`BESIDE`]):
-        // a definition on a cycle through them only would not be one once written back. The
-        // document is its last node, unless it is a target itself.
-        let mut edges = Vec::with_capacity(targets.len() + 1);
-        let mut own = Vec::with_capacity(targets.len() + 1);
-        let mut levels = Vec::with_capacity(targets.len() + 1);
+        // The graph of what the import reads: the areas of the targets and, last, that of the
+        // document, unless it is a target itself.
+        let mut areas = Vec::with_capacity(targets.len() + 1);
+        let mut beside: HashSet<usize> = HashSet::new();
         let top = root.is_none().then_some(document);
-        for node in targets.iter().copied().chain(top) {
-            let mut under = Vec::new();
-            let mut values = 0_u64;
-            let mut deepest = Depth::default();
-            let mut pending = vec![(node, deepest)];
+        for start in targets.iter().copied().chain(top) {
+            let mut area = Area::default();
+            let mut pending = vec![(start, Depth::default())];
             while let Some((node, depth)) = pending.pop() {
-                values += 1;
-                let JsonValue::Object(map) = node else {
+                let map = node.as_object().filter(|map| !map.is_empty());
+                let depth = map.map_or(Depth::default(), |_| depth);
+                area.levels = area.levels.max(depth);
+                if !std::ptr::eq(node, start)
+                    && let Some(target) = target_at.get(&address(node))
+                {
+                    area.inside.push((*target, depth));
+                    continue;
+                }
+                area.own += 1;
+                let Some(map) = map else {
                     continue;
                 };
-                values = values.saturating_add(kept_weight(map));
-                if !map.is_empty() {
-                    deepest = deepest.max(depth);
-                }
+                area.own = area.own.saturating_add(kept_weight(map));
                 if unread_keyword(map).is_some() {
                     continue;
                 }
-                if let Some(Target::Found(target)) = references.get(&address(node))
-                    && only_refers(node)
-                {
-                    under.push(*target);
+                if let Some(Target::Found(target)) = references.get(&address(node)) {
+                    if only_refers(node) {
+                        area.refers.push(*target);
+                    } else {
+                        // Where a copy of the target leads back here, a reference stands for
+                        // this schema, a definition of its own then.
+                        area.own += 1;
+                        beside.insert(*target);
+                    }
                 }
                 subschemas(map, depth, &mut pending);
             }
-            edges.push(under);
-            own.push(values);
-            levels.push(deepest);
+            areas.push(area);
         }
-        let budget = load_budget(index.values);
+        let plan = Plan::new(
+            &areas,
+            &beside,
+            root.unwrap_or(targets.len()),
+            index.values,
+            budget,
+        );
+        let apart = (targets.iter().zip(texts).enumerate())
+            .filter(|(target, _)| plan.apart[*target])
+            .map(|(target, (node, text))| (address(node), (target, text)))
+            .collect();
+        let next = targets
+            .iter()
+            .map(|node| match references.get(&address(node)) {
+                Some(Target::Found(target)) if only_refers(node) => Some(*target),
+                _ => None,
+            });
+        let chains = last_in_chain(&next.collect::<Vec<_>>());
         let mut texts = index.texts;
         texts.allow(index.values);
-        let (mut kept, mut sizes, total) =
-            kept_as_definitions(&edges, &own, root.unwrap_or(targets.len()), budget);
-        kept.truncate(targets.len());
-        sizes.truncate(targets.len());
         Importer {
             documents: index.documents,
             uris: index.uris,
             references,
             names: vec![None; targets.len()],
             targets,
-            kept,
+            plan,
+            apart,
+            chains,
             root,
             missing,
             unresolved: IndexMap::new(),
@@ -1787,9 +1946,6 @@ impl<'d> Importer<'d> {
             definitions: Definitions::new(),
             renamed: HashMap::new(),
             pending: Vec::new(),
-            sizes,
-            levels,
-            copies: budget.saturating_sub(total),
             copying: Vec::new(),
             beside: HashMap::new(),
             target_at,
@@ -1797,13 +1953,20 @@ impl<'d> Importer<'d> {
             shape_copies: Copies::new(budget),
             simplified: IndexSet::new(),
             texts,
+            #[cfg(test)]
+            readings: 0,
+            #[cfg(test)]
+            areas: areas.iter().fold((0, 0), |(own, places), area| {
+                let leads = area.refers.len() + area.inside.len();
+                (own + area.own, places + leads as u64)
+            }),
         }
     }
 
     /// Reads `document`, the first of the index, and the definitions found on the way.
-    fn read(mut self, document: &'d JsonValue) -> Result<(Schema, LoadReport), String> {
+    fn read(&mut self, document: &'d JsonValue) -> Result<(Schema, LoadReport), String> {
         let root = match self.root {
-            Some(root) if self.kept[root] => Shape::referring(self.define(root, ROOT)),
+            Some(root) if self.plan.kept[root] => Shape::referring(self.define(root, ROOT)),
             _ => self.import(document, Depth::default())?,
         };
         // The definitions found on the way, and those their own shapes refer to.
@@ -1820,7 +1983,7 @@ impl<'d> Importer<'d> {
         let schema = Schema {
             root,
             samples,
-            definitions: self.definitions,
+            definitions: std::mem::take(&mut self.definitions),
         };
         Ok((schema, report))
     }
@@ -1924,9 +2087,9 @@ impl<'d> Importer<'d> {
             // A copy that leads back to `node` makes it a definition of its own (see
             // `import_part`); past the budget, the target is a definition.
             Some(Target::Found(target)) if beside => {
-                let size = self.sizes[target];
-                if size <= self.copies && self.fits(target, depth) {
-                    self.copies -= size;
+                let size = self.plan.sizes[target];
+                if size <= self.plan.copies && self.fits(target, depth) {
+                    self.plan.copies -= size;
                     self.copying.push(address(node));
                     self.inherit = Some(address(self.targets[target]));
                     let copy = self.import_part(self.targets[target], depth.same());
@@ -1935,7 +2098,7 @@ impl<'d> Importer<'d> {
                 }
                 self.define(target, reference)
             }
-            Some(Target::Found(target)) if self.kept[target] || !self.fits(target, depth) => {
+            Some(Target::Found(target)) if self.plan.kept[target] || !self.fits(target, depth) => {
                 self.define(target, reference)
             }
             Some(Target::Found(target)) => {
@@ -1961,30 +2124,24 @@ impl<'d> Importer<'d> {
     /// it copies in turn are each asked about in their own places, so that a schema written
     /// back, where the copies are written whole, reads as itself.
     fn fits(&self, target: usize, depth: Depth) -> bool {
-        depth.same().fits(self.levels[target])
+        depth.same().fits(self.plan.levels[target])
     }
 
     /// Whether the copy of the target of schema `node`'s `$ref` would be cut short at once, as
     /// the target is being copied already: a reference to it would stand for it, and the
     /// keywords beside the `$ref` for another value ([`Shape::references`]). A target that only
-    /// refers to another is copied as that one ([`Importer::follow`]), which is looked at too.
+    /// refers to another is copied as that one ([`Importer::follow`]), which is looked at too, at
+    /// the end of the chain of such targets: while one of them is being copied, so is the last.
     fn cut_short(&self, node: &JsonValue) -> bool {
-        let mut node = node;
-        // A chain of such targets that leads back to its start ends within their number.
-        for _ in 0..=self.targets.len() {
-            let Some(Target::Found(target)) = self.references.get(&address(node)) else {
-                return false;
-            };
-            let target = self.targets[*target];
-            if self.copying.contains(&address(target)) {
-                return true;
-            }
-            match only_refers(target) {
-                true => node = target,
-                false => return false,
-            }
-        }
-        false
+        let target = |node: &JsonValue| match self.references.get(&address(node)) {
+            Some(Target::Found(target)) => Some(*target),
+            _ => None,
+        };
+        let copied = |target: usize| self.copying.contains(&address(self.targets[target]));
+        target(node).is_some_and(|first| match self.chains[first] {
+            Some(last) => copied(last) || target(self.targets[last]).is_some_and(copied),
+            None => copied(first),
+        })
     }
 
     /// What the import did not follow or read, and the open tuples it met, with the place of
@@ -2126,6 +2283,10 @@ impl<'d> Importer<'d> {
         node: &'d JsonValue,
         depth: Depth,
     ) -> Result<(Shape, Vec<String>), String> {
+        #[cfg(test)]
+        {
+            self.readings += 1;
+        }
         // Whether the schema is copied beside the keywords of another, which hold for it too.
         let inherited = self.inherit.take() == Some(address(node));
         let map = match node {
@@ -2134,6 +2295,16 @@ impl<'d> Importer<'d> {
             // that is only required is written so, under the deepest that were read.
             _ => return Ok((Shape::default(), Vec::new())),
         };
+        // Where a target that reads much is written stands a reference to its definition
+        // ([`Plan::apart`]). It is read whole as that definition, at no depth, which nothing but
+        // the definitions and the document has, and in a copy beside the keywords of another.
+        if depth != Depth::default()
+            && !inherited
+            && let Some(&(target, reference)) = self.apart.get(&address(node))
+        {
+            let name = self.define(target, reference);
+            return Ok((Shape::referring(name), Vec::new()));
+        }
         if !depth.fits(Depth::default()) {
             return Err("the schema is nested too deep".into());
         }
@@ -2155,7 +2326,7 @@ impl<'d> Importer<'d> {
             // definition of its own, the one it is already when a `$ref` leads to it, read
             // later with nothing being copied.
             let target = self.target_at.get(&address(node)).copied();
-            let kept = target.filter(|t| self.kept[*t]);
+            let kept = target.filter(|t| self.plan.kept[*t]);
             let name = match (self.beside.get(&address(node)), kept) {
                 (Some(name), _) => name.clone(),
                 (None, Some(target)) => self.define(target, reference),
@@ -2166,6 +2337,10 @@ impl<'d> Importer<'d> {
                 }
             };
             return Ok((Shape::referring(name), Vec::new()));
+        }
+        #[cfg(test)]
+        {
+            self.readings += kept_weight(map);
         }
         // The fields required here or by a part that holds beside this schema.
         let mut required: Vec<String> = Vec::new();
@@ -3459,6 +3634,8 @@ impl Shape {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -4169,8 +4346,162 @@ mod tests {
         })
     }
 
+    /// A schema of five definitions whose places refer to one another at random: alone, beside
+    /// keywords that hold for the target, and to places inside others.
+    fn referring() -> impl Strategy<Value = JsonValue> {
+        let inside = prop_oneof![
+            4 => Just(String::new()),
+            4 => (1..5_usize).prop_map(|depth| "/properties/a".repeat(depth)),
+            2 => (1..4_usize).prop_map(|depth| "/allOf/0".repeat(depth)),
+            1 => prop::sample::select(vec!["/properties/b", "/items", "/allOf/0/properties/a"])
+                .prop_map(str::to_owned),
+        ];
+        let target = prop_oneof![
+            8 => (0..5, inside).prop_map(|(d, inside)| format!("#/$defs/d{d}{inside}")),
+            1 => Just("#".to_owned()),
+            1 => Just("#/properties/a".to_owned()),
+        ];
+        let leaf = prop_oneof![
+            4 => target.clone().prop_map(|target| json!({"$ref": target})),
+            2 => target.clone().prop_map(|target| json!({"$ref": target, "required": ["a"]})),
+            1 => Just(json!({"type": "string"})),
+        ];
+        let place = leaf.prop_recursive(4, 16, 3, move |inner| {
+            let some = prop::collection::vec(inner.clone(), 1..4);
+            (some, 0..9_u8, target.clone()).prop_map(|(some, form, target)| {
+                let fields: Map<String, JsonValue> =
+                    (["a", "b", "c"].into_iter().map(str::to_owned))
+                        .zip(some.iter().cloned())
+                        .collect();
+                match form {
+                    0..=2 => json!({"type": "object", "properties": fields}),
+                    3 => json!({"$ref": target, "properties": fields}),
+                    4 => json!({"allOf": some}),
+                    5 => json!({"anyOf": some}),
+                    6 => json!({"items": some[0]}),
+                    7 => json!({"prefixItems": some, "items": false}),
+                    _ => json!({"type": "object", "additionalProperties": some[0]}),
+                }
+            })
+        });
+        prop::collection::vec(place, 6).prop_map(|mut places| {
+            let first = places.pop().unwrap_or_default();
+            let definitions: Map<String, JsonValue> = places
+                .into_iter()
+                .enumerate()
+                .map(|(i, place)| (format!("d{i}"), place))
+                .collect();
+            json!({"properties": {"a": first, "b": {"$ref": "#/$defs/d0"}}, "$defs": definitions})
+        })
+    }
+
+    /// Areas that lead to one another at random, and the targets of `$ref`s with keywords beside
+    /// them. The last is the document's; each other one is inside one after it, or in none.
+    fn areas() -> impl Strategy<Value = (Vec<Area>, HashSet<usize>)> {
+        let place = any::<prop::sample::Index>;
+        let area = (
+            1..12_u64,
+            prop::option::of(place()),
+            prop::collection::vec(place(), 0..3),
+            prop::bool::weighted(0.3),
+        );
+        prop::collection::vec(area, 2..8).prop_map(|drawn| {
+            let count = drawn.len();
+            let mut areas: Vec<Area> = Vec::new();
+            areas.resize_with(count, Area::default);
+            let mut beside = HashSet::new();
+            for (node, (own, around, refers, is_beside)) in drawn.into_iter().enumerate() {
+                areas[node].own = own;
+                areas[node].refers = refers.iter().map(|target| target.index(count)).collect();
+                if let Some(around) = around
+                    && node + 1 < count
+                {
+                    let around = node + 1 + around.index(count - node - 1);
+                    areas[around].inside.push((node, Depth::default()));
+                }
+                if is_beside {
+                    beside.insert(node);
+                }
+            }
+            (areas, beside)
+        })
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// All that a load may read by its plan is within the budget: the document, each
+        /// definition, one more reading of each target that may become one, and the copies.
+        #[test]
+        fn a_plan_is_within_its_budget((areas, beside) in areas(), share in 1..16_u64) {
+            let root = areas.len() - 1;
+            let values = areas.iter().map(|area| area.own).sum::<u64>();
+            let places = areas.iter().map(|area| area.refers.len() + area.inside.len());
+            // With room for one reference in each place, as the budget of any load has.
+            let budget = share * places.sum::<usize>() as u64;
+            let plan = Plan::new(&areas, &beside, root, values, budget);
+            let read = (0..areas.len()).map(|node| {
+                let times = if plan.kept[node] {
+                    1
+                } else {
+                    u64::from(node == root) + u64::from(beside.contains(&node))
+                };
+                times * plan.sizes[node]
+            });
+            let (read, most) = (read.sum::<u64>(), values + budget);
+            prop_assert!(read + plan.copies <= most, "{read} + {} of {most}", plan.copies);
+        }
+
+        /// Whatever its `$ref`s, a load reads no more than its schemas once and the budget again
+        /// (0.40 #79). The documents weigh here what the load reads of them, so that nothing is
+        /// left unused, and the budget has room for one reference in each place, as that of any
+        /// load has.
+        #[test]
+        fn a_load_reads_no_more_than_its_budget(document in referring(), budget in 0..200_u64) {
+            let loader = SchemaLoader::new();
+            let mut index = loader.index("", &document);
+            let importer = Importer::within(loader.index("", &document), &document, 0);
+            let (values, places) = importer.areas;
+            index.values = values;
+            let budget = budget.max(places);
+            let mut importer = Importer::within(index, &document, budget);
+            if importer.read(&document).is_ok() {
+                let read = importer.readings;
+                prop_assert!(read <= values + budget, "{read} of {values} + {budget}");
+            }
+        }
+
+        /// Within any budget a load meets the same `$ref`s to nothing, so it reads every schema
+        /// that the whole one does, and all that its shapes refer to is a definition or one of
+        /// those.
+        #[test]
+        fn a_small_budget_leaves_nothing_out(document in referring(), budget in 0..300_u64) {
+            let loader = SchemaLoader::new();
+            let index = loader.index("", &document);
+            let few = Importer::within(index, &document, budget).read(&document);
+            let (Ok((schema, few)), Ok((_, all))) = (few, loader.load(&document)) else {
+                return Ok(());
+            };
+            let places = |report: &LoadReport| -> BTreeSet<String> {
+                report.unresolved.iter().map(|u| u.place.clone()).collect()
+            };
+            prop_assert_eq!(places(&few), places(&all));
+            let mut pending = vec![&schema.root];
+            pending.extend(schema.definitions.values());
+            while let Some(shape) = pending.pop() {
+                for name in &shape.references {
+                    let known = schema.definitions.contains_key(name)
+                        || few.unresolved.iter().any(|u| u.uri == *name);
+                    prop_assert!(known, "{name} is nowhere");
+                }
+                pending.extend(shape.fields.values().map(|f| &f.shape));
+                pending.extend(shape.items.as_deref());
+                pending.extend(&shape.prefix_items);
+                pending.extend(shape.other_fields.iter().flat_map(|other| {
+                    other.patterns.iter().map(|(_, p)| p).chain(other.rest.as_deref())
+                }));
+            }
+        }
 
         /// A load that finds its documents before it reads any asks for those it asked for when
         /// it read the schema again after each answer, with the same paths, and gives the same
