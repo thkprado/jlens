@@ -18,6 +18,7 @@
 use serde::Serialize;
 
 use crate::error::{Error, Result};
+use crate::parser::NODE;
 use crate::value::{Value, Visits};
 
 /// A parsed function signature.
@@ -53,11 +54,18 @@ impl Signature {
     /// Parses a signature. On error, the error's `offset` detail is the character offset in
     /// `definition` where the problem was found.
     pub fn parse(definition: &str) -> Result<Self> {
+        Signature::parse_within(definition, &mut Visits::unwatched())?
+    }
+
+    /// [`Signature::parse`] within an evaluation's limits, which fail the outer `Result`: each
+    /// parameter counts as a node of the tree. The lexer counted the characters.
+    pub(crate) fn parse_within(definition: &str, visits: &mut Visits<'_>) -> Result<Result<Self>> {
         let chars: Vec<char> = definition.chars().collect();
         let mut params: Vec<Param> = Vec::new();
         let mut position = 1;
         while position < chars.len() {
             let symbol = chars[position];
+            let before = params.len();
             if symbol == ':' {
                 break;
             }
@@ -76,7 +84,9 @@ impl Signature {
                 '-' => {
                     if let Some(prev) = params.last_mut() {
                         prev.context = true;
-                        prev.context_pattern = Some(prev.pattern.clone());
+                        // The pattern so far, which begins with what an earlier `-` took of it.
+                        let context = prev.context_pattern.get_or_insert_default();
+                        context.push_str(&prev.pattern[context.len()..]);
                         prev.pattern.push('?');
                     }
                 }
@@ -89,9 +99,9 @@ impl Signature {
                     let end = closing(&chars, position, '(', ')');
                     let choice: String = chars[position + 1..end.min(chars.len())].iter().collect();
                     if choice.contains('<') {
-                        return Err(Error::new("S0402")
+                        return Ok(Err(Error::new("S0402")
                             .with("value", choice)
-                            .with("offset", position));
+                            .with("offset", position)));
                     }
                     params.push(Param {
                         ty: format!("({choice})"),
@@ -116,19 +126,20 @@ impl Signature {
                         } else {
                             prev_ty.into()
                         };
-                        return Err(Error::new("S0401")
+                        return Ok(Err(Error::new("S0401")
                             .with("value", value)
-                            .with("offset", position));
+                            .with("offset", position)));
                     }
                 }
                 _ => {}
             }
+            visits.add((params.len() - before) * NODE)?;
             position += 1;
         }
-        Ok(Signature {
+        Ok(Ok(Signature {
             definition: definition.to_owned(),
             params,
-        })
+        }))
     }
 }
 

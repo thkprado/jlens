@@ -14,24 +14,34 @@
 
 use crate::annotation::Annotation;
 use crate::ast::{BinaryOp, FallbackOp, LambdaDef, Param, Slot, TransformDef};
-use crate::ast::{Group, Node, NodeKind, SlotId, SortTerm, Span, Stage, TemplatePart};
+use crate::ast::{Group, Node, NodeKind, SlotId, SortTerm, Span, Stage, TemplatePart, walk_on};
 use crate::error::{Error, Result};
 use crate::lexer::Lit;
-use crate::parser::{Raw, RawKind, RawPart};
+use crate::offsets::Offsets;
+use crate::parser::{NODE, Purpose, Raw, RawKind, RawPart};
+use crate::signature::Signature;
+use crate::value::Visits;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(crate) struct Processor<'a> {
+pub(crate) struct Processor<'a, 'p> {
     src: &'a str,
-    recover: bool,
+    purpose: Purpose,
+    /// What the work counts: the nodes it makes and those each pass visits.
+    visits: &'a mut Visits<'p>,
+    /// Whether a variable named `eval` is read, which may be a call of `$eval`.
+    names_eval: bool,
     pub errors: Vec<Error>,
     pub slots: Vec<Slot>,
 }
 
-impl<'a> Processor<'a> {
-    pub fn new(src: &'a str, recover: bool) -> Self {
+impl<'a, 'p> Processor<'a, 'p> {
+    pub fn new(src: &'a str, purpose: Purpose, visits: &'a mut Visits<'p>) -> Self {
         Processor {
             src,
-            recover,
+            purpose,
+            visits,
+            names_eval: false,
             errors: Vec::new(),
             slots: Vec::new(),
         }
@@ -47,7 +57,7 @@ impl<'a> Processor<'a> {
     pub fn process_body(&mut self, mut raw: Raw, steps: usize) -> Result<Node> {
         let mut root = self.process(&mut raw)?;
         // The ancestors the root still seeks, each with how many steps out it is.
-        let sought: Vec<(SlotId, usize)> = ancestry(&root)
+        let sought: Vec<(SlotId, usize)> = ancestry(&root, self.visits)?
             .into_iter()
             .map(|slot| (slot, usize::try_from(self.slots[slot].level).unwrap_or(0)))
             .collect();
@@ -62,24 +72,27 @@ impl<'a> Processor<'a> {
                 self.slots[slot].enclosing = level;
             }
         }
-        let mut eval = false;
-        root.walk(&mut |node| {
-            eval |= matches!(&node.kind, NodeKind::Variable { name, .. } if name == "eval");
-        });
         // Final pass: ids, labels of ancestor slots, UTF-16 positions and block frames.
-        let utf16 = utf16_table(self.src);
+        let offsets = Offsets::new(self.src);
+        // The nodes of `$eval`'s text are not the expression's, which an audit describes (0.39
+        // #19), and the text may call `$eval` under a name bound outside it.
+        let untraced = self.purpose == Purpose::Eval;
+        let eval = self.names_eval || untraced;
         let slots = &self.slots;
+        let visits = &mut *self.visits;
         let mut next_id = 0;
         root.walk_mut(&mut |node| {
+            visits.visit()?;
             node.id = next_id;
             next_id += 1;
-            node.position = utf16[node.pos.min(utf16.len() - 1)];
+            node.untraced = untraced;
+            node.position = offsets.to_utf16(node.pos);
             match &mut node.kind {
                 NodeKind::Parent { slot, label } => *label = slots[*slot].label.clone(),
                 NodeKind::Template { parts } => {
                     for part in parts {
                         if let TemplatePart::Expr { span, position, .. } = part {
-                            *position = utf16[(span.start + 1).min(utf16.len() - 1)];
+                            *position = offsets.to_utf16(span.start + 1);
                         }
                     }
                 }
@@ -89,9 +102,9 @@ impl<'a> Processor<'a> {
                 attrs.ancestor_label = attrs.ancestor.map(|s| slots[s].label.clone());
             }
             node.trim_attrs();
-            mark_frame(node, eval);
-        });
-        place_params(&mut root, None);
+            mark_frame(node, eval, visits)
+        })?;
+        place_params(&mut root, None, self.visits)?;
         Ok(root)
     }
 
@@ -99,9 +112,14 @@ impl<'a> Processor<'a> {
         Error::new(code).located(self.src, span, pos)
     }
 
+    /// The room for `nodes` more nodes, no more than the steps left can pay for.
+    fn room(&self, nodes: usize) -> usize {
+        self.visits.room(nodes.saturating_mul(NODE)) / NODE
+    }
+
     /// Reports an error: recorded in recover mode, returned otherwise.
     fn report(&mut self, err: Error) -> Result<()> {
-        if self.recover {
+        if self.purpose == Purpose::Recover {
             self.errors.push(err);
             Ok(())
         } else {
@@ -139,11 +157,22 @@ impl<'a> Processor<'a> {
     #[inline(never)]
     fn process(&mut self, raw: &mut Raw) -> Result<Node> {
         if crate::stack::exhausted() {
-            return Err(Error::new("U1001")
-                .with("message", "The expression is nested too deeply")
-                .located(self.src, raw.span, raw.pos));
+            return Err(self.too_deep(raw));
         }
+        self.visits.add(NODE)?;
         crate::stack::grow(|| self.process_inner(raw))
+    }
+
+    /// The error of a tree the stack left does not hold: in `$eval`, whose caller took the rest,
+    /// the evaluation's own.
+    #[cold]
+    fn too_deep(&self, raw: &Raw) -> Error {
+        if self.purpose == Purpose::Eval {
+            return Error::new("D1011");
+        }
+        Error::new("U1001")
+            .with("message", "The expression is nested too deeply")
+            .located(self.src, raw.span, raw.pos)
     }
 
     /// Every level of the tree passes this function's frame and that of the function its kind
@@ -247,7 +276,7 @@ impl<'a> Processor<'a> {
     ) -> Result<Node> {
         let lhs = self.process_boxed(&mut lhs)?;
         let rhs = self.process_boxed(&mut rhs)?;
-        Ok(binary_node(op, lhs, rhs, span, pos))
+        binary_node(op, lhs, rhs, span, pos, self.visits)
     }
 
     /// `lhs{pairs}`, or the error node that refuses a second group on `lhs` (`refused`).
@@ -298,10 +327,10 @@ impl<'a> Processor<'a> {
         terms: &mut [(bool, Raw)],
         seeking: &mut Vec<SlotId>,
     ) -> Result<Vec<SortTerm>> {
-        let mut out = Vec::with_capacity(terms.len());
+        let mut out = Vec::with_capacity(self.room(terms.len()));
         for (descending, expr) in terms {
             let expr = self.process(expr)?;
-            seeking.extend(ancestry(&expr));
+            seeking.extend(ancestry(&expr, self.visits)?);
             out.push(SortTerm {
                 descending: *descending,
                 expr,
@@ -344,10 +373,10 @@ impl<'a> Processor<'a> {
         out: &mut Vec<Node>,
         seeking: &mut Vec<SlotId>,
     ) -> Result<()> {
-        out.reserve_exact(raws.len());
+        out.reserve_exact(self.room(raws.len()));
         for raw in raws {
             let node = self.process(raw)?;
-            seeking.extend(ancestry(&node));
+            seeking.extend(ancestry(&node, self.visits)?);
             out.push(node);
         }
         Ok(())
@@ -383,7 +412,7 @@ impl<'a> Processor<'a> {
             node.span = span;
             Ok(node)
         } else {
-            let seeking = ancestry(&inner);
+            let seeking = ancestry(&inner, self.visits)?;
             let kind = NodeKind::Negate {
                 expr: Box::new(inner),
             };
@@ -423,11 +452,12 @@ impl<'a> Processor<'a> {
     fn lambda(
         &mut self,
         params: Vec<Raw>,
-        signature: Option<crate::signature::Signature>,
+        signature: Option<Box<Signature>>,
         mut body: Box<Raw>,
         span: Span,
         pos: usize,
     ) -> Result<Node> {
+        self.visits.add(params.len())?;
         let params = params
             .into_iter()
             .map(
@@ -441,7 +471,7 @@ impl<'a> Processor<'a> {
         Ok(Node::new(
             NodeKind::Lambda(Arc::new(LambdaDef {
                 params,
-                signature,
+                signature: signature.map(|s| *s),
                 body: tail_call_optimize(body),
                 thunk: false,
             })),
@@ -460,13 +490,13 @@ impl<'a> Processor<'a> {
         pos: usize,
     ) -> Result<Node> {
         let condition = self.process_boxed(&mut condition)?;
-        let mut seeking = ancestry(&condition);
+        let mut seeking = ancestry(&condition, self.visits)?;
         let then = self.process_boxed(&mut then)?;
-        seeking.extend(ancestry(&then));
+        seeking.extend(ancestry(&then, self.visits)?);
         let otherwise = match otherwise {
             Some(mut e) => {
                 let e = self.process_boxed(&mut e)?;
-                seeking.extend(ancestry(&e));
+                seeking.extend(ancestry(&e, self.visits)?);
                 Some(e)
             }
             None => None,
@@ -516,8 +546,9 @@ impl<'a> Processor<'a> {
     #[inline(never)]
     fn template(&mut self, parts: Vec<RawPart>, span: Span, pos: usize) -> Result<Node> {
         let mut seeking = Vec::new();
-        let mut out = Vec::with_capacity(parts.len());
+        let mut out = Vec::with_capacity(self.room(parts.len()));
         for part in parts {
+            self.visits.visit()?;
             out.push(match part {
                 RawPart::Text(text) => TemplatePart::Text(text),
                 RawPart::Expr {
@@ -525,7 +556,7 @@ impl<'a> Processor<'a> {
                     span,
                 } => {
                     let expression = self.process_boxed(&mut expression)?;
-                    seeking.extend(ancestry(&expression));
+                    seeking.extend(ancestry(&expression, self.visits)?);
                     TemplatePart::Expr {
                         expression,
                         span,
@@ -586,14 +617,17 @@ impl<'a> Processor<'a> {
                     pos,
                 )
             }
-            RawKind::Variable { value } => Node::new(
-                NodeKind::Variable {
-                    name: value,
-                    param: Param::default(),
-                },
-                span,
-                pos,
-            ),
+            RawKind::Variable { value } => {
+                self.names_eval |= value == "eval";
+                Node::new(
+                    NodeKind::Variable {
+                        name: value,
+                        param: Param::default(),
+                    },
+                    span,
+                    pos,
+                )
+            }
             RawKind::String { value } => Node::new(NodeKind::String { value }, span, pos),
             RawKind::Number { value } => Node::new(NodeKind::Number { value }, span, pos),
             RawKind::Value { value } => match value {
@@ -625,13 +659,13 @@ impl<'a> Processor<'a> {
         mut pairs: Vec<(Raw, Raw)>,
         mut seeking: Option<&mut Vec<SlotId>>,
     ) -> Result<Vec<(Node, Node)>> {
-        let mut out = Vec::with_capacity(pairs.len());
+        let mut out = Vec::with_capacity(self.room(pairs.len()));
         for (key, value) in &mut pairs {
             let key = self.process(key)?;
             let value = self.process(value)?;
             if let Some(seeking) = seeking.as_deref_mut() {
-                seeking.extend(ancestry(&key));
-                seeking.extend(ancestry(&value));
+                seeking.extend(ancestry(&key, self.visits)?);
+                seeking.extend(ancestry(&value, self.visits)?);
             }
             out.push((key, value));
         }
@@ -719,7 +753,7 @@ impl<'a> Processor<'a> {
                 ..Joined::default()
             };
             let lstep = std::mem::replace(path, placeholder());
-            *path = Self::first_step(lstep, grouped);
+            *path = self.first_step(lstep, grouped)?;
         }
         let result = path;
         if let Some(slot) = parent_slot {
@@ -801,8 +835,8 @@ impl<'a> Processor<'a> {
     }
 
     /// The path `lstep` starts, when it is not one whose steps a path goes on with.
-    fn first_step(lstep: Node, grouped: bool) -> Node {
-        if grouped {
+    fn first_step(&mut self, lstep: Node, grouped: bool) -> Result<Node> {
+        Ok(if grouped {
             let mut lstep = lstep;
             // As a block's, which takes it from an array constructor that starts its path.
             let cons_array = lstep
@@ -811,13 +845,13 @@ impl<'a> Processor<'a> {
             let attrs = lstep.attrs_mut();
             attrs.keep_array = false;
             attrs.cons_array = cons_array;
-            let seeking = ancestry(&lstep);
+            let seeking = ancestry(&lstep, self.visits)?;
             let mut path = Node::path(vec![lstep]);
             path.seek(seeking);
             path
         } else {
             Node::path(vec![lstep])
-        }
+        })
     }
 
     /// `lhs[rhs]`
@@ -856,7 +890,7 @@ impl<'a> Processor<'a> {
             let step = last_step(result);
             // A bare `%` is the step's parent, as `(%)` is: jsonata-js reads only the slots
             // the predicate passes up, so it leaves that one unresolved (compatibility.md).
-            let seeking = ancestry(&predicate);
+            let seeking = ancestry(&predicate, self.visits)?;
             for &slot in &seeking {
                 if self.slots[slot].level == 1 {
                     self.seek_parent(step, slot)?;
@@ -944,6 +978,7 @@ impl<'a> Processor<'a> {
 
     /// Walks back from `node` to find the step that a parent operator refers to.
     fn seek_parent(&mut self, node: &mut Node, slot: SlotId) -> Result<()> {
+        self.visits.visit()?;
         crate::stack::grow(|| self.seek_parent_inner(node, slot))
     }
 
@@ -1002,11 +1037,7 @@ impl<'a> Processor<'a> {
         };
         // The slots no step binds, which the path seeks in turn.
         let mut unbound = Vec::new();
-        let mut slots = last.attrs().seeking_parent.clone();
-        if let NodeKind::Parent { slot, .. } = last.kind {
-            slots.push(slot);
-        }
-        for slot in slots {
+        for slot in ancestry(last, self.visits)? {
             let mut index = steps.len() as isize - 2;
             while self.slots[slot].level > 0 {
                 if index < 0 {
@@ -1020,6 +1051,7 @@ impl<'a> Processor<'a> {
                     && steps[i].attrs().focus.is_some()
                     && steps[index as usize].attrs().focus.is_some()
                 {
+                    self.visits.visit()?;
                     i = index as usize;
                     index -= 1;
                 }
@@ -1073,10 +1105,17 @@ fn block_node(exprs: Vec<Node>, seeking: Vec<SlotId>, span: Span, pos: usize) ->
 }
 
 /// The node of a binary operator, its operands processed (see [`Processor::binary`]).
-fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos: usize) -> Node {
-    match op {
+fn binary_node(
+    op: &'static str,
+    lhs: Box<Node>,
+    rhs: Box<Node>,
+    span: Span,
+    pos: usize,
+    visits: &mut Visits<'_>,
+) -> Result<Node> {
+    Ok(match op {
         ":=" => {
-            let seeking = ancestry(&rhs);
+            let seeking = ancestry(&rhs, visits)?;
             let mut node = Node::new(NodeKind::Bind { lhs, rhs }, span, pos);
             node.seek(seeking);
             node
@@ -1087,8 +1126,8 @@ fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos
             } else {
                 FallbackOp::Default
             };
-            let mut seeking = ancestry(&lhs);
-            seeking.extend(ancestry(&rhs));
+            let mut seeking = ancestry(&lhs, visits)?;
+            seeking.extend(ancestry(&rhs, visits)?);
             let mut node = Node::new(NodeKind::Fallback { op, lhs, rhs }, span, pos);
             node.seek(seeking);
             node
@@ -1103,22 +1142,25 @@ fn binary_node(op: &'static str, lhs: Box<Node>, rhs: Box<Node>, span: Span, pos
         }
         _ => {
             let op = BinaryOp::from_symbol(op).expect("binary operator");
-            let mut seeking = ancestry(&lhs);
-            seeking.extend(ancestry(&rhs));
+            let mut seeking = ancestry(&lhs, visits)?;
+            seeking.extend(ancestry(&rhs, visits)?);
             let mut node = Node::new(NodeKind::Binary { op, lhs, rhs }, span, pos);
             node.seek(seeking);
             node
         }
-    }
+    })
 }
 
-/// The ancestor slots that `value` passes up to its parent node (`pushAncestry`).
-fn ancestry(value: &Node) -> Vec<SlotId> {
-    let mut slots = value.attrs().seeking_parent.clone();
+/// The ancestor slots that `value` passes up to its parent node (`pushAncestry`), each a visit:
+/// a list of its own for each node around those that seek them.
+fn ancestry(value: &Node, visits: &mut Visits<'_>) -> Result<Vec<SlotId>> {
+    let sought = &value.attrs().seeking_parent;
+    visits.add(sought.len())?;
+    let mut slots = sought.clone();
     if let NodeKind::Parent { slot, .. } = value.kind {
         slots.push(slot);
     }
-    slots
+    Ok(slots)
 }
 
 /// Whether a predicate gives the same value for every item it is tested against: it is built
@@ -1234,43 +1276,91 @@ fn tail_call_optimize_inner(mut expr: Node) -> Node {
     }
 }
 
+/// The parameters of a lambda, for [`place_params`] to find a name among them.
+struct Params<'a> {
+    /// The address of its [`LambdaDef`].
+    lambda: usize,
+    names: &'a [String],
+    /// The index of each name, when they are more than [`Params::FEW`]: a lambda of 40,000 whose
+    /// body read as many variables compared each with all (0.40 #71).
+    indexes: HashMap<&'a str, usize, foldhash::fast::RandomState>,
+}
+
+impl<'a> Params<'a> {
+    /// The most parameters a name is compared with one by one.
+    const FEW: usize = 8;
+
+    fn new(lambda: usize, names: &'a [String], visits: &mut Visits<'_>) -> Result<Self> {
+        let mut indexes = HashMap::default();
+        if names.len() > Params::FEW {
+            visits.add(names.len())?;
+            // The last of two parameters of one name holds, as in `Vars::get`.
+            indexes.extend(names.iter().enumerate().map(|(i, name)| (&**name, i)));
+        }
+        Ok(Params {
+            lambda,
+            names,
+            indexes,
+        })
+    }
+
+    /// Where a variable `name` of the body finds its value: a parameter, or none of them.
+    fn place(&self, name: &str) -> Option<Param> {
+        let index = if self.names.len() > Params::FEW {
+            self.indexes.get(name).copied()
+        } else {
+            self.names.iter().rposition(|p| p == name)
+        };
+        let index = match index {
+            Some(i) => u32::try_from(i).ok().filter(|&i| i != Param::NONE)?,
+            None => Param::NONE,
+        };
+        Some(Param {
+            lambda: self.lambda,
+            index,
+        })
+    }
+}
+
 /// Gives each variable read in a lambda's body, outside any lambda or block with a frame of its
-/// own, the place of the parameter it reads ([`Param`]). `lambda` is the address and the
-/// parameters of the innermost lambda around `node`, if any. Runs once the blocks' frames are
-/// known, while the definitions are unique.
-fn place_params(node: &mut Node, lambda: Option<(usize, &[String])>) {
+/// own, the place of the parameter it reads ([`Param`]). `lambda` is the innermost lambda around
+/// `node`, if any. Runs once the blocks' frames are known, while the definitions are unique.
+fn place_params(
+    node: &mut Node,
+    lambda: Option<&Params<'_>>,
+    visits: &mut Visits<'_>,
+) -> Result<()> {
+    visits.visit()?;
+    let mut placed = Ok(());
     match &mut node.kind {
         NodeKind::Lambda(def) => {
             let address = Arc::as_ptr(def) as usize;
             if let Some(def) = Arc::get_mut(def) {
                 let LambdaDef { params, body, .. } = def;
-                crate::stack::grow(|| place_params(body, Some((address, params))));
+                let params = Params::new(address, params, visits)?;
+                walk_on(&mut placed, || place_params(body, Some(&params), visits));
             }
         }
         NodeKind::Variable { name, param } => {
-            if let Some((address, params)) = lambda
+            if let Some(lambda) = lambda
                 && !name.is_empty()
+                && let Some(place) = lambda.place(name)
             {
-                // The last of two parameters of one name holds, as in `Vars::get`.
-                let index = match params.iter().rposition(|p| p == name) {
-                    Some(i) => u32::try_from(i).ok().filter(|&i| i != Param::NONE),
-                    None => Some(Param::NONE),
-                };
-                if let Some(index) = index {
-                    *param = Param {
-                        lambda: address,
-                        index,
-                    };
-                }
+                *param = place;
             }
         }
         // Its expressions read the block's frame first.
-        NodeKind::Block { frame: true, .. } => {
-            node.for_each_kind_child_mut(&mut |c| crate::stack::grow(|| place_params(c, None)))
-        }
-        _ => node.for_each_kind_child_mut(&mut |c| crate::stack::grow(|| place_params(c, lambda))),
+        NodeKind::Block { frame: true, .. } => node.for_each_kind_child_mut(&mut |c| {
+            walk_on(&mut placed, || place_params(c, None, visits));
+        }),
+        _ => node.for_each_kind_child_mut(&mut |c| {
+            walk_on(&mut placed, || place_params(c, lambda, visits));
+        }),
     }
-    node.for_each_attr_child_mut(&mut |c| crate::stack::grow(|| place_params(c, lambda)));
+    node.for_each_attr_child_mut(&mut |c| {
+        walk_on(&mut placed, || place_params(c, lambda, visits));
+    });
+    placed
 }
 
 /// Decides whether a block needs a frame of its own: when one of its expressions may bind a
@@ -1282,13 +1372,18 @@ fn place_params(node: &mut Node, lambda: Option<(usize, &[String])>) {
 /// `$eval` binds in the frame of its caller, as in jsonata-js, so when `eval` is set (the
 /// expression names `$eval`, or was parsed by it) a block whose expressions call a function
 /// keeps its frame too: the function called may be `$eval` under another name.
-pub(crate) fn mark_frame(node: &mut Node, eval: bool) {
-    fn binds(node: &Node, eval: bool) -> bool {
-        let mut found = false;
-        let mut visit = |c| found = found || crate::stack::grow(|| binds(c, eval));
+fn mark_frame(node: &mut Node, eval: bool, visits: &mut Visits<'_>) -> Result<()> {
+    fn binds(node: &Node, eval: bool, visits: &mut Visits<'_>) -> Result<bool> {
+        visits.visit()?;
+        let mut found = Ok(false);
+        let mut visit = |c| {
+            if matches!(found, Ok(false)) {
+                found = crate::stack::grow(|| binds(c, eval, visits));
+            }
+        };
         match &node.kind {
-            NodeKind::Bind { .. } => return true,
-            NodeKind::Function { .. } | NodeKind::Apply { .. } if eval => return true,
+            NodeKind::Bind { .. } => return Ok(true),
+            NodeKind::Function { .. } | NodeKind::Apply { .. } if eval => return Ok(true),
             // The trampoline evaluates a tail call's procedure and arguments in the frame the
             // thunk was made in, so its body is looked into as if the call were in place.
             NodeKind::Lambda(def) if def.thunk => node.for_each_child(&mut visit),
@@ -1298,24 +1393,17 @@ pub(crate) fn mark_frame(node: &mut Node, eval: bool) {
         found
     }
     if let NodeKind::Block { exprs, frame } = &mut node.kind {
-        *frame = exprs.iter().any(|e| binds(e, eval));
+        *frame = false;
+        for expr in exprs {
+            if binds(expr, eval, visits)? {
+                *frame = true;
+                break;
+            }
+        }
     }
+    Ok(())
 }
 
 fn placeholder() -> Node {
     Node::new(NodeKind::Null, Span::default(), 0)
-}
-
-/// Maps every byte offset of `src` (and one past the end) to its UTF-16 offset.
-fn utf16_table(src: &str) -> Vec<usize> {
-    let mut table = Vec::with_capacity(src.len() + 1);
-    let mut units = 0;
-    for ch in src.chars() {
-        for _ in 0..ch.len_utf8() {
-            table.push(units);
-        }
-        units += ch.len_utf16();
-    }
-    table.push(units);
-    table
 }

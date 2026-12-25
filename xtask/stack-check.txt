@@ -30,7 +30,6 @@ jlens-core::functions::merge_sort  Halves its input: logarithmic depth.
 jlens-core::functions::boolean  any_true calls it on the leaves of an array only, never on an array: two levels.
 jlens-core::functions::strings::substring_range  Calls itself once, with a start of 0, which does not recurse again.
 jlens-core::functions::collections::FirstFields::kept_level  One level per level of the keys the expression names, which the parser caps at 1,000 levels.
-jlens-core::parser::mark_keep_array  Follows the predicates of one step, which the parser caps at 1,000 levels.
 jlens-core::reads::<Read as Serialize>::serialize  A Read is as deep as the expression's paths, whose steps the parser caps at 1,000 levels (U1001).
 jlens-core::eval::Evaluator::ropes_read  The poll it reaches through `visit` reads the ropes again only once as many bytes were copied since, a count this read reset: two levels.
 jlens-core::eval::Evaluator::transform  Applies the transform's `$clone` copy, a built-in function, which applies nothing further.

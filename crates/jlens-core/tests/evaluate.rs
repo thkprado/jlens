@@ -1135,6 +1135,10 @@ fn eval_lets_the_limits_of_the_evaluation_through() {
     assert_eq!(wrapped.code(), "D3121");
 
     let forever = "($f := function($n){ $f($n + 1) }; $f(0))";
+    // A text of two million bytes that ends in a syntax error, which a limit reached as it is
+    // parsed comes before (0.40 #71).
+    let long = format!("[{}1)", "1,".repeat(1_000_000));
+    assert_eq!(run(&long, &Options::new()).code(), "D3120");
     let token = jlens_core::CancelToken::new();
     let cancel = || {
         let token = token.clone();
@@ -1157,6 +1161,12 @@ fn eval_lets_the_limits_of_the_evaluation_through() {
             "D1012",
         ),
         ("[1..1000]", Options::new().max_array_length(100), "U1001"),
+        (
+            &long,
+            Options::new().timeout(Duration::from_millis(20)),
+            "D1012",
+        ),
+        (&long, Options::new().max_steps(4_000), "U1006"),
         (forever, cancelled, "U1003"),
         (
             "$sum([1..10].($ * 2))",
@@ -1169,11 +1179,88 @@ fn eval_lets_the_limits_of_the_evaluation_through() {
             canceller = Some(cancel());
         }
         let err = run(text, &options);
-        assert_eq!(err.code(), code, "{text}");
-        assert_eq!(err.position(), wrapped.position(), "{text}");
-        assert_eq!(err.token(), wrapped.token(), "{text}");
+        assert_eq!(err.code(), code, "{text:.80}");
+        assert_eq!(err.position(), wrapped.position(), "{text:.80}");
+        assert_eq!(err.token(), wrapped.token(), "{text:.80}");
     }
     canceller.unwrap().join().unwrap();
+}
+
+/// The `value` of an error of `$eval` quotes the message of its text's error whole up to the
+/// bound of any error's `value`, 64 KiB or the limit on a result, and a part of it past that. A
+/// call of `$eval` around another gives the inner error once it no longer fits: each quoted the
+/// one before whole, as JSON text, whose quotes double, past every limit (0.40 #71).
+#[test]
+fn eval_quotes_a_bounded_part_of_a_message() {
+    let run = |source: &str, options: &Options| {
+        let expr = Expression::compile(source).unwrap();
+        expr.evaluate_with(None, &Bindings::new(), options)
+            .unwrap_err()
+    };
+    let value =
+        |error: &jlens_core::Error| error.detail("value").unwrap().as_str().unwrap().to_owned();
+    const LIMIT: usize = 64 * 1024;
+
+    let nested = |levels: usize| {
+        let source = format!(
+            "($f := function($n) {{ $n = 0 ? $error('no') : $eval('$f(' & ($n - 1) & ')') }}; \
+             $f({levels}))"
+        );
+        run(&source, &Options::new())
+    };
+    // As jsonata-js, while the message is short.
+    let mut quoted = "no".to_owned();
+    for levels in 1..=10 {
+        let error = nested(levels);
+        assert_eq!((error.code(), &value(&error)), ("D3121", &quoted));
+        quoted = error.message();
+    }
+    let at_ten = nested(10);
+    for levels in [14, 15, 16, 20, 60, 180] {
+        let error = nested(levels);
+        assert_eq!(error.code(), "D3121", "{levels} levels");
+        // Whole messages only, down to the error the text met first.
+        let quoted = value(&error);
+        assert!(quoted.len() <= LIMIT, "{} bytes at {levels}", quoted.len());
+        assert!(
+            quoted.ends_with('"') && quoted.contains(r#"eval: \"#),
+            "{quoted:.200}"
+        );
+        assert!(quoted.len() > value(&at_ten).len());
+        // Where the call of the expression is, as at any depth.
+        assert_eq!(error.position(), at_ten.position());
+    }
+
+    // The error of a text, and a syntax error, whose own message is long. Each `é` is two bytes,
+    // so that the bound falls inside one at one of the two lengths before them.
+    for (source, code) in [
+        ("$eval(\"$error($pad('', 100000, 'é'))\")", "D3121"),
+        ("$eval(\"$error('a' & $pad('', 100000, 'é'))\")", "D3121"),
+        ("$eval('(1 `' & $pad('', 100000, 'é') & '`)')", "D3120"),
+        ("$eval('(1 `a' & $pad('', 100000, 'é') & '`)')", "D3120"),
+        // Quoted by the call around it, whose text's error it is.
+        (
+            r#"$eval("$eval('(1 `' & $pad('', 100000, 'é') & '`)')")"#,
+            "D3121",
+        ),
+    ] {
+        for (options, limit) in [
+            (Options::new(), LIMIT),
+            (Options::new().max_result_size(1_000_000), LIMIT),
+            (Options::new().max_result_size(300), 300),
+        ] {
+            let error = run(source, &options);
+            assert_eq!(error.code(), code, "{source}");
+            let quoted = value(&error);
+            let kept = quoted.strip_suffix('…').expect("cut");
+            assert!(kept.ends_with('é'), "{source}: {kept:.80}");
+            assert!(
+                (limit - 1..=limit).contains(&kept.len()),
+                "{source}: {}",
+                kept.len()
+            );
+        }
+    }
 }
 
 #[test]

@@ -5276,6 +5276,63 @@ fn only_arrays_a_call_makes_are_checked_for_size() {
     );
 }
 
+/// The text `$eval` parses counts what the parser and the processor make of it, a node or a
+/// parameter 16 visits each time, and each entry of the lists of ancestors that the levels
+/// around a `%` pass on (0.40 #71): it counted its bytes alone, and the rest ran past the
+/// limits. Each case succeeded under the limit it fails under here, and succeeds under the
+/// larger one.
+#[test]
+fn the_trees_of_eval_count_against_the_limits() {
+    let list = |item: &str, n: usize| format!("[{}{item}]", format!("{item},").repeat(n - 1));
+    let body = |text: &str| format!("function(){{{text}}}");
+    let params = |n: usize| "$a,".repeat(n);
+    let cases = [
+        // A node for each two bytes.
+        (body(&list("1", 50_000)), 400),
+        (body(&list("a", 50_000)), 400),
+        (body(&format!("{{{}'z':1}}", "'k':1,".repeat(20_000))), 400),
+        (body(&format!("«{}»", "{1}".repeat(20_000))), 300),
+        // The parameters of a lambda, of a partial application and of a signature.
+        (format!("function({}$b){{1}}", params(40_000)), 400),
+        (body(&format!("$f({}1)", "?,".repeat(50_000))), 400),
+        (format!("function($a)<{}>{{1}}", "n".repeat(50_000)), 400),
+        // Two hundred levels, each with the list of the ancestors the innermost seeks.
+        (
+            body(&format!(
+                "a.{}{}{}",
+                "[".repeat(200),
+                list("%", 2_000),
+                "]".repeat(200)
+            )),
+            200,
+        ),
+    ];
+    let expr = Expression::compile("$type($eval($text))").unwrap();
+    let mut wrong = Vec::new();
+    // What nothing closes is read to the end before it is an error, which counts too.
+    for open in ["/*", "'", "`", "/"] {
+        let source = format!("$eval(\"{open}\" & $pad('', 100000, 'a'))");
+        let under = code_under(&source, None, &Options::new().max_steps(60));
+        let over = code_under(&source, None, &Options::new().max_steps(6_000));
+        if under.as_deref() != Some("U1006") || over.as_deref() != Some("D3120") {
+            wrong.push(format!("{source}: {under:?}, {over:?}"));
+        }
+    }
+    for (text, steps) in &cases {
+        let bindings = Bindings::new().var("text", json!(text));
+        let outcome = |steps: u64| {
+            let options = Options::new().max_steps(steps);
+            let result = expr.evaluate_with(None, &bindings, &options);
+            result.map_err(|e| e.code().to_owned())
+        };
+        let (under, over) = (outcome(*steps), outcome(100 * steps));
+        if under != Err("U1006".to_owned()) || over != Ok(Some(json!("function"))) {
+            wrong.push(format!("{text:.80}: {under:?}, {over:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A string literal of a tree `$eval` evaluates is compared with the one kept for its id at
 /// each use, its bytes counted: 1,000 uses of a literal of 10 MB compared 10 GB within 7,000
 /// steps (0.40 #29).
@@ -5428,6 +5485,26 @@ proptest! {
     ) {
         let bindings = functions().var("x", stretched_x());
         agrees_within_steps(&stretched(&source), &stretched_input(), &bindings, limit, beside)?;
+    }
+
+    /// A text `$eval` parses, long enough for its parse to take steps of its own, stops at any of
+    /// them, or gives its result, or its syntax error, at the same step with and without a tracer
+    /// (0.40 #71).
+    #[test]
+    fn step_limits_count_the_parse_of_eval(
+        source in expression(),
+        times in 1usize..60,
+        form in prop::sample::select(vec![
+            "$type($eval($text))", "$eval($text)()", "[1..3].$type($eval($$.text))", "$eval($text)",
+        ]),
+        limit in 0u64..200,
+        beside in prop::option::of(-3i64..3),
+    ) {
+        let text = format!("function(){{[{}]}}", vec![source; times].join(","));
+        let mut input = input();
+        input["text"] = json!(text);
+        let bindings = bindings().var("text", json!(text));
+        agrees_within_steps(form, &input, &bindings, limit, beside)?;
     }
 
     /// The paths taken only without a tracer count the bytes and the positions the general path,

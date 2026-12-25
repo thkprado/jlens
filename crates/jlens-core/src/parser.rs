@@ -8,6 +8,10 @@
 //! In *recover* mode, errors are collected instead of aborting and replaced with error nodes,
 //! following the reference implementation. jlens additionally recovers from lexer errors (an
 //! unterminated string, for instance), which editors hit constantly while the user is typing.
+//!
+//! The text `$eval` evaluates is parsed within the limits of the evaluation, which can be given
+//! hundreds of megabytes of it: the lexer, the parser and the processor count what they read and
+//! make as they go, as [`Visits`] that poll the limits (0.40 #71).
 
 use serde::Serialize;
 
@@ -16,6 +20,26 @@ use crate::ast::Span;
 use crate::error::{Diagnostic, Error, Result, utf16_offset};
 use crate::lexer::{Lexer, Lit, TokKind};
 use crate::signature::Signature;
+use crate::value::Visits;
+
+/// What a text is parsed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// To be compiled: the first error ends the parse.
+    Compile,
+    /// For tooling: an error is recorded, with an error node in its place.
+    Recover,
+    /// For `$eval`: the first error ends the parse, and so does a limit of the evaluation, or its
+    /// stack (`D1011`). Its comments are not kept, as nobody reads them: a tracer is told nothing
+    /// of its nodes.
+    Eval,
+}
+
+/// The visits a node counts as when it is made, here and again by the processor, and so does a
+/// parameter of a signature: one for each 16 bytes it takes, with its block of memory and the
+/// room a list keeps to grow. They do not follow its size, which a target's pointers change: a
+/// text counts the same on every platform.
+pub(crate) const NODE: usize = 16;
 
 /// An annotation covers the expression that follows it, but never extends past `and`/`or`
 /// (whose binding power is 30) or looser operators.
@@ -116,7 +140,8 @@ pub(crate) enum RawKind {
     Placeholder,
     Lambda {
         params: Vec<Raw>,
-        signature: Option<Signature>,
+        /// Boxed, as it is large and every node takes as much as the largest.
+        signature: Option<Box<Signature>>,
         body: Box<Raw>,
     },
     Condition {
@@ -268,12 +293,14 @@ type PResult<T> = Result<T>;
 /// the passes that walk, clone or drop the tree.
 pub(crate) const MAX_NESTING: usize = 1000;
 
-pub(crate) struct Parser<'a> {
+pub(crate) struct Parser<'a, 'p> {
     src: &'a str,
     lexer: Lexer<'a>,
     node: Sym,
     prev_end: usize,
-    recover: bool,
+    purpose: Purpose,
+    /// What the parse counts: the bytes it reads and the nodes it makes.
+    visits: &'a mut Visits<'p>,
     /// Depth of the tree being built (nested `expression` calls and the operators applied in
     /// each), bounded by [`MAX_NESTING`].
     depth: usize,
@@ -291,18 +318,20 @@ pub(crate) struct Parsed {
     pub comments: Vec<Span>,
 }
 
-/// Parses `src` into a raw tree.
-pub(crate) fn parse(src: &str, recover: bool) -> Parsed {
+/// Parses `src` into a raw tree, counting `visits`: one for each byte it reads, and
+/// [`NODE`] for each node it makes.
+pub(crate) fn parse<'a>(src: &'a str, purpose: Purpose, visits: &'a mut Visits<'_>) -> Parsed {
     let mut parser = Parser {
         src,
-        lexer: Lexer::new(src),
+        lexer: Lexer::new(src, purpose != Purpose::Eval),
         node: Sym {
             kind: SymKind::End,
             span: Span::new(0, 0),
             docs: Vec::new(),
         },
         prev_end: 0,
-        recover,
+        purpose,
+        visits,
         depth: 0,
         errors: Vec::new(),
         warnings: Vec::new(),
@@ -321,7 +350,7 @@ pub(crate) fn parse(src: &str, recover: bool) -> Parsed {
     }
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_, '_> {
     fn parse_root(&mut self) -> PResult<Raw> {
         self.advance(None, false)?;
         let expr = self.expression(0)?;
@@ -347,7 +376,7 @@ impl<'a> Parser<'a> {
     /// Records an error. In recover mode the rest of the input is skipped and parsing carries
     /// on from an error marker; otherwise the error aborts parsing.
     fn handle_error(&mut self, err: Error) -> PResult<Raw> {
-        if !self.recover {
+        if self.purpose != Purpose::Recover {
             return Err(err);
         }
         self.drain();
@@ -394,7 +423,7 @@ impl<'a> Parser<'a> {
         if !matches!(self.node.kind, SymKind::Error) {
             self.prev_end = self.prev_end.max(self.node.span.end);
         }
-        match self.lexer.next(infix) {
+        match self.lexer.next(infix, self.visits) {
             Ok(None) => {
                 self.node = Sym {
                     kind: SymKind::End,
@@ -462,20 +491,27 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Adds a level to the tree being built, failing with `U1001` past [`MAX_NESTING`].
+    /// Adds a node, and a level, to the tree being built, failing with `U1001` past
+    /// [`MAX_NESTING`].
     fn deeper(&mut self) -> PResult<()> {
         if self.depth >= MAX_NESTING || crate::stack::exhausted() {
-            return Err(Error::new("U1001")
-                .with(
-                    "message",
-                    format!(
-                        "The expression is nested too deeply (the limit is {MAX_NESTING} levels)"
-                    ),
-                )
-                .located(self.src, self.node.span, self.node.span.end));
+            return Err(self.too_deep());
         }
         self.depth += 1;
-        Ok(())
+        self.visits.add(NODE)
+    }
+
+    #[cold]
+    fn too_deep(&self) -> Error {
+        if self.purpose == Purpose::Eval && self.depth < MAX_NESTING {
+            return Error::new("D1011");
+        }
+        Error::new("U1001")
+            .with(
+                "message",
+                format!("The expression is nested too deeply (the limit is {MAX_NESTING} levels)"),
+            )
+            .located(self.src, self.node.span, self.node.span.end)
     }
 
     fn expression_inner(&mut self, rbp: u8) -> PResult<Raw> {
@@ -605,6 +641,7 @@ impl<'a> Parser<'a> {
                     self.advance(Some(".."), false)?;
                     let rhs = self.expression_boxed(0)?;
                     let lhs = Box::new(items.pop().expect("an item"));
+                    self.visits.add(NODE)?;
                     items.push(range(lhs, rhs, range_pos));
                 }
                 if self.node.id() != "," {
@@ -653,6 +690,7 @@ impl<'a> Parser<'a> {
         loop {
             match &self.node.kind {
                 SymKind::Tok(TokKind::TemplateText(text)) => {
+                    self.visits.add(NODE)?;
                     parts.push(RawPart::Text(text.clone()));
                     self.advance(None, false)?;
                 }
@@ -700,7 +738,7 @@ impl<'a> Parser<'a> {
             err = err.with("token", value);
         }
         let err = err.located(self.src, t.span, t.span.end);
-        if !self.recover {
+        if self.purpose != Purpose::Recover {
             return Err(err);
         }
         self.drain();
@@ -767,7 +805,7 @@ impl<'a> Parser<'a> {
                 if self.node.id() == "]" {
                     // `[]`: keep singleton arrays in the output.
                     let mut left = left;
-                    mark_keep_array(&mut left);
+                    self.visits.add(mark_keep_array(&mut left))?;
                     self.advance(Some("]"), false)?;
                     left.span = self.span_from(start);
                     return Ok(left);
@@ -871,6 +909,7 @@ impl<'a> Parser<'a> {
             loop {
                 if self.node.is_op("?") {
                     partial = true;
+                    self.visits.add(NODE)?;
                     args.push(Raw::new(
                         RawKind::Placeholder,
                         self.node.span,
@@ -928,8 +967,8 @@ impl<'a> Parser<'a> {
                 }
             }
             self.advance(Some(">"), false)?;
-            match Signature::parse(&text) {
-                Ok(sig) => signature = Some(sig),
+            match Signature::parse_within(&text, self.visits)? {
+                Ok(sig) => signature = Some(Box::new(sig)),
                 Err(err) => {
                     let offset = err
                         .detail("offset")
@@ -959,12 +998,16 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Applies the `[]` modifier to the step that the predicates in `raw` filter.
-fn mark_keep_array(raw: &mut Raw) {
-    match &mut raw.kind {
-        RawKind::Binary { op: "[", lhs, .. } => mark_keep_array(lhs),
-        _ => raw.keep_array = true,
+/// Applies the `[]` modifier to the step that the predicates in `raw` filter, and returns how
+/// many they are.
+fn mark_keep_array(mut raw: &mut Raw) -> usize {
+    let mut predicates = 0;
+    while let RawKind::Binary { op: "[", lhs, .. } = &mut raw.kind {
+        raw = lhs;
+        predicates += 1;
     }
+    raw.keep_array = true;
+    predicates
 }
 
 /// `lhs..rhs`, an item of an array constructor.
@@ -972,4 +1015,18 @@ fn mark_keep_array(raw: &mut Raw) {
 fn range(lhs: Box<Raw>, rhs: Box<Raw>, pos: usize) -> Raw {
     let span = lhs.span.to(rhs.span);
     Raw::new(RawKind::Binary { op: "..", lhs, rhs }, span, pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole raw tree is held while it is processed, and the list of an array's items keeps
+    /// up to three times theirs as it grows: a node was 128 bytes with the signature of a lambda
+    /// in it (0.40 #71).
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_raw_node_is_small() {
+        assert!(size_of::<Raw>() <= 96, "{} bytes", size_of::<Raw>());
+    }
 }

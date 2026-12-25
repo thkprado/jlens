@@ -1045,6 +1045,21 @@ impl<'p> Visits<'p> {
         }
     }
 
+    /// The visits of a walk that goes on from a count kept between walks, `left` visits before the
+    /// next poll of `poll`.
+    pub(crate) fn going_on(poll: &'p dyn Poll, left: u32) -> Visits<'p> {
+        Visits {
+            left,
+            poll: Some(poll),
+        }
+    }
+
+    /// The visits since the last poll, for the count that goes on after a walk of
+    /// [`Visits::going_on`].
+    pub(crate) fn since_poll(&self) -> usize {
+        Visits::PER_STEP.saturating_sub(self.left) as usize
+    }
+
     /// The visits of a walk outside an evaluation, which polls nothing.
     pub(crate) fn unwatched() -> Visits<'static> {
         Visits {

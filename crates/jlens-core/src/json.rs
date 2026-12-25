@@ -1,5 +1,6 @@
 //! JSON text with JavaScript number formatting.
 
+use std::io;
 use std::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
@@ -159,6 +160,11 @@ impl serde::Serialize for Deep<'_> {
 /// [`Deep`]).
 pub(crate) fn json_text(value: &JsonValue) -> String {
     serde_json::to_string(&Deep(value, 0)).unwrap_or_default()
+}
+
+/// Writes [`json_text`] to `out`, up to where it fails.
+pub(crate) fn write_json_text(out: &mut impl io::Write, value: &JsonValue) -> io::Result<()> {
+    serde_json::to_writer(out, &Deep(value, 0)).map_err(io::Error::from)
 }
 
 /// The levels of arrays and objects a JSON value nests, itself included: 0 for a scalar.

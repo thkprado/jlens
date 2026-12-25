@@ -90,8 +90,18 @@
       ]
     },
     {
-      "note": "The text `$eval` evaluates spends the same budget.",
-      "counts": [["$eval(\"1 + 2\")", 6]]
+      "note": "The text `$eval` evaluates spends the same budget, and so does parsing it: a visit for each byte, and 16 for each node made of it, by the parser and again by the processor (0.40 #71). None of the functions here is called.",
+      "counts": [
+        ["$eval(\"1 + 2\")", 6],
+        ["$type($eval(\"function(){1}\"))", 6],
+        ["$type($eval(\"function(){[\" & $pad(\"\", 4000, \"1,\") & \"1]}\"))", 85],
+        ["$type($eval(\"function(){[\" & $pad(\"\", 4000, \"a.é,\") & \"1]}\"))", 119],
+        ["$type($eval(\"function(){«\" & $pad(\"\", 4000, \"a{b}\") & \"»}\"))", 71],
+        ["$type($eval(\"function(){a.[[[[\" & $pad(\"\", 4000, \"%,\") & \"1]]]]}\"))", 95],
+        ["$type($eval(\"function(\" & $pad(\"\", 4000, \"$a,\") & \"$b){$b}\"))", 42],
+        ["$type($eval(\"function($a)<\" & $pad(\"\", 4000, \"n-\") & \">{$a}\"))", 50],
+        ["$type($eval(\"function(){'\" & $pad(\"\", 4000, \"a\") & \"'}\"))", 18]
+      ]
     },
     {
       "note": "One step for each 1,024 steps of the backtracker, a code unit that a loop of one character walks and an entry a loop's iteration adds to its backtrack stack, or a failure takes off it uncounted, among them.",

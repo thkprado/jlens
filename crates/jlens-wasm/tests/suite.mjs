@@ -865,6 +865,43 @@ export const cases = [
     equal([...failed].sort(), ["compiling", "matching"], "both stopped for want of stack");
   }],
 
+  ["$eval stays within the limits as it parses and as it fails (0.40 #71)", (j, env) => {
+    const outcome = (run) => { try { return run(); } catch (e) { return e.name === "JlensError" ? e.code : String(e); } };
+    const usable = (what) => equal(new j.Expression("$eval('1 + 1')").evaluate(), 2, `${what}: usable`);
+    // The limits were asked only once the whole tree was made, which passed the 4 GiB a module
+    // may have, and each error quoted the one before twice as long: the module trapped.
+    const memory = j.nativeMemory().current;
+    const text = `[${"1,".repeat(10_000_000)}1]`;
+    const parse = new j.Expression("$eval($)");
+    // Headless browsers run on virtual time, which stands still during the evaluation.
+    if (!env.virtualTime) {
+      equal(outcome(() => parse.evaluate(text, null, { timeout: 50 })), "D1012", "a timeout");
+    }
+    equal(outcome(() => parse.evaluate(text, null, { maxSteps: 25_000 })), "U1006", "a budget");
+    ok(j.nativeMemory().current - memory < 600e6, `${j.nativeMemory().current - memory} bytes`);
+    usable("after the long text");
+    const nested = "($f := function($n) { $n = 0 ? $error('no') : $eval('$f(' & ($n - 1) & ')') }; $f(40))";
+    throws(() => new j.Expression(nested).evaluate(), (e) => {
+      equal(e.code, "D3121");
+      ok(e.value.length <= 65536 && e.value.startsWith("Dynamic error"), `${e.value.length} characters`);
+    });
+    usable("after the errors");
+    // Where the calls around it leave too little stack for the tree, that is the evaluation's
+    // error, not the text's: it was `D3120`. Two texts, of one level and of 400.
+    const calls = (n, end) => `($f := function($n) { $n = 0 ? ${end} : 1 + $f($n - 1) }; $f(${n}))`;
+    const stopped = new Set();
+    for (const text of ["1", "(".repeat(400) + "1" + ")".repeat(400)]) {
+      for (let n = 0; n < 900; n += 9) {
+        const alone = outcome(() => new j.Expression(calls(n, "1")).evaluate(null, null, { maxDepth: 5000 }));
+        const result = outcome(() => new j.Expression(calls(n, "$eval($$)")).evaluate(text, null, { maxDepth: 5000 }));
+        ok(result === n + 1 || result === "D1011", `${text.length} bytes under ${n} calls: ${result}`);
+        if (alone !== result) stopped.add(text.length);
+      }
+    }
+    ok(stopped.has(801), "stopped for want of stack");
+    usable("after the calls");
+  }],
+
   ["a host function's exception wins over a level's kept one (0.39 #23)", (j) => {
     // $distinct reads the object to hash it, in case it is needed, and goes on without it
     // when the getter throws.

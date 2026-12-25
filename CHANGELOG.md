@@ -15,13 +15,13 @@ learns which built-in functions an expression names, and unites what several exp
 Many expressions evaluated in turn take 36 to 46% less time on an Apple M1, a compiled one a
 third of the memory, and Java's threads no longer wait for one another at a lock, but for inputs
 and results past 64 KiB. The reviews' fixes: `reads` names what an evaluation reads wherever a
-step runs again; the limits count work they missed, compiling a regular expression included, so
-some expressions take more steps (*Step counts*, below); recursions without the stack's guard are
-found by a check in CI; an evaluation too deep for the JavaScript engine's stack fails with
-`D1011`; and the language service types more, with fewer false warnings. Overrides are written in
-JSON Schema's vocabulary, a breaking change (*Migration from 0.39*, below). jlens follows
-jsonata-js 2.3.3 and three fixes of its main branch after it, whose suite it passes but for six
-documented differences. `jlens-regress` 0.35.5.
+step runs again; the limits count work they missed, compiling a regular expression and parsing
+the text of `$eval` included, so some expressions take more steps (*Step counts*, below);
+recursions without the stack's guard are found by a check in CI; an evaluation too deep for the
+JavaScript engine's stack fails with `D1011`; and the language service types more, with fewer
+false warnings. Overrides are written in JSON Schema's vocabulary, a breaking change (*Migration
+from 0.39*, below). jlens follows jsonata-js 2.3.3 and three fixes of its main branch after it,
+whose suite it passes but for six documented differences. `jlens-regress` 0.35.5.
 
 ### Added
 
@@ -298,6 +298,22 @@ documented differences. `jlens-regress` 0.35.5.
   (`$ ~> |order|{"lines": $lines}|`) takes the same steps audited: the audit counted a step
   more for each 1,024 items, for each match, where it had read the list to record it. No value
   of the input is walked now, but for those of a `Document`.
+- `$eval` parses its text within the evaluation's limits (0.40 #71). The timeout, the cancellation
+  token and the step limit were asked before the parse and after it, and the tree of a text takes
+  up to 240 times its bytes: 20 MB stopped 3.4 s into a timeout of one second, or into 25,000
+  steps, holding 4.6 GB. They stop at 1.1 s with 1.5 GB, and at 0.3 s with 0.4. In WebAssembly
+  such a text ended the module. Where the calls around `$eval` leave too little of the stack to
+  parse its text, which only WebAssembly meets, the error is the evaluation's, `D1011`, and not
+  `D3120`.
+- An error of `$eval` quotes at most 64 KiB of the message of its text's error, or
+  `max_result_size` when that is less (0.40 #71). Each call of `$eval` around another quoted the
+  message of the one within whole, its quotes escaped once more, so that it doubled with every
+  level, past every limit. A longer message is cut and ends with `…`; a `D3121` whose message does
+  not fit passes through the calls around it instead, so that the error tells what the innermost
+  text met.
+- Two parts of compiling an expression, and of parsing the text of `$eval`, took time quadratic in
+  its size (0.40 #71): the variables that the body of a lambda reads, each compared with every
+  parameter (40,000 of both: 4.8 s, 0.03 now), and the `-` of one parameter of a signature.
 - The groups of a match count within the limits (0.40 #70). A list of more groups than
   `max_array_length` fails with `U1001`: `$match("a", /()()()()()()a/)` gave its six under a limit
   of 5. And each group, and each 16 bytes of its text, counts as a visit: 1,000 matches of 65,500
@@ -506,6 +522,9 @@ documented differences. `jlens-regress` 0.35.5.
   stack it took.
 - An index that is a variable or an expression (`items[$i]`) picks its item 5 to 9% faster on an
   M1, with no list made for one position (0.40 #55).
+- Compiling an expression takes 2 to 15% less time on an M1, and the texts of `$eval` 6 to 12%
+  (0.40 #71): the parser's nodes are smaller, and the position of each node is found with no table
+  of the text's bytes when it is ASCII. A long string takes 39% less, and a long comment 76%.
 - `$base64decode` ignores a character outside Latin-1 as it ignores any other that is not a
   Base64 digit, as jsonata-js does on Node 22.24.0, 24.24.0 and 26, whose `Buffer` changed:
   `$base64decode("QUĴJD")` is `"ABC"`. It read the low byte of each UTF-16 code unit, as Node
@@ -664,6 +683,11 @@ documented differences. `jlens-regress` 0.35.5.
   8 (0.40 #55): `$contains($pad("", 100000, "c"), /d/)` takes 27 steps, 21 before, and
   `$keys([1..2000]{"a-group-key": 1})` 2,015, 2,013 before. Without an audit, the paths above
   take the steps an audit counts, which did not change.
+- The parse of `$eval`'s text counts 16 visits for each node it makes, twice, as the parser and
+  then the processor make it, and one for each time a later pass looks at a node, with one for
+  each byte, as before (0.40 #71): a step for each 25 to 30 nodes, each of which takes one of
+  its own when it is evaluated. `$count($eval($string([1..10000])))` takes 10,422 steps, 10,090
+  before, and `$count([1..1000].$eval("$ * 2 + 1"))` 8,183, 8,017 before.
 - A match counts a visit for each of its groups and for each 16 bytes of their texts, and a loop a
   step of the backtracker for each 16 groups it clears (0.40 #70), so that only thousands of matches
   with groups, long groups, or hundreds of groups take more steps:

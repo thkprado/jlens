@@ -74,13 +74,17 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use serde_json::Value as JsonValue;
 
+use crate::parser::Purpose;
+use crate::value::Visits;
+
 /// Parses an expression, failing on the first syntax error.
 ///
 /// Warnings (such as misplaced annotations) are returned in [`Ast::diagnostics`].
 pub fn parse(source: &str) -> Result<Ast> {
-    let parsed = parser::parse(source, false);
+    let visits = &mut Visits::unwatched();
+    let parsed = parser::parse(source, Purpose::Compile, visits);
     debug_assert!(parsed.errors.is_empty());
-    let mut processor = process::Processor::new(source, false);
+    let mut processor = process::Processor::new(source, Purpose::Compile, visits);
     let root = processor.process_root(parsed.raw?)?;
     Ok(Ast {
         root,
@@ -89,6 +93,14 @@ pub fn parse(source: &str) -> Result<Ast> {
         source: source.to_owned(),
         comments: parsed.comments,
     })
+}
+
+/// Parses the text an evaluation evaluates, `$eval`'s, counting in `visits` what it reads and
+/// makes, so that the evaluation's limits stop it as it goes. Gives the root of its tree, of
+/// whose nodes a tracer is told nothing.
+pub(crate) fn parse_within(source: &str, visits: &mut Visits<'_>) -> Result<Node> {
+    let raw = parser::parse(source, Purpose::Eval, visits).raw?;
+    process::Processor::new(source, Purpose::Eval, visits).process_root(raw)
 }
 
 /// Parses an expression, recovering from syntax errors.
@@ -114,8 +126,9 @@ pub fn parse_recover(source: &str) -> Ast {
 /// assert!(jlens_core::parse_recover_as_body("%.%.name", 1).has_errors());
 /// ```
 pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
-    let parsed = parser::parse(source, true);
-    let mut processor = process::Processor::new(source, true);
+    let visits = &mut Visits::unwatched();
+    let parsed = parser::parse(source, Purpose::Recover, visits);
+    let mut processor = process::Processor::new(source, Purpose::Recover, visits);
     let root = parsed
         .raw
         .and_then(|raw| processor.process_body(raw, steps))

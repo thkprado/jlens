@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::annotation::Annotation;
-use crate::error::{Diagnostic, Error, Severity};
+use crate::error::{Diagnostic, Error, Result, Severity};
 use crate::signature::Signature;
 
 /// A byte range in the expression source.
@@ -700,6 +700,15 @@ pub struct SortTerm {
     pub expr: Node,
 }
 
+/// Walks a child on a stack [`grow`](crate::stack::grow) makes room on, unless the walk of one
+/// before it failed: what calls a function for each child calls it for all of them.
+#[inline]
+pub(crate) fn walk_on(walked: &mut Result<()>, walk: impl FnOnce() -> Result<()>) {
+    if walked.is_ok() {
+        *walked = crate::stack::grow(walk);
+    }
+}
+
 impl Node {
     pub(crate) fn new(kind: NodeKind, span: Span, pos: usize) -> Self {
         Node {
@@ -828,9 +837,12 @@ impl Node {
         self.for_each_child(|c| crate::stack::grow(|| c.walk(f)));
     }
 
-    pub(crate) fn walk_mut(&mut self, f: &mut impl FnMut(&mut Node)) {
-        f(self);
-        self.for_each_child_mut(&mut |c| crate::stack::grow(|| c.walk_mut(f)));
+    /// Visits this node and all its descendants in pre-order, up to where `f` fails.
+    pub(crate) fn walk_mut(&mut self, f: &mut impl FnMut(&mut Node) -> Result<()>) -> Result<()> {
+        f(self)?;
+        let mut walked = Ok(());
+        self.for_each_child_mut(&mut |c| walk_on(&mut walked, || c.walk_mut(f)));
+        walked
     }
 
     /// Calls `f` for each direct child, including predicates, group-by pairs and sort keys.

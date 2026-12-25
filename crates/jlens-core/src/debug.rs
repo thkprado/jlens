@@ -9,6 +9,8 @@ use serde_json::Value as JsonValue;
 use crate::ast::Span;
 use crate::error::{Error, Result};
 use crate::lexer::{Lexer, TokKind};
+use crate::parser::Purpose;
+use crate::value::Visits;
 
 /// A token as shown by [`tokens`].
 #[derive(Debug, Clone, Serialize)]
@@ -29,10 +31,10 @@ pub struct TokenInfo {
 /// approximates that context: `/` is a division after an operand or a closing bracket, and a
 /// regex anywhere else.
 pub fn tokens(source: &str) -> Result<Vec<TokenInfo>> {
-    let mut lexer = Lexer::new(source);
+    let mut lexer = Lexer::new(source, true);
     let mut out = Vec::new();
     let mut infix = false;
-    while let Some(tok) = lexer.next(infix)? {
+    while let Some(tok) = lexer.next(infix, &mut Visits::unwatched())? {
         let (kind, value, operand) = match tok.kind {
             TokKind::Name(n) => ("name", n.into(), true),
             TokKind::Variable(v) => ("variable", v.into(), true),
@@ -59,7 +61,12 @@ pub fn tokens(source: &str) -> Result<Vec<TokenInfo>> {
 
 /// The raw parse tree (before post-processing) as JSON, together with any recovered errors.
 pub fn raw_tree(source: &str, recover: bool) -> Result<(JsonValue, Vec<Error>)> {
-    let parsed = crate::parser::parse(source, recover);
+    let purpose = if recover {
+        Purpose::Recover
+    } else {
+        Purpose::Compile
+    };
+    let parsed = crate::parser::parse(source, purpose, &mut Visits::unwatched());
     let raw = parsed.raw?;
     Ok((
         serde_json::to_value(&raw).unwrap_or_default(),

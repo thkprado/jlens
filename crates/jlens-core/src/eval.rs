@@ -645,13 +645,11 @@ fn tuple_map_with_room<'a>(tuple: &Value<'a>, additional: usize) -> Map<'a> {
 
 /// `function($f, $g) { function($x){ $g($f($x)) } }`, used for `$f ~> $g` function chaining.
 /// Its nodes are not the expression's, so a tracer is told nothing of them.
-fn chain_ast() -> &'static Ast {
-    static CHAIN: OnceLock<Ast> = OnceLock::new();
+fn chain() -> &'static Node {
+    static CHAIN: OnceLock<Node> = OnceLock::new();
     CHAIN.get_or_init(|| {
-        let mut ast =
-            crate::parse("function($f, $g) { function($x){ $g($f($x)) } }").expect("valid chain");
-        ast.root.walk_mut(&mut |node| node.untraced = true);
-        ast
+        let text = "function($f, $g) { function($x){ $g($f($x)) } }";
+        crate::parse_within(text, &mut Visits::unwatched()).expect("valid chain")
     })
 }
 
@@ -1421,6 +1419,29 @@ impl<'a> Evaluator<'_, 'a> {
         Visits::new(self)
     }
 
+    /// The error of an evaluation that has too little stack left to go on.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn too_deep(&self) -> Error {
+        Error::new("D1011").with("value", self.depth)
+    }
+
+    /// Does `work` with visits that go on from the count kept between calls ([`Self::visit`]),
+    /// which goes on from theirs: works too short to poll, done many times, add up, as the parses
+    /// of the short texts a loop gives `$eval` do (0.40 #71).
+    pub(crate) fn with_visits<R>(
+        &self,
+        work: impl FnOnce(&mut Visits<'_>) -> Result<R>,
+    ) -> Result<R> {
+        // A poll may count on its own, the reads of ropes (`Self::ropes_read`), while the count is
+        // lent: they are added to what the work leaves of it.
+        let left = self.visits_left.replace(Visits::PER_STEP);
+        let mut visits = Visits::going_on(self, left);
+        let result = work(&mut visits);
+        self.visit(visits.since_poll())?;
+        result
+    }
+
     /// Counts `visits` as [`Visits::add`] does, the count kept from one call to the next, for a
     /// loop that evaluates between two (0.38 #31).
     #[inline]
@@ -1555,7 +1576,7 @@ impl<'a> Evaluator<'_, 'a> {
             return self.eval_inner(expr, input, env);
         }
         if crate::stack::exhausted() {
-            return Err(Error::new("D1011").with("value", self.depth));
+            return Err(self.too_deep());
         }
         self.grown(|ev| ev.eval_inner(expr, input, env))
     }
@@ -3660,7 +3681,7 @@ impl<'a> Evaluator<'_, 'a> {
         };
         let deep = !crate::stack::above(self.stack_floor);
         if deep && crate::stack::exhausted() {
-            return Err(Error::new("D1011").with("value", self.depth));
+            return Err(self.too_deep());
         }
         self.depth += 1;
         let result = if deep {
@@ -3681,7 +3702,7 @@ impl<'a> Evaluator<'_, 'a> {
     /// (`regex::Matches`), so that the limits and the step count stay what they were.
     pub(crate) fn callback_step(&mut self) -> Result<()> {
         if crate::stack::exhausted() {
-            return Err(Error::new("D1011").with("value", self.depth));
+            return Err(self.too_deep());
         }
         self.depth += 1;
         let result = self.guardrails();
@@ -4104,7 +4125,7 @@ impl<'a> Evaluator<'_, 'a> {
             // Function composition: λ($f, $g) { λ($x){ $g($f($x)) } }
             // With no input, null in jsonata-js: a call in tail position of the function's body
             // that takes the context takes null.
-            let chain = self.eval(&chain_ast().root, &Value::Null, env)?;
+            let chain = self.eval(chain(), &Value::Null, env)?;
             self.apply(&chain, vec![value, func], &Value::Null, env)
         } else {
             self.apply(&func, vec![value], &Value::Null, env)

@@ -18,6 +18,7 @@
 use crate::annotation::DocComment;
 use crate::ast::Span;
 use crate::error::{Error, Result};
+use crate::value::Visits;
 
 /// Literal values `true`, `false` and `null`.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -87,6 +88,10 @@ fn is_operator_char(b: u8) -> bool {
 pub(crate) struct Lexer<'a> {
     src: &'a str,
     pos: usize,
+    /// Where the bytes counted so far end ([`Lexer::count`]).
+    counted: usize,
+    /// Whether the comments are kept, in `docs` and `comments`.
+    keep_comments: bool,
     docs: Vec<DocComment>,
     /// Where the comments read so far are, in order: only the lexer, told by the parser where a
     /// `/` starts a regular expression, knows a comment from a `/*` in a string or a pattern.
@@ -96,10 +101,15 @@ pub(crate) struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(src: &'a str) -> Self {
+    /// The bytes a token may read before they are counted: a string can be as long as the text.
+    const UNCOUNTED: usize = 1_024;
+
+    pub fn new(src: &'a str, keep_comments: bool) -> Self {
         Lexer {
             src,
             pos: 0,
+            counted: 0,
+            keep_comments,
             docs: Vec::new(),
             comments: Vec::new(),
             templates: Vec::new(),
@@ -134,22 +144,47 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    /// Returns the next token, or `None` at the end of the input.
+    /// Counts the bytes read since the last count, a visit each.
+    fn count(&mut self, visits: &mut Visits<'_>) -> Result<()> {
+        let read = self.pos - self.counted;
+        self.counted = self.pos;
+        visits.add(read)
+    }
+
+    /// [`Lexer::count`] within a token, once it has read [`Lexer::UNCOUNTED`] bytes.
+    #[inline]
+    fn count_long(&mut self, visits: &mut Visits<'_>) -> Result<()> {
+        if self.pos - self.counted < Lexer::UNCOUNTED {
+            return Ok(());
+        }
+        self.count(visits)
+    }
+
+    /// Returns the next token, or `None` at the end of the input. Each byte read is one of
+    /// `visits`.
     ///
     /// `infix` is true when the parser expects an operator, in which case `/` means division.
-    pub fn next(&mut self, infix: bool) -> Result<Option<Token>> {
+    pub fn next(&mut self, infix: bool, visits: &mut Visits<'_>) -> Result<Option<Token>> {
+        let token = self.read(infix, visits);
+        // Those an error read too, up to the end for what nothing closes.
+        self.count(visits)?;
+        token
+    }
+
+    fn read(&mut self, infix: bool, visits: &mut Visits<'_>) -> Result<Option<Token>> {
         if let Some(template) = self.templates.last()
             && template.depth == 0
             && self.byte(self.pos) != Some(b'{')
         {
             // A `{` falls through, lexed as an operator: it starts an embedded expression.
             let close = template.close;
-            return self.template_text(close);
+            return self.template_text(close, visits);
         }
         let len = self.src.len();
         loop {
             while self.byte(self.pos).is_some_and(is_whitespace) {
                 self.pos += 1;
+                self.count_long(visits)?;
             }
             if self.byte(self.pos) == Some(b'/') && self.byte(self.pos + 1) == Some(b'*') {
                 let start = self.pos;
@@ -158,16 +193,19 @@ impl<'a> Lexer<'a> {
                     return Err(self.error("S0106", start, start));
                 };
                 let end = start + 2 + close + 2;
-                self.comments.push(Span::new(start, end));
-                let text = &self.src[start..end];
-                if text.starts_with("/**") && text != "/**/" {
-                    self.docs.push(DocComment {
-                        span: Span::new(start, end),
-                        body_start: start + 3,
-                        body: self.src[start + 3..end - 2].to_owned(),
-                    });
+                if self.keep_comments {
+                    self.comments.push(Span::new(start, end));
+                    let text = &self.src[start..end];
+                    if text.starts_with("/**") && text != "/**/" {
+                        self.docs.push(DocComment {
+                            span: Span::new(start, end),
+                            body_start: start + 3,
+                            body: self.src[start + 3..end - 2].to_owned(),
+                        });
+                    }
                 }
                 self.pos = end;
+                self.count_long(visits)?;
                 continue;
             }
             break;
@@ -180,7 +218,7 @@ impl<'a> Lexer<'a> {
 
         if !infix && c == b'/' {
             self.pos += 1;
-            let (pattern, flags) = self.scan_regex(start)?;
+            let (pattern, flags) = self.scan_regex(start, visits)?;
             return Ok(self.token(TokKind::Regex { pattern, flags }, start));
         }
 
@@ -217,20 +255,19 @@ impl<'a> Lexer<'a> {
         }
 
         if c == b'"' || c == b'\'' {
-            let value = self.scan_string(c)?;
+            let value = self.scan_string(c, visits)?;
             return Ok(self.token(TokKind::Str(value), start));
         }
 
         if c.is_ascii_digit() {
-            let end = scan_number(self.src.as_bytes(), start);
-            let text = &self.src[start..end];
+            // Consumed even when it is refused, so that a recovering parser moves past it.
+            self.pos = scan_number(self.src.as_bytes(), start);
+            self.count(visits)?;
+            let text = &self.src[start..self.pos];
             let value: f64 = text.parse().unwrap_or(f64::INFINITY);
             if !value.is_finite() {
-                // Consume the number, so that a recovering parser moves past it.
-                self.pos = end;
                 return Err(self.error("S0102", start, start).with("token", text));
             }
-            self.pos = end;
             return Ok(self.token(TokKind::Number(value), start));
         }
 
@@ -248,15 +285,14 @@ impl<'a> Lexer<'a> {
             };
         }
 
-        let mut end = start;
-        while let Some(b) = self.byte(end) {
+        while let Some(b) = self.byte(self.pos) {
             if is_whitespace(b) || is_operator_char(b) {
                 break;
             }
-            end += 1;
+            self.pos += 1;
+            self.count_long(visits)?;
         }
-        self.pos = end;
-        let word = &self.src[start..end];
+        let word = &self.src[start..self.pos];
         let kind = if let Some(var) = word.strip_prefix('$') {
             TokKind::Variable(var.to_owned())
         } else {
@@ -274,11 +310,17 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scans a regex after its opening `/`, which has already been consumed.
-    fn scan_regex(&mut self, token_start: usize) -> Result<(String, String)> {
-        let bytes = self.src.as_bytes();
+    fn scan_regex(
+        &mut self,
+        token_start: usize,
+        visits: &mut Visits<'_>,
+    ) -> Result<(String, String)> {
+        let src = self.src;
+        let bytes = src.as_bytes();
         let start = self.pos;
         let mut depth: i32 = 0;
         while self.pos < bytes.len() {
+            self.count_long(visits)?;
             let c = bytes[self.pos];
             if c == b'/' && depth == 0 {
                 let mut backslashes = 0;
@@ -314,12 +356,13 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scans a string literal; the opening quote is at `self.pos`.
-    fn scan_string(&mut self, quote: u8) -> Result<String> {
+    fn scan_string(&mut self, quote: u8, visits: &mut Visits<'_>) -> Result<String> {
         let token_start = self.pos;
         self.pos += 1;
         let mut out = String::new();
         let src = self.src;
         while self.pos < src.len() {
+            self.count_long(visits)?;
             let c = src[self.pos..].chars().next().expect("in bounds");
             if c == '\\' {
                 self.pos += 1;
@@ -388,7 +431,11 @@ impl<'a> Lexer<'a> {
     /// Reads a template's literal text up to the next `{` or its closing delimiter `close`, or
     /// that delimiter. The end of the input inside the text gives `None`, as at the end of any
     /// expression: the parser reports the unterminated template (`S0107`).
-    fn template_text(&mut self, close: &'static str) -> Result<Option<Token>> {
+    fn template_text(
+        &mut self,
+        close: &'static str,
+        visits: &mut Visits<'_>,
+    ) -> Result<Option<Token>> {
         let src = self.src;
         let start = self.pos;
         if start >= src.len() {
@@ -405,6 +452,7 @@ impl<'a> Lexer<'a> {
             if c == '{' || src[self.pos..].starts_with(close) {
                 break;
             }
+            self.count_long(visits)?;
             match c {
                 '\\' => {
                     self.pos += 1;
@@ -473,10 +521,10 @@ mod tests {
     use super::*;
 
     fn kinds(src: &str) -> Vec<TokKind> {
-        let mut lexer = Lexer::new(src);
+        let mut lexer = Lexer::new(src, true);
         let mut out = Vec::new();
         let mut infix = false;
-        while let Some(tok) = lexer.next(infix).unwrap() {
+        while let Some(tok) = lexer.next(infix, &mut Visits::unwatched()).unwrap() {
             infix = !matches!(tok.kind, TokKind::Op(op) if op != ")" && op != "]" && op != "}");
             out.push(tok.kind);
         }
@@ -577,20 +625,28 @@ mod tests {
 
     #[test]
     fn doc_comments_attach_to_next_token() {
-        let mut lexer = Lexer::new("/* plain */ /** @label \"x\" */ a /**/ b");
-        let a = lexer.next(false).unwrap().unwrap();
+        let source = "/* plain */ /** @label \"x\" */ a /**/ b";
+        let visits = &mut Visits::unwatched();
+        let mut lexer = Lexer::new(source, true);
+        let a = lexer.next(false, visits).unwrap().unwrap();
         assert_eq!(a.docs.len(), 1);
         assert_eq!(a.docs[0].body, " @label \"x\" ");
-        let b = lexer.next(true).unwrap().unwrap();
+        let b = lexer.next(true, visits).unwrap().unwrap();
         assert!(b.docs.is_empty());
+        assert_eq!(lexer.comments.len(), 3);
+        // The text of `$eval` keeps none.
+        let mut lexer = Lexer::new(source, false);
+        let alone = lexer.next(false, visits).unwrap().unwrap();
+        assert_eq!((alone.kind, alone.span), (a.kind, a.span));
+        assert!(alone.docs.is_empty() && lexer.comments.is_empty());
     }
 
     #[test]
     fn lexer_errors() {
         let code = |src: &str| {
-            let mut lexer = Lexer::new(src);
+            let mut lexer = Lexer::new(src, true);
             loop {
-                match lexer.next(false) {
+                match lexer.next(false, &mut Visits::unwatched()) {
                     Ok(Some(_)) => {}
                     Ok(None) => return String::new(),
                     Err(e) => return e.code().to_owned(),

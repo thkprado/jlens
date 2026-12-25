@@ -18,7 +18,8 @@ Errors expose:
 An error's `value` and `value2` are written within 64 KiB of JSON text and the
 evaluation's `max_result_size`, `max_steps`, `timeout` and cancellation token, and
 without reading a level of a lazy input the evaluation has not read; they are left
-out when they do not fit ([Compatibility](compatibility.md)).
+out when they do not fit, but for the message that `$eval` quotes (`D3120`, `D3121`),
+which is cut there and ends with `…` ([Compatibility](compatibility.md)).
 
 ## Static errors (S)
 

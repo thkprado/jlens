@@ -111,7 +111,7 @@ result is written.
 | Size of the result, and of the arguments of a host function | `Options::max_result_size` | `U1001` | 256 MiB (in bytes of compact JSON) |
 | Entries of a regular expression's backtrack stack, its lookarounds' included, checked at each iteration of a loop | `Options::max_backtrack_stack` | `U1001` | 7,864,320 (24 bytes each) |
 | Table that matches a call's arguments against a signature, a bit per parameter and argument | (fixed) | `U1001` | 16 MiB |
-| The `value` of an error | `Options::max_result_size`, and a fixed 64 KiB | left out | 64 KiB of JSON text |
+| The `value` of an error | `Options::max_result_size`, and a fixed 64 KiB | left out, or cut when it is the message `$eval` quotes | 64 KiB of JSON text |
 
 jsonata-js has no depth limit of its own; it stops when the JavaScript stack overflows. jlens
 needs limits so that it fails with an error instead of crashing the process.
@@ -120,18 +120,19 @@ needs limits so that it fails with an error instead of crashing the process.
   walker grow their stack on demand (with the `stacker` crate), so the default depth limit is
   generous. The CLI also runs on a thread with a 64 MiB stack, which covers the other recursive
   walks of the tree (printing it as JSON, for example).
-- **WebAssembly.** The stack cannot grow, and an overflow traps, which leaves the module
-  instance unusable. jlens links the module with a 4 MiB stack and checks the space left before
-  each recursive step (`jlens_core::stack`), failing with `D1011` (evaluation) or `U1001`
-  (parsing) instead. WebAssembly frames also use the JavaScript engine's own stack, about 1 MiB in
-  V8, which no instruction measures, and whose overflow throws through the module without running
-  a destructor. So the package gives the core a function that asks the engine for room (a call to
-  a built-in function with thousands of arguments, which the engine refuses with an exception
-  that JavaScript catches). It costs microseconds, so the check of the space left asks it only
-  once an evaluation has used 256 KiB of the module's stack, then every 32 KiB, and at one entry
-  in four once eight evaluations or calls back are nested. The common path compares one address, as
-  before. The lower default depth limit (500) ends most recursions before that. The
-  [WebAssembly guide](../guides/wasm.md#limits-and-memory) says how deep evaluations fit.
+- **WebAssembly.** The stack cannot grow, and an overflow traps, which leaves the module instance
+  unusable. jlens links the module with a 4 MiB stack and checks the space left before each
+  recursive step (`jlens_core::stack`), failing with `D1011` (evaluation, the parse of the text of
+  `$eval` included) or `U1001` (parsing an expression) instead. WebAssembly frames also use the
+  JavaScript engine's own stack, about 1 MiB in V8, which no instruction measures, and whose
+  overflow throws through the module without running a destructor. So the package gives the core a
+  function that asks the engine for room (a call to a built-in function with thousands of arguments,
+  which the engine refuses with an exception that JavaScript catches). It costs microseconds, so the
+  check of the space left asks it only once an evaluation has used 256 KiB of the module's stack,
+  then every 32 KiB, and at one entry in four once eight evaluations or calls back are nested. The
+  common path compares one address, as before. The lower default depth limit (500) ends most
+  recursions before that. The [WebAssembly guide](../guides/wasm.md#limits-and-memory) says how deep
+  evaluations fit.
 - **Calls from native functions.** A lambda whose body is a tail call leaves no expression on
   the stack, so a recursion through a higher-order function
   (`function($n){ $map([$n], function($v){ $f($v) }) }`) deepens only through the native
@@ -198,7 +199,16 @@ out is limited too:
   `$fromMillis` count the digits and the separators a picture asks for before they write them,
   and read the picture where it is, so that a picture of 10 MB fails holding little more than itself.
 - **The `value` of an error** (`T2001`, `T0410` and others) is left out when it is longer than
-  64 KiB of JSON text, or than `Options::max_result_size` when that is less.
+  64 KiB of JSON text, or than `Options::max_result_size` when that is less. The one of `$eval`
+  (`D3120`, `D3121`) is the message of its text's error, written no further than that limit: a
+  longer one is cut there. Where the text calls `$eval` in turn, a `D3121` whose message does not
+  fit is given as it is, and not quoted, so that the error tells what the innermost calls met.
+
+The text that `$eval` evaluates becomes a syntax tree of up to 240 times its bytes. The lexer, the
+parser and the processor that make it ask the evaluation's timeout, cancellation token and step
+limit as they go, counting the bytes they read and the nodes they make
+([ADR 0018](../adr/0018-step-limit.md)). Where an application sets none of the three, only
+`Options::max_string_length` bounds the tree, as it bounds the text.
 
 ## Tracing hooks
 

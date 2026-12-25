@@ -74,6 +74,7 @@
     { "name": "$type", "expr": "$type(recs)" },
     { "name": "$exists", "expr": "$exists(recs)" },
     { "name": "$eval of an array", "expr": "$count($eval($string(nums)))" },
+    { "name": "$eval of a function of many parameters", "expr": "$type($eval('function(' & $join([1..n].('$a' & $), ',') & '){[' & $join([1..n].('$b' & $), ',') & ']}'))" },
 
     { "name": "$base64encode", "expr": "$length($base64encode(text))" },
     { "name": "$base64decode", "expr": "$length($base64decode($base64encode(text)))" },
@@ -143,6 +144,8 @@
     { "name": "compile a block of names", "prefix": "(", "repeat": "$x{i} := {i}; ", "suffix": "1)" },
     { "name": "compile a long path", "prefix": "", "repeat": "a.", "suffix": "b", "sizes": [100, 200, 400, 800] },
     { "name": "compile a long regex", "prefix": "$contains('a', /", "repeat": "b|", "suffix": "a/)" },
-    { "name": "compile functions", "prefix": "(", "repeat": "$f{i} := function($x){ $x + 1 }; ", "suffix": "$f0(1))" }
+    { "name": "compile functions", "prefix": "(", "repeat": "$f{i} := function($x){ $x + 1 }; ", "suffix": "$f0(1))" },
+    { "name": "compile a long signature", "prefix": "$type(function($x)<", "repeat": "s-", "suffix": ">{ 1 })" },
+    { "name": "compile a parameter of many modifiers", "prefix": "$type(function($x)<s", "repeat": "-", "suffix": ">{ 1 })" }
   ]
 }

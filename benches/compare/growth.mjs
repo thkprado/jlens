@@ -67,7 +67,7 @@ for (const c of spec.cases) {
       times.push(time);
       if (time > BUDGET) break;
     } catch (e) {
-      stop = ` stopped by ${e.code ?? e.message}`;
+      stop = ` stopped by ${e.code ?? e.message.slice(0, 80)}`;
       break;
     }
   }

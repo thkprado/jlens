@@ -2230,3 +2230,83 @@ the Python package allocate with mimalloc. A row of `growth` that jumps so at ev
 again before it is followed.
 
 **Size.** 773 KiB gzipped, of the 800 of the budget, as before.
+
+## #71: the text of `$eval` within the limits
+
+**What the tree of a text takes** (`$eval` of 4 MB of text by the command line on the Ryzen, the whole
+process; the text is a function that nothing calls, so that all of it is the parse's). Before, neither
+6,000 steps nor a timeout of 100 ms stopped it:
+
+| The text repeats | Before | After, no limit | 6,000 steps | 100 ms |
+|---|---:|---:|---:|---:|
+| `1,` in an array | 616 ms, 710 MiB | 531, 581 | 82, 117 | 133, 205 |
+| `a,` | 818, 714 | 711, 638 | 84, 117 | 131, 205 |
+| `'a',` | 335, 369 | 306, 305 | 81, 117 | 129, 117 |
+| `a.b,` | 861, 510 | 814, 434 | 64, 54 | 136, 134 |
+| `{'k':1},` | 556, 624 | 489, 488 | 90, 105 | 148, 180 |
+| `λ(){1},` | 434, 258 | 420, 243 | 94, 59 | 141, 81 |
+| `{1}` in a template | 537, 631 | 473, 490 | 97, 133 | 129, 133 |
+| `$a,` in a function's parameters | 363, 541 | 316, 433 | 92, 117 | 131, 205 |
+| `n` in a signature | 459, 909 | 444, 905 | 49, 76 | 183, 469 |
+| the letters of one string | 42, 72 | 23, 41 | 27, 41 | 24, 41 |
+| the letters of a comment | 59, 77 | 48, 62 | 48, 62 | 46, 62 |
+
+A step of the parse holds some 9 KiB of tree, and 14 of a signature's parameters, where a step of
+copying strings or items holds 16 or more, and takes 5 to 12 µs. Dropping what the parse had made
+takes the 30 to 80 ms past the timeout.
+
+20 MB of numbers under a timeout of one second: 3.4 s and 4,417 MiB before, 1.1 s and 1,468 now. Within
+25,000 steps: 3.5 s and 4,417 before, 0.3 s and 408 now.
+
+**The errors.** One raised inside calls of `$eval`, each quoting the one within, with no limit set, as
+the command line prints it: 66 KB at 15 levels, before and now; at 24 levels, 33.6 MB before, with
+210 MiB held. It is 66 KB now at 16 levels and at 40, and 1 KB within a `max_result_size` of 1,000 bytes.
+
+**What was quadratic** (`cargo xtask growth`, the exponent from 16,000 to 64,000, and the time at the
+last): a function of many parameters whose body reads as many variables, 2.45 and 13.5 s before, 1.03 and
+0.10 s now; the modifiers of one parameter, 2.18 and 89 ms, 1.00 and 2.5 ms.
+
+**Compiling, on the M1**: a program that links the core of each side and compiles each text for 21
+samples of 4 ms, the median; the median of seven rounds alternated, each on a copy of its program. The
+instructions are the difference of two fixed numbers of compilations (`/usr/bin/time -l`).
+
+| Compiled | Before | After | Time | Instructions |
+|---|---:|---:|---:|---:|
+| `customer.name` | 498 ns | 468 ns | −5.9% | −5.8% |
+| the benchmark's other expressions | 0.77 to 3.2 µs | 0.74 to 3.1 µs | −2.7 to −9.5% | |
+| the shipping rule | 18.6 µs | 18.1 µs | −2.2% | |
+| a rule of 0.9 KB | 25.2 µs | 23.8 µs | −5.6% | −4.8% |
+| 1,000 numbers | 95 µs | 91 µs | −4.3% | −3.8% |
+| 1,000 names | 177 µs | 161 µs | −9.0% | −5.6% |
+| 1,000 strings | 169 µs | 144 µs | −14.8% | −6.6% |
+| 1,000 strings that are not ASCII | 139 µs | 131 µs | −5.9% | +1.2% |
+| 300 objects | 345 µs | 320 µs | −7.2% | −2.9% |
+| 300 functions | 255 µs | 238 µs | −6.4% | −1.2% |
+| 300 functions with a signature | 306 µs | 298 µs | −2.6% | +2.3% |
+| 300 blocks | 365 µs | 341 µs | −6.7% | −3.8% |
+| 300 templates | 297 µs | 288 µs | −3.0% | 0.0% |
+| a sum of 500 terms | 161 µs | 150 µs | −7.2% | −4.5% |
+| 200 parentheses nested | 44.4 µs | 42.8 µs | −3.6% | −3.9% |
+| a string of 26 KB | 85 µs | 52 µs | −38.6% | −23.2% |
+| a comment of 26 KB | 40 µs | 9 µs | −76.5% | −75.8% |
+| `$eval` of a short text, 1,000 times | 818 µs | 717 µs | −12.4% | −7.8% |
+| `$eval` of a rule, 100 times | 418 µs | 384 µs | −8.1% | −6.0% |
+| `$eval` of 2,000 numbers | 360 µs | 338 µs | −6.1% | −5.1% |
+
+The count costs an addition and a comparison for each token and each node. The parser's node, 96 bytes
+where it took 128, as a function's signature is boxed, and the table of a UTF-16 position for each
+byte, which an ASCII text no longer makes, give back more than that.
+
+**The same trees.** A program that links both cores compared, over the expressions of the suite, the
+book and the fuzz corpora and texts made of pieces of them, 1,860,915 in all, the whole tree (its
+`Debug`, positions, frames and parameters included), the errors and the warnings of a parse and of one
+that recovers, and what `$eval` gives of each: none differs.
+
+**The evaluator** (`cargo xtask ab` on the M1, eight rounds): the medians read −0.4 to +3.5% in
+`evaluate`, −0.6 to +4.9% against a `Document` and −0.5 to +2.1% from the source, the fastest rounds
+−1.4 to +1.9%, −0.5 to +3.5% and −1.1 to +1.1%, and no case runs what the change touches. Seven of them
+counted, a fixed number of evaluations in each of the first two modes, run −0.1 to +0.2% of
+instructions in −0.3 to +2.8% of cycles (`recursion` the most). With functions and loops aligned, 0.0 to
++0.3% in −0.6 to +0.8%: it is where the code was placed, not what it does.
+
+**Size.** 777 KiB gzipped, of the 800 of the budget; 773 before.

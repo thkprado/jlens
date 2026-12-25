@@ -15,6 +15,11 @@ source ──► lexer ──tokens──► Pratt parser ──raw tree──�
 | `Expression::compile(src)` | `parse`, then wraps the tree for evaluation |
 | `jlens_core::debug::{tokens, raw_tree}` | Inspection, used by `jlens ast --tokens/--raw` |
 
+`$eval` runs the same three stages over its text, and stops at the first error, as `parse` does. They
+count what they read and make as the *visits* of the evaluation, which ask its timeout, its
+cancellation token and its step limit ([ADR 0018](../adr/0018-step-limit.md)), and keep no comment, as
+an audit is told nothing of that text. The visits of the entry points above ask nothing.
+
 ## Lexer
 
 The lexer produces one token at a time, on demand, because one character is ambiguous: `/`

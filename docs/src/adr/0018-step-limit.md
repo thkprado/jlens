@@ -74,8 +74,9 @@ timeout, a limit an application does not set changes nothing.
      reads nothing from it, so its count is the same for each. Since 0.40 #55 it charges what
      is too little for a step as well, and all that testing each item would read (point 2).
 
-   `$eval` runs in the same evaluator, so the text it evaluates spends the same budget, and
-   parsing that text costs no step. A tail call run by the trampoline counts the nodes of the
+   `$eval` runs in the same evaluator, so the text it evaluates spends the same budget.
+   Parsing that text costs what reading it and making its tree do (point 2, 0.40 #71), less
+   than a step for a short one. A tail call run by the trampoline counts the nodes of the
    body it evaluates, like any other evaluation. A budget of *n* allows exactly *n* steps: the
    evaluation that takes *n* steps succeeds with `max_steps(n)` and fails with
    `max_steps(n - 1)`. A fast path that charges several steps at once fails when fewer remain,
@@ -146,7 +147,8 @@ timeout, a limit an application does not set changes nothing.
    bytes `$sort` may compare of two strings, those `$distinct` hashes or compares of two of one
    length; the short parts of a template string, which joins a long value as `&` does, without
    a copy; the ropes a result or a host function's arguments make as they are written; and the
-   text `$eval` parses, a visit for each byte, as the parser polls nothing. An evaluation that a
+   text `$eval` parses, a visit for each byte, as the parser polled nothing until 0.40 #71
+   (below). An evaluation that a
    host function runs puts the thread's count back when it ends, so the evaluation that called
    the function does not count that one's reads.
 
@@ -199,6 +201,20 @@ timeout, a limit an application does not set changes nothing.
    where the search finds it, whether what called it makes a list of them or not: the backtracker's
    steps do not tell them, as one step leaves 65,535 groups set, or 250 that each hold the whole
    text.
+
+   Since 0.40 #71 the lexer, the parser and the processor count the text `$eval` evaluates as
+   they work, and so ask the limits, as the compiler of a regular expression does. The text was
+   counted whole before its parse, a visit for each byte, and its tree, which takes far more time
+   and memory than its bytes, not at all. A byte is still a visit, counted as it is read. A node
+   is 16, and 16 again when the processor makes the evaluator's node of it: one for each 16
+   bytes it takes, with the room a list keeps to grow. So is a parameter of a signature. Each
+   pass over the tree that follows is a visit for each node, and each ancestor that a level
+   passes on to the one around it is one too. The weights are constants, not the sizes of the
+   types, which are smaller on a 32-bit target, so that a text takes the same steps everywhere.
+   The visits left over from one call of `$eval` go on in the next, so short texts parsed many
+   times count as one long text does. A node takes a step when it is evaluated, so a text
+   evaluated once and whole takes some 3 to 4% more steps than before. Compiling an expression
+   counts nothing: no evaluation, and no limit of one, is there yet.
 
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from

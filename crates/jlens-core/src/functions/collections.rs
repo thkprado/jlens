@@ -1019,25 +1019,39 @@ pub(super) fn eval<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
         ),
         focus => focus,
     };
-    // Parsing makes a node for every few bytes, each costing more than a visit, which the parser
-    // never polls: each byte is a visit, counted before (five million characters took 931 ms
-    // past a timeout of 10 ms, 0.39 #41).
-    ev.visit(source.len())?;
-    let mut ast =
-        crate::parse(&source).map_err(|e| Error::new("D3120").with("value", e.message()))?;
-    // The text may call `$eval` under a name bound outside it. Its nodes are not the
-    // expression's, which an audit describes (0.39 #19).
-    ast.root.walk_mut(&mut |node| {
-        crate::process::mark_frame(node, true);
-        node.untraced = true;
-    });
-    // The text runs under the evaluation's limits, so reaching one is no error of the text's
-    // own: it passes through, located at this call (ADR 0018, compatibility page).
-    ev.eval(&ast.root, &input, c.env)
-        .map_err(|e| match e.code() {
-            "D1011" | "D1012" | "U1001" | "U1003" | "U1006" => e.unlocated(),
-            _ => Error::new("D3121").with("value", e.message()),
-        })
+    // The text is parsed and runs under the evaluation's limits, so reaching one is no error of
+    // the text's own: it passes through, located at this call (ADR 0018, compatibility page).
+    // The parser's own errors are its syntax errors, and the limit on its nesting (`U1001`).
+    let root = match ev.with_visits(|visits| crate::parse_within(&source, visits)) {
+        Ok(root) => root,
+        Err(e) if e.code().starts_with('S') || e.code() == "U1001" => {
+            return Err(quoting(ev, "D3120", e)?);
+        }
+        Err(e) if e.code() == "D1011" => return Err(ev.too_deep()),
+        Err(e) => return Err(e),
+    };
+    ev.eval(&root, &input, c.env).or_else(|e| match e.code() {
+        "D1011" | "D1012" | "U1001" | "U1003" | "U1006" => Err(e.unlocated()),
+        _ => Err(quoting(ev, "D3121", e)?),
+    })
+}
+
+/// The error `code` of `$eval`, whose `value` is the message of `error`, its text's, within the
+/// bound of any error's `value`: past it the message is cut, ending with `…`. A `D3121` within
+/// another whose message does not fit is given as it is, not quoted: as JSON text the quotes of
+/// each level double at the next, whatever the limits of the evaluation (0.40 #71). The bytes
+/// quoted count as visits, as those of a string read do.
+fn quoting(ev: &Evaluator<'_, '_>, code: &str, error: Error) -> Result<Error> {
+    let limit = value::Poll::result_limit(ev).min(value::DETAIL_LIMIT);
+    let (mut message, whole) = error.message_within(limit);
+    ev.visit_bytes(message.len())?;
+    if !whole {
+        if error.code() == "D3121" {
+            return Ok(error.unlocated());
+        }
+        message.push('…');
+    }
+    Ok(Error::new(code).with("value", message))
 }
 
 #[cfg(test)]

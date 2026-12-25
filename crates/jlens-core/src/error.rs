@@ -4,6 +4,7 @@
 //! that callers can rely on the same stable codes as other JSONata implementations.
 
 use std::fmt;
+use std::io::{self, Write};
 
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue};
@@ -166,6 +167,28 @@ impl Error {
 
     /// The human-readable message, built from the code's template and the error details.
     pub fn message(&self) -> String {
+        written(|out| self.write_message(out))
+    }
+
+    /// The [`message`](Error::message) when it takes at most `limit` bytes; past them, what they
+    /// hold of it, and `false`. No more of it is written: a message that quotes another's as
+    /// JSON text can take twice its bytes, and six times (0.40 #71).
+    pub(crate) fn message_within(&self, limit: usize) -> (String, bool) {
+        let mut out = Within {
+            text: Vec::new(),
+            limit,
+        };
+        let whole = self.write_message(&mut out).is_ok();
+        // The limit may fall inside a character.
+        let end = match std::str::from_utf8(&out.text) {
+            Ok(text) => text.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        out.text.truncate(end);
+        (String::from_utf8(out.text).unwrap_or_default(), whole)
+    }
+
+    fn write_message(&self, out: &mut impl Write) -> io::Result<()> {
         let detail = |key| self.0.details.get(key).and_then(JsonValue::as_str);
         let given = detail("message");
         // The lexer's S0302 is an unterminated literal; the regex engine's carries the pattern
@@ -173,7 +196,8 @@ impl Error {
         if let ("S0302", Some(reason), Some(pattern)) =
             (self.0.code.as_str(), given, detail("value"))
         {
-            return format!(
+            return write!(
+                out,
                 "Invalid regular expression: /{pattern}/{}: {reason}",
                 detail("flags").unwrap_or_default()
             );
@@ -183,9 +207,9 @@ impl Error {
         // (0.38 #8).
         match template(&self.0.code) {
             Some(template) if given.is_none() || template.contains("message}}") => {
-                populate(template, &self.0.details)
+                populate(out, template, &self.0.details)
             }
-            _ => given.unwrap_or("Unknown error").to_owned(),
+            _ => out.write_all(given.unwrap_or("Unknown error").as_bytes()),
         }
     }
 
@@ -241,29 +265,56 @@ pub(crate) fn utf16_offset(source: &str, byte: usize) -> usize {
     source[..end].encode_utf16().count()
 }
 
+/// The text `write` writes. A vector takes all it is given, so only the text can fail to be
+/// UTF-8, and it is made of strings.
+fn written(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> String {
+    let mut out = Vec::new();
+    let _ = write(&mut out);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Text that takes at most `limit` bytes: a write of more takes what fits, and `write_all` fails.
+struct Within {
+    text: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for Within {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let fits = bytes.len().min(self.limit - self.text.len());
+        self.text.extend_from_slice(&bytes[..fits]);
+        Ok(fits)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Fills a message template: `{{{key}}}` inserts the raw detail, `{{key}}` its JSON form
 /// (`undefined` when the detail is absent), exactly like jsonata-js.
-fn populate(template: &str, details: &Map<String, JsonValue>) -> String {
-    let mut out = String::with_capacity(template.len() + 16);
+fn populate(
+    out: &mut impl Write,
+    template: &str,
+    details: &Map<String, JsonValue>,
+) -> io::Result<()> {
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
+        out.write_all(&rest.as_bytes()[..start])?;
         let triple = rest[start..].starts_with("{{{");
         let (open, close) = if triple { (3, "}}}") } else { (2, "}}") };
         let Some(len) = rest[start + open..].find(close) else {
-            out.push_str(&rest[start..]);
-            return out;
+            return out.write_all(&rest.as_bytes()[start..]);
         };
         let key = &rest[start + open..start + open + len];
         match (details.get(key), triple) {
-            (Some(JsonValue::String(s)), true) => out.push_str(s),
-            (Some(v), _) => out.push_str(&crate::json::json_text(v)),
-            (None, _) => out.push_str("undefined"),
+            (Some(JsonValue::String(s)), true) => out.write_all(s.as_bytes())?,
+            (Some(v), _) => crate::json::write_json_text(out, v)?,
+            (None, _) => out.write_all(b"undefined")?,
         }
         rest = &rest[start + open + len + close.len()..];
     }
-    out.push_str(rest);
-    out
+    out.write_all(rest.as_bytes())
 }
 
 /// Severity of a [`Diagnostic`].
@@ -307,7 +358,7 @@ impl Diagnostic {
         Diagnostic {
             severity: Severity::Warning,
             code: code.to_owned(),
-            message: populate(template(code).unwrap_or("{{{message}}}"), &map),
+            message: written(|out| populate(out, template(code).unwrap_or("{{{message}}}"), &map)),
             span,
         }
     }
