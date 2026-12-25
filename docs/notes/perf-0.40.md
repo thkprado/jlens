@@ -2545,4 +2545,4 @@ levels, on the M1, in milliseconds:
 analyses twice, left four wrong in 1.2 million around paths of tuples, gets two forms written by hand wrong (a
 filter on a path's first step, a function in nested groups) and reads the whole input 3 to 5% more often.
 
-Scripts of the M1: `~/workspaces/r74`; the program is in the notes' `probes/reads-dos-tres-lados`.
+The program, on the M1: `~/workspaces/logs/040-74`.
