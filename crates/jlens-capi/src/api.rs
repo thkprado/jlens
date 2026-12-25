@@ -124,9 +124,11 @@ pub fn expression_free(expression: u64) -> u32 {
 }
 
 /// Replies with what expression `expression` reads (ADR 0016), as `Expression::reads` gives
-/// it: an object whose `input` is the `read` of `document_new`. Given bindings `bindings` (0
-/// for none), as `Expression::reads_with` gives it: a call to one of their host functions,
-/// which receives nothing else, reads its arguments alone (roadmap 0.33 #11).
+/// it: an object whose `input` is the `read` of `document_new`, and whose `locals` are the names
+/// of its `bindings` that the expression binds itself wherever it reads them (roadmap 0.40 #76).
+/// Given bindings `bindings` (0 for none), as `Expression::reads_with` gives it: a call to one
+/// of their host functions, which receives nothing else, reads its arguments alone (roadmap
+/// 0.33 #11).
 pub fn reads(expression: u64, bindings: u64) -> u64 {
     reply(reads_text(expression, bindings))
 }

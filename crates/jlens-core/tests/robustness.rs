@@ -3077,6 +3077,19 @@ fn read() -> impl Strategy<Value = Read> {
     })
 }
 
+/// Any [`Reads`], from its JSON form.
+fn reads() -> impl Strategy<Value = Reads> {
+    let name = || prop::sample::select(&["x", "y", "z"][..]);
+    let bindings = prop::collection::btree_map(name(), read(), 0..4);
+    let locals = prop::collection::vec(name(), 0..3);
+    (read(), bindings, locals, any::<bool>()).prop_map(|(input, bindings, locals, every)| {
+        let json = json!({
+            "input": input, "bindings": bindings, "locals": locals, "everyBinding": every
+        });
+        serde_json::from_value(json).unwrap()
+    })
+}
+
 /// JSON values over the field names of [`read`], and one it never lists.
 fn json_value() -> impl Strategy<Value = serde_json::Value> {
     let leaf = prop_oneof![
@@ -3336,6 +3349,27 @@ proptest! {
         // The union keeps what each needs.
         let value = input();
         prop_assert_eq!(a.cut(&a.union(&b).cut(&value)), a.cut(&value));
+    }
+
+    /// So is that of whole reads, whose locals are those of each that reads the name.
+    #[test]
+    fn union_of_whole_reads_is_a_join(a in reads(), b in reads(), c in reads()) {
+        let union = a.union(&b);
+        prop_assert_eq!(&union, &b.union(&a));
+        prop_assert_eq!(union.union(&c), a.union(&b.union(&c)));
+        prop_assert_eq!(&union.union(&a), &union);
+        let same = a.union(&a);
+        prop_assert_eq!(same.locals(), a.locals());
+        for name in ["x", "y", "z"] {
+            let given = |reads: &Reads| {
+                reads.binding(name).map(|_| reads.locals().contains(name))
+            };
+            let all: Vec<bool> = [&a, &b].into_iter().filter_map(given).collect();
+            let local = !all.is_empty() && !all.contains(&false);
+            prop_assert_eq!(given(&union), (!all.is_empty()).then_some(local));
+        }
+        let text = serde_json::to_string(&union).unwrap();
+        prop_assert_eq!(serde_json::from_str::<Reads>(&text).unwrap(), union);
     }
 
     /// Parsing JSON text cut by a `Read` gives the value the `Read` cuts.

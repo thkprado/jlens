@@ -5,10 +5,10 @@
 //! expression reads ([`jlens_core::reads::Sites`]), and lists the places it cannot rewrite
 //! safely.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use jlens_core::Expression;
-use jlens_core::ast::{Span, Stage};
+use jlens_core::ast::Span;
 use jlens_core::reads::ReadPath;
 use serde::Serialize;
 
@@ -65,29 +65,13 @@ pub enum UnsureReason {
     /// The step reads a renamed field and another one, which keeps its name, or two fields
     /// renamed apart: no single name fits both. The other may be a field of an object the
     /// expression builds or a function gives (a group-by, `$sift`, a function of the
-    /// expression's), or of a variable, which `$i` is in the group of `a.b@$i{'k': $i.name}`
-    /// where `a` gives nothing (one of the application's counts there if the service declares
-    /// it).
+    /// expression's), or of a variable. One of the application's with the name of a variable
+    /// that the expression binds, which `$i` is in the group of `a.b@$i{'k': $i.name}` where `a`
+    /// gives nothing, counts if the service declares it.
     Mixed,
     /// The analysis gave up on part of the expression (`$eval`, a parent it cannot find, a
     /// value with too many places), where a renamed field may be read.
     Lost,
-}
-
-/// The names the paths of an expression bind with `@$i` and `#$i`.
-fn labels(expression: &Expression) -> HashSet<&str> {
-    let mut labels = HashSet::new();
-    expression.ast().root.walk(&mut |node| {
-        let attrs = node.attrs();
-        let bound = [&attrs.focus, &attrs.index].into_iter().flatten();
-        labels.extend(bound.map(String::as_str));
-        for stage in &attrs.stages {
-            if let Stage::Index { var, .. } = stage {
-                labels.insert(var.as_str());
-            }
-        }
-    });
-    labels
 }
 
 /// A name as it replaces the one at `span`: between backquotes when it is not a plain name, or
@@ -330,12 +314,11 @@ impl LanguageService {
         let sites = expression.sites_with(&self.host_bindings());
         let input = |read: &ReadPath| read.binding.is_none();
         // A path that ends before the step that binds `@$i` leaves `$i` to a variable of the
-        // application's (0.40 #74), which seldom has a label's name: the service tells.
-        let labels = labels(expression);
+        // application's, as a branch that does not assign it does (0.40 #74, #76). It seldom has
+        // a name that the expression binds: the service tells.
         let given = |read: &&ReadPath| {
-            read.binding.as_ref().is_none_or(|name| {
-                !labels.contains(name.as_str()) || self.variables.iter().any(|(n, _)| n == name)
-            })
+            (read.binding.as_ref())
+                .is_none_or(|name| !sites.locals.contains(name) || self.is_variable(name))
         };
         for site in &sites.fields {
             // The new name of each field the step reads, `None` for one kept: a binding's, an

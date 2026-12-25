@@ -2642,3 +2642,26 @@ chain of 56 `items` or more then opened a segment of the stack at each call on t
 main thread, and took 220 ms where it takes 65. The sets are made in functions apart from the recursion.
 
 The program, on the M1: `~/workspaces/logs/040-75`.
+
+## #76: the names an expression binds itself
+
+`Reads::locals` comes from the analysis of the reads, which runs once for each expression, at `compile` in the
+C API and in Java. #74's program, with the core before (`5f7e0e94`) and after in turns, the shortest of the
+rounds, in two runs; microseconds on the M1:
+
+| | Before | After | | The second run |
+|---|---:|---:|---:|---:|
+| The suite's 1,978 expressions | 1,502.0 | 1,518.6 | +1.1% | −0.6% |
+| 178 of them with `@`, `#` or `%` | 209.8 | 211.5 | +0.9% | +0.5% |
+| 20,000 reads of 500 names that nothing binds | 11,411.8 | 11,493.1 | +0.7% | +1.5% |
+| 20,000 reads of 500 names assigned in branches | 13,236.2 | 13,383.8 | +1.1% | +1.2% |
+| 160 groups, one inside another, that read each other's labels | 1,726.0 | 1,756.0 | +1.7% | +1.8% |
+| 80 functions in groups | 1,203.0 | 1,237.3 | +2.8% | +3.0% |
+
+**The reads that are noted.** The first form noted every name read that no scope had: the suite took 2.2% more
+and the 20,000 reads of names that nothing binds 10%. Only a name the expression binds somewhere can be one of
+its own, so a read is noted where the analysis already gives up on such a name, and nowhere else.
+
+**The module.** The `.wasm` went from 785 to 791 KiB gzipped, of a budget of 800: collecting names into a
+`BTreeSet<String>` brought a stable sort of texts, and `retain` the removal from a tree, 12 KB of code. Put in
+the set one by one they take it to 786, for the 1 or 2% above in expressions that bind tens of names.

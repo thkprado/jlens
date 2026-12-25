@@ -2,6 +2,7 @@ package io.github.thkprado.jlens;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,9 +11,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -322,6 +325,17 @@ class DocumentTest {
         try (Expression expression = Expression.compile("$eval('a')")) {
             assertEquals(true, expression.reads().everyBinding());
         }
+        // The names the expression binds wherever it reads them (0.40 #76), and those of a union.
+        try (Expression inside = Expression.compile("orders.items@$o{$o.id: $o.price * $rate}");
+                Expression outside = Expression.compile("(orders.items@$o.sku; $o.id)")) {
+            Reads reads = inside.reads();
+            assertEquals(Set.of("o", "rate"), reads.bindings().keySet());
+            assertEquals(Set.of("o"), reads.locals());
+            assertTrue(reads.toJson().endsWith("\"rate\":true},\"locals\":[\"o\"]}"));
+            assertEquals(reads, Reads.fromJson(reads.toJson()));
+            assertEquals(Set.of("o"), Reads.union(List.of(reads, reads)).locals());
+            assertEquals(Set.of(), Reads.union(List.of(reads, outside.reads())).locals());
+        }
         // A host function receives its arguments and nothing else: with the bindings, a call
         // to one reads them alone, and the context a `-` of its signature may take.
         try (Bindings bindings = Bindings.builder()
@@ -360,11 +374,23 @@ class DocumentTest {
         assertEquals(reads, Reads.fromJson(" {\"input\": true, \"bindings\": {\"a\": true},"
                 + " \"everyBinding\": true}\n"));
         assertEquals(new Reads(null, Map.of(), false), Reads.fromJson("{}"));
+        // The locals are names of the bindings, sorted, which cannot be changed.
+        Map<String, Read> named = Map.of("o", Read.WHOLE, "i", Read.WHOLE, "x", Read.WHOLE);
+        Reads locals = new Reads(null, named, new HashSet<>(List.of("o", "y", "i")), false);
+        assertEquals(List.of("i", "o"), List.copyOf(locals.locals()));
+        assertEquals(locals, Reads.fromJson("{\"locals\": [\"o\", \"y\", \"i\", \"o\"],"
+                + " \"bindings\": {\"o\": true, \"i\": true, \"x\": true}}"));
+        assertNotEquals(locals, new Reads(null, named, false));
+        assertThrows(UnsupportedOperationException.class, () -> locals.locals().add("x"));
+        assertThrows(NullPointerException.class, () -> new Reads(null, named, null, false));
+        assertThrows(NullPointerException.class,
+                () -> new Reads(null, named, new HashSet<>(Arrays.asList("o", null)), false));
         assertEquals("{\"\u00e9\":true}", Read.fromJson("{\"\\u00E9\":true}").toJson());
         for (String bad : List.of(
                 "{} x", "{}{}", "{\"inputs\": true}", "{\"everyBinding\": 1}",
                 "{\"input\": {\"\\u+041\": true}}", "{\"input\": {\"a\tb\": true}}",
                 "{\"input\": {\"a\": true}} ]", "{\"everyBinding\": true,}",
+                "{\"locals\": \"o\"}", "{\"locals\": [1]}", "{\"locals\": [null]}",
                 // 0.38 #25: digits of other scripts were hexadecimal digits ("A" here), and a lone
                 // surrogate, escaped or not, became '?' on its way to the C API.
                 "{\"input\": {\"\\u\u0660\u0660\u0664\u0661\": true}}",

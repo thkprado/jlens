@@ -1637,10 +1637,27 @@ def test_reads_and_union_reads():
         "bindings": {},
     }
     assert jlens.union_reads([]) == {"bindings": {}}
+    # The names the expression binds wherever it reads them (0.40 #76), and those of a union.
+    inside = Expression("orders.items@$o{$o.id: $sum($o.price) * $rate}").reads()
+    outside = Expression("(orders.items@$o.sku; $o.id)").reads()
+    assert (inside["bindings"].keys(), inside["locals"]) == ({"o", "rate"}, ["o"])
+    assert outside["bindings"].keys() == {"o"} and "locals" not in outside
+    assert jlens.union_reads([inside, inside]) == inside
+    assert "locals" not in jlens.union_reads([inside, outside])
+    # A local whose binding the application left out goes with it.
+    kept = {"input": inside["input"], "bindings": {"rate": True}}
+    assert jlens.union_reads([{**kept, "locals": ["o"]}]) == kept
     with pytest.raises(TypeError):
         jlens.union_reads({})
     # An array was taken for the members of a `Reads` in their order (0.40 #62).
-    for bad in [[{"input": False}], [{"inputs": True}], [1], [[True, {"x": True}, True]], [[]]]:
+    for bad in [
+        [{"input": False}],
+        [{"inputs": True}],
+        [{"locals": "o"}],
+        [1],
+        [[True, {"x": True}, True]],
+        [[]],
+    ]:
         with pytest.raises(ValueError):
             jlens.union_reads(bad)
     with pytest.raises(TypeError):

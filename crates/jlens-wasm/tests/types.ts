@@ -106,6 +106,7 @@ export async function check(): Promise<void> {
   const fields = input === true ? [] : Object.keys(input ?? {});
   const either: Read = unionRead([input ?? true, true]);
   const named: string[] = expr.builtins();
+  const own: string[] = reads.locals ?? [];
   const type: string = expr.ast().type;
   expr.free();
 

@@ -289,17 +289,19 @@ names for the input and for each binding; `union` combines the answers of severa
   takes less time the less the rules read ([Performance](../architecture/performance.md#reusing-documents)).
 - **A binding named after a built-in function** shadows it during the evaluation, but the
   analysis takes the name as the built-in's: such an application cannot cut its input by it.
-- **The name of a label counts as a binding** where the path that binds it may end before it
-  does: with no orders, the group of `orders.items@$o{$o.id: $count($)}` runs once, for no item,
-  with the variable `o` of the bindings. An application that has none can ignore the name.
+- **A name the expression binds itself may be among the bindings**, as a read of it may come
+  before it is bound: with no orders, the path of `orders.items@$o{$o.id: $count($)}` ends before
+  the step that binds `$o`, and its group runs once, for no item, with the variable `o` of the
+  bindings. `Reads::locals` lists such names: labels, and variables assigned in a branch, or after a
+  function that reads them. An application that has no variable of that name can ignore it.
 
 ## The functions an expression names
 
 An application that lets its users write expressions may allow only some built-in functions.
-`Expression::builtins` gives those an expression names, without the `$`, and the bindings of
-its `reads` the variables it may read: those it does not bind itself and, in a group or a
-filter, [the name of a label](#the-fields-an-expression-reads). An expression that names others
-can be refused before it runs.
+`Expression::builtins` gives those an expression names, without the `$`, and its reads the
+variables it takes from the application: `Reads::bindings` without `Reads::locals`, which
+[are its own](#the-fields-an-expression-reads). An expression that names others can be refused
+before it runs.
 
 ```rust,ignore
 {{#include ../../../crates/jlens-core/tests/guide.rs:builtins}}
@@ -310,6 +312,10 @@ can be refused before it runs.
   expression's, or a binding, of the same name takes the built-in's place
   (`($sum := function($x) { $x }; $sum(1))` names `sum`). A step's name never calls a built-in
   (`sum(a)` fails with `T1005`), and the copy a transform makes with `$clone` is not named.
+- **A variable of yours that users may not name** is refused wherever `Reads::bindings` has it,
+  among the `locals` too: with no orders, `orders.items@$secret{"k": $secret}` reads the
+  application's `$secret`. The check above suits an application that gives only the variables
+  its users may name.
 - **`$eval` evaluates a string**, whose names are known only then: an expression that names
   `eval` may call any built-in, and `Reads::every_binding` says it may read any binding. To
   allow it, refuse the other built-ins at evaluation too, as above: a host function of a

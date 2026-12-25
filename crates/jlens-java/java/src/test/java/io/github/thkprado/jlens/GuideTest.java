@@ -22,6 +22,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.function.Function;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -400,14 +402,24 @@ class GuideTest {
         // ANCHOR: builtins
         Set<String> functions = Set.of("round", "sum", "string");
         Set<String> variables = Set.of("rate");
-        try (Expression expression = Expression.compile(
-                "($f := $millis; $round($sum(items.price) * $rate, 2) & $f())")) {
-            List<String> refused = expression.builtins().stream()
-                    .filter(name -> !functions.contains(name))
-                    .toList();
-            assertEquals(List.of("millis"), refused);
-            assertTrue(variables.containsAll(expression.reads().bindings().keySet()));
-        }
+        // The names an expression may not use, and those it does not bind.
+        Function<String, List<String>> refused = text -> {
+            try (Expression expression = Expression.compile(text)) {
+                Reads reads = expression.reads();
+                Stream<String> builtins = expression.builtins().stream()
+                        .filter(name -> !functions.contains(name));
+                Stream<String> unknown = reads.bindings().keySet().stream()
+                        .filter(name -> !variables.contains(name))
+                        .filter(name -> !reads.locals().contains(name));
+                return Stream.concat(builtins, unknown).toList();
+            }
+        };
+        assertEquals(List.of(), refused.apply("$round($sum(items.price) * $rate, 2)"));
+        assertEquals(List.of("millis"), refused.apply("($f := $millis; $string(id) & $f())"));
+        assertEquals(List.of("price"), refused.apply("$sum(items.$price(sku)) * $rate"));
+        // `$o` is the expression's own, though a path with no orders ends before it is bound.
+        assertEquals(List.of(), refused.apply("orders.items@$o{$o.id: $sum($o.price)}"));
+        assertEquals(List.of("o"), refused.apply("(orders.items@$o.sku; $o.id)"));
         // `$eval` evaluates a string, which may name any built-in: an application that allows
         // it refuses them at evaluation too, with a host function in each one's place.
         try (Bindings bindings = Bindings.builder()

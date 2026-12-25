@@ -1025,6 +1025,211 @@
         "bindings": {}
       },
       "changes": {}
+    },
+    {
+      "expression": "items.type@$o{\"k\": $o}",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "items": {
+            "types": [
+              "array"
+            ],
+            "required": true
+          },
+          "items[]": {
+            "types": [
+              "object"
+            ]
+          },
+          "items[].type": {
+            "whole": true,
+            "types": [
+              "string"
+            ],
+            "enum": [
+              "book",
+              "toy"
+            ],
+            "closed": true,
+            "required": true
+          }
+        },
+        "bindings": {}
+      },
+      "changes": {
+        "input": {
+          "changed": {
+            "items[].type": {
+              "required": {
+                "old": true,
+                "new": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "expression": "items.type@$limits{\"k\": $limits.max}",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "items": {
+            "types": [
+              "array"
+            ],
+            "required": true
+          },
+          "items[]": {
+            "types": [
+              "object"
+            ]
+          },
+          "items[].type": {
+            "types": [
+              "string"
+            ],
+            "enum": [
+              "book",
+              "toy"
+            ],
+            "closed": true,
+            "required": true
+          },
+          "items[].type.max": {
+            "unknown": true,
+            "whole": true
+          }
+        },
+        "bindings": {
+          "limits": {
+            "$": {
+              "types": [
+                "object"
+              ]
+            },
+            "max": {
+              "whole": true,
+              "types": [
+                "integer"
+              ],
+              "required": false
+            }
+          }
+        }
+      },
+      "changes": {
+        "input": {
+          "changed": {
+            "items[].type": {
+              "required": {
+                "old": true,
+                "new": false
+              }
+            }
+          }
+        },
+        "bindings": {
+          "limits": {
+            "changed": {
+              "max": {
+                "types": {
+                  "old": [
+                    "integer"
+                  ],
+                  "new": [
+                    "number"
+                  ]
+                },
+                "required": {
+                  "old": false,
+                  "new": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "expression": "(active ? $seen := status; $seen & $free)",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "active": {
+            "whole": true,
+            "types": [
+              "boolean"
+            ],
+            "required": false
+          },
+          "status": {
+            "whole": true,
+            "types": [
+              "string"
+            ],
+            "enum": [
+              "open",
+              "closed"
+            ],
+            "closed": true,
+            "required": false
+          }
+        },
+        "bindings": {
+          "free": {
+            "$": {
+              "unknown": true,
+              "whole": true
+            }
+          }
+        }
+      },
+      "changes": {
+        "input": {
+          "changed": {
+            "active": {
+              "types": {
+                "old": [
+                  "boolean"
+                ],
+                "new": [
+                  "string"
+                ]
+              }
+            },
+            "status": {
+              "enum": {
+                "old": [
+                  "open",
+                  "closed"
+                ],
+                "new": [
+                  "closed",
+                  "held",
+                  "open"
+                ],
+                "added": [
+                  "held"
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "references": {

@@ -754,9 +754,10 @@ path the schema has under it is listed. `$eval` can also read any variable: the 
 `"everyBinding": true`, and every variable declared with a schema, whole, as is a variable it
 reads in part (in the union of the reads of several expressions, or in `Reads` given as JSON). The
 host functions declared to the service are not values, and are left out of `bindings`, unless a
-variable declared of the same name hides them. The name of a label is among them where the path
-that binds it may end before it does, as `o` in `orders.items@$o{$o.id: $count($)}`: `unknown`,
-unless the service declares a variable of that name.
+variable declared of the same name hides them. So are the names that the expression binds itself
+wherever it reads them (the `locals` of its reads), as `o` in
+`orders.items@$o{$o.id: $count($)}`, unless the service declares a variable of that name, which
+is read when there are no orders.
 
 The call of a function that is not built in reads the context of its call whole, as a host
 function written in Rust can read it: `$describe(items[0])` at the top of an expression uses the

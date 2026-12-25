@@ -71,3 +71,18 @@ $limits
 
 1 + 1
 no change
+
+items.type@$o{"k": $o}
+input
+  changed  items[].type: required true -> false
+
+items.type@$limits{"k": $limits.max}
+input
+  changed  items[].type: required true -> false
+$limits
+  changed  max: types integer -> number; required false -> true
+
+(active ? $seen := status; $seen & $free)
+input
+  changed  active: types boolean -> string
+  changed  status: enum added "held"

@@ -441,6 +441,14 @@ fn a_label_is_a_variable_of_the_application_if_declared() {
     assert_eq!(rename_with(&declared, grouped, &table), kept(grouped));
     let assigned = "($i := cfg; orders.items@$i{'k': $i.name})";
     assert_eq!(rename(assigned, &table), kept(assigned));
+    // So is a variable that a branch assigns, or that a function reads before it is (0.40 #76).
+    for text in [
+        "(vip ? $i := orders.items; $i.name)",
+        "($f := function() { $i.name }; $i := orders.items; $f())",
+    ] {
+        assert_eq!(renamed(text, &table), text.replace("$i.name", "$i.title"));
+        assert_eq!(rename_with(&declared, text, &table), kept(text));
+    }
     // Nothing runs outside where a key is read from the item, or for a tuple alone.
     for text in ["orders.items@$i{sku: $i.name}", "orders.items@$i.[$i.name]"] {
         let expected = (text.replace("$i.name", "$i.title"), vec![]);

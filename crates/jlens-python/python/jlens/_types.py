@@ -1,7 +1,7 @@
 """The types of the values `Expression.evaluate_with_audit` takes and returns, and of those
 `Expression.reads` returns."""
 
-from typing import Any, Dict, Literal, NamedTuple, TypedDict, Union
+from typing import Any, Dict, List, Literal, NamedTuple, TypedDict, Union
 
 __all__ = ["AuditResult", "CaptureLimits", "ErrorInfo", "NativeMemory", "Read", "Reads"]
 
@@ -78,8 +78,8 @@ the scalar). An empty `dict` needs the value but none of its fields, as `$count`
 
 class _ReadsBindings(TypedDict):
     bindings: Dict[str, Read]
-    """The bindings the expression reads, by name (without the `$`). The name of a label (`@$o`)
-    may be among them, where the path that binds it may end before."""
+    """The bindings the expression reads, by name (without the `$`), those it may bind itself
+    among them (`locals`)."""
 
 
 class Reads(_ReadsBindings, total=False):
@@ -87,5 +87,11 @@ class Reads(_ReadsBindings, total=False):
 
     input: Read
     """Absent when the expression does not read its input."""
+    locals: List[str]
+    """The names of `bindings` that the expression binds itself wherever it reads them, though
+    maybe not every time: a label (`@$o`) of a path that may end before it, a variable assigned
+    in a branch. Where it is not bound, such a name is the application's variable: nothing, for
+    an application that has none. The other names are of the application alone. Absent when there
+    is none."""
     everyBinding: Literal[True]
     """Set when the expression may read any binding whole, as `$eval` can: keep all bindings."""

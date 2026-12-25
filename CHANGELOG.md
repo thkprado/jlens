@@ -82,6 +82,13 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   names `millis`), and where a variable or a binding of its name takes the built-in's place.
   An expression that names `eval` may call any built-in, which only a host function of its
   name refuses at evaluation; the guides show both checks, *The functions an expression names*.
+- The names an expression binds itself, for an application that refuses one for the variables it
+  does not have (0.40 #76): `Reads::locals` in Rust, `Reads.locals()` in Java, and `locals` in the
+  `reads()` of Python and WebAssembly, the replies of the C API and the output of `jlens reads`. It
+  lists the names of `bindings` that the expression binds wherever it reads them, though maybe not
+  every time: `o` in `orders.items@$o{$o.id: $sum($o.price)}`, whose path may end before it binds
+  `$o`, or `x` in `(vip ? $x := 1; $x)`. The other names are of the application alone. The check of
+  the guides, *The functions an expression names*, uses it. In Rust, `Sites::locals` too.
 - The union of `Read`s, which Rust had (`Read::union`), in every package (0.40 #22):
   `Read.union` in Java, `union_read` in Python, `unionRead` in WebAssembly and
   `jlens_union_read` in the C API unite what several expressions read of one value, such as a
@@ -167,11 +174,14 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   binds `@$i`, `#$i` or the parent of a `%` (0.40 #74), with the same wrong results. Its group, and
   the filters and the group of a block around it, then run once, for no item, where `$i` is the
   variable around the path or the binding: with no orders, `orders.items@$i{"k": $i.name}` gave
-  `{}` for a binding `i` with a name. `reads`, and `uses` with it, may so list the name of a label
-  as a binding (*Migration from 0.39*, below). It left out the initial value of `$reduce` too, when the
-  function does not use what it accumulates, though it decides whether the function is called for
-  the first item. `LanguageService::rename` counts a variable with a label's name only if the
-  service declares it.
+  `{}` for a binding `i` with a name. `reads` may so list the name of a label as a binding, one of
+  its `locals` (*Migration from 0.39*, below). It left out the initial value of `$reduce` too, when
+  the function does not use what it accumulates, though it decides whether the function is called
+  for the first item.
+- `uses` lists a variable that the expression binds itself wherever it reads it, and
+  `LanguageService::rename` counts one, only if the service declares a variable of that name (0.40
+  #76). For `(a ? $x := b : $x := c; $x.name)`, `uses` listed `x`, `unknown`, and `rename` left
+  `name` as it was, unsure of it.
 - `reads`, which compiling runs in the C API and in Java, took time that grew with the square of
   how deep functions nest (0.40 #74): 20,000 reads of a variable under 240 functions, 100 KB of
   text, took 1.4 seconds on an Apple M1, and take 19 ms.
@@ -761,7 +771,10 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
 | WebAssembly, a function or a symbol in place of overrides, of an option of `LanguageService` or of an audit's `level` or `limits`, or inside one | as if not given | a `TypeError` |
 | A declared function, a `Reads`, a `jlens.json` or a file of `jlens test` cases written as an array of its fields | taken | refused |
 | Java, `new AuditNode.Filter(...)` | `(node, source, label, tested, passed, rejected)` | `(node, source, label, checkId, tested, passed, rejected)` |
-| The bindings of `reads()` and of `uses`, for an expression such as `orders.items@$o{$o.id: $count($)}` | without the label `o` | with `o`, which is a variable of the application's when there are no orders: an application that has none of that name ignores it |
+| Java, a record pattern on `Reads` | `Reads(var input, var bindings, var everyBinding)` | `Reads(var input, var bindings, var locals, var everyBinding)`; `new Reads(input, bindings, everyBinding)` stays |
+| Rust, `jlens_core::reads::Sites` built by a struct literal | `fields`, `wholes`, `complete` | `locals` before `complete` |
+| The bindings of `reads()`, for an expression such as `orders.items@$o{$o.id: $count($)}` | without the label `o` | with `o`, which is a variable of the application's when there are no orders, and is in `locals`: an application that refuses an expression for the variables it does not have refuses it for the names that are not there |
+| `uses`, for a variable that the service does not declare and the expression binds itself wherever it reads it, as `x` in `(a ? $x := b; $x.name)` | listed, `unknown` | left out: compared with an answer kept from 0.39, its paths were removed |
 | Java, a host function or a Java input read with less than 256 KiB of the thread's stack left (a thread of 128 KiB; past about 160 to 200 levels of recursion on a thread of 1 MiB) | called on a stack segment, which could end the JVM | `U1001` for the function, `U1004` for the input: use a thread with a larger stack |
 
 The web editor example opens a shared address made before 0.40 with its overrides' keys

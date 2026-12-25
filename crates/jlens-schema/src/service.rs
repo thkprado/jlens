@@ -1918,7 +1918,7 @@ impl LanguageService {
     }
 
     /// Whether `name` is a declared variable, the context or the document.
-    fn is_variable(&self, name: &str) -> bool {
+    pub(crate) fn is_variable(&self, name: &str) -> bool {
         name.is_empty() || name == "$" || self.variables.iter().any(|(v, _)| v == name)
     }
 

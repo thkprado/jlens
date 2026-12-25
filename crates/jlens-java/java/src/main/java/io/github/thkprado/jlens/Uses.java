@@ -28,7 +28,9 @@ import java.util.TreeMap;
  * @param input what the expression uses of its input, by path; {@code null} when it does not
  *     read it
  * @param bindings what it uses of each variable it reads, by name (without the {@code $}) and
- *     then by path; the host functions declared to the service are left out
+ *     then by path; the host functions declared to the service are left out, and so are the names
+ *     that the expression binds itself wherever it reads them ({@link Reads#locals()}), unless a
+ *     variable is declared with that name
  * @param everyBinding whether it may read any variable whole, as {@code $eval} can: every
  *     variable declared with a schema is then in {@code bindings}, whole
  */

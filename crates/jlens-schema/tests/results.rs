@@ -7,6 +7,7 @@
 //! The warnings hold too, wherever the walk goes (0.40 #60): an argument it says a signature
 //! refuses never has a type the signature takes, in a filter, a callback, a group-by or a step
 //! that numbers its items; and a variable it says nothing binds is not bound when it is read.
+//! Nor is one that the reads of the expression leave to the application alone (0.40 #76).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -370,6 +371,9 @@ const PARTS: &[&str] = &[
     "items@$a.[S]", "items#$a.(S; S)", "items@$a[S]", "items#$a{'k': S}", "items@$a.price.[S]", "[items@$a.price, S]",
     "(items#$a.price).{'k': S, 'p': %.price}", "(items#$a.price){'k': S}", "(S; items@$a.price).{'k': S, 'p': %.price}",
     "($t := |$|{'z': S}|; S; meta ~> $t)", "(meta ~> |$|{'z': S}|)", "(id ~> $string()[S])",
+    // An assignment that the next item, or what follows the transform, reads (0.40 #76).
+    "full.[S, $a := 1]", "full[[S, $a := 1]]", "full{$string($): [S, $a := 1]}", "full.[S, meta ~> |$|{'z': $a := 1}|]",
+    "($t := |$|{'z': S}|; meta ~> $t; S)", "[meta ~> |$|{'z': $a := 1}|, S]", "(meta ~> |$[$a := 1]|{'z': S}|; S)",
 ];
 
 /// An expression that assigns `$a` in some places, with a [`HOLE`] in others.
@@ -384,8 +388,10 @@ fn program() -> impl Strategy<Value = String> {
     })
 }
 
-/// A `W0204` for `$a`, read at one of the holes of `text`, that has a value there when a document
-/// is evaluated; the other holes are numbers.
+/// What is said of `$a`, read at one of the holes of `text`, that its evaluation over the
+/// documents contradicts; the other holes are numbers. A `W0204` says that nothing binds it there,
+/// and so do the reads of the expression where they give `a` as a binding and not as one of its
+/// locals.
 fn false_unknown(text: &str, hole: prop::sample::Index) -> Option<String> {
     let holes: Vec<usize> = text.match_indices(HOLE).map(|(i, _)| i).collect();
     if holes.is_empty() {
@@ -401,12 +407,28 @@ fn false_unknown(text: &str, hole: prop::sample::Index) -> Option<String> {
     let service = service("")
         .with_variable("declared", None)
         .with_function(FunctionDecl::new("probe", ""));
-    let unknown = (service.diagnostics(&text).into_iter())
+    let warned = (service.diagnostics(&text).into_iter())
         .any(|d| d.code == "W0204" && &text[d.span.start..d.span.end] == "$a");
-    if !unknown {
+    let expr = Expression::compile(&text).ok()?;
+    let reads = expr.reads();
+    let local = reads.locals().contains("a");
+    let foreign = reads.binding("a").is_some() && !local;
+    // The reads take a name for a local where they do not tell: any that a transform may assign,
+    // one that the value of a later pair assigns, and in a function, one that the tuples after it
+    // carry.
+    let told = |text: &str| {
+        !["|", "'j'", "function"]
+            .iter()
+            .any(|part| text.contains(part))
+    };
+    if warned && local && told(&text) {
+        return Some(format!(
+            "{text}\n  a local, which the service says nothing binds"
+        ));
+    }
+    if !warned && !foreign {
         return None;
     }
-    let expr = Expression::compile(&text).ok()?;
     let bound = Arc::new(AtomicUsize::new(0));
     let seen = bound.clone();
     let probe = HostFunction::new(1, move |args, _| {
@@ -420,7 +442,10 @@ fn false_unknown(text: &str, hole: prop::sample::Index) -> Option<String> {
     for (i, document) in documents().iter().enumerate() {
         let _ = expr.evaluate_with(Some(document), &bindings, &options);
         if bound.load(Ordering::Relaxed) > 0 {
-            return Some(format!("{text}\n  document {i}: `$a` has a value"));
+            let by = if warned { "the service" } else { "`reads`" };
+            return Some(format!(
+                "{text}\n  document {i}: `$a` has a value, though {by} says nothing binds it"
+            ));
         }
     }
     None

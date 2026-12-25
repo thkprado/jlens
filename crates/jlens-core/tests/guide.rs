@@ -428,11 +428,12 @@ fn functions_allowed() -> Result<()> {
         {
             return Ok(Some(format!("${name} is not allowed")));
         }
+        // A name the expression binds itself wherever it reads it is not the application's.
         let reads = expression.reads();
         if let Some(name) = reads
             .bindings()
             .keys()
-            .find(|n| !variables.contains(&n.as_str()))
+            .find(|n| !variables.contains(&n.as_str()) && !reads.locals().contains(*n))
         {
             return Ok(Some(format!("${name} is not defined")));
         }
@@ -447,6 +448,12 @@ fn functions_allowed() -> Result<()> {
     assert_eq!(
         refusal("$secret")?.as_deref(),
         Some("$secret is not defined")
+    );
+    // `$o` is the expression's own, though a path with no orders ends before it is bound.
+    assert_eq!(refusal("orders.items@$o{$o.id: $sum($o.price)}")?, None);
+    assert_eq!(
+        refusal("(orders.items@$o.sku; $o.id)")?.as_deref(),
+        Some("$o is not defined")
     );
 
     // `$eval` evaluates a string, which may name any built-in: an application that allows it

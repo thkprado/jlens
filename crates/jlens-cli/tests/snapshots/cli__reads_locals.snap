@@ -1,0 +1,27 @@
+---
+source: crates/jlens-cli/tests/cli.rs
+expression: "jlens(&[\"reads\", \"orders.items@$o{$o.id: $sum($o.price) * $rate}\"], None)"
+---
+exit: 0
+--- stdout
+{
+  "input": {
+    "orders": {
+      "items": {
+        "id": true,
+        "price": true
+      }
+    }
+  },
+  "bindings": {
+    "o": {
+      "id": true,
+      "price": true
+    },
+    "rate": true
+  },
+  "locals": [
+    "o"
+  ]
+}
+--- stderr

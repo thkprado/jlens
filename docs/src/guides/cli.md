@@ -325,8 +325,10 @@ $ jlens reads "$sum(items[type = 'book'].(price * $rate))"
 
 The answer is an upper bound: the input and bindings cut down to it give the expression the same
 result, or the same error code. `input` is absent when the expression does not read its input,
-and `"everyBinding": true` means it may read any binding (as `$eval` can). The constructs the
-analysis cannot follow, such as `*` and `**`, read their value whole; the
+and `"everyBinding": true` means it may read any binding (as `$eval` can). `"locals"` lists the
+names of `bindings` that the expression binds itself wherever it reads them, as the label `o` in
+`orders.items@$o{$o.id: $count($)}`: an application with no variable of that name can ignore it.
+The constructs the analysis cannot follow, such as `*` and `**`, read their value whole; the
 [crate guide](crate.md#the-fields-an-expression-reads) and the ADR give the details.
 
 `-f` takes several files, and glob patterns. The result is then an object keyed by file, even

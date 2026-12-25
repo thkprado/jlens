@@ -339,9 +339,11 @@ expressions.
 - **A binding named after a built-in function** shadows it during the evaluation, but the
   analysis takes the name as the built-in's: such an application cannot cut its input by it.
   `evaluate_json` checks this itself, and then parses the input whole.
-- **The name of a label counts as a binding** where the path that binds it may end before it
-  does: with no orders, the group of `orders.items@$o{$o.id: $count($)}` runs once, for no item,
-  with the variable `o` of the bindings. An application that has none can ignore the name.
+- **A name the expression binds itself may be among the bindings**, as a read of it may come
+  before it is bound: with no orders, the path of `orders.items@$o{$o.id: $count($)}` ends before
+  the step that binds `$o`, and its group runs once, for no item, with the variable `o` of the
+  bindings. `"locals"` lists such names: labels, and variables assigned in a branch, or after a
+  function that reads them. An application that has no variable of that name can ignore it.
 
 `Document.from_json(text, read)` parses JSON text cut by a `Read`, the `"input"` of `reads()` or
 of `union_reads()`. It skips the fields the `Read` leaves out, which on a wide document is
@@ -365,14 +367,19 @@ is the input of some expressions and a binding of others:
 ## The functions an expression names
 
 An application that lets its users write expressions may allow only some built-in functions.
-`builtins()` gives those an expression names, without the `$`, sorted, and the bindings of its
-reads the variables it may read: those it does not bind itself and, in a group or a filter,
-[the name of a label](#the-fields-an-expression-reads). An expression that names others can be
-refused before it runs.
+`builtins()` gives those an expression names, without the `$`, sorted, and its reads the
+variables it takes from the application: their bindings, without the `"locals"`, which
+[are its own](#the-fields-an-expression-reads). An expression that names others can be refused
+before it runs.
 
 ```python
 {{#include ../../../crates/jlens-python/tests/guide/builtins.py:builtins}}
 ```
+
+The check suits an application that gives only the variables its users may name. One that gives
+others too, or host functions they may not call, refuses those names wherever the bindings of the
+reads have them, among the `"locals"` too: with no orders, `orders.items@$secret{"k": $secret}`
+reads the application's `$secret`.
 
 A name counts wherever it is a variable, called or not (`$map(xs, $string)` names `string`), and
 where a variable of the expression's, or a binding, of the same name takes the built-in's place.

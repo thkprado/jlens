@@ -226,7 +226,8 @@ sees it, and the analysis does not place those calls.
   context of its call (`this` is `undefined`), so the package marks every one, and `reads` takes
   the bindings, as `reads_with` does.
 
-  *Amended with the implementation (roadmap 0.18, item 3): `reads` takes the bindings.*
+  *Amended with the implementation (roadmap 0.18, item 3): `reads` takes the bindings. Amended by
+  0.40 #76: `Reads` has `locals?: string[]`, the names the expression binds itself (below).*
 - **Python:** `Expression.reads(bindings=None)`, a `dict` in the JSON form, and
   `jlens.union_reads(reads)`, with the stubs typing both. A Python function does not receive the
   context of its call, so the package marks every one, as the WebAssembly package does.
@@ -511,9 +512,7 @@ group inside another, too: 18 of them took 172 ms, where one analysis takes 0.13
 
 `reads` may so list the name of a label among the bindings. An application that reads its variables
 by those names ignores one it does not have. One that refuses an expression for the names it does
-not know refuses such an expression too, as the guides say. `uses`, which may be given the reads
-alone, lists it too, `unknown` if no variable of that name is declared; `LanguageService::rename`,
-given the expression, counts it only if one is.
+not know needs to tell a label from them, which the next amendment gives it.
 
 A read looked at every function being defined around it once for each scope around it. The two are
 now followed outwards together, and a definition keeps no copy of the list: 20,000 reads under 240
@@ -525,3 +524,44 @@ none of its fields.
 
 The property's generator writes eight of these forms, each of which finds an omission in the
 analysis before within 1,000 cases.
+
+## Amendment: the names the expression binds itself (0.40 #76)
+
+An application that lets its users write expressions refuses one that names a variable it does not
+have, by the bindings of the expression's reads (roadmap 0.40 #20). Among them there may be names
+that the expression binds itself, where a read may come before the name is bound: a variable
+assigned in a branch, or after a function that reads it; one named after a built-in, since #25
+(`($count := $count(items); $count > 3)`); and, since #74, a label of a path that may end before
+it. The last is how a group-by over a join is written: that check refused
+`orders.items@$o{$o.id: $sum($o.price)}`, in which nothing is wrong.
+
+`bindings` must keep those names, as an application may cut its variables by it, and one of theirs
+is read where the expression has not bound its own. So `Reads` also says which they are:
+
+- **`locals`** lists the names of `bindings` that the expression binds itself wherever it reads
+  them: each read finds a label or an assignment of the expression's that may have bound the name.
+  One read that finds none, as in `(orders.items@$o.sku; $o.id)`, makes the name the application's
+  alone, whatever the other reads find; but where the name is a built-in's too, that read finds
+  the built-in, and the name stays local.
+- **The JSON form** has it after `bindings`, left out when empty: that of most expressions is the
+  text it was, and a `Reads` written before is read as one with no locals. A name that is not
+  among the bindings is dropped, as an application may have left out the bindings it does not have.
+- **In a union** a name is local where it is to each expression that reads it.
+- **`uses`** leaves a local out, unless the service declares a variable of that name.
+  `LanguageService::rename` counts one by the same rule, where it looked for labels in the syntax
+  tree: a field read through a variable assigned in a branch is renamed too.
+
+The mark covers any variable, not labels alone, since the question is the same, and so the check
+agrees with the editor: an expression is refused for a name where the language service warns that
+the name is not defined (`W0204`), and a generator of the language service's tests compares the
+two. A list beside `builtins()` would say it as well, but `uses` may be given the reads alone, and
+several expressions are looked at through their union.
+
+It errs by accepting. After a transform that assigns variables, which the analysis does not follow,
+every name the expression binds counts as bound; the values of an object's pairs are analysed in
+any order; and a function defined in a block whose last expression gives tuples sees their labels.
+A name accepted so and not bound gives nothing, as any variable the application does not have.
+
+**A local is no guard.** With no orders, `orders.items@$secret{"k": $secret}` reads the
+application's `$secret`. One that gives a variable its users may not name looks for it in
+`bindings` alone, as the guides say.

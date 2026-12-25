@@ -40,7 +40,9 @@ pub struct Uses {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<BTreeMap<String, Use>>,
     /// What it uses of each variable it reads, by name (without the `$`). The host functions
-    /// declared to the service are left out.
+    /// declared to the service are left out, and so are the names that the expression binds
+    /// itself wherever it reads them ([`Reads::locals`]), unless a variable is declared with
+    /// that name.
     #[serde(default)]
     pub bindings: BTreeMap<String, BTreeMap<String, Use>>,
     /// Whether the expression may read any variable whole, as `$eval` can
@@ -731,9 +733,12 @@ impl LanguageService {
         let mut bindings: BTreeMap<String, BTreeMap<String, Use>> = reads
             .bindings()
             .iter()
-            // A host function is not a value the schemas describe.
+            // A host function is not a value the schemas describe, nor is a variable of the
+            // expression's own, a label of a path that may end before it (0.40 #76).
             .filter(|(name, _)| {
-                declared(name).is_some() || self.functions.iter().all(|f| &f.name != *name)
+                declared(name).is_some()
+                    || !reads.locals().contains(*name)
+                        && self.functions.iter().all(|f| &f.name != *name)
             })
             .map(|(name, read)| (name.clone(), collect(declared(name).flatten(), read)))
             .collect();
@@ -904,6 +909,41 @@ mod tests {
         // A signature that is not one, and a function that is not declared, read the context.
         assert_eq!(of("$broken(1)")["input"]["$"]["whole"], json!(true));
         assert_eq!(of("$other(1)")["input"]["$"]["whole"], json!(true));
+    }
+
+    /// A name that the expression binds itself wherever it reads it is a variable of the
+    /// service's only if it is declared (0.40 #76); one it also reads elsewhere is one anyway.
+    #[test]
+    fn a_name_of_the_expression_counts_if_declared() {
+        let service = LanguageService::new(Some(schema()));
+        let limits = Schema::from_json_schema(&json!({"properties": {"type": {"type": "string"}}}));
+        let declared = LanguageService::new(Some(schema()))
+            .with_variable_schema("o", limits.unwrap())
+            .with_variable("x", None);
+        let used = json!({
+            "$": {"types": ["object"]},
+            "type": {"whole": true, "types": ["string"], "required": false}
+        });
+        let unknown = json!({"$": {"unknown": true, "whole": true}});
+        for (text, alone, with) in [
+            ("items.tags@$o{'k': $o.type}", json!({}), json!({"o": used})),
+            (
+                "(status ? $x := 1 : 0; $x)",
+                json!({}),
+                json!({"x": unknown}),
+            ),
+            (
+                "(items.tags@$o; $o)",
+                json!({"o": unknown}),
+                json!({"o": {
+                    "$": {"whole": true, "types": ["object"]},
+                    "type": {"types": ["string"], "required": false}
+                }}),
+            ),
+        ] {
+            assert_eq!(uses(&service, text)["bindings"], alone, "{text}");
+            assert_eq!(uses(&declared, text)["bindings"], with, "{text}");
+        }
     }
 
     fn input(text: &str) -> JsonValue {

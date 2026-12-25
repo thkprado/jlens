@@ -47,10 +47,12 @@
 //! - A binding or host function named after a built-in shadows it during the evaluation, but
 //!   the analysis takes the name as the built-in's. Such an application cannot cut its input
 //!   by the analysis.
-//! - A path binds the name of a label (`@$o`, `#$i`) once it reaches the step that has it. With
-//!   no orders, `orders.items@$o{$o.id: $count($)}` ends before, and its group then runs once,
-//!   for no item, with the `$o` around the path: [`Reads::bindings`] lists `o`, which an
-//!   application with no variable of that name can ignore.
+//! - A variable the expression binds may be read before it is bound, and is then the
+//!   application's, if it has one of that name. A path binds a label (`@$o`, `#$i`) once it
+//!   reaches the step that has it: with no orders, `orders.items@$o{$o.id: $count($)}` ends
+//!   before, and its group then runs once, for no item, with the `$o` around the path.
+//!   [`Reads::bindings`] lists `o`, and [`Reads::locals`] says that the expression binds it: an
+//!   application with no variable of that name can ignore it.
 //!
 //! [ADR 0016]: https://github.com/thkprado/jlens/blob/main/docs/src/adr/0016-fields-read.md
 
@@ -212,17 +214,31 @@ impl<'de> Visitor<'de> for ReadSeed {
     }
 }
 
+/// The names, put in the set one by one: `collect` and `retain`, which sort a list and take
+/// entries out of the tree, made the WebAssembly package 5 KiB larger, compressed.
+fn set_of<'a>(names: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for name in names {
+        set.insert(name.clone());
+    }
+    set
+}
+
 /// What an expression may read of its input and of each binding, given by
 /// [`Expression::reads`](crate::Expression::reads).
 ///
-/// Its JSON form is `{"input": Read, "bindings": {name: Read}, "everyBinding": true}`, without
-/// `input` when the expression does not read it and without `everyBinding` when it is false.
+/// Its JSON form is `{"input": Read, "bindings": {name: Read}, "locals": [name], "everyBinding":
+/// true}`, without `input` when the expression does not read it, without `locals` when it is
+/// empty and without `everyBinding` when it is false.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reads {
     #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<Read>,
     bindings: BTreeMap<String, Read>,
+    /// Each is a name of `bindings`.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    locals: BTreeSet<String>,
     #[serde(skip_serializing_if = "is_false")]
     every_binding: bool,
 }
@@ -239,10 +255,15 @@ impl<'de> Deserialize<'de> for Reads {
             #[serde(default)]
             bindings: BTreeMap<String, Read>,
             #[serde(default)]
+            locals: Vec<String>,
+            #[serde(default)]
             every_binding: bool,
         }
         let FromObject(given) = FromObject::<Given>::deserialize(deserializer)?;
+        // An application may have left out the bindings it does not have.
+        let known = |name: &String| given.bindings.contains_key(name);
         Ok(Reads {
+            locals: set_of(given.locals.iter().filter(|name| known(name))),
             input: given.input,
             bindings: given.bindings,
             every_binding: given.every_binding,
@@ -266,10 +287,38 @@ impl Reads {
         self.bindings.get(name)
     }
 
-    /// The bindings the expression reads, by name; that of a label of its paths may be among
-    /// them (see the [module's documentation](self)).
+    /// The bindings the expression reads, by name, those it may bind itself among them
+    /// ([`locals`](Reads::locals)).
     pub fn bindings(&self) -> &BTreeMap<String, Read> {
         &self.bindings
+    }
+
+    /// The names of [`bindings`](Reads::bindings) that the expression binds itself wherever it
+    /// reads them, though maybe not every time: a label of a path that may end before it, a
+    /// variable assigned in a branch, or after a function that reads it. What is read under
+    /// one is the expression's own or, where it was not bound, the application's variable of
+    /// that name: nothing, for an application that has none.
+    ///
+    /// The other names are of the application alone. One that refuses an expression for a name
+    /// it does not know looks at those:
+    ///
+    /// ```
+    /// use jlens_core::Expression;
+    ///
+    /// let unknown = |source: &str| -> Vec<String> {
+    ///     let reads = Expression::compile(source).unwrap().reads();
+    ///     let names = reads.bindings().keys();
+    ///     names.filter(|name| !reads.locals().contains(*name)).cloned().collect()
+    /// };
+    /// assert!(unknown("orders.items@$o{$o.id: $sum($o.price)}").is_empty());
+    /// assert!(unknown("(vip ? $rate := 0.9 : $rate := 1; price * $rate)").is_empty());
+    /// assert_eq!(unknown("(orders.items@$o.sku; $o.id)"), ["o"]);
+    /// ```
+    ///
+    /// One that keeps a variable of its own from an expression looks at `bindings` alone: a
+    /// local's name may still read it.
+    pub fn locals(&self) -> &BTreeSet<String> {
+        &self.locals
     }
 
     /// Whether the expression may read any binding whole, as `$eval` can: the application
@@ -280,10 +329,15 @@ impl Reads {
 
     /// What either `Reads` reads: the input and each binding unite their `Read`s, and the
     /// *every binding* flags are or-ed; where it is set, every binding is read whole, as `$eval`
-    /// may read it. An input cut by the union of several expressions'
-    /// `Reads` gives each of them its result.
+    /// may read it. A name is [local](Reads::locals) where it is to each that reads it. An input
+    /// cut by the union of several expressions' `Reads` gives each of them its result.
     pub fn union(&self, other: &Reads) -> Reads {
         let mut reads = self.clone();
+        let local = |reads: &Reads, name: &String| {
+            reads.locals.contains(name) || !reads.bindings.contains_key(name)
+        };
+        let names = self.locals.iter().chain(&other.locals);
+        reads.locals = set_of(names.filter(|name| local(self, name) && local(other, name)));
         if let Some(theirs) = &other.input {
             match &mut reads.input {
                 Some(mine) => mine.unite(theirs),
@@ -327,6 +381,9 @@ pub struct Sites {
     /// Each place where a value is used whole: given to a function, an operand, iterated by
     /// `*` or `**`... The result of the expression is not listed.
     pub wholes: Vec<WholeSite>,
+    /// The bindings among those read ([`ReadPath::binding`]) that the expression binds itself
+    /// wherever it reads them, as [`Reads::locals`] tells them.
+    pub locals: BTreeSet<String>,
     /// Whether the analysis followed every value.
     pub complete: bool,
 }
@@ -446,6 +503,9 @@ struct Scope {
     /// Whether what is being analysed here may run in the parent instead
     /// ([`Analysis::in_either`]).
     either: bool,
+    /// Whether a transform made here assigns variables, which are then of this scope: any of
+    /// those the expression binds, as the analysis does not follow them.
+    transformed: bool,
 }
 
 /// Where the predicates and the group of a path or block run when it gives no tuples: once, for
@@ -516,6 +576,9 @@ struct Analysis<'n> {
     bindings: BTreeMap<String, Read>,
     /// The bindings the expression names, read whole if the analysis gives up.
     named: BTreeSet<String>,
+    /// Those of `locals` read where nothing the expression binds has them, nor a built-in: only
+    /// the application can give them.
+    unknown: Vec<&'n str>,
     /// The variables some part of the expression binds.
     locals: BTreeSet<&'n str>,
     scopes: Vec<Scope>,
@@ -603,6 +666,7 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
     let mut analysis = run(ast, bindings, Some(Recorder::default()));
     analysis.finish_calls();
     let everything = analysis.everything;
+    let locals = analysis.locals_read();
     let Some(recorder) = analysis.sites.take() else {
         return Sites::default();
     };
@@ -680,6 +744,7 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
     Sites {
         fields,
         wholes,
+        locals,
         complete,
     }
 }
@@ -723,11 +788,13 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
         input: None,
         bindings: BTreeMap::new(),
         named: BTreeSet::new(),
+        unknown: Vec::new(),
         locals: BTreeSet::new(),
         scopes: vec![Scope {
             parent: None,
             vars: HashMap::new(),
             either: false,
+            transformed: false,
         }],
         queue: VecDeque::new(),
         pending: HashMap::new(),
@@ -864,10 +931,21 @@ impl<'n> Analysis<'n> {
             }
         }
         Reads {
+            locals: self.locals_read(),
             input: self.input,
             bindings: self.bindings,
             every_binding: self.every_binding,
         }
+    }
+
+    /// The bindings read that some part of the expression binds wherever they are read.
+    fn locals_read(&self) -> BTreeSet<String> {
+        let mut unknown = BTreeSet::new();
+        for name in &self.unknown {
+            unknown.insert(*name);
+        }
+        let local = |name: &str| self.locals.contains(name) && !unknown.contains(name);
+        set_of(self.bindings.keys().filter(|name| local(name)))
     }
 
     /// A host function may be called where the analysis does not see it: every call to a
@@ -1033,6 +1111,7 @@ impl<'n> Analysis<'n> {
             parent: Some(parent),
             vars: HashMap::new(),
             either: false,
+            transformed: false,
         });
         self.scopes.len() - 1
     }
@@ -1140,6 +1219,7 @@ impl<'n> Analysis<'n> {
                     return (out, true, true);
                 }
             }
+            found |= self.scopes[id].transformed && self.locals.contains(name);
             current = self.scopes[id].parent;
         }
         (out, found, false)
@@ -1196,10 +1276,13 @@ impl<'n> Analysis<'n> {
         let floor = self.scopes.len();
         let around_floor = std::mem::replace(&mut self.floor, floor);
         let around = self.changed;
+        let unknown = self.unknown.len();
         let mut lowest = usize::MAX;
         let mut rounds = 0;
         let value = loop {
             self.changed = usize::MAX;
+            // What the first item's run does not find, a later one may.
+            self.unknown.truncate(unknown);
             let value = run(self);
             lowest = lowest.min(self.changed);
             rounds += 1;
@@ -1412,6 +1495,9 @@ impl<'n> Analysis<'n> {
                     .any(|part| self.binds(part))
                 {
                     self.everything = true;
+                    if !std::mem::replace(&mut self.scopes[scope].transformed, true) {
+                        self.changed = self.changed.min(scope);
+                    }
                 }
                 self.defer(Body::Transform(def), &[], scope);
                 Vec::new()
@@ -1652,7 +1738,7 @@ impl<'n> Analysis<'n> {
         }
     }
 
-    fn variable(&mut self, name: &str, context: &[Place], scope: usize) -> Places {
+    fn variable(&mut self, name: &'n str, context: &[Place], scope: usize) -> Places {
         if name.is_empty() {
             return context.to_vec();
         }
@@ -1665,6 +1751,9 @@ impl<'n> Analysis<'n> {
                 // be a binding's, as the right side of `$x := $x` is, or a built-in.
                 self.everything = true;
                 self.named.insert(name.to_owned());
+                if functions::native(name).is_none() {
+                    self.unknown.push(name);
+                }
                 None
             } else if let Some(native) = functions::native(name) {
                 // A built-in taken as a value may be called with its context.
@@ -2515,7 +2604,11 @@ mod tests {
         // The fields a label's item is read by stay the only ones read of the input.
         assert_eq!(
             reads("orders.items@$o{'k': $o.id}"),
-            json!({"input": {"orders": {"items": {"id": true}}}, "bindings": {"o": {"id": true}}})
+            json!({
+                "input": {"orders": {"items": {"id": true}}},
+                "bindings": {"o": {"id": true}},
+                "locals": ["o"]
+            })
         );
         assert_eq!(
             reads("(a.b)[%.k = 1].c"),
@@ -2532,12 +2625,78 @@ mod tests {
         );
     }
 
+    /// A name the expression binds wherever it reads it is a local, though a read may come
+    /// before it is bound; one read where nothing of the expression's can have bound it is the
+    /// application's alone (0.40 #76).
+    #[test]
+    fn locals_are_the_names_the_expression_binds_wherever_it_reads_them() {
+        for (source, locals, others) in [
+            // A label of a path that may end before it, of an array constructor that starts the
+            // path, of a step that may give tuples.
+            ("orders.items@$o{$o.id: $sum($o.price)}", "o", ""),
+            ("orders.items#$i{'k': $i}", "i", ""),
+            ("(orders.items@$o{'k': $o.id}; $o.id)", "", "o"),
+            ("[1, 2]#$i.$i", "i", ""),
+            ("(a.b)@$v.%.c[$v = 1]", "v", ""),
+            // A variable assigned in a branch, or for each item of a value.
+            ("a ? $x := 1 : $x", "x", ""),
+            ("a ? $x : $x := 1", "", "x"),
+            ("(a ? $x := 1; $x * $y)", "x", "y"),
+            ("(items[$last := price]; $last)", "last", ""),
+            // After a function that reads it, in a scope that the function sees.
+            ("($f := function() { $x }; $x := 1; $f())", "x", ""),
+            (
+                "($f := function() { $g() }; $g := function() { $f() }; $f())",
+                "g",
+                "",
+            ),
+            ("($f := function() { $x }; ($x := 1; $f()))", "", "x"),
+            // For the item before, in the frame around the items; with tuples, each has its own.
+            ("items.[$last, $last := price]", "last", ""),
+            ("items@$i.[$last, $last := price]", "", "last"),
+            ("(items@$i.[$x := $i]; $x)", "", "x"),
+            // In a transform, once it has run.
+            ("(a ~> |b|{'c': $x := 1}|; $x)", "x", ""),
+            ("items.[$x, $ ~> |b|{'c': $x := 1}|]", "x", ""),
+            ("[$x, a ~> |b|{'c': $x := 1}|]", "", "x"),
+            // The value of a variable is evaluated before it is bound.
+            ("($x := $x + 1; $x)", "", "x"),
+            // A built-in of the name gives what the expression does not bind.
+            ("($count := $count(items); $count > 3)", "count", ""),
+            // The application's: variables, host functions, `$foo` in the error of `foo()`.
+            ("$tax(price) * $rate", "", "rate tax"),
+            ("foo()", "", "foo"),
+            ("$eval($e)", "", "e"),
+        ] {
+            let expr = Expression::compile(source).unwrap();
+            let reads = expr.reads();
+            let (own, rest): (Vec<_>, Vec<_>) = (reads.bindings().keys())
+                .map(String::as_str)
+                .partition(|name| reads.locals().contains(*name));
+            assert_eq!(
+                (&*own.join(" "), &*rest.join(" ")),
+                (locals, others),
+                "{source}"
+            );
+            assert_eq!(own.len(), reads.locals().len(), "{source}");
+            // The sites have those of the bindings they name.
+            let sites = expr.sites_with(&Bindings::new());
+            assert!(sites.locals.is_subset(reads.locals()), "{source}");
+            for path in (sites.fields.iter().flat_map(|site| &site.reads))
+                .chain(sites.wholes.iter().map(|site| &site.path))
+            {
+                let local = |name: &String| sites.locals.contains(name) == own.contains(&&**name);
+                assert!(path.binding.iter().all(local), "{source}");
+            }
+        }
+    }
+
     #[test]
     fn a_function_sees_variables_assigned_after_it() {
         // `$f` may run before `$y` is assigned, and then reads the binding `y`.
         assert_eq!(
             reads("($f := function() { $y.c }; $f(); $y := a; $f())"),
-            json!({"input": {"a": {"c": true}}, "bindings": {"y": {"c": true}}})
+            json!({"input": {"a": {"c": true}}, "bindings": {"y": {"c": true}}, "locals": ["y"]})
         );
     }
 
@@ -2664,7 +2823,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reads.binding("x"), Some(&Read::Whole));
-        assert!(!reads.every_binding());
+        assert!(!reads.every_binding() && reads.locals().is_empty());
+        // The locals are names of the bindings: an application may leave some of these out.
+        let json = json!({"bindings": {"o": {}, "x": true}, "locals": ["o"]});
+        let reads: Reads = serde_json::from_value(json.clone()).unwrap();
+        assert!(reads.locals().iter().eq(["o"]));
+        assert_eq!(serde_json::to_value(&reads).unwrap(), json);
+        let given = r#"{"locals": ["y", "o", "o"], "bindings": {"o": {}, "x": true}}"#;
+        assert_eq!(serde_json::from_str::<Reads>(given).unwrap(), reads);
+        assert!(serde_json::from_str::<Reads>(r#"{"locals": {"o": true}}"#).is_err());
         assert!(serde_json::from_str::<Reads>(r#"{"input": false}"#).is_err());
         assert!(serde_json::from_str::<Reads>(r#"{"inputs": true}"#).is_err());
         // An array was taken for the fields in their order (0.40 #62).
@@ -2711,6 +2878,15 @@ mod tests {
         );
         assert_eq!(a.union(&b), b.union(&a));
         assert_eq!(a.union(&a), a);
+
+        // A local is one of the union where it is to each that reads it.
+        let given = |bindings: JsonValue, locals: JsonValue| -> Reads {
+            serde_json::from_value(json!({"bindings": bindings, "locals": locals})).unwrap()
+        };
+        let a = given(json!({"o": {}, "p": {}, "x": {}}), json!(["o", "p"]));
+        let b = given(json!({"o": {}, "p": {}, "i": {}}), json!(["o", "i"]));
+        assert!(a.union(&b).locals().iter().eq(["i", "o"]));
+        assert_eq!(a.union(&b), b.union(&a));
 
         // A binding read in part by one is read whole where the other may read any binding.
         let c: Reads = serde_json::from_value(json!({"bindings": {"y": {}}})).unwrap();

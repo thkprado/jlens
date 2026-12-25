@@ -1573,8 +1573,24 @@ export const cases = [
     equal(union, { input: { a: { b: true }, c: {} }, bindings: { x: { y: true } } });
     equal(j.unionReads([{ input: { a: { b: true } }, bindings: {} }, { input: true }]).input, true);
     equal(j.unionReads([]), { bindings: {} }, "empty union");
+    // The names the expression binds wherever it reads them (0.40 #76), and those of a union.
+    const unknown = ({ bindings, locals = [] }) =>
+      Object.keys(bindings).filter((name) => name !== "rate" && !locals.includes(name));
+    const inside = new j.Expression("orders.items@$o{$o.id: $sum($o.price) * $rate}").reads();
+    const outside = new j.Expression("(orders.items@$o.sku; $o.id)").reads();
+    equal([Object.keys(inside.bindings), inside.locals], [["o", "rate"], ["o"]], "a label");
+    equal([unknown(inside), unknown(outside)], [[], ["o"]], "a label read out of its path");
+    equal(j.unionReads([inside, inside]).locals, ["o"], "local to both");
+    equal(unknown(j.unionReads([inside, outside])), ["o"], "local to one");
     // An array was taken for the members of a `Reads` in their order (0.40 #62).
-    for (const bad of [{}, [{ input: false }], [{ inputs: true }], [[true, { x: true }, true]], [[]]]) {
+    for (const bad of [
+      {},
+      [{ input: false }],
+      [{ inputs: true }],
+      [{ locals: "o" }],
+      [[true, { x: true }, true]],
+      [[]],
+    ]) {
       throws(() => j.unionReads(bad), (e) => ok(e instanceof TypeError, "a TypeError"));
     }
   }],

@@ -1056,6 +1056,38 @@ fn reads_are_json_and_their_union_prunes_a_document() {
     assert_eq!(code(&reply(jlens_reads(u64::MAX, 0))), "U2002");
 }
 
+/// A host that refuses an expression for the names it does not have tells a label, which the
+/// expression binds, from a variable that only a host gives (0.40 #76).
+#[test]
+fn reads_tell_the_names_the_expression_binds() {
+    let unknown = |reads: &Value| -> Vec<String> {
+        let locals = reads["locals"].as_array().cloned().unwrap_or_default();
+        let names = reads["bindings"].as_object().unwrap().keys();
+        (names.filter(|name| *name != "rate" && !locals.contains(&json!(name))))
+            .cloned()
+            .collect()
+    };
+    let by_order = json(reply(jlens_reads(
+        compile("orders.items@$o{$o.id: $sum($o.price) * $rate}"),
+        0,
+    )));
+    assert_eq!(by_order["locals"], json!(["o"]));
+    assert_eq!(unknown(&by_order), [""; 0]);
+    let outside = json(reply(jlens_reads(
+        compile("(orders.items@$o.sku; $o.id)"),
+        0,
+    )));
+    assert_eq!(unknown(&outside), ["o"]);
+    // A name is local to several expressions where it is to each that reads it.
+    let union = |all: &[&Value]| {
+        json(with_buffer(&json!(all).to_string(), |b| {
+            jlens_union_reads(b)
+        }))
+    };
+    assert_eq!(unknown(&union(&[&by_order, &by_order])), [""; 0]);
+    assert_eq!(unknown(&union(&[&by_order, &outside])), ["o"]);
+}
+
 #[test]
 fn builtins_are_a_json_array_of_names() {
     let expression = compile("($f := $max; $map(items, $string) ~> $f())");

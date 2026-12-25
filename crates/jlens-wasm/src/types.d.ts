@@ -259,10 +259,18 @@ export interface Reads {
   /** Absent when the expression does not read its input. */
   input?: Read;
   /**
-   * The bindings the expression reads, by name (without the `$`). The name of a label (`@$o`)
-   * may be among them, where the path that binds it may end before.
+   * The bindings the expression reads, by name (without the `$`), those it may bind itself among
+   * them (`locals`).
    */
   bindings: Record<string, Read>;
+  /**
+   * The names of `bindings` that the expression binds itself wherever it reads them, though maybe
+   * not every time: a label (`@$o`) of a path that may end before it, a variable assigned in a
+   * branch. Where it is not bound, such a name is the application's variable: nothing, for an
+   * application that has none. The other names are of the application alone. Absent when there is
+   * none.
+   */
+  locals?: string[];
   /** Set when the expression may read any binding whole, as `$eval` can: keep all bindings. */
   everyBinding?: true;
 }
@@ -702,7 +710,9 @@ export interface Uses {
   input?: Record<string, Use>;
   /**
    * What the expression uses of each variable it reads, by name (without the `$`). The host
-   * functions declared to the service are left out.
+   * functions declared to the service are left out, and so are the names that the expression
+   * binds itself wherever it reads them (`Reads.locals`), unless a variable is declared with that
+   * name.
    */
   bindings: Record<string, Record<string, Use>>;
   /**

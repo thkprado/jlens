@@ -810,6 +810,10 @@ fn reads() {
         "reads_expr",
         &["reads", "$sum(items[type = 'book'].(price * $rate))"]
     );
+    snapshot!(
+        "reads_locals",
+        &["reads", "orders.items@$o{$o.id: $sum($o.price) * $rate}"]
+    );
     let files = [
         "reads",
         "-f",
