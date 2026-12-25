@@ -2774,3 +2774,36 @@ definitions. Definitions say less than copies (ADR 0024): in a budget made small
 schemas have a warning that the whole load does not give, 0.80% before.
 
 **The module.** The `.wasm` goes from 788 to 791 KiB gzipped.
+
+## #78: a name read before the expression binds it
+
+The analysis of the reads gave up on a name that it found in no scope and that the expression binds somewhere;
+it now takes the name for the built-in's or the application's. #74's program, with the core before (`1f1d1fc4`)
+and after in turns, the shortest of the rounds, in two runs; microseconds on the M1:
+
+| | Before | After | | The second run |
+|---|---:|---:|---:|---:|
+| The suite's 1,978 expressions | 1,523.0 | 1,529.4 | +0.4% | +0.2% |
+| 178 of them with `@`, `#` or `%` | 211.6 | 211.9 | +0.1% | +0.1% |
+| 20,000 reads of 500 names that nothing binds | 11,481.5 | 11,431.6 | −0.4% | −0.2% |
+| 20,000 reads of 500 names assigned in branches | 13,318.3 | 13,314.9 | 0.0% | −0.1% |
+| 160 groups, one inside another, that read each other's labels | 1,757.5 | 1,758.3 | 0.0% | +0.4% |
+| 80 functions in groups | 1,218.6 | 1,220.9 | +0.2% | +0.6% |
+| 6 rules that read a name before they bind it | 9.6 | 9.0 | −6.1% | −5.6% |
+| 20,000 calls of `$count`, bound after them | 11,367.9 | 10,121.9 | −11.0% | −10.8% |
+| 20,000 reads of a variable, bound after them | 1,948.1 | 3,268.2 | +67.8% | +72.2% |
+| 20,000 calls of `$count` under 240 functions, bound after them | 28,445.8 | 45,804.7 | +61.0% | +60.8% |
+| the same under 240 groups | 59,285.7 | 58,033.9 | −2.1% | −2.0% |
+
+**What takes more.** A read of such a variable notes the application's, as a read of any other of its variables
+does, where giving up noted nothing: 0.16 µs a read, not 0.10. And a call of a variable named after a built-in is
+looked up twice where the variable may hide the built-in, once to know that it may and once for its value: under
+240 functions, 2.3 µs a call, not 1.4 (20,000 lookups, then 40,000, of 242 scopes each). In a rule it is one more
+look at two or three scopes.
+
+**The same answers.** The program evaluates random expressions whole and cut by their reads. Of 1.02 million that
+compile, 557,000 of them with variables named after built-ins, none differs, before or after; 331,000 read the whole
+input before, and 163,000 do now. In one run of 393,000, the analysis had not given up before on 265,504, and its
+answer is the same in each. The suite's expressions are all read as they were.
+
+The program, on the M1: `~/workspaces/logs/040-78`.

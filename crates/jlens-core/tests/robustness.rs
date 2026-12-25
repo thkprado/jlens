@@ -32,8 +32,50 @@ const TOKENS: &[&str] = &[
 ];
 
 /// Syntactically valid expressions, built from a small grammar, so that the evaluator is
-/// exercised with every kind of node and with values of unexpected types.
+/// exercised with every kind of node and with values of unexpected types. A quarter of them name
+/// their variables after built-in functions, which such a name is until the expression binds it
+/// (0.40 #78): `$x` too in half of those, which then have no variable of the application's.
 fn valid() -> impl Strategy<Value = String> {
+    let names = prop::collection::vec(prop::sample::select(BUILTINS), VARIABLES.len());
+    let named = prop::option::weighted(0.25, (names, any::<bool>()));
+    (grammar(), named).prop_map(|(source, named)| match named {
+        Some((names, x)) => named_after_builtins(&source, &names, x),
+        None => source,
+    })
+}
+
+/// The variables that [`grammar`] writes, `x` first, which is the one of [`bindings`].
+const VARIABLES: &[&str] = &["x", "y", "f", "k", "e", "i", "o", "v", "w", "j"];
+
+/// Built-in functions that [`grammar`] calls, those whose arguments the analysis of the reads
+/// follows among them.
+const BUILTINS: &[&str] = &[
+    "count", "exists", "string", "map", "reduce", "append", "lookup", "single", "sort", "merge",
+    "sum", "type",
+];
+
+/// An expression of [`grammar`] with each of its [`VARIABLES`] named as `names` says, `$x` only
+/// when `x` is set.
+fn named_after_builtins(source: &str, names: &[&str], x: bool) -> String {
+    let mut out = String::with_capacity(source.len() * 2);
+    let mut rest = source;
+    while let Some(at) = rest.find('$') {
+        let (before, name) = rest.split_at(at + 1);
+        let end = name
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(name.len());
+        let (name, after) = name.split_at(end);
+        let new = (VARIABLES.iter().zip(names).skip(usize::from(!x)))
+            .find_map(|(old, new)| (*old == name).then_some(*new));
+        out.push_str(before);
+        out.push_str(new.unwrap_or(name));
+        rest = after;
+    }
+    out + rest
+}
+
+/// The expressions of [`valid`], before the names of built-ins.
+fn grammar() -> impl Strategy<Value = String> {
     let leaf = prop::sample::select(
         &[
             "a",
@@ -291,6 +333,17 @@ fn valid() -> impl Strategy<Value = String> {
                         "($reduce({l}, function($v, $w){{ $assert($exists($w.{f})) }}, {i}); 1)"
                     )
                 }),
+            // A function under the name of the built-in that gives a group no key for no item,
+            // and a built-in taken as a value, then called with its context, under a name that
+            // the expression binds after that (0.40 #78).
+            (start(), label(), field(), field()).prop_map(|(s, b, k, f)| {
+                format!("($string := function($v){{ 'k' }}; {s}.a{b}$x{{$string({k}): $x.{f}}})")
+            }),
+            (
+                prop::sample::select(&["string", "keys", "spread", "uppercase"][..]),
+                inner.clone()
+            )
+                .prop_map(|(n, v)| format!("($f := ${n}; ${n} := 1; {v}.$f())")),
             // `@` and `#` after a step that gives tuples, under `%` (0.40 #25).
             inner.clone().prop_map(|s| format!("(items.a)@$v.%.{s}")),
             inner.clone().prop_map(|s| format!("(o.p)#$x.%.[$x, {s}]")),

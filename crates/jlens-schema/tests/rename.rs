@@ -456,6 +456,33 @@ fn a_label_is_a_variable_of_the_application_if_declared() {
     }
 }
 
+/// A name read before the expression binds it, a built-in's or a variable's of the application,
+/// does not make the rename lose track of the fields (0.40 #78).
+#[test]
+fn a_name_read_before_it_is_bound_is_followed() {
+    let table = [("items[].qty", "items[].quantity")];
+    for (text, expected) in [
+        (
+            "($count := $count(items); $count > 3 ? items.qty : 0)",
+            "($count := $count(items); $count > 3 ? items.quantity : 0)",
+        ),
+        (
+            "($sum := $sum(items.qty); $sum / $count(items))",
+            "($sum := $sum(items.quantity); $sum / $count(items))",
+        ),
+        (
+            "($f := function($rate) { $rate * 2 }; items.($f(qty) * $rate.eu))",
+            "($f := function($rate) { $rate * 2 }; items.($f(quantity) * $rate.eu))",
+        ),
+        (
+            "($limit := $limit * 2; items[qty > $limit].name)",
+            "($limit := $limit * 2; items[quantity > $limit].name)",
+        ),
+    ] {
+        assert_eq!(renamed(text, &table), expected);
+    }
+}
+
 #[test]
 fn a_step_over_an_object_the_expression_builds_is_listed() {
     let table = [("a.name", "a.title")];

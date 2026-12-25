@@ -576,8 +576,8 @@ struct Analysis<'n> {
     bindings: BTreeMap<String, Read>,
     /// The bindings the expression names, read whole if the analysis gives up.
     named: BTreeSet<String>,
-    /// Those of `locals` read where nothing the expression binds has them, nor a built-in: only
-    /// the application can give them.
+    /// Those of `locals`, but for the names of built-ins, read where nothing the expression binds
+    /// has them: only the application can give them.
     unknown: Vec<&'n str>,
     /// The variables some part of the expression binds.
     locals: BTreeSet<&'n str>,
@@ -1225,16 +1225,13 @@ impl<'n> Analysis<'n> {
         (out, found, false)
     }
 
-    /// The built-in a call names, unless a variable of the expression hides it, or may: one
-    /// the expression binds where the analysis does not see it from here (0.40 #25).
-    fn builtin(&self, procedure: &Node) -> Option<&'static Native> {
+    /// The built-in a call names, unless a variable of the expression hides it here, or may.
+    fn builtin(&self, procedure: &Node, scope: usize) -> Option<&'static Native> {
         match &procedure.kind {
-            // A variable of the expression, found or not: [`Analysis::variable`] gives up on one
-            // it does not find.
-            NodeKind::Variable { name, .. }
-                if is_plain(procedure) && !self.locals.contains(name.as_str()) =>
-            {
-                functions::native(name)
+            NodeKind::Variable { name, .. } if is_plain(procedure) => {
+                let native = functions::native(name)?;
+                let hidden = self.locals.contains(name.as_str()) && self.lookup(name, scope).1;
+                (!hidden).then_some(native)
             }
             _ => None,
         }
@@ -1467,8 +1464,8 @@ impl<'n> Analysis<'n> {
                 for arg in args {
                     self.used(arg, context, scope);
                 }
-                self.step_variable(procedure, context, scope);
                 self.used(procedure, context, scope);
+                self.step_variable(procedure, context, scope);
                 Vec::new()
             }
             NodeKind::Variable { name, .. } => self.variable(name, context, scope),
@@ -1706,7 +1703,7 @@ impl<'n> Analysis<'n> {
         let binds = pairs.iter().any(|(_, value)| self.binds(value));
         self.repeated(binds, |this| {
             for (key, value) in pairs {
-                let around = around.filter(|_| !this.reads_the_item(key));
+                let around = around.filter(|_| !this.reads_the_item(key, scope));
                 this.in_either(scope, around, |this| this.used(value, context, scope));
             }
         });
@@ -1715,10 +1712,12 @@ impl<'n> Analysis<'n> {
     /// Whether a key of a group-by gives nothing for no item, so that its value is not evaluated
     /// then: the item itself or a field of it, or `$string` of one, which a number takes to be a
     /// key. It keeps `$o` in `orders@$o.items{sku: $o.id}` from reading a binding `o` as well.
-    fn reads_the_item(&self, key: &Node) -> bool {
+    fn reads_the_item(&self, key: &Node, scope: usize) -> bool {
         let key = match &key.kind {
             NodeKind::Function { procedure, args } if is_plain(key) => match args.as_slice() {
-                [arg] if self.builtin(procedure).is_some_and(|f| f.name == "string") => arg,
+                [arg] if (self.builtin(procedure, scope)).is_some_and(|f| f.name == "string") => {
+                    arg
+                }
                 _ => return false,
             },
             _ => key,
@@ -1738,6 +1737,11 @@ impl<'n> Analysis<'n> {
         }
     }
 
+    /// The value of a variable: every value the expression may have bound to the name here and,
+    /// unless it surely has bound one, what the name is otherwise: the input for `$$`, a built-in
+    /// or a variable of the application's. The analysis runs in the order of the evaluation, so a
+    /// name it does not find is not bound yet, though the expression may bind it elsewhere:
+    /// `$x := $x + 1`, `$count := $count(items)`. It gave up on such a name until 0.40 #78.
     fn variable(&mut self, name: &'n str, context: &[Place], scope: usize) -> Places {
         if name.is_empty() {
             return context.to_vec();
@@ -1746,15 +1750,6 @@ impl<'n> Analysis<'n> {
         if !bound {
             let unbound = if name == "$" {
                 Some(Root::Input)
-            } else if !found && self.locals.contains(name) {
-                // A variable bound somewhere the analysis does not see from here; it may still
-                // be a binding's, as the right side of `$x := $x` is, or a built-in.
-                self.everything = true;
-                self.named.insert(name.to_owned());
-                if functions::native(name).is_none() {
-                    self.unknown.push(name);
-                }
-                None
             } else if let Some(native) = functions::native(name) {
                 // A built-in taken as a value may be called with its context.
                 if has_context_param(native) {
@@ -1762,6 +1757,9 @@ impl<'n> Analysis<'n> {
                 }
                 None
             } else {
+                if !found && self.locals.contains(name) {
+                    self.unknown.push(name);
+                }
                 self.named.insert(name.to_owned());
                 Some(Root::Binding(name.to_owned()))
             };
@@ -1829,7 +1827,7 @@ impl<'n> Analysis<'n> {
         }
         // `x ~> $f` applies `$f` without a context, or composes it after a function `x`, and
         // the composition, called through a variable, gives `$f` the context of the call.
-        if let Some(native) = self.builtin(rhs) {
+        if let Some(native) = self.builtin(rhs, scope) {
             if has_context_param(native) && may_give_function(lhs) {
                 self.context_functions = true;
             }
@@ -1850,11 +1848,11 @@ impl<'n> Analysis<'n> {
         scope: usize,
         tail: bool,
     ) -> Places {
-        if let Some(native) = self.builtin(procedure) {
+        if let Some(native) = self.builtin(procedure, scope) {
             return self.native(native, args, context, scope, tail);
         }
-        self.step_variable(procedure, context, scope);
         let function = self.eval(procedure, context, scope);
+        self.step_variable(procedure, context, scope);
         self.mark_all(&function);
         // A host function can read the context of its call, unless it is marked.
         let mut reads_context = false;
@@ -1886,7 +1884,7 @@ impl<'n> Analysis<'n> {
     }
 
     /// `name()` for `$name()` fails with `T1005` when a variable `name` is true, and `name(?)`
-    /// with `T1007`: the variable is read.
+    /// with `T1007`: the variable is read, once `name` has been evaluated.
     fn step_variable(&mut self, procedure: &'n Node, context: &[Place], scope: usize) {
         if let NodeKind::Path { steps, .. } = &procedure.kind
             && let Some(NodeKind::Name { name }) = steps.first().map(|s| &s.kind)
@@ -2661,8 +2659,10 @@ mod tests {
             ("[$x, a ~> |b|{'c': $x := 1}|]", "", "x"),
             // The value of a variable is evaluated before it is bound.
             ("($x := $x + 1; $x)", "", "x"),
-            // A built-in of the name gives what the expression does not bind.
-            ("($count := $count(items); $count > 3)", "count", ""),
+            // A name of a built-in, which gives what the expression has not bound.
+            ("($count := $count(items); $count > 3)", "", ""),
+            // The name that the error of a call looks up, once what it calls is evaluated.
+            ("foo[$exists($foo := 1)]()", "foo", ""),
             // The application's: variables, host functions, `$foo` in the error of `foo()`.
             ("$tax(price) * $rate", "", "rate tax"),
             ("foo()", "", "foo"),
@@ -2688,6 +2688,109 @@ mod tests {
                 let local = |name: &String| sites.locals.contains(name) == own.contains(&&**name);
                 assert!(path.binding.iter().all(local), "{source}");
             }
+        }
+    }
+
+    /// A name read where the expression has not bound it is what it was: the built-in, which reads
+    /// what it reads in any other expression, or the application's variable. The analysis gave up
+    /// on both (0.40 #78).
+    #[test]
+    fn a_name_read_before_it_is_bound_is_what_it_was() {
+        let none = json!({});
+        let cases = [
+            // A variable named after the built-in that gives its value.
+            (
+                "($count := $count(items); $count > 3)",
+                json!({"items": {}}),
+                &none,
+            ),
+            (
+                "($max := $max(items.p); items[p = $max].name)",
+                json!({"items": {"p": true, "name": true}}),
+                &none,
+            ),
+            (
+                "items.{'n': ($sum := $sum(lines.p); $sum)}",
+                json!({"items": {"lines": {"p": true}}}),
+                &none,
+            ),
+            (
+                "($map := $map(items, function($v) { $v.p }); $map)",
+                json!({"items": {"p": true}}),
+                &none,
+            ),
+            (
+                "($lookup := $lookup(a, 'b'); $lookup.c)",
+                json!({"a": {"b": {"c": true}}}),
+                &none,
+            ),
+            ("[a ~> $count, $count := 1]", json!({"a": {}}), &none),
+            // A function's parameter, and a variable of another block, of a tuple.
+            (
+                "($f := function($string) { $string & '!' }; $f($string(a.b)))",
+                json!({"a": {"b": true}}),
+                &none,
+            ),
+            (
+                "(($count := 5); $count(items))",
+                json!({"items": {}}),
+                &none,
+            ),
+            (
+                "(items@$i.[$count := 1]; $count(items))",
+                json!({"items": {}}),
+                &none,
+            ),
+            // The key of a group that gives nothing for no item: `$string` is the built-in here,
+            // and not in the next.
+            (
+                "[orders.items@$o{$string(sku): $o.id}, $string := 1]",
+                json!({"orders": {"items": {"id": true}, "sku": true}}),
+                &none,
+            ),
+            (
+                "($string := 1; orders.items@$o{$string(sku): $o.id})",
+                json!({"orders": {"items": {"id": true}, "sku": true}}),
+                &json!({"o": {"id": true}}),
+            ),
+            // The function that a call names may be the built-in or the variable: one that the
+            // expression defines takes its arguments whole.
+            (
+                "[1, 2].[$count($$.a), $exists($count := function($v) { $v.p })]",
+                json!({"a": true}),
+                &none,
+            ),
+            (
+                "($f := function() { $count(a) }; $f(); $count := function($v) { $v.p }; $f())",
+                json!({"a": true}),
+                &none,
+            ),
+            // The application's variables.
+            ("($x := $x + 1; $x)", json!(null), &json!({"x": true})),
+            (
+                "($x := $x.a; $x.b)",
+                json!(null),
+                &json!({"x": {"a": {"b": true}}}),
+            ),
+            (
+                "($f := function($rate) { $rate * 2 }; $f(price) * $rate.eu)",
+                json!({"price": true}),
+                &json!({"rate": {"eu": true}}),
+            ),
+            (
+                "(orders@$o.items; $o.id)",
+                json!({"orders": {}, "items": {}}),
+                &json!({"o": {"id": true}}),
+            ),
+        ];
+        for (source, input, bindings) in cases {
+            let json = reads(source);
+            assert_eq!(json["input"], input, "{source}");
+            assert_eq!(&json["bindings"], bindings, "{source}");
+            let sites = Expression::compile(source)
+                .unwrap()
+                .sites_with(&Bindings::new());
+            assert!(sites.complete, "{source}");
         }
     }
 

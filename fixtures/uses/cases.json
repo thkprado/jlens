@@ -1230,6 +1230,26 @@
           }
         }
       }
+    },
+    {
+      "expression": "($count := $count(items); $count > 3)",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "items": {
+            "types": [
+              "array"
+            ],
+            "required": true
+          }
+        },
+        "bindings": {}
+      },
+      "changes": {}
     }
   ],
   "references": {

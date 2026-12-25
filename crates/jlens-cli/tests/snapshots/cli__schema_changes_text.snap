@@ -86,3 +86,6 @@ $limits
 input
   changed  active: types boolean -> string
   changed  status: enum added "held"
+
+($count := $count(items); $count > 3)
+no change

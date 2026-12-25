@@ -662,6 +662,133 @@ fn reads_follow_a_path_that_ends_before_its_labels() {
     check_whole_and_cut(&cases);
 }
 
+/// A name read where the expression has not bound it is the built-in or the application's
+/// variable, and what the expression binds wherever it may have (0.40 #78). Each gives
+/// jsonata-js 2.3.3's result on its input and bindings whole, and cut by its reads.
+#[test]
+fn reads_follow_a_name_read_before_it_is_bound() {
+    let items = r#"{"items": [{"p": 1, "q": 5}, {"p": 2, "q": 6}], "other": 1}"#;
+    let a = r#"{"a": {"p": 7, "q": 8}, "other": 1}"#;
+    let none = r#"{"orders": []}"#;
+    let o = r#"{"o": {"id": 1}}"#;
+    let cases = [
+        // A variable named after the built-in that gives its value, and one of another scope.
+        ("($count := $count(items); $count > 1)", items, "{}", "true"),
+        (
+            "($max := $max(items.p); items[p = $max].q)",
+            items,
+            "{}",
+            "6",
+        ),
+        (
+            r#"items.($string := $string(p); $string & "!")"#,
+            items,
+            "{}",
+            r#"["1!", "2!"]"#,
+        ),
+        (
+            "($reduce := $reduce([a, a], function($s, $v) { $s + $v.q }, 0); $reduce)",
+            a,
+            "{}",
+            "16",
+        ),
+        (
+            r#"($append := $append(a, {"p": 1}); $append.p)"#,
+            a,
+            "{}",
+            "[7, 1]",
+        ),
+        (
+            r#"($sort := $sort([a, {"p": 1, "q": 2}], function($l, $r) { $l.p > $r.p }); $sort.q)"#,
+            a,
+            "{}",
+            "[2, 8]",
+        ),
+        (
+            "($f := function($count) { $count * 2 }; $f($count(items)))",
+            items,
+            "{}",
+            "4",
+        ),
+        (
+            "($f := function($string) { $string.q }; $f(a) & $string(a.p))",
+            a,
+            "{}",
+            r#""87""#,
+        ),
+        ("(($count := 5); $count(items))", items, "{}", "2"),
+        ("(items@$i.[$count := 1]; $count(items))", items, "{}", "2"),
+        // The built-in for the first item, and the variable for the next.
+        (
+            "[1, 2].$append($$.a ~> $count, $exists($count := function($v) { $v.q }))",
+            a,
+            "{}",
+            "[1, true, 8, true]",
+        ),
+        (
+            "[1, 2].$append($map($$.a, function($v) { $v.p }), $exists($map := function($v) { $v.q }))",
+            a,
+            "{}",
+            "[7, true, 8, true]",
+        ),
+        (
+            r#"[1, 2].$append($lookup($$.a, "p"), $exists($lookup := function($v, $k) { $v.q }))"#,
+            a,
+            "{}",
+            "[7, true, 8, true]",
+        ),
+        (
+            r#"[1, 2].$append($$.orders.items@$o{$string(sku): $o.id}, $exists($string := function($v) { "k" }))"#,
+            none,
+            o,
+            r#"[{}, true, {"k": 1}, true]"#,
+        ),
+        // In a function called before the name is bound, and after.
+        (
+            "($f := function() { $count(a) }; $r := $f(); $count := function($v) { $v.p }; [$r, $f()])",
+            a,
+            "{}",
+            "[1, 7]",
+        ),
+        (
+            r#"($f := function() { $lookup(a, "p") }; $r := $f(); $lookup := function($v) { $v.q }; [$r, $f()])"#,
+            a,
+            "{}",
+            "[7, 8]",
+        ),
+        // A variable of the name of the built-in that a key calls gives a key for no item.
+        (
+            r#"($string := function($v) { "k" }; orders.items@$o{$string(sku): $o.id})"#,
+            none,
+            o,
+            r#"{"k": 1}"#,
+        ),
+        (
+            r#"($f := function() { orders.items@$o{$string(sku): $o.id} }; $string := function($v) { "k" }; $f())"#,
+            none,
+            o,
+            r#"{"k": 1}"#,
+        ),
+        // A built-in taken as a value is called with its context.
+        (
+            "($f := $string; $string := 1; a.$f())",
+            r#"{"a": {"p": 7}}"#,
+            "{}",
+            r#""{\"p\":7}""#,
+        ),
+        // The application's variable, and a parameter of its name.
+        ("($x := $x + 1; $x)", items, r#"{"x": 2}"#, "3"),
+        ("($x := $x.p; $x)", items, r#"{"x": {"p": 3, "q": 4}}"#, "3"),
+        (
+            "($f := function($rate) { $rate * 2 }; $f(items[0].p) + $rate)",
+            items,
+            r#"{"rate": 5}"#,
+            "7",
+        ),
+    ];
+    check_whole_and_cut(&cases);
+}
+
 /// Whether the initial value of `$reduce` is there tells which items its function is called
 /// for, though the function does not use its accumulator (0.40 #74): cut by its reads, each
 /// expression fails where jsonata-js 2.3.3 does, and only there.
@@ -708,6 +835,45 @@ fn a_partial_application_of_no_function_names_its_binding_when_cut() {
         .evaluate_with(None, &bindings(&values, Some(&reads)), &Options::default())
         .unwrap_err();
     assert_eq!(err.code(), "T1007");
+}
+
+/// The error of a call looks up the name of the step it calls once the step is evaluated, which
+/// may bind it (0.40 #78): each gives jsonata-js 2.3.3's code whole and cut by its reads.
+#[test]
+fn an_error_looks_up_a_name_that_the_step_it_calls_may_bind() {
+    let flag = r#"{"foo": 1, "flag": {"a": 1}}"#;
+    let zero = r#"{"foo": 1, "flag": 0}"#;
+    for (source, input, values, code) in [
+        ("foo[$count([$foo := $$.flag]) > 5]()", flag, "{}", "T1005"),
+        ("foo[$count([$foo := $$.flag]) > 5]()", zero, "{}", "T1006"),
+        // The expression's own hides the application's.
+        (
+            "foo[$count([$foo := $$.flag]) > 5]()",
+            zero,
+            r#"{"foo": 1}"#,
+            "T1006",
+        ),
+        ("foo[$count([$foo := $$.flag]) > 5](?)", flag, "{}", "T1007"),
+        ("foo[$count([$foo := $$.flag]) > 5](?)", zero, "{}", "T1008"),
+        // A predicate runs once for no item.
+        (
+            "nope[$count([$nope := $$.flag]) > 5]()",
+            flag,
+            "{}",
+            "T1005",
+        ),
+    ] {
+        let expr = Expression::compile(source).unwrap();
+        let input: Value = serde_json::from_str(input).unwrap();
+        let values: Map<String, Value> = serde_json::from_str(values).unwrap();
+        let options = Options::default();
+        let whole = expr.evaluate_with(Some(&input), &bindings(&values, None), &options);
+        assert_eq!(whole.unwrap_err().code(), code, "{source}");
+        let reads = expr.reads();
+        let cut = Document::parse_cut(&input.to_string(), reads.input().unwrap()).unwrap();
+        let cut = expr.evaluate_document(&cut, &bindings(&values, Some(&reads)), &options);
+        assert_eq!(cut.unwrap_err().code(), code, "{source} cut");
+    }
 }
 
 /// A lambda passed as it is takes the input it was made in, which a call in tail position of

@@ -161,8 +161,7 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   predicate, `^()` or a group (`[1, 2].[$x.c, $count($x := $$.a)]`), which the next item reads;
   a group's keys, all evaluated before its values; a partial application's arguments, evaluated
   before its function; and `@` or `#` on a step that gives tuples to a `%` after it
-  (`(a.b)@$v.c.%`), which binds no variable. A variable named after a built-in, read where the
-  analysis has not seen it bound, now reads everything, as other variables do there.
+  (`(a.b)@$v.c.%`), which binds no variable.
 - `reads` left out more of them around a path that binds `@`, `#` or `%` (0.40 #51), with the
   same wrong results: what a step before the first that binds one assigns, which the expression
   sees after the path (`($x := a; items.[$x := $$.b].$#$i; $x.c)`); the outer `$i`, or the
@@ -182,6 +181,12 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   `LanguageService::rename` counts one, only if the service declares a variable of that name (0.40
   #76). For `(a ? $x := b : $x := c; $x.name)`, `uses` listed `x`, `unknown`, and `rename` left
   `name` as it was, unsure of it.
+- `reads` read the whole input, and every variable named, where an expression reads a variable of
+  the application's and also binds its name (0.40 #78): `$x := $x + 1`, or a function's parameter
+  named as a variable read outside it (`($f := function($rate) { $rate * 2 }; $f(price) *
+  $rate.eu)`). No result was wrong, but `evaluateJson` parsed the whole text, a document cut by
+  what several rules read kept everything, and `LanguageService::rename` said that it had lost
+  track of the expression. They now read their fields alone.
 - `reads`, which compiling runs in the C API and in Java, took time that grew with the square of
   how deep functions nest (0.40 #74): 20,000 reads of a variable under 240 functions, 100 KB of
   text, took 1.4 seconds on an Apple M1, and take 19 ms.

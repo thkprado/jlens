@@ -443,10 +443,9 @@ a wrong result with no error (roadmap 0.40 #25):
   A later amendment says where a path binds them (0.40 #51).
 
 A variable of the expression named after a built-in, met where the analysis has not seen it
-bound, was taken for the built-in. It now makes the analysis give up, as any variable bound
-where the analysis does not see it does (decision 3): a lambda's parameter named `$string`
-makes a call of `$string` elsewhere read everything. A binding named after a built-in still
-reads as the built-in (decision 5).
+bound, was taken for the built-in, which in the wrong order it may not be. The analysis gave up on
+one after this change, as on any variable it had not seen bound, until a later amendment (0.40
+#78). A binding named after a built-in still reads as the built-in (decision 5).
 
 A property test checks the whole: each expression generated, its generator writing these
 forms, gives the same result on the input parsed cut by its reads and its bindings cut, as on
@@ -505,10 +504,10 @@ what they read outside and what they assign there. They are now analysed for bot
 - **A label on what never gives tuples** (`$@$x[...]`) binds nothing: its predicates run in the
   frame around it, and are analysed there.
 
-Analysing these parts twice, once in each scope, finds the same omissions, but a label is then a
-variable the analysis does not see, which makes it give up: a group as common as
-`Account.Order@$o.Product{Name: $o.OrderID}` would read the whole input. The time doubles with each
-group inside another, too: 18 of them took 172 ms, where one analysis takes 0.13.
+Analysing these parts twice, once in each scope, finds the same omissions, but a label was then a
+variable the analysis had not seen bound, on which it gave up (until 0.40 #78): a group as common
+as `Account.Order@$o.Product{Name: $o.OrderID}` would have read the whole input. The time doubles
+with each group inside another, too: 18 of them took 172 ms, where one analysis takes 0.13.
 
 `reads` may so list the name of a label among the bindings. An application that reads its variables
 by those names ignores one it does not have. One that refuses an expression for the names it does
@@ -530,9 +529,8 @@ analysis before within 1,000 cases.
 An application that lets its users write expressions refuses one that names a variable it does not
 have, by the bindings of the expression's reads (roadmap 0.40 #20). Among them there may be names
 that the expression binds itself, where a read may come before the name is bound: a variable
-assigned in a branch, or after a function that reads it; one named after a built-in, since #25
-(`($count := $count(items); $count > 3)`); and, since #74, a label of a path that may end before
-it. The last is how a group-by over a join is written: that check refused
+assigned in a branch, or after a function that reads it; and, since #74, a label of a path that
+may end before it. The last is how a group-by over a join is written: that check refused
 `orders.items@$o{$o.id: $sum($o.price)}`, in which nothing is wrong.
 
 `bindings` must keep those names, as an application may cut its variables by it, and one of theirs
@@ -541,8 +539,8 @@ is read where the expression has not bound its own. So `Reads` also says which t
 - **`locals`** lists the names of `bindings` that the expression binds itself wherever it reads
   them: each read finds a label or an assignment of the expression's that may have bound the name.
   One read that finds none, as in `(orders.items@$o.sku; $o.id)`, makes the name the application's
-  alone, whatever the other reads find; but where the name is a built-in's too, that read finds
-  the built-in, and the name stays local.
+  alone, whatever the other reads find. A name of a built-in is in neither list: a read that finds
+  none finds the built-in.
 - **The JSON form** has it after `bindings`, left out when empty: that of most expressions is the
   text it was, and a `Reads` written before is read as one with no locals. A name that is not
   among the bindings is dropped, as an application may have left out the bindings it does not have.
@@ -565,3 +563,44 @@ A name accepted so and not bound gives nothing, as any variable the application 
 **A local is no guard.** With no orders, `orders.items@$secret{"k": $secret}` reads the
 application's `$secret`. One that gives a variable its users may not name looks for it in
 `bindings` alone, as the guides say.
+
+## Amendment: a name read before the expression binds it (0.40 #78)
+
+The analysis gave up, the whole input and every variable named, where it read a name that the
+expression binds somewhere and that no scope had: a net from the time it did not follow the order
+of the evaluation, when a name it did not find could be one it had not seen bound. It caught what
+is right to write:
+
+- a result named after the built-in that gives it, once #25 had put the names of built-ins in the
+  net: `($count := $count(items); $count > 3)`, which 0.39.0 reads as `items`;
+- a new value given to a variable of the application's, `$x := $x + 1`;
+- a function's parameter with the name of a variable of the application's that is read outside the
+  function: `($f := function($rate) { $rate * 2 }; $f(price) * $rate.eu)`.
+
+No result was wrong, but the text was parsed whole, a document cut by what many rules read kept
+everything for one of them, and `rename` said that it had lost track of the expression.
+
+**The net is gone.** Since #25, #51 and #74 the analysis binds each name where the evaluation does,
+and says that one is maybe bound wherever the order is not known: in a function, one assigned
+after its definition; in a body run for each item, one that an item before may have assigned; past
+the end of a path, its labels. A name that it does not find is thus not bound, and is what it is
+without the expression: the built-in, or the application's variable. What the analysis cannot
+follow still makes it give up where it is met, whatever the names: a transform that assigns, tuples
+that no path takes, a `%` that finds none, and `$eval`.
+
+- **A call of a built-in's name** is the built-in's unless a variable that the scopes have may hide
+  it there, and not wherever the expression binds that name: `$count(items)` above needs `items`
+  and none of its fields. Where one may, the call reads what either would.
+- **The name in an error** (`foo()` for `$foo()`) is looked up after the step it calls is
+  evaluated, as the evaluation does: the step's predicate may bind it.
+
+A variable of the application's used whole still makes a call of a function that the expression
+defines read its context whole, as it may be a host function that the call reaches (decision 5):
+with `$rate` for `$rate.eu`, the last expression above reads the whole input (roadmap 0.40 #80).
+
+The property's generator names the variables of a quarter of its expressions after built-ins, and
+writes two forms that nothing tested: a function under the name of the `$string` that a group's
+key calls, and a built-in taken as a value, then called with its context. Of nine defects put in
+the analysis, each of a kind that the net hid or this change could make, the unit tests or the
+property find every one. In 265,000 random expressions on which the analysis did not give up
+before, its answer is the same in each.
