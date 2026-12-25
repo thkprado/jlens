@@ -16,8 +16,11 @@
 //! between two calls, and they are locked only to add or remove an entry, or to find one the
 //! first time: each thread finds again the expression, document, options, bindings and scratch
 //! buffer its evaluations use without the lock, in a cache of its own ([`handles`]), which
-//! holds every live one the thread found, however many (0.40 #45), and the buffers of an
-//! evaluation's input as well (0.40 #48).
+//! has every live one the thread found, however many (0.40 #45), and the buffers of an
+//! evaluation's input as well (0.40 #48). The cache points to them and holds none: what is freed
+//! goes at once, or when the evaluations that run with it return, whichever threads used it and
+//! are idle since (0.40 #73). Only a thread's conversion of a document waits for that thread's
+//! next call ([`documents`]).
 //!
 //! # Replies
 //!

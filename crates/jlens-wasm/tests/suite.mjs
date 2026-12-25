@@ -2069,6 +2069,82 @@ export const cases = [
     }
   }],
 
+  ["a call keeps no slot of the module's table for what it leaves out (0.40 #73)", async (j) => {
+    // An exception that JavaScript throws into the module keeps a slot for good, and the options
+    // or the sources that a call does not give were asked for their members, which throws.
+    const { __wbindgen_externrefs: table } = await (j.init ?? j.default)();
+    const used = () => {
+      let slots = 0;
+      for (let i = 0; i < table.length; i++) if (table.get(i) !== null) slots++;
+      return slots;
+    };
+    const holds = new j.Expression("$f()");
+    const free = used();
+    holds.registerFunction("f", () => 1);
+    equal(used() - free, 1, "slots of a function the module holds");
+    holds.free();
+    equal(used() - free, 0, "slots once it is freed");
+
+    const schema = { type: "object", properties: { a: { type: "string" } } };
+    const service = new j.LanguageService({ schema });
+    const document = new j.Document({ a: "x" });
+    const expr = new j.Expression("a");
+    const call = new j.Expression("$f(a)");
+    const reads = expr.reads();
+    const f = (x) => x;
+    const calls = {
+      "evaluate()": () => expr.evaluate(),
+      "evaluate(input)": () => expr.evaluate({ a: "x" }),
+      "evaluate(input, null, null)": () => expr.evaluate({ a: "x" }, null, null),
+      "evaluate(input, bindings, options)": () => call.evaluate({ a: "x" }, { f }, { maxDepth: 100 }),
+      "evaluateDocument": () => call.evaluateDocument(document, { f }),
+      "evaluateJson": () => expr.evaluateJson('{"a": "x"}'),
+      "evaluateWithAudit()": () => expr.evaluateWithAudit(),
+      "evaluateWithAudit": () => call.evaluateWithAudit({ a: "x" }, { f }, { level: "full", limits: null }),
+      "reads(bindings)": () => call.reads({ f }),
+      "Document": () => new j.Document({ a: 1 }).free(),
+      "fromJson(text)": () => j.Document.fromJson("{}").free(),
+      "fromJson(text, read)": () => j.Document.fromJson("{}", { a: true }).free(),
+      "inferSchema(samples)": () => j.inferSchema([{ a: 1 }]),
+      "missingOverridePaths(samples)": () => j.missingOverridePaths([{ a: 1 }]),
+      "schemaReport(schema)": () => j.schemaReport(schema),
+      "usesChanges": () => j.usesChanges(service.uses(reads), service.uses(reads)),
+      "valueLiteral(value)": () => j.valueLiteral("a"),
+      "diagnostics": () => service.diagnostics("b"),
+      "complete": () => service.complete("a", 1),
+      "hover": () => service.hover("a", 0),
+      "resultType": () => service.resultType("a"),
+      "rename": () => service.rename("a", { a: "b" }),
+      "new LanguageService()": () => new j.LanguageService().free(),
+    };
+    const members = ["schema", "variables", "functions", "sources", "resultType", "contextPath"];
+    // Nothing, an object with nothing in it, and what is no object, which some of them refuse.
+    for (const given of [undefined, null, {}, [], 5, "a", true, Symbol("s"), f]) {
+      const name = typeof given === "object" ? JSON.stringify(given) : String(given);
+      calls[`new LanguageService(${name})`] = () => new j.LanguageService(given).free();
+      for (const member of members) {
+        calls[`new LanguageService({ ${member}: ${name} })`] = () => new j.LanguageService({ [member]: given }).free();
+      }
+      calls[`the documents ${name}`] = () => new j.LanguageService({ sources: { documents: given } }).free();
+      calls[`schemaReport(schema, ${name})`] = () => j.schemaReport(schema, given);
+      calls[`schemaReport(schema, { documents: ${name} })`] = () => j.schemaReport(schema, { documents: given });
+      calls[`schemaReport(${name})`] = () => j.schemaReport(given);
+    }
+    for (const [name, make] of Object.entries(calls)) {
+      const run = () => {
+        try {
+          make();
+        } catch (e) {
+          ok(e instanceof TypeError, `${name}: ${e}`);
+        }
+      };
+      run();
+      const before = used();
+      for (let i = 0; i < 5; i++) run();
+      equal(used() - before, 0, `slots that five of ${name} keep`);
+    }
+  }],
+
   ["uses and usesChanges", (j) => {
     const schema = (active) => ({
       type: "object",

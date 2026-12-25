@@ -49,8 +49,8 @@ thread_local! {
     static FOUND_SWEPT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Drops this thread's expressions, bindings and options that were freed since it last looked,
-/// as [`documents::sweep_if_freed`] drops its conversions: three atomic loads and one
+/// Forgets the expressions, bindings and options this thread found that were freed since it last
+/// looked, as [`documents::sweep_if_freed`] drops its conversions: three atomic loads and one
 /// thread-local when none was, as each thread-local is a call on macOS.
 pub(crate) fn sweep_if_freed() {
     // Read before the caches are, so that an object freed during the sweep is swept next time.
@@ -66,8 +66,8 @@ pub(crate) fn sweep_if_freed() {
     }
 }
 
-/// The number of expressions, bindings and options this thread's evaluations keep, for the
-/// tests.
+/// The number of expressions, bindings and options this thread finds again without a lock, for
+/// the tests.
 pub fn found() -> [usize; 3] {
     [
         Table::cached_count(&FOUND_EXPRESSIONS),
@@ -113,8 +113,8 @@ fn compile_text(source: u64) -> Result<Vec<u8>, Vec<u8>> {
 }
 
 /// Frees an expression: 1 when it was live, 0 for an unknown or freed handle. An evaluation
-/// running on another thread keeps it until it returns. This thread drops it at once, as
-/// [`document_free`] does (0.38 #25); the others at their next call.
+/// running on another thread keeps it until it returns; a thread that used it before does not
+/// (0.40 #73).
 pub fn expression_free(expression: u64) -> u32 {
     let freed = EXPRESSIONS.remove(expression);
     let live = freed.is_some();
@@ -214,8 +214,8 @@ pub fn options_new(options: u64) -> u64 {
     )
 }
 
-/// Frees options: 1 when they were live, 0 for an unknown or freed handle. This thread drops
-/// them at once, as [`document_free`] does (0.38 #25); the others at their next call.
+/// Frees options: 1 when they were live, 0 for an unknown or freed handle. An evaluation keeps
+/// them until it returns, as [`expression_free`] says.
 pub fn options_free(options: u64) -> u32 {
     let freed = OPTIONS.remove(options);
     let live = freed.is_some();
@@ -905,4 +905,70 @@ fn utf16(text: &str, byte: usize) -> usize {
         .take_while(|&(at, _)| at < byte)
         .map(|(_, c)| c.len_utf16())
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Barrier, Weak};
+
+    use super::*;
+
+    /// The handle that `export` replies, given a buffer that holds `text`.
+    fn made(text: &str, export: impl FnOnce(u64) -> u64) -> u64 {
+        let buffer = buffers::insert(text.as_bytes().to_vec());
+        let reply = buffers::take(export(buffer)).expect("a reply");
+        assert_eq!(reply[0], REPLY_HANDLE, "{text}");
+        assert_eq!(buffers::free(buffer), 1);
+        u64::from_le_bytes(reply[1..].try_into().unwrap())
+    }
+
+    /// The object of `handle` in `table`, to see when it is dropped.
+    fn seen<T>(table: &Table<T>, handle: u64) -> Weak<T> {
+        Arc::downgrade(&table.get(handle).expect("live"))
+    }
+
+    #[test]
+    fn what_an_idle_thread_used_is_dropped_when_it_is_freed() {
+        // Each kind has a cache of its own in the thread, which held it until the thread's next
+        // call (0.40 #73).
+        let expression = made("1", compile);
+        let bindings = made("[]", |functions| host::bindings_new(functions, 0, None, 0));
+        let options = made(r#"{"maxDepth": 10}"#, options_new);
+        let compiled = seen(&EXPRESSIONS, expression);
+        let bound = seen(&BINDINGS, bindings);
+        let limits = seen(&OPTIONS, options);
+        let step = Barrier::new(2);
+        // What a step sees is looked at when the thread has ended, as a panic between two steps
+        // would leave the other waiting.
+        std::thread::scope(|scope| {
+            let idle = scope.spawn(|| {
+                let replies: Vec<_> = (0..3)
+                    .map(|_| evaluate_into(expression, 0, 0, bindings, options, 0, 0))
+                    .map(|reply| buffers::take(reply).unwrap())
+                    .collect();
+                let used = found();
+                step.wait();
+                // Idle while the other thread frees them and looks.
+                step.wait();
+                (replies, used, found())
+            });
+            step.wait();
+            let freed = [
+                expression_free(expression),
+                host::bindings_free(bindings),
+                options_free(options),
+            ];
+            let held = [
+                compiled.strong_count(),
+                bound.strong_count(),
+                limits.strong_count(),
+            ];
+            step.wait();
+            let (replies, used, since) = idle.join().unwrap();
+            assert_eq!(replies, vec![vec![REPLY_JSON, b'1']; 3]);
+            assert_eq!([used, since], [[1, 1, 1]; 2], "no call since");
+            assert_eq!(freed, [1; 3]);
+            assert_eq!(held, [0; 3], "the expression, the bindings, the options");
+        });
+    }
 }

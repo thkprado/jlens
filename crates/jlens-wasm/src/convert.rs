@@ -126,8 +126,14 @@ pub fn refuse_left_out(value: &JsValue, what: &str) -> Result<(), JsValue> {
     }
 }
 
-/// Member `name` of `value`; `undefined` when it cannot be read.
+/// Member `name` of `value`; `undefined` when it cannot be read. Nothing is asked of a value that
+/// is no object, as the options or the sources that a call leaves out: `Reflect.get` throws for
+/// one, and each exception an imported function throws keeps a slot of the module's table for
+/// good (0.40 #73).
 pub fn member(value: &JsValue, name: &str) -> JsValue {
+    if !(value.is_object() || value.is_function()) {
+        return JsValue::UNDEFINED;
+    }
     js_sys::Reflect::get(value, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 

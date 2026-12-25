@@ -1988,3 +1988,60 @@ functions.
   costs four of them 3 to 12% against slots of their own; and more than four of a slot at
   once still make buffers (eight on one slot, with results of 5 KiB, in 8% of their
   evaluations). `docs/notes/perf-0.40.md` has the tables.
+
+## Amendment: a thread points to what it found, and holds none of it (0.40 #73)
+
+### Context
+
+A thread finds the expressions, bindings, options and buffers it uses again in a cache of its
+own, without the lock of their table
+([0.26 #10](#results-a-reply-in-one-call-and-handles-found-without-a-lock-026-10)). The cache
+held each object, freed or not, until the thread's next call of any export. That was the last
+eight a thread had used until 0.40 #45, which had it keep every one, so that threads evaluating
+thousands of expressions in turn take no lock. A thread that goes idle makes no next call: each
+of a pool's held all it had used, which the application had closed since. Six threads, each
+idle once it had used a hundred `Bindings` of 20,000 texts, held 1,286 MB of native memory,
+where the first held 225.
+
+The cache cannot point to the objects weakly in the plain way. A weak pointer is followed by
+raising the object's count of owners, and lowered after the evaluation: two writes of the one
+count that every thread evaluating the same expression shares, which 0.26 #10 took away. On the
+M1, eight threads evaluating one expression then took 224 ns an evaluation, where they took 35.
+
+### Decision
+
+A thread has a **share** of each object it found (`Share`, in `handles.rs`): the object's
+pointer behind a count of the thread's own. The object's entry in the table owns the shares, the
+thread's cache points to its own weakly, and an evaluation owns it while it runs, so that what
+an evaluation writes is a count that no other thread writes. Freeing an object takes it and its
+shares out of the table: it is dropped there, by the thread that frees it, or by the last
+evaluation that runs with it.
+
+A thread makes its share the first time it finds the object, under the table's lock, as it
+already took it. The shares of threads that ended are dropped when an entry's list of them is
+full, so that a server that makes a thread for each request keeps no more of them than twice the
+threads it had at once.
+
+Set aside: a limit on what a cache holds (the lock again past it, and an idle thread still holds
+that much); a thread that empties the others' caches (each would need a lock of its own, taken at
+every call); a call that an application makes on its idle threads (it cannot reach the carriers
+of virtual threads); the buffers held as before (they are emptied when freed, whoever points to
+them, so nothing was wrong with them, but one kind of cache is simpler, and holding them saved
+no time that shows).
+
+### Consequences
+
+- Of each object that others freed, an idle thread keeps the pointer by which it found it, until
+  its next call: a part of the 70 bytes that the object takes in each thread while it lives. The
+  six threads above hold 352 MB, as when each makes another call: what the allocator keeps for
+  each thread.
+- On the M1 nothing is slower: 2,000 rules evaluated in turn by 8 threads, 2.46 million
+  evaluations a second before and after, and every row of `java-compare rules` within −0.4% and
+  +2.4% in favour of the change. On x86_64 an evaluation runs 18 to 44 instructions more, of
+  2,600 to 8,700, two of them atomic for each object it finds: 10 to 12 ns on the Ryzen, 1% of
+  a short evaluation against JSON text and 4% of the shortest against a `Document`.
+- A thread's conversion of a `Document` still waits for that thread's next call: it is not
+  `Send`, so no other thread can drop it ([0.25 #3](#freed-documents-025-3)).
+- `tests/idle_memory.rs` holds the memory of a pool's idle threads, and the unit tests of
+  `api.rs` and `handles.rs` see an object of each kind dropped while a thread that used it is
+  idle.

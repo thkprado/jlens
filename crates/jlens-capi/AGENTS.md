@@ -8,7 +8,10 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
 - Buffers, expressions, options, documents and bindings are known by handle. A thread finds
   again every expression, bindings, options and scratch buffer it used without their table's
   lock, in a cache of its own with no cap (`src/handles.rs`, 0.26 #10, 0.40 #45);
-  `handles::locks()` counts the locks a thread took, for the tests.
+  `handles::locks()` counts the locks a thread took, for the tests. The cache holds none of them:
+  it points weakly to its thread's share of the object, a count of the thread's own that the
+  table's entry holds, so that freeing an object drops it though an idle thread used it, and an
+  evaluation writes no count that threads share (0.40 #73).
 - An evaluation finds the buffers of its input in its thread's cache too (`src/buffers.rs`,
   0.40 #48), and `jlens_evaluate` takes its text's length: the JSON text, the levels of the
   host's values and the list of documents may be in the evaluation's scratch buffer, each read

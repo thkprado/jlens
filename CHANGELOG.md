@@ -593,11 +593,13 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
   (0.40 #45). Each thread of the native library remembered the last 8 expressions, bindings and
   options it had found, so a thread that went through more expressions than that looked each
   one up again in the table all threads share, under its lock, and wrote the expression's
-  shared count. A thread now remembers every one it has used, until it is closed: about 60
-  bytes for each, in each thread. On Apple M1, 2,000 rules evaluated in turn against a
-  `Document` by 8 threads make 2.45 million evaluations a second, where they made 1.81 (+35%),
-  and 11% more by 4 threads; one thread, and threads that evaluate one expression many times
-  in a row, do as before.
+  shared count. A thread now remembers every one it has used, about 70 bytes for each in each
+  thread, and holds none (0.40 #73): closing one frees its memory at once, whichever threads
+  used it, where the last 8 that a thread had used stayed until its next call into jlens, for
+  good in a thread that had nothing more to do. On Apple M1, 2,000 rules evaluated in turn
+  against a `Document` by 8 threads make 2.45 million evaluations a second, where they made
+  1.81 (+35%), and 11% more by 4 threads; one thread, and threads that evaluate one expression
+  many times in a row, do as before.
 - Java: a host function's call takes no lock that the threads share, and costs a third less
   (0.40 #47). The arguments of a call and its result crossed in two buffers of the native
   library, made and freed at each call through the table every thread shares: its lock was

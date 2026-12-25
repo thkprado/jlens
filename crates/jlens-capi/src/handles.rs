@@ -3,9 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::LocalKey;
 
 /// A table of objects known by handle. Its lock is held only to add or remove an entry, or to
@@ -14,9 +13,16 @@ use std::thread::LocalKey;
 ///
 /// A thread finds the objects it uses again without the lock ([`Table::cached`]): each entry's
 /// live handle is also kept where any thread reads it with one atomic load, and the thread keeps
-/// the object in a cache of its own, so that threads evaluating the same expression against the
-/// same document write nothing they share (roadmap 0.26 #10), however many expressions each
-/// evaluates in turn (0.40 #45).
+/// where the object is in a cache of its own, so that threads evaluating the same expression
+/// against the same document write nothing they share (roadmap 0.26 #10), however many
+/// expressions each evaluates in turn (0.40 #45).
+///
+/// The objects are the table's, and of the evaluations that run with them: a cache points to
+/// them weakly, so that removing one frees it, whichever threads found it and never call again
+/// (0.40 #73). A weak pointer to the object itself would have each evaluation write the one
+/// count that every thread shares, which made eight threads up to seven times slower. So a
+/// thread has a share of each object it found, with a count of its own, which the object's entry
+/// holds for it.
 pub struct Table<T> {
     slots: Mutex<Slots<T>>,
     /// The handle of the object in each entry, 0 when it is empty, in chunks that double in
@@ -60,18 +66,27 @@ struct Entry<T> {
     /// entry stop matching.
     generation: u32,
     value: Option<Arc<T>>,
+    /// The share of each thread that found the object, dropped when it is removed.
+    shares: Vec<Share<T>>,
 }
 
+/// A thread's share of an object: the object's `Arc` behind a count of the thread's own, which
+/// its evaluations write where they would write the object's.
+type Share<T> = Arc<Arc<T>>;
+
 /// The objects of a table that a thread found, which it finds again without the table's lock:
-/// a `thread_local!` for each table that is used that way ([`Table::cached`]). It holds every
-/// object its thread found that is still live, by handle: about 60 bytes each.
+/// a `thread_local!` for each table that is used that way ([`Table::cached`]). It points to its
+/// thread's share of every object found that is still live, by handle: about 70 bytes each, the
+/// share included.
 pub struct Cache<T> {
     /// `Table::removed` as this cache last saw it.
     removed: u64,
-    /// The object found last, one of `entries`: a thread that uses one object again and again,
-    /// its scratch buffer or its options, finds it without hashing.
-    last: Option<(u64, Found<T>)>,
-    entries: HashMap<u64, Found<T>, ByHandle>,
+    /// The handle found last.
+    found: u64,
+    /// The object last found twice in a row, one of `entries`: a thread that uses one object
+    /// again and again, its scratch buffer or its options, finds it without hashing.
+    last: Option<(u64, Weak<Arc<T>>)>,
+    entries: HashMap<u64, Weak<Arc<T>>, ByHandle>,
 }
 
 /// Hashes a handle, the only key of a [`Cache`], by one multiplication: the handles of a table
@@ -110,17 +125,8 @@ impl Hasher for HandleHasher {
     }
 }
 
-/// An object found by [`Table::cached`], shared with its thread's cache: cloning it writes
-/// nothing other threads read, where cloning the `Arc` would write its count, which every
-/// thread evaluating the same expression shares.
-#[allow(clippy::redundant_allocation)]
-pub struct Found<T>(Rc<Arc<T>>);
-
-impl<T> Clone for Found<T> {
-    fn clone(&self) -> Self {
-        Found(self.0.clone())
-    }
-}
+/// An object found by [`Table::cached`], which lives until this is dropped, even once removed.
+pub struct Found<T>(Share<T>);
 
 impl<T> std::ops::Deref for Found<T> {
     type Target = T;
@@ -139,6 +145,7 @@ impl<T> Cache<T> {
     pub const fn new() -> Self {
         Cache {
             removed: 0,
+            found: 0,
             last: None,
             entries: HashMap::with_hasher(ByHandle),
         }
@@ -185,6 +192,7 @@ impl<T> Table<T> {
                 slots.entries.push(Entry {
                     generation: 0,
                     value: None,
+                    shares: Vec::new(),
                 });
                 index
             }
@@ -210,10 +218,10 @@ impl<T> Table<T> {
         }
     }
 
-    /// The object of `handle`, if it is live, as [`Table::get`] finds it, but kept in this
-    /// thread's `cache` and found there again without the table's lock, whatever the number of
-    /// objects the thread uses. A removed object stays in the cache until the thread's next
-    /// look-up in this table, and an evaluation that holds it keeps it until it returns.
+    /// The object of `handle`, if it is live, as [`Table::get`] finds it, but found again by
+    /// this thread, in its `cache`, without the table's lock, whatever the number of objects the
+    /// thread uses. The cache keeps no removed object from being freed; an evaluation that holds
+    /// one does, until it returns.
     pub fn cached(
         &self,
         cache: &'static LocalKey<RefCell<Cache<T>>>,
@@ -226,33 +234,63 @@ impl<T> Table<T> {
             if !live {
                 return None;
             }
-            match &cache.last {
-                Some((last, value)) if *last == handle => return Some(value.clone()),
-                _ => {}
+            // A share is gone when its object was removed since `live` was read: the look under
+            // the lock says so.
+            if let Some((last, share)) = &cache.last
+                && *last == handle
+                && let Some(share) = share.upgrade()
+            {
+                return Some(Found(share));
             }
-            let value = match cache.entries.get(&handle) {
-                Some(value) => value.clone(),
-                None => {
-                    let value = Found(Rc::new(self.get(handle)?));
-                    cache.entries.insert(handle, value.clone());
-                    value
+            let again = std::mem::replace(&mut cache.found, handle) == handle;
+            if let Some(kept) = cache.entries.get(&handle)
+                && let Some(share) = kept.upgrade()
+            {
+                // Not at every change of object: pointing there writes the share's count twice.
+                if again {
+                    cache.last = Some((handle, kept.clone()));
                 }
-            };
-            cache.last = Some((handle, value.clone()));
-            Some(value)
+                return Some(Found(share));
+            }
+            let (kept, share) = self.share(handle)?;
+            cache.entries.insert(handle, kept);
+            Some(Found(share))
         })
+    }
+
+    /// A new share of the object of `handle`, if it is live, and what the thread's cache keeps
+    /// of it.
+    #[inline(never)]
+    fn share(&self, handle: u64) -> Option<(Weak<Arc<T>>, Share<T>)> {
+        let (generation, index) = parts(handle)?;
+        let mut slots = self.lock();
+        let entry = slots.entries.get_mut(index as usize)?;
+        if entry.generation != generation {
+            return None;
+        }
+        let share = Arc::new(entry.value.clone()?);
+        // Made under the lock, as a share that no cache points to is that of a thread that ended.
+        let kept = Arc::downgrade(&share);
+        let shares = &mut entry.shares;
+        if shares.len() == shares.capacity() {
+            shares.retain(|share| Arc::weak_count(share) != 0);
+            // Room for as many again, so that the next look at each is as many threads away.
+            shares.reserve_exact(shares.len());
+        }
+        shares.push(share.clone());
+        Some((kept, share))
     }
 
     /// Drops from this thread's `cache` the objects removed since it last looked: one atomic
     /// load when none was. Every export calls it, so that a thread that stops using a table
-    /// keeps none of its removed objects past its next call ([`crate::guarded`], 0.38 #7).
+    /// keeps nothing of its removed objects past its next call ([`crate::guarded`], 0.38 #7).
     pub fn sweep(&self, cache: &'static LocalKey<RefCell<Cache<T>>>) {
         if cache.with_borrow(|cache| cache.removed) != self.removed.load(Ordering::Acquire) {
             cache.with_borrow_mut(|cache| self.prune_in(cache));
         }
     }
 
-    /// The number of objects this thread's `cache` holds, for the tests.
+    /// The number of objects this thread's `cache` points to, for the tests.
     pub fn cached_count(cache: &'static LocalKey<RefCell<Cache<T>>>) -> usize {
         cache.with_borrow(|cache| cache.entries.len())
     }
@@ -320,6 +358,7 @@ impl<T> Table<T> {
             return None;
         }
         let value = entry.value.take()?;
+        let shares = std::mem::take(&mut entry.shares);
         entry.generation = entry.generation.wrapping_add(1);
         slots.free.push(index);
         if let Some(live) = self.live_entry(index, false) {
@@ -330,6 +369,9 @@ impl<T> Table<T> {
         self.recent[removal as usize % RECENT].store(handle, Ordering::Release);
         self.removed
             .store(removal.wrapping_add(1), Ordering::Release);
+        drop(slots);
+        // One for each thread that found the object, dropped without the lock.
+        drop(shares);
         Some(value)
     }
 
@@ -517,6 +559,148 @@ mod tests {
         }
         FEW.sweep(&FOUND_FEW);
         assert_eq!(Table::cached_count(&FOUND_FEW), 0);
+    }
+
+    /// An object that counts itself while it lives.
+    struct Counted(&'static AtomicU64);
+
+    impl Counted {
+        fn new(live: &'static AtomicU64) -> Self {
+            live.fetch_add(1, Ordering::Relaxed);
+            Counted(live)
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    static IDLE: Table<Counted> = Table::new();
+    static IDLE_LIVE: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static FOUND_IDLE: RefCell<Cache<Counted>> = const { RefCell::new(Cache::new()) };
+    }
+
+    #[test]
+    fn a_removed_object_is_freed_whichever_idle_threads_found_it() {
+        // A thread's cache kept the object itself until the thread's next call, so a pool's
+        // idle threads held whatever others closed (0.40 #73).
+        const OBJECTS: usize = 100;
+        const THREADS: usize = 4;
+        let handles: Vec<u64> = (0..OBJECTS)
+            .map(|_| IDLE.insert(Counted::new(&IDLE_LIVE)).unwrap())
+            .collect();
+        let live = || IDLE_LIVE.load(Ordering::Relaxed);
+        // What a step sees is looked at when the threads have ended, as a panic between two
+        // steps would leave the others waiting.
+        let step = std::sync::Barrier::new(THREADS + 1);
+        std::thread::scope(|scope| {
+            let idle: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        // Each once, and the last one again, which the cache keeps in front.
+                        let found = (handles.iter().chain(&handles[OBJECTS - 1..]))
+                            .filter(|&&handle| IDLE.cached(&FOUND_IDLE, handle).is_some())
+                            .count();
+                        let used = IDLE.cached(&FOUND_IDLE, handles[0]);
+                        step.wait();
+                        // The test's thread removes them all.
+                        step.wait();
+                        drop(used);
+                        step.wait();
+                        // Idle while it looks.
+                        step.wait();
+                        (found, Table::cached_count(&FOUND_IDLE))
+                    })
+                })
+                .collect();
+            step.wait();
+            let found = live();
+            let removed = (handles.iter())
+                .filter(|&&handle| IDLE.remove(handle).is_some())
+                .count();
+            let in_use = live();
+            step.wait();
+            step.wait();
+            let unused = live();
+            step.wait();
+            for thread in idle {
+                let (found, pointed_to) = thread.join().unwrap();
+                assert_eq!(found, OBJECTS + 1);
+                assert_eq!(pointed_to, OBJECTS, "the thread did not look since");
+            }
+            assert_eq!(removed, OBJECTS);
+            assert_eq!([found, in_use, unused], [OBJECTS as u64, 1, 0]);
+        });
+    }
+
+    static ENDED: Table<u32> = Table::new();
+    thread_local! {
+        static FOUND_ENDED: RefCell<Cache<u32>> = const { RefCell::new(Cache::new()) };
+    }
+
+    #[test]
+    fn an_object_has_room_for_twice_the_shares_of_the_threads_it_had_at_once() {
+        let handle = ENDED.insert(7).unwrap();
+        let shares = || {
+            let slots = ENDED.lock();
+            let shares = &slots.entries[parts(handle).unwrap().1 as usize].shares;
+            (shares.len(), shares.capacity())
+        };
+        let find = move || assert_eq!(*ENDED.cached(&FOUND_ENDED, handle).unwrap(), 7);
+        find();
+        assert_eq!(shares().0, 1);
+        find();
+        assert_eq!(shares().0, 1, "one for each thread");
+        // Threads one after another, as a server with a thread for each request makes them.
+        for _ in 0..100 {
+            std::thread::spawn(find).join().unwrap();
+        }
+        assert!(shares().1 <= 4, "{:?}", shares());
+        // Many at once: a share each.
+        const THREADS: usize = 50;
+        let step = std::sync::Barrier::new(THREADS + 1);
+        std::thread::scope(|scope| {
+            let live: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let found = ENDED.cached(&FOUND_ENDED, handle).is_some();
+                        step.wait();
+                        step.wait();
+                        let before = locks();
+                        let again = ENDED.cached(&FOUND_ENDED, handle).is_some();
+                        (found, again, locks() - before)
+                    })
+                })
+                .collect();
+            step.wait();
+            let many = shares();
+            for _ in 0..200 {
+                let _ = std::thread::spawn(find).join();
+            }
+            let later = shares();
+            step.wait();
+            // Joined, as the scope's end does not wait for a thread's cache to be dropped.
+            for thread in live {
+                assert_eq!(thread.join().unwrap(), (true, true, 0), "its share stays");
+            }
+            // This thread's too, and those of the last threads that had ended.
+            assert!((THREADS + 1..=THREADS + 4).contains(&many.0), "{many:?}");
+            for (kept, room) in [many, later] {
+                assert!(kept <= room && room <= 2 * (THREADS + 1), "{room}");
+            }
+        });
+        // Theirs go when the list next has no room: this thread's stays, and the last one's.
+        while shares().0 < shares().1 {
+            std::thread::spawn(find).join().unwrap();
+        }
+        std::thread::spawn(find).join().unwrap();
+        assert_eq!(shares().0, 2);
+        assert_eq!(*ENDED.remove(handle).unwrap(), 7);
+        assert!(ENDED.cached(&FOUND_ENDED, handle).is_none());
+        assert_eq!(shares(), (0, 0), "they go with the object");
     }
 
     #[test]

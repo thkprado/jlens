@@ -417,8 +417,10 @@ evaluations of one expression on several threads proceed in parallel. A virtual 
 its carrier during an evaluation, as during any native call.
 
 Each operating system thread remembers the expressions, bindings and options it has used, so
-that threads evaluating thousands of expressions in turn wait for no lock: about 60 bytes for
-each one, until it is closed.
+that threads evaluating thousands of expressions in turn wait for no lock: about 70 bytes for
+each one. It remembers where they are and holds none of them. Closing one frees its memory at
+once, or when the evaluations that run with it end, even where the threads that used it have
+nothing more to do; each of those drops its 70 bytes at its next call into jlens.
 
 JSON text and Java objects cross into the native library in a buffer the package keeps for the
 evaluating thread, and the result comes back in it, so that threads evaluating small inputs

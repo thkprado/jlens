@@ -195,9 +195,8 @@ fn make(
     }))
 }
 
-/// Frees bindings: 1 when they were live, 0 for an unknown or freed handle. An evaluation
-/// running on another thread keeps them until it returns. This thread drops them at once, as
-/// `document_free` does (0.38 #25); the others at their next call.
+/// Frees bindings: 1 when they were live, 0 for an unknown or freed handle. An evaluation keeps
+/// them until it returns, as `expression_free` says.
 pub fn bindings_free(bindings: u64) -> u32 {
     let freed = BINDINGS.remove(bindings);
     let live = freed.is_some();

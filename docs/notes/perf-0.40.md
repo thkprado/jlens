@@ -2420,3 +2420,91 @@ evaluation meets the same edge, before and after this change: one that calls a f
 the bottom of a recursion takes 3.2 ms on the Ryzen under Windows and 1.4 on the M1, but 700 and 140 at
 one depth of the 700 tried (297 with a stack of 1 MB there, 370 here): 35 µs a segment under Windows,
 7 under macOS. It is among the roadmap's candidates.
+
+## #73: what idle threads hold, and the slots of the WebAssembly module's table
+
+**The variants.** A thread's cache may point weakly to the object itself (`naive`), or to a share of
+the thread's own, a count of owners that no other thread writes, for what freeing leaves whole (`share`)
+or for the buffers too (`all`, the final code). A probe over the C API's exports, in Rust, evaluates
+`customer.name` against a document into the scratch buffer (`same`), with bindings and options too
+(`full`), against its JSON text in the scratch buffer (`json`), and 2,000 rules in turn, each thread from
+a rule of its own, without (`turn`) and with bindings and options (`turnfull`). On the M1 (idle,
+`caffeinate -i`), nanoseconds an evaluation, all threads together, the median of five rounds of fresh
+copies of each program, in turn:
+
+| | Threads | Before | `naive` | `share` | `all` |
+|---|---:|---:|---:|---:|---:|
+| `same` | 1 | 178.8 | 178.6 | 175.5 | 176.2 |
+| | 8 | 35.3 | **224.4** | 34.5 | 35.4 |
+| `full` | 1 | 186.8 | 185.4 | 182.9 | 183.1 |
+| | 8 | 36.6 | **254.0** | 36.3 | 36.7 |
+| `json` | 1 | 580.0 | 587.5 | 581.7 | 576.7 |
+| | 8 | 111.1 | **221.1** | 112.3 | 113.8 |
+| `turn` | 1 | 229.4 | 229.5 | 224.6 | 226.7 |
+| | 8 | 45.9 | 48.4 | 44.9 | 45.6 |
+| `turnfull` | 1 | 231.0 | 233.2 | 227.8 | 229.8 |
+| | 8 | 46.4 | **246.8** | 46.6 | 46.7 |
+
+Nine rounds more of `same`, `json` and `turn` put `all` within −1.8% and 0.0% of the code before. The weak
+pointer to the object brings back what 0.26 #10 took away: every thread writes one count, twice an
+evaluation. Only `turn` hides it, where the threads are at different rules.
+
+**Instructions an evaluation.** On the M1 (`/usr/bin/time -l`) `same` 2,675 → 2,689, `full` 2,824 →
+2,850, `json` 8,796 → 8,819. On x86_64 (callgrind in WSL) 2,618 → 2,636, 2,720 → 2,750 and 8,729 →
+8,773, two of them atomic for each object found. The two forms in turn count up to 30% more in one
+process than in the next, in every build, so they say nothing here.
+
+**On the Ryzen** (Windows 11, in use; 25 rounds, one thread): `same` 319 → 331 ns (+3.8%), `full`
+330 → 342 (+3.5%), `json` 973 → 982 (+1.0%). Zen 2 takes some 5 ns for each atomic instruction, which
+the M1 does not show. On 8 threads the rounds spread more than the difference (the fastest of seven:
+56.1 → 56.2, 56.3 → 57.5 and 168 → 170 ns).
+
+**Through the Java package**, on the M1 (`cargo xtask java-compare ab`, five rounds, `rules --engines
+jlens`): what #45 gained stays.
+
+| 2,000 rules against a `Document` | Before | After | |
+|---|---:|---:|---:|
+| In a row, µs | 1.597 | 1.559 | −2.4% |
+| In turn, µs | 1.792 | 1.772 | −1.1% |
+| In a row, 1 thread, evaluations a second | 607,029 | 612,196 | +0.9% |
+| In a row, 2 threads | 1,168,528 | 1,180,862 | +1.1% |
+| In a row, 4 threads | 2,211,432 | 2,254,144 | +1.9% |
+| In a row, 8 threads | 2,850,709 | 2,839,831 | −0.4% |
+| In turn, 1 thread | 535,467 | 540,736 | +1.0% |
+| In turn, 2 threads | 1,030,697 | 1,033,842 | +0.3% |
+| In turn, 4 threads | 1,869,509 | 1,881,426 | +0.6% |
+| In turn, 8 threads | 2,459,245 | 2,461,119 | +0.1% |
+
+The other cases (`cases --engines jlens`, three rounds): 36 rows, none marked, from −2.2% (`index into
+10,000 items` against a document, 0.353 → 0.345 µs, with a spread of 8.0%) to +1.7% (`index in a variable`,
+0.411 → 0.418, 9.0%); `path` against a document 0.207 → 0.208 µs. The JAR measured reserved the room of the
+shares by doubling it, where the final code reserves it exactly, which only the first look at an object does.
+
+**The memory.** Six threads in turn, each idle once it has evaluated with a hundred `Bindings` of 20,000
+texts, which the application then closes and makes again for the next (Java on Windows, MB after each):
+
+| | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---:|---:|---:|---:|---:|---:|
+| `NativeMemory`, before | 225 | 450 | 643 | 868 | 1,061 | 1,286 |
+| `NativeMemory`, after | 191 | 224 | 256 | 288 | 321 | 352 |
+| The process, 0.39.0 | 842 | 887 | 876 | 896 | 924 | 927 |
+| The process, before | 855 | 1,081 | 1,275 | 1,501 | 1,695 | 1,920 |
+| The process, after | 852 | 885 | 918 | 950 | 984 | 1,015 |
+
+The code before gave 354 MB, and the process 1,018, when each thread made one more call after the
+closing, so an idle thread holds nothing of jlens's now. What still grows by 32 MB a thread is
+the segment that mimalloc 2 keeps for each (#39), where 0.39.0 had mimalloc 3 on Windows.
+`tests/idle_memory.rs` goes from 101 to 139 MiB over its eight threads, where it went to 363; on Linux
+and macOS it stays at 384, where it went to 640.
+
+**What a thread keeps** of each live object it found, by the allocator's count over 200,000 to 400,000
+expressions and 4 or 8 threads: 65 to 73 bytes, where it was 57 to 71.
+
+**The slots of the WebAssembly module's table**, counted before and after a call. Of 107 forms of call that
+succeed, `new LanguageService()` kept three, four forms of its options one each, and `schemaReport` one in
+each of two forms: none now. Of 242 calls given something wrong, or nothing, 97 kept one or more, where 17
+do in 0.39.0: the same 17 now. The case of the JavaScript suite counts them over 122 forms, and first for
+a function that the module holds, so that a count that sees nothing fails. The `.wasm` stays at 782 KiB
+gzipped.
+
+Logs and scripts of the M1: `~/workspaces/logs/040-73`.
