@@ -26,14 +26,14 @@ if (vsix) {
   const extensions = path.resolve(here, "..", ".vscode-test", "extensions-vsix");
   fs.rmSync(extensions, { recursive: true, force: true });
   const [cli, ...args] = resolveCliArgsFromVSCodeExecutablePath(vscodeExecutablePath);
-  // The CLI is a batch file on Windows, which only a shell runs.
-  const shell = process.platform === "win32";
-  const quote = (arg) => (shell ? `"${arg}"` : arg);
-  const install = spawnSync(
-    quote(cli),
-    [...args, `--extensions-dir=${extensions}`, "--install-extension", path.resolve(vsix)].map(quote),
-    { stdio: "inherit", shell },
-  );
+  args.push(`--extensions-dir=${extensions}`, "--install-extension", path.resolve(vsix));
+  // The CLI is a batch file on Windows, which only a shell runs. Node.js deprecates arguments
+  // beside a shell (DEP0190), so the command goes whole, quoted here.
+  const command = [cli, ...args].map((arg) => `"${arg}"`).join(" ");
+  const install =
+    process.platform === "win32"
+      ? spawnSync(command, { stdio: "inherit", shell: true })
+      : spawnSync(cli, args, { stdio: "inherit" });
   if (install.status !== 0) {
     throw new Error(`installing ${vsix} failed`);
   }
