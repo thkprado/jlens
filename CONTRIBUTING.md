@@ -26,7 +26,8 @@ cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt
 cargo xtask gen-docs --check                   # generated pages are up to date
 cargo xtask doc-check                          # the book's examples run, its links resolve
 cargo xtask wasm-test                          # the browser package, in Node.js and a browser
-cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp -p jlens-regress  # the API against the last release on crates.io
+cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp  # the API against the last release on crates.io
+cargo semver-checks -p jlens-regress --only-explicit-features --features std,alloc,backend-pikevm,index-positions,prohibit-unsafe,utf16  # all but `pattern`, which follows the latest nightly's std
 cargo xtask regress-version                    # jlens-regress's version: new, or on crates.io unchanged
 cargo +1.88 check --workspace --all-targets    # the minimum Rust version
 cargo deny check                               # advisories, licenses and sources of dependencies
