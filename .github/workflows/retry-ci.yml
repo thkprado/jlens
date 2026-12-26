@@ -3,7 +3,7 @@ name: Retry CI
 # Runs again the jobs of CI that got no runner. When GitHub has no macOS ARM64 runner to give, a
 # job waits for 15 to 25 minutes and is then cancelled without having started, which fails the run
 # and skips the jobs that need it, those of the other systems too. This workflow asks for the
-# failed jobs again, up to 5 attempts in all, for the latest commit of main only: older runs would
+# failed jobs again, up to 10 attempts in all, for the latest commit of main only: older runs would
 # take the runners from it (an account has 5 macOS jobs at a time). A run where a job started and
 # failed, or that somebody cancelled, is left as it is.
 #
@@ -42,7 +42,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-          MAX_ATTEMPTS: 5
+          MAX_ATTEMPTS: 10
           POLL_SECONDS: 60
         run: |
           # The API answers 502 now and then: ask again before giving up. `gh` prints the body of
