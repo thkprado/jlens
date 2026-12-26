@@ -237,6 +237,14 @@ fn to_case(
         panic!("{id}: nothing to test in this test case");
     };
 
+    // The suite's limits are those of an optimized engine. A debug build took more than the 10
+    // seconds of `[1..10000000] ~> $count()` on a busy CI runner, so it gets ten times as long,
+    // but for the cases that a limit has to stop.
+    let stopped = matches!(&expect, Expect::Error(err) if err.get("code").is_some_and(|code| code == "U1001"));
+    if cfg!(debug_assertions) && !stopped {
+        options.timeout = options.timeout.map(|limit| limit * 10);
+    }
+
     Case {
         id,
         group: group.to_owned(),

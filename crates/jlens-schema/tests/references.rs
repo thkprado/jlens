@@ -19,6 +19,28 @@ fn uses(service: &LanguageService, text: &str) -> Value {
     serde_json::to_value(service.uses(&reads)).unwrap()
 }
 
+/// What began at `started` took less than `seconds`, as a debug build on an Apple M1 counts them.
+/// A slower machine, or one busy with other tests, has as much longer as a fixed work takes on it
+/// at that moment, as in `jlens-regress`'s tests: CI's Intel Macs take four times as long.
+fn assert_quick(started: std::time::Instant, seconds: f64, what: &str) {
+    /// The seconds the work below takes there.
+    const PACE: f64 = 0.05;
+    let elapsed = started.elapsed().as_secs_f64();
+    if elapsed < seconds {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut n = 1u32;
+    for i in 0..8_000_000 {
+        n = std::hint::black_box(n.rotate_left(5) ^ i);
+    }
+    let pace = started.elapsed().as_secs_f64() / PACE;
+    assert!(
+        elapsed < seconds * pace,
+        "{what}: {elapsed:.2} s, on a machine {pace:.1} times as slow"
+    );
+}
+
 fn order() -> Value {
     json!({
         "$id": "https://example.com/schemas/order.json",
@@ -486,10 +508,9 @@ fn shapes_that_repeat_their_parts_within_the_budget() {
         for document in repeating(levels) {
             let started = std::time::Instant::now();
             let (schema, report) = SchemaLoader::new().load(&document).unwrap();
-            let elapsed = started.elapsed();
             // It takes 0.2 s in a debug build, but 2 on Windows when the recursion ends right
             // past the stack's guard, where each of its last calls opens a segment of the stack.
-            assert!(elapsed.as_secs() < 8, "{levels}: {elapsed:?}");
+            assert_quick(started, 8.0, &format!("{levels} levels"));
             assert!(!report.simplified.is_empty(), "{levels}");
             assert!(!report.is_empty());
             // Written back, it reads again.
@@ -612,9 +633,8 @@ fn what_branches_list_side_by_side_loads_in_time() {
         let document = document(n);
         let started = std::time::Instant::now();
         let (_, report) = SchemaLoader::new().load(&document).unwrap();
-        let elapsed = started.elapsed();
+        assert_quick(started, 8.0, name);
         assert_eq!(report.simplified.is_empty(), whole, "{name}: {report:?}");
-        assert!(elapsed.as_secs() < 8, "{name}: {elapsed:?}");
     }
 }
 
@@ -676,8 +696,7 @@ fn copies_weigh_their_text() {
     for document in [dag, tuple] {
         let started = std::time::Instant::now();
         let (schema, report) = SchemaLoader::new().load(&document).unwrap();
-        let elapsed = started.elapsed();
-        assert!(elapsed.as_millis() < 2_000, "{elapsed:?}");
+        assert_quick(started, 2.0, "the load");
         // What the shapes hold stays of the order of the schema's own text.
         let written = serde_json::to_string(&schema.to_json_schema()).unwrap();
         assert!(written.len() < 64 * 1024 * 1024, "{}", written.len());
@@ -744,8 +763,7 @@ fn places_under_a_long_id() {
     let load = |document: &Value| {
         let started = std::time::Instant::now();
         let (schema, report) = SchemaLoader::new().load(document).unwrap();
-        let elapsed = started.elapsed();
-        assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+        assert_quick(started, 5.0, "the load");
         (LanguageService::new(Some(schema)), report)
     };
     let none = [] as [&str; 0];
@@ -920,8 +938,7 @@ fn names_of_definitions_are_short() {
     })});
     let started = std::time::Instant::now();
     let schema = Schema::from_json_schema(&document).unwrap();
-    let elapsed = started.elapsed();
-    assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+    assert_quick(started, 5.0, "the load");
     assert_eq!(schema.definitions.len(), 5000);
     written_back(&schema);
     let service = LanguageService::new(Some(schema));
@@ -1104,8 +1121,7 @@ fn a_chain_of_references_is_not_walked_for_each_place() {
     for (document, unknown) in [(chain, false), (two, true)] {
         let started = std::time::Instant::now();
         let schema = Schema::from_json_schema(&document).unwrap();
-        let elapsed = started.elapsed();
-        assert!(elapsed.as_secs() < 8, "{elapsed:?}");
+        assert_quick(started, 8.0, "the load");
         for path in ["p0", "p19999"] {
             assert_eq!(
                 schema.shape_at(&format!("{path}.a")).is_none(),
@@ -1414,8 +1430,7 @@ fn a_long_chain_of_documents_is_read_once() {
             }))
         })
         .unwrap();
-    let elapsed = started.elapsed();
-    assert!(elapsed.as_secs() < 10, "{elapsed:?}");
+    assert_quick(started, 10.0, "the load");
     assert_eq!(asked.len(), 250);
     assert!(report.is_empty(), "{report:?}");
     let service = LanguageService::new(Some(schema));

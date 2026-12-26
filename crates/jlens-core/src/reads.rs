@@ -2860,18 +2860,37 @@ mod tests {
     #[test]
     fn many_places_of_a_variable_are_read_whole_at_the_cap() {
         let fields: Vec<String> = (0..128).map(|i| format!("a{i}")).collect();
-        let mut source = format!("($b := [{}]; ", fields.join(", "));
-        for level in 0..100 {
-            source.push_str(&format!("(c ? $x := $b.f{level} : 0; "));
+        let levels = |n: usize| {
+            let level = |i| format!("(c ? $x := $b.f{i} : 0; ");
+            let levels: String = (0..n).map(level).collect();
+            let close = ")".repeat(n + 1);
+            Expression::compile(&format!(
+                "($b := [{}]; {levels}$x{close}",
+                fields.join(", ")
+            ))
+            .unwrap()
+        };
+        let exprs = [(levels(10), 10), (levels(100), 1)];
+        // Ten analyses of 10 levels have the places of one of 100, and take as long; a seventh of
+        // it, when each place is compared with all the others. The shortest of five tries of
+        // each, in turns, as other tests take the machine too.
+        let mut times = [std::time::Duration::MAX; 2];
+        for _ in 0..5 {
+            for ((expr, analyses), shortest) in exprs.iter().zip(&mut times) {
+                let started = std::time::Instant::now();
+                (0..*analyses).for_each(|_| drop(expr.reads()));
+                *shortest = started.elapsed().min(*shortest);
+            }
         }
-        source.push_str("$x");
-        source.push_str(&")".repeat(101));
-        let started = std::time::Instant::now();
-        let json = reads(&source);
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let [few, many] = times;
+        assert!(
+            many < few * 3,
+            "{many:?} for 100 levels, {few:?} for 10 of 10"
+        );
+        let [_, (expr, _)] = &exprs;
+        let json = serde_json::to_value(expr.reads()).unwrap();
         assert_eq!(json["input"]["a0"]["f0"], json!(true));
         assert_eq!(json["input"]["a127"]["f99"], json!(true));
-        let expr = Expression::compile(&source).unwrap();
         assert!(!expr.sites_with(&Bindings::new()).complete);
     }
 
