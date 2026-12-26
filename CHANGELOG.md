@@ -8,20 +8,23 @@ All notable changes are recorded here. The format follows
 
 ## [0.40.0]
 
-What the first applications in Java asked for, and the fixes of two outside reviews, each
-finding checked first and fixed with a test that failed before. An application reads the native
-memory its documents hold and sets a limit on it, reads a document without its `null` fields,
-learns which built-in functions an expression names, and unites what several expressions read.
-Many expressions evaluated in turn take 36 to 46% less time on an Apple M1, a compiled one a
-third of the memory, and Java's threads no longer wait for one another at a lock, but for inputs
-and results past 64 KiB. The reviews' fixes: `reads` names what an evaluation reads wherever a
-step runs again; the limits count work they missed, compiling a regular expression and parsing
-the text of `$eval` included, so some expressions take more steps (*Step counts*, below);
-recursions without the stack's guard are found by a check in CI; an evaluation too deep for the
-JavaScript engine's stack fails with `D1011`; and the language service types more, with fewer
-false warnings. Overrides are written in JSON Schema's vocabulary, a breaking change (*Migration
-from 0.39*, below). jlens follows jsonata-js 2.3.3 and three fixes of its main branch after it,
-whose suite it passes but for six documented differences. `jlens-regress` 0.35.5.
+What the first applications in Java asked for, and the fixes of three outside reviews, each
+finding checked first and fixed with a test that failed before; of the third, which came when
+this version was ready, 13 of its 77 findings, the gravest, and the others are for the next. An
+application reads the native memory its documents hold and sets a limit on it, reads a document
+without its `null` fields, learns which built-in functions an expression names and which names it
+binds itself, and unites what several expressions read. Many expressions evaluated in turn take 38
+to 46% less time on an Apple M1, a compiled one a third of the memory, and Java's threads no longer
+wait for one another at a lock, but for inputs and results past 64 KiB. The reviews' fixes: `reads`
+names what an evaluation reads wherever a step runs again or a path ends early; the limits count
+work they missed, compiling a regular expression and parsing the text of `$eval` included, so some
+expressions take more steps (*Step counts*, below); a JSON Schema loads within a budget of memory
+and time, however its references lead to one another; recursions without the stack's guard are
+found by a check in CI; an evaluation too deep for the JavaScript engine's stack fails with
+`D1011`; and the language service types more, with fewer false warnings. Overrides are written in
+JSON Schema's vocabulary, a breaking change (*Migration from 0.39*, below). jlens follows
+jsonata-js 2.3.3 and three fixes of its main branch after it, whose suite it passes but for six
+documented differences. `jlens-regress` 0.35.5.
 
 ### Added
 
@@ -561,16 +564,17 @@ whose suite it passes but for six documented differences. `jlens-regress` 0.35.5
 - The path of an override takes at most 64 steps, where it took 1,000: past 64, the schema written
   was one that no load took (0.40 #62).
 - A large JSON Schema with many branches loads in a fraction of the time (0.40 #72): on an Apple M1,
-  that of Azure Pipelines in 328 ms, from 1,621, that of AWS CloudFormation in 131, from 562, and
-  that of AWS SAM in 242, from 1,313; others in the time they took. A schema of hundreds of branches
-  with patterns of their own, which took half a second or more to read whole, may be listed under
-  `simplified` instead, and an object whose patterns are past the budget may have any field, of
-  which nothing is known.
+  `jlens check` takes 302 ms with that of Azure Pipelines, from 1,343, 142 with that of AWS
+  CloudFormation, from 485, 280 with that of AWS SAM, from 1,129, and 277 with that of Renovate,
+  from 421; with others, from 27% less to 3% more. A schema of hundreds of branches with patterns of
+  their own, which took half a second or more to read whole, may be listed under `simplified`
+  instead, and an object whose patterns are past the budget may have any field, of which nothing is
+  known.
 - A JSON Schema takes less memory once it is loaded (0.40 #75): a shape holds the room its fields
   take, where it kept up to three times as much. On an Apple M1, that of FHIR takes 11.7 MB, from
-  14.5, that of SARIF 9.0, from 12.2, and that of Renovate, whose copies are fewer too, 134, from 264,
-  and 226 ms to load, from 352. A large schema whose `$ref`s read again half a million values or more
-  keeps more of what they lead to as definitions, whose fields completion may list in another order.
+  14.5, that of SARIF 9.0, from 12.2, and that of Renovate, whose copies are fewer too, 134, from
+  264. A large schema whose `$ref`s read again half a million values or more keeps more of what they
+  lead to as definitions, whose fields completion may list in another order.
 - A text longer than 256 bytes that the load of a JSON Schema makes may keep its first and last 100
   alone, with `…` between them (0.40 #77): the name of a definition, always, and a text of the load's
   report past the budget for them, 25 MB at least. Definitions that would have the same name are told

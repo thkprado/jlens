@@ -280,13 +280,15 @@ impl<'d> SchemaLoader<'d> {
             None => uri.to_owned(),
         };
         // The documents are found before any is read: each is indexed once, when it is given,
-        // and the schema imported once, at the end (0.40 #61).
+        // and the schema imported once, at the end (0.40 #61). The walk that finds them looks at
+        // every schema a load reads, so it is taken only while a `$ref` leads to a document that
+        // is missing, which most schemas have none of (0.40 #81).
         let given = Given::default();
         let mut answers = given.0.iter();
         let mut asked: HashSet<usize> = HashSet::new();
         let mut index = self.index(uri, document);
         let mut reached = Reached::new(document);
-        loop {
+        while index.misses_a_document() {
             let documents = index.documents.len();
             for (missing, by_path) in reached.missing(&index) {
                 if asked.contains(&missing) {
@@ -1646,6 +1648,12 @@ impl<'d> Index<'d> {
     /// Whether a document, or a schema with an `$id`, has the URI at `document`.
     fn has(&self, document: usize) -> bool {
         self.places.contains_key(&(document, ""))
+    }
+
+    /// Whether any of the `$ref`s, met by a load or not, leads to a document that is missing.
+    fn misses_a_document(&self) -> bool {
+        let mut documents = self.references.iter().map(|reference| reference.document);
+        documents.any(|document| !self.has(document))
     }
 
     /// The place that `reference` leads to; `None` when its document is missing

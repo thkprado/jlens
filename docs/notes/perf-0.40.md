@@ -2807,3 +2807,90 @@ input before, and 163,000 do now. In one run of 393,000, the analysis had not gi
 answer is the same in each. The suite's expressions are all read as they were.
 
 The program, on the M1: `~/workspaces/logs/040-78`.
+
+## #81: what #70 to #79 changed, checked and measured again
+
+On `a164b735`, whose library is #78's, and the changes below; every program built by Rust 1.101.0, as the release
+will be.
+
+**A schema's load looked at every schema twice.** `jlens check` took 15% more time over FHIR's schema than 0.39.0's,
+with 20% more instructions, in a schema whose branches do not multiply. #61's walk, which finds the documents that a
+schema's `$ref`s miss before the load reads it, looks at each schema that the load will read, and was taken where no
+document is missing too, as in nearly every schema. #61 had measured schemas that miss one, and #14 no load at all.
+It is now taken only while a `$ref` leads to a document that is not there. Millions of instructions of the whole
+process, under callgrind in WSL:
+
+| Schema | 0.39.0 | Before #61 | After it | `a164b735` | Now |
+|---|---:|---:|---:|---:|---:|
+| FHIR | 427.3 | 434.1 | 561.9 | 536.8 | 433.0 |
+| Vega-Lite | 474.9 | 485.9 | 534.9 | 508.3 | 471.0 |
+| Kubernetes | 40.0 | 40.7 | 46.0 | 44.5 | 44.0 |
+
+On the M1, with the command built as the release builds it, the least of 12 runs of each in turns, the whole process
+in ms; the output is the same in all:
+
+| Schema | 0.39.0 | Before #79 | `a164b735` | Now | Against 0.39.0 |
+|---|---:|---:|---:|---:|---:|
+| Azure Pipelines | 1,342.5 | 300.7 | 302.1 | 301.9 | −78% |
+| AWS SAM | 1,128.8 | 304.6 | 308.5 | 279.8 | −75% |
+| AWS CloudFormation | 485.2 | 154.4 | 154.2 | 142.4 | −71% |
+| Renovate | 421.4 | 284.1 | 284.5 | 277.0 | −34% |
+| the session events | 26.1 | 20.9 | 21.1 | 19.1 | −27% |
+| AsyncAPI | 16.7 | 15.2 | 15.0 | 14.7 | −12% |
+| SARIF | 22.5 | 21.9 | 21.9 | 21.7 | −4% |
+| Vega-Lite | 40.6 | 41.7 | 42.3 | 39.5 | −3% |
+| FHIR | 37.4 | 42.6 | 42.9 | 36.8 | −2% |
+| Stripe's OpenAPI | 28.5 | 29.1 | 29.3 | 29.3 | +3% |
+| Kubernetes | 6.7 | 6.9 | 7.0 | 6.9 | +3% |
+
+The 10 to 15% that #79's build took more over some of them are not in the release's: 1.3% at most. They were that
+build's.
+
+**A form the differential did not know.** `($n / 0).s.(null)` is `D1001` in jlens and undefined in jsonata-js, which
+raises an overflow only where the infinity is written or tested: the documented difference, where the harness
+expected an infinity in the answer. It now also expects one of which the answer shows nothing, when jlens gives that
+answer with a number near the largest in the place of the operator.
+
+**The checks**, on the final code. On the Ryzen, `cargo test --workspace` (5,759 tests) and `jlens-regress` under
+`utf16` (168); the properties in release, the core's and the packages' at 100,000 cases, the steps' at 120,000,
+those of a result's type at 1,000,000 and the memory of `$eval` at 4,000; `cargo xtask differential --cases 20000`
+(seeds 1798243616660166000 and 1798244024701262200) and `regex-differential` (1798243665092186600) with no
+difference, but five patterns of V8's known bugs; `wasm-test`, `java` (162 tests), the Python suite, and the
+repository's other checks. On the M1, `cargo test --workspace`: 5,754 tests.
+
+**A test that a loaded machine failed.** With five groups of tests at once, the audit in full of a loop that appends
+to a string took 6.0 s, past its bound, 30 times the evaluation alone and 2 s; alone it takes 1.0 s, 15 times. The
+two tests with that bound now time the evaluation and its audit in each of up to three tries.
+
+**The evaluation**, on the M1, idle, `cargo xtask ab`, ten rounds:
+
+- `3ad750b` against `a164b735`, twice in each mode, plain and built aligned: −3.8 to +3.7% at the median. Only
+  `regex` read slower plain in every mode (+0.2 to +3.7%), and −1.9 to +1.6% aligned, with 0.2 to 0.3% fewer
+  instructions: placement. `names over items` from the source read +1.8 and +2.3% aligned and level plain. 2,000
+  rules in turn take 0.5 to 2.2% less.
+- 0.39.0 against `a164b735`, once in each mode. Aligned, `evaluate` −7.0 to +0.8%, against a `Document` −10.1 to
+  +1.4%, from the source −9.1 to +1.1%; plain, no case more than 1.8% slower. Faster in each: `index in a variable`
+  (−6.2 to −10.1%), `number formatting` (−6.0 to −7.6%), `max and min` (−1.7 to −5.5%), `shipping rule` (−1.6 to
+  −4.6%), `filter + aggregate` (−2.3 to −4.0%). `transform` (+0.8 to +1.6%) and `regex over a long text` (+0.5 to
+  +1.0%) are slower in each, as #66 counted. 2,000 rules in turn: −37.8 to −45.3%.
+
+**On x86_64** the evaluation was counted, not timed (callgrind in WSL, a fixed number of evaluations of each case):
+against `3ad750b`, within 1%, but `names over items` against a `Document` +2.7%, `index in a variable` against one
++1.7%, `strings` +1.6% and `path` against a `Document` −9.1%; against 0.39.0 at most +1.9%. No case allocates more.
+So the Ryzen had nothing to time.
+
+**The tables.** `bench-table`, three copies: within 3% of #14's, but `names over items` against a `Document`, 1.95 →
+1.74 µs, which #14 had put down to placement, and the compile times, 0.52 → 0.49 µs and 19.1 → 18.4 (#71).
+`Document::parse` read 74.3 µs there, marked, where the page has 68: in a program of its own, 1,188,000 instructions
+and 65.2 to 66.2 µs at `3ad750b` and now, with Rust 1.100.1 and with 1.101.0, so the page keeps its number. The
+regular expression engine, aligned, three runs of each variant: without an interrupt every case within 2% of #14's,
+or a nanosecond; compiling the e-mail pattern 6.6 → 6.8 µs; the interrupt costs 3.7% over the 25 cases, two of them
+new with #70, and 3.9% over 0.39.0's 17, where #14 read 5.2.
+
+**The sizes.** The module 2,093,487 bytes, 791 KiB gzipped (0.39.0's 737.9: +7.2%; the budget is 800), 580 with
+brotli at quality 11 and 668 at 5; `jlens.global.js` 2,858,824 bytes, 1,129 KiB gzipped and 797 with brotli; the npm
+package unpacks to 5.1 MB. The JAR of the seven targets waits for CI's artifact, after the push.
+
+**The dependencies** still inside the three days' cooldown on 2026-12-24: `install-action` 2.91.7 is past it and
+came (`a164b735`); `thiserror` 2.0.24 is inside until 2026-12-26 12:18 UTC and fixes nothing jlens meets.
+jsonata-js's main branch, its release and `regress` have not moved.
