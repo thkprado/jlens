@@ -2862,6 +2862,17 @@ repository's other checks. On the M1, `cargo test --workspace`: 5,754 tests.
 to a string took 6.0 s, past its bound, 30 times the evaluation alone and 2 s; alone it takes 1.0 s, 15 times. The
 two tests with that bound now time the evaluation and its audit in each of up to three tries.
 
+**Limits that CI's Intel Mac passed**, found by the push (#15). In a debug build there, `[1..10000000] ~> $count()`
+took more than the 10 seconds that the suite gives it, for the first time. The code had not changed: 8.7 billion
+instructions at `3ad750b` and now, 0.6 s on the M1. Beside 30 busy processes on the M1's slow cores the case failed
+5 times of 5, and passes 5 of 5 now that a debug build has ten times the suite's limits, but for the cases that a
+limit has to stop. `cargo test` had stopped at that program, so most tests of #70 to #79 had not run on Intel. The
+59 programs, built for it, ran on the M1 with 8 at a time, about as slow as that runner, and with 16 and 24. Two
+loads of #72 and #79 passed their 8 s with 16; they and the others like them now have as much longer as the machine
+is slower, as `jlens-regress`'s tests do. With 24, a test of `reads` passed its 1 s: it now compares ten analyses
+with one of the same length. Two of different lengths do not do: the shorter fits between two turns of a busy
+machine, and the longer read 37 times it, where alone it is 4.
+
 **The evaluation**, on the M1, idle, `cargo xtask ab`, ten rounds:
 
 - `3ad750b` against `a164b735`, twice in each mode, plain and built aligned: −3.8 to +3.7% at the median. Only
@@ -2889,7 +2900,8 @@ new with #70, and 3.9% over 0.39.0's 17, where #14 read 5.2.
 
 **The sizes.** The module 2,093,487 bytes, 791 KiB gzipped (0.39.0's 737.9: +7.2%; the budget is 800), 580 with
 brotli at quality 11 and 668 at 5; `jlens.global.js` 2,858,824 bytes, 1,129 KiB gzipped and 797 with brotli; the npm
-package unpacks to 5.1 MB. The JAR of the seven targets waits for CI's artifact, after the push.
+package unpacks to 5.1 MB. The JAR of the seven targets, from CI's artifact of `225cb478` (run 51873132992):
+13,999,257 bytes, 2.3% over #14's and 10.4% over 0.39.0's.
 
 **The dependencies** still inside the three days' cooldown on 2026-12-24: `install-action` 2.91.7 is past it and
 came (`a164b735`); `thiserror` 2.0.24 is inside until 2026-12-26 12:18 UTC and fixes nothing jlens meets.
