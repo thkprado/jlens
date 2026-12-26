@@ -216,6 +216,17 @@ timeout, a limit an application does not set changes nothing.
    evaluated once and whole takes some 3 to 4% more steps than before. Compiling an expression
    counts nothing: no evaluation, and no limit of one, is there yet.
 
+   Since 0.41 #11 a call counts what it copies where no step did. Evaluating the arguments of a
+   call takes steps, which pay for a few; a partial application counts a visit for each that it is
+   given or leaves to supply (`?`), when it is made and each time it is called, past eight. A
+   parameter whose argument is left out takes no room, and so no count: with room for each, the
+   steps told nothing of a call of a function of 33,000. A lookup of a variable counts one visit for
+   each frame that it looks into, and for each parameter of those that are calls, past 64. Counting
+   in every lookup took 6% of a recursion's time, so an evaluation counts them only once something
+   can make so many: a function of more parameters, or `$eval` in a frame that deep, since the
+   functions of the text it was given nest their frames in one another, where an expression nests a
+   thousand at most.
+
 3. **The error is `U1006`**, with the limit as `value`: "The evaluation exceeded its budget of
    {{value}} steps". It is a new code because an application must tell an exhausted budget from
    a size limit (`U1001`, which carries only a message) without reading the message, as it
@@ -265,6 +276,11 @@ timeout, a limit an application does not set changes nothing.
    WebAssembly; measured, 0.8% natively (47% before) and 1.3% in WebAssembly (149% before).
    A timeout then fires up to *N* steps late, which is at most *N* times the largest step;
    regular expressions keep reading the clock at each of their checks.
+
+   A step that waits for the host has no largest: 256 calls of a function of 20 ms take five
+   seconds. So since 0.41 #11 the clock is also read after each call of a host function, before
+   each call back of a function it was given, and after the reads of a source
+   ([ADR 0010](0010-lazy-input.md)). None of them counts a step.
 
 ## Alternatives considered
 

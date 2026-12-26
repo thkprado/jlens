@@ -59,7 +59,9 @@ instead of exhausting memory, and so does a regular expression's match that hold
 to backtrack to than `Options::max_backtrack_stack` (7,864,320). See [Guardrails](../architecture/evaluator.md#guardrails).
 
 A timeout reads the clock every 256 steps (defined below), so it costs almost nothing, and
-fires at most 256 steps late; a regular expression reads it at each of its checks. Being a
+fires at most 256 steps late; a regular expression reads it at each of its checks. It is read too
+after each call of a host function, and after the reads of a [`Source`](#other-input-representations),
+up to 16 of them together while they are quick, as those take as long as your code does. Being a
 clock, it lets the same evaluation pass on a fast machine and fail on a slow one. `Options::max_steps` is a budget that does not depend on the machine: each node
 evaluated is a step, and so is each function a built-in or a host function calls back, each
 1,024 steps of compiling or matching a regular expression, and each 1,024 values a walk over arrays
@@ -142,8 +144,8 @@ a [`HostFunction`](https://docs.rs/jlens-core/latest/jlens_core/struct.HostFunct
   name holds a value or a function: binding one replaces the other.
 
 Host functions are `Send + Sync`, so bindings that hold them can be shared between threads. A
-host function runs to completion: a [timeout](#guardrails) is checked again only once it
-returns, or when it calls a function it received.
+host function runs to completion: a [timeout](#guardrails) is checked again once it returns, and
+each time it calls a function it received.
 
 ### Functions as arguments
 

@@ -5,9 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jlens_core::audit::AuditOptions;
 use jlens_core::reads::Reads;
 use jlens_core::{Bindings, Document, Error, Expression, HostFunction, Options};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
@@ -1018,4 +1019,40 @@ fn a_binding_refuses_a_builtin_inside_eval() {
     assert_eq!(error.code(), "D3121");
     let allowed = expr.evaluate(None, &Bindings::new()).unwrap();
     assert!(allowed.is_some_and(|now| now.is_string()));
+}
+
+/// A variable an evaluation works on and discards counts in its limits on every route: against a
+/// document, which converts the variables the expression reads, `([$p]; 1)` took 4 steps of the
+/// 199 it takes elsewhere, and built no array too long (0.41 #11).
+#[test]
+fn a_discarded_variable_counts_in_the_limits_on_every_route() {
+    let bindings = Bindings::new().var("p", (0..100_000).collect::<Vec<_>>());
+    let input = json!({"a": [1, 2]});
+    let document = Document::new(&input);
+    for (source, fewest) in [
+        ("([$p]; 1)", 90),
+        ("($q := [$p, $p]; 1)", 180),
+        ("($append($p, $p); 1)", 90),
+        ("($reverse($p); 1)", 90),
+        ("(a.$p; 1)", 180),
+        ("($map(a, function() { $p }); 1)", 5),
+    ] {
+        let expr = Expression::compile(source).unwrap();
+        let level = AuditOptions::decisions();
+        let steps = expr.evaluate_audited(Some(&input), &bindings, &Options::new(), &level);
+        let steps = steps.1.header.steps;
+        assert!(steps >= fewest, "{source}: {steps}");
+        for (options, code) in [
+            (Options::new().max_steps(steps), None),
+            (Options::new().max_steps(steps - 1), Some("U1006")),
+            (Options::new().max_array_length(1), Some("U1001")),
+        ] {
+            let elsewhere = expr.evaluate_with(Some(&input), &bindings, &options);
+            let against = expr.evaluate_document(&document, &bindings, &options);
+            for result in [elsewhere, against] {
+                let found = result.as_ref().err().map(|e| e.code());
+                assert_eq!(found, code, "{source}: {options:?}");
+            }
+        }
+    }
 }

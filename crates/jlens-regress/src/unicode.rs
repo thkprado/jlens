@@ -374,8 +374,11 @@ pub(crate) fn fold_set(mut cps: CodePointSet, steps: &Steps<'_>) -> CodePointSet
 
 /// jlens-regress: the complement of a folded set among the characters that fold to themselves
 /// (CharacterComplement, whose AllCharacters are those with the `v` and `i` flags).
-pub(crate) fn folded_complement(mut cps: CodePointSet) -> CodePointSet {
-    cps.add_set(with_folding_characters(CodePointSet::clone));
+pub(crate) fn folded_complement(mut cps: CodePointSet, steps: &Steps<'_>) -> CodePointSet {
+    let folding = with_folding_characters(CodePointSet::clone);
+    steps.count_intervals(cps.intervals().len() + folding.intervals().len());
+    cps.add_set(folding);
+    steps.count_intervals(cps.intervals().len());
     cps.inverted()
 }
 

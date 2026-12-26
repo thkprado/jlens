@@ -65,7 +65,9 @@ Options considered for the values that cross the boundary:
   this API. [ADR 0011](0011-host-callbacks.md) added that handle (`HostCall::function`) in 0.13.0.
 - The evaluator's hot path only gains match arms. Tracing needs no new event: a host call is a
   function call node, with its `enter` and `exit` events.
-- Host functions run to completion. The evaluation's timeout is checked again once they return.
+- Host functions run to completion. The evaluation's timeout is checked again once they return: at
+  each return since 0.41 #11, where it waited for the next of its reads of the clock, 256 steps
+  apart ([ADR 0018](0018-step-limit.md)). An error of the function's own comes before it.
 
 ## Amendment: host functions looked up on a miss (0.25)
 

@@ -1366,6 +1366,9 @@ impl<'n> Analysis<'n> {
                 let mut value = Vec::new();
                 for item in items {
                     let places = self.eval(item, context, scope);
+                    // The items of an array are copied, which the limits count though nothing
+                    // reads the array it makes: `([$x]; 1)` (0.41 #11).
+                    self.need(&places);
                     self.join(&mut value, places);
                 }
                 value
@@ -1587,6 +1590,9 @@ impl<'n> Analysis<'n> {
             self.group(&group.pairs, &context, carried.unwrap_or(scope), around);
             return self.built();
         }
+        // The items its last step gives for each of its context are copied, as an array
+        // constructor's are: `(a.$x; 1)`.
+        self.need(&context);
         context
     }
 
@@ -1949,6 +1955,8 @@ impl<'n> Analysis<'n> {
                     if name == "merge" || (name != "zip" && index >= native.params.len()) {
                         self.use_whole(&places);
                     }
+                    // It copies the items, as an array constructor does.
+                    self.need(&places);
                     self.join(&mut value, places);
                 }
                 value
@@ -2080,7 +2088,11 @@ impl<'n> Analysis<'n> {
         }
         let body = self.eval(&def.body, context, lambda);
         match name {
-            "map" => body,
+            "map" => {
+                // Whether the body gives nothing tells which items the result has.
+                self.need(&body);
+                body
+            }
             "reduce" => {
                 self.use_whole(&body);
                 self.join(&mut acc, body);
@@ -2484,6 +2496,50 @@ mod tests {
         let ast = crate::parse("count()").unwrap();
         let hiding = Bindings::new().var("count", true);
         assert!(variables(&ast).reads(&hiding, &[]).is_none());
+    }
+
+    /// What works on a value needs it, though nothing reads what that gives: its items are
+    /// copied, which the limits count (0.41 #11). Reading a variable, or giving another its
+    /// value, is no work.
+    #[test]
+    fn a_value_worked_on_and_discarded_is_needed() {
+        let one = json!({"bindings": {"p": {}}});
+        for source in [
+            "([$p]; 1)",
+            "($q := [$p, $p]; 1)",
+            "([[$p]]; 1)",
+            "([true ? $p : 2]; 1)",
+            "($append($p, 1); 1)",
+            "($reverse($p); 1)",
+            "($shuffle($p); 1)",
+            "($zip($p); 1)",
+            "($p[0]; 1)",
+            "($p#$i; 1)",
+            "($p.(1); 1)",
+        ] {
+            assert_eq!(reads(source), one, "{source}");
+        }
+        let both = json!({"input": {"a": {}}, "bindings": {"p": {}}});
+        for source in [
+            "(a.$p; 1)",
+            "(a@$o.$p; 1)",
+            "($map(a, function() { $p }); 1)",
+            "([a, $p]; 1)",
+        ] {
+            assert_eq!(reads(source), both, "{source}");
+        }
+        assert_eq!(reads("([$]; 1)")["input"], json!({}));
+        let none = json!({"bindings": {}});
+        for source in [
+            "($p; 1)",
+            "(($p); 1)",
+            "($q := $p; 1)",
+            "($q := (1; $p); 1)",
+            "(true ? $p : 1; 1)",
+            "($; 1)",
+        ] {
+            assert_eq!(reads(source), none, "{source}");
+        }
     }
 
     #[test]

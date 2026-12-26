@@ -28,8 +28,13 @@ use crate::value::{
     Shared, TUPLE_STREAM, Text, Value, Visits,
 };
 
-/// The variables a frame holds in a list; one more moves them to a table.
+/// The variables a frame holds in a list; one more moves them to a table. A list of more
+/// arguments counts a visit for each ([`Evaluator::visit_arguments`]).
 const FEW_VARS: usize = 8;
+
+/// The frames and the parameters that looking a variable up passes without counting them. An
+/// evaluation that may pass more counts each as a visit ([`Evaluator::far`]).
+const NEAR: usize = 64;
 
 /// The bytes of the longest name kept in place: a [`Name`] takes 16 bytes.
 const SHORT_NAME: usize = 14;
@@ -113,9 +118,12 @@ impl std::borrow::Borrow<[u8]> for Name {
 /// until they are too many to search one by one, as in the root frame of an evaluation with
 /// many bindings.
 enum Vars<'a> {
-    /// A lambda's call: the arguments, in the list that carried them, named by the parameters
-    /// of the function, so that the call allocates neither a list nor the names (0.26 #20).
+    /// The call of a lambda, or of a partial application of one: the arguments, in the list
+    /// that carried them, named by the parameters of the function, so that the call allocates
+    /// neither a list nor the names (0.26 #20). A parameter past them is undefined.
     Call(Rc<Function<'a>>, Vec<Value<'a>>),
+    /// A call whose body bound names of its own, with no block around them.
+    Body(Box<Body<'a>>),
     /// A frame that binds nothing yet, or one name, as a block often does: no list (0.27 #7).
     Empty,
     One(Name, Value<'a>),
@@ -123,10 +131,23 @@ enum Vars<'a> {
     Many(HashMap<Name, Value<'a>, foldhash::fast::RandomState>),
 }
 
+/// The variables of a [`Vars::Body`].
+struct Body<'a> {
+    function: Rc<Function<'a>>,
+    values: Vec<Value<'a>>,
+    /// The names the body bound that have no place in `values`, which hide the parameters: a
+    /// parameter whose argument was left out may be one. Never a `Body` nor a `Call`. The
+    /// arguments beside them stay where they are: moved to the table of a frame of many names,
+    /// the 33,000 parameters of each call of a function took 2.7 GB within 40,000 steps (0.41
+    /// #11).
+    named: Vars<'a>,
+}
+
 impl<'a> Vars<'a> {
     fn get(&self, name: &str) -> Option<&Value<'a>> {
         match self {
-            Vars::Call(function, values) => values.get(param(function, name)?),
+            Vars::Call(function, values) => argument(function, values, name),
+            Vars::Body(body) => body.get(name),
             Vars::Empty => None,
             Vars::One(n, value) => n.is(name).then_some(value),
             Vars::Few(vars) => vars.iter().find(|(n, _)| n.is(name)).map(|(_, v)| v),
@@ -140,13 +161,18 @@ impl<'a> Vars<'a> {
                 if let Some(slot) = param(function, name).and_then(|i| values.get_mut(i)) {
                     *slot = value;
                 } else {
-                    // A name of the lambda's body, bound with no block around it.
-                    let mut named = Vars::Few(Vec::with_capacity(values.len() + 1));
-                    for (param, value) in function.params().iter().zip(values.drain(..)) {
-                        named.set(param, value);
-                    }
-                    named.set(name, value);
-                    *self = named;
+                    *self = Vars::Body(Box::new(Body {
+                        function: function.clone(),
+                        values: std::mem::take(values),
+                        named: Vars::One(Name::new(name), value),
+                    }));
+                }
+            }
+            Vars::Body(body) => {
+                let place = param(&body.function, name);
+                match place.and_then(|i| body.values.get_mut(i)) {
+                    Some(slot) => *slot = value,
+                    None => body.named.set(name, value),
                 }
             }
             Vars::Empty => *self = Vars::One(Name::new(name), value),
@@ -173,19 +199,66 @@ impl<'a> Vars<'a> {
         }
     }
 
+    /// The parameters that a name looked up here may be compared with.
+    fn params(&self) -> usize {
+        let function = match self {
+            Vars::Call(function, _) => function,
+            Vars::Body(body) => &body.function,
+            _ => return 0,
+        };
+        function.lambda().map_or(0, |l| l.def.params.len())
+    }
+
     fn clear(&mut self) {
         match self {
             Vars::Few(vars) => vars.clear(),
             Vars::Many(vars) => vars.clear(),
-            Vars::Call(..) | Vars::Empty | Vars::One(..) => *self = Vars::Empty,
+            Vars::Call(..) | Vars::Body(_) | Vars::Empty | Vars::One(..) => *self = Vars::Empty,
         }
     }
 }
 
-/// The place of a parameter among a function's. Of two of one name the last holds, as when each
-/// was bound in turn.
+impl<'a> Body<'a> {
+    #[inline(never)]
+    fn get(&self, name: &str) -> Option<&Value<'a>> {
+        let named = self.named.get(name);
+        named.or_else(|| argument(&self.function, &self.values, name))
+    }
+}
+
+/// The argument in `values` of the parameter `name` of `function`: undefined when it was left
+/// out, which hides an outer variable of that name.
+#[inline]
+fn argument<'v, 'a>(
+    function: &Function<'a>,
+    values: &'v [Value<'a>],
+    name: &str,
+) -> Option<&'v Value<'a>> {
+    let place = param(function, name)?;
+    Some(values.get(place).unwrap_or(&Value::Undefined))
+}
+
+/// The place of a parameter among those of the lambda `function` is, or applies partially. Of
+/// two of one name the last holds, as when each was bound in turn.
+#[inline]
 fn param(function: &Function<'_>, name: &str) -> Option<usize> {
-    function.params().iter().rposition(|n| n == name)
+    match function {
+        Function::Lambda(lambda) => lambda.def.params.iter().rposition(|n| n == name),
+        _ => param_of_partial(function, name),
+    }
+}
+
+/// [`param`] of a partial application: of two of one name, the last of those its call supplies
+/// holds, which jsonata-js binds in a nearer frame than the others.
+#[inline(never)]
+fn param_of_partial(function: &Function<'_>, name: &str) -> Option<usize> {
+    let Function::Partial { args, .. } = function else {
+        return None;
+    };
+    let params = &function.lambda()?.def.params;
+    let last = params.iter().rposition(|n| n == name)?;
+    let supplied = |&i: &usize| matches!(args.get(i), Some(None)) && params[i] == name;
+    Some((0..=last).rev().find(supplied).unwrap_or(last))
 }
 
 /// Whether a value can reach a frame, so that a frame holding it may be part of a cycle.
@@ -232,6 +305,8 @@ impl<'a> Frame<'a> {
                 holders = 1;
                 Rc::strong_count(function) == 1 || values.iter().any(|v| frees(v, &mut holders))
             }
+            // Rare: `take_held` tells whether it does.
+            Vars::Body(_) => true,
             Vars::One(_, value) => frees(value, &mut holders),
             Vars::Few(vars) => vars.iter().any(|(_, v)| frees(v, &mut holders)),
             Vars::Many(vars) => vars.values().any(|v| frees(v, &mut holders)),
@@ -251,8 +326,19 @@ impl<'a> Frame<'a> {
                 pending.push(Held::Value(v));
             }
         };
-        match std::mem::replace(self.vars.get_mut(), Vars::Empty) {
-            Vars::Empty => {}
+        let mut vars = std::mem::replace(self.vars.get_mut(), Vars::Empty);
+        if let Vars::Body(body) = vars {
+            let Body {
+                function,
+                values,
+                named,
+            } = *body;
+            push(Value::Function(function));
+            values.into_iter().for_each(&mut push);
+            vars = named;
+        }
+        match vars {
+            Vars::Empty | Vars::Body(_) => {}
             Vars::Call(function, values) => {
                 push(Value::Function(function));
                 values.into_iter().for_each(&mut push);
@@ -308,10 +394,20 @@ impl<'a> Frame<'a> {
     /// Looks a variable up in this frame and its ancestors, then among the host functions and
     /// the built-ins.
     pub fn lookup(&self, name: &str) -> Value<'a> {
+        self.lookup_from(name, |_| {})
+    }
+
+    /// [`Self::lookup`], which gives `passes` the variables of each frame it looks into.
+    #[inline]
+    fn lookup_from(&self, name: &str, mut passes: impl FnMut(&Vars<'a>)) -> Value<'a> {
         let mut frame = self;
         loop {
-            if let Some(v) = frame.vars.borrow().get(name) {
-                return v.clone();
+            {
+                let vars = frame.vars.borrow();
+                passes(&vars);
+                if let Some(v) = vars.get(name) {
+                    return v.clone();
+                }
             }
             match &frame.parent {
                 Some(p) => frame = p,
@@ -321,13 +417,29 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// The root frame, which holds the evaluation's variables and the host functions.
-    fn root(&self) -> &Frame<'a> {
+    /// Whether more than [`NEAR`] frames are around this one. An expression nests its functions
+    /// and blocks a thousand deep at most; `$eval`, in a function of the text it was given,
+    /// nests as many as the steps make.
+    pub fn is_deep(&self) -> bool {
         let mut frame = self;
+        for _ in 0..NEAR {
+            match &frame.parent {
+                Some(parent) => frame = parent,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// The root frame, which holds the evaluation's variables and the host functions, and the
+    /// frames passed to reach it.
+    fn root(&self) -> (&Frame<'a>, usize) {
+        let (mut frame, mut passed) = (self, 0);
         while let Some(parent) = &frame.parent {
             frame = parent;
+            passed += 1;
         }
-        frame
+        (frame, passed)
     }
 
     /// The host function of a name, or else the built-in, as [`Self::builtin`] finds it but
@@ -340,28 +452,27 @@ impl<'a> Frame<'a> {
     }
 
     /// [`Self::lookup`] of a variable read in a lambda's body, which `param` places: when this
-    /// frame is a call of that lambda with all its parameters, the parameter's value, or for a
-    /// name that none of them has, the lookup from the frame above, without comparing the name
-    /// with theirs (0.32 #6). A frame of another kind, another lambda, a partial application,
-    /// or a call whose body bound a name of its own, takes the general lookup.
+    /// frame is a call of that lambda, or of a partial application of it, the parameter's value,
+    /// undefined when its argument was left out, or for a name that none of them has, the lookup
+    /// from the frame above, without comparing the name with theirs (0.32 #6). A frame of another
+    /// kind, another lambda, or a call whose body bound a name of its own, takes the general
+    /// lookup.
     #[inline]
-    fn lookup_param(&self, name: &str, param: Param) -> Value<'a> {
+    fn lookup_param(&self, name: &str, param: Param, passes: impl FnMut(&Vars<'a>)) -> Value<'a> {
         if param.lambda != 0
             && let Vars::Call(function, values) = &*self.vars.borrow()
-            && let Function::Lambda(lambda) = &**function
-            && lambda.params.is_none()
+            && let Some(lambda) = function.lambda()
             && Arc::as_ptr(&lambda.def) as usize == param.lambda
         {
             if let Some(value) = values.get(param.index as usize) {
                 return value.clone();
             }
-            if param.index == Param::NONE
-                && let Some(parent) = &self.parent
-            {
-                return parent.lookup(name);
-            }
+            return match &self.parent {
+                Some(parent) if param.index == Param::NONE => parent.lookup_from(name, passes),
+                _ => Value::Undefined,
+            };
         }
-        self.lookup(name)
+        self.lookup_from(name, passes)
     }
 
     /// The value of a host function, or else of a built-in one, kept in the root frame once it
@@ -415,7 +526,7 @@ const KEYS_AT_ONCE: usize = 4_096;
 
 /// How many steps a timeout lets pass between two reads of the clock (ADR 0018): reading it
 /// costs about as much as a step, more in WebAssembly, and a timeout fires at most this many
-/// steps late.
+/// steps late. What waits for the host reads it too: a host function's call, a source's read.
 const CLOCK_EVERY: u64 = 256;
 
 /// The length from which a string or regex literal's comparison with the one kept for its node,
@@ -523,6 +634,11 @@ pub(crate) struct Evaluator<'t, 'a> {
     /// Whether the evaluation has joined strings with `&` into a rope ([`Text::Joined`]), whose
     /// reads each step then counts: set with [`Self::watched`].
     ropes: bool,
+    /// Whether looking a variable up may pass more than [`NEAR`] frames and parameters, which
+    /// each lookup then counts ([`Self::look_far`]): set by what can make so many, a function of
+    /// more parameters or `$eval` in a deep frame. Reading `$sum` under 100,000 frames took 2 ms,
+    /// a step (0.41 #11).
+    far: bool,
     /// The bytes copied by reading ropes on this thread ([`crate::text::copied`]) when the
     /// evaluation last counted them, less what was too few for a visit.
     copied: Cell<u64>,
@@ -746,6 +862,8 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
         // `Callable::call` made, or on one the host function moved to. `call_host` puts the floor
         // of the evaluation's back (0.40 #52).
         ev.stack_floor = crate::stack::floor();
+        // The host function may have taken any time since its call, or since the last call back.
+        ev.timeout()?;
         let func = self.args.get(index).cloned().unwrap_or_default();
         let args = args
             .iter()
@@ -851,10 +969,10 @@ fn evaluate_above<'t, 'a, 'v, R>(
     if let Some(shared) = &source
         && (started.is_some() || limits_cancel)
     {
-        shared.stop_at(value::Stops {
-            timeout: started.zip(limits.timeout),
-            cancel_token: limits.cancel_token.clone(),
-        });
+        shared.stop_at(value::Stops::new(
+            started.zip(limits.timeout),
+            limits.cancel_token.clone(),
+        ));
     }
     let mut ev = Evaluator {
         depth: 0,
@@ -876,6 +994,7 @@ fn evaluate_above<'t, 'a, 'v, R>(
         tracer,
         watched: source.is_some() || limits_cancel,
         ropes: false,
+        far: false,
         copied: Cell::new(0),
         source,
         literals: Vec::new(),
@@ -937,6 +1056,9 @@ fn evaluate_above<'t, 'a, 'v, R>(
             poll: &ev,
         };
         let out = finish(output)?;
+        if let Some(shared) = &ev.source {
+            shared.look_at_last_reads();
+        }
         Ok((v, out))
     });
     // What was read after the last step counts where an error ends the evaluation too: a
@@ -1184,6 +1306,33 @@ impl<'a> Evaluator<'_, 'a> {
             self.watch_ropes();
         }
         crate::text::read(bytes);
+    }
+
+    /// Readies the evaluation of a text `$eval` was given in the frame `env`: the functions the
+    /// text defines nest their frames in it, and one may call `$eval` in turn ([`Self::far`]).
+    pub(crate) fn enter_text(&mut self, env: &Env<'a>) {
+        self.far = self.far || env.is_deep();
+    }
+
+    /// [`variable`] while lookups are counted ([`Self::far`]): the frames looked into and the
+    /// parameters of those that are calls, a visit each when they are more than [`NEAR`].
+    #[inline(never)]
+    fn look_far(
+        &self,
+        name: &str,
+        param: Param,
+        input: &Value<'a>,
+        env: &Env<'a>,
+    ) -> Result<Value<'a>> {
+        if name.is_empty() {
+            return Ok(variable(name, param, input, env));
+        }
+        let mut passed = 0;
+        let value = env.lookup_param(name, param, |vars| passed += 1 + vars.params());
+        if passed > NEAR {
+            self.visit(passed)?;
+        }
+        Ok(value)
     }
 
     /// Turns on the count of rope reads: from now on, each step counts those since the last.
@@ -1456,6 +1605,18 @@ impl<'a> Evaluator<'_, 'a> {
         }
     }
 
+    /// Counts the arguments of a call or a partial application that are copied or left out (`?`),
+    /// a visit each when they are more than [`FEW_VARS`]: evaluating the others takes steps, as
+    /// evaluating the call does, which pay for a few. A `?` took none: 2,000 applications of
+    /// 10,000 of them took 480 MB within 10,000 steps (0.41 #11).
+    #[inline]
+    fn visit_arguments(&self, arguments: usize) -> Result<()> {
+        if arguments > FEW_VARS {
+            return self.visit(arguments);
+        }
+        Ok(())
+    }
+
     /// Counts the visits of reading or copying `bytes` of strings, one for each
     /// [`crate::text::BYTES_PER_VISIT`] (0.39 #41).
     #[inline]
@@ -1681,6 +1842,9 @@ impl<'a> Evaluator<'_, 'a> {
             NodeKind::Descendant => {
                 descendants(input, self.limits.max_array_length, &mut self.visits())?
             }
+            NodeKind::Parent { label, .. } if self.far => {
+                self.look_far(label, Param::default(), input, env)?
+            }
             NodeKind::Parent { label, .. } => env.lookup(label),
             NodeKind::Condition {
                 condition,
@@ -1755,14 +1919,18 @@ impl<'a> Evaluator<'_, 'a> {
             NodeKind::Function { procedure, args } => {
                 self.call(expr, procedure, args, input, env, None)?
             }
+            NodeKind::Variable { name, param } if self.far => {
+                self.look_far(name, *param, input, env)?
+            }
             NodeKind::Variable { name, param } => variable(name, *param, input, env),
-            NodeKind::Lambda(def) => Value::function(Function::Lambda(Lambda {
-                def: def.clone(),
-                params: None,
-                validate: true,
-                input: input.clone(),
-                env: env.clone(),
-            })),
+            NodeKind::Lambda(def) => {
+                self.far = self.far || def.params.len() > NEAR;
+                Value::function(Function::Lambda(Lambda {
+                    def: def.clone(),
+                    input: input.clone(),
+                    env: env.clone(),
+                }))
+            }
             NodeKind::Partial { procedure, args } => {
                 self.partial(expr, procedure, args, input, env)?
             }
@@ -1829,8 +1997,9 @@ impl<'a> Evaluator<'_, 'a> {
         // Fields of a single input or variable (`a.b.c`, `$x.a.b`): the general path would wrap
         // the input and each field in sequences, then unwrap the singleton. The last field may
         // hold an array, which the general path returns as it is unless it is a sequence; an
-        // array met before the last field takes the general path, which iterates it. The
-        // steps' depth is counted as if they were evaluated, and so are their steps (ADR 0018).
+        // array met before the last field takes the general path, which iterates it, and so does
+        // a variable whose lookup is counted. The steps' depth is counted as if they were
+        // evaluated, and so are their steps (ADR 0018).
         let plain = !keep_singleton_array
             && expr
                 .held_attrs()
@@ -1856,7 +2025,7 @@ impl<'a> Evaluator<'_, 'a> {
                 is_plain_step(step)
                     && match step.kind {
                         NodeKind::Name { .. } => true,
-                        NodeKind::Variable { .. } => ii == 0,
+                        NodeKind::Variable { .. } => ii == 0 && !self.far,
                         _ => false,
                     }
             })
@@ -3271,10 +3440,11 @@ impl<'a> Evaluator<'_, 'a> {
             // The user probably forgot the leading `$`.
             return Err(err_at("T1005", expr).with("token", step_name));
         }
-        // A lambda's frame gives its list back when the call ends, so only a lambda takes one;
-        // the list of a built-in function goes with its arguments.
+        // A lambda's frame gives its list back when the call ends, so only a lambda takes one,
+        // or a partial application of one; the list of a built-in function goes with its
+        // arguments.
         let mut evaluated = match &proc {
-            Value::Function(f) if matches!(**f, Function::Lambda(_)) => match self.lists.pop() {
+            Value::Function(f) if f.lambda().is_some() => match self.lists.pop() {
                 Some(mut list) => {
                     list.reserve_exact(args.len() + 1);
                     list
@@ -3331,8 +3501,9 @@ impl<'a> Evaluator<'_, 'a> {
             return Ok(None);
         };
         // The general path evaluates nodes at most four levels below this one: the predicate's
-        // field, in `$count(items[code = "x"])`.
+        // field, in `$count(items[code = "x"])`. It also counts what its lookups pass.
         if self.tracer.is_some()
+            || self.far
             || self.depth + 4 > self.limits.max_depth
             || !is_plain_step(procedure)
             || !is_plain_step(arg)
@@ -3673,9 +3844,9 @@ impl<'a> Evaluator<'_, 'a> {
         unwrapped: bool,
     ) -> Result<Value<'a>> {
         let input = match func {
-            Value::Function(f) if unwrapped => match &**f {
-                Function::Lambda(lambda) => lambda.input.clone(),
-                _ => Value::Null,
+            Value::Function(f) if unwrapped => match f.lambda() {
+                Some(lambda) => lambda.input.clone(),
+                None => Value::Null,
             },
             _ => Value::Null,
         };
@@ -3814,9 +3985,9 @@ impl<'a> Evaluator<'_, 'a> {
         };
         match &**f {
             Function::Lambda(lambda) => {
-                let args = match (&lambda.def.signature, lambda.validate) {
-                    (Some(sig), true) => sig.validate(args, input, &mut self.visits())?,
-                    _ => args,
+                let args = match &lambda.def.signature {
+                    Some(sig) => sig.validate(args, input, &mut self.visits())?,
+                    None => args,
                 };
                 self.apply_lambda(f, lambda, args)
             }
@@ -3852,6 +4023,10 @@ impl<'a> Evaluator<'_, 'a> {
                 target,
                 args: bound,
             } => {
+                self.visit_arguments(bound.len())?;
+                if let Function::Lambda(lambda) = &**target {
+                    return self.apply_partial(f, lambda, bound, args);
+                }
                 let mut supplied = args.into_iter().enumerate();
                 // jsonata-js passes the arguments it bound as they are, and the others as the
                 // call to the partial application received them.
@@ -3979,27 +4154,68 @@ impl<'a> Evaluator<'_, 'a> {
         let (floor, depth) = (self.stack_floor, self.depth);
         let result = host.call(args, input, limit, &HostCaller::new(self, args, env));
         (self.stack_floor, self.depth) = (floor, depth);
-        result
+        let value = result?;
+        // The call took as long as the host did and spent a few steps, of the 256 between two
+        // reads of the clock: a function of 20 ms ran 83 to 248 times under a timeout of 100
+        // ms, and the last few calls of an evaluation passed any (0.41 #11).
+        self.timeout()?;
+        Ok(value)
     }
 
+    /// The call of `function`, the lambda `lambda` or a partial application of it. In line in
+    /// each of its two callers: every call of a lambda goes through one.
+    #[inline(always)]
     fn apply_lambda(
         &mut self,
         function: &Rc<Function<'a>>,
         lambda: &Lambda<'a>,
         mut args: Vec<Value<'a>>,
     ) -> Result<Value<'a>> {
-        // Missing arguments are undefined so that they shadow outer variables.
-        args.resize_with(lambda.params().len(), Value::default);
+        // Those left out are undefined ([`argument`]) and take no place: with one for each
+        // parameter, the calls of a function of 33,000 took 2.9 GB within 40,000 steps (0.41
+        // #11).
+        args.truncate(lambda.def.params.len());
         // The frame is new, or one kept unshared, so no value reaches it, and the arguments
         // cannot: it joins a cycle only by a later binding of a closure, which `bind` records,
         // as it does for a block's frame, or by a transform storing a closure that reaches it
-        // into an object it holds, which the transform records (0.32 #21). Recorded here, with its weak reference, a call or a
-        // tuple whose values hold an object or a function would never give its frame back
-        // (0.32 #20).
+        // into an object it holds, which the transform records (0.32 #21). Recorded here, with
+        // its weak reference, a call or a tuple whose values hold an object or a function would
+        // never give its frame back (0.32 #20).
         let frame = self.frame(&lambda.env, Vars::Call(function.clone(), args));
         let result = self.eval(&lambda.def.body, &lambda.input, &frame);
         self.release(frame);
         result
+    }
+
+    /// The call of `function`, a partial application of `lambda` that keeps the arguments
+    /// `bound`: those `args` supplies go in the places left. As in jsonata-js, a partial
+    /// application is not checked against the lambda's signature, nor is its call.
+    #[inline(never)]
+    fn apply_partial(
+        &mut self,
+        function: &Rc<Function<'a>>,
+        lambda: &Lambda<'a>,
+        bound: &[Option<Value<'a>>],
+        mut args: Vec<Value<'a>>,
+    ) -> Result<Value<'a>> {
+        // The arguments past the places are left out, and a place past them is undefined. From
+        // the last place down, each argument moves up to its own, or is there: what it takes the
+        // place of has moved.
+        let mut place = bound.iter().filter(|b| b.is_none()).count();
+        args.truncate(place);
+        let supplied = args.len();
+        args.resize_with(bound.len(), Value::default);
+        for (i, b) in bound.iter().enumerate().rev() {
+            if let Some(value) = b {
+                args[i] = value.clone();
+                continue;
+            }
+            place -= 1;
+            if place < supplied {
+                args.swap(place, i);
+            }
+        }
+        self.apply_lambda(function, lambda, args)
     }
 
     /// Partial application (jsonata-js `evaluatePartialApplication`).
@@ -4011,6 +4227,7 @@ impl<'a> Evaluator<'_, 'a> {
         input: &Value<'a>,
         env: &Env<'a>,
     ) -> Result<Value<'a>> {
+        self.visit_arguments(args.len())?;
         let mut evaluated = Vec::with_capacity(args.len());
         for a in args {
             evaluated.push(if matches!(a.kind, NodeKind::Placeholder) {
@@ -4034,23 +4251,16 @@ impl<'a> Evaluator<'_, 'a> {
             });
         };
         Ok(match &**f {
+            // By place, as a built-in's: bound to their names in a frame around the call's, as in
+            // jsonata-js, a place and a name for each parameter took 1.3 GB for 2,000
+            // applications of a function of 10,000, and a partial application of another chained
+            // the frames, which each lookup of an outer variable passed (0.41 #11).
             Function::Lambda(lambda) => {
-                let frame = self.child(&lambda.env);
-                let mut unbound = Vec::new();
-                for (index, param) in lambda.params().iter().enumerate() {
-                    match evaluated.get(index) {
-                        Some(None) => unbound.push(param.clone()),
-                        Some(Some(v)) => self.bind(&frame, param, v.clone()),
-                        None => self.bind(&frame, param, Value::Undefined),
-                    }
-                }
-                Value::function(Function::Lambda(Lambda {
-                    def: lambda.def.clone(),
-                    params: Some(unbound.into()),
-                    validate: false,
-                    input: lambda.input.clone(),
-                    env: frame,
-                }))
+                evaluated.truncate(lambda.def.params.len());
+                Value::function(Function::Partial {
+                    target: f.clone(),
+                    args: evaluated,
+                })
             }
             Function::Native(_)
             | Function::Host(_)
@@ -4086,19 +4296,56 @@ impl<'a> Evaluator<'_, 'a> {
                 target,
                 args: bound,
             } => {
+                self.visit_arguments(bound.len())?;
                 let mut supplied = evaluated.into_iter();
+                let mut full: Vec<_> = bound
+                    .iter()
+                    .map(|b| match b {
+                        Some(v) => Some(v.clone()),
+                        None => supplied.next().unwrap_or(Some(Value::Undefined)),
+                    })
+                    .collect();
+                if let Function::Lambda(lambda) = &**target {
+                    self.hide_namesakes(&lambda.def.params, bound, &mut full)?;
+                }
                 Value::function(Function::Partial {
                     target: target.clone(),
-                    args: bound
-                        .iter()
-                        .map(|b| match b {
-                            Some(v) => Some(v.clone()),
-                            None => supplied.next().unwrap_or(Some(Value::Undefined)),
-                        })
-                        .collect(),
+                    args: full,
                 })
             }
         })
+    }
+
+    /// Of the parameters of one name, gives the arguments that applications before bound, those
+    /// of `bound`, what this one binds in `full`: in jsonata-js each binds its arguments in a
+    /// frame inside the one before. `function($a, $a){$a}(?, 1)(2)` is a function that gives 2.
+    fn hide_namesakes(
+        &self,
+        params: &[String],
+        bound: &[Option<Value<'a>>],
+        full: &mut Vec<Option<Value<'a>>>,
+    ) -> Result<()> {
+        let mut places = bound.iter().zip(&*full);
+        if !places.any(|(before, now)| before.is_none() && now.is_some()) {
+            return Ok(());
+        }
+        self.visit_arguments(params.len())?;
+        // Where this application last binds each name, up to the parameter looked at.
+        let mut binds: HashMap<&str, usize, foldhash::fast::RandomState> = HashMap::default();
+        for (place, name) in params.iter().enumerate() {
+            if matches!(bound.get(place), Some(None)) {
+                if full[place].is_some() {
+                    binds.insert(name, place);
+                }
+            } else if let Some(&from) = binds.get(&**name) {
+                // Past those bound, a parameter was left out, which bound it to undefined.
+                if full.len() <= place {
+                    full.resize(place + 1, Some(Value::Undefined));
+                }
+                full[place] = full[from].clone();
+            }
+        }
+        Ok(())
     }
 
     /// `lhs ~> rhs` (jsonata-js `evaluateApplyExpression`).
@@ -4166,7 +4413,10 @@ impl<'a> Evaluator<'_, 'a> {
         // The `$clone` a transform copies with: a variable of the host's, or else its function
         // or the built-in. Never one the expression binds (jsonata-js#871), so no transform
         // changes the input.
-        let root = env.root();
+        let (root, passed) = env.root();
+        if passed > NEAR {
+            self.visit(passed)?;
+        }
         let host = root.vars.borrow().get(HOST_CLONE).cloned();
         let clone = host.unwrap_or_else(|| root.function("clone"));
         if !clone.is_function() {
@@ -4274,15 +4524,6 @@ impl<'a> Evaluator<'_, 'a> {
     }
 }
 
-impl<'a> Lambda<'a> {
-    pub(crate) fn params(&self) -> &[String] {
-        match &self.params {
-            Some(p) => p,
-            None => &self.def.params,
-        }
-    }
-}
-
 /// The functions [`Evaluator::aggregate`] computes from the items of an array.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Aggregate {
@@ -4340,7 +4581,7 @@ fn variable<'a>(name: &str, param: Param, input: &Value<'a>, env: &Env<'a>) -> V
             other => other.clone(),
         }
     } else {
-        env.lookup_param(name, param)
+        env.lookup_param(name, param, |_| {})
     }
 }
 

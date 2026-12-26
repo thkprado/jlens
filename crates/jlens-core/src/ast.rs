@@ -636,7 +636,9 @@ impl Attrs {
 /// value in a frame that calls that lambda: one of its parameters, or none, so that the lookup
 /// starts in the frame above without comparing the name with theirs (0.32 #6). Set when the
 /// expression is processed. The evaluator uses it only once the frame shows a call of that
-/// lambda, with all its parameters, so a place that does not fit is never used.
+/// lambda, or of a partial application of it, so a place that does not fit is never used. A
+/// lambda with two parameters of one name has none set: which of them holds depends on those
+/// that a partial application supplied.
 ///
 /// It is the evaluator's: a program that reads the tree matches a variable as
 /// `NodeKind::Variable { name, .. }`.

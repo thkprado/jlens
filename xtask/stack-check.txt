@@ -33,8 +33,10 @@ jlens-core::functions::collections::FirstFields::kept_level  One level per level
 jlens-core::reads::<Read as Serialize>::serialize  A Read is as deep as the expression's paths, whose steps the parser caps at 1,000 levels (U1001).
 jlens-core::eval::Evaluator::ropes_read  The poll it reaches through `visit` reads the ropes again only once as many bytes were copied since, a count this read reset: two levels.
 jlens-core::eval::Evaluator::transform  Applies the transform's `$clone` copy, a built-in function, which applies nothing further.
-jlens-core::eval::Evaluator::apply_inner  A partial application's target is a built-in, host, transform or regex function, never a partial application or a lambda: one level more.
-jlens-core::eval::Vars::set  Sets the names on the `Vars::Few` it has just made, which does not recurse: one level.
+jlens-core::eval::Evaluator::apply_inner  A partial application's target is a built-in, host, transform or regex function, never a partial application: one level more. One of a lambda evaluates the lambda's body, which `eval` guards.
+jlens-core::eval::Vars::get  A `Body` keeps the names that a call's body bound in a `Vars` that is never a `Body` nor a `Call`: one level more.
+jlens-core::eval::Vars::set  As `Vars::get`.
+jlens-core::eval::<Vars as Drop>::drop  As `Vars::get`; the values it holds drop on a stack that grows.
 jlens-core::value::<Finished as Inspect>::*  Forwards to the value it holds: one level.
 jlens-core::value::<Only as Sources>::*  Forwards to the source it wraps: one level.
 jlens-core::audit::<AuditNode as Drop>::drop  Nodes nest at most `MAX_TREE_DEPTH` (250) levels, which a thread of 1 MiB drops; on a smaller stack, `drop_tree` drops a tree without recursion, as the bindings do. A `Drop` of its own would keep callers from moving a node's fields out.

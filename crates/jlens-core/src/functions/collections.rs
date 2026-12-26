@@ -128,6 +128,7 @@ pub(super) fn reduce<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
     if arity < 2 {
         return Err(Error::new("D3050").with("index", 1));
     }
+    let room = super::call_room(&func, arity.min(4));
     let items = items_of(&sequence);
     let init = arg(&a, 2);
     let (mut result, mut index) = if init.is_undefined() && !items.is_empty() {
@@ -136,7 +137,9 @@ pub(super) fn reduce<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call
         (init, 0)
     };
     while index < items.len() {
-        let mut args = vec![result, items[index].clone()];
+        let mut args = Vec::with_capacity(room);
+        args.push(result);
+        args.push(items[index].clone());
         if arity >= 3 {
             args.push(Value::Number(index as f64));
         }
@@ -305,7 +308,7 @@ fn field_objects<'a>(o: &value::Object<'a>) -> Vec<Value<'a>> {
     o.borrow()
         .iter()
         .map(|(k, v)| {
-            let mut m = Map::default();
+            let mut m = Map::with_capacity(1);
             m.insert(k.clone(), v.clone());
             Value::object(m)
         })
@@ -1019,6 +1022,7 @@ pub(super) fn eval<'a>(ev: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, c: &Call<'
         ),
         focus => focus,
     };
+    ev.enter_text(c.env);
     // The text is parsed and runs under the evaluation's limits, so reaching one is no error of
     // the text's own: it passes through, located at this call (ADR 0018, compatibility page).
     // The parser's own errors are its syntax errors, and the limit on its nesting (`U1001`).

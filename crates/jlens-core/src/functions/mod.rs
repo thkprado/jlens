@@ -580,6 +580,18 @@ pub(crate) fn merge_sort<T: Clone>(
     Ok(out)
 }
 
+/// The room for the list of the `given` arguments of a call of `func`, to which the call of a
+/// partial application of a lambda adds those it keeps: it grew once for each item otherwise.
+pub(super) fn call_room(func: &Value<'_>, given: usize) -> usize {
+    match func {
+        Value::Function(f) => match &**f {
+            Function::Partial { args, .. } if f.lambda().is_some() => args.len().max(given),
+            _ => given,
+        },
+        _ => given,
+    }
+}
+
 /// The arguments passed to the function argument of `$map`, `$filter`, `$each`, ...: the value,
 /// then the index (or key) and the whole collection if the function declares them.
 pub(crate) fn hof_args<'a>(
@@ -592,7 +604,8 @@ pub(crate) fn hof_args<'a>(
         Value::Function(f) => f.arity(),
         _ => 1,
     };
-    let mut args = vec![a1];
+    let mut args = Vec::with_capacity(call_room(func, arity.clamp(1, 3)));
+    args.push(a1);
     if arity >= 2 {
         args.push(a2);
     }

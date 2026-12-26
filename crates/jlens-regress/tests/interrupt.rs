@@ -91,7 +91,20 @@ fn compiling_asks_the_interrupt() {
         ("alternative properties", r"\p{C}|".repeat(2_000), "u", 972),
         ("classes", classes(200), "u", 95),
         ("classes, closed", classes(200), "iu", 171),
-        ("class sets", r"[\p{L}--\P{Lu}]".repeat(500), "iv", 490),
+        ("class sets", r"[\p{L}--\P{Lu}]".repeat(500), "iv", 460),
+        // Each complement is taken among some 1,400 ranges.
+        (
+            "complements",
+            format!("[{}]", r"\S\P{Lu}".repeat(500)),
+            "iv",
+            309,
+        ),
+        (
+            "nested complements",
+            format!("{}a{}", "[^".repeat(250), "]".repeat(250)).repeat(4),
+            "iv",
+            159,
+        ),
         ("ranges", "[\0-\u{ffff}]".repeat(500), "i", 11),
         (
             "different ranges",

@@ -702,7 +702,9 @@ that of the native targets, on any thread; see the
 another thread, and interrupting the thread does not stop an evaluation: use `timeout` or
 `maxSteps`.
 
-A timeout reads the clock, so the same evaluation can pass on one machine and fail on another.
+A timeout reads the clock, so the same evaluation can pass on one machine and fail on another. It
+does not stop a function of yours while it runs, nor the read of a `Map` or a `List`: the evaluation
+stops when that returns.
 `maxSteps` does not depend on the machine: each node evaluated is a step, and so is each function
 a built-in or a host function calls back, each 1,024 steps of compiling or matching
 a regular expression, and each 1,024 values a walk over arrays and objects visits. The same expression, input and options take the same steps on every machine,

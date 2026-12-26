@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use jlens_core::audit::{AuditOptions, OutcomeKind};
 use jlens_core::{Bindings, Document, Error, Expression, HostFunction, Options};
@@ -705,7 +706,7 @@ fn callables_check_the_timeout_and_the_cancellation() {
     });
     let b = Bindings::new().function("forever", forever);
     let expr = Expression::compile("$forever(function() { 1 })").unwrap();
-    let options = Options::new().timeout(std::time::Duration::from_millis(20));
+    let options = Options::new().timeout(Duration::from_millis(20));
     let err = expr.evaluate_with(None, &b, &options).unwrap_err();
     assert_eq!(err.code(), "D1012");
 
@@ -722,6 +723,70 @@ fn callables_check_the_timeout_and_the_cancellation() {
     let options = Options::new().cancel_token(token);
     let err = expr.evaluate_with(None, &b, &options).unwrap_err();
     assert_eq!(err.code(), "U1003");
+}
+
+/// A host function takes any time and spends a few steps, of the 256 between two reads of the
+/// clock: under a timeout of 100 ms, `$map` called one of 20 ms 248 times, and an evaluation whose
+/// calls were its last steps, or were made back by the host, passed any (0.41 #11).
+#[test]
+fn a_timeout_stops_at_the_host_call_that_passes_it() {
+    const TIMEOUT: Duration = Duration::from_millis(10);
+    let run = |source: &str| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow = |fail: bool| {
+            let calls = calls.clone();
+            HostFunction::new(1, move |args, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(2 * TIMEOUT);
+                match fail {
+                    true => Err(Error::new("D3137")),
+                    false => Ok(args[0].clone()),
+                }
+            })
+        };
+        // Calls `$f` until it fails, with a pause after each.
+        let paced = HostFunction::new(1, |_, call| {
+            let f = call.function(0).unwrap();
+            for _ in 0..20 {
+                f.call(&[])?;
+                std::thread::sleep(2 * TIMEOUT);
+            }
+            Ok(Some(json!("passed")))
+        });
+        let b = Bindings::new()
+            .function("slow", slow(false))
+            .function("fail", slow(true))
+            .function("paced", paced)
+            .function(
+                "count",
+                HostFunction::new(0, {
+                    let calls = calls.clone();
+                    move |_, _| Ok(Some(json!(calls.fetch_add(1, Ordering::Relaxed))))
+                }),
+            );
+        let options = Options::new().timeout(TIMEOUT);
+        let result = Expression::compile(source)
+            .unwrap()
+            .evaluate_with(None, &b, &options);
+        let code = result.map_err(|e| e.code().to_owned());
+        (code, calls.load(Ordering::Relaxed))
+    };
+    let late = Err("D1012".to_owned());
+    for source in [
+        "$map([1..20], $slow)",
+        "$slow(?)($slow(1))",
+        "[1..20].$slow($)",
+        "$slow($slow($slow(1)))",
+        "$slow(1)",
+        "($f := function($n) { $n = 0 ? 0 : ($slow($n); $f($n - 1)) }; $f(20))",
+    ] {
+        assert_eq!(run(source), (late.clone(), 1), "{source}");
+    }
+    let (result, calls) = run("$paced(function() { $count() })");
+    assert_eq!(result, late);
+    assert!(calls <= 1, "called back {calls} times");
+    // The error of a function that fails is its own.
+    assert_eq!(run("$fail(1)"), (Err("D3137".to_owned()), 1));
 }
 
 #[test]

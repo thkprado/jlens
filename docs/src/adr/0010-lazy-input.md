@@ -557,3 +557,22 @@ million items, some 40 bytes in JavaScript, took 294 MB and 300 ms to read under
 
 A level read whole with what it holds, such as an item of an array that is not of objects, is still
 one call, and so are the sources of Python and Java, whose arrays hold as many items as they say.
+
+## Amendment: the clock read after a read (0.41)
+
+A read takes as long as the host does, and one step may make many: `rows.customer` reads a level of
+each row, and fifty rows of 100 ms each were read whole under a timeout of 100 ms, as the clock was
+read every 256 steps (0.41 #11).
+
+1. **The evaluation looks at its timeout and its token after a read**, of a level, a field, an item
+   or a length. What it finds fails the evaluation as a level that cannot be read does (decision
+   6), with its own error, `D1012` or `U1003`, at the next step or at the end.
+2. **Quick reads go together.** Reading the clock after each took a fifth of the time of reading a
+   field of each `dict` of a list in Python. After one that took 10 µs or less, the next look is
+   four reads away, then sixteen, and no more; after one that took longer, the next read is looked
+   at. So where each read is slow, the one that passes the timeout is the last, and where a slow
+   one comes after quick ones, at most fifteen follow it. The token, an atomic load, is read each
+   time, and once more when the result is written.
+3. **Once a read has failed the evaluation, no other is made**: the step that reads a level of each
+   item of a list read the others too, each as long as the host takes, for a result that nothing
+   would see.

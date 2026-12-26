@@ -57,7 +57,9 @@ impl<'a, 'p> Processor<'a, 'p> {
     pub fn process_body(&mut self, mut raw: Raw, steps: usize) -> Result<Node> {
         let mut root = self.process(&mut raw)?;
         // The ancestors the root still seeks, each with how many steps out it is.
-        let sought: Vec<(SlotId, usize)> = ancestry(&root, self.visits)?
+        let mut sought = Vec::new();
+        pass_ancestry(&mut root, &mut sought, self.visits)?;
+        let sought: Vec<(SlotId, usize)> = sought
             .into_iter()
             .map(|slot| (slot, usize::try_from(self.slots[slot].level).unwrap_or(0)))
             .collect();
@@ -329,8 +331,8 @@ impl<'a, 'p> Processor<'a, 'p> {
     ) -> Result<Vec<SortTerm>> {
         let mut out = Vec::with_capacity(self.room(terms.len()));
         for (descending, expr) in terms {
-            let expr = self.process(expr)?;
-            seeking.extend(ancestry(&expr, self.visits)?);
+            let mut expr = self.process(expr)?;
+            pass_ancestry(&mut expr, seeking, self.visits)?;
             out.push(SortTerm {
                 descending: *descending,
                 expr,
@@ -375,8 +377,8 @@ impl<'a, 'p> Processor<'a, 'p> {
     ) -> Result<()> {
         out.reserve_exact(self.room(raws.len()));
         for raw in raws {
-            let node = self.process(raw)?;
-            seeking.extend(ancestry(&node, self.visits)?);
+            let mut node = self.process(raw)?;
+            pass_ancestry(&mut node, seeking, self.visits)?;
             out.push(node);
         }
         Ok(())
@@ -404,7 +406,7 @@ impl<'a, 'p> Processor<'a, 'p> {
 
     #[inline(never)]
     fn negate(&mut self, mut expr: Box<Raw>, span: Span, pos: usize) -> Result<Node> {
-        let inner = self.process(&mut expr)?;
+        let mut inner = self.process(&mut expr)?;
         if let NodeKind::Number { value } = inner.kind {
             // Fold `-number` into a negative literal.
             let mut node = inner;
@@ -412,7 +414,8 @@ impl<'a, 'p> Processor<'a, 'p> {
             node.span = span;
             Ok(node)
         } else {
-            let seeking = ancestry(&inner, self.visits)?;
+            let mut seeking = Vec::new();
+            pass_ancestry(&mut inner, &mut seeking, self.visits)?;
             let kind = NodeKind::Negate {
                 expr: Box::new(inner),
             };
@@ -489,14 +492,15 @@ impl<'a, 'p> Processor<'a, 'p> {
         span: Span,
         pos: usize,
     ) -> Result<Node> {
-        let condition = self.process_boxed(&mut condition)?;
-        let mut seeking = ancestry(&condition, self.visits)?;
-        let then = self.process_boxed(&mut then)?;
-        seeking.extend(ancestry(&then, self.visits)?);
+        let mut seeking = Vec::new();
+        let mut condition = self.process_boxed(&mut condition)?;
+        pass_ancestry(&mut condition, &mut seeking, self.visits)?;
+        let mut then = self.process_boxed(&mut then)?;
+        pass_ancestry(&mut then, &mut seeking, self.visits)?;
         let otherwise = match otherwise {
             Some(mut e) => {
-                let e = self.process_boxed(&mut e)?;
-                seeking.extend(ancestry(&e, self.visits)?);
+                let mut e = self.process_boxed(&mut e)?;
+                pass_ancestry(&mut e, &mut seeking, self.visits)?;
                 Some(e)
             }
             None => None,
@@ -555,8 +559,8 @@ impl<'a, 'p> Processor<'a, 'p> {
                     mut expression,
                     span,
                 } => {
-                    let expression = self.process_boxed(&mut expression)?;
-                    seeking.extend(ancestry(&expression, self.visits)?);
+                    let mut expression = self.process_boxed(&mut expression)?;
+                    pass_ancestry(&mut expression, &mut seeking, self.visits)?;
                     TemplatePart::Expr {
                         expression,
                         span,
@@ -661,11 +665,11 @@ impl<'a, 'p> Processor<'a, 'p> {
     ) -> Result<Vec<(Node, Node)>> {
         let mut out = Vec::with_capacity(self.room(pairs.len()));
         for (key, value) in &mut pairs {
-            let key = self.process(key)?;
-            let value = self.process(value)?;
+            let mut key = self.process(key)?;
+            let mut value = self.process(value)?;
             if let Some(seeking) = seeking.as_deref_mut() {
-                seeking.extend(ancestry(&key, self.visits)?);
-                seeking.extend(ancestry(&value, self.visits)?);
+                pass_ancestry(&mut key, seeking, self.visits)?;
+                pass_ancestry(&mut value, seeking, self.visits)?;
             }
             out.push((key, value));
         }
@@ -845,7 +849,8 @@ impl<'a, 'p> Processor<'a, 'p> {
             let attrs = lstep.attrs_mut();
             attrs.keep_array = false;
             attrs.cons_array = cons_array;
-            let seeking = ancestry(&lstep, self.visits)?;
+            let mut seeking = Vec::new();
+            pass_ancestry(&mut lstep, &mut seeking, self.visits)?;
             let mut path = Node::path(vec![lstep]);
             path.seek(seeking);
             path
@@ -880,7 +885,7 @@ impl<'a, 'p> Processor<'a, 'p> {
     fn add_filter(
         &mut self,
         result: &mut Node,
-        predicate: Box<Node>,
+        mut predicate: Box<Node>,
         in_path: bool,
         span: Span,
         pos: usize,
@@ -890,7 +895,8 @@ impl<'a, 'p> Processor<'a, 'p> {
             let step = last_step(result);
             // A bare `%` is the step's parent, as `(%)` is: jsonata-js reads only the slots
             // the predicate passes up, so it leaves that one unresolved (compatibility.md).
-            let seeking = ancestry(&predicate, self.visits)?;
+            let mut seeking = Vec::new();
+            pass_ancestry(&mut predicate, &mut seeking, self.visits)?;
             for &slot in &seeking {
                 if self.slots[slot].level == 1 {
                     self.seek_parent(step, slot)?;
@@ -904,7 +910,7 @@ impl<'a, 'p> Processor<'a, 'p> {
                 span: stage_span,
             };
             let attrs = step.attrs_mut();
-            attrs.seeking_parent.extend(seeking);
+            attrs.seeking_parent.append(&mut seeking);
             if in_path {
                 attrs.stages.push(stage);
             } else {
@@ -1032,16 +1038,20 @@ impl<'a, 'p> Processor<'a, 'p> {
         let NodeKind::Path { steps, .. } = &mut path.kind else {
             return Ok(());
         };
-        let Some(last) = steps.last() else {
+        let Some(last) = steps.last_mut() else {
             return Ok(());
         };
-        // The slots no step binds, which the path seeks in turn.
-        let mut unbound = Vec::new();
-        for slot in ancestry(last, self.visits)? {
+        let mut sought = Vec::new();
+        pass_ancestry(last, &mut sought, self.visits)?;
+        // The slots no step binds, which the path seeks in turn, are left in the list.
+        let mut unbound = 0;
+        for at in 0..sought.len() {
+            let slot = sought[at];
             let mut index = steps.len() as isize - 2;
             while self.slots[slot].level > 0 {
                 if index < 0 {
-                    unbound.push(slot);
+                    sought[unbound] = slot;
+                    unbound += 1;
                     break;
                 }
                 let mut i = index as usize;
@@ -1058,8 +1068,9 @@ impl<'a, 'p> Processor<'a, 'p> {
                 self.seek_parent(&mut steps[i], slot)?;
             }
         }
-        if !unbound.is_empty() {
-            path.attrs_mut().seeking_parent.extend(unbound);
+        sought.truncate(unbound);
+        if !sought.is_empty() {
+            pass_all(&mut sought, &mut path.attrs_mut().seeking_parent);
         }
         Ok(())
     }
@@ -1107,15 +1118,16 @@ fn block_node(exprs: Vec<Node>, seeking: Vec<SlotId>, span: Span, pos: usize) ->
 /// The node of a binary operator, its operands processed (see [`Processor::binary`]).
 fn binary_node(
     op: &'static str,
-    lhs: Box<Node>,
-    rhs: Box<Node>,
+    mut lhs: Box<Node>,
+    mut rhs: Box<Node>,
     span: Span,
     pos: usize,
     visits: &mut Visits<'_>,
 ) -> Result<Node> {
+    let mut seeking = Vec::new();
     Ok(match op {
         ":=" => {
-            let seeking = ancestry(&rhs, visits)?;
+            pass_ancestry(&mut rhs, &mut seeking, visits)?;
             let mut node = Node::new(NodeKind::Bind { lhs, rhs }, span, pos);
             node.seek(seeking);
             node
@@ -1126,8 +1138,8 @@ fn binary_node(
             } else {
                 FallbackOp::Default
             };
-            let mut seeking = ancestry(&lhs, visits)?;
-            seeking.extend(ancestry(&rhs, visits)?);
+            pass_ancestry(&mut lhs, &mut seeking, visits)?;
+            pass_ancestry(&mut rhs, &mut seeking, visits)?;
             let mut node = Node::new(NodeKind::Fallback { op, lhs, rhs }, span, pos);
             node.seek(seeking);
             node
@@ -1142,8 +1154,8 @@ fn binary_node(
         }
         _ => {
             let op = BinaryOp::from_symbol(op).expect("binary operator");
-            let mut seeking = ancestry(&lhs, visits)?;
-            seeking.extend(ancestry(&rhs, visits)?);
+            pass_ancestry(&mut lhs, &mut seeking, visits)?;
+            pass_ancestry(&mut rhs, &mut seeking, visits)?;
             let mut node = Node::new(NodeKind::Binary { op, lhs, rhs }, span, pos);
             node.seek(seeking);
             node
@@ -1151,16 +1163,35 @@ fn binary_node(
     })
 }
 
-/// The ancestor slots that `value` passes up to its parent node (`pushAncestry`), each a visit:
-/// a list of its own for each node around those that seek them.
-fn ancestry(value: &Node, visits: &mut Visits<'_>) -> Result<Vec<SlotId>> {
-    let sought = &value.attrs().seeking_parent;
-    visits.add(sought.len())?;
-    let mut slots = sought.clone();
-    if let NodeKind::Parent { slot, .. } = value.kind {
-        slots.push(slot);
+/// Passes the ancestor slots that `value` seeks up to its parent node, which has those of its
+/// parts before in `seeking` (`pushAncestry`), each a visit. The parent takes the list: while
+/// each node around those that seek them had a copy, 120,000 `%` in 900 arrays, 241 KB of text,
+/// made a tree of 884 MB (0.41 #11).
+fn pass_ancestry(
+    value: &mut Node,
+    seeking: &mut Vec<SlotId>,
+    visits: &mut Visits<'_>,
+) -> Result<()> {
+    if let Some(attrs) = value.held_attrs_mut() {
+        visits.add(attrs.seeking_parent.len())?;
+        pass_all(&mut attrs.seeking_parent, seeking);
     }
-    Ok(slots)
+    if let NodeKind::Parent { slot, .. } = value.kind {
+        seeking.push(slot);
+    }
+    Ok(())
+}
+
+/// Moves the slots of `from` to the end of `to`, into the longer of the two lists, so that no
+/// level around many makes a list for them again; `from` is left without one.
+fn pass_all(from: &mut Vec<SlotId>, to: &mut Vec<SlotId>) {
+    let mut from = std::mem::take(from);
+    if to.len() < from.len() {
+        from.splice(..0, to.drain(..));
+        *to = from;
+    } else {
+        to.append(&mut from);
+    }
 }
 
 /// Whether a predicate gives the same value for every item it is tested against: it is built
@@ -1284,6 +1315,9 @@ struct Params<'a> {
     /// The index of each name, when they are more than [`Params::FEW`]: a lambda of 40,000 whose
     /// body read as many variables compared each with all (0.40 #71).
     indexes: HashMap<&'a str, usize, foldhash::fast::RandomState>,
+    /// Whether two have one name, of which a partial application may give the value of either
+    /// ([`crate::eval`]'s `param_of_partial`): none is placed.
+    repeated: bool,
 }
 
 impl<'a> Params<'a> {
@@ -1292,24 +1326,31 @@ impl<'a> Params<'a> {
 
     fn new(lambda: usize, names: &'a [String], visits: &mut Visits<'_>) -> Result<Self> {
         let mut indexes = HashMap::default();
-        if names.len() > Params::FEW {
+        let repeated = if names.len() > Params::FEW {
             visits.add(names.len())?;
-            // The last of two parameters of one name holds, as in `Vars::get`.
             indexes.extend(names.iter().enumerate().map(|(i, name)| (&**name, i)));
-        }
+            indexes.len() < names.len()
+        } else {
+            let mut each = names.iter().enumerate();
+            each.any(|(i, name)| names[..i].contains(name))
+        };
         Ok(Params {
             lambda,
             names,
             indexes,
+            repeated,
         })
     }
 
     /// Where a variable `name` of the body finds its value: a parameter, or none of them.
     fn place(&self, name: &str) -> Option<Param> {
+        if self.repeated {
+            return None;
+        }
         let index = if self.names.len() > Params::FEW {
             self.indexes.get(name).copied()
         } else {
-            self.names.iter().rposition(|p| p == name)
+            self.names.iter().position(|p| p == name)
         };
         let index = match index {
             Some(i) => u32::try_from(i).ok().filter(|&i| i != Param::NONE)?,

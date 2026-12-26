@@ -127,34 +127,100 @@ pub(crate) struct Shared {
     keys: RefCell<Keys>,
     failed: Cell<bool>,
     failure: RefCell<Option<String>>,
-    /// What stops the evaluation while a source reads a long level ([`Sink::check_limits`]).
+    /// What stops the evaluation while a source reads: looked at after each read, and by a source
+    /// between the parts of a long level ([`Sink::check_limits`]).
     stops: OnceCell<Stops>,
     /// What stopped it there.
     stopped: RefCell<Option<Error>>,
 }
 
-/// The limits of an evaluation that a source looks at between the parts of a long level.
+/// The limits of an evaluation that reading its input looks at.
 pub(crate) struct Stops {
     /// When the evaluation started, and its timeout.
-    pub(crate) timeout: Option<(Instant, Duration)>,
-    pub(crate) cancel_token: Option<CancelToken>,
+    timeout: Option<(Instant, Duration)>,
+    cancel_token: Option<CancelToken>,
+    /// The reads from the last look at the clock to the next, and those left before it, itself
+    /// included. Without a timeout there is no look to come, but one every 2^32 reads.
+    reads: Cell<u32>,
+    left: Cell<u32>,
+    /// When the clock was last looked at.
+    looked: Cell<Option<Instant>>,
 }
 
+/// The most reads of a source between two looks at the clock.
+const READS_AT_ONCE: u32 = 16;
+
+/// The most a read takes, with the steps after it, for the reads after it to go together.
+const QUICK_READ: Duration = Duration::from_micros(10);
+
 impl Stops {
-    /// Fails as the evaluation's next step would: with `D1012` once the timeout has passed, or
-    /// with `U1003` once the token is cancelled.
-    fn reached(&self) -> Result<()> {
-        if let Some((started, timeout)) = self.timeout
-            && started.elapsed() > timeout
-        {
-            return Err(Error::new("D1012").with("value", timeout.as_millis() as u64));
+    pub(crate) fn new(
+        timeout: Option<(Instant, Duration)>,
+        cancel_token: Option<CancelToken>,
+    ) -> Stops {
+        let first = timeout.map_or(u32::MAX, |_| 1);
+        Stops {
+            looked: Cell::new(timeout.map(|(started, _)| started)),
+            timeout,
+            cancel_token,
+            reads: Cell::new(first),
+            left: Cell::new(first),
         }
-        if let Some(token) = &self.cancel_token
-            && token.is_cancelled()
-        {
+    }
+
+    /// Fails as the evaluation's next step would: with `D1012` once the timeout has passed, or
+    /// with `U1003` once the token is cancelled. Gives the time, read for a timeout only.
+    fn reached(&self) -> Result<Option<Instant>> {
+        let mut now = None;
+        if let Some((started, timeout)) = self.timeout {
+            let time = *now.insert(Instant::now());
+            if time.duration_since(started) > timeout {
+                return Err(Error::new("D1012").with("value", timeout.as_millis() as u64));
+            }
+        }
+        if self.cancelled() {
             return Err(Error::new("U1003"));
         }
-        Ok(())
+        Ok(now)
+    }
+
+    #[inline]
+    fn cancelled(&self) -> bool {
+        self.cancel_token
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Whether [`Self::reached`] is to be asked after a read of a source: the clock is due, or
+    /// the token is cancelled. Looking at the clock at each read took a fifth of the time of
+    /// reading a field of each `dict` of a Python list, so that quick reads go together, up to
+    /// [`READS_AT_ONCE`] ([`Self::pace`]).
+    #[inline]
+    fn due(&self) -> bool {
+        let left = self.left.get();
+        if left == 1 {
+            return true;
+        }
+        self.left.set(left - 1);
+        self.cancelled()
+    }
+
+    /// Sets the read after which the clock is next looked at, looked at `now`: the next one after
+    /// a read that is not quick, so that where each is slow the one that passes the timeout is
+    /// the last.
+    fn pace(&self, now: Option<Instant>) {
+        let next = now.map_or(u32::MAX, |now| {
+            let reads = self.reads.get();
+            let looked = self.looked.replace(Some(now));
+            let quick = looked.is_some_and(|at| now.duration_since(at) <= QUICK_READ * reads);
+            if quick {
+                (4 * reads).min(READS_AT_ONCE)
+            } else {
+                1
+            }
+        });
+        self.reads.set(next);
+        self.left.set(next);
     }
 }
 
@@ -169,9 +235,45 @@ impl Shared {
         self.failed.get()
     }
 
-    /// Has the sources look at `stops` between the parts of a long level.
+    /// Has the reads of the sources look at `stops`.
     pub(crate) fn stop_at(&self, stops: Stops) {
         let _ = self.stops.set(stops);
+    }
+
+    /// Looks at the evaluation's timeout and token once a source has read, which took as long
+    /// as the host did: the evaluation reads the clock every 256 steps, and one step may read a
+    /// level of each item of a list. Fifty levels of 100 ms passed a timeout of 100 ms (0.41
+    /// #11). What it finds fails the evaluation as a level that cannot be read does, with its
+    /// own error, at the next step or at the end.
+    #[inline]
+    fn look_at_stops(&self) {
+        if let Some(stops) = self.stops.get()
+            && stops.due()
+        {
+            self.stop_if_reached(stops);
+        }
+    }
+
+    /// Looks at what stops the evaluation once its result is written, unless the last read did:
+    /// a few slow reads after quick ones may be its last.
+    pub(crate) fn look_at_last_reads(&self) {
+        if let Some(stops) = self.stops.get()
+            && stops.left.get() < stops.reads.get()
+        {
+            self.stop_if_reached(stops);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stop_if_reached(&self, stops: &Stops) {
+        match stops.reached() {
+            Ok(now) => stops.pace(now),
+            Err(e) => {
+                self.stopped.borrow_mut().get_or_insert(e);
+                self.failed.set(true);
+            }
+        }
     }
 
     /// The `U1004` error of the first level that could not be read, or the error of the limit
@@ -249,13 +351,18 @@ impl<'a> Pending<'a> {
 
     /// Reads the level of the member `member` of `sources` into `level`. A source that fails
     /// leaves the level empty, and hands back its error, which the caller records for the
-    /// evaluation (ADR 0010, decision 6) or drops if nothing needs the level yet.
+    /// evaluation (ADR 0010, decision 6) or drops if nothing needs the level yet. Once a read
+    /// has failed the evaluation, no level is read before it ends: the step that reads a level
+    /// of each item of a list would read the others, each as long as the host takes (0.41 #11).
     fn try_read_source(
         &self,
         sources: &dyn Sources<'a>,
         member: u32,
         level: Level<'_, 'a>,
     ) -> std::result::Result<(), String> {
+        if self.shared.failed() {
+            return Err(String::new());
+        }
         let mut sink = Sink {
             level,
             shared: &self.shared,
@@ -268,17 +375,22 @@ impl<'a> Pending<'a> {
                 Level::Fields(map) => map.clear(),
                 Level::Alone(_) => {}
             }
+        } else {
+            self.shared.look_at_stops();
         }
         read
     }
 
     /// Reads one value from a source with `read`, a field or an item: `None` when the source
     /// reads its level whole only, undefined when there is no such value or the source failed
-    /// (its error is then recorded, as for a level).
+    /// (its error is then recorded, as for a level), or once a read has failed the evaluation.
     fn read_source_alone(
         &self,
         read: impl FnOnce(&mut Sink<'_, 'a>) -> std::result::Result<bool, String>,
     ) -> Option<Value<'a>> {
+        if self.shared.failed() {
+            return Some(Value::Undefined);
+        }
         let mut value = Value::Undefined;
         let mut sink = Sink {
             level: Level::Alone(&mut value),
@@ -286,13 +398,27 @@ impl<'a> Pending<'a> {
             key: None,
         };
         match read(&mut sink) {
-            Ok(true) => Some(value),
+            Ok(true) => {
+                self.shared.look_at_stops();
+                Some(value)
+            }
             Ok(false) => None,
             Err(message) => {
                 self.shared.fail(message);
                 Some(Value::Undefined)
             }
         }
+    }
+
+    /// The length the member `member` of `sources` tells, 0 once a read has failed the
+    /// evaluation.
+    fn length_of(&self, sources: &dyn Sources<'a>, member: u32) -> Option<usize> {
+        if self.shared.failed() {
+            return Some(0);
+        }
+        let length = sources.length(member);
+        self.shared.look_at_stops();
+        length
     }
 }
 
@@ -410,7 +536,8 @@ impl<'a> LazyItems<'a> {
             Origin::Json(JsonValue::Array(items)) => items.len(),
             Origin::Json(_) => 0,
             Origin::Source(sources) => {
-                match *self.length.get_or_init(|| sources.length(self.member)) {
+                let length = || self.pending.length_of(&**sources, self.member);
+                match *self.length.get_or_init(length) {
                     Some(length) => length,
                     None => self.read().len(),
                 }
@@ -1267,8 +1394,9 @@ pub(crate) enum Function<'a> {
     Native(&'static Native),
     /// A function of the host application.
     Host(HostFunction),
-    /// A built-in or host function with some arguments supplied (`$f(?, 2)`); `None` marks a
-    /// `?`.
+    /// A function, not itself a partial application, with some arguments supplied (`$f(?, 2)`), by
+    /// the places of its parameters; `None` marks a `?`. Of a lambda, the list ends with the
+    /// arguments given: the parameters past it are undefined.
     Partial {
         target: Rc<Function<'a>>,
         args: Vec<Option<Value<'a>>>,
@@ -1292,10 +1420,6 @@ pub(crate) enum Function<'a> {
 
 pub(crate) struct Lambda<'a> {
     pub def: Arc<LambdaDef>,
-    /// The parameters still to be supplied, when fewer than `def.params` (partial application).
-    pub params: Option<Rc<[String]>>,
-    /// Whether arguments are checked against `def.signature`; partial applications are not.
-    pub validate: bool,
     pub input: Value<'a>,
     pub env: Env<'a>,
 }
@@ -1304,7 +1428,7 @@ impl<'a> Function<'a> {
     /// Number of parameters, used by higher-order functions to decide which arguments to pass.
     pub fn arity(&self) -> usize {
         match self {
-            Function::Lambda(l) => l.params().len(),
+            Function::Lambda(l) => l.def.params.len(),
             Function::Native(n) => n.arity,
             Function::Host(h) => h.arity(),
             Function::Partial { args, .. } => args.iter().filter(|a| a.is_none()).count(),
@@ -1314,11 +1438,15 @@ impl<'a> Function<'a> {
         }
     }
 
-    /// The names of a lambda's parameters; no other function has any.
-    pub fn params(&self) -> &[String] {
+    /// The lambda this is, or applies partially.
+    pub fn lambda(&self) -> Option<&Lambda<'a>> {
         match self {
-            Function::Lambda(l) => l.params(),
-            _ => &[],
+            Function::Lambda(l) => Some(l),
+            Function::Partial { target, .. } => match &**target {
+                Function::Lambda(l) => Some(l),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1342,8 +1470,8 @@ impl<'a> Function<'a> {
             Function::Partial { target, args } => {
                 let args = std::mem::take(args).into_iter().flatten();
                 pending.extend(args.filter(owned).map(Held::Value));
-                // The target, a transform, holds a frame that can hold the partial before it:
-                // `$f($n - 1, |$|{}|(?))` chains them by tail recursion (0.39 #39).
+                // The target, a lambda or a transform, holds a frame that can hold the partial
+                // before it: `$f($n - 1, |$|{}|(?))` chains them by tail recursion (0.39 #39).
                 if Rc::strong_count(target) == 1 {
                     pending.push(Held::Value(Value::Function(target.clone())));
                 }
@@ -2042,6 +2170,10 @@ impl<'a> Value<'a> {
 /// A source stands for an array, an object, or the input itself. Each level is read once, on
 /// the evaluation's first access to it, and only the levels the expression reaches are read.
 /// A source that borrows nothing implements `Source<'a>` for every `'a`.
+///
+/// An evaluation with a timeout reads the clock after a read, or after up to 16 while they take
+/// microseconds, so that a slow source stops it with `D1012` at the read that passes the timeout.
+/// Nothing more is read then, nor after an error or a cancellation.
 pub trait Source<'a> {
     /// Writes the values of this level to `sink`, in order: the items of an array, the fields
     /// of an object (each value after its key, given with [`Sink::key`]), or the input itself
@@ -2187,7 +2319,7 @@ impl<'a> Sink<'_, 'a> {
         let Some(stops) = self.shared.stops.get() else {
             return Ok(());
         };
-        stops.reached().map_err(|e| {
+        stops.reached().map(drop).map_err(|e| {
             let message = e.message();
             self.shared.stopped.borrow_mut().get_or_insert(e);
             message
@@ -3437,8 +3569,6 @@ mod tests {
         let functions = [
             Function::Lambda(Lambda {
                 def: lambda,
-                params: None,
-                validate: true,
                 input: owned(),
                 env: Frame::new(None),
             }),

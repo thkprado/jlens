@@ -57,8 +57,8 @@ A lambda value captures its definition (`Arc<LambdaDef>`, shared with the tree),
 environment frame in which it was created, and the context value. Applying it:
 
 1. validates the arguments against the lambda's signature, if it has one;
-2. creates a child frame of the captured environment and binds the parameters (missing ones are
-   bound to undefined, so they shadow outer variables);
+2. creates a child frame of the captured environment that holds the arguments, in the order of the
+   parameters (one left out is undefined, so it shadows an outer variable, and takes no room);
 3. evaluates the body.
 
 When post-processing marked a call as being in tail position, the body evaluates to a
@@ -69,7 +69,9 @@ Built-in functions are `Native` entries in `functions/mod.rs`, each with its sig
 parameters. Host functions (`HostFunction`, from the bindings) have an optional signature and an
 arity; their arguments and results are converted to and from JSON
 ([ADR 0006](../adr/0006-host-functions.md)). Partial application (`$f(?, 2)`) works for lambdas,
-built-ins and host functions.
+built-ins and host functions: it keeps the arguments by their places, which its call fills. One of
+another partial application holds the arguments of both and the function itself, so that chaining
+them adds no frame.
 
 ## Signature validation
 
@@ -101,7 +103,7 @@ result is written.
 | Limit | Option | Error | Default |
 |---|---|---|---|
 | Evaluation depth | `Options::max_depth` | `D1011` | 50,000 native, 500 in Wasm |
-| Wall-clock time | `Options::timeout` | `D1012` | none |
+| Wall-clock time, read every 256 steps, after each call of a host function and after the reads of a `Source` | `Options::timeout` | `D1012` | none |
 | Steps: nodes evaluated, functions called back, and 1,024 steps of regular expression backtracking or 1,024 values visited by a walk each ([ADR 0018](../adr/0018-step-limit.md)) | `Options::max_steps` | `U1006` | none |
 | Cancellation from another thread | `Options::cancel_token` | `U1003` | none |
 | Expression nesting | (fixed) | `U1001` | 1,000 levels of syntax tree, checked by the parser |

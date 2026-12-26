@@ -664,6 +664,116 @@ fn what_follows_a_tail_call_in_a_processed_expression_is_applied() {
 }
 
 #[test]
+fn a_partial_application_binds_as_in_jsonata_js() {
+    // By place: a parameter takes what its place was given, in whichever application. Of two of
+    // one name, the body reads the last that the latest binds, and one left out is undefined,
+    // which hides an outer variable. Each result is jsonata-js 2.3.3's.
+    for (expr, expected) in [
+        ("(function($a, $a){ $a })(?, 1)(2)", json!(2)),
+        ("(function($a, $a){ $a })(1, ?)(2)", json!(2)),
+        ("(function($a, $a, $a){ $a })(?, ?, 1)(2, 3)", json!(3)),
+        ("(function($a, $a, $a){ $a })(?, 1, ?)(?, 2)(3)", json!(3)),
+        ("(function($a, $a, $a){ $a })(?, ?, 1)(2, ?)(3)", json!(3)),
+        ("(function($a, $a, $a){ $a })(?, ?, 1)(?, 2)(3)", json!(3)),
+        ("(function($a, $a){ $type($a) })(?)(2)", json!("number")),
+        (
+            "(function($a, $b, $a){ [$a, $b] })(?, 2, 5)(1)",
+            json!([1, 2]),
+        ),
+        (
+            "(function($a, $b, $a){ [$a, $b] })(?, 2, ?)(1, 3)",
+            json!([3, 2]),
+        ),
+        (
+            "($b := 'outer'; (function($a, $b){ [$a, $b] })(?)(1))",
+            json!([1]),
+        ),
+        (
+            "($b := 'outer'; (function($a, $b){ [$a, $b] })(?, 2)())",
+            json!([2]),
+        ),
+        (
+            "($b := 'outer'; (function($a, $b){ [$a, $b] })(1, 2, ?)(3))",
+            json!([1, 2]),
+        ),
+        (
+            "(function($a, $b){ [$a, $b] })(?, 2)(1, 3, 4)",
+            json!([1, 2]),
+        ),
+        (
+            "(function($a, $b){ function($c){ [$a, $b, $c] } })('x', ?)('y')('z')",
+            json!(["x", "y", "z"]),
+        ),
+        (
+            "(function($a, $b, $c){ [$a, $b, $c] })(?, ?, 3)(?, 2)(1)",
+            json!([1, 2, 3]),
+        ),
+        (
+            "(function($a, $b, $a){ ($c := 1; [$a, $b, $c]) })(?, 2, 5)(1)",
+            json!([1, 2, 1]),
+        ),
+        // Neither the application nor its call is checked against the signature.
+        (
+            "(function($a, $b)<nn:n>{ $string($a) & $b })(1, 'x', ?)()",
+            json!("1x"),
+        ),
+        // The body's context is that of the function.
+        (
+            "[1, 2].($f := function($a, $b){ [$, $a, $b] }(?, 5); $map([10, 20], $f))",
+            json!([[1, 10, 5], [1, 20, 5], [2, 10, 5], [2, 20, 5]]),
+        ),
+        // What calls it back passes as many arguments as it has places left.
+        (
+            "$map([1, 2, 3], function($x, $v, $i){ [$x, $v, $i] }('x', ?, ?))",
+            json!([["x", 1, 0], ["x", 2, 1], ["x", 3, 2]]),
+        ),
+        (
+            "$reduce([1, 2, 3], function($s, $a, $b){ $a + $b * $s }(2, ?, ?))",
+            json!(11),
+        ),
+        (
+            "$sort([3, 1, 2], function($z, $l, $r){ $l > $r }(0, ?, ?))",
+            json!([1, 2, 3]),
+        ),
+        ("3 ~> function($a, $b){ $a - $b }(?, 1)", json!(2)),
+        ("3 ~> (function($a, $b){ $a - $b })(1, ?)", json!(-2)),
+        (
+            "($f := function($n, $k){ $n = 0 ? $k : $f($n - 1, ?)($k + 1) }; $f(50, 0))",
+            json!(50),
+        ),
+        (
+            "(function($a){ $a })(?)(function($b){ $b + 1 })(2)",
+            json!(3),
+        ),
+        ("($substring(?, ?, ?))(?, 1, ?)('hello', 3)", json!("ell")),
+    ] {
+        assert_eq!(eval(expr, json!(null)), Some(expected), "{expr}");
+    }
+    // The body binds a name with no block around it: a parameter's, one whose argument was left
+    // out, or another.
+    for (expr, expected) in [
+        (
+            "function($a, $b){ $append($b := 5, [$a, $b]) }(1)",
+            json!([5, 1, 5]),
+        ),
+        (
+            "function($a, $b){ $append($b := 5, [$a, $b]) }(?)(1)",
+            json!([5, 1, 5]),
+        ),
+        (
+            "function($a, $b){ $append($c := $b, [$a, $b, $c]) }(?, 2)(1)",
+            json!([2, 1, 2, 2]),
+        ),
+        (
+            "function($a, $b, $a){ $append($a := 6, [$a, $b]) }(?, 2, 5)(1)",
+            json!([6, 6, 2]),
+        ),
+    ] {
+        assert_eq!(eval(expr, json!(null)), Some(expected), "{expr}");
+    }
+}
+
+#[test]
 fn a_tail_call_takes_the_context_jsonata_js_gives_it() {
     // A call that takes the context, in tail position of a lambda applied by a built-in function
     // or `~>`, takes null, unless the lambda was passed as it is: by a tail call, or bound by a

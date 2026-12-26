@@ -196,6 +196,8 @@ enum Closing {
     Folding,
     /// The case foldings of `unicode::fold_set`, for a class set of the `v` flag.
     Fold,
+    /// The complement of these, `unicode::folded_complement`, for `\S` in such a class set.
+    Complement,
 }
 
 /// jlens-regress: the most intervals the sets of `Closings` hold, 1 MiB. It starts again past them.
@@ -206,7 +208,7 @@ const MAX_CLOSED_INTERVALS: usize = 1 << 17;
 #[derive(Default)]
 struct Closings {
     /// Where the set each one closes to is in `sets`; of the type of `Brackets`' map.
-    seen: [BTreeMap<Rc<BracketContents>, u32>; 3],
+    seen: [BTreeMap<Rc<BracketContents>, u32>; 4],
     sets: Vec<CodePointSet>,
     intervals: usize,
 }
@@ -224,6 +226,7 @@ impl Closings {
             Closing::Uppercase => unicode::add_case_variants(cps, false, steps),
             Closing::Folding => unicode::add_case_variants(cps, true, steps),
             Closing::Fold => unicode::fold_set(cps, steps),
+            Closing::Complement => unicode::folded_complement(unicode::fold_set(cps, steps), steps),
         };
         // An entry of the map takes the room of a few intervals too.
         self.intervals += contents.cps.intervals().len() + closed.intervals().len() + 16;
@@ -1678,7 +1681,7 @@ where
                     // folding. jlens-regress: the set is folded already, and its complement is
                     // taken among the characters that fold to themselves.
                     result.codepoints = if self.flags.icase {
-                        unicode::folded_complement(result.codepoints)
+                        unicode::folded_complement(result.codepoints, self.steps)
                     } else {
                         result.codepoints.inverted()
                     };
@@ -1848,7 +1851,7 @@ where
     /// MaybeSimpleCaseFolding), among the characters that fold to themselves.
     fn class_set_complement(&mut self, cps: CodePointSet) -> CodePointSet {
         if self.flags.icase {
-            unicode::folded_complement(self.closings.close(Closing::Fold, cps, self.steps))
+            self.closings.close(Closing::Complement, cps, self.steps)
         } else {
             cps.inverted()
         }

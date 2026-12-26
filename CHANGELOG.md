@@ -6,11 +6,56 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A timeout stops an evaluation at the call of a host function, or at the read of its input,
+  that passes it (0.41 #11). The clock was read every 256 steps, however long the host took in
+  them: under a timeout of 100 ms, a function that takes 20 ms was called 83 to 248 times, a list
+  of fifty objects that take 100 ms each to read was read whole, and an evaluation whose last
+  calls passed its timeout gave its result. The clock is now also read after each call of a host
+  function, before each call back of a function it was given, and after the reads of a Rust
+  `Source`, a JavaScript object, a Python dictionary or a Java `Map`, up to 16 of them together
+  while they are quick; a JavaScript array is one read, with the getters of the objects it holds.
+  Once a read has passed the timeout, no other is made.
+- A call of a function takes memory for the arguments it is given, and a partial application for
+  those it keeps, where each took room for every parameter of the function (0.41 #11): with 33,000
+  parameters, a recursion took 2.9 GB within 40,000 steps, and 1,000 partial applications 2.7 GB;
+  each takes under 1 MB now. A partial application of another no longer adds a frame that every
+  lookup of an outer variable passes: 100,000 of them, one of another, and then 9,000 lookups took
+  8.7 s, and take 0.06 s. A partial application takes 5% less time to call and 38% less to make.
+- Compiling `%` inside nested arrays, blocks or calls takes memory in proportion to the text (0.41
+  #11): each level kept a copy of the ancestors that those inside it look for, so that 120,000
+  of them in 900 arrays, 241 KB of text, took 884 MB, and take 32 MB now, in a fifth of the time.
+- `reads` names a variable whose items an expression copies and leaves, as in `([$p]; 1)` (0.41
+  #11). An evaluation against a `Document`, or of a JSON text in the packages, converts only the
+  variables that the expression reads, and so did not count that array's items toward
+  `max_array_length` and `max_steps`, where the other evaluations did.
+- Compiling a regular expression with the flags `iv` asks the evaluation's limits for the ranges
+  that the complement of a class inside a class merges, `[[^a]…]`, some 1,400 for each
+  (`jlens-regress` 0.35.6, 0.41 #11): 1 MB of `[^` nested 250 deep compiled for 1.1 s and counted
+  2,000 steps, and counts 53,000 now.
+
 ### Changed
 
+- `$spread` takes 44% less memory: each object it makes has room for its one field, where it had
+  room for four (0.41 #11).
 - The WebAssembly module is optimized by binaryen 134, where 132 did it: 0.06% smaller, as
   fast, and V8's stack holds the same recursion or more (0.41 #1).
 - The VS Code extension bundles `minimatch` 11.0.22, instead of 11.0.12 (0.41 #1).
+
+### Step counts
+
+- A partial application counts a visit for each argument given and each left to supply (`?`), when
+  it is made and each time it is called, past eight of them (0.41 #11):
+  `$type($eval("(function($a){1})(" & $pad("", 4000, "?,") & "1)"))` takes 90 steps, 88 before.
+- Looking a variable up counts a visit for each block and call that it passes, and for each of
+  their parameters, when they are more than 64 (0.41 #11), in an evaluation that makes a function of
+  more parameters than that, or whose functions, made by `$eval`, call `$eval` in turn:
+  `($s := "(function($n){ $n = 0 ? 0 : $eval($s)($n - 1) })"; $eval($s)(200))` takes 2,796 steps,
+  2,725 before.
+- Compiling a regular expression with the flags `iv` counts half a step for each negated class
+  inside another (0.41 #11): `$contains("a", /[[^a][^b][^c][^d]]/iv)` takes 7 steps, 6 before. A
+  pattern that repeats `\P{L}` or the like in its classes hundreds of times takes a few less.
 
 ## [0.40.0]
 

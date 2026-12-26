@@ -137,6 +137,16 @@
       ]
     },
     {
+      "note": "A partial application counts a visit for each argument given and each left to supply, past 8, when it is made and each time it is called; looking a variable up counts one for each frame and parameter it passes, past 64.",
+      "counts": [
+        ["$type($eval(\"(function($a){1})(\" & $pad(\"\", 4000, \"?,\") & \"1)\"))", 90],
+        ["($f := $eval(\"(function(\" & $pad(\"\", 40000, \"$a,\") & \"$b){$b})(\" & $pad(\"\", 26666, \"?,\") & \"1)\"); $f() + $f())", 851],
+        ["($f := $eval(\"function(\" & $pad(\"\", 30000, \"$a,\") & \"$b){($c := $b; [1..10].($c + $a))}\"); $f(1, 2))", 384],
+        ["($s := \"(function($n){ $n = 0 ? 0 : $eval($s)($n - 1) })\"; $eval($s)(60))", 828],
+        ["($s := \"(function($n){ $n = 0 ? 0 : $eval($s)($n - 1) })\"; $eval($s)(200))", 2796]
+      ]
+    },
+    {
       "note": "A tail call counts the nodes of the body it evaluates.",
       "counts": [
         ["($f := function($n){ $n = 0 ? 0 : $f($n - 1) }; $f(10))", 101],

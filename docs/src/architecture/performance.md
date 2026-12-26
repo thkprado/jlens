@@ -563,7 +563,8 @@ returns an object for each match, 0.81 ms against 0.36 ms (measured for 0.28 aga
 Every evaluation counts its steps for the step limit ([ADR 0018](../adr/0018-step-limit.md)).
 Without a limit the budget is too large to be spent, so a step costs the same comparison with or
 without one. The timeout reads the clock at every 256th step rather than at every step, so a
-timeout fires at most 256 steps late. On a loop of 300,000 small steps, a timeout that never
+timeout fires at most 256 steps late; it also reads it after what the host does, a function's call
+or a read of its values. On a loop of 300,000 small steps, a timeout that never
 expires costs 0.3% natively and 2.4% in WebAssembly, where the clock is a call out of the module,
 and a step limit that is never reached at most 1.1% (measured for 0.20). A regular expression
 under a timeout or a cancellation token checks it every 1,024 steps of the backtracker

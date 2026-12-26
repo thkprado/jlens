@@ -16,7 +16,8 @@ caller of many short searches, few of which ask the interrupt.
 
 `Regex::with_flags_interruptible(pattern, flags, interrupt)` compiles a pattern the same way: it
 calls `interrupt` every `INTERRUPT_INTERVAL` characters read, nodes visited or ranges merged, and
-returns `Err(Interrupted)` when it returns `true`. A pattern of 1 MB takes some 0.1 to 0.5 s to compile.
+returns `Err(Interrupted)` when it returns `true`. A pattern of 1 MB takes some 0.1 to 0.5 s to compile,
+and up to some 6 s when it names large sets throughout, as `[\p{L}\p{L}…]` does.
 
 With the `utf16` feature, `find_from_utf16_interruptible` and `find_from_ucs2_interruptible`
 search `&[u16]` text the same way, as `find_from_utf16(text, start).next()` and
@@ -320,6 +321,13 @@ Found by the outside review of jlens's `ba442a4` (0.35.5):
 - `Nesting` and `Regex::lookaround_depth` give what a caller needs to run a pattern on a stack large
   enough. `tests/corpus.rs` holds `Nesting` to the parser: around each pattern of V8's tests, as many
   groups fit as it says.
+
+Found by the same review (0.35.6):
+
+- With `iv`, the complement of a nested class (`[^…]`) or of a class escape (`\S`, `\P{L}`) counts the
+  ranges it merges, some 1,400, where it counted none: 1 MB of `[^` nested 250 deep compiled for 1.1 s
+  and asked its interrupt 2,072 times, 52,723 now. A class escape's is taken once for each pattern
+  that repeats it (`[\S]` written over 1 MB: 1.2 s, 0.5 now). The programs are the same.
 
 ## Ported from upstream
 

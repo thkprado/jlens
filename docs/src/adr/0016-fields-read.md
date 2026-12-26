@@ -604,3 +604,23 @@ key calls, and a built-in taken as a value, then called with its context. Of nin
 the analysis, each of a kind that the net hid or this change could make, the unit tests or the
 property find every one. In 265,000 random expressions on which the analysis did not give up
 before, its answer is the same in each.
+
+## Amendment: a value worked on and left (0.41 #11)
+
+The analysis answered for the result alone, so a value that the expression copies and leaves had no
+place in it: `([$p]; 1)` named no binding. An evaluation against a `Document`, or of a JSON text in
+the packages, converts the bindings that the analysis names, and so copied nothing there, where the
+other evaluations copied every item. The limits told the two apart: with 200,000 numbers in `$p`,
+`max_array_length(1)` failed with `U1001` or let `1` out, and the expression took 199 steps or 4.
+
+**What works on a value needs it** (an empty `Fields`, which keeps each item and its kind),
+whatever becomes of what the work gives: an array constructor, its items; `$append`, `$reverse`,
+`$shuffle` and `$zip`, their arguments; a path, what its last step gives for each item of its
+context; and `$map`, what its function gives for each, as the items for which it gives nothing are
+not in the result. Reading a variable, assigning its value to another, or giving it as the value
+of a block copies nothing and needs nothing, so `($q := $p; 1)` still names no binding.
+
+A property compares what an expression gives whole and cut under a limit on the length of arrays and
+one on steps, most of its expressions leaving the value of a part of them. It found the paths and
+`$map` once the first two were done, fails at once on the analysis as it was, and passes 2.5
+million expressions.

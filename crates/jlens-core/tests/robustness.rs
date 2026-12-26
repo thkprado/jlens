@@ -3358,6 +3358,43 @@ proptest! {
         }
     }
 
+    /// Under limits too: what an evaluation counts of a value whose fields it does not read, as
+    /// the items of one it copies and leaves, is counted of the value the reads list (0.41 #11).
+    #[test]
+    fn reads_keep_what_the_limits_count(
+        source in prop_oneof![
+            expression(),
+            // Its value left, as is that of each part of it that a function takes and leaves.
+            valid().prop_map(|source| format!("({source}; 1)")),
+            valid().prop_map(|source| format!("([1, 2].({source}); 1)")),
+            valid().prop_map(|source| format!("($map([1, 2], function() {{ {source} }}); 1)")),
+        ],
+        length in 0usize..5,
+        steps in 0u64..200,
+    ) {
+        if let Ok(expr) = Expression::compile(&source) {
+            let options = Options::new().max_depth(300).now(0).seed(1).max_steps(100_000);
+            let reads = expr.reads();
+            let whole = |options: &Options| {
+                outcome(expr.evaluate_with(Some(&input()), &bindings(), options))
+            };
+            let cut = |options: &Options| {
+                let input = reads.input().map(|read| read.cut(&input()));
+                outcome(expr.evaluate_with(input.as_ref(), &cut_bindings(&reads), options))
+            };
+            for options in [options.clone().max_array_length(length), options.max_steps(steps)] {
+                prop_assert_eq!(
+                    whole(&options),
+                    cut(&options),
+                    "{} reads {} under {:?}",
+                    source,
+                    serde_json::to_string(&reads).unwrap(),
+                    options
+                );
+            }
+        }
+    }
+
     /// Against a document, a variable is converted as far as the expression reads it, which
     /// gives what `evaluate_with` gives, also with bindings that hide built-ins.
     #[test]
@@ -3784,12 +3821,27 @@ fn deep_chains_of_functions_and_audits_drop_cleanly() {
         // A partial transform holds the frame of the call that made it, which binds the one
         // before (0.39 #39).
         let transforms = "$t := function($n, $acc) { $n = 0 ? $acc : $t($n - 1, |$|{}|(?)) }";
+        // One of a function keeps its arguments and the function, whose frame binds the one
+        // before, as does the frame of a call whose body binds a name with no block around it
+        // (0.41 #11).
+        let applied = "$q := function($n, $acc) { \
+             $n = 0 ? $acc : $q($n - 1, function($x, $y) { 1 }(?, $acc)) }; \
+             $u := function($n, $acc) { $n = 0 ? $acc : $u($n - 1, function($x) { 1 }(?)) }; \
+             $b := function($n, $acc) { \
+             $n = 0 ? $acc : $b($n - 1, [$k := function() { $acc }, $k][0]) }";
         let cases = [
             // The chain is the result, dropped by the caller.
             ("$f(100000, function() { 1 })", None),
             ("$p(100000, 'a')", None),
             ("$t(100000, 1)", None),
             ("$count([$t(100000, 1)])", Some(json!(1))),
+            ("$q(100000, 1)", None),
+            ("$u(100000, 1)", None),
+            ("$b(100000, 1)", None),
+            (
+                "$count([$q(100000, 1), $u(100000, 1), $b(100000, 1)])",
+                Some(json!(3)),
+            ),
             // The chain is dropped by the evaluation.
             ("$count([$f(100000, function() { 1 })])", Some(json!(1))),
             ("$count([$p(100000, 'a')])", Some(json!(1))),
@@ -3800,7 +3852,7 @@ fn deep_chains_of_functions_and_audits_drop_cleanly() {
             ),
         ];
         for (source, expected) in cases {
-            let source = format!("({closures}; {partials}; {transforms}; {source})");
+            let source = format!("({closures}; {partials}; {transforms}; {applied}; {source})");
             let expr = Expression::compile(&source).unwrap();
             let result = expr.evaluate(None, &Bindings::new()).unwrap();
             if let Some(expected) = expected {
@@ -5644,6 +5696,51 @@ proptest! {
         agrees_within_steps(form, &input, &bindings, limit, beside)?;
     }
 
+    /// The arguments a partial application keeps and leaves out, and the frames and parameters
+    /// that looking a variable up passes, are counted alike with and without a tracer: the fast
+    /// paths that look one up, and look it up again where they give way, take none of the long
+    /// lookups (0.41 #11).
+    #[test]
+    fn step_limits_count_long_lookups_and_many_arguments(
+        params in prop::sample::select(vec![0usize, 1, 9, 62, 63, 64, 300, 1_100]),
+        given in prop::sample::select(vec![0usize, 1, 8, 9, 1_100]),
+        nested in prop::sample::select(vec![0usize, 1, 60, 61, 62, 63, 64, 65, 120]),
+        read in prop::sample::select(vec![
+            "$x", "$p0", "$last", "$none", "$sum([$x, 1])", "$sum(x)", "$count(x[$])", "$v.a.b",
+            "$$.a", "$$.a.b", "$$.items[c = $last]", "$$.items^(c & $last)", "$count($$.items)",
+            "$max($$.a.b)", "$count($$.items[c = 'x'])", "($y := $; $x & $y & $last)",
+            "(($q := $; $q + $p0) + $n)", "$map([1..2], function($e) { $e & $last })",
+            "($ ~> |$|{'b': $x}|)", "[$own := $x, $own, $last, $p0]", "$$.a.b.(%.b & $last)",
+            "$eval('$sum([$n, $last])')", "function() { % }()", "$f2(?, 2)($)",
+        ]),
+        form in prop::sample::select(vec![
+            "$f(ARGS)", "$f(HOLES)(ARGS)", "$f(HOLES, ?)", "$map([1..4], $f(HOLES))",
+            "$f(HOLES)(HOLES)(ARGS)", "($p0 := 7; $f())", "$reduce([1..5], $f(?, ?))",
+        ]),
+        // In the frame of the call, whose variables are found by their places, or in one below.
+        body in prop::sample::select(vec!["[1..30].(READ)", "($own := 0; [1..30].(READ))"]),
+        limit in 0u64..400,
+        beside in prop::option::of(-3i64..4),
+    ) {
+        let names: String = (0..params).map(|i| format!("$p{i}, ")).collect();
+        let body = body.replace("READ", read);
+        let form = form
+            .replace("ARGS", &vec!["1"; given.max(1)].join(", "))
+            .replace("HOLES", &vec!["?"; given.max(1)].join(", "));
+        let inner = format!(
+            "($f2 := function($a, {names}$b) {{ $a }}; \
+              $f := function({names}$last) {{ {body} }}; {form})"
+        );
+        // Each function is made in the frame of the call of the one before, and the last text is
+        // evaluated in that of the last: as a tail call it would be in the first one's.
+        let outer = "function($n) { $n > 0 ? $eval($outer)($n - 1) : {'r': $eval($inner)} }";
+        let mut input = input();
+        input["items"] = json!([{"c": "x"}, {"c": "y"}, {"c": "x"}]);
+        let bindings = bindings().var("outer", json!(outer)).var("inner", json!(inner));
+        let source = format!("$eval($outer)({nested})");
+        agrees_within_steps(&source, &input, &bindings, limit, beside)?;
+    }
+
     /// The paths taken only without a tracer count the bytes and the positions the general path,
     /// which an audit takes, counts (ADR 0018): `=` with a literal and the count of a filter by
     /// it, a group's literal key, and a predicate evaluated once for all the items, whatever its
@@ -5786,4 +5883,179 @@ fn a_long_level_read_in_parts_stops_at_the_limits() {
         sum(200, Some(4), Options::default()),
         (Err("U1003".into()), 5)
     );
+}
+
+/// The limits are looked at after the reads of a source, which take as long as the host does, and
+/// one that has failed the evaluation is the last: one step reads a level of each item of a list,
+/// 2,000 of them under a timeout that the first passed, and an evaluation that read fewer than
+/// 256 times gave its result (0.41 #11).
+#[test]
+fn the_read_that_passes_a_limit_is_the_last() {
+    /// What a read does: takes 5 ms, cancels the token, or fails.
+    #[derive(Clone, Copy)]
+    enum Does {
+        Sleeps,
+        Cancels,
+        Fails,
+    }
+    struct Slow<'c> {
+        json: &'c serde_json::Value,
+        whole: bool,
+        does: Does,
+        token: &'c CancelToken,
+        /// The reads left before the one that does it, and those made.
+        before: &'c Cell<usize>,
+        reads: &'c Cell<usize>,
+    }
+    impl<'c> Slow<'c> {
+        fn at(&self, json: &'c serde_json::Value) -> Self {
+            Slow { json, ..*self }
+        }
+        fn read_one(&self) -> Result<(), String> {
+            self.reads.set(self.reads.get() + 1);
+            if let Some(left) = self.before.get().checked_sub(1) {
+                self.before.set(left);
+                return Ok(());
+            }
+            match self.does {
+                Does::Sleeps => std::thread::sleep(Duration::from_millis(5)),
+                Does::Cancels => self.token.cancel(),
+                Does::Fails => return Err("no".to_owned()),
+            }
+            Ok(())
+        }
+        fn write(&self, json: &'c serde_json::Value, sink: &mut Sink<'_, 'c>) {
+            match json {
+                serde_json::Value::Array(_) => sink.array(self.at(json)),
+                serde_json::Value::Object(_) => sink.object(self.at(json)),
+                other => sink.number(other.as_f64().unwrap()),
+            }
+        }
+    }
+    impl<'c> Source<'c> for Slow<'c> {
+        fn read(&self, sink: &mut Sink<'_, 'c>) -> Result<(), String> {
+            self.read_one()?;
+            match self.json {
+                serde_json::Value::Array(items) => items.iter().for_each(|v| self.write(v, sink)),
+                serde_json::Value::Object(fields) => fields.iter().for_each(|(k, v)| {
+                    sink.key(k);
+                    self.write(v, sink);
+                }),
+                _ => unreachable!(),
+            }
+            Ok(())
+        }
+        fn read_field(&self, key: &str, sink: &mut Sink<'_, 'c>) -> Result<bool, String> {
+            if self.whole {
+                return Ok(false);
+            }
+            self.read_one()?;
+            if let Some(v) = self.json.get(key) {
+                self.write(v, sink);
+            }
+            Ok(true)
+        }
+        fn length(&self) -> Option<usize> {
+            if self.whole {
+                return None;
+            }
+            // It has no error to give.
+            if !matches!(self.does, Does::Fails) {
+                self.read_one().unwrap();
+            }
+            self.json.as_array().map(Vec::len)
+        }
+        fn read_item(&self, index: usize, sink: &mut Sink<'_, 'c>) -> Result<bool, String> {
+            if self.whole {
+                return Ok(false);
+            }
+            self.read_one()?;
+            self.write(&self.json[index], sink);
+            Ok(true)
+        }
+    }
+    struct Root<'c>(Slow<'c>);
+    impl<'c> Source<'c> for Root<'c> {
+        fn read(&self, sink: &mut Sink<'_, 'c>) -> Result<(), String> {
+            sink.object(self.0.at(self.0.json));
+            Ok(())
+        }
+    }
+    let rows: Vec<_> = (0..2_000)
+        .map(|i| json!({"n": i, "in": {"k": [i]}}))
+        .collect();
+    let input = json!({"rows": rows, "one": {"a": {"b": {"c": [1, 2, 3]}}}});
+    let run = |source: &str, whole: bool, does: Does, before: usize| {
+        let (token, reads) = (CancelToken::new(), Cell::new(0));
+        let left = Cell::new(before);
+        let root = Root(Slow {
+            json: &input,
+            whole,
+            does,
+            token: &token,
+            before: &left,
+            reads: &reads,
+        });
+        let options = match does {
+            Does::Sleeps => Options::new().timeout(Duration::from_millis(3)),
+            _ => Options::new().cancel_token(token.clone()),
+        };
+        let result =
+            Expression::compile(source)
+                .unwrap()
+                .evaluate_source(&root, &Bindings::new(), &options);
+        (result.map_err(|e| e.code().to_owned()), reads.get())
+    };
+    for source in [
+        "rows.in.k",
+        "$sum(rows.n)",
+        "$count(rows[n > 3])",
+        "rows.in.(k; 1)",
+        "$map(rows, function($r) { $r.n })",
+        "rows^(n).n",
+        "$distinct(rows)",
+        "$",
+        "rows[1990].in",
+        "$string($)",
+        "one.a.b.c",
+        "one.a.b.c[0]",
+        "one.a.b.c[-1]",
+        "$count(one.a.b.c)",
+        "one",
+        "one ~> |a|{'d': b}|",
+    ] {
+        for whole in [false, true] {
+            for (does, code, before) in [
+                (Does::Sleeps, "D1012", &[0, 2, 300][..]),
+                (Does::Cancels, "U1003", &[0, 1, 2, 10, 300, 1_500]),
+                (Does::Fails, "U1004", &[0, 1, 2, 10, 300, 1_500]),
+            ] {
+                for &before in before {
+                    let (result, reads) = run(source, whole, does, before);
+                    if reads <= before {
+                        // The evaluation makes no more, or a busy machine took the time.
+                        assert!(
+                            result.is_ok() || result == Err("D1012".to_owned()),
+                            "{source}: {result:?} after {reads}"
+                        );
+                        continue;
+                    }
+                    let case = format!("{source}, whole: {whole}, {code} after {before}");
+                    assert_eq!(result, Err(code.to_owned()), "{case}");
+                    let more = match does {
+                        // Quick reads go together, the clock looked at after the last.
+                        Does::Sleeps if before > 0 => 15,
+                        // A level that fails where another way to the answer may not need it
+                        // is asked for again by that way.
+                        Does::Fails if source.starts_with("$distinct") => 2,
+                        _ => 0,
+                    };
+                    assert!(
+                        (1..=1 + more).contains(&(reads - before)),
+                        "{case}: {reads}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -12,7 +12,8 @@
 //!   fails; adding `JLENS_UPDATE_BASELINE=1` also rewrites the baseline with the passing cases.
 //!   `cargo xtask conformance` wraps both.
 //! * Every case also runs as `steps:<id>`, which checks that the evaluation takes the same
-//!   number of steps with and without a tracer (ADR 0018), whatever its outcome.
+//!   number of steps with and without a tracer (ADR 0018), whatever its outcome, as it is and
+//!   inside a function of so many parameters that each lookup of a variable takes a step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -355,10 +356,26 @@ fn run_case(case: &Case, ov: Option<&Override>) -> Result<(), Failed> {
     }
 }
 
+/// Checks that a case takes the same steps with and without a tracer, as it is and in a block of
+/// a function of 1,100 parameters, which each lookup from there passes and counts: the fast path
+/// of `$x.a.b` counted none of them (0.41 #11).
+fn check_steps(case: &Case) -> Result<(), Failed> {
+    same_steps(case, &case.expr)?;
+    let parameters: String = (0..1_100).map(|i| format!("$unused{i}, ")).collect();
+    let deep = format!(
+        "($unused := function({parameters}$last) {{ ($own := 0; ({}\n)) }}; $unused())",
+        case.expr
+    );
+    same_steps(case, &deep).map_err(|e| {
+        let told = e.message().unwrap_or_default();
+        format!("inside a function of many parameters, {told}").into()
+    })
+}
+
 /// Checks that the untraced evaluation takes the steps the audited one reports: it succeeds, or
 /// fails as it would without a limit, with that many steps, and fails with `U1006` with one less.
-fn check_steps(case: &Case) -> Result<(), Failed> {
-    let Ok(expr) = Expression::compile(&case.expr) else {
+fn same_steps(case: &Case, source: &str) -> Result<(), Failed> {
+    let Ok(expr) = Expression::compile(source) else {
         return Ok(());
     };
     let input = case.input.as_ref();
