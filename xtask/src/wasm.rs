@@ -156,7 +156,7 @@ fn check_wasm_bindgen() -> Result<()> {
 }
 
 /// The binaryen release used through npm when `wasm-opt` is not installed.
-const BINARYEN_NPM: &str = "binaryen@132.0.0";
+const BINARYEN_NPM: &str = "binaryen@134.0.0";
 
 /// Runs `wasm-opt -Os` in place: the installed binaryen if there is one, otherwise binaryen
 /// from npm (through `npx`), otherwise nothing.

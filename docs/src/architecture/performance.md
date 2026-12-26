@@ -109,8 +109,8 @@ constructor within 4.1% on Windows; within 2.6% under Linux; within 0.8% on the 
 Code placement moves cases too: a change can make a case that runs none of its code 5 to 8%
 slower or faster, as the release profile (LTO, one codegen unit) lays the whole program out again.
 To set that aside, build both programs with functions and blocks aligned, as the [engine's
-benchmark](#the-regular-expression-engine) does, through `RUSTFLAGS`; `ab` names its programs by
-commit, not flags, so delete the commit's program before an aligned run and after it.
+benchmark](#the-regular-expression-engine) does, through `RUSTFLAGS`: `ab` keeps a commit's
+programs apart for each compiler and its flags.
 
 The Python and Java packages are compared the same way with `python.py ab` and `cargo xtask
 java-compare ab`, five rounds by default. `*` marks a difference on which no run of one build

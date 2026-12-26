@@ -20,7 +20,8 @@
 //!
 //! A revision is anything `git rev-parse` accepts, or `.` for the working tree with its
 //! uncommitted changes. The program of a commit is built once, in a temporary git worktree,
-//! and kept in `target/ab/bin`.
+//! and kept in `target/ab/bin`, apart for each compiler, its flags in the environment and the
+//! probe: the one that another compiler made would have the two compilers compared.
 //!
 //! Runs may overlap. Each keeps its worktrees and probe crates in its own directory,
 //! `target/ab/run-<process id>`, removed when it ends; Cargo's lock on the shared target
@@ -36,6 +37,8 @@
 //! another target that runs here, such as `x86_64-unknown-linux-musl` on Linux.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
@@ -326,14 +329,14 @@ impl Work {
         let commit = git(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
             .with_context(|| format!("{rev:?} is not a revision"))?;
         let short = &commit[..12];
-        let file = format!("{short}{variant}{}", env::consts::EXE_SUFFIX);
+        let name = format!("{short}{variant}-{}", made_with(&compiler()?, &settings()));
+        let file = format!("{name}{}", env::consts::EXE_SUFFIX);
         let program = root().join("target/ab/bin").join(&file);
         if program.is_file() {
             return Ok(program);
         }
         let source = self.dir.join(format!("src-{short}"));
         git(&["worktree", "add", "--detach", &path(&source), &commit])?;
-        let name = format!("{short}{variant}");
         let built = self.compile(rev, &source, &name, with, &self.dir.join(&file));
         git(&["worktree", "remove", "--force", &path(&source)])?;
         built?;
@@ -439,6 +442,45 @@ impl Drop for Work {
     }
 }
 
+/// What the compiler that builds the programs says of itself.
+fn compiler() -> Result<Vec<u8>> {
+    let output = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .current_dir(root())
+        .arg("-vV")
+        .output()
+        .context("running rustc")?;
+    if !output.status.success() {
+        bail!(
+            "rustc -vV failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// The variables of the environment that change what Cargo asks of the compiler, by name. Its
+/// configuration files are not read.
+fn settings() -> BTreeMap<String, OsString> {
+    env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, _)| {
+            ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"].contains(&name.as_str())
+                || name != "CARGO_TARGET_DIR"
+                    && ["CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+        })
+        .collect()
+}
+
+/// What a program is made with besides its revision and its variant, in eight digits for its
+/// name.
+fn made_with(compiler: &[u8], settings: &BTreeMap<String, OsString>) -> String {
+    let mut hasher = DefaultHasher::new();
+    (compiler, settings, PROBE, MANIFEST, MIMALLOC).hash(&mut hasher);
+    format!("{:08x}", hasher.finish() >> 32)
+}
+
 fn git(args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(root())
@@ -481,4 +523,30 @@ fn duration(nanos: u128) -> String {
         0
     };
     format!("{value:.decimals$} {unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_kept_apart_for_each_compiler_and_its_flags() {
+        let none = BTreeMap::new();
+        let aligned = BTreeMap::from([(
+            "RUSTFLAGS".to_owned(),
+            "-C llvm-args=-align-all-functions=6".into(),
+        )]);
+        let plain = made_with(b"rustc 1.100.1", &none);
+        assert_eq!(plain.len(), 8);
+        assert_eq!(plain, made_with(b"rustc 1.100.1", &none));
+        assert_ne!(plain, made_with(b"rustc 1.101.0", &none));
+        assert_ne!(plain, made_with(b"rustc 1.100.1", &aligned));
+    }
+
+    #[test]
+    fn the_compiler_tells_its_version() {
+        let compiler = String::from_utf8(compiler().unwrap()).unwrap();
+        assert!(compiler.starts_with("rustc "), "{compiler}");
+        assert!(compiler.contains("\nhost: "), "{compiler}");
+    }
 }

@@ -17,7 +17,8 @@ repository-wide rules are in the root [AGENTS.md](../../AGENTS.md).
   `test/path-search.test.mjs` tests `src/path-search.mts` alone: `.mts`, so that Node strips its
   types as a module without a warning, and esbuild and `tsc` read it from `./path-search.mjs`.
 - `npm run test:extension` runs `test/extension/` in VS Code on `fixtures/workspace`, with
-  `target/debug/jlens` (`cargo build -p jlens-cli` first) or `JLENS_SERVER`.
+  `target/debug/jlens` (`cargo build -p jlens-cli` first) or `JLENS_SERVER`; it needs
+  Node.js 24.5 or later (`@vscode/test-electron` 4).
 
 ## Packaging
 

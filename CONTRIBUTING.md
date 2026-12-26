@@ -10,6 +10,7 @@ You need Rust 1.88 or later (stable). Some tasks need more:
 |---|---|
 | The WebAssembly package | the `wasm32-unknown-unknown` target; `wasm-bindgen-cli` at the version in `Cargo.lock`; Node.js 20+ |
 | Browser tests | Chrome, Chromium or Edge (`JLENS_BROWSER` to choose) |
+| The VS Code extension | Node.js 24.5+ and `npm ci` in `editors/vscode` |
 | The book | `mdbook` |
 | Comparisons with jsonata-js | Node.js and `npm install` in `benches/compare` |
 | Comparisons with the JVM implementations | a JDK 25 or later (`cargo xtask java-compare`, `benches/compare/README.md`) |
@@ -145,12 +146,15 @@ channel lacks the version and fix it apart.
    and `jlens-cli@` in `.pre-commit-hooks.yaml` (`crates/jlens-cli/tests/ci.rs` fails while
    they differ from the workspace's). Before measuring, merge what Dependabot proposes
    (`.github/dependabot.yml`) and bring the dependencies to their newest versions, as new
-   advisories keep coming: `cargo update`, here and in `fuzz/`; `npm outdated` and
-   `npm audit` in `editors/vscode` and `benches/compare`; the versions in both `pom.xml` files,
-   the Maven Wrapper's and the actions' (each pinned by commit SHA with its version in a comment;
-   `dtolnay/rust-toolchain`, which has no tags, at the newest commit of its `master`). Keep an
-   older version only for a stated reason, such as the minimum Rust version, or a floor the
-   package supports (`@types/vscode` is
+   advisories keep coming, each once it has been out for three days, as Dependabot waits
+   (sooner when it fixes an advisory): `cargo update`, here and in `fuzz/`; `npm outdated`,
+   `npm audit` and, for the packages that others bring, `npm update --before=<date>`, the date
+   of three days ago, in `editors/vscode` and `benches/compare`; the versions in both `pom.xml`
+   files, the Maven Wrapper's and the actions' (each pinned by commit SHA with its version in a
+   comment; `dtolnay/rust-toolchain`, which has no tags, at the newest commit of its `master`);
+   and those that no tool proposes: `binaryen` in `xtask/src/wasm.rs`, and TypeScript and
+   actionlint in `.github/workflows/ci.yml`. Keep an older version only for a stated reason,
+   such as the minimum Rust version, or a floor the package supports (`@types/vscode` is
    `engines.vscode`'s). `jlens-regress` is a fork, so that none of these sees `regress`: read
    the commits after the last one its README's "Ported from upstream" names, and port them or
    record why not.
@@ -475,8 +479,11 @@ delete the secret and the token.
 To publish a release by hand, build its VSIX files on Linux or macOS (Windows loses the
 executable bit): `gh release download vX.Y.Z --dir dist`, `npm ci` in `editors/vscode`, then
 `cargo xtask vscode dist`, which writes them to `target/vscode`. Upload them on the publisher's
-page of the Marketplace, and publish them to Open VSX with
-`npx ovsx publish --skip-duplicate --packagePath target/vscode/*.vsix -p <token>`.
+page of the Marketplace, and publish them to Open VSX with the `ovsx` of the same `npm ci`:
+
+```sh
+node editors/vscode/node_modules/ovsx/bin/ovsx publish --skip-duplicate --packagePath target/vscode/*.vsix -p <token>
+```
 
 ## License
 

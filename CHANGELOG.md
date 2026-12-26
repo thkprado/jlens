@@ -6,6 +6,12 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The WebAssembly module is optimized by binaryen 134, where 132 did it: 0.06% smaller, as
+  fast, and V8's stack holds the same recursion or more (0.41 #1).
+- The VS Code extension bundles `minimatch` 11.0.22, instead of 11.0.12 (0.41 #1).
+
 ## [0.40.0]
 
 What the first applications in Java asked for, and the fixes of three outside reviews, each
