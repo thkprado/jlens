@@ -587,6 +587,38 @@ fn the_text_of_nested_nodes_is_read_once() {
     assert_eq!(root.children[0].source, r#"type = "image/*""#);
 }
 
+/// The tree of an audit that takes time proportional to the evaluation's own, and gives what it
+/// gives: 30 times it and 2 s more leave room for a debug build, where the audit alone takes 15
+/// times, and what is quadratic took 300 or more. Both are timed in each of three tries, as a
+/// machine busy with other tests may slow one alone: an audit that takes 1 s took 6 (0.40 #81).
+fn audited_in_linear_time(
+    expr: &Expression,
+    options: &Options,
+    audit: &AuditOptions,
+) -> (serde_json::Value, AuditTree) {
+    let bindings = Bindings::new();
+    let mut tries = 1;
+    loop {
+        let started = std::time::Instant::now();
+        let plain = expr.evaluate_with(None, &bindings, options).unwrap();
+        let plain_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let (result, tree) = expr.evaluate_audited(None, &bindings, options, audit);
+        let audited_time = started.elapsed();
+        let level = audit.level;
+        eprintln!("plain {plain_time:?}, {level:?} {audited_time:?}, try {tries}");
+        assert_eq!(result.unwrap(), plain);
+        if audited_time < plain_time * 30 + std::time::Duration::from_secs(2) {
+            return (plain.unwrap(), tree);
+        }
+        assert!(
+            tries < 3,
+            "{audited_time:?}, where alone it takes {plain_time:?}"
+        );
+        tries += 1;
+    }
+}
+
 /// A recursion that builds a string is audited in time proportional to its own: each node it
 /// left captured the string, reading a rope down to its first characters, when only the
 /// recorded nodes need it, and each level past the tree's depth moved the nodes recorded below
@@ -599,21 +631,11 @@ fn a_deep_recursion_is_audited_in_linear_time() {
     )"#;
     let expr = Expression::compile(src).unwrap();
     let options = Options::default().max_depth(1_000_000);
-    let started = std::time::Instant::now();
-    let plain = expr
-        .evaluate_with(None, &Bindings::new(), &options)
-        .unwrap();
-    let plain_time = started.elapsed();
     for audit in [AuditOptions::decisions(), AuditOptions::full()] {
-        let started = std::time::Instant::now();
-        let (result, tree) = expr.evaluate_audited(None, &Bindings::new(), &options, &audit);
-        let audited_time = started.elapsed();
-        eprintln!("plain {plain_time:?}, {:?} {audited_time:?}", audit.level);
-        assert_eq!(result.unwrap(), plain);
-        assert_eq!(tree.header.result, Some(json!(20000)));
+        let (result, tree) = audited_in_linear_time(&expr, &options, &audit);
+        assert_eq!(result, json!(20000));
+        assert_eq!(tree.header.result, Some(result));
         assert!(tree.truncated);
-        // Linear, with room for a loaded machine: quadratic, it took 300 times as long.
-        assert!(audited_time < plain_time * 30 + std::time::Duration::from_secs(2));
     }
 }
 
@@ -628,12 +650,6 @@ fn a_loop_that_appends_to_a_string_is_audited_in_linear_time() {
         $reduce([1..32000], function($s, $i) { $s & $block }, "") ~> $length()
     )"#;
     let expr = Expression::compile(src).unwrap();
-    let started = std::time::Instant::now();
-    let plain = expr
-        .evaluate_with(None, &Bindings::new(), &Options::default())
-        .unwrap();
-    let plain_time = started.elapsed();
-    assert_eq!(plain, Some(json!(32000 * 256)));
     // Every node recorded: past the limit, nodes are no longer captured.
     let limits = CaptureLimits {
         max_nodes: 1_000_000,
@@ -641,15 +657,9 @@ fn a_loop_that_appends_to_a_string_is_audited_in_linear_time() {
     };
     for level in [AuditLevel::Decisions, AuditLevel::Full] {
         let audit = AuditOptions { level, limits };
-        let started = std::time::Instant::now();
-        let (result, tree) =
-            expr.evaluate_audited(None, &Bindings::new(), &Options::default(), &audit);
-        let audited_time = started.elapsed();
-        eprintln!("plain {plain_time:?}, {:?} {audited_time:?}", audit.level);
-        assert_eq!(result.unwrap(), plain);
-        assert_eq!(tree.header.result, plain);
-        // Linear, with room for a loaded machine: quadratic, it took 1,000 times as long.
-        assert!(audited_time < plain_time * 30 + std::time::Duration::from_secs(2));
+        let (result, tree) = audited_in_linear_time(&expr, &Options::default(), &audit);
+        assert_eq!(result, json!(32000 * 256));
+        assert_eq!(tree.header.result, Some(result));
     }
 }
 
