@@ -53,6 +53,15 @@ cargo xtask conformance --update-baseline  # also rewrites baseline.txt
 | `function-fromMillis/outOfRange#0` | A date beyond JavaScript's range: jlens fails with `D1001`, where jsonata-js writes its names, words, roman numerals and letters as empty strings. |
 | `function-fromMillis/outOfRange#1` | A time zone that is no number: jlens fails with `D3150`, where jsonata-js writes the words of the NaN date as an empty string. |
 
+## The compatibility page
+
+The [compatibility page](../language/compatibility.md) lists the differences that the suite does not
+meet, too. Each row of its tables has examples in `tests/conformance/compatibility.txt`, whose head
+describes the format: an expression, and what each engine gives for it, or both. `cargo xtask
+doc-check` runs them in jlens, and fails for a row that has neither an example nor the reason why
+it has none. `node benches/compare/doc-examples.mjs` runs them in jsonata-js. A row that a new
+version of either engine makes false fails one of the two.
+
 ## Property tests
 
 The suite checks that jlens gives the right answers. Property tests (`proptest`) check that no
@@ -208,7 +217,9 @@ counts them apart:
   built (`([1, []])^(({}; 1))` is `[1, [null]]`), and the outcomes differ.
 - **Sequence as context**: the expression has a wildcard, and the jsonata-js result is
   jlens's with `true` items added. An array that jsonata-js builds from a path carries an own
-  property `sequence: true`, which its wildcard enumerates with the items. Without a context, the
+  property `sequence: true`, which its wildcard enumerates with the items. In a predicate, where
+  the flag makes a wildcard that gives nothing true, the results agree once jlens evaluates the
+  expression with `true` after the items of the wildcard. Without a context, the
   flag can change a result without appearing in it: a path whose first step is an array
   constructor evaluates it on the sequence `[undefined]`, so `[*].price` is `undefined` in
   jsonata-js, which went on with `[undefined, true]`, and `[]` in jlens. A `$not()` there takes
@@ -219,6 +230,8 @@ counts them apart:
 - **Dropped quirk**: the expression may meet a jsonata-js quirk that jlens does not reproduce:
   a regular expression literal applied with `~>` to anything but a string literal,
   `$substringBefore` / `$substringAfter` whose `chars` is not a string literal,
+  `$lookup` given a key that is undefined, where jlens gives jsonata-js's result once the key is
+  the text "undefined",
   `$replace` whose replacement is neither a string literal nor a lambda, `$fromMillis` with a
   computed picture, which may hold a marker with an unknown component and a presentation, a
   position (`#$j`) bound right after an order-by that follows a step binding `@`, `#` or an
@@ -234,7 +247,8 @@ counts them apart:
   jsonata-js writes zeros for the digits below the number's precision.
 - **Time zone not a number**: jlens failed with `D3150`, where `$fromMillis` or `$now` is given a
   time zone that does not start with a number, which jsonata-js reads as NaN and writes as "NaN"
-  in every number and as an empty string in every name; any other value is a divergence.
+  in every number and as an empty string in every name. Any other value is a divergence, unless
+  jlens gives it with +00:00 for that time zone, as where the picture writes no component.
 
 The `Differential` workflow runs 20,000 cases from a new seed every week, and on demand with a
 chosen number of cases and seed. When it fails, the cases and outcomes are attached to the run.

@@ -1395,8 +1395,9 @@ pub(crate) enum Function<'a> {
     /// A function of the host application.
     Host(HostFunction),
     /// A function, not itself a partial application, with some arguments supplied (`$f(?, 2)`), by
-    /// the places of its parameters; `None` marks a `?`. Of a lambda, the list ends with the
-    /// arguments given: the parameters past it are undefined.
+    /// the places of its parameters; `None` marks a `?`. The list ends with the arguments given,
+    /// and the parameters past it are undefined, but for a host function without a signature,
+    /// which is passed each.
     Partial {
         target: Rc<Function<'a>>,
         args: Vec<Option<Value<'a>>>,

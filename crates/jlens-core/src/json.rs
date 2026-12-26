@@ -156,15 +156,26 @@ impl serde::Serialize for Deep<'_> {
     }
 }
 
-/// A JSON value as compact text, as its `Display` writes it, on a stack that grows (see
-/// [`Deep`]).
+/// A JSON value as compact text, as [`format_json`] writes it, for the messages of errors and
+/// the texts of an audit.
 pub(crate) fn json_text(value: &JsonValue) -> String {
-    serde_json::to_string(&Deep(value, 0)).unwrap_or_default()
+    let mut out = Vec::new();
+    // A vector takes all it is given, and the text is made of strings.
+    let _ = write_json_text(&mut out, value);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Writes [`json_text`] to `out`, up to where it fails.
 pub(crate) fn write_json_text(out: &mut impl io::Write, value: &JsonValue) -> io::Result<()> {
-    serde_json::to_writer(out, &Deep(value, 0)).map_err(io::Error::from)
+    /// Numbers as JavaScript writes them.
+    struct JsNumbers;
+    impl serde_json::ser::Formatter for JsNumbers {
+        fn write_f64<W: ?Sized + io::Write>(&mut self, out: &mut W, n: f64) -> io::Result<()> {
+            out.write_all(js_number(n).as_bytes())
+        }
+    }
+    let mut serializer = serde_json::Serializer::with_formatter(out, JsNumbers);
+    serde::Serialize::serialize(&Deep(value, 0), &mut serializer).map_err(io::Error::from)
 }
 
 /// The levels of arrays and objects a JSON value nests, itself included: 0 for a scalar.

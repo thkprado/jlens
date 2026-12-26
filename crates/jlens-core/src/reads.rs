@@ -2016,24 +2016,27 @@ impl<'n> Analysis<'n> {
             self.read_context(context, true, tail);
             return;
         }
-        let Some(pattern) = first.context_pattern.as_deref().filter(|_| first.context) else {
+        if !first.context {
             return;
-        };
+        }
         let (min, max) = rest.iter().fold((0, Some(0)), |(min, max), param| {
-            let (low, high) = repetition(param.repeat());
-            (min + low, max.zip(high).map(|(m, h)| m + h))
+            let repeat = param.repeat();
+            let max = max.zip(repeat.max()).map(|(max, most)| max + most);
+            (min + repeat.min(), max)
         });
         let fits = max.is_none_or(|max| count <= max);
         // A parameter that accepts any value takes the first argument, unless the others
-        // cannot match the rest.
-        let any = "asnblfom".chars().all(|c| pattern.contains(c));
-        let skipped = if any {
+        // cannot match the rest, or it is lazy.
+        let symbols = first.symbols();
+        let any = "asnblfom".chars().all(|c| symbols.contains(c));
+        let skipped = if any && first.repeat() == Repeat::Optional {
             count < 1 + min || (count >= 2 && fits)
         } else {
             fits
         };
         if skipped {
-            self.read_context(context, pattern.contains(['a', 'o']), tail);
+            let whole = ['a', 'o'].into_iter().any(|c| first.takes_context(c));
+            self.read_context(context, whole, tail);
         }
     }
 
@@ -2208,16 +2211,6 @@ fn has_context_param(native: &Native) -> bool {
 
 fn takes_context(signature: &Signature) -> bool {
     signature.params.iter().any(|p| p.context)
-}
-
-/// How many arguments a parameter takes, as the signature reads its pattern (`n+?` is one or
-/// more).
-fn repetition(repeat: Repeat) -> (usize, Option<usize>) {
-    match repeat {
-        Repeat::One => (1, Some(1)),
-        Repeat::Optional => (0, Some(1)),
-        Repeat::OneOrMore => (1, None),
-    }
 }
 
 /// Whether a node may give a function, which `~>` composes: not a literal other than a regex,

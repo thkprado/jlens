@@ -191,16 +191,29 @@ impl Raw {
         }
     }
 
-    /// The value jsonata-js would report as the `token` of an error about this node.
-    fn token_value(&self) -> serde_json::Value {
-        match &self.kind {
+    /// The value jsonata-js would report as the `token` of an error about this node of `src`: its
+    /// main token's.
+    fn token_value(&self, src: &str) -> serde_json::Value {
+        let start = match &self.kind {
             RawKind::Name { value } | RawKind::Variable { value } | RawKind::String { value } => {
-                value.clone().into()
+                return value.clone().into();
             }
-            RawKind::Number { value } => (*value).into(),
-            RawKind::Value { value } => lit_json(*value),
-            _ => serde_json::Value::Null,
-        }
+            RawKind::Number { value } => return (*value).into(),
+            RawKind::Value { value } => return lit_json(*value),
+            // jsonata-js gives the RegExp, `{}` as JSON.
+            RawKind::Regex { pattern, .. } => return pattern.clone().into(),
+            RawKind::Binary { op, .. } => return (*op).into(),
+            RawKind::End => return "(end)".into(),
+            // An operator of one character.
+            RawKind::Sort { .. }
+            | RawKind::Group { .. }
+            | RawKind::Function { .. }
+            | RawKind::Lambda { .. }
+            | RawKind::Condition { .. } => self.pos.saturating_sub(1),
+            // The node starts with it.
+            _ => self.span.start,
+        };
+        src.get(start..self.pos).into()
     }
 }
 
@@ -848,7 +861,7 @@ impl Parser<'_, '_> {
             ":=" => {
                 if !matches!(left.kind, RawKind::Variable { .. }) {
                     let err = Error::new("S0212")
-                        .with("token", left.token_value())
+                        .with("token", left.token_value(self.src))
                         .located(self.src, left.span, left.pos);
                     return self.handle_error(err);
                 }
@@ -944,7 +957,7 @@ impl Parser<'_, '_> {
         for (index, arg) in args.iter().enumerate() {
             if !matches!(arg.kind, RawKind::Variable { .. }) {
                 let err = Error::new("S0208")
-                    .with("token", arg.token_value())
+                    .with("token", arg.token_value(self.src))
                     .with("value", index + 1)
                     .located(self.src, arg.span, arg.pos);
                 self.handle_error(err)?;

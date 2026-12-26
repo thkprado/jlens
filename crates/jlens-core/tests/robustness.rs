@@ -2117,7 +2117,11 @@ proptest! {
         ][..]),
         at in prop::sample::select(&[0u64, 1, 25, 50, 75, 99, 100][..]),
     ) {
-        let pattern: String = pieces.iter().map(|(piece, times)| piece.repeat(*times)).collect();
+        // Matching takes time in the cube of the loops, and no limit stops the first evaluations:
+        // 800 of them took 13 s in each (0.41 #12).
+        let most = |piece: &str| if piece.ends_with('*') { 30 } else { usize::MAX };
+        let pieces = pieces.iter().map(|&(piece, times)| piece.repeat(times.min(most(piece))));
+        let pattern: String = pieces.collect();
         let literal = format!("/{pattern}/{flags}");
         let bindings = Bindings::new().var("text", json!(format!("$contains('ak', {literal})")));
         let source = source.replace("RE", &literal);

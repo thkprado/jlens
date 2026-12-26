@@ -81,7 +81,8 @@ converts offsets between UTF-8 bytes (Rust) and UTF-16 code units (JavaScript) a
   `cargo test`, against a baseline that may only improve. Property tests check that nothing
   panics.
 - [Performance](performance.md): criterion benchmarks and a comparison with jsonata-js.
-- Documentation checks: `cargo xtask doc-check` runs every example in this book. The
-  generated pages (functions, errors) are checked against the code.
+- Documentation checks: `cargo xtask doc-check` runs every example in this book, and those of each
+  [difference from jsonata-js](conformance.md#the-compatibility-page), which jsonata-js runs too.
+  The generated pages (functions, errors) are checked against the code.
 
 The design decisions are recorded in the [decision records](../adr/README.md).

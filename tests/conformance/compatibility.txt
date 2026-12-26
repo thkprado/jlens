@@ -1,0 +1,841 @@
+# The examples of docs/src/language/compatibility.md: what jsonata-js 2.3.3 and jlens give for each
+# row of its tables. `cargo xtask doc-check` runs them in jlens, and
+# `node benches/compare/doc-examples.mjs` in jsonata-js; CI runs both. A row whose answer changed
+# in either is to be written again, or removed when they agree.
+#
+# `row:` is how the first cell of the row starts, as the page writes it. Every row of the page is
+# here, with its examples or, after `not run:`, why it has none. An example is an expression, on
+# one or more lines, up to its results; `input:` and `bindings:`, JSON, may come first. A result
+# is JSON, `undefined` or `error CODE`, which may be followed by `at POSITION`. jsonata-js may
+# also give `throws` and the start of the message of an error without a code, or `not run:` and
+# why. `both` is one result of the two. A blank line ends an example.
+
+row: String representation
+"\uD800"
+jsonata-js => "\ud800"
+jlens => "�"
+
+$length('a𝄞')
+both => 2
+
+row: `\uXXXX` surrogate pairs
+"\uD834\uDD1E"
+both => "𝄞"
+
+$length("\uD834\uDD1E")
+both => 1
+
+row: Error `position`
+'é𝄞' + 1
+both => error T2001 at 7
+
+row: Object key order
+{'b': 1, '2': 2, '1': 3}
+jsonata-js => {"1":3,"2":2,"b":1}
+jlens => {"b":1,"2":2,"1":3}
+
+row: Recursion limit
+not run: a limit of the machine, or of the options
+
+row: Step limit
+not run: jsonata-js has none
+
+row: A limit reached by the text of `$eval`
+not run: a limit of the options
+
+row: The message an error of `$eval` quotes
+not run: the messages are compared by no test
+
+row: Nesting limit
+not run: a limit of the machine
+
+row: Very long strings and arrays
+not run: a limit of the machine, or of the options
+
+row: A very large result
+not run: a limit of the machine, or of the options
+
+row: The value an error carries
+not run: a detail of an error, not its code
+
+row: A signature of very many parameters
+not run: too long an expression
+
+row: Deeply nested values
+not run: a limit of the machine
+
+row: A transform that makes an object contain itself
+input: {"a": 1}
+$string($ ~> |$|{'self': $}|)
+jsonata-js => throws Converting circular structure
+jlens => error U1001
+
+row: A transform in an expression that binds `$clone` at the top level
+input: {"a": {"x": 1}}
+[[$clone := function($v){$v}, $ ~> |a|{'y': 1}|][1], a]
+jsonata-js => [{"a":{"x":1,"y":1}},{"x":1,"y":1}]
+jlens => [{"a":{"x":1,"y":1}},{"x":1}]
+
+input: {"a": {"x": 1}}
+($clone := function($v){ 'x' }; $ ~> |a|{'y': 1}|)
+both => {"a":{"x":1,"y":1}}
+
+row: Several items of an array constructor, or values of an object constructor, fail
+[(1; (1; -'a')), $sqrt(-1)]
+jsonata-js => error D3060
+jlens => error D1002
+
+{'a': (1; (1; -'a')), 'b': $sqrt(-1)}
+jsonata-js => error D3060
+jlens => error D1002
+
+row: A variable bound in an item of an array constructor
+($x := 1; [$x := 5, $x])
+jsonata-js => [5,1]
+jlens => [5,5]
+
+($x := 1; [$x := 5, 0 + $x])
+both => [5,5]
+
+($x := 1; {'a': $x := 5, 'b': $x})
+jsonata-js => {"a":5,"b":1}
+jlens => {"a":5,"b":5}
+
+row: A group-by or object constructor (`{...}`) over an empty array
+input: {"items": []}
+($g := items{'k': 1}; $count(items))
+jsonata-js => 1
+jlens => 0
+
+([1, []])^(({}; 1))
+jsonata-js => [1,[null]]
+jlens => [1,[]]
+
+row: A wildcard over an array of sequences
+input: {"items": [1, 2]}
+$map([1, 2], function($e){ items.$ }).*
+jsonata-js => [1,2,true,1,2,true]
+jlens => [1,2,1,2]
+
+$map(['a'], function($e){ $filter([0], function($i){ false }) })[*]
+jsonata-js => []
+jlens => undefined
+
+row: A position (`#$j`) bound right after an order-by
+input: {"items": [{"price": 2}, {"price": 1}]}
+items#$i^(price)#$j.[price, $j]
+jsonata-js => [[1],[2]]
+jlens => [[1,0],[2,1]]
+
+input: {"items": [{"price": 2}, {"price": 1}]}
+items^(price)#$j.[price, $j]
+both => [[1,0],[2,1]]
+
+input: {"items": [{"price": 2}, {"price": 1}]}
+items#$i^(price)[true]#$j.[price, $j]
+both => [[1,0],[2,1]]
+
+row: A bare parent operator as a predicate
+input: {"a": {"b": 1}}
+a[%]
+jsonata-js => undefined
+jlens => {"b":1}
+
+input: {"a": {"b": 1}}
+a.b[%]
+jsonata-js => undefined
+jlens => 1
+
+input: {"a": {"b": 1}}
+a[(%)]
+both => {"b":1}
+
+input: {"a": {"b": 1}}
+a[$exists(%)]
+both => {"b":1}
+
+$[%]
+jsonata-js => undefined
+jlens => error S0217
+
+$[(%)]
+both => error S0217
+
+row: Without an input, a path whose first step is an array constructor with a wildcard
+[*].price
+jsonata-js => undefined
+jlens => []
+
+[$not()].price
+jsonata-js => undefined
+jlens => []
+
+[$].price
+both => []
+
+{[*].price: 1}
+jsonata-js => {}
+jlens => error T1003
+
+row: A JavaScript exception inside jsonata-js
+input: {}
+$sift()
+both => undefined
+
+$replace('ab', /b/, missing)
+jsonata-js => throws Cannot read properties of undefined
+jlens => "a"
+
+row: The left side of `??` and `?:`
+bindings: {"x": [1, 2, 3]}
+$count($x := [$x, 1]) ?: 0
+jsonata-js => 5
+jlens => 4
+
+input: {"a": 1}
+$map('x', function($e){ $boolean() ?? 1 })
+jsonata-js => false
+jlens => true
+
+row: A regular expression literal on the left of `??` or `?:`
+$match('abc', /b/) ?? 1
+jsonata-js => not run: it runs out of memory
+jlens => {"match":"b","index":1,"groups":[]}
+
+row: The keys of an order-by
+not run: only a key with a side effect tells how often it is evaluated
+
+row: Error `position` and `token` inside function calls
+# The position is the call's in jsonata-js, and the operator's in jlens.
+$map([1], function($x){ $x + 'a' })
+jsonata-js => error T2002 at 5
+jlens => error T2002 at 28
+
+row: Invalid regular expression
+false ? $match('a', /a{2,1}/) : 0
+jsonata-js => throws Invalid regular expression
+jlens => 0
+
+$match('a', /a{2,1}/)
+jsonata-js => throws Invalid regular expression
+jlens => error S0302
+
+row: A function as the final result
+$sum
+jsonata-js => not run: the text of the object holds the place of the function's last call
+jlens => undefined
+
+row: Very large integers in results
+not run: the same numbers, written otherwise
+
+row: `$toMillis` of a date-time without an offset
+not run: the machine's time zone
+
+row: `$toMillis` of fractional seconds without a time
+$toMillis('2020.5Z')
+jsonata-js => 1588291200000
+jlens => null
+
+$toMillis('2020-01.5')
+jsonata-js => 1578193200000
+jlens => null
+
+$toMillis('2020-01-01.5')
+both => null
+
+row: A regular expression applied to a value that is not a string
+missing ~> /de/
+jsonata-js => {"match":"de","start":2,"end":4,"groups":[]}
+jlens => undefined
+
+[1, 2] ~> /1,2/
+jsonata-js => {"match":"1,2","start":0,"end":3,"groups":[]}
+jlens => undefined
+
+input: {"x": {}}
+x ~> /obj/
+jsonata-js => {"match":"obj","start":1,"end":4,"groups":[]}
+jlens => undefined
+
+row: An option of `$formatNumber` that is a character
+$formatNumber(1234.5, '#,##0.00', {'decimal-separator': ''})
+jsonata-js => error D3091
+jlens => "1,234.50"
+
+$formatNumber(1234.5, '#,##0xy00', {'decimal-separator': 'xy'})
+both => error D3086
+
+$formatNumber(1234.5, '#,##0x00', {'decimal-separator': 'xy'})
+jsonata-js => error D3086
+jlens => "1,234x50"
+
+$formatNumber(-5, '0', {'minus-sign': ''})
+both => "5"
+
+row: `$formatNumber` with an exponent picture of optional integer digits
+$formatNumber(42, '#e0')
+jsonata-js => "0.e2"
+jlens => "0.4e2"
+
+$formatNumber(42, '#,###e0')
+jsonata-js => "0.e2"
+jlens => "0.4e2"
+
+$formatNumber(42, '#.e0')
+both => "0.4e2"
+
+$formatNumber(42, '0e0')
+both => "4e1"
+
+row: `$substringBefore`, `$substringAfter` when `chars` is undefined
+$substringBefore('a-undefined-b', missing)
+jsonata-js => "a-"
+jlens => "a-undefined-b"
+
+$substringAfter('a-undefined-b', missing)
+jsonata-js => throws Cannot read properties of undefined
+jlens => "a-undefined-b"
+
+$substringAfter('a-b', missing)
+both => "a-b"
+
+row: `$lookup` when `key` is undefined
+$lookup({'undefined': 1}, missing)
+jsonata-js => 1
+jlens => undefined
+
+row: `$replace` when `replacement` is undefined
+$replace('ab', 'b', missing)
+jsonata-js => "aundefined"
+jlens => "a"
+
+$replace('ab', /b/, missing)
+jsonata-js => throws Cannot read properties of undefined
+jlens => "a"
+
+row: `$replace` with a string pattern and a function as the replacement
+$contains($replace('ab', 'b', function($m){ 'x' }), 'await apply')
+jsonata-js => true
+jlens => false
+
+(function(){ $replace('ab', 'b', function($m){ 'x' }) })()
+jsonata-js => "a[object Object]"
+jlens => "a"
+
+row: Rounding a very large number to many decimals
+$round(1e300, 20)
+jsonata-js => null
+jlens => 1e+300
+
+$round(3, 1e3)
+jsonata-js => null
+jlens => 3
+
+row: `$formatBase` of a number from 2^53
+$formatBase(1e30, 3)
+jsonata-js => "212120220222112010021212002200002100000000000000000000000000000"
+jlens => "212120220222112010021212002200000020022221100201112201012210221"
+
+$formatBase(1e30, 16)
+both => "c9f2c9cd04675000000000000"
+
+row: A number that overflows to infinity
+1e308 * 10
+jsonata-js => null
+jlens => error D1001
+
+1 / 0
+jsonata-js => null
+jlens => error D1001
+
+$sum([1e308, 1e308])
+jsonata-js => null
+jlens => error D1001
+
+$round(1.7e308, -308)
+jsonata-js => null
+jlens => error D1001
+
+$parseInteger($join($map([1..400], function(){ '9' })), '0')
+jsonata-js => null
+jlens => error D1001
+
+$number('0x' & $join($map([1..256], function(){ 'f' })))
+jsonata-js => null
+jlens => error D1001
+
+$string(1e308 * 10)
+jsonata-js => error D3001
+jlens => error D1001
+
+$formatNumber(1e308 * 10, '0')
+jsonata-js => "Infinity"
+jlens => error D1001
+
+(1e308 * 10) + 1
+both => error D1001
+
+$boolean(1e308 * 10)
+both => error D1001
+
+$sort([1e308 * 10, 1])
+both => error D1001
+
+$average([1e308, 1e308])
+jsonata-js => null
+jlens => 1e+308
+
+$power(10, 400)
+both => error D3061
+
+1e400
+both => error S0102
+
+0 / 0
+both => null
+
+row: A date/time picture marker with an unknown component
+$fromMillis(0, '[Qx]')
+jsonata-js => "undefined"
+jlens => error D3132
+
+$fromMillis(0, '[,2]')
+jsonata-js => "undefined"
+jlens => error D3132
+
+$fromMillis(0, '[Q]')
+both => error D3132
+
+$toMillis('1', '[Qx]')
+both => error D3133
+
+row: A width that is not a number in a date/time picture
+$fromMillis(0, '[Y,2-x]')
+jsonata-js => "NaN"
+jlens => "70"
+
+$fromMillis(0, '[f,2-x]')
+jsonata-js => ""
+jlens => "00"
+
+$fromMillis(0, '[f,-2]')
+jsonata-js => ""
+jlens => "0"
+
+$fromMillis(0, '[Y,x-2]')
+both => "70"
+
+row: A date beyond JavaScript's range
+$fromMillis(1e17)
+jsonata-js => "0NaN-NaN-NaNTNaN:NaN:NaN.NaNZ"
+jlens => error D1001
+
+$fromMillis(8.64e15, '[Y]', '+0100')
+jsonata-js => "NaN"
+jlens => error D1001
+
+$fromMillis(1e17, '[Yw]|[FNn]')
+jsonata-js => "|"
+jlens => error D1001
+
+$fromMillis(-8.64e15, '[Y] [d] [W]')
+jsonata-js => "-271821 NaN NaN"
+jlens => "-271821 110 16"
+
+row: `$fromMillis` given NaN
+$fromMillis($toMillis('2024-13-01'))
+jsonata-js => "0NaN-NaN-NaNTNaN:NaN:NaN.NaNZ"
+jlens => error D1001
+
+$fromMillis(0 / 0)
+jsonata-js => "0NaN-NaN-NaNTNaN:NaN:NaN.NaNZ"
+jlens => error D1001
+
+$fromMillis($toMillis('2024-13-01'), '[Z01:01]', '-0330')
+jsonata-js => "-03:30"
+jlens => error D1001
+
+row: `$fromMillis` or `$now` with a timezone that does not start with a number
+$fromMillis(0, undefined, "two")
+jsonata-js => "0NaN-NaN-NaNTNaN:NaN:NaN.NaN+0N:aN"
+jlens => error D3150
+
+$fromMillis(0, undefined, "")
+jsonata-js => "0NaN-NaN-NaNTNaN:NaN:NaN.NaN+0N:aN"
+jlens => error D3150
+
+$fromMillis(0, undefined, "+0530x")
+both => "1970-01-01T05:30:00.000+05:30"
+
+$fromMillis(0, undefined, "0x10")
+both => "1970-01-01T00:16:00.000+00:16"
+
+row: `$formatInteger` with grouping separators in front of more `#`
+$formatInteger(12, '::###0')
+jsonata-js => ":2"
+jlens => "::12"
+
+$formatInteger(1, 'aaa###0')
+jsonata-js => "a1"
+jlens => "aaa1"
+
+row: Words or letters for NaN or infinity
+$formatInteger(1e308 * 10, 'a')
+jsonata-js => not run: it never ends
+jlens => error D1001
+
+$formatInteger(1e308 * 10, 'w')
+jsonata-js => throws Maximum call stack size exceeded
+jlens => error D1001
+
+$formatInteger(0 / 0, 'a')
+both => ""
+
+$formatInteger(0 / 0, 'I')
+both => ""
+
+$formatInteger(0 / 0, '0')
+both => "NaN"
+
+row: `$toMillis` with the day of the year and a time
+$toMillis('2024-060T12:34:56', '[Y0001]-[d001]T[H01]:[m01]:[s01]')
+jsonata-js => error D3136
+jlens => 1709210096000
+
+$toMillis('2024-060T34', '[Y0001]-[d001]T[m01]')
+both => error D3136
+
+$fromMillis($toMillis('60', '[d]'), '[H01]:[m01]')
+jsonata-js => not run: the time of day of the clock
+jlens => "00:00"
+
+row: A month or day name, or `am` and `pm`, that `$toMillis` reads in another case
+$toMillis('27 APRIL 2008', '[D1] [MN] [Y0001]')
+jsonata-js => error D3136
+jlens => 1209254400000
+
+$toMillis('27 april 2008', '[D1] [MNn] [Y0001]')
+jsonata-js => error D3136
+jlens => 1209254400000
+
+$toMillis('2008-04-27 10 Pm', '[Y]-[M01]-[D01] [h] [P]')
+jsonata-js => error D3136
+jlens => 1209333600000
+
+row: Roman numerals in another case than the picture's
+$toMillis('mmxviii-12', '[YI]-[M01]')
+jsonata-js => null
+jlens => 1543622400000
+
+row: `$split(s, "")`
+$split('a😀', '')
+jsonata-js => ["a","\ud83d","\ude00"]
+jlens => ["a","😀"]
+
+row: `$random`, `$shuffle`
+not run: random results
+
+row: The timestamp of `$now` and `$millis`
+not run: the clock
+
+row: Regular expressions
+$match('a𝄞', /[^a]/).match
+jsonata-js => ["\ud834","\udd1e"]
+jlens => "𝄞"
+
+$match('😀😀', /\uD83D\uDE00+/).match
+jsonata-js => ["😀","😀"]
+jlens => "😀😀"
+
+$match('x', /[\uD83D\uDE00-\uDE05]/)
+jsonata-js => undefined
+jlens => error S0302
+
+row: A signature that is no list of types and modifiers
+function($a)<(s-n)>{ $a }('x')
+jsonata-js => throws Invalid regular expression
+jlens => "x"
+
+function($a)<(s-n)>{ $a }(true)
+jsonata-js => throws Invalid regular expression
+jlens => error T0410
+
+function($a)<s?+>{ $a }('x')
+jsonata-js => throws Invalid regular expression
+jlens => "x"
+
+function($a)<(S)>{ $a }('x')
+jsonata-js => "x"
+jlens => error T0410
+
+function($a)<(s,n)>{ $a }(null)
+jsonata-js => null
+jlens => error T0410
+
+function($a)<(^s)>{ $a }('x')
+both => "x"
+
+function($a)<(s]?)>{ $a }('x')
+both => "x"
+
+function($a)<(s]?)>{ $a }()
+both => undefined
+
+input: "the context"
+(function($a, $b)<s-?s?>{ [$a, $b] })('x')
+both => ["the context","x"]
+
+input: "the context"
+(function($a, $b)<s-s?>{ [$a, $b] })('x')
+both => ["x"]
+
+row: A range that cannot be counted exactly
+[1e20..1e20]
+jsonata-js => not run: it runs out of memory
+jlens => error T2003
+
+[9007199254740991..9007199254740992]
+jsonata-js => not run: it runs out of memory
+jlens => error T2004
+
+[1..9007199254740992]
+both => error D2014
+
+[1e21..5]
+both => []
+
+[-9007199254740992..-9007199254740991]
+both => [-9007199254740992,-9007199254740991]
+
+row: A regular expression that backtracks catastrophically
+not run: it can take years
+
+row: A regular expression whose match must remember many places to backtrack to
+not run: a limit of the machine, or of the options
+
+row: A step after a filter on an array constructor
+['ab', 'y'][0].$length($)
+jsonata-js => [1,1]
+jlens => undefined
+
+[{'a': 1}][0].a
+both => undefined
+
+[5][0].$string($)
+both => undefined
+
+(['ab', 'y'][0]).$length($)
+both => 2
+
+($x := ['ab', 'y'][0]; $x.$length($))
+both => 2
+
+row: A group-by of two keys or more on a path that binds
+input: {"o": {"id": 7, "lines": [{"p": 1}]}}
+o.lines.%{'n': $count(lines), 'id': id}
+jsonata-js => {"n":1}
+jlens => {"n":1,"id":7}
+
+input: {"o": {"id": 7, "lines": [{"p": 1}, {"p": 2}]}}
+o.lines.%{'n': $count(lines), 'id': id}
+both => {"n":4,"id":[7,7]}
+
+input: {"a": {"b": 1}}
+a#$i{'x': b, 'y': b}
+jsonata-js => {"x":1}
+jlens => {"x":1,"y":1}
+
+input: {"a": {"b": 1}}
+a@$v{'x': a.b, 'y': a.b}
+jsonata-js => {"x":1}
+jlens => {"x":1,"y":1}
+
+row: A key named `_jsonata_lambda` or `_jsonata_function`
+{'_jsonata_lambda': 1}
+jsonata-js => error D1013
+jlens => {"_jsonata_lambda":1}
+
+input: {"a": {"b": "_jsonata_function"}}
+a{b: 1}
+jsonata-js => error D1013
+jlens => {"_jsonata_function":1}
+
+input: {"_jsonata_function": true}
+$string($)
+jsonata-js => throws Cannot read properties of undefined
+jlens => "{\"_jsonata_function\":true}"
+
+input: {"_jsonata_function": true}
+$merge([{'x': 1}, $])
+jsonata-js => error T0412
+jlens => {"x":1,"_jsonata_function":true}
+
+row: A partial application of `$clone` given a text
+$clone(?)('[1, 2]')
+both => [1,2]
+
+$clone('[1, 2]')
+both => error T0410
+
+$clone(?)('[1')
+jsonata-js => throws Expected ',' or ']'
+jlens => error D3141
+
+$clone(?)('1e999')
+jsonata-js => null
+jlens => error D3141
+
+row: A partial application of a built-in function (`$join(?, '-')([1, 2])`)
+$uppercase(?)(5)
+jsonata-js => throws str.toUpperCase is not a function
+jlens => error T0410
+
+$sum(?)(5)
+jsonata-js => throws args.forEach is not a function
+jlens => 5
+
+$sum(?)('a')
+jsonata-js => throws args.forEach is not a function
+jlens => error T0412
+
+$join(?, '-')([1, 2])
+jsonata-js => "1-2"
+jlens => error T0412
+
+$substring(?, 0, 1)([1, 2])
+jsonata-js => throws str.charCodeAt is not a function
+jlens => error T0410
+
+$append(?)([1])
+both => [1]
+
+$sort(?)([2, 1])
+both => [1,2]
+
+$zip(5, ?)([3, 4])
+jsonata-js => []
+jlens => [[5]]
+
+$string(?)(5)
+jsonata-js => error S0208
+jlens => "5"
+
+$clone(?)(5)
+jsonata-js => 5
+jlens => error T0410
+
+input: "a"
+$uppercase(?)()
+both => undefined
+
+(function($a)<s>{ $a })(?)(5)
+both => 5
+
+row: `$formatInteger` in letters
+$formatInteger(1e20, 'a')
+both => "angwjirsmasvagw"
+
+row: A block or a grouped path whose path starts with an array constructor
+([{'a': {'k': 'x', 'v': 1}}].a{k: $sum(v)}).x
+both => undefined
+
+[{'a': {'k': 'x', 'v': 1}}].a{k: $sum(v)}.x
+both => undefined
+
+[{'a': {'k': 'x', 'v': 1}}].a{k: $sum(v)}
+both => {"x":1}
+
+input: 1
+$.([{'a': {'k': 'x', 'v': 1}}].a{k: $sum(v)}).x
+both => 1
+
+row: A partial application of a built-in function declared in JavaScript with no parameter
+$zip([1, 2], ?)([3, 4])
+both => [[1],[2]]
+
+$zip(?, [1, 2])([3, 4])
+both => [[3],[4]]
+
+row: `$power(±1, e)` with `e` undefined
+$power(1, missing)
+both => error D3061
+
+$power(-1, missing)
+both => error D3061
+
+row: `$base64encode`, `$base64decode`
+$base64encode('Ĵ')
+both => "NA=="
+
+$base64decode('YĴWJj')
+both => "abc"
+
+row: An order-by whose keys are NaN
+[1, 2, 3, 4, 5]^(0 / 0)
+both => [5,4,3,2,1]
+
+[1, 2, 3, 4, 5]^(>0 / 0)
+both => [1,2,3,4,5]
+
+input: [1, 2, 3]
+$^($parseInteger('x', 'w'))
+both => [3,2,1]
+
+row: A call that takes the context (`$string()`, `$not()`) in tail position
+$map([5], function($v){ $string() })
+both => "null"
+
+5 ~> function($x){ $string() }
+both => "null"
+
+5 ~> function($x){ $not() }
+both => true
+
+input: 1
+$map([5], function($e){ $map([7], function($f){ $string() }) })
+both => ["1"]
+
+row: A `Date`, a boxed primitive
+not run: an input that is not JSON
+
+row: `undefined`, functions and symbols in the input
+not run: an input that is not JSON
+
+row: A cycle or a `BigInt`
+not run: an input that is not JSON
+
+row: An array of more than 67,108,864 items
+not run: an input that is not JSON
+
+row: A host function that modifies the input
+not run: a host function
+
+row: Arguments and result
+not run: a host function
+
+row: A function as an argument
+not run: a host function
+
+row: Calling a function argument
+not run: a host function
+
+row: Calling a function argument after the host function returns
+not run: a host function
+
+row: The result of a function called by the host
+not run: a host function
+
+row: A recursion through a host function
+not run: a host function
+
+row: The context value
+not run: a host function
+
+row: A partial application (`$f(?, 2)`) of a host function with a signature
+not run: a host function
+
+row: A function that returns a promise
+not run: a host function
+
+row: An exception thrown by the function
+not run: a host function

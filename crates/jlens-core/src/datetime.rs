@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use crate::error::{Error, Result};
-use crate::functions::Decimal;
+use crate::functions::{Decimal, radix_value};
 use crate::value::{Poll, Visits, is_js_space, js_number};
 
 const FEW: [&str; 20] = [
@@ -800,19 +800,19 @@ fn parse_decimal(v: &str, f: &IntegerFormat<'_>) -> f64 {
     js_parse_int(&digits)
 }
 
-/// `parseInt(s, 10)`: leading sign and digits after JavaScript's white space, NaN if there are
-/// none.
+/// `parseInt(s)`: leading sign and digits after JavaScript's white space, the hexadecimal digits
+/// of a number that starts with `0x`; NaN if there are none.
 fn js_parse_int(s: &str) -> f64 {
     let s = s.trim_start_matches(is_js_space);
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => (-1.0, r),
         None => (1.0, s.strip_prefix('+').unwrap_or(s)),
     };
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return f64::NAN;
+    let digits = |s: &str, radix| s.find(|c: char| !c.is_digit(radix)).unwrap_or(s.len());
+    sign * match rest.strip_prefix("0x").or(rest.strip_prefix("0X")) {
+        Some(hex) => radix_value(&hex[..digits(hex, 16)], 16),
+        None => rest[..digits(rest, 10)].parse().unwrap_or(f64::NAN),
     }
-    sign * digits.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// `$parseInteger`.
@@ -1308,7 +1308,11 @@ fn analyse_marker(marker: &str) -> Result<Marker<'_>> {
             Some(modifier) => analyse_primary(presentation1, modifier == 'o')?,
             None => analyse_integer_picture(presentation1)?,
         };
-        if let Some(min) = width.and_then(|w| w.min)
+        // The least width counts digits: letters, roman numerals and words have none, and a year
+        // written with them is whole (`[YI,2]`), but for a greatest width (0.41 #12).
+        let decimal = format.primary == Primary::Decimal;
+        if decimal
+            && let Some(min) = width.and_then(|w| w.min)
             && (format.mandatory_digits as i64) < min
         {
             format.mandatory_digits = min as usize;
@@ -1317,7 +1321,7 @@ fn analyse_marker(marker: &str) -> Result<Marker<'_>> {
             if let Some(max) = width.and_then(|w| w.max) {
                 def.n = max;
                 format.mandatory_digits = max.max(0) as usize;
-            } else {
+            } else if decimal {
                 let w = format
                     .mandatory_digits
                     .saturating_add(format.optional_digits);
@@ -1481,7 +1485,11 @@ fn write_component(
             let format = m.integer_format.as_ref().expect("integer format");
             let hours_alone = format.regular.is_none() && format.mandatory_digits <= 2;
             if format.regular.is_none() && !(1..=4).contains(&format.mandatory_digits) {
-                return Err(Error::new("D3134").with("value", format.mandatory_digits));
+                let error = Error::new("D3134");
+                return Err(match format.primary {
+                    Primary::Decimal => error.with("value", format.mandatory_digits),
+                    _ => error,
+                });
             }
             if offset == 0.0 && m.presentation2 == Some('t') {
                 return out.push('Z');
@@ -2031,7 +2039,7 @@ fn datetime_matcher<'p>(spec: &[Part<'p>]) -> Result<Vec<(MatchPart, ComponentPa
                     },
                     chars: Some(CharSet::Digits),
                     separator: separator.as_ref().map(|s| vec![canonical(s.character)]),
-                    minutes: separator.is_none() && format.mandatory_digits <= 2,
+                    minutes: separator.is_none() && matches!(format.mandatory_digits, 1 | 2),
                     ..MatchPart::default()
                 };
                 // Before another number in digits, the digits after any separator are fixed when

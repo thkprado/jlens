@@ -43,8 +43,9 @@ input: address.json
 ### Ranges
 
 Inside an array constructor, `from..to` produces the integers from `from` to `to`, both
-included. Both ends must be integers (error `T2003`, `T2004`) within ±(2^53 − 1), where each
-number and the next are exact, and a range can have at most 10 million items (`D2014`).
+included. Both ends must be integers (error `T2003`, `T2004`), and a range can have at most 10
+million items (`D2014`). One that would count past ±2^53, where a number and the next are not both
+exact, fails as if its end were no integer.
 
 ```jsonata-example
 [1..5]

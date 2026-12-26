@@ -773,6 +773,95 @@ fn a_partial_application_binds_as_in_jsonata_js() {
     }
 }
 
+/// 0.41 #12: a call of a partial application of a built-in function checks its signature as a
+/// direct call does. Unchecked, an argument of another type was none to the function, which gave
+/// nothing (`$round(?, 1)('2.25')`), where jsonata-js lets JavaScript read it (`2.2`). For each
+/// function, and each argument of these in each place, the two give the same.
+#[test]
+fn a_partial_application_is_checked_as_the_call_it_makes() {
+    const VALUES: &[&str] = &[
+        "$missing",
+        "'ab'",
+        "2",
+        "/a/",
+        "null",
+        "['b', 'a']",
+        "function($v, $i){ $v }",
+        "{'a': 1}",
+        "'0'",
+        "true",
+        "[]",
+        "[1, 'a']",
+        "[{'a': 1}]",
+    ];
+    // The input is null, which no `-` parameter of another type takes: a direct call whose first
+    // argument is not of that type fails, as the partial application does with no context.
+    let options = Options::new().now(0).seed(1);
+    let outcome = |source: &str| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(Some(&Value::Null), &Bindings::new(), &options)
+            .map_err(|e| match e.code() {
+                "T0411" => "T0410".to_owned(),
+                code => code.to_owned(),
+            })
+    };
+    let (mut calls, mut refused, mut wrong) = (0, 0, Vec::new());
+    for function in jlens_core::function_catalog() {
+        let (name, signature) = (function.name, function.signature.as_str());
+        // `$random` and `$millis` declare no parameter, and ignore what a partial application
+        // gives them, as in jsonata-js.
+        let places = jlens_core::signature::Signature::parse(signature)
+            .unwrap()
+            .params
+            .len();
+        // Fewer values for a function of three places, or four, as `$replace` has.
+        let values = &VALUES[..[VALUES.len(), 8, 5][places.saturating_sub(2)]];
+        for given in 1..=places {
+            for case in 0..values.len().pow(given as u32) {
+                let args: Vec<&str> = (0..given as u32)
+                    .map(|place| values[case / values.len().pow(place) % values.len()])
+                    .collect();
+                // Any of the places may be the ones left to the call.
+                let left = 1 + calls % ((1 << given) - 1);
+                let place = |i: usize| left & (1 << i) != 0;
+                let bound: Vec<&str> = (0..given)
+                    .map(|i| if place(i) { "?" } else { args[i] })
+                    .collect();
+                let passed: Vec<&str> = (0..given).filter(|&i| place(i)).map(|i| args[i]).collect();
+                let partial = format!("${name}({})({})", bound.join(", "), passed.join(", "));
+                // The places left out are undefined. An optional function cannot be given
+                // undefined, but can be left out.
+                let undefined = places - usize::from(signature.contains("f?"));
+                let mut direct = args.clone();
+                direct.resize(given.max(undefined), "$missing");
+                let direct = format!("${name}({})", direct.join(", "));
+                calls += 1;
+                // It reads a text as JSON, as in jsonata-js: `a_text_cloned_…`, below.
+                if name == "clone" && args[0].starts_with('\'') {
+                    continue;
+                }
+                let (got, want) = (outcome(&partial), outcome(&direct));
+                refused += usize::from(want == Err("T0410".into()));
+                if got != want {
+                    wrong.push(format!("{partial}: {got:?}, {direct}: {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {calls}: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(20)]
+    );
+    // Both kinds of case are there.
+    assert!(
+        refused > 1_000 && calls - refused > 1_000,
+        "{refused} of {calls}"
+    );
+}
+
 #[test]
 fn a_tail_call_takes_the_context_jsonata_js_gives_it() {
     // A call that takes the context, in tail position of a lambda applied by a built-in function
@@ -857,6 +946,157 @@ fn errors_carry_code_position_and_token() {
         err.message(),
         r#"The right side of the "+" operator must evaluate to a number"#
     );
+}
+
+#[test]
+fn errors_name_numbers_and_tokens_as_jsonata_js_does() {
+    // Every detail and the message, but for the span: a whole number was `2.0` in both, and the
+    // token of an operator where a variable, a parameter or a function is meant was `null`, or
+    // left out (0.41 #12).
+    let error = |source: &str| {
+        let error = match Expression::compile(source) {
+            Ok(e) => e
+                .evaluate(Some(&json!({"a": 1})), &Bindings::new())
+                .expect_err(source),
+            Err(e) => e,
+        };
+        let mut error = serde_json::to_value(&error).unwrap();
+        error.as_object_mut().unwrap().remove("span");
+        error
+    };
+    for (source, code, position, key, value, message) in [
+        ("[1 2]", "S0202", 4, "token", json!(2), "got 2"),
+        ("1 2", "S0201", 3, "token", json!(2), "error: 2"),
+        ("1 1e21", "S0201", 6, "token", json!(1e21), "error: 1e+21"),
+        ("1.a", "S0213", 1, "value", json!(1), "value 1 cannot"),
+        ("a.-1", "S0213", 4, "value", json!(-1), "value -1 cannot"),
+        ("a.2.5", "S0213", 5, "value", json!(2.5), "value 2.5 cannot"),
+        ("$sqrt(-1)", "D3060", 6, "value", json!(-1), "number: -1"),
+        (
+            "$formatBase(10, 37)",
+            "D3100",
+            12,
+            "value",
+            json!(37),
+            "given 37",
+        ),
+        (
+            "$power(10, 400)",
+            "D3061",
+            7,
+            "exp",
+            json!(400),
+            "base=10, exponent=400",
+        ),
+        (
+            "$power(0, -0.5)",
+            "D3061",
+            7,
+            "value",
+            json!(0),
+            "base=0, exponent=-0.5",
+        ),
+        (
+            "'é𝄞' & $power(10, $x)",
+            "D3061",
+            15,
+            "exp",
+            Value::Null,
+            "base=10, exponent=undefined",
+        ),
+    ] {
+        let error = error(source);
+        assert_eq!(error["code"], code, "{source}: {error}");
+        assert_eq!(error["position"], position, "{source}: {error}");
+        assert_eq!(error[key], value, "{source}: {error}");
+        let text = error["message"].as_str().unwrap();
+        assert!(text.contains(message), "{source}: {error}");
+        assert!(error.get("exp") != Some(&Value::Null), "{source}: {error}");
+    }
+    for (source, code, position, token) in [
+        // The left side of `:=`: the main token of any expression.
+        ("a := 1", "S0212", 1, json!("a")),
+        ("1 := 1", "S0212", 1, json!(1)),
+        ("null := 1", "S0212", 4, json!(null)),
+        ("a.b := 1", "S0212", 2, json!(".")),
+        ("a + b := 1", "S0212", 3, json!("+")),
+        ("a[0] := 1", "S0212", 2, json!("[")),
+        ("a^(b) := 1", "S0212", 2, json!("^")),
+        ("a{b: c} := 1", "S0212", 2, json!("{")),
+        ("a(1) := 1", "S0212", 2, json!("(")),
+        ("{} := 1", "S0212", 1, json!("{")),
+        ("[1] := 1", "S0212", 1, json!("[")),
+        ("-a := 1", "S0212", 1, json!("-")),
+        ("* := 1", "S0212", 1, json!("*")),
+        ("** := 1", "S0212", 2, json!("**")),
+        ("% := 1", "S0212", 1, json!("%")),
+        ("(a) := 1", "S0212", 1, json!("(")),
+        ("«t» := 1", "S0212", 1, json!("«")),
+        ("|a|{}| := 1", "S0212", 1, json!("|")),
+        ("λ($x){1} := 1", "S0212", 2, json!("(")),
+        // A parameter.
+        ("function(a/i){1}", "S0208", 11, json!("/")),
+        ("function(1){1}", "S0208", 10, json!(1)),
+        ("function($x, 'é'.b){1}", "S0208", 17, json!(".")),
+        ("function(a ? b : c){1}", "S0208", 12, json!("?")),
+        ("function(?){1}", "S0208", 10, json!("?")),
+        // The function of a call, or of a partial application.
+        ("1(1)", "T1006", 2, json!(1)),
+        ("'x'(1)", "T1006", 4, json!("x")),
+        ("a(1)", "T1006", 2, json!("a")),
+        ("*(1)", "T1006", 2, json!("*")),
+        ("**(1)", "T1006", 3, json!("**")),
+        ("[1](1)", "T1006", 4, json!("[")),
+        ("{}(1)", "T1006", 3, json!("{")),
+        ("$sum([1])(1)", "T1006", 10, json!("(")),
+        ("2(?)", "T1008", 2, json!(2)),
+        ("*(?)", "T1008", 2, json!("*")),
+        ("[1](?)", "T1008", 4, json!("[")),
+    ] {
+        let error = error(source);
+        assert_eq!(error["code"], code, "{source}: {error}");
+        assert_eq!(error["position"], position, "{source}: {error}");
+        assert_eq!(error.get("token"), Some(&token), "{source}: {error}");
+    }
+    // What is undefined in jsonata-js is no detail.
+    assert_eq!(error("(1)(1)").get("token"), None);
+    assert_eq!(error("function($x)<<n>>{1}").get("value"), None);
+    assert_eq!(error("function($x)<s<n>>{1}")["value"], "s");
+}
+
+/// The errors of a group-by are after its `{`, as in jsonata-js 2.3.3, and span the clause: they
+/// were at the first step of the path it follows, which may be lines above (0.41 #12).
+#[test]
+fn a_group_by_has_its_errors_at_its_brace() {
+    let input = json!({"items": [{"price": 1, "a": {"b": 2}}, {"price": 1}]});
+    for (source, code, position) in [
+        ("items{price: 1}", "T1003", 6),
+        ("items[price=1]^(price){'a': 1, 'a': 2}", "D1009", 23),
+        ("items[0]{'a': 1, 'a': 2}", "D1009", 9),
+        ("items.a{b: 1}.x", "T1003", 8),
+        ("${$: 1}", "T1003", 2),
+        ("(items.price){$: 1}", "T1003", 14),
+        ("$sum(items.price){$: 1}", "T1003", 18),
+        ("items@$i.$i{$: 1}", "T1003", 12),
+        ("items{'x': $count($){$: 1}}", "T1003", 21),
+        // In UTF-16 units, as every position.
+        ("'é𝄞' & items{$: 1}", "T1003", 14),
+        // An object constructor is itself after its `{`.
+        ("  {'a': 1, 'a': 2}", "D1009", 3),
+    ] {
+        let err = Expression::compile(source)
+            .unwrap()
+            .evaluate(Some(&input), &Bindings::new())
+            .unwrap_err();
+        assert_eq!(
+            (err.code(), err.position()),
+            (code, Some(position)),
+            "{source}"
+        );
+        let span = err.span().unwrap();
+        assert!(source[span.start..].starts_with('{'), "{source}: {span:?}");
+        assert!(source[..span.end].ends_with('}'), "{source}: {span:?}");
+    }
 }
 
 #[test]
@@ -3362,11 +3602,13 @@ fn match_offsets_count_utf16_units_from_where_the_last_match_ended() {
     assert_eq!(eval("/b/('𝄞b𝄞b', 100)", json!(null)), None);
 }
 
-/// The range operator counts within ±(2^53 − 1), where each number and the next are exact
-/// (0.38 #4): `[1e20..1e20]` gave `[9223372036854776000]`, and jsonata-js fails with a
-/// `RangeError`. The size limit is checked before the range is built.
+/// The range operator counts from −2^53 to 2^53 − 1, where each number and the next are exact
+/// (0.38 #4): `[1e20..1e20]` gave `[9223372036854776000]`, and jsonata-js counts until the memory
+/// runs out. A range that is empty or too long is as in jsonata-js wherever its ends are, which
+/// failed as an end that is not an integer (0.41 #12). The size limit is checked before the range
+/// is built.
 #[test]
-fn ranges_stay_within_the_safe_integers() {
+fn ranges_are_counted_where_numbers_are_exact() {
     let code = |source: &str, options: &Options| {
         Expression::compile(source)
             .unwrap()
@@ -3375,12 +3617,23 @@ fn ranges_stay_within_the_safe_integers() {
             .map(|e| e.code().to_owned())
     };
     let none = Options::new();
-    assert_eq!(code("[1e20..1e20]", &none).as_deref(), Some("T2003"));
-    assert_eq!(code("[-1e20..1]", &none).as_deref(), Some("T2003"));
-    assert_eq!(
-        code("[1..9007199254740992]", &none).as_deref(),
-        Some("T2004")
-    );
+    for (source, expected) in [
+        ("[1e20..1e20]", "T2003"),
+        ("[9007199254740992..9007199254740992]", "T2003"),
+        ("[9007199254740991..9007199254740992]", "T2004"),
+        ("[-9007199254740994..-9007199254740992]", "T2003"),
+        // As in jsonata-js: the ends are integers, and then the length is checked.
+        ("[-1e20..1]", "D2014"),
+        ("[1..9007199254740992]", "D2014"),
+        ("[1e21..'x']", "T2004"),
+        ("['x'..1e21]", "T2003"),
+        ("[1.5..1e21]", "T2003"),
+    ] {
+        assert_eq!(code(source, &none).as_deref(), Some(expected), "{source}");
+    }
+    for source in ["[1e21..5]", "[1..-1e20]", "[1e20..missing]"] {
+        assert_eq!(eval(source, json!(null)), Some(json!([])), "{source}");
+    }
     assert_eq!(
         eval("[9007199254740989..9007199254740991]", json!(null)),
         Some(json!([
@@ -3390,8 +3643,12 @@ fn ranges_stay_within_the_safe_integers() {
         ]))
     );
     assert_eq!(
-        eval("[-9007199254740991..-9007199254740990]", json!(null)),
-        Some(json!([-9007199254740991_i64, -9007199254740990_i64]))
+        eval("[-9007199254740992..-9007199254740990]", json!(null)),
+        Some(json!([
+            -9007199254740992.0,
+            -9007199254740991_i64,
+            -9007199254740990_i64
+        ]))
     );
     // Past 1e7 items, `D2014` as in jsonata-js; within it, the size limit.
     assert_eq!(code("[1..10000001]", &none).as_deref(), Some("D2014"));
@@ -3399,6 +3656,26 @@ fn ranges_stay_within_the_safe_integers() {
     assert_eq!(code("[1..10]", &ten), None);
     assert_eq!(code("[1..11]", &ten).as_deref(), Some("U1001"));
     assert_eq!(code("[1..10000001]", &ten).as_deref(), Some("D2014"));
+}
+
+/// `@$` names no variable, so it binds none, and the path goes on from the items of its step as
+/// in jsonata-js (0.41 #12): it went on from what holds them, as after `@$v`.
+#[test]
+fn a_focus_without_a_name_binds_nothing() {
+    let input = json!({"b": [1, 2], "d": 5, "a": {"b": {"c": 3}}});
+    for (source, expected) in [
+        ("b@$", json!([1, 2])),
+        ("b@$[$ = 1]", json!(1)),
+        ("b@$#$i.[$, $i]", json!([[1, 0], [2, 1]])),
+        ("b@$.%.d", json!([5, 5])),
+        ("b@$^(>$)", json!([2, 1])),
+        ("b@$v.b@$", json!([1, 2, 1, 2])),
+        ("a.b@$.c", json!(3)),
+        // One that has a name.
+        ("b@$v.d", json!([5, 5])),
+    ] {
+        assert_eq!(eval(source, input.clone()), Some(expected), "{source}");
+    }
 }
 
 /// An order-by keeps the keys of a term once a comparison reaches it (0.38 #4): a thousand
@@ -3459,30 +3736,48 @@ fn signatures_match_in_polynomial_time() {
 }
 
 #[test]
-fn a_choice_holding_a_closing_bracket_matches_no_argument() {
-    // jsonata-js pastes a choice into a regular expression's class: `(s]?)` gives `[s]?m]`,
-    // which needs `m]` in the argument types. Before 0.38 #29 jlens read `?m]` as the
-    // quantifier, and `+nm]` as `+` (0.38 #29).
-    for source in [
-        "function($x)<(s]?)>{$x}()",
-        "function($x)<(s]?)>{$x}('a')",
-        "function($x)<(s]?)?>{$x}()",
-        "function($x)<(s]+n)>{$x}('a', 'b')",
-        "function($x)<(s]+n)>{$x}('a')",
-        "function($x)<(s])>{$x}('a')",
-        "function($x, $y)<(s]n)>{$x}('a', 1)",
+fn a_signature_reads_what_follows_a_type_as_jsonata_js_does() {
+    // jsonata-js writes a parameter as a regular expression, `[sm]?`, and since 2.3.3 reads
+    // back the set and the two characters after it: a `]` in a choice ends the set, and `??`,
+    // `-?` and `+?` take as few arguments as they can. Until 0.41 #12 jlens refused every
+    // argument for a choice that holds a `]`, and took as many as it could.
+    for (signature, args, expected) in [
+        ("(sn)+", "'a', 1", Ok(json!({"x": "a", "y": 1}))),
+        ("(s]?)", "", Ok(json!({}))),
+        ("(s]?)", "'a'", Ok(json!({"x": "a"}))),
+        ("(s]?)", "1", Err(("T0410", 1))),
+        ("(s]?)", "$nothing", Err(("T0410", 1))),
+        ("(s]+n)", "'a', 'b'", Ok(json!({"x": "a", "y": "b"}))),
+        ("(s]+n)", "'a', 1", Err(("T0410", 2))),
+        ("(s]n)", "'a'", Ok(json!({"x": "a"}))),
+        ("(s]n)", "'a', 1", Err(("T0410", 2))),
+        ("(])", "'a'", Err(("T0410", 1))),
+        ("a?x?", "1", Ok(json!({"x": [1]}))),
+        // The argument is the second parameter's, which wraps it in no array.
+        ("a??x?", "1", Ok(json!({"x": 1}))),
+        ("a??x?", "1, 2", Ok(json!({"x": [1], "y": 2}))),
+        ("s+?s+", "'a', 'b', 'c'", Ok(json!({"x": "a", "y": "b"}))),
+        ("s-s?", "'a'", Ok(json!({"x": "a"}))),
+        ("s-?s?", "'a'", Ok(json!({"x": "ctx", "y": "a"}))),
+        ("s--s?", "'a'", Ok(json!({"x": "ctx", "y": "a"}))),
+        ("n-", "", Err(("T0411", 1))),
+        // Any context stands for an argument that is optional before its `-`.
+        ("n?-", "", Ok(json!({"x": "ctx"}))),
+        ("(s]?)-", "", Err(("T0411", 1))),
     ] {
-        let err = Expression::compile(source)
+        let source = format!("(function($x, $y)<{signature}>{{{{'x': $x, 'y': $y}}}}({args}))");
+        let result = Expression::compile(&source)
             .unwrap()
-            .evaluate(None, &Bindings::new())
-            .unwrap_err();
-        assert_eq!(err.code(), "T0410", "{source}");
-        assert_eq!(err.detail("index"), Some(&json!(1)), "{source}");
+            .evaluate(Some(&json!("ctx")), &Bindings::new());
+        match expected {
+            Ok(value) => assert_eq!(result.unwrap(), Some(value), "{source}"),
+            Err((code, index)) => {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), code, "{source}");
+                assert_eq!(err.detail("index"), Some(&json!(index)), "{source}");
+            }
+        }
     }
-    assert_eq!(
-        eval("function($x)<(sn)+>{$x}('a', 1)", json!(null)),
-        Some(json!("a"))
-    );
 }
 
 #[test]
@@ -3806,6 +4101,80 @@ fn small_differences_from_jsonata_js_third_pass() {
     for expr in ["$number('a0o8')", "$number('0b12')"] {
         assert_eq!(eval_err(expr, none.clone()), "D3030", "{expr}");
     }
+}
+
+/// The least width of a marker counts digits, so it leaves a year written in roman numerals,
+/// letters or words as it is: `[YI,2]` wrote the last two digits of the year, "LXX". And
+/// `parseInt`, which reads a number, a time zone and a width, reads hexadecimal digits after
+/// `0x`. Each result is jsonata-js 2.3.3's (0.41 #12).
+#[test]
+fn a_year_not_in_digits_is_whole_and_parse_int_reads_hexadecimal() {
+    let year = 1_700_000_000_000i64;
+    for (picture, expected) in [
+        ("[YI,2]", "MMXXIII"),
+        ("[Yi,2-*]", "mmxxiii"),
+        ("[YWw,2]", "Two Thousand and Twenty-Three"),
+        ("[YA,3]", "BYU"),
+        ("[Ywo,2]", "two thousand and twenty-third"),
+        // The greatest width cuts it, as it cuts one in digits.
+        ("[YI,2-2]", "XXIII"),
+        ("[YI,*-2]", "XXIII"),
+        ("[Y,2]", "23"),
+        ("[Y0001,2]", "2023"),
+        ("[MI,3]", "XI"),
+        // A width, as a time zone below, is read by `parseInt`.
+        ("[M,0x3]", "011"),
+        ("[Y,2-0x3]", "023"),
+    ] {
+        let source = format!("$fromMillis({year}, '{picture}')");
+        assert_eq!(
+            eval(&source, json!(null)),
+            Some(json!(expected)),
+            "{source}"
+        );
+    }
+    for (source, expected) in [
+        // A year read back is the one written.
+        ("$toMillis('MCMLXX', '[YI,2]')", json!(0)),
+        (
+            "$toMillis('MCMLXX02', '[YI,2][M01]')",
+            json!(2_678_400_000u64),
+        ),
+        // No minutes follow the hours but where `[Z0]` and `[Z01]` write them.
+        (
+            "$type($toMillis('2020 +01:30', '[Y] [Z0]'))",
+            json!("number"),
+        ),
+        (
+            "$exists($toMillis('2020 +01:30', '[Y] [ZI]'))",
+            json!(false),
+        ),
+        ("$parseInteger('0x1F', '0')", json!(31)),
+        ("$parseInteger(' -0X1fz', '0')", json!(-31)),
+        ("$parseInteger('0,x1,F', '0,0')", json!(31)),
+        ("$parseInteger('0x1Fth', '0;o')", json!(31)),
+        (
+            "$parseInteger('0x20000000000003', '0')",
+            json!(9_007_199_254_740_996.0),
+        ),
+        ("$parseInteger('00x1F', '0')", json!(0)),
+        ("$parseInteger('0b11', '0')", json!(0)),
+        ("$fromMillis(0, '[H01]:[m01]', '0x10')", json!("00:16")),
+        ("$fromMillis(0, '[H01]:[m01]', '-0x10')", json!("23:44")),
+    ] {
+        assert_eq!(eval(source, json!(null)), Some(expected), "{source}");
+    }
+    for (source, code) in [
+        // `parseInt` gives NaN, which jsonata-js writes (compatibility.md).
+        ("$fromMillis(0, '[H01]', '0x')", "D3150"),
+        ("$fromMillis(0, '[Y,0x65]')", "D3142"),
+    ] {
+        assert_eq!(eval_err(source, json!(null)), code, "{source}");
+    }
+    assert_eq!(
+        eval("($x := $parseInteger('0x', '0'); $x != $x)", json!(null)),
+        Some(json!(true))
+    );
 }
 
 /// Small differences from jsonata-js 2.3.1, a fourth pass, each checked there (0.39 #18).

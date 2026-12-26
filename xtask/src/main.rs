@@ -11,6 +11,7 @@ mod ab;
 #[allow(dead_code)]
 mod ab_probe;
 mod bench_table;
+mod compatibility;
 mod differential;
 mod docs;
 mod fuzz;

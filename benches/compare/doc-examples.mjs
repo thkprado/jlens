@@ -1,7 +1,9 @@
 // Runs every `jsonata-example` block of the book through jsonata-js, the reference
 // implementation, and reports the examples whose documented result it does not produce.
-// `cargo xtask doc-check` checks the same examples against jlens. Examples marked `differs:`
-// document a known difference and are skipped.
+// Examples marked `differs:` document a known difference and are skipped. Then the examples of
+// the compatibility page, in `tests/conformance/compatibility.txt`, which tell what each engine
+// gives: the head of that file documents its format. `cargo xtask doc-check` checks both against
+// jlens.
 //
 //   cd benches/compare && npm install && node doc-examples.mjs
 
@@ -9,6 +11,20 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, relative } from "node:path";
 import jsonata from "jsonata";
+
+/** The value of an expression, or `error`: its code or, when it has none (a JavaScript error such
+ *  as a `TypeError`), its message, which no documented result matches. */
+async function run(expression, input, bindings) {
+  try {
+    return { value: await jsonata(expression).evaluate(input, bindings) };
+  } catch (err) {
+    const { code, position, message } = err ?? {};
+    return { error: code ?? `no code: ${message ?? err}`, position };
+  }
+}
+
+const same = (value, expected) =>
+  JSON.stringify(value) === JSON.stringify(expected === "undefined" ? undefined : JSON.parse(expected));
 
 const docs = fileURLToPath(new URL("../../docs", import.meta.url));
 const pages = [];
@@ -52,29 +68,54 @@ for (const page of pages.sort()) {
     const split = body.findIndex((l) => l.startsWith("=>"));
     const expression = body.slice(0, split).join("\n");
     const expected = body.slice(split).join("\n").slice(2).trim();
-    // A result, or the error thrown: its code, or its message when it has none (a JavaScript
-    // error such as a `TypeError`), which no documented result matches.
-    let actual;
-    let error;
-    try {
-      actual = await jsonata(expression).evaluate(input, bindings);
-    } catch (err) {
-      error = err?.code ?? `no code: ${err?.message ?? err}`;
-      actual = { error };
-    }
+    const { value, error } = await run(expression, input, bindings);
     let ok;
     if (expected === "*") ok = error === undefined;
     else if (expected.startsWith("error ")) ok = error === expected.slice(6).trim();
-    else if (error !== undefined) ok = false;
-    else if (expected === "undefined") ok = actual === undefined;
-    else ok = JSON.stringify(actual) === JSON.stringify(JSON.parse(expected));
+    else ok = error === undefined && same(value, expected);
     checked++;
     if (!ok) {
       failed++;
+      const actual = error === undefined ? value : { error };
       console.log(`${relative(docs, page)}:${line}\n  ${expression.replace(/\n/g, "\n  ")}`);
       console.log(`  documented: ${expected}\n  jsonata-js: ${JSON.stringify(actual)}\n`);
     }
   }
 }
 console.log(`${checked} examples checked against jsonata-js, ${failed} differ, ${skipped} skipped (differs:)`);
-process.exitCode = failed ? 1 : 0;
+
+const differences = new URL("../../tests/conformance/compatibility.txt", import.meta.url);
+let compared = 0;
+let stale = 0;
+let expression = [];
+let input;
+let bindings = {};
+for (const [i, line] of readFileSync(differences, "utf8").split(/\r?\n/).entries()) {
+  const [, header, rest] = line.match(/^(row|not run|input|bindings|jsonata-js =|both =|jlens =)[:>] (.*)$/) ?? [];
+  if (header === "input") input = JSON.parse(rest);
+  else if (header === "bindings") bindings = JSON.parse(rest);
+  else if (header === "jsonata-js =" || header === "both =") {
+    if (rest.startsWith("not run: ")) continue;
+    const { value, error, position } = await run(expression.join("\n"), input, bindings);
+    const got =
+      error === undefined ? JSON.stringify(value) ?? "undefined"
+      : error.startsWith("no code: ") ? error.replace("no code: ", "throws ")
+      : `error ${error}${rest.includes(" at ") ? ` at ${position}` : ""}`;
+    const ok = /^(error|throws) /.test(rest)
+      ? rest.startsWith("throws ") ? got.startsWith(rest) : got === rest
+      : error === undefined && same(value, rest);
+    compared++;
+    if (!ok) {
+      stale++;
+      console.log(`compatibility.txt:${i + 1}\n  ${expression.join("\n  ")}`);
+      console.log(`  documented: ${rest}\n  jsonata-js: ${got}\n`);
+    }
+  } else if (header === undefined && line !== "" && !line.startsWith("#")) expression.push(line);
+  else if (line === "") {
+    expression = [];
+    input = undefined;
+    bindings = {};
+  }
+}
+console.log(`${compared} examples of compatibility.md checked against jsonata-js, ${stale} differ`);
+process.exitCode = failed || stale ? 1 : 0;

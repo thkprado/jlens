@@ -25,7 +25,7 @@ cargo clippy --workspace --all-targets         # warnings are errors in CI
 cargo test --workspace                         # includes the conformance baseline
 cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt  # and --doc: its UTF-16 searches
 cargo xtask gen-docs --check                   # generated pages are up to date
-cargo xtask doc-check                          # the book's examples run, its links resolve
+cargo xtask doc-check                          # the book's examples and the differences' run, its links resolve
 cargo xtask wasm-test                          # the browser package, in Node.js and a browser
 cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp  # the API against the last release on crates.io
 cargo semver-checks -p jlens-regress --only-explicit-features --features std,alloc,backend-pikevm,index-positions,prohibit-unsafe,utf16  # all but `pattern`, which follows the latest nightly's std
@@ -68,8 +68,9 @@ cargo xtask fuzz-replay evaluate <file or directory>  # replay saved fuzz inputs
 ## Guidelines
 
 - **Conformance first.** jlens follows jsonata-js 2.3.3. A difference must be deliberate,
-  explained in `docs/src/language/compatibility.md`, and, if it affects the suite, recorded in
-  `tests/conformance/overrides.json` with a reason. The baseline in
+  explained in `docs/src/language/compatibility.md` with examples in
+  `tests/conformance/compatibility.txt`, which CI runs in both engines, and, if it affects the
+  suite, recorded in `tests/conformance/overrides.json` with a reason. The baseline in
   `tests/conformance/baseline.txt` may only grow.
 - **Compatibility is weighed against precision, correctness and performance.** Copying a
   jsonata-js behaviour is right when its cost stays in unusual input or error paths. When it

@@ -173,3 +173,58 @@ an operand that the set already holds was not tried, to keep the fork near `regr
 794 KiB gzipped, of the 800 of the budget; 790 before. Partial applications by place take 1.3 KB of the 8.2
 KB that the module grew before compression, the names of one that hide one another 1.1, and the
 count of long lookups 1.6.
+
+## #12: the core's answers
+
+Before is `64c05ad6`, the commit under the item's.
+
+### Checking what a partial application is given
+
+A partial application of a built-in passed on what it was given, and now checks it as a direct call does.
+With the check that direct calls had, that cost more than the rest of the call: 500 calls of
+`$append(?, 1)` took 125% more time, 210 ns each where they had taken 93, and those of
+`$substring(?, 0, 1)` 44%. The check asked of every call which parameter takes which argument, by a match
+that can backtrack: it wrote the types of the arguments to a list, matched it against the parameters and
+copied the arguments to another. A call such as `$substring(s, 0, 1)` needs none of that.
+
+The check now looks first whether each argument goes to the next parameter, from the first, or from the
+second when the first takes the context, with the parameters left over optional. The general match
+would find the same, so the arguments stay where they are, and no memory is taken. Any other call goes
+through that match, as before. A unit test compares the two over every signature of up to three
+parameters, of three types with each of six modifiers, and every list of up to three arguments of five
+kinds, with two contexts and with none.
+
+`cargo xtask ab` on the M1, twelve rounds, the medians, with fifteen cases of what the item changes beside
+those of `benches/cases.json`; *old check* is a partial application checked as direct calls were, a run
+of its own:
+
+| Case | Before | Old check | After | Time |
+|---|---:|---:|---:|---:|
+| `regex`: `$contains` in a filter | 57.7 µs | 59.1 µs | 41.2 µs | −28.6% |
+| `number formatting` | 11.4 µs | 11.3 µs | 8.66 µs | −23.8% |
+| `sort + map` | 160 µs | 160 µs | 139 µs | −13.0% |
+| `strings` | 40.3 µs | 40.6 µs | 36.3 µs | −10.1% |
+| 2,000 rules in a row | 2.07 µs | 2.10 µs | 1.77 µs | −14.7% |
+| 2,000 rules in turn | 2.16 µs | 2.17 µs | 1.85 µs | −14.0% |
+| the other fourteen of `cases.json` | | −2.6 to +0.8% | | −1.9 to +0.8% |
+| a lambda with a signature of numbers | 137 µs | 138 µs | 96.4 µs | −29.5% |
+| of an array | 164 µs | 164 µs | 132 µs | −19.2% |
+| of one that takes the context | 115 µs | 116 µs | 59.1 µs | −48.7% |
+| of optional ones, left out | 135 µs | 135 µs | 104 µs | −23.3% |
+| `$substring(0, 1)`, on the context | 243 µs | | 164 µs | −32.6% |
+| `$string()`, on the context | 110 µs | | 111 µs | +1.1% |
+| a group-by over 500 numbers | 173 µs | 172 µs | 125 µs | −27.4% |
+| dates, written and read | 288 µs | 288 µs | 268 µs | −6.8% |
+| `$append(?, 1)`, called | 46.8 µs | 105 µs | 62.6 µs | +33.7% |
+| the same, made for each item | 95.9 µs | 147 µs | 104 µs | +8.1% |
+| `$substring(?, 0, 1)`, called | 162 µs | 234 µs | 148 µs | −8.9% |
+| `$sum(?)` of a number, which gave nothing | 23.7 µs | 82.1 µs | 52.6 µs | +122% |
+| a partial application of a lambda, unchecked | 37.0 µs | 37.7 µs | 37.9 µs | +2.6% |
+| ranges of four | 68.8 µs | 69.8 µs | 70.2 µs | +2.1% |
+| an object of two keys | 50.3 µs | 49.9 µs | 50.3 µs | −0.1% |
+
+What a partial application of a built-in still pays is 32 ns a call, the check itself.
+
+### Size
+
+796 KiB gzipped, of the 800 of the budget; 794 before.

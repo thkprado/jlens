@@ -108,7 +108,7 @@ fn radix_literal(s: &str) -> Option<f64> {
 /// The digits of a literal in radix 2, 8 or 16, rounded to the nearest double (ties to even)
 /// as V8 does, however many there are: NaN for a digit outside the radix, infinity past
 /// `f64::MAX`.
-fn radix_value(digits: &str, radix: u32) -> f64 {
+pub(crate) fn radix_value(digits: &str, radix: u32) -> f64 {
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return f64::NAN;
     }
@@ -230,7 +230,8 @@ pub(super) fn power<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'
     let Some(base) = num(&a, 0) else {
         return Ok(Value::Undefined);
     };
-    let exp = num(&a, 1).unwrap_or(f64::NAN);
+    let given = num(&a, 1);
+    let exp = given.unwrap_or(f64::NAN);
     // JavaScript's `Math.pow`, which unlike IEEE `pow` gives NaN for 1^NaN and (±1)^±Infinity.
     let result = if base.abs() == 1.0 && !exp.is_finite() {
         f64::NAN
@@ -238,10 +239,11 @@ pub(super) fn power<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'
         base.powf(exp)
     };
     if !result.is_finite() {
-        return Err(Error::new("D3061")
-            .with("value", base)
-            .with("exp", exp)
-            .with("index", 1));
+        let error = Error::new("D3061").with("value", base).with("index", 1);
+        return Err(match given {
+            Some(exp) => error.with("exp", exp),
+            None => error,
+        });
     }
     Ok(Value::Number(result))
 }

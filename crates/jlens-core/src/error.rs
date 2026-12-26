@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value as JsonValue};
 
 use crate::ast::Span;
+use crate::value::json_number;
 
 /// Result type used throughout jlens-core.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -110,9 +111,14 @@ impl Error {
         }))
     }
 
-    /// Adds a detail used by the message template (for example `token` or `value`).
+    /// Adds a detail used by the message template (for example `token` or `value`). A whole
+    /// number is an integer, as in a result, whatever its type here: 2, not 2.0.
     pub fn with(mut self, key: &str, value: impl Into<JsonValue>) -> Self {
-        if let Some(replaced) = self.0.details.insert(key.to_owned(), value.into()) {
+        let value = match value.into() {
+            JsonValue::Number(n) if n.is_f64() => json_number(n.as_f64().unwrap_or_default()),
+            value => value,
+        };
+        if let Some(replaced) = self.0.details.insert(key.to_owned(), value) {
             crate::drop_json(replaced);
         }
         self
@@ -152,7 +158,7 @@ impl Error {
         }
     }
 
-    pub(crate) fn with_token_if_missing(self, token: &str) -> Self {
+    pub(crate) fn with_token_if_missing(self, token: impl Into<JsonValue>) -> Self {
         if self.0.details.contains_key("token") {
             self
         } else {

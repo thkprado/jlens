@@ -27,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use jlens_core::{Bindings, Expression, Options};
 use serde_json::Value;
 
-use crate::root;
+use crate::{compatibility, root};
 
 pub fn check() -> Result<()> {
     let book = root().join("docs/src");
@@ -57,6 +57,7 @@ pub fn check() -> Result<()> {
         let text = fs::read_to_string(page)?;
         examples += check_examples(page, &text, &mut failures)?;
     }
+    let differences = compatibility::check(&mut failures)?;
     let mut anchors = AnchorCache::default();
     for page in pages.iter().chain(&others) {
         let text = fs::read_to_string(page)?;
@@ -71,7 +72,8 @@ pub fn check() -> Result<()> {
         bail!("{} documentation problem(s)", failures.len());
     }
     println!(
-        "{examples} examples and the links of {} pages are correct",
+        "{examples} examples, {differences} of compatibility.md's and the links of {} pages are \
+         correct",
         pages.len() + others.len()
     );
     Ok(())
@@ -99,12 +101,13 @@ fn relative(path: &Path) -> String {
 
 // --- Examples --------------------------------------------------------------------------------
 
-struct Example {
-    line: usize,
-    input: Option<String>,
-    bindings: Option<String>,
-    expression: String,
-    expected: String,
+#[derive(Debug, Default)]
+pub(crate) struct Example {
+    pub(crate) line: usize,
+    pub(crate) input: Option<String>,
+    pub(crate) bindings: Option<String>,
+    pub(crate) expression: String,
+    pub(crate) expected: String,
 }
 
 /// Runs the examples of one page; returns how many there were.
@@ -143,10 +146,7 @@ fn examples(text: &str) -> Vec<Example> {
         }
         let mut example = Example {
             line: n + 1,
-            input: None,
-            bindings: None,
-            expression: String::new(),
-            expected: String::new(),
+            ..Example::default()
         };
         let mut rest = body.as_slice();
         while let Some((first, tail)) = rest.split_first() {
@@ -178,10 +178,8 @@ fn examples(text: &str) -> Vec<Example> {
     out
 }
 
-fn run_example(example: &Example) -> Result<(), String> {
-    if example.expected.is_empty() {
-        return Err("no expected result (a line starting with `=>`)".into());
-    }
+/// Evaluates an example; fails when its input or its bindings cannot be read.
+pub(crate) fn evaluate(example: &Example) -> Result<jlens_core::Result<Option<Value>>, String> {
     let input = match &example.input {
         None => None,
         Some(spec) if spec.starts_with(['{', '[', '"']) || spec.parse::<f64>().is_ok() => Some(
@@ -203,10 +201,16 @@ fn run_example(example: &Example) -> Result<(), String> {
         },
     };
     let options = Options::new().timeout(Duration::from_secs(5));
-    let result = Expression::compile(&example.expression)
-        .and_then(|expr| expr.evaluate_with(input.as_ref(), &bindings, &options));
+    Ok(Expression::compile(&example.expression)
+        .and_then(|expr| expr.evaluate_with(input.as_ref(), &bindings, &options)))
+}
+
+fn run_example(example: &Example) -> Result<(), String> {
     let expected = example.expected.as_str();
-    match (result, expected) {
+    if expected.is_empty() {
+        return Err("no expected result (a line starting with `=>`)".into());
+    }
+    match (evaluate(example)?, expected) {
         (Ok(_), "*") => Ok(()),
         (Ok(None), "undefined") => Ok(()),
         (Err(err), code) if code.starts_with("error ") => {

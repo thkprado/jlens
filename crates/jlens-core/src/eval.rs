@@ -15,7 +15,8 @@ use indexmap::IndexMap;
 use web_time::{Duration, Instant};
 
 use crate::ast::{
-    Ast, BinaryOp, FallbackOp, Node, NodeKind, Param, SortTerm, Stage, TemplatePart, TransformDef,
+    Ast, BinaryOp, FallbackOp, Node, NodeKind, Param, SortTerm, Span, Stage, TemplatePart,
+    TransformDef,
 };
 use crate::audit::{Branch, EvalInfo, Outcome, Tracer, ValueRef};
 use crate::error::{Error, Result};
@@ -1821,7 +1822,9 @@ impl<'a> Evaluator<'_, 'a> {
                 }
             }
             NodeKind::Array { items } => self.array_constructor(expr, items, input, env)?,
-            NodeKind::Object { pairs } => self.group(pairs, expr, input.clone(), env)?,
+            NodeKind::Object { pairs } => {
+                self.group(pairs, (expr.span, expr.position), input.clone(), env)?
+            }
             NodeKind::Name { name } => match input {
                 Value::Array(_) => functions::lookup(
                     input,
@@ -1962,7 +1965,8 @@ impl<'a> Evaluator<'_, 'a> {
             if !matches!(expr.kind, NodeKind::Path { .. })
                 && let Some(group) = &attrs.group
             {
-                result = self.group(&group.pairs, expr, result, env)?;
+                let at = (group.span, expr.group_position());
+                result = self.group(&group.pairs, at, result, env)?;
             }
         }
 
@@ -2114,7 +2118,8 @@ impl<'a> Evaluator<'_, 'a> {
             } else {
                 result_seq
             };
-            result_seq = self.group(&group.pairs, expr, grouped_input, env)?;
+            let at = (group.span, expr.group_position());
+            result_seq = self.group(&group.pairs, at, grouped_input, env)?;
         }
         Ok(result_seq)
     }
@@ -3115,11 +3120,12 @@ impl<'a> Evaluator<'_, 'a> {
         ))
     }
 
-    /// Group-by and object construction (jsonata-js `evaluateGroupExpression`).
+    /// Group-by and object construction (jsonata-js `evaluateGroupExpression`), whose errors are
+    /// `at` a place.
     fn group(
         &mut self,
         pairs: &[(Node, Node)],
-        expr: &Node,
+        at: (Span, usize),
         input: Value<'a>,
         env: &Env<'a>,
     ) -> Result<Value<'a>> {
@@ -3131,7 +3137,7 @@ impl<'a> Evaluator<'_, 'a> {
             _ => Some(input.clone()),
         };
         if let Some(item) = single {
-            return self.object_of_item(pairs, expr, item, env);
+            return self.object_of_item(pairs, at, item, env);
         }
         // The items are read where they are, each a visit: `$big{}` copied and walked them with
         // no step (0.39 #14).
@@ -3178,7 +3184,8 @@ impl<'a> Evaluator<'_, 'a> {
                             evaluated.as_deref().unwrap_or_default()
                         }
                         other => {
-                            return Err(err_at("T1003", expr).with_value("value", &other, &*self));
+                            let e = Error::new("T1003").at(at.0, at.1);
+                            return Err(e.with_value("value", &other, &*self));
                         }
                     },
                 };
@@ -3186,7 +3193,7 @@ impl<'a> Evaluator<'_, 'a> {
                 match groups.get_mut(key) {
                     Some((data, index, len)) => {
                         if *index != pair_index {
-                            return Err(err_at("D1009", expr).with("value", key));
+                            return Err(Error::new("D1009").at(at.0, at.1).with("value", key));
                         }
                         *len = len.saturating_add(joined(item));
                         self.check_array(*len)?;
@@ -3245,7 +3252,7 @@ impl<'a> Evaluator<'_, 'a> {
     fn object_of_item(
         &mut self,
         pairs: &[(Node, Node)],
-        expr: &Node,
+        at: (Span, usize),
         item: Value<'a>,
         env: &Env<'a>,
     ) -> Result<Value<'a>> {
@@ -3260,7 +3267,10 @@ impl<'a> Evaluator<'_, 'a> {
                 None => match self.eval(key_expr, &item, env)? {
                     Value::Undefined => continue,
                     Value::String(s) => s.into_rc(),
-                    other => return Err(err_at("T1003", expr).with_value("value", &other, &*self)),
+                    other => {
+                        let e = Error::new("T1003").at(at.0, at.1);
+                        return Err(e.with_value("value", &other, &*self));
+                    }
                 },
             };
             // The first is compared with no other.
@@ -3269,7 +3279,7 @@ impl<'a> Evaluator<'_, 'a> {
             }
             // Each pair gives the item one key, so a key seen before comes from another pair.
             if let Err((key, _)) = result.insert_new(key, Value::Number(pair_index as f64)) {
-                return Err(err_at("D1009", expr).with("value", &*key));
+                return Err(Error::new("D1009").at(at.0, at.1).with("value", &*key));
             }
         }
         let mut undefined = false;
@@ -3432,7 +3442,6 @@ impl<'a> Evaluator<'_, 'a> {
             return Ok(value);
         }
         let proc = self.eval(procedure, input, env)?;
-        let name = procedure_name(procedure);
         if proc.is_undefined()
             && let Some(step_name) = first_step_name(procedure)
             && js_truthy(&env.lookup(step_name))
@@ -3461,8 +3470,8 @@ impl<'a> Evaluator<'_, 'a> {
         }
         self.apply(&proc, evaluated, input, env).map_err(|e| {
             let e = e.at_if_missing(expr.span, expr.position);
-            match name {
-                Some(n) => e.with_token_if_missing(n),
+            match procedure_token(procedure) {
+                Some(token) => e.with_token_if_missing(token),
                 None => e,
             }
         })
@@ -3918,12 +3927,11 @@ impl<'a> Evaluator<'_, 'a> {
         for a in args {
             evaluated.push(self.eval(a, &lambda.input, &lambda.env)?);
         }
-        let name = procedure_name(procedure);
         self.apply_inner(&next, evaluated, input, env, u64::MAX)
             .map_err(|e| {
                 let e = e.at_if_missing(procedure.span, procedure.position);
-                match name {
-                    Some(n) => e.with_token_if_missing(n),
+                match procedure_token(procedure) {
+                    Some(token) => e.with_token_if_missing(token),
                     None => e,
                 }
             })
@@ -4031,29 +4039,34 @@ impl<'a> Evaluator<'_, 'a> {
                 // jsonata-js passes the arguments it bound as they are, and the others as the
                 // call to the partial application received them.
                 let mut as_is = 0u64;
-                let full: Vec<Value<'a>> = bound
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| {
-                        let (value, kept) = match b {
-                            Some(v) => (v.clone(), true),
-                            None => match supplied.next() {
-                                Some((j, v)) => (v, j < 64 && unwrapped & (1 << j) != 0),
-                                None => (Value::Undefined, false),
-                            },
-                        };
-                        if kept && i < 64 {
-                            as_is |= 1 << i;
-                        }
-                        value
-                    })
-                    .collect();
-                // Like jsonata-js, which wraps the function in a lambda: no context value, and no
-                // signature check for a built-in function. A host function is checked, unlike
-                // jsonata-js, as it relies on its signature for what it receives
-                // (compatibility.md).
+                // The place past the last argument given: the ones after it were left out.
+                let mut given = 0;
+                let mut full = Vec::with_capacity(bound.len());
+                for (i, b) in bound.iter().enumerate() {
+                    let (value, kept) = match b {
+                        Some(v) => (v.clone(), true),
+                        None => match supplied.next() {
+                            Some((j, v)) => (v, j < 64 && unwrapped & (1 << j) != 0),
+                            None => {
+                                full.push(Value::Undefined);
+                                continue;
+                            }
+                        },
+                    };
+                    if kept && i < 64 {
+                        as_is |= 1 << i;
+                    }
+                    given = i + 1;
+                    full.push(value);
+                }
+                // Like jsonata-js, which wraps the function in a lambda: no context value. Unlike
+                // it, the signature of a built-in or a host function is checked, as a call checks
+                // it: where JavaScript converts an argument of another type, a function here took
+                // it for none, and gave nothing (compatibility.md, 0.41 #12).
                 let result = match &**target {
                     Function::Native(native) => {
+                        full.truncate(given);
+                        let full = self.validate_partial(native, full)?;
                         self.read_texts(native.texts, &full)?;
                         (native.imp)(
                             self,
@@ -4068,7 +4081,8 @@ impl<'a> Evaluator<'_, 'a> {
                     Function::Host(host) => {
                         let full = match host.signature() {
                             Some(sig) => {
-                                sig.validate_host(full, &Value::Undefined, &mut self.visits())?
+                                full.truncate(given);
+                                sig.validate_places(full, &mut self.visits())?
                             }
                             None => full,
                         };
@@ -4218,6 +4232,29 @@ impl<'a> Evaluator<'_, 'a> {
         self.apply_lambda(function, lambda, args)
     }
 
+    /// The arguments of a call to a partial application of `native`, checked against its
+    /// signature. `$clone(?)` of a text is let through: it reads the text as JSON, as in
+    /// jsonata-js, where no value is lost (compatibility.md). `$random` and `$millis`, which
+    /// declare no parameter, ignore the argument in the place they have, as there.
+    #[inline(never)]
+    fn validate_partial(
+        &mut self,
+        native: &'static functions::Native,
+        mut args: Vec<Value<'a>>,
+    ) -> Result<Vec<Value<'a>>> {
+        let Some(sig) = &native.signature else {
+            return Ok(args);
+        };
+        if native.name == "clone" && matches!(args.first(), Some(Value::String(_))) {
+            return Ok(args);
+        }
+        if sig.params.is_empty() {
+            args.clear();
+        }
+        sig.validate_places(args, &mut self.visits())
+            .map_err(|e| e.with_token_if_missing(native.name))
+    }
+
     /// Partial application (jsonata-js `evaluatePartialApplication`).
     fn partial(
         &mut self,
@@ -4245,8 +4282,8 @@ impl<'a> Evaluator<'_, 'a> {
         }
         let Value::Function(f) = &proc else {
             let e = err_at("T1008", expr);
-            return Err(match procedure_name(procedure) {
-                Some(n) => e.with("token", n),
+            return Err(match procedure_token(procedure) {
+                Some(token) => e.with("token", token),
                 None => e,
             });
         };
@@ -4279,17 +4316,15 @@ impl<'a> Evaluator<'_, 'a> {
                     Function::Host(_) => f.arity().max(evaluated.len()),
                     _ => f.arity(),
                 };
-                // A place for each parameter: a host's arity is whatever it declares.
-                self.check_array(params)?;
+                evaluated.truncate(params);
+                if takes_every_place(f) {
+                    // A place for each parameter: a host's arity is whatever it declares.
+                    self.check_array(params)?;
+                    evaluated.resize_with(params, || Some(Value::Undefined));
+                }
                 Value::function(Function::Partial {
                     target: f.clone(),
-                    args: (0..params)
-                        .map(|i| match evaluated.get(i) {
-                            Some(None) => None,
-                            Some(Some(v)) => Some(v.clone()),
-                            None => Some(Value::Undefined),
-                        })
-                        .collect(),
+                    args: evaluated,
                 })
             }
             Function::Partial {
@@ -4298,15 +4333,22 @@ impl<'a> Evaluator<'_, 'a> {
             } => {
                 self.visit_arguments(bound.len())?;
                 let mut supplied = evaluated.into_iter();
-                let mut full: Vec<_> = bound
-                    .iter()
-                    .map(|b| match b {
-                        Some(v) => Some(v.clone()),
-                        None => supplied.next().unwrap_or(Some(Value::Undefined)),
-                    })
-                    .collect();
+                let mut given = 0;
+                let mut full = Vec::with_capacity(bound.len());
+                for (i, b) in bound.iter().enumerate() {
+                    let argument = match b {
+                        Some(v) => Some(Some(v.clone())),
+                        None => supplied.next(),
+                    };
+                    if argument.is_some() {
+                        given = i + 1;
+                    }
+                    full.push(argument.unwrap_or(Some(Value::Undefined)));
+                }
                 if let Function::Lambda(lambda) = &**target {
                     self.hide_namesakes(&lambda.def.params, bound, &mut full)?;
+                } else if !takes_every_place(target) {
+                    full.truncate(given);
                 }
                 Value::function(Function::Partial {
                     target: target.clone(),
@@ -4524,6 +4566,14 @@ impl<'a> Evaluator<'_, 'a> {
     }
 }
 
+/// Whether a call of a partial application of `function` gives it an argument for each parameter
+/// it declares, undefined for one left out, as in jsonata-js: a host function without a
+/// signature, which sees how many it is given. For the others the list ends with the last
+/// argument given, so that a signature tells a parameter left out from one given undefined.
+fn takes_every_place(function: &Function<'_>) -> bool {
+    matches!(function, Function::Host(host) if host.signature().is_none())
+}
+
 /// The functions [`Evaluator::aggregate`] computes from the items of an array.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Aggregate {
@@ -4543,15 +4593,27 @@ fn thunk_of<'a>(result: &Value<'a>) -> Option<Rc<Function<'a>>> {
     }
 }
 
-fn procedure_name(procedure: &Node) -> Option<&str> {
-    match &procedure.kind {
-        NodeKind::Variable { name, .. } => Some(name),
-        NodeKind::Path { steps, .. } => match &steps[0].kind {
-            NodeKind::Name { name } | NodeKind::Variable { name, .. } => Some(name),
-            _ => None,
-        },
-        _ => None,
-    }
+/// The `token` jsonata-js gives an error of a call of `procedure`, which it keeps for some kinds
+/// of expression: the main token of the function's, or of its first step.
+#[cold]
+fn procedure_token(procedure: &Node) -> Option<serde_json::Value> {
+    let node = match &procedure.kind {
+        NodeKind::Path { steps, .. } => &steps[0],
+        _ => procedure,
+    };
+    Some(match &node.kind {
+        NodeKind::Name { name } | NodeKind::Variable { name, .. } => name.as_str().into(),
+        NodeKind::String { value } => value.as_str().into(),
+        NodeKind::Number { value } => (*value).into(),
+        NodeKind::Bool { value } => (*value).into(),
+        NodeKind::Null => serde_json::Value::Null,
+        NodeKind::Function { .. } | NodeKind::Partial { .. } => "(".into(),
+        NodeKind::Array { .. } => "[".into(),
+        NodeKind::Object { .. } => "{".into(),
+        NodeKind::Wildcard => "*".into(),
+        NodeKind::Descendant => "**".into(),
+        _ => return None,
+    })
 }
 
 /// A path step without filters, grouping or bindings, whose value is its result as is.
@@ -4718,27 +4780,28 @@ fn comparison<'a>(
     Ok(Value::Bool(result))
 }
 
-/// Whether `v` is an integer the range operator can count from: within ±(2^53 − 1), beyond
-/// which a number and the next one are no longer both exact. jsonata-js counts on there, until
-/// `++` stops changing the number and the array outgrows JavaScript's limit (a `RangeError`).
-fn is_range_integer<'a>(v: &Value<'a>) -> bool {
-    const SAFE: f64 = 9_007_199_254_740_991.0;
-    matches!(v, Value::Number(n) if n.fract() == 0.0 && n.abs() <= SAFE)
-}
-
 /// The first and last items of `lhs..rhs`, which holds at most `max` items; `None` when it is
 /// undefined.
+///
+/// A range that passes the checks of jsonata-js still fails as one whose ends are not integers
+/// unless it can be counted, from −2^53 to 2^53 − 1: beyond them a number and the next one are
+/// not both exact, and jsonata-js skips numbers or never ends.
 fn range_bounds<'a>(
     lhs: &Value<'a>,
     rhs: &Value<'a>,
     max: usize,
     poll: &dyn value::Poll,
 ) -> Result<Option<(i64, i64)>> {
-    if !lhs.is_undefined() && !is_range_integer(lhs) {
-        return Err(Error::new("T2003").with_value("value", lhs, poll));
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let integer = |v: &Value<'a>| {
+        v.is_undefined() || matches!(v, Value::Number(n) if n.fract() == 0.0 && n.is_finite())
+    };
+    let bad_end = |code, end| Err(Error::new(code).with_value("value", end, poll));
+    if !integer(lhs) {
+        return bad_end("T2003", lhs);
     }
-    if !rhs.is_undefined() && !is_range_integer(rhs) {
-        return Err(Error::new("T2004").with_value("value", rhs, poll));
+    if !integer(rhs) {
+        return bad_end("T2004", rhs);
     }
     let (Some(l), Some(r)) = (lhs.as_number(), rhs.as_number()) else {
         return Ok(None);
@@ -4752,6 +4815,12 @@ fn range_bounds<'a>(
     }
     if size > max as f64 {
         return Err(array_too_long(max));
+    }
+    if !(-EXACT..EXACT).contains(&l) {
+        return bad_end("T2003", lhs);
+    }
+    if r >= EXACT {
+        return bad_end("T2004", rhs);
     }
     Ok(Some((l as i64, r as i64)))
 }

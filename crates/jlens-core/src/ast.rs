@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::annotation::Annotation;
 use crate::error::{Diagnostic, Error, Result, Severity};
+use crate::offsets::Offsets;
 use crate::signature::Signature;
 
 /// A byte range in the expression source.
@@ -74,7 +75,7 @@ impl Drop for Node {
                 | NodeKind::Descendant
                 | NodeKind::Parent { .. }
                 | NodeKind::Placeholder
-        ) && self.attrs.as_ref().is_none_or(|attrs| {
+        ) && self.held_attrs().is_none_or(|attrs| {
             attrs.stages.is_empty() && attrs.predicate.is_empty() && attrs.group.is_none()
         });
         if !leaf {
@@ -157,7 +158,7 @@ pub struct Node {
     /// What kind of node this is.
     pub kind: NodeKind,
     /// The attributes, for a node that has any ([`Node::attrs`]).
-    attrs: Option<Box<Attrs>>,
+    attrs: Option<Box<Held>>,
     /// Audit annotation attached through a `/** ... */` comment.
     pub annotation: Option<Box<Annotation>>,
     /// Byte range of the whole expression this node represents.
@@ -589,6 +590,14 @@ pub struct Attrs {
     pub seeking_parent: Vec<SlotId>,
 }
 
+/// The attributes a node holds, and what the evaluator alone reads of them.
+#[derive(Debug, Clone, Default)]
+struct Held {
+    attrs: Attrs,
+    /// [`Node::group_position`].
+    group_position: usize,
+}
+
 /// The attributes of a node that has none.
 static NO_ATTRS: Attrs = Attrs {
     keep_array: false,
@@ -730,7 +739,7 @@ impl Node {
     #[inline]
     pub fn attrs(&self) -> &Attrs {
         match &self.attrs {
-            Some(attrs) => attrs,
+            Some(held) => &held.attrs,
             None => &NO_ATTRS,
         }
     }
@@ -744,17 +753,32 @@ impl Node {
     /// The attributes of a node that holds any.
     #[inline]
     pub(crate) fn held_attrs(&self) -> Option<&Attrs> {
-        self.attrs.as_deref()
+        self.attrs.as_ref().map(|held| &held.attrs)
     }
 
     /// The attributes, to set one: a node that had none now holds them.
     pub(crate) fn attrs_mut(&mut self) -> &mut Attrs {
-        self.attrs.get_or_insert_default()
+        &mut self.attrs.get_or_insert_default().attrs
     }
 
     /// The attributes of a node that holds any, to change them.
     pub(crate) fn held_attrs_mut(&mut self) -> Option<&mut Attrs> {
-        self.attrs.as_deref_mut()
+        self.attrs.as_mut().map(|held| &mut held.attrs)
+    }
+
+    /// The UTF-16 offset just after the `{` of the node's group-by: the `position` of an error
+    /// that a key raises, as in jsonata-js.
+    pub(crate) fn group_position(&self) -> usize {
+        self.attrs.as_ref().map_or(0, |held| held.group_position)
+    }
+
+    /// Sets [`Self::group_position`], for a node that has a group-by.
+    pub(crate) fn place_group(&mut self, offsets: &Offsets) {
+        if let Some(held) = &mut self.attrs
+            && let Some(group) = &held.attrs.group
+        {
+            held.group_position = offsets.to_utf16(group.span.start + 1);
+        }
     }
 
     /// Sets the ancestor slots the node still seeks; a node that seeks none holds nothing for
@@ -768,7 +792,7 @@ impl Node {
     /// Lets go of attributes that are all empty, and of the room their lists grew past their
     /// items, once the node is processed.
     pub(crate) fn trim_attrs(&mut self) {
-        if let Some(attrs) = &mut self.attrs {
+        if let Some(attrs) = self.held_attrs_mut() {
             if attrs.is_empty() {
                 self.attrs = None;
             } else {
@@ -903,7 +927,7 @@ impl Node {
     /// its stages and predicates, and its group-by pairs. A block's or a lambda's are evaluated
     /// in the frame around it, not in the block's or the call's.
     pub fn for_each_attr_child<'a>(&'a self, mut f: impl FnMut(&'a Node)) {
-        let Some(attrs) = &self.attrs else {
+        let Some(attrs) = self.held_attrs() else {
             return;
         };
         for stage in attrs.stages.iter().chain(&attrs.predicate) {
@@ -985,7 +1009,7 @@ impl Node {
     /// Calls `f` for each child held by the attributes: the filters of its stages and
     /// predicates, and its group-by pairs.
     pub(crate) fn for_each_attr_child_mut(&mut self, f: &mut impl FnMut(&mut Node)) {
-        let Some(attrs) = &mut self.attrs else {
+        let Some(attrs) = self.held_attrs_mut() else {
             return;
         };
         for stage in attrs.stages.iter_mut().chain(&mut attrs.predicate) {
@@ -1034,7 +1058,7 @@ mod tests {
         let (mut nodes, mut held) = (0, Vec::new());
         ast.root.walk(&mut |node| {
             nodes += 1;
-            if let Some(attrs) = &node.attrs {
+            if let Some(attrs) = node.held_attrs() {
                 assert!(!attrs.is_empty(), "{node:?}");
                 assert_eq!(attrs.stages.capacity(), attrs.stages.len());
                 assert_eq!(attrs.predicate.capacity(), attrs.predicate.len());

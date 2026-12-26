@@ -111,8 +111,8 @@ impl Signature {
                     position = end;
                 }
                 '<' => {
-                    let prev_ty = params.last().map(|p| p.ty.clone()).unwrap_or_default();
-                    if prev_ty == "a" || prev_ty == "f" {
+                    let prev_ty = params.last().map(|p| p.ty.clone());
+                    if matches!(prev_ty.as_deref(), Some("a" | "f")) {
                         let end = closing(&chars, position, '<', '>');
                         let subtype: String =
                             chars[position + 1..end.min(chars.len())].iter().collect();
@@ -121,14 +121,11 @@ impl Signature {
                         }
                         position = end;
                     } else {
-                        let value = if prev_ty.is_empty() {
-                            serde_json::Value::Null
-                        } else {
-                            prev_ty.into()
-                        };
-                        return Ok(Err(Error::new("S0401")
-                            .with("value", value)
-                            .with("offset", position)));
+                        let error = Error::new("S0401").with("offset", position);
+                        return Ok(Err(match prev_ty {
+                            Some(ty) => error.with("value", ty),
+                            None => error,
+                        }));
                     }
                 }
                 _ => {}
@@ -155,35 +152,42 @@ pub enum Repeat {
 }
 
 impl Repeat {
-    fn min(self) -> usize {
+    /// The fewest arguments a parameter takes.
+    pub fn min(self) -> usize {
         usize::from(self != Repeat::Optional)
     }
 
-    fn max(self) -> usize {
-        match self {
-            Repeat::OneOrMore => usize::MAX,
-            _ => 1,
+    /// The most arguments a parameter takes, or `None` when there is no limit.
+    pub fn max(self) -> Option<usize> {
+        (self != Repeat::OneOrMore).then_some(1)
+    }
+}
+
+/// How many arguments a parameter takes, and whether it takes as few of them as the parameters
+/// after it leave (`??`, `-?`, `+?`), where one takes as many as it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Quantifier {
+    repeat: Repeat,
+    lazy: bool,
+}
+
+impl From<Repeat> for Quantifier {
+    fn from(repeat: Repeat) -> Self {
+        Quantifier {
+            repeat,
+            lazy: false,
         }
     }
 }
 
-/// The set of symbols of a parameter pattern (`[sm]?` gives `sm`) and its quantifier (`?`).
+/// The set of symbols of a parameter pattern (`[sm]?` gives `sm`) and what follows it, its
+/// quantifier (`?`).
 ///
-/// jsonata-js pastes a choice into a regular expression's class, so a `]` in it ends the class:
-/// `(s]?)` gives `[s]?m]`, where `m]` must follow in the argument types, which hold no `]`. A
-/// pattern with more than a quantifier after its class gives no symbol and no quantifier: the
-/// parameter matches no argument, and every call fails with `T0410`, as in jsonata-js.
+/// jsonata-js writes a choice into a regular expression's class, so a `]` in it ends the class:
+/// `(s]?)` gives `[s]?m]`, whose set is `s` and whose quantifier is read from `?m]`.
 fn split_pattern(pattern: &str) -> (&str, &str) {
     match pattern.strip_prefix('[') {
-        Some(rest) => {
-            let close = rest.find(']').unwrap_or(rest.len());
-            let quantifier = &rest[(close + 1).min(rest.len())..];
-            if quantifier.chars().all(|c| c == '?' || c == '+') {
-                (&rest[..close], quantifier)
-            } else {
-                ("", "")
-            }
-        }
+        Some(rest) => rest.split_once(']').unwrap_or((rest, "")),
         None => pattern.split_at(pattern.len().min(1)),
     }
 }
@@ -197,27 +201,42 @@ impl Param {
 
     /// How many arguments this parameter takes.
     pub fn repeat(&self) -> Repeat {
-        self.piece().1
+        self.piece().1.repeat
+    }
+
+    /// Whether the context value stands for this parameter when its argument is left out
+    /// (`-`), given the type symbol of the value; `T0411` otherwise. jsonata-js looks in the
+    /// symbol for what precedes the `-`, a regular expression, which finds nothing, and so
+    /// accepts any value, where that is optional (`s?-`).
+    pub fn takes_context(&self, symbol: char) -> bool {
+        let pattern = self.context_pattern.as_deref().filter(|_| self.context);
+        pattern.is_some_and(|pattern| match split_pattern(pattern) {
+            (_, "?" | "??") => true,
+            (set, "" | "+" | "+?") => set.contains(symbol),
+            // What follows a `]` in a choice would have to follow the symbol.
+            _ => false,
+        })
     }
 
     /// The symbols and the repetition, from one pass over the pattern: a signature is checked
-    /// at every call of a function that has one.
-    fn piece(&self) -> (&str, Repeat) {
+    /// at every call of a function that has one. As jsonata-js does, only the two characters
+    /// after the set are read.
+    fn piece(&self) -> (&str, Quantifier) {
         let (set, quantifier) = split_pattern(&self.pattern);
-        let repeat = if quantifier.contains('+') {
-            Repeat::OneOrMore
-        } else if quantifier.contains('?') {
-            Repeat::Optional
-        } else {
-            Repeat::One
+        let quantifier = quantifier.as_bytes();
+        let repeat = match quantifier.first() {
+            Some(b'?') => Repeat::Optional,
+            Some(b'+') => Repeat::OneOrMore,
+            _ => return (set, Repeat::One.into()),
         };
-        (set, repeat)
+        let lazy = quantifier.get(1) == Some(&b'?');
+        (set, Quantifier { repeat, lazy })
     }
 }
 
 /// Matches `args` arguments against `params` as jsonata-js matches the regular expression it
-/// builds from a signature: each parameter takes as many arguments as it can while the
-/// following ones still match. `repeat` says how many arguments a parameter takes, and
+/// builds from a signature: each parameter takes as many arguments as it can while the following
+/// ones still match. `repeat` says how many arguments a parameter takes, and
 /// `accepts(param, index)` whether it accepts the argument at `index`.
 ///
 /// Returns the range of arguments each parameter takes or, when the arguments do not match,
@@ -235,15 +254,17 @@ pub fn match_arguments<P>(
     accepts: impl Fn(&P, usize) -> bool,
 ) -> std::result::Result<Vec<(usize, usize)>, usize> {
     let mut visits = Visits::unwatched();
-    match_arguments_within(params, args, repeat, accepts, &mut visits).unwrap_or(Err(0))
+    let quantifier = |p: &P| repeat(p).into();
+    match_arguments_within(params, args, quantifier, accepts, &mut visits).unwrap_or(Err(0))
 }
 
 /// [`match_arguments`] within an evaluation's limits: the table it allocates counts a visit per
-/// 64 bits before it is allocated, and its rows a visit per cell they fill (0.38 #31).
+/// 64 bits before it is allocated, and its rows a visit per cell they fill (0.38 #31). A lazy
+/// parameter takes as few arguments as it can.
 pub(crate) fn match_arguments_within<P>(
     params: &[P],
     args: usize,
-    repeat: impl Fn(&P) -> Repeat,
+    quantifier: impl Fn(&P) -> Quantifier,
     accepts: impl Fn(&P, usize) -> bool,
     visits: &mut Visits<'_>,
 ) -> Result<std::result::Result<Vec<(usize, usize)>, usize>> {
@@ -252,12 +273,12 @@ pub(crate) fn match_arguments_within<P>(
     let mut spans = Vec::with_capacity(params.len());
     let mut pos = 0;
     for p in params {
-        let r = repeat(p);
+        let Quantifier { repeat: r, lazy } = quantifier(p);
         let start = pos;
-        while pos - start < r.max() && pos < args && accepts(p, pos) {
+        while pos - start < r.max().unwrap_or(args) && pos < args && accepts(p, pos) {
             pos += 1;
         }
-        if pos - start < r.min() {
+        if pos - start < r.min() || lazy {
             break;
         }
         spans.push((start, pos));
@@ -268,8 +289,8 @@ pub(crate) fn match_arguments_within<P>(
     let Some(mut table) = Table::new(params.len(), args, visits)? else {
         return Ok(Err(0));
     };
-    if table.fill(params, &repeat, &accepts, true, visits)? {
-        return Ok(table.spans(params, &repeat, &accepts).ok_or(0));
+    if table.fill(params, &quantifier, &accepts, true, visits)? {
+        return Ok(table.spans(params, &quantifier, &accepts).ok_or(0));
     }
     // Freed before the second is made, which would double what the match holds.
     drop(table);
@@ -280,18 +301,15 @@ pub(crate) fn match_arguments_within<P>(
     let mut matched = 0;
     for p in params {
         visits.add(args + 1)?;
-        let r = repeat(p);
-        let mut next: Vec<bool> = reach
-            .iter()
-            .map(|&r0| r0 && r == Repeat::Optional)
-            .collect();
+        let r = quantifier(p).repeat;
+        let mut next: Vec<bool> = reach.iter().map(|&r0| r0 && r.min() == 0).collect();
         // Whether a run of accepted arguments that started at a reached position ends at `q`.
         let mut run = false;
         for q in 1..=args {
             let ok = accepts(p, q - 1);
             let one = ok && reach[q - 1];
             run = ok && (run || reach[q - 1]);
-            if one || (r == Repeat::OneOrMore && run) {
+            if one || (r.max().is_none() && run) {
                 next[q] = true;
             }
         }
@@ -309,8 +327,10 @@ pub(crate) fn match_arguments_within<P>(
     let Some(mut table) = Table::new(prefix.len(), args, visits)? else {
         return Ok(Err(0));
     };
-    table.fill(prefix, &repeat, &accepts, false, visits)?;
-    let spans = table.spans(prefix, &repeat, &accepts).unwrap_or_default();
+    table.fill(prefix, &quantifier, &accepts, false, visits)?;
+    let spans = table
+        .spans(prefix, &quantifier, &accepts)
+        .unwrap_or_default();
     Ok(Err(spans.last().map_or(0, |span| span.1)))
 }
 
@@ -372,7 +392,7 @@ impl Table {
     fn fill<P>(
         &mut self,
         params: &[P],
-        repeat: &impl Fn(&P) -> Repeat,
+        quantifier: &impl Fn(&P) -> Quantifier,
         accepts: &impl Fn(&P, usize) -> bool,
         anchored: bool,
         visits: &mut Visits<'_>,
@@ -385,15 +405,15 @@ impl Table {
         }
         for (i, p) in params.iter().enumerate().rev() {
             visits.add(args + 1)?;
-            let r = repeat(p);
+            let r = quantifier(p).repeat;
             // Whether this parameter can take one or more arguments from `pos + 1` on.
             let mut more = false;
             for pos in (0..=args).rev() {
                 let take = pos < args
                     && accepts(p, pos)
-                    && (self.get(i + 1, pos + 1) || (r == Repeat::OneOrMore && more));
+                    && (self.get(i + 1, pos + 1) || (r.max().is_none() && more));
                 more = take;
-                if take || (r == Repeat::Optional && self.get(i + 1, pos)) {
+                if take || (r.min() == 0 && self.get(i + 1, pos)) {
                     self.set(i, pos);
                 }
             }
@@ -401,23 +421,30 @@ impl Table {
         Ok(self.get(0, 0))
     }
 
-    /// The ranges of the greedy match the filled table allows: each parameter takes as many
-    /// arguments as it can while the following ones still match.
+    /// The ranges of the match the filled table allows: each parameter takes as many arguments
+    /// as it can, or as few when it is lazy, while the following ones still match.
     fn spans<P>(
         &self,
         params: &[P],
-        repeat: &impl Fn(&P) -> Repeat,
+        quantifier: &impl Fn(&P) -> Quantifier,
         accepts: &impl Fn(&P, usize) -> bool,
     ) -> Option<Vec<(usize, usize)>> {
         let mut spans = Vec::with_capacity(params.len());
         let mut pos = 0;
         for (i, p) in params.iter().enumerate() {
-            let r = repeat(p);
+            let Quantifier { repeat: r, lazy } = quantifier(p);
             let mut run = 0;
-            while run < r.max() && pos + run < self.args && accepts(p, pos + run) {
+            let most = r.max().unwrap_or(self.args);
+            while run < most && pos + run < self.args && accepts(p, pos + run) {
                 run += 1;
             }
-            let n = (r.min()..=run).rev().find(|&n| self.get(i + 1, pos + n))?;
+            let mut takes = r.min()..=run;
+            let fits = |n: &usize| self.get(i + 1, pos + n);
+            let n = if lazy {
+                takes.find(fits)
+            } else {
+                takes.rev().find(fits)
+            }?;
             spans.push((pos, pos + n));
             pos += n;
         }
@@ -458,7 +485,7 @@ impl Signature {
         context: &Value<'a>,
         visits: &mut Visits<'_>,
     ) -> Result<Vec<Value<'a>>> {
-        self.check(args, context, visits, false)
+        self.check(args, Some(context), visits, false)
     }
 
     /// [`Self::validate`] for a host function, which gets what the signature promises: the
@@ -470,21 +497,129 @@ impl Signature {
         context: &Value<'a>,
         visits: &mut Visits<'_>,
     ) -> Result<Vec<Value<'a>>> {
-        self.check(args, context, visits, true)
+        self.check(args, Some(context), visits, true)
     }
 
-    fn check<'a>(
+    /// [`Self::validate`] for the call of a partial application, whose arguments stand each in
+    /// the place of a parameter, `args` holding them up to the last one given. No context value
+    /// can take a place, so an argument that its parameter does not accept fails, where a call
+    /// would look for another parameter that does: `$fromMillis(?, '[Y]')('0')` read `'0'` as
+    /// the picture, and gave nothing. The parameters past `args` are undefined, an optional
+    /// function too, as jsonata-js leaves them (0.41 #12).
+    pub(crate) fn validate_places<'a>(
         &self,
         args: Vec<Value<'a>>,
-        context: &Value<'a>,
+        visits: &mut Visits<'_>,
+    ) -> Result<Vec<Value<'a>>> {
+        self.check(args, None, visits, false)
+    }
+
+    /// Without a `context`, each argument stands in its place ([`Self::validate_places`]).
+    fn check<'a>(
+        &self,
+        mut args: Vec<Value<'a>>,
+        context: Option<&Value<'a>>,
         visits: &mut Visits<'_>,
         host: bool,
     ) -> Result<Vec<Value<'a>>> {
         // Each parameter and argument is a visit, counted before they are read: the greedy
         // match took a signature of 10,000 parameters a hundred times with none (0.39 #42).
         visits.add(self.params.len() + args.len())?;
+        match (self.in_order(&args, context.is_none()), context) {
+            (Some(0), _) => self.adjust(args, 0, visits),
+            (Some(_), Some(context)) => {
+                let first = self.params[0].context_value(context, 0, visits, host)?;
+                args.insert(0, first);
+                self.adjust(args, 1, visits)
+            }
+            _ => self.match_and_adjust(args, context, visits, host),
+        }
+    }
+
+    /// The parameter the first argument goes to, when the arguments go each to the next one and
+    /// the parameters around them are left out, as in most calls: the first, or the second after
+    /// one that takes the context value. That is then the match [`match_arguments`] looks for:
+    /// each parameter in turn takes the most it can, which is one, as only the last may take
+    /// several, and none for the first where it must leave the arguments to the others. `places`
+    /// is whether an argument can go to no place but its own ([`Self::validate_places`]).
+    fn in_order(&self, args: &[Value<'_>], places: bool) -> Option<usize> {
+        let last = self.params.len().checked_sub(1)?;
+        if args.len() > self.params.len() {
+            return None;
+        }
+        let accepts = |set: &str, symbol: char| set.bytes().any(|b| b == symbol as u8);
+        let fits = |from: usize| {
+            self.params.iter().enumerate().skip(from).all(|(i, param)| {
+                let (set, Quantifier { repeat, lazy }) = param.piece();
+                match args.get(i - from) {
+                    Some(arg) => {
+                        (i == last || repeat.max().is_some())
+                            && (places || !lazy)
+                            && accepts(set, arg.signature_symbol())
+                    }
+                    None if places => {
+                        repeat.max().is_some() && (repeat.min() == 0 || accepts(set, 'm'))
+                    }
+                    None => repeat.min() == 0 && !param.context,
+                }
+            })
+        };
+        if fits(0) {
+            return Some(0);
+        }
+        let (first, rest) = self.params.split_first()?;
+        let (set, quantifier) = first.piece();
+        let left_out = first.context && quantifier.repeat.min() == 0;
+        if places || !left_out || args.len() > rest.len() {
+            return None;
+        }
+        let refused = |arg: &Value<'_>| !accepts(set, arg.signature_symbol());
+        let needed = || rest.iter().filter(|p| p.repeat().min() != 0).count();
+        ((args.first().is_none_or(refused) || needed() >= args.len()) && fits(1)).then_some(1)
+    }
+
+    /// The arguments that go each to a parameter, from the one at `from` on ([`Self::in_order`]),
+    /// `args` holding what the ones before it take: a single value is wrapped where an array is
+    /// expected, and those left out are undefined.
+    fn adjust<'a>(
+        &self,
+        mut args: Vec<Value<'a>>,
+        from: usize,
+        visits: &mut Visits<'_>,
+    ) -> Result<Vec<Value<'a>>> {
+        let given = self.params.iter().zip(&mut args).skip(from);
+        for (index, (param, arg)) in given.enumerate().filter(|(_, (p, _))| p.ty == "a") {
+            let symbol = arg.signature_symbol();
+            let mut single = [0; 4];
+            let single = symbol.encode_utf8(&mut single);
+            *arg = array_arg(param, symbol, single, std::mem::take(arg), index, visits)?;
+        }
+        args.resize_with(self.params.len(), Value::default);
+        Ok(args)
+    }
+
+    /// [`Self::check`] by a match of the arguments, whichever parameters take them.
+    #[inline(never)]
+    fn match_and_adjust<'a>(
+        &self,
+        mut args: Vec<Value<'a>>,
+        context: Option<&Value<'a>>,
+        visits: &mut Visits<'_>,
+        host: bool,
+    ) -> Result<Vec<Value<'a>>> {
+        let mut pieces: Vec<(&str, Quantifier)> = self.params.iter().map(Param::piece).collect();
+        if context.is_none() {
+            // A parameter that takes several arguments leaves those after it no place.
+            let placed = pieces.iter_mut().take(args.len());
+            for (_, quantifier) in placed.take_while(|(_, q)| q.repeat.max().is_some()) {
+                *quantifier = Repeat::One.into();
+            }
+            let left_out = pieces.iter().skip(args.len());
+            let undefined = left_out.filter(|(set, _)| set.contains('m')).count();
+            args.resize_with(args.len() + undefined, Value::default);
+        }
+        let context = context.unwrap_or(&Value::Undefined);
         let symbols: Vec<char> = args.iter().map(Value::signature_symbol).collect();
-        let pieces: Vec<(&str, Repeat)> = self.params.iter().map(Param::piece).collect();
         let matched = match_arguments_within(
             &pieces,
             symbols.len(),
@@ -511,22 +646,8 @@ impl Signature {
         for (param, &(start, end)) in self.params.iter().zip(&spans) {
             let matched = &symbols[start..end];
             if matched.is_empty() {
-                if let (true, Some(pattern)) = (param.context, &param.context_pattern) {
-                    let symbol = context.signature_symbol();
-                    if split_pattern(pattern).0.contains(symbol) {
-                        validated.push(if host && param.ty == "a" {
-                            let single = symbol.to_string();
-                            array_arg(param, symbol, &single, context.clone(), arg_index, visits)?
-                        } else {
-                            context.clone()
-                        });
-                    } else {
-                        let mut err = Error::new("T0411").with("index", arg_index + 1);
-                        if let Some(v) = context.to_json_detail(visits.poll()) {
-                            err = err.with("value", v);
-                        }
-                        return Err(err);
-                    }
+                if param.context {
+                    validated.push(param.context_value(context, arg_index, visits, host)?);
                 } else {
                     validated.push(args.get(arg_index).cloned().unwrap_or_default());
                     arg_index += 1;
@@ -594,6 +715,30 @@ fn array_arg<'a>(
 }
 
 impl Param {
+    /// The context value for this parameter, which takes it (`-`), left out before the argument
+    /// at `index`; `T0411` when it cannot be.
+    fn context_value<'a>(
+        &self,
+        context: &Value<'a>,
+        index: usize,
+        visits: &mut Visits<'_>,
+        host: bool,
+    ) -> Result<Value<'a>> {
+        let symbol = context.signature_symbol();
+        if !self.takes_context(symbol) {
+            let mut err = Error::new("T0411").with("index", index + 1);
+            if let Some(v) = context.to_json_detail(visits.poll()) {
+                err = err.with("value", v);
+            }
+            return Err(err);
+        }
+        if host && self.ty == "a" {
+            let single = symbol.to_string();
+            return array_arg(self, symbol, &single, context.clone(), index, visits);
+        }
+        Ok(context.clone())
+    }
+
     fn new(symbol: char, pattern: String) -> Self {
         Param {
             ty: symbol.to_string(),
@@ -673,36 +818,34 @@ mod tests {
 
     /// The backtracking match jlens used up to 0.37, a regular expression's: the reference.
     fn backtrack(
-        pieces: &[(&str, Repeat)],
+        pieces: &[(&str, Quantifier)],
         symbols: &[char],
         pos: usize,
         spans: &mut [(usize, usize)],
         anchored: bool,
     ) -> bool {
-        let Some(((set, r), rest)) = pieces.split_first() else {
+        let Some(((set, Quantifier { repeat: r, lazy }), rest)) = pieces.split_first() else {
             return !anchored || pos == symbols.len();
         };
-        let mut n = 0;
-        while n < r.max() && pos + n < symbols.len() && set.contains(symbols[pos + n]) {
-            n += 1;
+        let mut most = 0;
+        while most < r.max().unwrap_or(usize::MAX)
+            && pos + most < symbols.len()
+            && set.contains(symbols[pos + most])
+        {
+            most += 1;
         }
-        loop {
-            if n < r.min() {
-                return false;
-            }
+        let mut takes: Vec<usize> = (r.min()..=most).collect();
+        if !lazy {
+            takes.reverse();
+        }
+        takes.into_iter().any(|n| {
             spans[0] = (pos, pos + n);
-            if backtrack(rest, symbols, pos + n, &mut spans[1..], anchored) {
-                return true;
-            }
-            if n == 0 {
-                return false;
-            }
-            n -= 1;
-        }
+            backtrack(rest, symbols, pos + n, &mut spans[1..], anchored)
+        })
     }
 
     fn reference(
-        pieces: &[(&str, Repeat)],
+        pieces: &[(&str, Quantifier)],
         symbols: &[char],
     ) -> Result<Vec<(usize, usize)>, usize> {
         let mut spans = vec![(0, 0); pieces.len()];
@@ -720,57 +863,106 @@ mod tests {
         Err(good_to)
     }
 
-    /// Every signature of up to four parameters over two symbols against every list of up to
-    /// four arguments over three: the same ranges and the same failing index as backtracking.
+    /// Every list of up to `most` of `items`.
+    fn lists<T: Copy>(items: &[T], most: usize) -> Vec<Vec<T>> {
+        let mut all = vec![vec![]];
+        let mut longest = 0..1;
+        for _ in 0..most {
+            let end = all.len();
+            for i in longest {
+                for item in items {
+                    let mut list = all[i].clone();
+                    list.push(*item);
+                    all.push(list);
+                }
+            }
+            longest = end..all.len();
+        }
+        all
+    }
+
+    /// Every signature of up to four parameters over two symbols, and of up to three that may
+    /// be lazy, against every list of up to four arguments over three: the same ranges and the
+    /// same failing index as backtracking.
     #[test]
     fn matches_as_backtracking_does() {
-        let kinds: Vec<(&str, Repeat)> = ["a", "b", "ab"]
-            .into_iter()
-            .flat_map(|set| {
-                [Repeat::One, Repeat::Optional, Repeat::OneOrMore].map(move |r| (set, r))
-            })
-            .collect();
-        let mut signatures: Vec<Vec<(&str, Repeat)>> = vec![vec![]];
-        let mut all = signatures.clone();
-        for _ in 0..4 {
-            signatures = signatures
+        let kinds = |sets: &[&'static str], quantifiers: &[Quantifier]| -> Vec<_> {
+            let sets = sets.iter();
+            sets.flat_map(|set| quantifiers.iter().map(move |q| (*set, *q)))
+                .collect()
+        };
+        let repeats = [Repeat::One, Repeat::Optional, Repeat::OneOrMore];
+        let mut quantifiers = repeats.map(Quantifier::from).to_vec();
+        let mut signatures = lists(&kinds(&["a", "b", "ab"], &quantifiers), 4);
+        quantifiers.extend(
+            repeats[1..]
                 .iter()
-                .flat_map(|s| {
-                    kinds.iter().map(move |k| {
-                        let mut s = s.clone();
-                        s.push(*k);
-                        s
-                    })
-                })
-                .collect();
-            all.extend(signatures.iter().cloned());
-        }
-        let mut lists: Vec<Vec<char>> = vec![vec![]];
-        let mut args = lists.clone();
-        for _ in 0..4 {
-            lists = lists
-                .iter()
-                .flat_map(|l| {
-                    ['a', 'b', 'c'].map(|c| {
-                        let mut l = l.clone();
-                        l.push(c);
-                        l
-                    })
-                })
-                .collect();
-            args.extend(lists.iter().cloned());
-        }
-        for pieces in &all {
+                .map(|&repeat| Quantifier { repeat, lazy: true }),
+        );
+        signatures.extend(lists(&kinds(&["a", "ab"], &quantifiers), 3));
+        let args = lists(&['a', 'b', 'c'], 4);
+        for pieces in &signatures {
             for symbols in &args {
-                let got = match_arguments(
+                let got = match_arguments_within(
                     pieces,
                     symbols.len(),
                     |p| p.1,
                     |p, i| p.0.contains(symbols[i]),
+                    &mut Visits::unwatched(),
                 );
+                let got = got.unwrap();
                 assert_eq!(got, reference(pieces, symbols), "{pieces:?} {symbols:?}");
             }
         }
+    }
+
+    /// Every signature of up to three parameters of three types with each modifier against every
+    /// list of up to three arguments of five kinds: where the arguments go in order, they are
+    /// adjusted, or refused, as by the general match.
+    #[test]
+    fn arguments_in_order_are_adjusted_as_by_the_match() {
+        let array = |items| Value::array(items, 0);
+        let values = [
+            Value::from_json(&"x".into()),
+            Value::Number(1.0),
+            Value::Undefined,
+            array(vec![Value::Number(1.0)]),
+            array(vec![Value::Number(1.0), Value::Bool(true)]),
+        ];
+        let written = |result: Result<Vec<Value<'_>>>| match result {
+            Ok(args) => format!("{args:?}"),
+            Err(e) => format!("{} {:?}", e.code(), e.detail("index")),
+        };
+        let mut kinds = Vec::new();
+        for ty in ["s", "(sn)", "a<n>"] {
+            kinds.extend(["", "?", "+", "-", "??", "+?"].map(|m| format!("{ty}{m}")));
+        }
+        let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+        let args = lists(&[0, 1, 2, 3, 4], 3);
+        let (mut in_order, mut others) = ([0, 0], 0);
+        for params in lists(&kinds, 3) {
+            let signature = Signature::parse(&format!("<{}>", params.concat())).unwrap();
+            for list in &args {
+                let args: Vec<_> = list.iter().map(|&i| values[i].clone()).collect();
+                for context in [None, Some(&values[0]), Some(&values[1])] {
+                    let Some(from) = signature.in_order(&args, context.is_none()) else {
+                        others += 1;
+                        continue;
+                    };
+                    in_order[from] += 1;
+                    let visits = &mut Visits::unwatched();
+                    let matched = signature.match_and_adjust(args.clone(), context, visits, true);
+                    assert_eq!(
+                        written(signature.check(args.clone(), context, visits, true)),
+                        written(matched),
+                        "{} {args:?} {context:?}",
+                        signature.definition
+                    );
+                }
+            }
+        }
+        let met = in_order.into_iter().chain([others]).all(|n| n > 1_000);
+        assert!(met, "{in_order:?} {others}");
     }
 
     #[test]

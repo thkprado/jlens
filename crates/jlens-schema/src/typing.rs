@@ -2279,8 +2279,7 @@ fn takes_context(name: &str, args: usize) -> bool {
         return false;
     };
     let mut params = signature.params.iter();
-    params.next().is_some_and(|p| p.context)
-        && args <= params.filter(|p| !p.pattern.ends_with('?')).count()
+    params.next().is_some_and(|p| p.context) && args <= params.map(|p| p.repeat().min()).sum()
 }
 
 /// When a built-in function gives undefined, as jsonata-js does, short of an error.

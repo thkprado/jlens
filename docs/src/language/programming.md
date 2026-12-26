@@ -221,6 +221,9 @@ missing ones:
 => "Hel"
 ```
 
+One made from a built-in function checks the types of its arguments as a call does: `$first5(12)`
+fails with `T0410`. An argument that it is not given is undefined, never the context.
+
 ### Function composition
 
 When both sides of `~>` are functions, the result is their composition: a function that applies

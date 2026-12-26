@@ -11,7 +11,7 @@ mod numeric;
 mod parse;
 mod strings;
 
-pub(crate) use numeric::{Decimal, Picture};
+pub(crate) use numeric::{Decimal, Picture, radix_value};
 
 use std::sync::OnceLock;
 
@@ -447,8 +447,7 @@ pub(crate) fn to_string<'a>(
     }))
 }
 
-/// `$sum`, each item a visit: a partial application (`$sum(?)`) reaches it with no signature
-/// check, which counts them otherwise (0.39 #42).
+/// `$sum`, each item a visit, as the signature's check counts them when it reads them before.
 fn sum<'a>(items: &Value<'a>, visits: &mut Visits<'_>) -> Result<Value<'a>> {
     let Value::Array(a) = items else {
         return Ok(Value::Undefined);
@@ -533,9 +532,9 @@ pub(crate) fn mean<'a, I: Iterator<Item = f64>>(
 
 /// `$clone`: a deep copy with the values jsonata-js gets by serializing and parsing, made
 /// without the text for an array or an object ([`value::deep_copy`]). The text is limited to
-/// `limit` bytes, like a string. A string is its own text, which a partial application
-/// (`$clone(?)`), whose arguments no signature checks, reads as JSON: the arrays it makes hold
-/// at most `max_array` items (0.40 #54).
+/// `limit` bytes, like a string. A string, which the signature lets through to a partial
+/// application alone (`$clone(?)`), is read as JSON: the arrays it makes hold at most
+/// `max_array` items (0.40 #54).
 pub(crate) fn clone<'a>(
     v: &Value<'a>,
     limit: usize,
@@ -545,10 +544,7 @@ pub(crate) fn clone<'a>(
     match v {
         Value::Array(_) | Value::Object(_) => value::deep_copy(v, limit, visits),
         Value::String(text) => parse::parse(text, limit, max_array, visits),
-        scalar => match to_string(scalar, false, limit, visits)? {
-            Some(text) => parse::parse(&text, limit, max_array, visits),
-            None => Ok(Value::Undefined),
-        },
+        _ => Ok(Value::Undefined),
     }
 }
 

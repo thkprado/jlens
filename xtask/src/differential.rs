@@ -181,9 +181,9 @@ pub fn run(args: &[String]) -> Result<()> {
             shared += 1;
         } else if changed_input {
             mutated += 1;
-        } else if sequence_flag(expr, &actual, expected) {
+        } else if sequence_flag(expr, &actual, expected, &evaluate) {
             flagged += 1;
-        } else if dropped_quirk(expr) {
+        } else if dropped_quirk(expr) || undefined_key(expr, expected, &evaluate) {
             dropped += 1;
         } else if exact_base_digits(expr, &actual, expected) {
             exact += 1;
@@ -204,10 +204,10 @@ pub fn run(args: &[String]) -> Result<()> {
             // that `$toMillis` reads back, nor an infinity that is only looked into, compared,
             // counted or bound (`(1 / 0).a`).
             overflowed += 1;
-        } else if timezone_nan(expr, &actual, expected) {
+        } else if timezone_nan(expr, &actual, expected, &evaluate) {
             // jlens raises D3150 where `$fromMillis` or `$now` is given a timezone that is not a
             // number, which jsonata-js reads as NaN and writes as "NaN" in every component, or
-            // goes past to an error of its own.
+            // goes past to an error of its own, or to an answer that shows none of it.
             timezone += 1;
         } else {
             divergences.push(json!({
@@ -444,29 +444,48 @@ fn bound_names<'a>(node: &'a Node, names: &mut Vec<&'a str>) {
 /// jsonata-js, `[]` in jlens). The context is undefined without an input, and with one in a
 /// predicate on nothing, which both engines evaluate once on `undefined`
 /// (`nothing[1 * [*].price]`). Such a case counts too, whatever the outcomes.
-fn sequence_flag(expr: &str, actual: &JsonValue, expected: &JsonValue) -> bool {
+///
+/// Nor does it reach the result from a predicate, which it makes true
+/// (`$map(['a'], function($e){ $filter([0], function($e){ false }) })[*]` is `[]` in jsonata-js,
+/// and undefined in jlens). With `true` after the items of one wildcard, jlens gives (`evaluate`)
+/// what jsonata-js gave (0.41 #12).
+fn sequence_flag(
+    expr: &str,
+    actual: &JsonValue,
+    expected: &JsonValue,
+    evaluate: &dyn Fn(&str) -> JsonValue,
+) -> bool {
     if sequence_first(expr) {
         return true;
-    }
-    let (Some(actual), Some(expected)) = (actual["value"].as_array(), expected["value"].as_array())
-    else {
-        return false;
-    };
-    let unflagged: Vec<JsonValue> = expected.iter().filter(|v| **v != true).cloned().collect();
-    if unflagged.len() == expected.len()
-        || !same(&JsonValue::Array(unflagged), &actual.clone().into())
-    {
-        return false;
     }
     let Ok(compiled) = Expression::compile(expr) else {
         return false;
     };
-    let mut found = false;
-    compiled
-        .ast()
-        .root
-        .walk(&mut |node: &Node| found |= matches!(node.kind, NodeKind::Wildcard));
-    found
+    let mut wildcards = Vec::new();
+    compiled.ast().root.walk(&mut |node: &Node| {
+        if matches!(node.kind, NodeKind::Wildcard) {
+            wildcards.push(node.span);
+        }
+    });
+    if let (Some(actual), Some(expected)) =
+        (actual["value"].as_array(), expected["value"].as_array())
+        && !wildcards.is_empty()
+    {
+        let unflagged: Vec<JsonValue> = expected.iter().filter(|v| **v != true).cloned().collect();
+        if unflagged.len() != expected.len()
+            && same(&JsonValue::Array(unflagged), &actual.clone().into())
+        {
+            return true;
+        }
+    }
+    wildcards.iter().any(|span| {
+        let flagged = format!(
+            "{}($append(*, true)){}",
+            &expr[..span.start],
+            &expr[span.end..]
+        );
+        same(&evaluate(&flagged), expected)
+    })
 }
 
 /// Whether `expr` has a path whose first step is an array constructor with a wildcard, or a
@@ -549,6 +568,35 @@ fn dropped_quirk(expr: &str) -> bool {
         };
     });
     found
+}
+
+/// Whether jsonata-js looked up the key "undefined", as `$lookup` does there for one that is
+/// undefined and jlens does not (compatibility.md): with that key for each call of `$lookup` that
+/// is given none, jlens gives (`evaluate`) what jsonata-js gave (0.41 #12).
+fn undefined_key(expr: &str, expected: &JsonValue, evaluate: &dyn Fn(&str) -> JsonValue) -> bool {
+    let Ok(compiled) = Expression::compile(expr) else {
+        return false;
+    };
+    let mut written: Vec<(usize, &str)> = Vec::new();
+    compiled.ast().root.walk(&mut |node: &Node| {
+        if let NodeKind::Function { procedure, args } = &node.kind
+            && matches!(&procedure.kind, NodeKind::Variable { name, .. } if name == "lookup")
+            && let Some(key) = args.get(1).or(args.first())
+        {
+            written.push((key.span.start, "(("));
+            written.push((key.span.end, ") ?? 'undefined')"));
+        }
+    });
+    written.sort_by_key(|(at, _)| *at);
+    let mut named = String::new();
+    let mut from = 0;
+    for (at, text) in &written {
+        named += &expr[from..*at];
+        named += text;
+        from = *at;
+    }
+    named += &expr[from..];
+    !written.is_empty() && same(&evaluate(&named), expected)
 }
 
 /// Whether `node` reads one of `names`, other than as the target of a binding.
@@ -764,13 +812,31 @@ fn zone_markers_alone(picture: &str) -> bool {
 /// Whether jlens raised D3150 for a timezone that is not a number, from an expression that calls
 /// `$fromMillis` or `$now`, where jsonata-js wrote the NaN date (`nan_text`), or went on to raise
 /// an error of its own later, as `overflowed_in_js` takes for D1001: `$x.($fromMillis('', 'x'))`
-/// over `[1, 'two']` is D3150 at `1` in jlens, T0411 at `'two'` in jsonata-js.
-fn timezone_nan(expr: &str, actual: &JsonValue, expected: &JsonValue) -> bool {
+/// over `[1, 'two']` is D3150 at `1` in jlens, T0411 at `'two'` in jsonata-js. Or whose answer
+/// shows none of it, as from a picture without a component (`$fromMillis(0, 'a', 'x')` is "a"):
+/// with +00:00 for such a time zone, jlens gives (`evaluate`) what jsonata-js gave (0.41 #12).
+fn timezone_nan(
+    expr: &str,
+    actual: &JsonValue,
+    expected: &JsonValue,
+    evaluate: &dyn Fn(&str) -> JsonValue,
+) -> bool {
     actual["error"] == "D3150"
         && (expr.contains("$fromMillis(") || expr.contains("$now("))
         && (expected["error"].is_string()
-            || expected.get("value").is_some_and(|v| holds(v, &nan_text)))
+            || expected.get("value").is_some_and(|v| holds(v, &nan_text))
+            || same(&evaluate(&format!("{IN_UTC}{expr})")), expected))
 }
+
+/// A block, less its last expression, in which `$fromMillis` and `$now` take a time zone that is
+/// not a number for +00:00.
+const IN_UTC: &str = r"(
+    $zone_ := function($z){ $exists($z) and $not($contains($z, /^\s*[-+]?\d/)) ? '0000' : $z };
+    $from_ := $fromMillis;
+    $now_ := $now;
+    $fromMillis := function($n, $p, $z)<n-s?s?:s>{ $from_($n, $p, $zone_($z)) };
+    $now := function($p, $z)<s?s?:s>{ $now_($p, $zone_($z)) };
+    ";
 
 /// Whether `value` is a string jsonata-js writes for a NaN or an infinity: with `NaN` or
 /// `Infinity` in it, the numbers of a NaN date, or without a letter or a digit, where a NaN
@@ -1321,17 +1387,15 @@ mod tests {
             );
         }
         let d3150 = json!({"error": "D3150"});
-        assert!(!date_read_back(
-            read,
-            &d3150,
-            &json!({"undefined": true}),
-            &evaluate
-        ));
+        let read_back = json!({"undefined": true});
+        assert!(!date_read_back(read, &d3150, &read_back, &evaluate));
 
         // An infinity only looked into, compared, counted or bound shows nowhere either: each of
-        // the first seven is what jsonata-js gives (0.40 #81).
+        // the first eight is what jsonata-js gives (0.40 #81). The second is one that 40,000
+        // cases met with `$n / 0` (0.40 #72).
         for (expr, js, excused) in [
             ("(1 / 0).s.(null)", json!({"undefined": true}), true),
+            ("$decodeUrl((1 / 0).n[a])", json!({"undefined": true}), true),
             ("[(1e308 * 10).a, 1]", json!({"value": [1]}), true),
             ("-1 / 0 < 5", json!({"value": true}), true),
             ("1e308 / -0.1 < 5", json!({"value": true}), true),
@@ -1392,13 +1456,87 @@ mod tests {
             &json!({"value": "-03:30"})
         ));
 
-        let d3150 = json!({"error": "D3150"});
+        let zone = |expr: &str, js| timezone_nan(expr, &d3150, &js, &evaluate);
         let expr = "$fromMillis(0.5, '[Dw]', 'abc')";
-        assert!(timezone_nan(expr, &d3150, &json!({"value": ""})));
-        assert!(timezone_nan(expr, &d3150, &json!({"value": "NaN-NaN"})));
-        assert!(!timezone_nan(expr, &d3150, &json!({"value": "one"})));
-        assert!(timezone_nan(expr, &d3150, &json!({"error": "T0411"})));
-        assert!(!timezone_nan("$string(1)", &d3150, &json!({"value": ""})));
+        assert!(zone(expr, json!({"value": ""})));
+        assert!(zone(expr, json!({"value": "NaN-NaN"})));
+        assert!(!zone(expr, json!({"value": "two"})));
+        assert!(zone(expr, json!({"error": "T0411"})));
+        assert!(!zone("$string(1)", json!({"value": ""})));
+        // What jsonata-js gives where the picture writes no component, or nothing shows the text.
+        let read_back = "[$toMillis($fromMillis(0, '12', 'x'), '[FNn]'), 1]";
+        for (expr, js, other) in [
+            ("$fromMillis(0, 'a', 'x')", json!("a"), json!("b")),
+            ("(5).($fromMillis('a', 'x'))", json!("a"), json!("b")),
+            (read_back, json!([1]), json!([2])),
+            ("($now('[Y]', 'x'); 1)", json!(1), json!(2)),
+        ] {
+            assert_eq!(evaluate(expr), d3150, "{expr}");
+            assert!(zone(expr, json!({"value": js})), "{expr}");
+            assert!(!zone(expr, json!({"value": other})), "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_sees_the_flag_of_a_sequence_only_where_it_explains_the_answer() {
+        let evaluate = |expr: &str| outcome(expr, None, &Bindings::new(), &Options::new());
+        // Each call gives an empty sequence, or one of two items.
+        let empty = "$map(['a', 'b'], function($e){ $filter([0], function($i){ false }) })";
+        let pairs = "$map(['a', 'b'], function($e){ $filter([1, 2], function($i){ true }) })";
+        for (expr, js, excused) in [
+            // What jsonata-js gives.
+            (format!("{empty}[*]"), json!({"value": [[], []]}), true),
+            (
+                format!("{empty}[$count(*) = 1]"),
+                json!({"value": [[], []]}),
+                true,
+            ),
+            (
+                format!("{pairs}.*"),
+                json!({"value": [1, 2, true, 1, 2, true]}),
+                true,
+            ),
+            (
+                format!("{pairs}[*]"),
+                json!({"value": [[1, 2], [1, 2]]}),
+                true,
+            ),
+            // Other answers, and an expression without a wildcard.
+            (format!("{empty}[*]"), json!({"value": [[]]}), false),
+            (format!("{pairs}.*"), json!({"value": [1, 2, 3]}), false),
+            (format!("{empty}[$]"), json!({"value": [[], []]}), false),
+        ] {
+            let actual = evaluate(&expr);
+            assert!(!same(&actual, &js), "{expr}");
+            assert_eq!(
+                sequence_flag(&expr, &actual, &js, &evaluate),
+                excused,
+                "{expr}: {js}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_key_is_looked_up_as_undefined_only_where_it_explains_the_answer() {
+        let evaluate = |expr: &str| outcome(expr, None, &Bindings::new(), &Options::new());
+        let each = |key: &str| format!("$map([1, 2], function($e){{ $lookup([1, 2], {key}) }})");
+        for (expr, js, excused) in [
+            // What jsonata-js gives.
+            ("$lookup([{'undefined': 3}], a)", json!({"value": 3}), true),
+            (&each("a"), json!({"value": [[], []]}), true),
+            (
+                "$lookup({'k': 1}, $lookup({'undefined': 'k'}, a))",
+                json!({"value": 1}),
+                true,
+            ),
+            // Other answers, and a call that is given a key.
+            (&each("a"), json!({"value": [[]]}), false),
+            ("$lookup([{'b': 3}], 'a')", json!({"value": 3}), false),
+            ("$count(a)", json!({"value": 1}), false),
+        ] {
+            assert!(!same(&evaluate(expr), &js), "{expr}");
+            assert_eq!(undefined_key(expr, &js, &evaluate), excused, "{expr}: {js}");
+        }
     }
 
     #[test]

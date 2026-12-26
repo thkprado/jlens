@@ -2722,15 +2722,14 @@ impl LanguageService {
 
 /// The fewest and the most arguments a signature accepts (`None`: no limit), or `None` when
 /// there is no signature to check against. Parameters marked `?` are optional, and so are those
-/// marked `-`, which take the context value; `+` takes any number.
+/// marked `-`, which take the context value; `+` takes one or more.
 fn arity(signature: &str) -> Option<(usize, Option<usize>)> {
     if signature.is_empty() {
         return None;
     }
     let params = Signature::parse(signature).ok()?.params;
-    let min = params.iter().filter(|p| !p.pattern.ends_with('?')).count();
-    let variadic = params.iter().any(|p| p.pattern.ends_with('+'));
-    Some((min, (!variadic).then_some(params.len())))
+    let min = params.iter().map(|p| p.repeat().min()).sum();
+    Some((min, params.iter().map(|p| p.repeat().max()).sum()))
 }
 
 /// One parameter of a signature: the symbols it accepts, how many arguments it takes, and the

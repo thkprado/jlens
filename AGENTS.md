@@ -32,6 +32,7 @@ cargo xtask gen-docs --check                      # after changing the function 
 cargo xtask stack-check                           # after adding or changing a recursion (--explain shows a cycle's calls)
 cargo xtask doc-check                             # after touching docs/ or behaviour the book shows
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps   # after touching doc comments
+cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp   # after changing a public item: a break raises the minor version (CONTRIBUTING.md)
 cargo clippy -p jlens-wasm --target wasm32-unknown-unknown
 cargo xtask wasm-test                             # after touching jlens-wasm or anything it exposes
 maturin develop && python -m pytest tests        # in crates/jlens-python, after touching it or anything it exposes
@@ -45,7 +46,9 @@ cargo xtask java                                  # after touching jlens-java, j
 
 - **Behave like jsonata-js 2.3.3.** When unsure, run the expression in jsonata-js
   (`benches/compare` has it installed after `npm install`) and match it.
-  - Deliberate differences must be documented in `docs/src/language/compatibility.md`.
+  - Deliberate differences must be documented in `docs/src/language/compatibility.md`, each row
+    with examples in `tests/conformance/compatibility.txt`, which `cargo xtask doc-check` runs in
+    jlens and `node benches/compare/doc-examples.mjs` in jsonata-js.
   - If a difference affects the suite, it must also be recorded in
     `tests/conformance/overrides.json`, with a `reason`.
 - **Weigh compatibility against precision, correctness and performance.** They are goals of

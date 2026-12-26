@@ -96,7 +96,10 @@ impl Drop for AuditCollector {
 impl AuditCollector {
     /// A collector for an evaluation of `input` (used for the header's input hash).
     pub fn new(options: AuditOptions, input: Option<&JsonValue>) -> Self {
-        let input_text = input.map(crate::json::json_text).unwrap_or_default();
+        // As `serde_json` writes it, so that the hash of an input does not change with jlens.
+        let input_text = input
+            .and_then(|input| serde_json::to_string(&crate::json::Deep(input, 0)).ok())
+            .unwrap_or_default();
         AuditCollector {
             options,
             source: SourceText::default(),

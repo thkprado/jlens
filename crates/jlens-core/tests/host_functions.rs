@@ -259,6 +259,48 @@ fn a_partial_application_checks_the_signature() {
     assert_eq!(eval("$tax(?, 0.5)(100)", None, &b), Some(json!(50)));
 }
 
+/// An argument stands in the place of its parameter: no context value takes it, so one of
+/// another type fails, where the next parameter took it and the function got the first
+/// undefined. An optional function can be left out, which failed (0.41 #12).
+#[test]
+fn a_partial_application_checks_each_place() {
+    let cut = HostFunction::with_signature("<s-n?s?:a>", |args, _| Ok(Some(json!(args)))).unwrap();
+    let pick = HostFunction::with_signature("<af?:b>", |_, call| {
+        Ok(Some(json!(call.function(1).is_some())))
+    })
+    .unwrap();
+    let b = Bindings::new().function("cut", cut).function("pick", pick);
+    for (source, index) in [
+        ("$cut(?, 1)(5)", 1),
+        ("$cut(?, 'x')('a')", 2),
+        ("$cut(?, ?, ?)('a', 'x')", 2),
+        ("$cut(?, 1, 2)('a')", 3),
+        ("$cut(?, 1, 'x', 4)('a')", 4),
+        ("$pick(?, 1)([1])", 2),
+        ("$pick(?, $missing)([1])", 2),
+    ] {
+        let err = eval_with(source, Some(json!("in")), &b).unwrap_err();
+        assert_eq!(err.code(), "T0410", "{source}");
+        assert_eq!(err.detail("index"), Some(&json!(index)), "{source}");
+    }
+    for (source, expected) in [
+        ("$cut(?, 1)('a')", json!(["a", 1, null])),
+        ("$cut(?, $missing, 'x')('a')", json!(["a", null, "x"])),
+        ("$cut(?, ?, 'x')('a')", json!(["a", null, "x"])),
+        ("$cut(?)()", json!([null, null, null])),
+        ("$cut(?, ?, ?)(?, 1)('a')", json!(["a", 1, null])),
+        ("$pick(?)([1])", json!(false)),
+        ("$pick(?, ?)(?)([1])", json!(false)),
+        ("$pick(?, $cut)([1])", json!(true)),
+    ] {
+        assert_eq!(
+            eval(source, Some(json!("in")), &b),
+            Some(expected),
+            "{source}"
+        );
+    }
+}
+
 /// A partial application of a host function keeps the arguments past its arity, as a call
 /// passes them: a `+` parameter takes several, and `$all(?, 2)(1)` gave the function `[1]`
 /// (0.39 #42).

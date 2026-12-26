@@ -103,6 +103,7 @@ impl<'a, 'p> Processor<'a, 'p> {
             if let Some(attrs) = node.held_attrs_mut() {
                 attrs.ancestor_label = attrs.ancestor.map(|s| slots[s].label.clone());
             }
+            node.place_group(&offsets);
             node.trim_attrs();
             mark_frame(node, eval, visits)
         })?;
@@ -953,7 +954,8 @@ impl<'a, 'p> Processor<'a, 'p> {
         if keep {
             attrs.keep_array = true;
         }
-        attrs.focus = Some(var);
+        // `@$` names no variable, and binds none.
+        attrs.focus = (!var.is_empty()).then_some(var);
         attrs.tuple = true;
         result.span = result.span.to(span);
         Ok(result)

@@ -69,19 +69,24 @@ Built-in functions are `Native` entries in `functions/mod.rs`, each with its sig
 parameters. Host functions (`HostFunction`, from the bindings) have an optional signature and an
 arity; their arguments and results are converted to and from JSON
 ([ADR 0006](../adr/0006-host-functions.md)). Partial application (`$f(?, 2)`) works for lambdas,
-built-ins and host functions: it keeps the arguments by their places, which its call fills. One of
-another partial application holds the arguments of both and the function itself, so that chaining
-them adds no frame.
+built-ins and host functions: it keeps the arguments by their places, which its call fills, and which
+the signature of a built-in or of a host function then checks. One of another partial application
+holds the arguments of both and the function itself, so that chaining them adds no frame.
 
 ## Signature validation
 
-Signatures such as `<s-nn?:s>` are checked by turning the arguments into a string of type
-symbols (`s`, `n`, `b`, `l`, `a`, `o`, `f`, or `m` for undefined). That string is matched
-against the parameter patterns by a small greedy backtracking matcher. The matcher is equivalent
-to the regular expression jsonata-js builds, but needs no regex engine. The match then:
+Signatures such as `<s-nn?:s>` are checked by the type of each argument, a symbol (`s`, `n`, `b`,
+`l`, `a`, `o`, `f`, or `m` for undefined). In most calls each argument goes to the next parameter,
+from the first, or from the second when the first takes the context value. `Signature::check` looks
+for that before anything else, and takes no memory for it. In any other call, the symbols are matched
+against the parameter patterns by a small backtracking matcher, equivalent to the regular
+expression jsonata-js builds, but without a regex engine. The check then:
 - fills in the context value for `-` parameters (`T0411` if its type is wrong);
 - wraps single values for `a` parameters;
 - checks array subtypes (`T0412`).
+
+The arguments of a partial application stand each in the place of its parameter: one that its
+parameter does not take fails (`T0410`), and one left out is undefined, never the context value.
 
 ## Environments and memory
 

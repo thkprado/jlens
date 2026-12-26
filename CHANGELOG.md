@@ -34,9 +34,37 @@ All notable changes are recorded here. The format follows
   that the complement of a class inside a class merges, `[[^a]…]`, some 1,400 for each
   (`jlens-regress` 0.35.6, 0.41 #11): 1 MB of `[^` nested 250 deep compiled for 1.1 s and counted
   2,000 steps, and counts 53,000 now.
+- A partial application of a built-in function checks its arguments as a direct call does, each in
+  its place (0.41 #12). An argument of another type was no argument to the function, which answered
+  without it and without notice: `$uppercase(?)(5)` and `$round(?, 1)("2.25")` gave nothing and
+  `$join(?, "-")([1, 2])` gave "-", and now fail with `T0410` or `T0412`; `$sum(?)(5)` gave nothing,
+  and is 5. `$clone(?)` still reads a text as JSON, as in jsonata-js. A partial application of a
+  host function with a signature checks each argument in its place too, where one of another type
+  went to the next parameter that takes it, and the function got the first as undefined; and an
+  optional function may be left out of it, which failed.
+- Errors write numbers as JavaScript does, and name the token that jsonata-js names (0.41 #12):
+  `[1 2]` tells "got 2", where it told "got 2.0", and `a.b := 1` has the `token` ".", where it had
+  null. `T1003` and `D1009` from a group-by are at its `{`, where they were at the start of the
+  path before it, which may be lines above.
+- `$fromMillis` writes a year in roman numerals, letters or words whole, whatever its least width
+  (0.41 #12): `[YI,2]` gave "LXX" for 1970. `$parseInteger`, a time zone and a width read
+  hexadecimal digits after `0x`, as JavaScript's `parseInt` does: `$parseInteger("0x1F", "0")` gave
+  0, and is 31.
+- A signature that is no list of types is read as jsonata-js 2.3.3 reads it (0.41 #12): a choice that
+  holds a `]`, as `<(s]?)>`, takes a string, where every call failed, and `??`, `-?` and `+?` take as
+  few arguments as they can.
+- A range that is empty or too long is so wherever its ends are, as in jsonata-js (0.41 #12):
+  `[1e21..5]` is `[]` and `[1..9007199254740992]` fails with `D2014`, where both failed as if an end
+  were no integer. `b@$`, which names no variable, binds none: it gives the items of `b`.
 
 ### Changed
 
+- Most calls of a function with a signature take less time, the built-in ones among them, as the
+  arguments that go each to the parameter in its place are checked where they are, with no memory
+  taken (0.41 #12). On an Apple M1, the benchmark's regular expression in a filter takes 29% less,
+  its number formats 24%, its sort with a `$map` 13% and its texts 10%; 2,000 rules in turn, 14%.
+- `jlens_core::signature::Param::takes_context` tells whether a context value can stand for a
+  parameter, and `Repeat::min` and `Repeat::max` how many arguments one takes (0.41 #12).
 - `$spread` takes 44% less memory: each object it makes has room for its one field, where it had
   room for four (0.41 #11).
 - The WebAssembly module is optimized by binaryen 134, where 132 did it: 0.06% smaller, as
@@ -56,6 +84,14 @@ All notable changes are recorded here. The format follows
 - Compiling a regular expression with the flags `iv` counts half a step for each negated class
   inside another (0.41 #11): `$contains("a", /[[^a][^b][^c][^d]]/iv)` takes 7 steps, 6 before. A
   pattern that repeats `\P{L}` or the like in its classes hundreds of times takes a few less.
+- A partial application of a built-in function that takes an array of one type counts a visit for
+  each item, as a direct call does (0.41 #12): `$sum(?)([1..100000])` takes 396 steps, 299 before.
+
+### Documentation
+
+- [Compatibility](docs/src/language/compatibility.md) tells what jsonata-js 2.3.3 does, and CI runs
+  examples of each row in both engines (0.41 #12). Two rows told of differences that are gone, ten
+  were wrong or incomplete, and five differences had no row.
 
 ## [0.40.0]
 
