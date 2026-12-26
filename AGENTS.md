@@ -101,8 +101,10 @@ cargo xtask java                                  # after touching jlens-java, j
 - **`unsafe` is forbidden** (workspace lint `unsafe_code = "forbid"`), but for two exceptions
   the maintainer decided, which `jlens-capi`'s `tests/no_unsafe.rs` checks: the C API's
   `#[unsafe(no_mangle)]`, and the one call that reads mimalloc's counters in the C API's and the
-  Python package's `allocator` modules (ADR 0021). `missing_docs` warns, which CI turns into an
-  error: document every public item.
+  Python package's `allocator` modules (ADR 0021). The lint does not apply to `jlens-regress`,
+  whose upstream code keeps its `unsafe` blocks behind `cfg!` checks: jlens builds it with
+  `prohibit-unsafe`, so that none of them runs (ADR 0009). `missing_docs` warns, which CI turns
+  into an error: document every public item.
 - **Documentation is part of the change.**
   - JSONata examples in the book are `jsonata-example` blocks, which `doc-check` runs. Their
     format is documented in `xtask/src/docs.rs`.
@@ -114,8 +116,8 @@ cargo xtask java                                  # after touching jlens-java, j
   - Significant design decisions get an ADR in `docs/src/adr/`.
   - The performance page and the roadmap are for readers: the performance page holds the current
     tables and what a user needs, and how a change was measured goes to `docs/notes/perf-X.Y.md`;
-    the roadmap holds the open plans, one short row per item, and a finished plan becomes a
-    paragraph of `roadmap-history.md`.
+    the roadmap holds the open plans, one row per item (what it delivers, when it is done, its
+    state), and a finished plan becomes a paragraph of `roadmap-history.md`.
 - **Snapshots** (`insta`): review every changed `.snap` file. Update them with
   `INSTA_UPDATE=always cargo test -p <crate>`, then read the diff.
 - **All project artifacts are in English**: code, comments, docs and commit messages.
@@ -129,6 +131,7 @@ cargo xtask java                                  # after touching jlens-java, j
 ## Releasing
 
 Follow the checklist in [CONTRIBUTING.md](CONTRIBUTING.md#releasing). Pushing a `v*` tag runs
-`.github/workflows/release.yml`, which publishes to crates.io and npm. That is irreversible:
-never create or push a tag, or run `cargo publish` / `npm publish`, without the maintainer's
-explicit confirmation.
+`.github/workflows/release.yml`, which publishes to crates.io, npm, PyPI, ghcr.io, the VS Code
+Marketplace and Open VSX, and uploads a deployment to Maven Central that the maintainer publishes.
+That is irreversible: never create or push a tag, or run `cargo publish` / `npm publish`, without
+the maintainer's explicit confirmation.

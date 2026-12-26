@@ -43,18 +43,17 @@ The system property `jlens.library` points the package at a library outside the 
   (0.37 #4).
 - **A buffer is freed in a `finally`**, its copy and the call it feeds inside the `try`.
 - **An evaluation makes no buffer** (0.40 #48): making one, asking its address and freeing it
-  are three locks of the table every thread shares, at which threads waited for one another.
+  are three locks of the table every thread shares, at which threads wait for one another.
   What the C API reads first goes at the start of the evaluation's scratch buffer
   (`Native.acquire`), where the reply is written afterwards: the JSON text, the levels of Java
   objects, the list of documents. The buffer is its thread's slot's; it grows to the inputs
-  written there, up to 64 KiB, and only an input past that has a buffer of its own. It grows
-  to the replies too (0.40 #49): one that did not fit came in a buffer of its own, four locks
-  an evaluation, so `Native.fitting` puts a scratch buffer of the next power of two in its
-  place, and only a reply past 64 KiB still comes in a buffer of its own. A slot keeps four
-  buffers, in entries beside one another (0.40 #50): threads whose numbers fall on one slot
-  and that evaluate at once, and an evaluation inside a host function, each find one, where
-  one place a slot had each make a buffer that the other's release freed. A test counts the
-  buffers made (`Native.scratchesMade`); a change to the slots keeps that count.
+  and the replies, up to 64 KiB, and a larger one has a buffer of its own. A reply that does
+  not fit the scratch buffer comes in one of its own, four locks, and `Native.fitting` then puts
+  a scratch buffer of the next power of two in place of the small one, for the next such reply
+  (0.40 #49). A slot keeps four buffers, in entries beside one another (0.40 #50): threads whose
+  numbers fall on one slot and that evaluate at once, and an evaluation inside a host function,
+  each find one. A test counts the buffers made (`Native.scratchesMade`); a change to the slots
+  keeps that count.
 - **Offsets in `JlensException` are UTF-16**, as the C API gives them: no conversion in Java.
 - **Results are Java objects or JSON text** (ADR 0021, results of 0.25 #5). `evaluate` and
   `evaluateFromJson` decode the C API's values (`Values`): `LinkedHashMap`, `ArrayList`,
