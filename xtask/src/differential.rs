@@ -28,6 +28,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use jlens_core::ast::BinaryOp;
 use jlens_core::{Bindings, Document, Expression, Node, NodeKind, Options};
 use serde_json::{Value as JsonValue, json};
 
@@ -147,6 +148,7 @@ pub fn run(args: &[String]) -> Result<()> {
             continue;
         }
         let actual = outcome(expr, input.map(|i| &inputs[i]), &bindings, &options);
+        let evaluate = |expr: &str| outcome(expr, input.map(|i| &inputs[i]), &bindings, &options);
         // Against a document, which converts its variables by what the expression reads, the
         // case gives what it gave.
         let against = document_outcome(expr, input.map(|i| &inputs[i]), &bindings, &options);
@@ -188,9 +190,8 @@ pub fn run(args: &[String]) -> Result<()> {
         } else if overflowed_in_js(&actual, expected)
             || rounded_past_infinity(expr, &actual, expected)
             || no_date_written(expr, &actual, expected)
-            || date_read_back(expr, &actual, expected, &|expr| {
-                outcome(expr, input.map(|i| &inputs[i]), &bindings, &options)
-            })
+            || date_read_back(expr, &actual, expected, &evaluate)
+            || infinity_unseen(expr, &actual, expected, &evaluate)
         {
             // jlens raises D1001 where a number overflows to infinity (`1 / 0`), which
             // jsonata-js passes on: to its result, where JSON writes `null`, or to an operator
@@ -200,7 +201,8 @@ pub fn run(args: &[String]) -> Result<()> {
             // overflows (`$round(3, 1e3)`) gives NaN in jsonata-js, `null` in JSON, and the
             // number unchanged in jlens (compatibility.md). A picture of `$fromMillis` that
             // writes no part of the date shows no "NaN" in jsonata-js's text, nor does a text
-            // that `$toMillis` reads back.
+            // that `$toMillis` reads back, nor an infinity that is only looked into, compared,
+            // counted or bound (`(1 / 0).a`).
             overflowed += 1;
         } else if timezone_nan(expr, &actual, expected) {
             // jlens raises D3150 where `$fromMillis` or `$now` is given a timezone that is not a
@@ -700,6 +702,43 @@ fn date_read_back(
         let without = format!("{}(){}", &expr[..span.start], &expr[span.end..]);
         same(&evaluate(&without), expected)
     })
+}
+
+/// Whether jlens raised D1001 for a number that overflowed of which jsonata-js's answer shows
+/// nothing, as the infinity it passes on was only looked into, compared, counted or bound there
+/// (0.40 #81): `(1 / 0).a` is undefined, since a number has no fields. With a number near the
+/// largest, of the sign that the operands give, in the place of one arithmetic operator, jlens
+/// gives (`evaluate`) what jsonata-js gave.
+fn infinity_unseen(
+    expr: &str,
+    actual: &JsonValue,
+    expected: &JsonValue,
+    evaluate: &dyn Fn(&str) -> JsonValue,
+) -> bool {
+    if actual["error"] != "D1001" || expected["error"].is_string() {
+        return false;
+    }
+    let Ok(compiled) = Expression::compile(expr) else {
+        return false;
+    };
+    let mut finite = Vec::new();
+    compiled.ast().root.walk(&mut |node: &Node| {
+        let NodeKind::Binary { op, lhs, rhs } = &node.kind else {
+            return;
+        };
+        let below_zero = |side: &Node| format!("(({}) < 0)", &expr[side.span.start..side.span.end]);
+        let negative = match op {
+            BinaryOp::Add | BinaryOp::Sub => below_zero(lhs),
+            BinaryOp::Mul | BinaryOp::Div => format!("{} != {}", below_zero(lhs), below_zero(rhs)),
+            _ => return,
+        };
+        finite.push(format!(
+            "{}({negative} ? -1e308 : 1e308){}",
+            &expr[..node.span.start],
+            &expr[node.span.end..]
+        ));
+    });
+    finite.iter().any(|expr| same(&evaluate(expr), expected))
 }
 
 /// Whether every marker of a date picture is the time zone's, `[Z…]` or `[z…]`; `[[` is a
@@ -1286,6 +1325,36 @@ mod tests {
             read,
             &d3150,
             &json!({"undefined": true}),
+            &evaluate
+        ));
+
+        // An infinity only looked into, compared, counted or bound shows nowhere either: each of
+        // the first seven is what jsonata-js gives (0.40 #81).
+        for (expr, js, excused) in [
+            ("(1 / 0).s.(null)", json!({"undefined": true}), true),
+            ("[(1e308 * 10).a, 1]", json!({"value": [1]}), true),
+            ("-1 / 0 < 5", json!({"value": true}), true),
+            ("1e308 / -0.1 < 5", json!({"value": true}), true),
+            ("(-1e308 - 1e308) > 5", json!({"value": false}), true),
+            ("$count(1 / 0)", json!({"value": 1}), true),
+            ("($x := 1 / 0; 5)", json!({"value": 5}), true),
+            ("-1 / 0 < 5", json!({"value": false}), false),
+            ("(1 / 0).s", json!({"value": 1}), false),
+            ("1 / 0", json!({"value": 42}), false),
+            ("[1 / 0, 2 / 0]", json!({"value": [1e308, 1e308]}), false),
+        ] {
+            assert_eq!(evaluate(expr), d1001, "{expr}");
+            assert_eq!(
+                infinity_unseen(expr, &d1001, &js, &evaluate),
+                excused,
+                "{expr}"
+            );
+        }
+        let unseen = json!({"undefined": true});
+        assert!(!infinity_unseen(
+            "(1 / 0).s",
+            &json!({"error": "T2001"}),
+            &unseen,
             &evaluate
         ));
 
