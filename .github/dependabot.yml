@@ -58,6 +58,9 @@ updates:
       maven:
         patterns: ["*"]
 
+  # The uv, the maturin and the pytest of CI and of the wheels. The fix of an advisory waits its
+  # three days here too: pyproject.toml's `exclude-newer` refuses it before, and says how to
+  # let it in.
   - package-ecosystem: uv
     directory: /crates/jlens-python
     schedule:

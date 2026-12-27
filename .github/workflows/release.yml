@@ -430,6 +430,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+          verify-signature: true
           server-id: central
           server-username-env-var: MAVEN_CENTRAL_USERNAME
           server-password-env-var: MAVEN_CENTRAL_PASSWORD

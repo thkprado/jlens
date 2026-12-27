@@ -6,6 +6,8 @@ name: Wheels
 # Python 3.10 and free-threaded 3.15 (in an Alpine container for musllinux), the source
 # distribution with free-threaded 3.14, which has no wheel. It builds the commit that triggered
 # the caller, never a ref given as input (see binaries.yml).
+# What builds and tests them, maturin and pytest and uv itself, has the version and the hash that
+# crates/jlens-python/uv.lock holds, never the newest of the day.
 # Called by CI on each push to main, so that a target that stops building is found before a
 # release, and by the Release workflow, which uploads them as the artifacts python-<target> and
 # python-sdist and publishes them to PyPI.
@@ -32,10 +34,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, manylinux: "2_28" }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, manylinux: "2_28" }
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, manylinux: musllinux_1_2 }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, manylinux: musllinux_1_2 }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, platform: manylinux_2_28, image: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, platform: manylinux_2_28, image: quay.io/pypa/manylinux_2_28_aarch64 }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, platform: musllinux_1_2, image: "ghcr.io/rust-cross/rust-musl-cross:x86_64-musl" }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, platform: musllinux_1_2, image: "ghcr.io/rust-cross/rust-musl-cross:aarch64-musl" }
           - { target: x86_64-apple-darwin, os: macos-15-intel }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
@@ -50,29 +52,51 @@ jobs:
       # version, which uv would install in place of the one this job builds.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version-file: crates/jlens-python/uv.lock
           enable-cache: false
-      # On Linux the wheels build in a manylinux or musllinux container, which has its own
-      # interpreters; elsewhere maturin finds python3.10 and python3.15t on the PATH.
+      # On Linux the wheels build in a container that has its own interpreters; elsewhere maturin
+      # finds python3.10 and python3.15t on the PATH.
       - if: runner.os != 'Linux'
         run: |
           uv python install 3.10 3.15t
           uv python dir --bin >> "$GITHUB_PATH"
-      # One build per interpreter: given both at once, maturin builds a version-specific wheel
-      # for Python 3.10 instead of the abi3 one.
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+      - if: runner.os != 'Linux'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux || 'off' }}
-          rust-toolchain: stable
-          working-directory: crates/jlens-python
-          args: --release --locked --out dist --interpreter python3.10
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux || 'off' }}
-          rust-toolchain: stable
-          working-directory: crates/jlens-python
-          args: --release --locked --out dist --interpreter python3.15t
+          toolchain: stable
+      - name: Build the wheels
+        env:
+          IMAGE: ${{ matrix.image }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+          # The container runs the maturin and the patchelf that the runner installed: static
+          # programs, which need neither its Python nor its C library. manylinux has no Rust, and
+          # the musl image an old one, in a layer that rustup cannot rename.
+          BUILD: |
+            set -eu
+            tools="$PWD/.venv/bin"
+            [ -d "$tools" ] || tools="$PWD/.venv/Scripts"
+            if [ -n "$PLATFORM" ]; then
+              export PATH="$HOME/.cargo/bin:$PATH:$tools"
+              export RUSTUP_HOME=/tmp/rustup RUSTUP_TOOLCHAIN=stable
+              command -v rustup > /dev/null ||
+                curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+              rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
+            fi
+            # One build per interpreter: given both at once, maturin builds a version-specific
+            # wheel for Python 3.10 instead of the abi3 one.
+            for python in python3.10 python3.15t; do
+              "$tools/maturin" build --release --locked --target "$TARGET" \
+                ${PLATFORM:+--compatibility "$PLATFORM"} --out dist --interpreter "$python"
+            done
+        run: |
+          uv sync --locked --only-group dev
+          if [ -n "$IMAGE" ]; then
+            docker run --rm -e CARGO_TERM_COLOR -e PLATFORM -e TARGET -v "$GITHUB_WORKSPACE:/w" \
+              -w /w/crates/jlens-python "$IMAGE" sh -c "$BUILD"
+          else
+            sh -c "$BUILD"
+          fi
       - name: Test the wheels
         env:
           TEST: |
@@ -80,20 +104,18 @@ jobs:
             ls dist/*-cp310-abi3-*.whl dist/*-cp315-abi3.abi3t-*.whl
             test "$(ls dist/*.whl | wc -l)" -eq 2
             for python in 3.10 3.15t; do
-              venv="venv-$python"
-              uv venv --quiet --managed-python --python "$python" "$venv"
-              uv pip install --quiet --python "$venv" pytest
+              export UV_PROJECT_ENVIRONMENT="venv-$python"
+              uv sync --quiet --locked --only-group dev --managed-python --python "$python"
               # Each interpreter can install one of the two wheels only.
-              uv pip install --python "$venv" --no-index --find-links dist jlens
-              bin="$venv/bin"
-              [ -d "$bin" ] || bin="$venv/Scripts"
-              "$bin/python" -m pytest -p no:cacheprovider tests
+              uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-index --find-links dist jlens
+              uv run --no-sync python -m pytest -p no:cacheprovider tests
             done
         run: |
-          if [ "${{ matrix.manylinux }}" = musllinux_1_2 ]; then
-            # The whole checkout, as the tests read crates/jlens-core/tests/steps.json.
+          if [ "${{ matrix.platform }}" = musllinux_1_2 ]; then
+            # The same uv, in Alpine, and the whole checkout, as the tests read
+            # crates/jlens-core/tests/steps.json.
             docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w/crates/jlens-python \
-              ghcr.io/astral-sh/uv:alpine sh -c "$TEST"
+              "ghcr.io/astral-sh/uv:$(uv --version | cut -d ' ' -f 2)-alpine" sh -c "$TEST"
           else
             sh -c "$TEST"
           fi
@@ -119,17 +141,22 @@ jobs:
       # No cache, as for the wheels: it could hold a jlens of an earlier commit.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version-file: crates/jlens-python/uv.lock
           enable-cache: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          command: sdist
-          working-directory: crates/jlens-python
-          args: --out dist
-      - name: Build it with free-threaded Python 3.14 and test it
+      - name: Build the source distribution
         run: |
-          uv venv --managed-python --python 3.14t venv
-          uv pip install --python venv pytest dist/jlens-*.tar.gz
-          venv/bin/python -m pytest -p no:cacheprovider tests
+          uv sync --locked --only-group dev
+          uv run --no-sync maturin sdist --out dist
+      # uv builds it as pip does, in an environment of its own, where it would take the newest
+      # maturin.
+      - name: Build it with free-threaded Python 3.14 and test it
+        env:
+          UV_PROJECT_ENVIRONMENT: venv
+        run: |
+          uv sync --locked --only-group dev --managed-python --python 3.14t
+          uv export --quiet --locked --only-group dev --output-file locked.txt
+          uv pip install --python venv --build-constraints locked.txt dist/jlens-*.tar.gz
+          uv run --no-sync python -m pytest -p no:cacheprovider tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.upload
         with:

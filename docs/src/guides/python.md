@@ -473,11 +473,12 @@ command line. They can be added when a Python application asks for them.
 
 The source distribution builds on any platform with Rust 1.88 or later; pip builds it when no
 wheel fits, such as for free-threaded Python 3.14. From a checkout, with
-[maturin](https://www.maturin.rs/) in a virtual environment:
+[uv](https://docs.astral.sh/uv/) and the versions of [maturin](https://www.maturin.rs/) and
+pytest that the project's CI uses:
 
 ```sh
 cd crates/jlens-python
-pip install maturin pytest
-maturin develop                          # builds the package into the active environment
-python -m pytest -p no:cacheprovider tests
+uv sync --locked --only-group dev        # maturin and pytest, in .venv
+uv run --no-sync maturin develop         # builds the package into it
+uv run --no-sync python -m pytest -p no:cacheprovider tests
 ```

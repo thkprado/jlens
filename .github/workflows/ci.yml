@@ -215,15 +215,22 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
         with:
           python-version: ${{ matrix.python }}
+      # uv, maturin and pytest at the versions and the hashes of uv.lock, never the newest of the
+      # day. Without a cache, as in wheels.yml.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version-file: crates/jlens-python/uv.lock
+          enable-cache: false
       - name: Build the package
         run: |
-          python -m pip install maturin pytest
-          maturin build --out dist --interpreter python
-          python -m pip install --no-index --find-links dist jlens
+          uv sync --locked --only-group dev --python '${{ steps.python.outputs.python-path }}'
+          uv run --no-sync maturin build --out dist --interpreter python
+          uv pip install --no-index --find-links dist jlens
       - name: pytest
-        run: python -m pytest -p no:cacheprovider tests
+        run: uv run --no-sync python -m pytest -p no:cacheprovider tests
 
   java:
     name: Java ${{ matrix.java }} (${{ matrix.os }})
@@ -232,8 +239,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        # The package's floor, and the newest release (ADR 0021).
-        java: ["25", latest]
+        # The package's floor, and the newest release (ADR 0021): as a range, which setup-java
+        # resolves once a week and, while Adoptium's API is down, as the last time. `latest` asks
+        # that API in each run. A Java of the runner's image goes first: the range moves when one
+        # brings a newer than 25.
+        java: ["25", ">25"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -244,6 +254,8 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
+          # A JDK it downloads without Adoptium's signature is an error, not a warning.
+          verify-signature: true
           cache: maven
       - name: Build the C API and run the JUnit suite
         run: cargo xtask java

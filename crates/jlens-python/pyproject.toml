@@ -26,6 +26,24 @@ dynamic = ["version"]
 Homepage = "https://thkprado.github.io/jlens/"
 Repository = "https://github.com/thkprado/jlens"
 
+# What CI and the release build and test the package with, at the versions and hashes of uv.lock,
+# which Dependabot moves: `uv sync --locked --only-group dev`.
+[dependency-groups]
+dev = [
+    "maturin>=1.15,<2",
+    # maturin calls it for the libraries that a musllinux wheel carries.
+    "patchelf; sys_platform == 'linux'",
+    "pytest",
+]
+# The version of uv itself, which the workflows read from uv.lock; nothing installs this group.
+uv = ["uv"]
+
+[tool.uv]
+# As Dependabot's cooldown: a release waits three days, so that a broken or a stolen one is found
+# before it runs here. It holds for the maturin that uv builds the package with too. To take the
+# fix of an advisory sooner: `exclude-newer-package = { <name> = "0 days" }`, until it is older.
+exclude-newer = "3 days"
+
 [tool.maturin]
 python-source = "python"
 module-name = "jlens._jlens"

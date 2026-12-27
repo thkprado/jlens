@@ -116,6 +116,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+          verify-signature: true
           cache: maven
           # CI's Java jobs share this cache's key (the runner and pom.xml) and save it: they run
           # `verify`, which downloads everything. This job skips the tests, so a cache saved
@@ -173,6 +174,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
+          verify-signature: true
           cache: maven
           # On the runners of CI's Java jobs, they save the cache (see the JAR job): this job
           # downloads no plugin of `package`. On the others, this job is the only one to save.

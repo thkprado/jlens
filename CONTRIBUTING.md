@@ -10,6 +10,7 @@ You need Rust 1.88 or later (stable). Some tasks need more:
 |---|---|
 | The WebAssembly package | the `wasm32-unknown-unknown` target; `wasm-bindgen-cli` at the version in `Cargo.lock`; Node.js 20+ |
 | Browser tests | Chrome, Chromium or Edge (`JLENS_BROWSER` to choose) |
+| The Python package | [uv](https://docs.astral.sh/uv/), which brings maturin and pytest at the versions CI uses (the [Python guide](docs/src/guides/python.md#building-from-source)) |
 | The VS Code extension | Node.js 24.5+ and `npm ci` in `editors/vscode` |
 | The book | `mdbook` |
 | Comparisons with jsonata-js | Node.js and `npm install` in `benches/compare` |
@@ -151,11 +152,13 @@ channel lacks the version and fix it apart.
    advisories keep coming, each once it has been out for three days, as Dependabot waits
    (sooner when it fixes an advisory): `cargo update`, here and in `fuzz/`; `npm outdated`,
    `npm audit` and, for the packages that others bring, `npm update --before=<date>`, the date
-   of three days ago, in `editors/vscode` and `benches/compare`; the versions in both `pom.xml`
-   files, the Maven Wrapper's and the actions' (each pinned by commit SHA with its version in a
-   comment; `dtolnay/rust-toolchain`, which has no tags, at the newest commit of its `master`);
-   and those that no tool proposes: `binaryen` in `xtask/src/wasm.rs`, and TypeScript and
-   actionlint in `.github/workflows/ci.yml`. Keep an older version only for a stated reason,
+   of three days ago, in `editors/vscode` and `benches/compare`; `uv lock --upgrade` in
+   `crates/jlens-python`, for the uv, the maturin and the pytest of CI and of the wheels, which
+   waits the three days by itself (`exclude-newer` in its `pyproject.toml`); the versions in both
+   `pom.xml` files, the Maven Wrapper's and the actions' (each pinned by commit SHA with its
+   version in a comment; `dtolnay/rust-toolchain`, which has no tags, at the newest commit of its
+   `master`); and those that no tool proposes: `binaryen` in `xtask/src/wasm.rs`, and TypeScript
+   and actionlint in `.github/workflows/ci.yml`. Keep an older version only for a stated reason,
    such as the minimum Rust version, or a floor the package supports (`@types/vscode` is
    `engines.vscode`'s). `jlens-regress` is a fork, so that none of these sees `regress`: read
    the commits after the last one its README's "Ported from upstream" names, and port them or
@@ -207,7 +210,14 @@ channel lacks the version and fix it apart.
    the `Retry CI` workflow runs them again, up to 10 attempts, while the commit is the latest of
    `main`, and the `Release` run waits for it. When the CI run failed for another reason outside
    the code and passes when run again, or a job of the `Release` run itself got no runner,
-   "Re-run failed jobs" on the `Release` run resumes it. Then the workflow publishes
+   "Re-run failed jobs" on the `Release` run resumes it. The jobs that run Java hold a release
+   too, those on the newest Java among them, but Adoptium's API being down does not: that Java
+   is asked for as a range (`>25`), whose version `setup-java` looks up once a week and keeps in
+   the repository's cache, taking the last one it found while the API does not answer. Only
+   after a week without a CI run, when GitHub has dropped that cache, do they fail with it. A
+   JDK that is downloaded without Adoptium's signature fails its job (`verify-signature`), and
+   that is no reason to turn the check off: read what Adoptium says of it, and if its key has
+   changed, take the `setup-java` that brings the new one. Then the workflow publishes
    `jlens-regress` (when crates.io does not have its version yet), `jlens-core`, `jlens-schema`,
    `jlens-lsp` and `jlens-cli` to crates.io, in that order, and to npm with provenance
    `jlens-wasm` and the packages of the CLI (ADR 0012: the five `jlens-cli-<os>-<cpu>` packages

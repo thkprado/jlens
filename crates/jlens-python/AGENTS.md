@@ -23,10 +23,13 @@ Guidance for working in the Python package. The repository-wide rules are in the
 ## Testing
 
 Its Rust code is not unit-tested by `cargo test`: `maturin develop` in a virtual environment,
-then `python -m pytest -p no:cacheprovider tests`. PyO3 takes other paths before Python 3.11, and
-so does the abi3 wheel on any Python: run the suite on Python 3.10 too after a change to what is
-read of a type or an exception.
+then `python -m pytest -p no:cacheprovider tests`. `uv sync --locked --only-group dev` makes that
+environment, with CI's maturin and pytest, at the versions and hashes of `uv.lock`; run both in it
+with `uv run --no-sync`, as without the option uv builds the package too, optimized. PyO3 takes
+other paths before Python 3.11, and so does the abi3 wheel on any Python: run the suite on Python
+3.10 too after a change to what is read of a type or an exception.
 
 `.github/workflows/wheels.yml` builds the abi3 and abi3t wheels of every release target and the
-source distribution, and tests each (CI, on pushes to `main`); the `Release` workflow publishes
-them to PyPI (CONTRIBUTING.md).
+source distribution, and tests each (CI, on pushes to `main`), with the uv, the maturin and the
+pytest of `uv.lock`; the `Release` workflow publishes them to PyPI (CONTRIBUTING.md). Never take
+the newest of a tool there: Dependabot moves the lock, once a release is three days old.
