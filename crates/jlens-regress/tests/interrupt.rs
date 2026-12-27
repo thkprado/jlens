@@ -500,17 +500,20 @@ fn loop_bodies_count_what_they_push() {
 fn a_large_loop_body_stops_at_once() {
     // The review's case: 1,025 iterations of 10,001 groups, ~40 million entries, asked the
     // interrupt first after them all: 1.8 s in a debug build, 0.3 s optimized. It stops after
-    // the first iteration now, in a few milliseconds.
-    let pattern = format!("{}{{1025}}", groups(10_000));
-    let started = std::time::Instant::now();
-    let (result, calls) = run(&pattern, "", 1);
-    assert_eq!(result.unwrap_err(), Interrupted);
-    assert_eq!(calls, 1);
-    assert!(
-        started.elapsed().as_millis() < 1000,
-        "{:?}",
-        started.elapsed()
-    );
+    // the first iteration now, in a few milliseconds. The stack tells it on any machine, however
+    // busy: its limit, which stops a match without a question, leaves room for the entries of
+    // two iterations.
+    let re = Regex::new(&format!("{}{{1025}}", groups(10_000))).unwrap();
+    let calls = Cell::new(0);
+    let found = re
+        .searcher("")
+        .max_backtrack_stack(100_000)
+        .find_from(0, || {
+            calls.set(calls.get() + 1);
+            true
+        });
+    assert_eq!(found.unwrap_err(), Interrupted);
+    assert_eq!(calls.get(), 1);
 }
 
 #[test]
