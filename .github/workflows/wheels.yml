@@ -80,7 +80,7 @@ jobs:
               export PATH="$HOME/.cargo/bin:$PATH:$tools"
               export RUSTUP_HOME=/tmp/rustup RUSTUP_TOOLCHAIN=stable
               command -v rustup > /dev/null ||
-                curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+                curl -sSf --retry 5 https://sh.rustup.rs | sh -s -- -y --default-toolchain none
               rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
             fi
             # One build per interpreter: given both at once, maturin builds a version-specific

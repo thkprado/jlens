@@ -560,13 +560,16 @@ jobs:
           name: scoop
           path: C:\jlens-dist
       # Scoop is not installed on the runners; its installer refuses an administrator unless told.
+      # GitHub, which serves it, answers 503 when busy: it is asked again, as a job that fails
+      # also keeps Retry CI from asking for the macOS runners.
       - name: Install Scoop, then the manifest, and run jlens
         shell: pwsh
         # PowerShell fails a step only by its last command's exit code. `scoop` is a script, whose
         # exit code never throws, so it is checked; native commands throw after it (not inside
         # Scoop, which runs commands that it expects to fail).
         run: |
-          Invoke-Expression "& {$(Invoke-RestMethod https://get.scoop.sh)} -RunAsAdmin"
+          $installer = Invoke-RestMethod https://get.scoop.sh -MaximumRetryCount 5 -RetryIntervalSec 10
+          Invoke-Expression "& {$installer} -RunAsAdmin"
           $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
           scoop install C:\jlens-dist\jlens.json
           if (-not $?) { throw "scoop install exited with $LASTEXITCODE" }
