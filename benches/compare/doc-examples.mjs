@@ -12,6 +12,10 @@ import { fileURLToPath } from "node:url";
 import { join, relative } from "node:path";
 import jsonata from "jsonata";
 
+// jsonata-js reads a date-time without an offset in the machine's time zone: the examples run in
+// one zone on every machine. Not in UTC, where jlens reads it, so that the difference shows.
+process.env.TZ = "Etc/GMT+3"; // UTC-3: the sign in these names is inverted.
+
 /** The value of an expression, or `error`: its code or, when it has none (a JavaScript error such
  *  as a `TypeError`), its message, which no documented result matches. */
 async function run(expression, input, bindings) {

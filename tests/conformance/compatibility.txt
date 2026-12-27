@@ -1,7 +1,8 @@
 # The examples of docs/src/language/compatibility.md: what jsonata-js 2.3.3 and jlens give for each
 # row of its tables. `cargo xtask doc-check` runs them in jlens, and
 # `node benches/compare/doc-examples.mjs` in jsonata-js; CI runs both. A row whose answer changed
-# in either is to be written again, or removed when they agree.
+# in either is to be written again, or removed when they agree. jsonata-js runs in UTC-3 on every
+# machine, as it reads a date-time without an offset in the local time zone.
 #
 # `row:` is how the first cell of the row starts, as the page writes it. Every row of the page is
 # here, with its examples or, after `not run:`, why it has none. An example is an expression, on
@@ -229,7 +230,9 @@ row: Very large integers in results
 not run: the same numbers, written otherwise
 
 row: `$toMillis` of a date-time without an offset
-not run: the machine's time zone
+$toMillis('2020-01-01T00:00:00')
+jsonata-js => 1577847600000
+jlens => 1577836800000
 
 row: `$toMillis` of fractional seconds without a time
 $toMillis('2020.5Z')
