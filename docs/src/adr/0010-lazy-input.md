@@ -529,10 +529,11 @@ read goes back to comparing as the hash does.
 3. **What does change.** A level that failed is read again when something needs it, the one
    exception to "a level read whole is read once", and more of each item is read than before, so
    a source sees more calls, and a getter in JavaScript or Python runs where it did not. The
-   WebAssembly package keeps the first exception a level throws for `evaluate` to rethrow: with
-   two levels that throw, one met by the hash alone and one that comparing reaches, the error is
-   `U1004` as it should be, and the exception rethrown may be the first's. Telling them apart needs
-   a change to `Source`, which the API work can take.
+   WebAssembly package kept the first exception a level throws for `evaluate` to rethrow: with
+   two levels that throw, one met by the hash alone and one that comparing reaches, the error was
+   `U1004` as it should be, and the exception rethrown could be the first's. It keeps the last since
+   0.41 #15, that of the level that stopped the evaluation, as no level is read after that one;
+   and so do the Java and Python packages, where it is the cause of the `U1004`.
 
 ## Amendment: a long level read in parts (0.40)
 

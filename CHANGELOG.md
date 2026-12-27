@@ -11,6 +11,11 @@ All notable changes are recorded here. The format follows
 - `MemoryBudget::shedding` makes a budget for threads that keep what they convert for their next
   evaluations (0.41 #14): before it refuses, the thread drops some of what it keeps, and then the
   others do, each where it calls `MemoryBudget::give_way`.
+- `HostFunction::from_call` and `from_call_with_signature` make a host function that takes its
+  arguments from the call (0.41 #15): `HostCall::argument_to` writes one with an application's
+  `output::Builder`, as `evaluate_document_to` writes a result, and `Callable::call_to` the result of a
+  function that it calls. A list of numbers goes straight into the application's own form, with no
+  `serde_json::Value` of 72 bytes for each.
 
 ### Fixed
 
@@ -105,6 +110,25 @@ All notable changes are recorded here. The format follows
   it filled the heap. What a map of the input throws, of any class, fails the evaluation with
   `U1004` where the expression reads the value, and there alone, also at the input's first level.
   A result past 2 GiB throws an `OutOfMemoryError`, not an `IllegalStateException`.
+- An evaluation keeps the last eight errors that its host functions catch, in Java, Python and
+  WebAssembly, where it kept all until it ended (0.41 #15). 400,000 that a Java function caught held
+  406 MiB of the heap and 192 of native memory, and hold none. Python and WebAssembly compared each with
+  those before it: 32,000 of a JavaScript function's took 4.8 s, and take 0.4. An older one that the
+  function throws again is told as an exception of its own.
+- The arguments of a host function take less memory on their way to it (0.41 #15), and so does the
+  result of a function that it calls: ten million numbers took 1,280 MiB of native memory in Java
+  and 992 in Python, and take 564 and 536; three million took 234 MiB of the WebAssembly module's
+  memory, and take 144.
+- An error of a function that a host function calls, let through, tells where it is in Python and
+  WebAssembly (0.41 #15): that of `$f($uppercase, 1)`, whose `$f` calls the function it is given, had
+  no `position` nor `token` in Python, no `start` nor `end` in either, and a message about "function
+  undefined". In Java the same object is thrown again, as the documentation said, unless it lacks its
+  place.
+- Python reads an `OrderedDict` in its own order (0.41 #15), which `move_to_end` changes: `$keys` and
+  the results gave the order in which its keys were first set.
+- `evaluate` in WebAssembly throws the exception of the level of the input that stopped it (0.41 #15).
+  With two getters that throw, one read by `$distinct` only in case it told items apart, it threw
+  that one's.
 
 ### Changed
 
@@ -115,6 +139,13 @@ All notable changes are recorded here. The format follows
 - A Java `Document` of up to 64 KiB of text takes less time to make (0.41 #14): 0.40 µs with its
   closing for 20 bytes, on an Apple M1, where it took 0.54, and 12.5 when eight threads make some at
   once, where it took 21.1.
+- The `U1004` of a map or a list that threw an exception (Java), or of a key whose `__eq__`, say,
+  raised one (Python), has it as its cause, where its message alone told of it (0.41 #15).
+- A call of a JavaScript host function takes less time (0.41 #15): 0.67 µs on an Apple M1 with a number
+  as its argument, where it took 0.90, 2.5 with a small object, where it took 3.1, and a third of the
+  time with a list of 3,737 texts. An evaluation against a `Document` whose result is a number, a
+  short text, a boolean or `null` takes 0.1 µs less. A call of a host function written in Rust takes 5
+  to 6% less time with a number or a short text.
 - The error of the documents' memory limit, `U1001`, has the token `documents` in the Rust, Python
   and Java packages (0.41 #14), which tells it from the other limits'.
 - Most calls of a function with a signature take less time, the built-in ones among them, as the

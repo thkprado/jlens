@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use jlens_core::audit::{AuditOptions, OutcomeKind};
+use jlens_core::input::{Sink, Source};
+use jlens_core::output::Builder;
 use jlens_core::{Bindings, Document, Error, Expression, HostFunction, Options};
 use serde_json::{Value, json};
 
@@ -838,4 +840,199 @@ fn the_result_of_a_callable_is_limited_in_size() {
     let options = Options::new().max_result_size(64);
     let err = expr.evaluate_with(None, &b, &options).unwrap_err();
     assert_eq!(err.code(), "U1001");
+}
+
+/// Writes a value as compact JSON text, as an application writes its own form of it.
+struct Text;
+
+impl Builder for Text {
+    type Value = String;
+    type Array = Vec<String>;
+    type Object = Vec<String>;
+
+    fn null(&mut self) -> String {
+        "null".into()
+    }
+    fn bool(&mut self, value: bool) -> String {
+        value.to_string()
+    }
+    fn number(&mut self, value: f64) -> String {
+        value.to_string()
+    }
+    fn string(&mut self, value: &str) -> String {
+        format!("{value:?}")
+    }
+    fn array(&mut self, len: usize) -> Vec<String> {
+        Vec::with_capacity(len)
+    }
+    fn push(&mut self, array: &mut Vec<String>, item: String) {
+        array.push(item);
+    }
+    fn end_array(&mut self, array: Vec<String>) -> String {
+        format!("[{}]", array.join(","))
+    }
+    fn object(&mut self, len: usize) -> Vec<String> {
+        Vec::with_capacity(len)
+    }
+    fn insert(&mut self, object: &mut Vec<String>, key: &str, value: String) {
+        object.push(format!("{key:?}:{value}"));
+    }
+    fn end_object(&mut self, object: Vec<String>) -> String {
+        format!("{{{}}}", object.join(","))
+    }
+}
+
+/// `$text(...)`: its arguments written as text, with nothing between, a space after each
+/// (0.41 #15).
+fn text_of(call: &jlens_core::HostCall<'_>) -> Result<Option<Value>, Error> {
+    let mut text = String::new();
+    for index in 0..call.arguments() {
+        match (call.function(index), call.argument_to(index, &mut Text)?) {
+            (Some(f), None) => text += &format!("function/{} ", f.arity()),
+            (Some(_), Some(value)) => panic!("a function written as {value}"),
+            (None, value) => text += &format!("{} ", value.as_deref().unwrap_or("undefined")),
+        }
+    }
+    assert_eq!(call.argument_to(call.arguments(), &mut Text), Ok(None));
+    Ok(Some(json!(text)))
+}
+
+#[test]
+fn a_function_writes_its_arguments_itself() {
+    let b = Bindings::new()
+        .function("text", HostFunction::from_call(1, text_of))
+        .function(
+            "signed",
+            HostFunction::from_call_with_signature("<n-a<s>?f?:s>", text_of).unwrap(),
+        )
+        // $call($f, ...): the result of `$f`, written too.
+        .function(
+            "call",
+            HostFunction::new(2, |args, call| {
+                let f = call.function(0).unwrap();
+                let written = f.call_to(&args[1..], &mut Text)?;
+                Ok(Some(json!(written.as_deref().unwrap_or("undefined"))))
+            }),
+        );
+    let input = json!({"o": {"b": 1, "a": [null, "x", 2.5]}, "n": 5});
+    for (expr, expected) in [
+        ("$text()", ""),
+        (
+            "$text(o, missing, true)",
+            r#"{"b":1,"a":[null,"x",2.5]} undefined true "#,
+        ),
+        // A value built, with what JSON does not have, and an array of the input.
+        (
+            "$text({'f': $sum, 'u': missing, 'k': 1}, [$sum], o.a)",
+            r#"{"k":1} [null] [null,"x",2.5] "#,
+        ),
+        // The function a call back takes, by its arity.
+        ("$text($substring)", "function/3 "),
+        // The signature checks the arguments and completes them.
+        ("$signed(1)", "1 undefined undefined "),
+        ("n.$signed()", "5 undefined undefined "),
+        (
+            "$signed(1, 'x', function() { 1 })",
+            r#"1 ["x"] function/0 "#,
+        ),
+        // The results of functions called back.
+        ("$call(function() { o })", r#"{"b":1,"a":[null,"x",2.5]}"#),
+        ("$call(function($x) { $x * 2 }, 4)", "8"),
+        ("$call(function() { missing })", "undefined"),
+        ("$call(function() { $sum })", "undefined"),
+    ] {
+        assert_eq!(
+            eval(expr, Some(input.clone()), &b),
+            Some(json!(expected)),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        eval_with("$signed(true)", None, &b).unwrap_err().code(),
+        "T0412"
+    );
+    let bad = HostFunction::from_call_with_signature("<n<s>:n>", |_| Ok(None));
+    assert_eq!(bad.unwrap_err().code(), "S0401");
+    let err = eval_with("$call(function() { 'a' + 1 })", None, &b).unwrap_err();
+    assert_eq!((err.code(), err.position()), ("T2001", Some(24)));
+}
+
+/// The arguments a function writes share the limit on their size, as those given as JSON do,
+/// and stop where the evaluation would; a level of the input that cannot be read ends it when
+/// the function asked for it, whatever it returns.
+#[test]
+fn arguments_a_function_writes_stop_at_the_limits() {
+    let written = HostFunction::from_call(2, |call| {
+        let sizes = (0..call.arguments()).map(|i| match call.argument_to(i, &mut Text) {
+            Ok(text) => json!(text.map_or(0, |text| text.len())),
+            Err(e) => json!(e.code()),
+        });
+        Ok(Some(sizes.collect()))
+    });
+    let b = Bindings::new().function("written", written);
+    let run = |source: &str, options: Options| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_with(None, &b, &options)
+            .map_err(|e| e.code().to_owned())
+    };
+    let small = || Options::new().max_result_size(40);
+    let list = "[1..15]";
+    assert_eq!(
+        run(&format!("$written({list}, 1)"), small()),
+        Ok(Some(json!([37, 1])))
+    );
+    // The second list is past what the first left, and the function goes on without it.
+    assert_eq!(
+        run(&format!("$written({list}, {list}, 1)"), small()),
+        Ok(Some(json!([37, "U1001", 1])))
+    );
+    let nested = "($n := function($v, $i) { $i = 0 ? $v : $n([[$v]], $i - 1) }; \
+                  $written($n(1, 1001)))";
+    assert_eq!(run(nested, Options::new()), Ok(Some(json!(["U1001"]))));
+    // Each item is a visit, 1,024 of them a step: the evaluation is past its own after.
+    let steps = run(
+        "$written([1..900000], [1..900000])",
+        Options::new().max_steps(1_100),
+    );
+    assert_eq!(steps, Err("U1006".to_owned()));
+
+    /// `{"ok": 1, "gone": <a level that cannot be read>}`.
+    struct Input;
+    struct Fields;
+    struct Gone;
+    impl<'a> Source<'a> for Input {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            sink.object(Fields);
+            Ok(())
+        }
+    }
+    impl<'a> Source<'a> for Fields {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            sink.key("ok");
+            sink.number(1.0);
+            sink.key("gone");
+            sink.array(Gone);
+            Ok(())
+        }
+    }
+    impl<'a> Source<'a> for Gone {
+        fn read(&self, _: &mut Sink<'_, 'a>) -> Result<(), String> {
+            Err("gone".into())
+        }
+    }
+    // The first argument alone is read.
+    let first = HostFunction::from_call(2, |call| {
+        Ok(call.argument_to(0, &mut Text)?.map(|text| json!(text)))
+    });
+    let b = b.function("first", first);
+    let run = |source: &str| {
+        Expression::compile(source)
+            .unwrap()
+            .evaluate_source(&Input, &b, &Options::new())
+            .map_err(|e| e.code().to_owned())
+    };
+    assert_eq!(run("$first(ok, gone)"), Ok(Some(json!("1"))));
+    assert_eq!(run("$first(gone, ok)"), Err("U1004".to_owned()));
+    assert_eq!(run("$written(ok, gone)"), Err("U1004".to_owned()));
 }

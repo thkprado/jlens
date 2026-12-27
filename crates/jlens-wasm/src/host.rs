@@ -7,7 +7,8 @@
 //!
 //! An exception thrown by a JavaScript function is kept in the frame too, and the error that
 //! stops the evaluation refers to it (detail `hostException`), so that the evaluation can
-//! rethrow the original exception. So is the first exception a level of the input throws
+//! rethrow the original exception. An evaluation has one error on its way at a time, so only the
+//! last exception is kept. So is what the last level of the input that could not be read threw
 //! (`source.rs`), which a function given to a JavaScript function throws too, as `evaluate`
 //! does.
 //!
@@ -24,12 +25,20 @@ use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 
-use crate::convert::{from_js, js_error, to_js};
+use crate::convert::{from_js, js_error, locate};
 use crate::engine::{self, Entry};
+use crate::output::JsBuilder;
 use jlens_core::Offsets;
 
-/// The detail of an error that refers to an exception kept in the frame.
+/// The detail of an error that refers to the exception kept in the frame, by its number.
 const EXCEPTION: &str = "hostException";
+
+/// How many of the errors thrown by the functions given to JavaScript functions an evaluation
+/// keeps, the last ones: a JavaScript function may catch one and throw it later, after others. All
+/// were kept, though they were caught, and each exception compared with them: 32,000 took 8 s
+/// (0.41 #15). One that is forgotten is the JavaScript function's own, as any exception that it
+/// throws.
+const FAILURES: usize = 8;
 
 /// The largest arity a function's `length` gives, the most parameters V8 lets a function
 /// declare: a partial application (`$f(?)`) holds a place for each.
@@ -40,14 +49,35 @@ type Body<'a> = dyn Fn(js_sys::Array) -> Result<JsValue, JsValue> + 'a;
 
 struct Frame {
     functions: Vec<js_sys::Function>,
-    exceptions: Vec<JsValue>,
-    /// The exceptions thrown by the functions given to JavaScript functions, and the errors
-    /// they stand for, so that an exception let through keeps its error.
-    failures: Vec<(JsValue, Error)>,
+    /// How many exceptions were kept, the number of the last one.
+    number: u64,
+    /// The last exception that a JavaScript function threw.
+    raised: Option<Raised>,
+    /// The last [`FAILURES`] exceptions thrown by the functions given to JavaScript functions, so
+    /// that one let through keeps its error.
+    failures: Vec<Failure>,
     /// The offsets of the expression, for the errors those functions throw.
     offsets: Rc<Offsets>,
-    /// The first exception a level of the input threw.
+    /// What the last level of the input that could not be read threw, if it threw anything.
     input: Option<JsValue>,
+}
+
+/// An exception that a JavaScript function threw.
+#[derive(Clone)]
+struct Raised {
+    exception: JsValue,
+    /// The message of the `JlensError` of an error of the evaluation's own, let through.
+    own: Option<String>,
+}
+
+/// An exception that a function given to a JavaScript function threw, and the error it stands
+/// for.
+struct Failure {
+    exception: JsValue,
+    error: Error,
+    /// Whether it is the `JlensError` of an error of the evaluation's own: not an exception that
+    /// another JavaScript function, or a level of the input, threw.
+    own: bool,
 }
 
 thread_local! {
@@ -80,7 +110,8 @@ impl Scope {
             let mut frames = frames.borrow_mut();
             frames.push(Frame {
                 functions: Vec::new(),
-                exceptions: Vec::new(),
+                number: 0,
+                raised: None,
                 failures: Vec::new(),
                 offsets: offsets.clone(),
                 input: None,
@@ -116,21 +147,20 @@ impl Scope {
         })
         .unwrap_or_default();
         let (frame, name) = (self.frame, name.to_owned());
-        let imp = move |args: &[Option<Value>], host: &HostCall<'_>| {
-            call(frame, index, &name, args, host)
-        };
+        let imp = move |host: &HostCall<'_>| call(frame, index, &name, host);
         let function = match signature {
-            Some(signature) => HostFunction::with_signature(signature, imp)
+            Some(signature) => HostFunction::from_call_with_signature(signature, imp)
                 .map_err(|e| crate::convert::type_error(&e.to_string()))?,
-            None => HostFunction::new(arity, imp),
+            None => HostFunction::from_call(arity, imp),
         };
         Ok(function.without_input())
     }
 
-    /// The JavaScript exception that caused `err`, if a function of this scope threw it.
+    /// The JavaScript exception that caused `err`, if a function of this scope threw it, with
+    /// the place of the call when it has none ([`locate`]).
     pub fn exception(&self, err: &Error) -> Option<JsValue> {
-        let index = err.detail(EXCEPTION)?.as_u64()? as usize;
-        with_frame(self.frame, |frame| frame.exceptions.get(index).cloned())?
+        let (Raised { exception, own }, offsets) = raised(self.frame, err)?;
+        Some(locate(exception, own.as_deref(), err, &offsets))
     }
 
     /// The exception that stopped the evaluation, when `err` is the failure of a level of the
@@ -145,16 +175,27 @@ impl Scope {
     }
 }
 
-/// Keeps `e`, an exception a level of the input of `frame`'s evaluation threw, when it is the
-/// first.
-pub(crate) fn keep_input_exception(frame: usize, e: JsValue) {
+/// Keeps what a level of the input of `frame`'s evaluation that cannot be read threw, `None`
+/// when jlens refused it. The evaluation went past the levels before it that could not be read
+/// (one that `$distinct` reads in case it tells items apart): the first exception was kept, and
+/// thrown for the error of another level (0.41 #15).
+pub(crate) fn keep_input_exception(frame: usize, e: Option<JsValue>) {
+    let before = with_frame(frame, |frame| std::mem::replace(&mut frame.input, e));
+    drop(before);
+}
+
+/// The exception that a function of `frame`'s evaluation threw for `err`, and the offsets of the
+/// expression; `None` when no function did.
+fn raised(frame: usize, err: &Error) -> Option<(Raised, Rc<Offsets>)> {
+    let number = err.detail(EXCEPTION)?.as_u64()?;
     with_frame(frame, |frame| {
-        frame.input.get_or_insert(e);
-    });
+        let raised = frame.raised.clone().filter(|_| frame.number == number)?;
+        Some((raised, frame.offsets.clone()))
+    })?
 }
 
 /// The exception that stopped the evaluation of `frame`, when `err` is the failure of a level of
-/// the input (`U1004`).
+/// the input (`U1004`): the last that could not be read, as the evaluation reads none after it.
 fn input_exception(frame: usize, err: &Error) -> Option<JsValue> {
     if err.code() != "U1004" {
         return None;
@@ -172,7 +213,6 @@ fn call(
     frame: usize,
     index: usize,
     name: &str,
-    args: &[Option<Value>],
     host: &HostCall<'_>,
 ) -> jlens_core::Result<Option<Value>> {
     // The registry is not borrowed during the call: the function may evaluate expressions too.
@@ -180,18 +220,19 @@ fn call(
     else {
         return Err(ended(name));
     };
-    // An argument that cannot be converted (a text past the engine's longest string) fails the
-    // call, as an exception of the function would.
-    let mut js_args = Vec::with_capacity(args.len());
-    for arg in args {
-        js_args.push(match arg {
-            Some(arg) => to_js(arg).map_err(|e| exception(frame, e))?,
-            None => JsValue::UNDEFINED,
-        });
+    // Written as they are made JavaScript values, with no JSON between: a `serde_json` value of a
+    // list of numbers took 5 times the list (0.41 #15). An argument that cannot be converted (a
+    // text past the engine's longest string) fails the call, as an exception of the function would.
+    let args = host.arguments();
+    let mut js_args = Vec::with_capacity(args);
+    for i in 0..args {
+        let mut builder = JsBuilder::default();
+        let written = host.argument_to(i, &mut builder)?;
+        js_args.push(builder.finish(written).map_err(|e| exception(frame, e))?);
     }
     let this = &JsValue::UNDEFINED;
     // The JSONata functions among the arguments, as closures in their places.
-    let callables: Vec<(usize, Callable<'_>)> = (0..args.len())
+    let callables: Vec<(usize, Callable<'_>)> = (0..args)
         .filter_map(|i| Some((i, host.function(i)?)))
         .collect();
     let bodies: Vec<_> = callables
@@ -204,7 +245,7 @@ fn call(
         .collect();
     let result = match &js_args[..] {
         _ if !callables.is_empty() => {
-            let mut arities = vec![-1; args.len()];
+            let mut arities = vec![-1; args];
             for ((i, callable), closure) in callables.iter().zip(&closures) {
                 js_args[*i] = closure.as_js_value().clone();
                 // At most `MAX_ARITY`, the most a host function has.
@@ -259,36 +300,46 @@ fn callback(
             }
         }
     }
-    let result = callable.call(&converted);
+    let mut builder = JsBuilder::default();
+    let result = callable.call_to(&converted, &mut builder);
     drop_all(converted);
     match result {
         // A result that cannot be converted throws, which the JavaScript function may catch.
-        Ok(result) => result.map_or(Ok(JsValue::UNDEFINED), |value| {
-            let js = to_js(&value);
-            drop_json(value);
-            js
-        }),
+        Ok(written) => builder.finish(written),
         Err(err) => Err(thrown(frame, name, err)),
     }
 }
 
 /// What a JSONata function given to `$name` throws for `err`: a JavaScript function's exception,
 /// or a level's of the input, as `evaluate` would rethrow it, or else a `JlensError`. The frame
-/// keeps it, so that `$name` letting it through keeps the error.
+/// keeps it among the last ones, so that `$name` letting it through keeps the error.
 fn thrown(frame: usize, name: &str, err: Error) -> JsValue {
-    let kept = err.detail(EXCEPTION).and_then(|i| i.as_u64());
-    let Some((kept, offsets)) = with_frame(frame, |frame| {
-        let kept = kept.and_then(|i| frame.exceptions.get(i as usize).cloned());
-        (kept, frame.offsets.clone())
-    }) else {
+    let Some(offsets) = with_frame(frame, |frame| frame.offsets.clone()) else {
         return js_error(&ended(name), &Offsets::new(""));
     };
     // Built with the registry not borrowed: it calls JavaScript.
-    let thrown = kept
-        .or_else(|| input_exception(frame, &err))
-        .unwrap_or_else(|| js_error(&err, &offsets));
-    with_frame(frame, |frame| frame.failures.push((thrown.clone(), err)));
-    thrown
+    let (exception, own) = match raised(frame, &err) {
+        Some((Raised { exception, own }, _)) => match &own {
+            Some(_) => (locate(exception, own.as_deref(), &err, &offsets), true),
+            None => (exception, false),
+        },
+        None => match input_exception(frame, &err) {
+            Some(exception) => (exception, false),
+            None => (js_error(&err, &offsets), true),
+        },
+    };
+    let failure = Failure {
+        exception: exception.clone(),
+        error: err,
+        own,
+    };
+    let before = with_frame(frame, |frame| {
+        let before = (frame.failures.len() == FAILURES).then(|| frame.failures.remove(0));
+        frame.failures.push(failure);
+        before
+    });
+    drop(before);
+    exception
 }
 
 /// Whether `value` is a thenable, an object or function whose `then` is a function, as a
@@ -303,8 +354,8 @@ fn is_thenable(value: &JsValue) -> Result<bool, JsValue> {
 /// Keeps the exception in the frame and returns an error that refers to it. Its code and message
 /// are those of the exception (its `code`, or its `name`, and its `message`), for the audit
 /// results that report errors instead of throwing them. An exception that a function given to
-/// a JavaScript function threw keeps its error: it is found by `Object.is`, as `===` never finds
-/// a `NaN`.
+/// a JavaScript function threw keeps its error, when it is one of the last: it is found by
+/// `Object.is`, as `===` never finds a `NaN`.
 fn exception(frame: usize, value: JsValue) -> Error {
     // Taken out while they are compared, which calls JavaScript.
     let failures = with_frame(frame, |frame| std::mem::take(&mut frame.failures));
@@ -312,14 +363,13 @@ fn exception(frame: usize, value: JsValue) -> Error {
     let failure = failures
         .iter()
         .rev()
-        .find(|(thrown, _)| js_sys::Object::is(thrown, &value))
-        .map(|(_, err)| err.clone());
+        .find(|failure| js_sys::Object::is(&failure.exception, &value))
+        .map(|failure| (failure.error.clone(), failure.own));
     with_frame(frame, |frame| frame.failures = failures);
-    if let Some(err) = &failure
-        && err.detail(EXCEPTION).is_some()
-    {
-        return err.clone();
-    }
+    let own = match &failure {
+        Some((error, true)) => Some(error.message()),
+        _ => None,
+    };
     let string = |key: &str| {
         value
             .is_object()
@@ -327,7 +377,7 @@ fn exception(frame: usize, value: JsValue) -> Error {
             .flatten()
             .and_then(|v| v.as_string())
     };
-    let error = failure.unwrap_or_else(|| {
+    let error = failure.map(|(error, _)| error).unwrap_or_else(|| {
         let code = string("code")
             .or_else(|| string("name"))
             .unwrap_or_else(|| "Error".into());
@@ -337,12 +387,17 @@ fn exception(frame: usize, value: JsValue) -> Error {
             .unwrap_or_default();
         Error::new(code).with("message", message)
     });
-    let index = with_frame(frame, |frame| {
-        frame.exceptions.push(value);
-        frame.exceptions.len() - 1
+    let kept = with_frame(frame, |frame| {
+        frame.number += 1;
+        let exception = value;
+        (
+            frame.number,
+            frame.raised.replace(Raised { exception, own }),
+        )
     });
-    match index {
-        Some(index) => error.with(EXCEPTION, index),
+    match kept {
+        // The one before is dropped with the registry not borrowed.
+        Some((number, _before)) => error.with(EXCEPTION, number),
         None => error,
     }
 }

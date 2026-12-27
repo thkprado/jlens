@@ -20,15 +20,15 @@
 //! - [`REPLY_UNDEFINED`]: the result is undefined;
 //! - [`REPLY_VALUES`] then one value: the result;
 //! - [`REPLY_ERROR`] then a JSON object: the function failed. With `failure`, a number that
-//!   [`call`] gave, the error is that call's, let through, while the outermost host function
-//!   that call ran in runs: the errors are kept until it returns, so that a host that keeps one
-//!   for later gives the rest too (0.38 #7). A failure is taken only by the evaluation it
-//!   belongs to, whose source its offsets are in: from a host function of another evaluation,
-//!   nested in it, the reply is read as if it had no `failure` (0.39 #26). Otherwise it is an
-//!   error of `code`,
-//!   with `message` and `token` when they are given, and `exception`, a number the host gives
-//!   the exception it keeps, which the evaluation's error envelope carries back as
-//!   `hostException` so that the host can throw it again.
+//!   [`call`] gave, the error is that call's, let through, when it is one of the last eight of
+//!   its evaluation: a host that keeps one for later gives the rest too (0.38 #7). A failure is
+//!   taken only by the evaluation it belongs to, whose source its offsets are in: from a host
+//!   function of another evaluation, nested in it, the reply is read as if it had no `failure`
+//!   (0.39 #26). Otherwise it is an error of `code`, with `message` and `token` when they are
+//!   given. `exception` is a number the host gives the exception it keeps, which the error's
+//!   envelope carries back as `hostException`, that of the evaluation or of the [`call`] it
+//!   comes to first, so that the host can throw it again. An evaluation has one error on its
+//!   way at a time, so the host keeps one exception.
 //!
 //! While the function runs, it can call a function among its arguments with [`call`], given
 //! `frame` and the argument's index, from the same thread only: the core's handle borrows the
@@ -44,10 +44,12 @@
 //! more threads than processors waited for one another.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jlens_core::{Bindings, Error, FromObject, HostCall, HostFunction, drop_json};
+use jlens_core::output::Builder;
+use jlens_core::{Bindings, Error, FromObject, HostCall, HostFunction};
 use scoped_tls_hkt::scoped_thread_local;
 use serde::Deserialize;
 use serde_json::Value;
@@ -74,6 +76,12 @@ const AREA: usize = 4096;
 /// The most bytes of an area, or of the arguments as written, that a thread keeps for its next
 /// call.
 const KEPT: usize = 64 * 1024;
+
+/// How many of the errors that [`call`] gave an evaluation keeps, the last ones. A host function
+/// may catch one and let it through later, after others: the error of what it tried first, say.
+/// All were kept, whatever became of them: 400,000 that a host function caught took 224 MB (0.41
+/// #15). One that is forgotten is the host function's own, as any exception that it throws.
+const FAILURES: usize = 8;
 
 thread_local! {
     /// What this thread's last call of a host function wrote its arguments in, and its area,
@@ -177,14 +185,11 @@ fn make(
         let Some(function) = function else { break };
         let index = u32::try_from(index).map_err(|_| invalid("functions", "too many".into()))?;
         let name = spec.name.clone();
-        let imp = move |args: &[Option<Value>], call: &HostCall<'_>| {
-            run(function, context, index, &name, args, call)
-        };
+        let imp = move |call: &HostCall<'_>| run(function, context, index, &name, call);
         let host = match &spec.signature {
-            Some(signature) => {
-                HostFunction::with_signature(signature, imp).map_err(|e| failure(&e, signature))?
-            }
-            None => HostFunction::new(spec.arity, imp),
+            Some(signature) => HostFunction::from_call_with_signature(signature, imp)
+                .map_err(|e| failure(&e, signature))?,
+            None => HostFunction::from_call(spec.arity, imp),
         };
         bindings = bindings.function(spec.name, host.without_input());
     }
@@ -212,7 +217,7 @@ struct Frame<'a> {
     /// The call's area (see the [module](self) documentation).
     area: &'a RefCell<Vec<u8>>,
     /// The evaluation the call is made in.
-    evaluation: Evaluation<'a>,
+    evaluation: &'a Evaluation<'a>,
     /// The call this one runs in, if any: a function of an outer call may still be called.
     parent: Option<&'a Frame<'a>>,
 }
@@ -221,28 +226,45 @@ scoped_thread_local!(static FRAME: for<'a> &'a Frame<'a>);
 scoped_thread_local!(static EVALUATION: for<'a> &'a Evaluation<'a>);
 
 /// An evaluation with host functions.
-#[derive(Clone, Copy)]
 struct Evaluation<'a> {
     /// The source of its expression, for the offsets of errors.
     source: &'a str,
-    /// Its number, from [`NUMBERS`]: 0 for none.
-    id: u64,
+    /// The last [`FAILURES`] errors of the functions its host functions called with [`call`], by
+    /// number: one that its host function lets through comes back as its number.
+    failures: RefCell<VecDeque<(u64, Error)>>,
+}
+
+impl<'a> Evaluation<'a> {
+    fn new(source: &'a str) -> Self {
+        Evaluation {
+            source,
+            failures: RefCell::default(),
+        }
+    }
+
+    /// Keeps `error`, the last one, by `number`.
+    fn keep(&self, number: u64, error: Error) {
+        let mut failures = self.failures.borrow_mut();
+        if failures.len() == FAILURES {
+            failures.pop_front();
+        }
+        failures.push_back((number, error));
+    }
+
+    /// The error kept by `number`, unless it is forgotten.
+    fn kept(&self, number: u64) -> Option<Error> {
+        let failures = self.failures.borrow();
+        let kept = failures.iter().rev().find(|(n, _)| *n == number);
+        kept.map(|(_, error)| error.clone())
+    }
 }
 
 /// Numbers the frames, and the failures of [`call`], from 1.
 static NUMBERS: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
-    /// The errors of the functions called with [`call`] on this thread, by number, while a
-    /// host function runs: one that its host function lets through comes back as its number.
-    /// Each has the number of the evaluation it belongs to, whose source its offsets are in.
-    static FAILURES: RefCell<Vec<(u64, Error, u64)>> = const { RefCell::new(Vec::new()) };
-}
-
 /// Runs `evaluation` of the expression `source`, which the errors of [`call`] are offsets in.
 pub(crate) fn evaluating<R>(source: &str, evaluation: impl FnOnce() -> R) -> R {
-    let id = NUMBERS.fetch_add(1, Ordering::Relaxed);
-    EVALUATION.set(&Evaluation { source, id }, evaluation)
+    EVALUATION.set(&Evaluation::new(source), evaluation)
 }
 
 /// Calls host function `index` of the bindings made with `context`.
@@ -251,31 +273,41 @@ fn run(
     context: u64,
     index: u32,
     name: &str,
-    args: &[Option<Value>],
     call: &HostCall<'_>,
 ) -> jlens_core::Result<Option<Value>> {
     let (mut written, mut area) = SPARE.take();
     written.clear();
+    // Written as they are read, with no `serde_json::Value` between, which takes 72 bytes for
+    // each number (0.41 #15).
     let mut encoder = Encoder::new(written);
-    let mut array = jlens_core::output::Builder::array(&mut encoder, args.len());
-    for (i, arg) in args.iter().enumerate() {
-        match (call.function(i), arg) {
-            (Some(callable), _) => {
+    let count = call.arguments();
+    let mut array = encoder.array(count);
+    for index in 0..count {
+        match call.function(index) {
+            Some(callable) => {
                 encoder.out.push(FUNCTION);
                 encoder.count(callable.arity());
             }
-            (None, None) => encoder.out.push(UNDEFINED),
-            (None, Some(value)) => encoder.json(value),
+            None => {
+                if call.argument_to(index, &mut encoder)?.is_none() {
+                    encoder.out.push(UNDEFINED);
+                }
+            }
         }
-        jlens_core::output::Builder::push(&mut encoder, &mut array, ());
+        encoder.push(&mut array, ());
     }
-    jlens_core::output::Builder::end_array(&mut encoder, array);
-    let written = encoder.out;
+    encoder.end_array(array);
+    let mut written = encoder.out;
     let arguments = written.len();
-    if area.len() < arguments.max(AREA) {
-        area.resize(arguments.max(AREA), 0);
+    if arguments > area.len().max(AREA) {
+        // The bytes as written are the area: a copy would take as many again.
+        std::mem::swap(&mut written, &mut area);
+    } else {
+        if area.len() < AREA {
+            area.resize(AREA, 0);
+        }
+        area[..arguments].copy_from_slice(&written);
     }
-    area[..arguments].copy_from_slice(&written);
     let area = RefCell::new(area);
     let (address, room) = {
         let mut bytes = area.borrow_mut();
@@ -299,10 +331,6 @@ fn run(
     if written.capacity() <= KEPT && area.capacity() <= KEPT {
         SPARE.set((written, area));
     }
-    if !FRAME.is_set() {
-        // The outermost host call returned: no failure can come back any more.
-        FAILURES.with_borrow_mut(Vec::clear);
-    }
     result
 }
 
@@ -314,7 +342,7 @@ fn framed<R>(id: u64, call: &HostCall<'_>, area: &RefCell<Vec<u8>>, f: impl FnOn
                 id,
                 call,
                 area,
-                evaluation: *evaluation,
+                evaluation,
                 parent,
             };
             FRAME.set(&frame, f)
@@ -328,7 +356,7 @@ fn framed<R>(id: u64, call: &HostCall<'_>, area: &RefCell<Vec<u8>>, f: impl FnOn
     if EVALUATION.is_set() {
         EVALUATION.with(in_evaluation)
     } else {
-        in_evaluation(&Evaluation { source: "", id: 0 })
+        in_evaluation(&Evaluation::new(""))
     }
 }
 
@@ -356,29 +384,21 @@ fn read_reply(reply: Option<&[u8]>, name: &str) -> jlens_core::Result<Option<Val
 
 /// The error a host function failed with.
 fn host_error(envelope: &Value) -> Error {
-    let evaluation = if EVALUATION.is_set() {
-        EVALUATION.with(|evaluation| evaluation.id)
-    } else {
-        0
-    };
-    if let Some(number) = envelope.get("failure").and_then(Value::as_u64)
-        && let Some(error) = FAILURES.with_borrow(|failures| {
-            failures
-                .iter()
-                .find(|(n, _, of)| *n == number && *of == evaluation)
-                .map(|(_, error, _)| error.clone())
-        })
-    {
-        return error;
-    }
     let text = |name: &str| envelope.get(name).and_then(Value::as_str);
-    let mut error = Error::new(text("code").unwrap_or("Exception"));
-    if let Some(message) = text("message") {
-        error = error.with("message", message);
-    }
-    if let Some(token) = text("token") {
-        error = error.with("token", token);
-    }
+    let failure = envelope
+        .get("failure")
+        .and_then(Value::as_u64)
+        .filter(|_| EVALUATION.is_set())
+        .and_then(|number| EVALUATION.with(|evaluation| evaluation.kept(number)));
+    let mut error = failure.unwrap_or_else(|| {
+        let mut error = Error::new(text("code").unwrap_or("Exception"));
+        for detail in ["message", "token"] {
+            if let Some(value) = text(detail) {
+                error = error.with(detail, value);
+            }
+        }
+        error
+    });
     if let Some(exception) = envelope.get("exception").and_then(Value::as_u64) {
         error = error.with("hostException", exception);
     }
@@ -440,15 +460,14 @@ pub fn area(frame: u64, len: usize) -> usize {
 /// the host function returned, or from another thread, fails with `U1005`, in a buffer of its
 /// own, by handle, as there is no area; an argument that is not a function fails with `U2005`.
 pub fn call(frame: u64, index: u32, arguments: u64) -> u64 {
-    let replied = call_in(frame, index, arguments).unwrap_or_else(|error| error);
-    let written = u32::try_from(replied.len()).ok().filter(|_| {
-        with_area(frame, |area| {
-            let fits = grown(area, replied.len());
-            if fits {
-                area[..replied.len()].copy_from_slice(&replied);
-            }
-            fits
-        }) == Some(true)
+    let mut replied = call_in(frame, index, arguments).unwrap_or_else(|error| error);
+    let written = u32::try_from(replied.len()).ok().filter(|&len| {
+        let place = |area: &mut Vec<u8>| match area.get_mut(..len as usize) {
+            Some(start) => start.copy_from_slice(&replied),
+            // The reply's bytes are the area: a copy would take as many again.
+            None => *area = std::mem::take(&mut replied),
+        };
+        with_area(frame, place).is_some()
     });
     match written {
         Some(len) => u64::from(len) << 32,
@@ -493,19 +512,15 @@ fn call_with(frame: u64, index: u32, args: &[Option<Value>]) -> Result<Vec<u8>, 
             .ok_or_else(|| invalid("function", format!("argument {index} is not a function")))?;
         // The function runs in the evaluation of its frame, which the host calls it makes take
         // for their errors' offsets and failures, not one nested since.
-        match EVALUATION.set(&found.evaluation, || callable.call(args)) {
+        let evaluation = found.evaluation;
+        let mut encoder = Encoder::new(vec![REPLY_VALUES]);
+        match EVALUATION.set(evaluation, || callable.call_to(args, &mut encoder)) {
             Ok(None) => Ok(vec![REPLY_UNDEFINED]),
-            Ok(Some(value)) => {
-                let mut encoder = Encoder::new(vec![REPLY_VALUES]);
-                encoder.json(&value);
-                drop_json(value);
-                Ok(encoder.out)
-            }
+            Ok(Some(())) => Ok(encoder.out),
             Err(error) => {
                 let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
-                let envelope = envelope(&error, found.evaluation.source, Some(number));
-                let of = found.evaluation.id;
-                FAILURES.with_borrow_mut(|failures| failures.push((number, error, of)));
+                let envelope = envelope(&error, evaluation.source, Some(number));
+                evaluation.keep(number, error);
                 let mut reply = vec![REPLY_ERROR];
                 reply.extend_from_slice(envelope.as_bytes());
                 Err(reply)

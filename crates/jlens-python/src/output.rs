@@ -30,12 +30,19 @@ impl<'py> PyBuilder<'py> {
         }
     }
 
-    /// The result written: `None` for an undefined one, or the first exception raised.
-    pub fn finish(self, written: Option<Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
+    /// `written`, what was built, or the first exception raised.
+    pub fn finish<T>(self, written: T) -> PyResult<T> {
         match self.error {
             Some(error) => Err(error),
-            None => Ok(written.unwrap_or_else(|| self.py.None().into_bound(self.py))),
+            None => Ok(written),
         }
+    }
+
+    /// The result `written`: `None` for an undefined one, or the first exception raised.
+    pub fn result(self, written: Option<Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
+        let none = || self.py.None().into_bound(self.py);
+        let written = written.unwrap_or_else(none);
+        self.finish(written)
     }
 
     /// `value`, or `None` when building it failed, keeping the failure.

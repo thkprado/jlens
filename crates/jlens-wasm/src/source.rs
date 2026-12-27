@@ -505,8 +505,8 @@ impl Plan {
 
 /// What the levels of one input share, so that a level costs one allocation.
 struct Shared {
-    /// The frame of the evaluation's host functions, which keeps the first exception a level
-    /// throws, for `evaluate` and the functions given to host functions to rethrow.
+    /// The frame of the evaluation's host functions, which keeps what the last level that could
+    /// not be read threw, for `evaluate` and the functions given to host functions to rethrow.
     frame: usize,
     /// The most items of an array read in one call.
     most: u32,
@@ -619,7 +619,12 @@ impl<'a> Source<'a> for JsSource {
     fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
         let parts = read_js(&self.value, INPUT, 0, 0, 0);
         let parts = keep(&self.shared, parts)?;
-        write(array(parts)?, sink, &self.shared, self.plan.as_ref())
+        write(
+            array(&self.shared, parts)?,
+            sink,
+            &self.shared,
+            self.plan.as_ref(),
+        )
     }
 }
 
@@ -728,8 +733,9 @@ impl Nested {
         sink: &mut Sink<'_, '_>,
     ) -> Result<(), String> {
         if length > MAX_ITEMS {
-            return Err(format!(
-                "an array of {length} items is longer than the {MAX_ITEMS} that are read"
+            return Err(refused(
+                &self.shared,
+                format!("an array of {length} items is longer than the {MAX_ITEMS} that are read"),
             ));
         }
         let keys = plan.map_or(JsValue::UNDEFINED, |plan| plan.keys.clone());
@@ -739,7 +745,7 @@ impl Nested {
             let to = (from + PART).min(length);
             let read = |n| read_part_js(&self.nodes, index, from, to, n, &keys);
             if let Some(parts) = self.read_text(index, sink, read)? {
-                write(array(parts)?, sink, &self.shared, plan)?;
+                write(array(&self.shared, parts)?, sink, &self.shared, plan)?;
             }
         }
         Ok(())
@@ -766,7 +772,7 @@ impl<'a> Sources<'a> for Nested {
             // The length of an array read in parts, or null for a level too deep to be read.
             Err(other) => match other.as_f64() {
                 Some(length) => self.read_long(index, length as u32, plan.as_ref(), sink),
-                None => Err(TOO_DEEP.into()),
+                None => Err(refused(&self.shared, TOO_DEEP.into())),
             },
         }
     }
@@ -790,7 +796,7 @@ impl<'a> Sources<'a> for Nested {
             let array = match value.unchecked_ref::<js_sys::Array>().get(0).as_f64() {
                 Some(6.0) => true,
                 Some(7.0) => false,
-                _ => return Err(TOO_DEEP.into()),
+                _ => return Err(refused(&self.shared, TOO_DEEP.into())),
             };
             let plan = self.plan(index).and_then(|plan| plan.field(key));
             let mut members = self.shared.members.borrow_mut();
@@ -831,7 +837,13 @@ impl<'a> Sources<'a> for Nested {
             return Ok(false);
         }
         // The item is read as its array's plan says.
-        write(array(parts)?, sink, &self.shared, self.plan(index).as_ref())?;
+        let plan = self.plan(index);
+        write(
+            array(&self.shared, parts)?,
+            sink,
+            &self.shared,
+            plan.as_ref(),
+        )?;
         Ok(true)
     }
 }
@@ -842,9 +854,17 @@ impl<'a> Sources<'a> for Nested {
 fn keep(shared: &Shared, result: Result<JsValue, JsValue>) -> Result<JsValue, String> {
     result.map_err(|e| {
         let message = crate::convert::message(&e);
-        crate::host::keep_input_exception(shared.frame, e);
+        crate::host::keep_input_exception(shared.frame, Some(e));
         message
     })
+}
+
+/// The `message` of a level that jlens refuses, forgetting what an earlier one threw, which the
+/// evaluation went past.
+#[cold]
+fn refused(shared: &Shared, message: String) -> String {
+    crate::host::keep_input_exception(shared.frame, None);
+    message
 }
 
 /// The failure of a level nested more than 1,000 levels deep (`MAX_NESTING` in the helpers),
@@ -854,8 +874,10 @@ const TOO_DEEP: &str = "an array or object is nested more than 1000 levels deep"
 
 /// The array a helper returned; null, for a level too deep to be read, is its failure, as
 /// anything else would throw through Rust when indexed.
-fn array(parts: JsValue) -> Result<js_sys::Array, String> {
-    parts.dyn_into().map_err(|_| TOO_DEEP.into())
+fn array(shared: &Shared, parts: JsValue) -> Result<js_sys::Array, String> {
+    parts
+        .dyn_into()
+        .map_err(|_| refused(shared, TOO_DEEP.into()))
 }
 
 /// Writes the values the helper returned, `parts`, to `sink`. `plan` is what the expression

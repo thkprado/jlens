@@ -20,8 +20,7 @@ final class Audits {
         JlensException error = null;
         if (reply.get("error") instanceof String envelope) {
             error = JlensException.fromEnvelope(envelope);
-            Throwable thrown = host == null ? error : host.thrown(error);
-            if (thrown != error) error.initCause(thrown);
+            if (host != null) host.explain(error);
         }
         Map<String, Object> explanation = map(reply.get("explanation"));
         List<Explanation.Line> lines = new ArrayList<>();

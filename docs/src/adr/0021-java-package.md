@@ -2399,3 +2399,25 @@ Set aside:
   ([above](#amendment-a-class-loader-collected-and-a-collection-before-the-limit-refuses-041-14)).
 - `CarriersTest` runs each kind of wait in JVMs of its own, with few carriers, a maximum that is low, a
   small heap, and an application that changes the parallelism meanwhile.
+
+## Amendment: what a host function's call keeps, and what a map threw (0.41 #15)
+
+The boundary of a host function changed in every package
+([ADR 0006, amended](0006-host-functions.md#amendment-what-a-calls-arguments-and-errors-keep-041-15)).
+Here:
+
+- **The arguments go from the evaluation's values to the call's area** by the encoder that writes a
+  result, and so does what a `JsonataFunction` returns, where each was a `serde_json::Value` between
+  the two.
+- **The C API keeps the last eight errors of `jlens_call`** for each evaluation, by number, and Java the
+  exceptions that it threw for them. A reply that lets one through gives its code and its message
+  beside its number, as before, so that an older one is read by those, as an exception of the host
+  function's own. Java keeps one exception more, the last that a host function threw, which is the one
+  that the error on its way stands for.
+- **A `JlensException` does not change.** Where a host function lets one through that lacks a place, the
+  evaluation throws another, with the place of the call; the same object is thrown when the other
+  would say no more.
+- **The `U1004` of a map or a list that threw has the exception as its cause**, where its message alone
+  told of it, in the form of `toString`. The core asks for no level after the one that stops the
+  evaluation, so `Reader` keeps what the last one that could not be read threw, or that it threw
+  nothing.

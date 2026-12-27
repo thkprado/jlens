@@ -46,6 +46,11 @@ pub fn drop_json(value: JsonValue) {
     // records of a result, which went through `pending` one at a time (+18% on 200 records of
     // three fields, 0.39 #31).
     let flat = |v: &JsonValue| !matches!(v, JsonValue::Array(_) | JsonValue::Object(_));
+    // So does a scalar, as most arguments and results of a host function are: a call given a
+    // number that returns one spent 150 of its 1,870 instructions on dropping them (0.41 #15).
+    if flat(&value) {
+        return;
+    }
     let mut pending = Vec::new();
     let mut next = Some(value);
     loop {

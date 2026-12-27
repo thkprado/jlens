@@ -129,6 +129,12 @@ a [`HostFunction`](https://docs.rs/jlens-core/latest/jlens_core/struct.HostFunct
 - **Arguments and results are JSON.** `None` stands for *undefined*. A function passed as an
   argument (such as a lambda) arrives as `None`; `HostCall::function` gives a handle to call it
   ([below](#functions-as-arguments)).
+- **Arguments in a form of your own.** A `serde_json::Value` takes 72 bytes for each number, which
+  shows in a list of millions. A function made with `HostFunction::from_call` takes its arguments
+  from the call instead: `HostCall::argument_to` writes each with an
+  [`output::Builder`](https://docs.rs/jlens-core/latest/jlens_core/output/trait.Builder.html), as
+  `evaluate_document_to` writes a result, and `Callable::call_to` the result of a function it
+  calls. The packages for the other languages give theirs so.
 - **Signatures** use the [notation of the built-in functions](../language/programming.md#signatures).
   `HostFunction::with_signature` checks the arguments before each call, with the same errors
   (`T0410`, `T0412`). A parameter with `-` takes the context value when the argument is missing.

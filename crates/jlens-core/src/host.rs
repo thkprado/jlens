@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::json::drop_json;
+use crate::output::Builder;
 use crate::signature::Signature;
-use crate::value::{Inspect, OUTER_WRAPPER, Poll, TooLarge, Value, Visits};
+use crate::value::{Inspect, JsonBuilder, OUTER_WRAPPER, Poll, TooLarge, Value, Visits};
 
 type Implementation =
     dyn Fn(&[Option<JsonValue>], &HostCall<'_>) -> Result<Option<JsonValue>> + Send + Sync;
@@ -21,6 +22,9 @@ type Implementation =
 /// function passed as an argument arrives as `None`; [`HostCall::function`] gives a handle to
 /// call it (ADR 0011). An error returned by the function stops the evaluation; its position and
 /// token are set to the call site when it has none.
+///
+/// A function that wants its arguments in another representation, as the bindings of another
+/// language do, writes them itself, with nothing between ([`HostFunction::from_call`]).
 ///
 /// ```
 /// use jlens_core::{Bindings, Expression, HostFunction};
@@ -41,6 +45,11 @@ type Implementation =
 #[derive(Clone)]
 pub struct HostFunction {
     imp: Arc<Implementation>,
+    /// Whether `imp` is given its arguments as JSON, and not none, to take them from the call
+    /// ([`HostFunction::from_call`]). [`HostFunction::call`] converts them: a closure around the
+    /// function took 65 instructions more for each call, of 1,250 to 1,830, and an `enum` of the
+    /// two kinds, 8 bytes larger, 0.8% more in a recursion that calls none (0.41 #15).
+    given_json: bool,
     signature: Option<Arc<Signature>>,
     arity: usize,
     /// Whether [`HostCall::input`] gives the context of the call.
@@ -64,6 +73,7 @@ impl HostFunction {
     {
         HostFunction {
             imp: Arc::new(imp),
+            given_json: true,
             signature: None,
             arity,
             reads_input: true,
@@ -88,10 +98,81 @@ impl HostFunction {
     {
         let signature = Signature::parse(signature)?;
         Ok(HostFunction {
-            imp: Arc::new(imp),
             arity: signature.params.len(),
             signature: Some(Arc::new(signature)),
-            reads_input: true,
+            ..HostFunction::new(0, imp)
+        })
+    }
+
+    /// A function without a signature, declaring `arity` parameters, that takes its arguments
+    /// from the call: each is written by a [`Builder`] of the application's where the function
+    /// asks for it ([`HostCall::argument_to`]), as
+    /// [`Expression::evaluate_document_to`](crate::Expression::evaluate_document_to) writes a
+    /// result. A `serde_json::Value` takes 72 bytes for each number, which a list of ten million
+    /// paid before the function had it in its own form. An argument that is not asked for costs
+    /// nothing.
+    ///
+    /// ```
+    /// use jlens_core::{Bindings, Expression, HostFunction, output::Builder};
+    /// use serde_json::json;
+    ///
+    /// /// The numbers of a value, whatever holds them.
+    /// struct Numbers(Vec<f64>);
+    ///
+    /// impl Builder for Numbers {
+    ///     type Value = ();
+    ///     type Array = ();
+    ///     type Object = ();
+    ///
+    ///     fn null(&mut self) {}
+    ///     fn bool(&mut self, _: bool) {}
+    ///     fn number(&mut self, value: f64) {
+    ///         self.0.push(value);
+    ///     }
+    ///     fn string(&mut self, _: &str) {}
+    ///     fn array(&mut self, len: usize) {
+    ///         self.0.reserve(len);
+    ///     }
+    ///     fn push(&mut self, _: &mut (), _: ()) {}
+    ///     fn end_array(&mut self, _: ()) {}
+    ///     fn object(&mut self, _: usize) {}
+    ///     fn insert(&mut self, _: &mut (), _: &str, _: ()) {}
+    ///     fn end_object(&mut self, _: ()) {}
+    /// }
+    ///
+    /// // `$median(prices)`, which sorts numbers.
+    /// let median = HostFunction::from_call(1, |call| {
+    ///     let mut numbers = Numbers(Vec::new());
+    ///     call.argument_to(0, &mut numbers)?;
+    ///     numbers.0.sort_by(f64::total_cmp);
+    ///     Ok(numbers.0.get(numbers.0.len() / 2).map(|n| json!(n)))
+    /// });
+    /// let bindings = Bindings::new().function("median", median);
+    /// let expr = Expression::compile("$median(items.price)").unwrap();
+    /// let order = json!({"items": [{"price": 9}, {"price": 2}, {"price": 4}]});
+    /// assert_eq!(expr.evaluate(Some(&order), &bindings).unwrap(), Some(json!(4)));
+    /// ```
+    pub fn from_call<F>(arity: usize, imp: F) -> Self
+    where
+        F: Fn(&HostCall<'_>) -> Result<Option<JsonValue>> + Send + Sync + 'static,
+    {
+        HostFunction {
+            given_json: false,
+            ..HostFunction::new(arity, move |_, call| imp(call))
+        }
+    }
+
+    /// [`HostFunction::from_call`] for a function with a signature, which its arguments are
+    /// checked against, and completed by, as [`HostFunction::with_signature`] says.
+    ///
+    /// Fails with the signature's syntax error (`S0401`, `S0402`) if it is invalid.
+    pub fn from_call_with_signature<F>(signature: &str, imp: F) -> Result<Self>
+    where
+        F: Fn(&HostCall<'_>) -> Result<Option<JsonValue>> + Send + Sync + 'static,
+    {
+        Ok(HostFunction {
+            given_json: false,
+            ..HostFunction::with_signature(signature, move |_, call| imp(call))?
         })
     }
 
@@ -143,45 +224,15 @@ impl HostFunction {
         self.arity
     }
 
-    /// Calls the function with evaluated arguments, converting them to JSON and the result back.
-    /// The arguments together, and the context value, are limited to `limit` bytes of JSON.
-    /// `caller` is the evaluator running the call, holding the same arguments.
+    /// Calls the function for `caller`, the evaluator running the call, which holds its
+    /// arguments. The arguments together, and the context value `input`, are limited to `limit`
+    /// bytes of JSON.
     pub(crate) fn call<'a>(
         &self,
-        args: &[Value<'a>],
         input: &Value<'a>,
         limit: usize,
         caller: &dyn Caller,
     ) -> Result<Value<'a>> {
-        let too_large = |e: TooLarge| {
-            e.error(|| {
-                format!(
-                    "The arguments of a host function would exceed the size limit of {limit} bytes"
-                )
-            })
-        };
-        let mut budget = limit;
-        let mut visits = Visits::new(caller);
-        // The arguments and the result nest up to 1,000 levels, which `serde_json`'s recursive
-        // drop overflows a small stack with (0.39 #40).
-        let drop_all =
-            |json: Vec<Option<JsonValue>>| json.into_iter().flatten().for_each(drop_json);
-        let mut json = Vec::with_capacity(args.len());
-        for arg in args {
-            match arg.to_json_spending(&mut budget, &mut visits, 0) {
-                Ok(arg) => json.push(arg),
-                Err(e) => {
-                    drop_all(json);
-                    return Err(too_large(e));
-                }
-            }
-        }
-        // Converting the arguments reads them: a part of the input that could not be read is
-        // not given to the function.
-        if let Err(e) = caller.read_failure() {
-            drop_all(json);
-            return Err(e);
-        }
         let undefined = Value::Undefined;
         let input = if self.reads_input {
             context(input)
@@ -191,11 +242,17 @@ impl HostFunction {
         let call = HostCall {
             input,
             limit,
+            budget: Cell::new(limit),
+            visits: Cell::new(Visits::PER_STEP),
             too_large: Cell::new(None),
             caller,
         };
-        let result = (self.imp)(&json, &call);
-        drop_all(json);
+        let json = if self.given_json {
+            call.json()
+        } else {
+            Ok(JsonArguments(Vec::new()))
+        };
+        let result = json.and_then(|json| (self.imp)(&json.0, &call));
         let result = result.map(|result| {
             result.map_or(Value::Undefined, |json| {
                 let value = Value::from_json(&json);
@@ -204,11 +261,32 @@ impl HostFunction {
             })
         });
         if let Some(e) = call.too_large.take() {
-            return Err(too_large(e));
+            return Err(arguments_too_large(e, limit));
         }
-        // Reading the context may have failed at a level of its source.
+        // Reading an argument or the context may have failed at a level of its source.
         caller.read_failure()?;
         result
+    }
+}
+
+/// The error of arguments, or of a context value, past `limit`.
+fn arguments_too_large(e: TooLarge, limit: usize) -> Error {
+    e.error(|| {
+        format!("The arguments of a host function would exceed the size limit of {limit} bytes")
+    })
+}
+
+/// The arguments of a call as JSON. They nest up to 1,000 levels, which `serde_json`'s recursive
+/// drop overflows a small stack with (0.39 #40).
+struct JsonArguments(Vec<Option<JsonValue>>);
+
+impl Drop for JsonArguments {
+    fn drop(&mut self) {
+        while let Some(argument) = self.0.pop() {
+            if let Some(json) = argument {
+                drop_json(json);
+            }
+        }
     }
 }
 
@@ -241,16 +319,28 @@ pub(crate) fn context<'v, 'a>(input: &'v Value<'a>) -> &'v Value<'a> {
 pub(crate) trait Caller: Poll {
     /// Fails once a level of the input could not be read from its source.
     fn read_failure(&self) -> Result<()>;
+    /// Gives the arguments to `read`, then fails as [`Caller::read_failure`] does.
+    fn arguments(&self, read: &mut dyn FnMut(&[Value<'_>])) -> Result<()>;
     /// The arity of argument `index`, when it is a function.
     fn arity(&self, index: usize) -> Option<usize>;
-    /// Applies argument `index`, a function, to `args`.
-    fn apply(&self, index: usize, args: &[Option<JsonValue>]) -> Result<Option<JsonValue>>;
+    /// Applies argument `index`, a function, to `args`, and gives its result to `finish`, with
+    /// the limit on its size and the evaluation's poll.
+    fn apply(
+        &self,
+        index: usize,
+        args: &[Option<JsonValue>],
+        finish: &mut dyn FnMut(&Value<'_>, usize, &dyn Poll) -> Result<()>,
+    ) -> Result<()>;
 }
 
 /// The context of a call to a [`HostFunction`].
 pub struct HostCall<'a> {
     input: &'a dyn Inspect,
     limit: usize,
+    /// What the arguments written so far leave of `limit`, which they share.
+    budget: Cell<usize>,
+    /// The visits left before the next poll, which they share too.
+    visits: Cell<u32>,
     /// Set when the context value was too large to convert; the call then fails with `U1001`.
     too_large: Cell<Option<TooLarge>>,
     caller: &'a dyn Caller,
@@ -291,6 +381,86 @@ impl HostCall<'_> {
             return None;
         }
         Some(json)
+    }
+
+    /// The number of arguments, as the function receives them: those the call gave, and one at
+    /// least for each parameter of the signature.
+    pub fn arguments(&self) -> usize {
+        let mut count = 0;
+        // Counting them reads none.
+        let _ = self.caller.arguments(&mut |args| count = args.len());
+        count
+    }
+
+    /// Writes argument `index` with `builder` (ADR 0017): `None` when it is undefined, a
+    /// function, which [`HostCall::function`] gives, or past the last one. For a function made
+    /// with [`HostFunction::from_call`]; one that is given its arguments as JSON has them
+    /// already.
+    ///
+    /// The arguments written count together against the size limit of a result
+    /// (`Options::max_result_size`), one written twice twice: past it, and for one nested more
+    /// than 1,000 levels deep, writing stops and fails with `U1001`. It fails too where the
+    /// evaluation would stop: at its timeout, its cancellation or its step limit. An argument
+    /// that holds a level of the input that could not be read fails with that level's error,
+    /// which also ends the evaluation when the function returns, whatever it returns.
+    ///
+    /// [`Builder::input`] is asked as for a result: a builder that gives the application's own
+    /// objects there lets the function change them.
+    pub fn argument_to<B: Builder>(
+        &self,
+        index: usize,
+        builder: &mut B,
+    ) -> Result<Option<B::Value>> {
+        let mut written = None;
+        // On the host function's stack, which may have little left: see `Callable::call`.
+        crate::stack::grow(|| {
+            self.write(|args, budget, visits| {
+                if let Some(value) = args.get(index) {
+                    written = value.write_spending(builder, budget, visits, 0)?;
+                }
+                Ok(())
+            })
+        })?;
+        Ok(written)
+    }
+
+    /// Every argument as JSON, before the function runs: a part of the input that could not be
+    /// read is not given to it.
+    #[inline]
+    fn json(&self) -> Result<JsonArguments> {
+        let mut json = JsonArguments(Vec::new());
+        self.write(|args, budget, visits| {
+            json.0 = Vec::with_capacity(args.len());
+            for value in args {
+                json.0.push(value.to_json_spending(budget, visits, 0)?);
+            }
+            Ok(())
+        })?;
+        Ok(json)
+    }
+
+    /// Has `write` write arguments within what those written before left of their limit, and of
+    /// the visits before the next poll.
+    #[inline]
+    fn write(
+        &self,
+        mut write: impl FnMut(
+            &[Value<'_>],
+            &mut usize,
+            &mut Visits<'_>,
+        ) -> std::result::Result<(), TooLarge>,
+    ) -> Result<()> {
+        let mut written = Ok(());
+        // Writing an argument reads it.
+        let read = self.caller.arguments(&mut |args| {
+            let mut budget = self.budget.get();
+            let mut visits = Visits::going_on(self.caller, self.visits.get());
+            written = write(args, &mut budget, &mut visits);
+            self.budget.set(budget);
+            self.visits.set(visits.left());
+        });
+        written.map_err(|e| arguments_too_large(e, self.limit))?;
+        read
     }
 
     /// A handle to call argument `index` when it is a function, such as the lambda in
@@ -354,12 +524,58 @@ impl Callable<'_> {
     /// call. Its errors come back with their codes; returning one ends the evaluation, as any
     /// error from the expression does.
     pub fn call(&self, args: &[Option<JsonValue>]) -> Result<Option<JsonValue>> {
+        let mut json = None;
+        if let Err(e) = self.apply(args, &mut JsonBuilder, &mut json) {
+            // What was read before a failure, as deep as a result can be (0.40 #32).
+            if let Some(json) = json {
+                drop_json(json);
+            }
+            return Err(e);
+        }
+        Ok(json)
+    }
+
+    /// [`Callable::call`] with its result written by `builder` (ADR 0017), as
+    /// [`HostCall::argument_to`] writes an argument, with nothing between.
+    pub fn call_to<B: Builder>(
+        &self,
+        args: &[Option<JsonValue>],
+        builder: &mut B,
+    ) -> Result<Option<B::Value>> {
+        let mut value = None;
+        self.apply(args, builder, &mut value)?;
+        Ok(value)
+    }
+
+    /// Writes the result of the call to `written` with `builder`. One that could not be read
+    /// whole is there too when this fails, and the caller's to drop.
+    fn apply<B: Builder>(
+        &self,
+        args: &[Option<JsonValue>],
+        builder: &mut B,
+        written: &mut Option<B::Value>,
+    ) -> Result<()> {
         // The host function calls back on its own stack, with whatever it left of it, where the
         // evaluator keeps 128 KiB: the walks over values look at the stack every 16 levels
         // (`value::nest`) and count on that room for the levels between. Converting a deep
         // context, argument or result with 48 KiB left overflowed the stack in a debug build
         // under Linux, about 3 KiB a level (0.40 #41).
-        crate::stack::grow(|| self.caller.apply(self.index, args))
+        crate::stack::grow(|| {
+            self.caller
+                .apply(self.index, args, &mut |value, limit, poll| {
+                    let (mut budget, mut visits) = (limit, Visits::new(poll));
+                    *written = value
+                        .write_spending(builder, &mut budget, &mut visits, 0)
+                        .map_err(|e| {
+                            e.error(|| {
+                                format!(
+                                    "The result of a function called by a host function would exceed the size limit of {limit} bytes"
+                                )
+                            })
+                        })?;
+                    Ok(())
+                })
+        })
     }
 }
 

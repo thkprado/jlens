@@ -6,9 +6,10 @@
 export type Bindings = Record<string, unknown>;
 
 /**
- * A JavaScript function called from an expression. Arguments and the result are converted
- * through JSON: `undefined` stands for undefined, and a function argument arrives as a
- * `Callable`. `this` is `undefined`; use a signature with `-` to receive the context value.
+ * A JavaScript function called from an expression. Arguments are new values, those that JSON has,
+ * and the result is converted through JSON: `undefined` stands for undefined, and a function
+ * argument arrives as a `Callable`. `this` is `undefined`; use a signature with `-` to receive
+ * the context value.
  * Without a signature, `length` tells higher-order functions how many arguments to pass (at most
  * 65,535; a `length` that is not a number of 0 or more counts as 0). An
  * exception it throws is rethrown by the evaluation, with the `position` and `token` of the call
@@ -19,8 +20,8 @@ export type HostFunction = (...args: any[]) => unknown;
 /**
  * A JSONata function passed to a `HostFunction`, such as the lambda in `$retry(function() {...},
  * 3)`. Calling it applies the function, synchronously, with the context value `null`: arguments
- * and the result are converted through JSON, and a JavaScript function among the arguments
- * becomes `undefined`. Its errors are thrown as a `JlensError` with their codes, or as the
+ * are converted through JSON, a JavaScript function among them to `undefined`, and the result has
+ * the values of JSON. Its errors are thrown as a `JlensError` with their codes, or as the
  * exception a host function threw. `length` is 0 and `arity` is the number of parameters, as in
  * jsonata-js. Valid until the host function returns: calling it later throws `U1005`.
  */

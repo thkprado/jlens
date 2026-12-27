@@ -119,6 +119,12 @@ class SourceTest {
         JlensException error = assertThrows(JlensException.class,
                 () -> evaluate("a", Map.of("a", new StringBuilder("x"))));
         assertTrue(error.getMessage().contains("java.lang.StringBuilder"), error.getMessage());
+        assertNull(error.getCause(), "the application threw nothing");
+        JlensException key = assertThrows(JlensException.class,
+                () -> evaluate("$string($)", Map.of(1, "one")));
+        assertTrue(key.getMessage().endsWith(": a key of type java.lang.Integer is not a string"),
+                key.getMessage());
+        assertNull(key.getCause());
         // Only what the evaluation reads is checked.
         assertEquals(1L, evaluate("a", Map.of("a", 1, "b", new Object())));
     }
@@ -164,6 +170,8 @@ class SourceTest {
                             () -> evaluate(at + ".(on ? bad : 'none')", input), on);
                     assertEquals("U1004", error.code(), on);
                     assertTrue(error.getMessage().contains(thrown.toString()), error.getMessage());
+                    // The exception itself, which the message only told (0.41 #15).
+                    assertSame(thrown, error.getCause(), on);
                 }
             }
             // The input itself.
@@ -180,7 +188,126 @@ class SourceTest {
                     assertThrows(JlensException.class, () -> evaluate("$ + 1", number), thrown.toString());
             assertEquals("U1004", error.code());
             assertTrue(error.getMessage().contains(thrown.toString()), error.getMessage());
+            assertSame(thrown, error.getCause());
         }
+    }
+
+    @Test
+    void aHostFunctionIsToldWhatAMapThrew() {
+        // The error that a function it calls fails with has the exception as its cause, and so
+        // has the evaluation's, whatever the host function makes of it; that of a function of an
+        // outer evaluation, called from a nested one, is found in its own input (0.41 #15).
+        IOException disk = new IOException("disk");
+        IOException other = new IOException("other");
+        List<Throwable> causes = new ArrayList<>();
+        try (Expression nested = Expression.compile("$inner()");
+                Bindings bindings = Bindings.builder()
+                        .function("try", 1, args -> {
+                            try {
+                                return ((JsonataFunction) args.get(0)).call();
+                            } catch (JlensException e) {
+                                causes.add(e.getCause());
+                                return null;
+                            }
+                        })
+                        .function("nest", 1, args -> {
+                            JsonataFunction f = (JsonataFunction) args.get(0);
+                            try (Bindings inner = Bindings.builder()
+                                    .function("inner", 0, a -> f.call())
+                                    .build()) {
+                                return nested.evaluate(throwing(other), inner);
+                            }
+                        })
+                        .build()) {
+            for (String source : List.of("$try(function() { bad })",
+                    "$try(function() { $nest(function() { bad }) })", "$nest(function() { bad })")) {
+                JlensException error = assertThrows(JlensException.class,
+                        () -> evaluate(source, throwing(disk), bindings), source);
+                assertEquals("U1004", error.code(), source);
+                assertSame(disk, error.getCause(), source);
+            }
+        }
+        assertEquals(List.of(disk, disk), causes);
+    }
+
+    @Test
+    void theCauseIsWhatTheLevelThatStoppedTheEvaluationThrew() {
+        // `$distinct` reads the level below `v` in case it tells the items apart, and goes past
+        // the one that throws, which is not the cause of the error of another (0.41 #15). Each
+        // item has `t` first, which comparing it reads first: the order of a `Map.of` is the JVM's.
+        IOException past = new IOException("past");
+        IOException last = new IOException("last");
+        List<Object> items = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            items.add(item(1, Map.of("n", i)));
+        }
+        items.add(3, item(2, unreadable(past)));
+        String distinct = "$count($distinct(items))";
+        assertEquals(41L, evaluate(distinct, Map.of("items", items)));
+        List<Object> deep = List.of();
+        for (int i = 0; i < 1_010; i++) {
+            deep = List.of(deep);
+        }
+        try (Bindings bindings = Bindings.builder()
+                .function("call", 1, args -> ((JsonataFunction) args.get(0)).call())
+                .build()) {
+            for (String read : List.of("$count($keys(c))", "$call(function() { $count($keys(c)) })")) {
+                String source = distinct + " + " + read;
+                JlensException error = assertThrows(JlensException.class,
+                        () -> evaluate(source, Map.of("items", items, "c", unreadable(last)), bindings), source);
+                assertEquals("U1004", error.code(), source);
+                assertSame(last, error.getCause(), source);
+                // jlens refuses this one, which throws nothing.
+                Object nested = deep;
+                String string = source.replace("$keys(c)", "$string(c)");
+                JlensException refused = assertThrows(JlensException.class,
+                        () -> evaluate(string, Map.of("items", items, "c", nested), bindings), string);
+                assertEquals("U1004", refused.code(), string);
+                assertNull(refused.getCause(), string);
+            }
+        }
+    }
+
+    private static Map<String, Object> item(int t, Object v) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("t", t);
+        item.put("v", v);
+        return item;
+    }
+
+    /** A map of one field, whose entries throw {@code e}. */
+    private static Map<String, Object> unreadable(Throwable e) {
+        return new AbstractMap<>() {
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                throw sneaky(e);
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+    }
+
+    /** A map whose every field but one throws {@code e}. */
+    private static Map<String, Object> throwing(Throwable e) {
+        return new AbstractMap<>() {
+            @Override
+            public Object get(Object key) {
+                throw sneaky(e);
+            }
+
+            @Override
+            public boolean containsKey(Object key) {
+                return true;
+            }
+
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                throw sneaky(e);
+            }
+        };
     }
 
     /** A list whose size cannot be told. */
@@ -203,6 +330,9 @@ class SourceTest {
         assertEquals("U1004", code("$count(l)", Map.of("l", new Sizeless())));
         assertEquals("U1004", code("l[0]", Map.of("l", new Sizeless())));
         assertEquals("U1004", code("$count($)", new Sizeless()));
+        JlensException error = assertThrows(JlensException.class,
+                () -> evaluate("$count(l)", Map.of("l", new Sizeless())));
+        assertEquals("no size", error.getCause().getMessage());
     }
 
     @Test

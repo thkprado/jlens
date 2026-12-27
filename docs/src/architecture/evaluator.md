@@ -189,8 +189,9 @@ out is limited too:
   appears. The conversion stops once the size passes `Options::max_result_size`, and the
   evaluation fails with `U1001`. Escaped characters count as one byte, so the size is slightly
   below the length of the text that `format_json` prints.
-- **The arguments of a host function** are measured together in the same way, and so is its
-  context value (`HostCall::input`).
+- **The arguments of a host function** are measured together in the same way, each as it is
+  written for the function (`HostCall::argument_to`), and so is its context value
+  (`HostCall::input`).
 - **`$string`** and `&` write JSON text, which is a string: the text is checked against
   `Options::max_string_length` as it is written. **`$clone`** (and the transform operator, which
   clones its input) gives the values jsonata-js gets by writing that text and parsing it, but

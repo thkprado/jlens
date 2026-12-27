@@ -382,8 +382,8 @@ fn expression() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Host functions: one that returns its arguments, one with a signature, one that fails, one
-/// that calls its first argument with the others.
+/// Host functions: one that returns its arguments, which a builder writes the same, one with a
+/// signature, one that fails, one that calls its first argument with the others.
 fn bindings() -> Bindings {
     functions().var("x", variable_x())
 }
@@ -398,6 +398,13 @@ fn functions() -> Bindings {
         .function(
             "echo",
             HostFunction::new(2, |args, call| {
+                assert_eq!(call.arguments(), args.len());
+                for (index, arg) in args.iter().enumerate() {
+                    // Written again, the arguments may be past a limit.
+                    if let Ok(written) = call.argument_to(index, &mut Rebuilt) {
+                        assert_eq!(&written, arg);
+                    }
+                }
                 Ok(Some(json!({"args": args, "input": call.input()})))
             }),
         )
@@ -413,7 +420,7 @@ fn functions() -> Bindings {
         .function(
             "apply",
             HostFunction::new(2, |args, call| match call.function(0) {
-                Some(f) => f.call(args.get(1..).unwrap_or_default()),
+                Some(f) => f.call_to(args.get(1..).unwrap_or_default(), &mut Rebuilt),
                 None => Ok(None),
             }),
         )
@@ -4471,6 +4478,46 @@ fn a_host_function_gets_no_context_from_a_failed_level() {
     assert_eq!(*seen.lock().unwrap(), vec![None]);
 }
 
+/// Builds how deep a value nests, which drops without recursion.
+struct Levels;
+
+impl Builder for Levels {
+    type Value = usize;
+    type Array = usize;
+    type Object = usize;
+
+    fn null(&mut self) -> usize {
+        0
+    }
+    fn bool(&mut self, _: bool) -> usize {
+        0
+    }
+    fn number(&mut self, _: f64) -> usize {
+        0
+    }
+    fn string(&mut self, _: &str) -> usize {
+        0
+    }
+    fn array(&mut self, _: usize) -> usize {
+        1
+    }
+    fn push(&mut self, array: &mut usize, item: usize) {
+        *array = (*array).max(item + 1);
+    }
+    fn end_array(&mut self, array: usize) -> usize {
+        array
+    }
+    fn object(&mut self, _: usize) -> usize {
+        1
+    }
+    fn insert(&mut self, object: &mut usize, _: &str, value: usize) {
+        *object = (*object).max(value + 1);
+    }
+    fn end_object(&mut self, object: usize) -> usize {
+        object
+    }
+}
+
 /// Runs `f` with about `left` bytes of the stack left, on a segment of 1 MiB when the thread's
 /// stack has less.
 fn with_stack_left<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
@@ -4545,11 +4592,35 @@ fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
                     passed.into_iter().flatten().for_each(jlens_core::drop_json);
                     result
                 }),
+            )
+            // The two that write as they go: an argument, and the result of a call back.
+            .function(
+                "argument",
+                HostFunction::from_call(2, move |call| {
+                    let left = kib(&call.argument_to(1, &mut Rebuilt)?);
+                    let levels = with_stack_left(left, &mut || call.argument_to(0, &mut Levels))?;
+                    Ok(levels.map(|levels| json!(levels)))
+                }),
+            )
+            .function(
+                "result",
+                HostFunction::new(2, move |args, call| {
+                    let f = call.function(0).expect("a function");
+                    let written = &mut || f.call_to(&[], &mut Levels);
+                    let levels = with_stack_left(kib(&args[1]), written)?;
+                    Ok(levels.map(|levels| json!(levels)))
+                }),
             );
         let input = DeepThenBroken(Rc::new(Broken));
         for (source, options, code) in [
             // The input `[deep, the broken array]`, as a context and as a lambda's result.
             ("$input(48)".to_owned(), Options::new(), "U1004"),
+            ("$argument($, 24)".to_owned(), Options::new(), "U1004"),
+            (
+                "($b := $; $result(function() { $b }, 24))".to_owned(),
+                Options::new(),
+                "U1004",
+            ),
             (
                 "($b := $; $call(function() { $b }, 48))".to_owned(),
                 Options::new(),
@@ -4581,6 +4652,14 @@ fn deep_values_on_the_ways_out_of_an_error_on_a_small_stack() {
         let expr = Expression::compile("$pass(function($v) { $count($v) }, 24)").unwrap();
         let result = expr.evaluate_source(&input, &bindings, &Options::new());
         assert_eq!(result.unwrap(), Some(json!(1)));
+        for source in [
+            "$argument($wrap(1, 985), 24)",
+            "$result(function() { $wrap(1, 985) }, 24)",
+        ] {
+            let expr = Expression::compile(&format!("({wrap}; {source})")).unwrap();
+            let result = expr.evaluate(None, &bindings);
+            assert_eq!(result.unwrap(), Some(json!(985)), "{source}");
+        }
     };
     on_small_stacks(run);
 }

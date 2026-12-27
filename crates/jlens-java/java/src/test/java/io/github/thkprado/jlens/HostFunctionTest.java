@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -643,6 +644,121 @@ class HostFunctionTest {
                 () -> evaluate("$apply(function() { 1 + 'a' })", through));
         assertEquals("T2002", typed.code());
         assertEquals(OptionalInt.of(23), typed.position());
+    }
+
+    /** {@code $try($f)}: $f(), its exceptions caught and added to {@code caught}. */
+    private static HostFunction trying(Consumer<Throwable> caught) {
+        return args -> {
+            try {
+                return ((JsonataFunction) args.get(0)).call();
+            } catch (JlensException | RateException e) {
+                caught.accept(e);
+                return null;
+            }
+        };
+    }
+
+    @Test
+    void theExceptionsThatHostFunctionsCatchAreNotKept() {
+        // Each was kept until the evaluation ended, in Java and in the C API: 400,000 took 400 MB
+        // of the heap and 220 of native memory (0.41 #15).
+        List<WeakReference<Throwable>> caught = new ArrayList<>();
+        int[] kept = {0};
+        try (Bindings bindings = Bindings.builder()
+                .function("try", 1, trying(e -> caught.add(new WeakReference<>(e))))
+                .function("rate", 0, args -> { throw new RateException("down"); })
+                .function("kept", 0, args -> {
+                    long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                    do {
+                        System.gc();
+                        kept[0] = (int) caught.stream().filter(e -> e.get() != null).count();
+                    } while (kept[0] > 16 && System.nanoTime() < deadline);
+                    return null;
+                })
+                .build()) {
+            evaluate("([1..200].$try(function() { $ % 2 = 0 ? $rate() : 'a' * 1 }); $kept())", bindings);
+        }
+        assertEquals(200, caught.size());
+        assertTrue(kept[0] <= 16, kept[0] + " of 200");
+    }
+
+    @Test
+    void anErrorLetThroughIsTheSameOneWithItsPlace() {
+        // The evaluation threw another, without what the host function had added to it (0.41 #15).
+        IllegalStateException suppressed = new IllegalStateException("closing failed");
+        List<Throwable> thrown = new ArrayList<>();
+        try (Bindings bindings = Bindings.builder()
+                .function("call", 2, args -> {
+                    try {
+                        return ((JsonataFunction) args.get(0)).call(args.get(1));
+                    } catch (JlensException e) {
+                        e.addSuppressed(suppressed);
+                        thrown.add(e);
+                        throw e;
+                    }
+                })
+                .build()) {
+            JlensException placed = assertThrows(JlensException.class,
+                    () -> evaluate("$call(function($x) { $x + 'a' }, 1)", bindings));
+            assertSame(thrown.getLast(), placed);
+            assertEquals(List.of(suppressed), List.of(placed.getSuppressed()));
+            assertEquals(OptionalInt.of(25), placed.position());
+            // Through two host functions.
+            JlensException twice = assertThrows(JlensException.class,
+                    () -> evaluate("$call(function($x) { $call($error, 'no') }, 1)", bindings));
+            assertEquals("D3137", twice.code());
+            assertEquals("no", twice.getMessage());
+            assertEquals(Optional.of("call"), twice.token());
+            assertEquals(OptionalInt.of(26), twice.position());
+            // The error of a call without a place gets that of the host function's call, in a new
+            // exception, as one never changes; so does an audit's.
+            String source = "$call($uppercase, 1)";
+            try (Expression expression = Expression.compile(source)) {
+                for (JlensException error : List.of(
+                        assertThrows(JlensException.class,
+                                () -> expression.evaluateFromJson((String) null, bindings)),
+                        expression.evaluateWithAudit(null, bindings).error())) {
+                    assertEquals("T0410", error.code());
+                    assertEquals("Argument 1 of function \"call\" does not match function signature",
+                            error.getMessage());
+                    assertEquals(OptionalInt.of(6), error.position());
+                    assertEquals(OptionalInt.of(0), error.start());
+                    assertEquals(OptionalInt.of(source.length()), error.end());
+                    assertEquals(Optional.of("call"), error.token());
+                    assertNull(error.getCause());
+                }
+            }
+            assertEquals(OptionalInt.empty(), ((JlensException) thrown.getLast()).position());
+        }
+    }
+
+    @Test
+    void anErrorOlderThanTheLastIsAnExceptionOfTheHostFunctions() {
+        // The last eight errors of the functions called are the evaluation's own when they are
+        // let through, as its audit shows, which gives any other as a cause (0.41 #15).
+        for (int others : new int[] {0, 7, 8, 100}) {
+            for (String failing : List.of("'a' * 1", "$rate()")) {
+                List<Throwable> caught = new ArrayList<>();
+                String source = "($try(function() { " + failing + " }); [1.." + others
+                        + "].$try(function() { $error('other') }); $rethrow())";
+                try (Expression expression = Expression.compile(source);
+                        Bindings bindings = Bindings.builder()
+                                .function("try", 1, trying(caught::add))
+                                .function("rethrow", 0, args -> { throw Host.sneaky(caught.getFirst()); })
+                                .function("rate", 0, args -> { throw new RateException("down"); })
+                                .build()) {
+                    Throwable thrown = assertThrows(RuntimeException.class,
+                            () -> expression.evaluateFromJson((String) null, bindings));
+                    assertSame(caught.getFirst(), thrown, source);
+                    caught.clear();
+                    JlensException audited = expression.evaluateWithAudit(null, bindings).error();
+                    boolean own = failing.startsWith("'a'") && others < 8;
+                    assertSame(own ? null : caught.getFirst(), audited.getCause(), source);
+                    int at = others < 8 ? source.indexOf(failing) : source.indexOf("$rethrow");
+                    assertEquals(OptionalInt.of(at), audited.start(), source);
+                }
+            }
+        }
     }
 
     @Test

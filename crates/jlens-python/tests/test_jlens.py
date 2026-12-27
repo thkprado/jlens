@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -1502,6 +1503,318 @@ def test_host_functions_call_the_functions_they_receive():
     assert expr.evaluate_json('{"a": 4}', bindings) == "8"
     assert expr.evaluate_document(Document({"a": 5}), bindings) == 10
     assert ev("$apply($add, 2, 3)") == 5
+
+
+def test_errors_that_host_functions_catch_are_not_kept():
+    # Each was kept until the evaluation ended, with what its traceback holds, and compared with
+    # each that came after: 20,000 took 7 s (0.41 #15).
+    class Local:
+        """What a frame of a traceback holds."""
+
+    locals_ = []
+
+    def local():
+        value = Local()
+        locals_.append(weakref.ref(value))
+        return value
+
+    def rate():
+        kept = local()  # noqa: F841
+        raise RateError("down")
+
+    def safe(f):
+        kept = local()  # noqa: F841
+        try:
+            return f()
+        except (JlensError, RateError):
+            return None
+
+    def alive():
+        gc.collect()
+        return sum(ref() is not None for ref in locals_)
+
+    source = "([1..200].$safe(function() { $ % 2 = 0 ? $rate() : 'a' * 1 }); $alive())"
+    left = Expression(source).evaluate(None, {"rate": rate, "safe": safe, "alive": alive})
+    assert len(locals_) == 300
+    # Two for each of the last eight errors, and for the last exception.
+    assert left <= 18
+
+
+def test_an_error_let_through_has_the_place_of_the_call():
+    # The error of a function called with arguments that its signature refuses has no place, and
+    # names no function: it had none in what `evaluate` raised (0.41 #15).
+    source = "$f($uppercase, 1)"
+    expected = {
+        "code": "T0410",
+        "message": 'Argument 1 of function "f" does not match function signature',
+        "position": 3,
+        "start": 0,
+        "end": 17,
+        "token": "f",
+        "value": 1,
+    }
+
+    def fields(error):
+        names = ("code", "position", "start", "end", "token", "value")
+        return {"message": str(error), **{name: getattr(error, name) for name in names}}
+
+    raised = []
+
+    def f(g, *args):
+        try:
+            return g(*args)
+        except JlensError as error:
+            raised.append((error, fields(error)))
+            raise
+
+    expression = Expression(source)
+    assert expression.evaluate_with_audit(None, {"f": f})["error"] == expected
+    for evaluate in (
+        lambda: expression.evaluate(None, {"f": f}),
+        lambda: expression.evaluate({"a": 1}, {"f": f}),
+        lambda: expression.evaluate_json(None, {"f": f}),
+        lambda: expression.evaluate_document(Document({}), {"f": f}),
+    ):
+        error = raises("T0410", evaluate)
+        assert fields(error) == expected
+        # The one that the host function let through, without a place until then.
+        assert error is raised[-1][0]
+        assert raised[-1][1] == {
+            **expected,
+            "message": "Argument 1 of function undefined does not match function signature",
+            "position": None,
+            "start": None,
+            "end": None,
+            "token": None,
+        }
+    # Through two host functions, it is that of the first, which the second one is told.
+    nested = Expression("$f(function() { $f($uppercase, 1) })")
+    error = raises("T0410", nested.evaluate, None, {"f": f})
+    assert (error.position, error.start, error.end) == (18, 16, 18)
+    assert raised[-1] == (error, fields(error))
+    # An error with a place keeps it.
+    error = raises("D3137", Expression("$f(function() { $error('no') })").evaluate, None, {"f": f})
+    assert raised[-1] == (error, fields(error))
+    assert (str(error), error.token, error.position) == ("no", "error", 22)
+
+    # What the host function wrote in it stays.
+    def rewrite(g, *args):
+        try:
+            return g(*args)
+        except JlensError as error:
+            error.args = ("rewritten",)
+            error.token = "mine"
+            raise
+
+    error = raises("T0410", expression.evaluate, None, {"f": rewrite})
+    assert (str(error), error.token, error.position) == ("rewritten", "mine", 3)
+
+    # The error of another expression has the place of the call when it has none in its own.
+    def inner(source, value):
+        return lambda *args: Expression(source).evaluate(value)
+
+    error = raises("U1004", Expression("1 + $f()").evaluate, None, {"f": inner("$", {1})})
+    assert (error.position, error.start, error.end, error.token) == (7, 4, 8, "f")
+    source = "[1, $error('no')]"
+    error = raises("D3137", Expression("1 + $f()").evaluate, None, {"f": inner(source, 1)})
+    assert fields(error) == fields(raises("D3137", Expression(source).evaluate, 1))
+
+
+@pytest.mark.parametrize("others", [0, 7, 8, 100])
+def test_an_error_raised_later_is_the_same_one(others):
+    caught = []
+
+    def attempt(f):
+        try:
+            return f()
+        except (JlensError, RateError) as error:
+            caught.append(error)
+            return None
+
+    def rate():
+        raise RateError("down")
+
+    def again():
+        raise caught[0]
+
+    bindings = {"attempt": attempt, "rate": rate, "again": again}
+    for failing, message, place in (
+        ("'a' * 1", None, ("*", 7)),
+        ("$rate()", "down", ("rate", 6)),
+    ):
+        source = (
+            f"($attempt(function() {{ {failing} }}); "
+            f"[1..{others}].$attempt(function() {{ $error('other') }}); $again())"
+        )
+        expression = Expression(source)
+        caught.clear()
+        with pytest.raises((JlensError, RateError)) as info:
+            expression.evaluate(None, bindings)
+        assert info.value is caught[0]
+        assert message is None or str(info.value) == message
+        # The last eight errors keep the place they were raised at. One before them is an
+        # exception of the host function's that raises it, as any other.
+        start = source.index(failing)
+        found = (info.value.token, info.value.position)
+        if others < 8 or failing == "'a' * 1":
+            assert found[0] == place[0]
+            assert start < found[1] <= start + len(failing)
+        else:
+            assert found == ("again", source.index("$again") + len("$again("))
+        caught.clear()
+        audited = expression.evaluate_with_audit(None, bindings)["error"]
+        assert audited["start"] == (start if others < 8 else source.index("$again"))
+
+
+def test_an_argument_of_a_host_function_takes_little_beside_itself():
+    # It was made a `serde_json` value first, 72 bytes for each number (0.41 #15). In a process
+    # of its own, as the peak is the process's.
+    code = (
+        "import jlens\n"
+        "numbers = '$n := [1..3000000]'\n"
+        "peaks = []\n"
+        "for use in ('$count($n)', '$f($n)', '$g(function() { $n })'):\n"
+        "    e = jlens.Expression(f'({numbers}; {use})')\n"
+        "    assert e.evaluate(None, {'f': len, 'g': lambda f: len(f())}) == 3000000\n"
+        "    peaks.append(jlens.native_memory().peak >> 20)\n"
+        "print(*peaks)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    alone, argument, result = map(int, out.stdout.split())
+    # 23 MiB, a pointer for each, and an arena of 64 MiB where the system overcommits; they took
+    # 206 more.
+    assert argument - alone <= 128 and result - alone <= 128, (alone, argument, result)
+
+
+def test_the_exception_of_a_read_is_the_cause_of_its_error():
+    # The message alone told it (0.41 #15).
+    failing = ValueError("no")
+    value = {Key(failing): 1}
+    error = raises("U1004", Expression("a").evaluate, value)
+    assert str(error).endswith("ValueError: no")
+    assert error.__cause__ is failing
+    causes = []
+
+    def catch(f):
+        try:
+            return f()
+        except JlensError as error:
+            causes.append(error.__cause__)
+
+    expression = Expression("$catch(function() { $$.a })")
+    error = raises("U1004", expression.evaluate, value, {"catch": catch})
+    assert error.__cause__ is failing
+    assert causes == [failing]
+    # One that jlens refuses has none.
+    assert raises("U1004", Expression("a").evaluate, {"a": {1}}).__cause__ is None
+
+    # A level that the evaluation went past, read by `$distinct` in case it told items apart, is
+    # not the one that stopped it.
+    def unread(error):
+        value = collections.OrderedDict({Hashed("x"): 1})
+        value.popitem()
+        value[Hashed("x", error)] = 1
+        return value
+
+    class Hashed(str):
+        calls = 0
+
+        def __new__(cls, text, error=None):
+            made = super().__new__(cls, text)
+            made.error = error
+            return made
+
+        def __hash__(self):
+            self.calls += 1
+            if self.error is not None and self.calls > 1:
+                raise self.error
+            return str.__hash__(self)
+
+    past, last = ValueError("past"), ValueError("last")
+    items = [{"t": 1, "v": {"n": i}} for i in range(40)]
+    items.insert(3, {"t": 2, "v": unread(past)})
+    distinct = "$count($distinct(items))"
+    assert Expression(distinct).evaluate({"items": items}) == 41
+    for bindings in (None, {"catch": catch}):
+        for value, cause in ((unread(last), last), ({"d": {1}}, None)):
+            source = f"{distinct} + $count($keys(c.d ? c : c))"
+            error = raises("U1004", Expression(source).evaluate, {"items": items, "c": value}, bindings)
+            assert error.__cause__ is cause
+
+
+def test_an_ordered_dict_is_read_in_its_order():
+    # What `move_to_end` changed was read as it had been (0.41 #15).
+    class Sub(collections.OrderedDict):
+        def items(self):
+            raise AssertionError("a method of a subclass was called")
+
+        keys = values = __iter__ = items
+
+    def ordered(kind=collections.OrderedDict):
+        value = kind(a=1, b=[2], c={"d": 3})
+        value.move_to_end("a")
+        value.move_to_end("c", last=False)
+        return value
+
+    text = '{"c":{"d":3},"b":[2],"a":1}'
+    assert json.dumps(ordered(), separators=(",", ":")) == text
+    string = Expression("$string($)")
+    for value in (ordered(), ordered(Sub)):
+        assert string.evaluate(value) == text
+        assert string.evaluate([value]) == f"[{text}]"
+        assert string.evaluate_document(Document(value)) == text
+        assert string.evaluate_with_audit(value)["result"] == text
+        assert Expression("$string($v)").evaluate(None, {"v": value}) == text
+        assert Expression("$string($f())").evaluate(None, {"f": lambda: value}) == text
+        assert Expression("$f(function($x) { $string($x) })").evaluate(
+            None, {"f": lambda f: f(value)}
+        ) == text
+        assert Expression("$keys($)").evaluate(value) == ["c", "b", "a"]
+        assert list(Expression("$").evaluate(value)) == ["c", "b", "a"]
+        # Fields read alone, before and after the others.
+        assert Expression("[a, $keys($), b, c.d]").evaluate(value) == [1, "c", "b", "a", 2, 3]
+    # The bindings themselves, and the limits of an audit.
+    bindings = collections.OrderedDict(x=1, y=2)
+    bindings.move_to_end("x")
+    assert Expression("$x - $y").evaluate(None, bindings) == -1
+    limits = collections.OrderedDict(max_items=1)
+    assert Expression("1").evaluate_with_audit(None, limits=limits)["result"] == 1
+    # Another subclass is read as the `dict` it is.
+    counter = collections.Counter("abba")
+    assert string.evaluate(counter) == '{"a":2,"b":2}'
+    assert string.evaluate(collections.OrderedDict()) == "{}"
+    # A cycle, and a key that is not a `str`.
+    cycle = collections.OrderedDict()
+    cycle["self"] = cycle
+    raises("U1004", string.evaluate, cycle)
+    with pytest.raises(ValueError):
+        Document(cycle)
+    raises("U1004", string.evaluate, collections.OrderedDict({1: 2}))
+    with pytest.raises(TypeError):
+        Document(collections.OrderedDict({1: 2}))
+
+    # The hash of a key whose class has its own is asked for, as Python itself does to follow
+    # the order: what it raises is told, or raised when it is not an `Exception`.
+    class Name(str):
+        error = None
+
+        def __hash__(self):
+            if self.error is not None:
+                raise self.error
+            return str.__hash__(self)
+
+    value = collections.OrderedDict({Name("a"): 1, Name("b"): 2})
+    value.move_to_end("a")
+    assert string.evaluate(value) == '{"b":2,"a":1}'
+    Name.error = ValueError("no hash")
+    error = raises("U1004", string.evaluate, value)
+    assert error.__cause__ is Name.error
+    with pytest.raises(ValueError, match="no hash"):
+        Document(value)
+    Name.error = KeyboardInterrupt()
+    for call in (string.evaluate, Document):
+        with pytest.raises(KeyboardInterrupt):
+            call(value)
 
 
 def test_evaluate_with_audit():

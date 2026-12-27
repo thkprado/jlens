@@ -26,6 +26,7 @@ Run what your change touches; CI runs all of it:
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets            # CI sets RUSTFLAGS=-D warnings
+cargo +1.88 check --workspace --all-targets       # the minimum Rust version, tests included
 cargo test --workspace                            # unit, snapshot, guide and property tests, conformance baseline
 cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt   # and --doc, after touching jlens-regress's UTF-16 searches, which jlens does not build
 cargo xtask gen-docs --check                      # after changing the function catalog or error messages

@@ -150,8 +150,8 @@ customer, `rows[id = 5].customer.name` asks every row for its `id`, and the one 
   entries that compute in `getValue`, keeps them in agreement.
 - **What a view answers must not change** during the evaluation, as for any input; a cache behind
   it may fill.
-- **What it throws** ends the evaluation with `U1004` where the expression reads the value, and
-  does no harm where it does not.
+- **What it throws** ends the evaluation with `U1004` where the expression reads the value, as the
+  cause of the error (`getCause()`), and does no harm where it does not.
 - **It may wait**, for a query say, on a virtual thread too
   ([Evaluations that wait](#evaluations-that-wait)).
 
@@ -632,9 +632,9 @@ and the result of a call cross in memory of its own thread.
 
 **The arguments are converted at each call**, into new Java objects, a list bound to a variable
 (`$prefixes`) as well as one the expression builds. A large constant argument pays that at
-every call: on 0.39.0, a list of 3,737 prefixes took about 0.16 ms a call to convert, so testing
-1,410 codes against it through a host function took 223 ms. Written in JSONata, with the list
-bound once, the same test took 10.3 ms:
+every call: on an Apple M1, a list of 3,737 prefixes takes about 0.09 ms a call to convert, so
+testing 1,410 codes against it through a host function takes 121 ms before it compares any.
+Written in JSONata, with the list bound once, the whole test takes 7 ms:
 
 ```java
 {{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:constant_list}}
@@ -672,7 +672,10 @@ arrives as a `JsonataFunction`:
   parameters the function declares.
 - **Errors are thrown** as a `JlensException` with their codes, or as the exception a host
   function threw. The host function can catch them, or let them through, which ends the
-  evaluation with that error.
+  evaluation with that error, the same object. One that has no place, as that of a function called
+  with arguments that its signature refuses, is thrown anew, with the place of the host
+  function's call. One thrown again later is the error it was while it is among the last eight,
+  and an exception of the host function's own after that.
 - **It is valid until the host function returns, on its thread.** Called later, or from another
   thread, it throws a `JlensException` with code `U1005`.
 

@@ -1181,6 +1181,12 @@ impl<'p> Visits<'p> {
         }
     }
 
+    /// The visits left before the next poll, for a walk that goes on from there
+    /// ([`Visits::going_on`]).
+    pub(crate) fn left(&self) -> u32 {
+        self.left
+    }
+
     /// The visits since the last poll, for the count that goes on after a walk of
     /// [`Visits::going_on`].
     pub(crate) fn since_poll(&self) -> usize {

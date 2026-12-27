@@ -35,7 +35,9 @@ import java.util.List;
  * returns a {@code CompletionStage} or a {@code Future} fails it with {@code U1002}.
  *
  * <p>An exception the function throws stops the evaluation, which throws it again, the same
- * object, unchanged. One a {@link JsonataFunction} threw, let through, does the same.
+ * object, unchanged. One a {@link JsonataFunction} threw, let through, does the same, but for a
+ * {@link JlensException} without a position, as that of a function called with arguments its
+ * signature refuses: the evaluation throws a new one, with the place of the host function's call.
  *
  * <p>The function runs on the thread of the evaluation, where it may wait. A virtual thread keeps
  * its carrier during an evaluation, so while functions wait on virtual threads jlens gives the

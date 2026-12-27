@@ -268,3 +268,18 @@ maintainer on 2026-12-19). `python.py ab` on Windows marks no case (−3.9% to +
 numbers). `jlens.native_memory()` there reads mimalloc 2's statistics: it starts at 32 MiB and
 moves 32 MiB at a time, and may read below what the process holds once threads end or
 documents are dropped. `test_many_short_lived_threads` runs 600 threads in a new interpreter.
+
+## Amendment: a dictionary's order, and what an error tells (0.41 #15)
+
+- **An `OrderedDict` is read in its own order**, which `move_to_end` changes and the `dict` under it
+  does not follow: `$keys` gave the order of insertion, where `json.dumps` and a loop over it give
+  the other. It is read by the functions of its class, given the dictionary; a subclass of it, or of
+  `dict`, is still read by what it holds, without calling a method that it defines, which could run
+  the application's code at each read and change the dictionary meanwhile.
+- **What a read raises is the cause of its error.** The `U1004` of a key whose `__eq__` raised, say,
+  told the exception's text alone; the exception is now its `__cause__`. The core asks for no
+  level after the one that stops the evaluation, so the package keeps what the last one that could not
+  be read raised, or that it raised nothing.
+- **An error that a host function lets through gets the place of its call**, as the same object, and
+  the evaluation keeps the last eight of them, not all
+  ([ADR 0006, amended](0006-host-functions.md#amendment-what-a-calls-arguments-and-errors-keep-041-15)).

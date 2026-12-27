@@ -1,9 +1,9 @@
 package io.github.thkprado.jlens;
 
-import java.util.ArrayList;
-import java.util.IdentityHashMap;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Future;
 
@@ -17,13 +17,18 @@ import java.util.concurrent.Future;
  * again, with a host of its own; a {@link JsonataFunction} of the outer evaluation called there
  * runs with the outer one's host (0.38 #25).
  *
- * <p>An exception gets a number, which the error the evaluation fails with carries back ({@code
- * hostException}). The error of a function a host function called gets a number from the C API
- * ({@code failure}); when the host function lets it through, it replies with that number, so the
- * error keeps its code and position. Each number is an evaluation's own, as the C API takes a
- * failure only in the evaluation it belongs to (0.39 #26). With one table for an evaluation and
- * those nested in it, an exception that a nested one threw again lost the number it had in the
- * outer one, which then failed at the host function's call (0.40 #58).
+ * <p>An exception gets a number, which the error it becomes carries back ({@code
+ * hostException}), that of the evaluation or of the function's call it comes to first. The error
+ * of a function a host function called gets a number from the C API ({@code failure}); when the
+ * host function lets it through, it replies with that number, so the error keeps its code and
+ * position. Each number is an evaluation's own, as the C API takes a failure only in the
+ * evaluation it belongs to (0.39 #26). With one table for an evaluation and those nested in it,
+ * an exception that a nested one threw again lost the number it had in the outer one, which then
+ * failed at the host function's call (0.40 #58).
+ *
+ * <p>An evaluation has one error on its way at a time, so its host keeps the last exception
+ * alone, and the last errors of its functions' calls, as many as the C API. All were kept, though
+ * the host functions caught them: 400,000 took 400 MB of the heap (0.41 #15).
  *
  * <p>The bytes of a call cross in its {@link Area}, which is the C API's and this thread's: the
  * arguments are read there and the reply written there, and so are the arguments and the reply
@@ -41,17 +46,34 @@ final class Host {
     /** The functions of the evaluation's bindings. */
     private final Bindings.Function[] functions;
 
-    /** The exceptions the host functions threw, by their numbers. */
-    private final List<Throwable> exceptions = new ArrayList<>();
-    /**
-     * The exceptions thrown by {@link JsonataFunction#call}, and the C API's numbers of their
-     * errors.
-     */
-    private final Map<Throwable, Long> failures = new IdentityHashMap<>();
+    /** The reader of the evaluation's input, {@code null} when it is not Java objects. */
+    private final Reader reader;
 
-    /** The host of an evaluation with {@code bindings}. */
-    Host(Bindings bindings) {
+    /** How many errors of its functions' calls an evaluation keeps ({@code FAILURES}). */
+    private static final int FAILURES = 8;
+
+    /**
+     * What a {@link JsonataFunction#call} threw and the C API's number of its error: an error of
+     * the evaluation's {@code own}, or an exception of a host function's.
+     */
+    private record Failure(Throwable thrown, long number, boolean own) {}
+
+    /** The last failures, {@code null} before the first. */
+    private Deque<Failure> failures;
+
+    /** The last exception that a host function threw, {@code null} before the first. */
+    private Throwable thrown;
+
+    /** Its number. */
+    private int number;
+
+    /** Whether it is an error of the evaluation's own, let through. */
+    private boolean own;
+
+    /** The host of an evaluation with {@code bindings}, whose input {@code reader} reads. */
+    Host(Bindings bindings, Reader reader) {
         this.functions = bindings.hosted;
+        this.reader = reader;
     }
 
     /**
@@ -181,19 +203,31 @@ final class Host {
     }
 
     /**
-     * The reply of exception {@code e}: a new number for it, and the failure it stands for when
-     * it is one. The C API keeps a failure while the outermost host function runs: one kept for
-     * a later call is not found, and the reply is read as the exception (0.38 #7).
+     * The reply of exception {@code e}: a new number for it, and that of the failure it stands
+     * for when it is one of the last. An older one is read as an exception of the host function's
+     * own.
      */
     private byte[] keep(Throwable e) {
-        Long failure = failures.get(e);
-        exceptions.add(e);
+        Failure failure = failure(e);
+        thrown = e;
+        number = number + 1 & Integer.MAX_VALUE;
+        own = failure != null && failure.own();
         String code = e instanceof JlensException jlens ? jlens.code() : e.getClass().getSimpleName();
         if (code.isEmpty()) code = e.getClass().getName();
         String message = e.getMessage() == null ? "" : e.getMessage();
-        return error("{" + (failure == null ? "" : "\"failure\":" + failure + ",")
+        return error("{" + (failure == null ? "" : "\"failure\":" + failure.number() + ",")
                 + "\"code\":" + Json.quote(code) + ",\"message\":" + Json.quote(message)
-                + ",\"exception\":" + (exceptions.size() - 1) + "}");
+                + ",\"exception\":" + number + "}");
+    }
+
+    /** The last failure that {@code e} was thrown for, {@code null} for none. */
+    private Failure failure(Throwable e) {
+        if (failures == null) return null;
+        for (Iterator<Failure> last = failures.descendingIterator(); last.hasNext(); ) {
+            Failure failure = last.next();
+            if (failure.thrown() == e) return failure;
+        }
+        return null;
     }
 
     private static byte[] error(String envelope) {
@@ -209,15 +243,32 @@ final class Host {
      * or {@code e}, remembering the C API's number of the error.
      */
     private RuntimeException raise(JlensException e) {
+        if (reader != null) reader.explain(e);
         Throwable thrown = thrown(e);
-        failures.put(thrown, e.failure());
+        if (e.failure() != 0) {
+            if (failures == null) failures = new ArrayDeque<>(FAILURES);
+            if (failures.size() == FAILURES) failures.removeFirst();
+            failures.addLast(new Failure(thrown, e.failure(), thrown == e || own));
+        }
         throw sneaky(thrown);
     }
 
-    /** The exception a host function threw that {@code e} stands for, or {@code e}. */
+    /**
+     * What {@code e}, the error of the evaluation or of a function's call, is thrown as: the
+     * exception that a host function threw, or {@code e}. An error of the evaluation's own that
+     * a host function let through is thrown again, the same object, unless {@code e} says more:
+     * that of a function called with arguments its signature refuses has no place, and gets that
+     * of the host function's call.
+     */
     Throwable thrown(JlensException e) {
-        int number = e.hostException();
-        return number >= 0 && number < exceptions.size() ? exceptions.get(number) : e;
+        if (thrown == null || e.hostException() != number) return e;
+        return own && !e.says((JlensException) thrown) ? e : thrown;
+    }
+
+    /** Gives {@code e}, an audit's error, the host function's exception it stands for as cause. */
+    void explain(JlensException e) {
+        Throwable thrown = thrown(e);
+        if (thrown != e && !own) e.initCause(thrown);
     }
 
     /** Throws {@code e} as it is, checked or not. */

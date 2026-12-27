@@ -192,7 +192,7 @@ impl Expression {
         let mut builder = PyBuilder::new(py);
         let write = |out: jlens_core::output::Output<'_, '_>| out.write(&mut builder);
         let input = input.filter(|input| !input.is_none());
-        let reading = input.map(|_| source::Reading::new(self.keys(py)));
+        let reading = input.map(|_| source::Reading::new(self.keys(py), host.as_deref()));
         let written = match input.zip(reading.as_ref()) {
             Some((input, reading)) => {
                 let source = PySource(input.clone(), reading);
@@ -211,7 +211,7 @@ impl Expression {
             }
             written => self.settle(py, written, host.as_deref(), reading.as_ref())?,
         };
-        builder.finish(written)
+        builder.result(written)
     }
 
     /// Like `evaluate`, with the input document and the result as JSON text: `None` for an
@@ -331,7 +331,7 @@ impl Expression {
                     Python::attach(|py| {
                         let mut builder = PyBuilder::new(py);
                         let written = out.write(&mut builder)?;
-                        Ok(Written::Built(builder.finish(written).map(Bound::unbind)))
+                        Ok(Written::Built(builder.result(written).map(Bound::unbind)))
                     })
                 })
                 .map_err(Failure::Evaluation)
@@ -342,7 +342,7 @@ impl Expression {
             Written::Scalar(scalar) => {
                 let mut builder = PyBuilder::new(py);
                 let written = scalar.map(|scalar| scalar.build(&mut builder));
-                builder.finish(written)
+                builder.result(written)
             }
             Written::Built(built) => Ok(built?.into_bound(py)),
         }
@@ -565,7 +565,13 @@ impl Expression {
         if let Some(fatal) = reading.and_then(source::Reading::fatal) {
             return Err(fatal);
         }
-        written.map_err(|e| self.error(py, &e, host))
+        written.map_err(|e| {
+            let exception = self.error(py, &e, host);
+            if let Some(reading) = reading {
+                reading.explain(py, &exception, &e);
+            }
+            exception
+        })
     }
 
     /// The exception for an evaluation error: a `JlensError`, or the exception a Python

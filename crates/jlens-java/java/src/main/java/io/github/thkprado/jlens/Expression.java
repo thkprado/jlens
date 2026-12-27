@@ -207,8 +207,10 @@ public final class Expression implements AutoCloseable {
      * </ul>
      *
      * <p>Any other object, a key that is not a string, a map or list inside itself, or one nested
-     * more than 1,000 levels deep fails the evaluation with {@code U1004} when it is read. A string is a JSON string, not JSON text:
-     * {@link #evaluateFromJson(String)} parses text. A {@link Document} is evaluated as one.
+     * more than 1,000 levels deep fails the evaluation with {@code U1004} when it is read, and so
+     * does a map or list that throws an exception, which is then the error's cause. A string is a
+     * JSON string, not JSON text: {@link #evaluateFromJson(String)} parses text. A {@link
+     * Document} is evaluated as one.
      *
      * <p>A map or list of the input that the result holds unchanged is returned as itself, not
      * copied, as {@code $} returns the input: modifying it modifies the input. The objects must
@@ -282,7 +284,7 @@ public final class Expression implements AutoCloseable {
         long bound = bindings.live();
         Reader reader = new Reader(inputShape());
         try {
-            return run(bindings, true, 0,
+            return run(bindings, reader, 0,
                     () -> ScopedValue.where(Reader.CURRENT, reader).call(() -> options.evaluate(
                             o -> Native.evaluateSource(expression, reader, input, bound, o,
                                     Native.VALUES))),
@@ -706,7 +708,7 @@ public final class Expression implements AutoCloseable {
             long recorded = auditBuffer;
             LongSupplier evaluation = () -> options.<Long>evaluate(
                     o -> Native.evaluateAudited(expression, in, bound, o, recorded));
-            Host host = bindings.functions ? new Host(bindings) : null;
+            Host host = bindings.functions ? new Host(bindings, null) : null;
             int text = values == null ? 0 : values.length;
             int at = host == null ? Carriers.NOWHERE : Carriers.enter(text);
             long reply;
@@ -734,7 +736,7 @@ public final class Expression implements AutoCloseable {
         long expression = live();
         long bound = bindings.live();
         try {
-            return run(bindings, false, input == null ? 0 : input.length,
+            return run(bindings, null, input == null ? 0 : input.length,
                     () -> options.evaluate(o -> Native.evaluate(expression, input, bound, o, format)),
                     decode);
         } finally {
@@ -750,7 +752,7 @@ public final class Expression implements AutoCloseable {
         long document = input.live();
         long bound = bindings.live();
         try {
-            return run(bindings, false, 0,
+            return run(bindings, null, 0,
                     () -> options.evaluate(
                             o -> Native.evaluateDocument(expression, document, bound, o, format)),
                     decode);
@@ -773,7 +775,7 @@ public final class Expression implements AutoCloseable {
         byte[] list = listed.bytes();
         long bound = bindings.live();
         try {
-            return run(bindings, false, 0,
+            return run(bindings, null, 0,
                     () -> options.evaluate(o -> Native.evaluateDocumentWith(expression, document,
                             list, bound, o, format)),
                     decode);
@@ -791,16 +793,17 @@ public final class Expression implements AutoCloseable {
      * with a {@link Host}, and an error that stands for an exception of theirs throws it again.
      * One that the documents' memory limit refused runs again, once, when there may be room for
      * its conversions since: they are made before the expression runs, and so before any host
-     * function. One that may call Java back, for a host function or to {@code read} its input,
-     * tells the {@link Carriers}, with the bytes of its JSON {@code text}, 0 for none.
+     * function. One that may call Java back, for a host function or for {@code reader} to read
+     * its input, {@code null} for none, tells the {@link Carriers}, with the bytes of its JSON
+     * {@code text}, 0 for none.
      */
-    private static <T> T run(Bindings bindings, boolean read, long text,
+    private static <T> T run(Bindings bindings, Reader reader, long text,
             Supplier<byte[]> evaluation, Function<byte[], T> decode) {
-        Host host = bindings.functions ? new Host(bindings) : null;
+        Host host = bindings.functions ? new Host(bindings, reader) : null;
         boolean again = false;
         while (true) {
             byte[] reply;
-            int at = read || host != null ? Carriers.enter(text) : Carriers.NOWHERE;
+            int at = reader != null || host != null ? Carriers.enter(text) : Carriers.NOWHERE;
             try {
                 reply = host == null
                         ? evaluation.get()
@@ -814,6 +817,7 @@ public final class Expression implements AutoCloseable {
                 return result;
             } catch (JlensException e) {
                 if (!Room.made(e, again)) {
+                    if (reader != null) reader.explain(e);
                     throw host == null ? e : Host.sneaky(host.thrown(e));
                 }
                 again = true;

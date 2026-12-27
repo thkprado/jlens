@@ -85,7 +85,7 @@ document is.
 
 | Python | JSONata |
 |---|---|
-| `dict` and its subclasses, with `str` keys | object, in the order of the keys |
+| `dict` and its subclasses, with `str` keys | object, in the order of the keys, an `OrderedDict` in its own, which `move_to_end` changes; a subclass is read by what it holds, without calling its own methods (`items`, `__getitem__`) |
 | `list`, `tuple` | array |
 | `str` and its subclasses | string |
 | `int`, `float` and their subclasses (an `IntEnum`, say) | number; NaN and the infinities become `null`, as in JSON; an `int` beyond 2<sup>53</sup> the nearest number, as in jsonata-js, and one beyond the largest `float` an invalid value, as `1e400` in JSON text; a subclass is read by its value, without calling its own methods (`__float__`) |
@@ -101,8 +101,9 @@ form. Two consequences follow from reading the input as the expression goes:
   list it picks; other operations (`*`, `$keys`, returning the dictionary) read the whole
   dictionary or list, and a key that is not a `str` fails then. A path step looks its field up
   in the dictionary, so it also finds a key that is not a `str` but equals one (its `__hash__`
-  and `__eq__` those of the `str`), which fails when the dictionary is read whole. An
-  expression that never reaches the value succeeds (below).
+  and `__eq__` those of the `str`), which fails when the dictionary is read whole. What the
+  key's own code raises, its `__eq__` say, fails the read too, and is the `__cause__` of the error.
+  An expression that never reaches the value succeeds (below).
 - **The input must not change during the evaluation.** A [host function](#host-functions), or
   another thread, that modifies the input can change what the rest of the evaluation reads. In
   free-threaded Python, that gives a result mixing both states, or `U1004`, never a crash. Copy
@@ -248,9 +249,9 @@ like built-in functions:
 
 **The arguments are converted at each call**, into new Python objects, a list bound to a
 variable (`$prefixes`) as well as one the expression builds. A large constant argument pays that
-at every call: measured in the Java package on 0.39.0, which converts the same way, a list of
-3,737 prefixes took about 0.16 ms a call, so testing 1,410 codes against it through a host
-function took 223 ms. Written in JSONata, with the list bound once, the same test took 10.3 ms:
+at every call: on an Apple M1, a list of 3,737 prefixes takes about 0.07 ms a call to convert, so
+testing 1,410 codes against it through a host function takes 103 ms before it compares any.
+Written in JSONata, with the list bound once, the whole test takes 7 ms:
 
 ```python
 {{#include ../../../crates/jlens-python/tests/guide/host_functions.py:constant_list}}
@@ -296,7 +297,10 @@ arrives as a `jlens.Function`:
   the number of parameters the function declares.
 - **Errors are raised** as a `JlensError` with their codes, or as the exception a host function
   raised. The host function can catch them, or let them through, which ends the evaluation with
-  that error.
+  that error, the same object. One that has no place, as that of a function called with arguments
+  that its signature refuses, gets the place of the host function's call. One raised again later
+  is the error it was while it is among the last eight, and an exception of the host function's
+  own after that.
 - **It is valid until the host function returns.** Called later, or from another thread, it
   raises a `JlensError` with code `U1005`, before it converts its arguments.
 

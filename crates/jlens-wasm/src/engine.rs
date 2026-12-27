@@ -28,6 +28,27 @@ export function jlensTypeError(message) {
   return new TypeError(message);
 }
 
+// Gives `error`, what a host function threw, those of `fields` that it lacks: its place, that of
+// the call. `own` is given for an error of the evaluation's own that the function let through, the
+// message it was thrown with; without it, the `position` and the `token` alone are given.
+export function jlensLocate(error, fields, own) {
+  if (typeof error !== "object" || error === null) return;
+  for (const [key, value] of Object.entries(JSON.parse(fields))) {
+    if (own === undefined && key !== "position" && key !== "token") continue;
+    try {
+      if (key !== "message") {
+        if (!(key in error)) error[key] = value;
+      } else if (error.message === own) {
+        error.message = value;
+        // V8 has the message in this text too, which Node.js prints an uncaught error with.
+        if (typeof error.stack === "string") error.stack = error.stack.replace(own, () => value);
+      }
+    } catch {
+      // A frozen object, or one whose code throws, is thrown as it is.
+    }
+  }
+}
+
 // Calls the host function `f` with `args`. Those whose arity, in `arities`, is 0 or more are
 // closures that call a JSONata function with an array of arguments: `f` receives each as a
 // function with an `arity` property, as in jsonata-js, which throws U1005, with the message
@@ -67,6 +88,8 @@ extern "C" {
     fn build_error(message: &str, fields: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = jlensTypeError)]
     fn build_type_error(message: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = jlensLocate)]
+    fn give_place(error: &JsValue, fields: &str, own: Option<&str>) -> Result<(), JsValue>;
     /// Calls a host function, for `call` in `host.rs`.
     #[wasm_bindgen(catch, js_name = jlensCall)]
     pub fn call_function(
@@ -90,6 +113,12 @@ pub fn error(message: &str, fields: &str) -> JsValue {
 /// A `TypeError` with `message`; the exception that building it threw, when it did.
 pub fn type_error(message: &str) -> JsValue {
     build_type_error(message).unwrap_or_else(|e| e)
+}
+
+/// Gives `error`, an exception of a host function, those of `fields`, a JSON object, that it
+/// lacks (`convert::locate`). Giving them may fail, which leaves it as it is.
+pub fn locate(error: &JsValue, fields: &str, own: Option<&str>) {
+    let _ = give_place(error, fields, own);
 }
 
 /// The bytes of the engine's stack left for what does not look at it: the last calls, and the

@@ -3,6 +3,7 @@ package io.github.thkprado.jlens;
 import java.io.Serial;
 import java.math.BigDecimal;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 
@@ -13,8 +14,10 @@ import java.util.OptionalInt;
  *
  * <p>Codes are the stable part: match on {@link #code()}, never on the message. The package's
  * own failures use {@code U} codes: {@code U1001} for a size limit, with the token {@code
- * documents} for the documents' ({@link Document#setMemoryLimit}), {@code U1005} for a {@link
- * JsonataFunction} called after its host function returned, {@code U1006} for the step limit,
+ * documents} for the documents' ({@link Document#setMemoryLimit}), {@code U1004} for a map or a
+ * list of the input that could not be read, whose {@link #getCause()} is the exception that it
+ * threw, if any, {@code U1005} for a {@link JsonataFunction} called after its host function
+ * returned, {@code U1006} for the step limit,
  * {@code U2001} for input that is not JSON, {@code U2005} for a read that is not in its form.
  */
 public final class JlensException extends RuntimeException {
@@ -86,6 +89,17 @@ public final class JlensException extends RuntimeException {
      */
     boolean ofDocumentsLimit() {
         return code.equals("U1001") && "documents".equals(token) && position == null;
+    }
+
+    /** Whether this error says what {@code other} does, its place included, and no more. */
+    boolean says(JlensException other) {
+        return code.equals(other.code)
+                && Objects.equals(getMessage(), other.getMessage())
+                && Objects.equals(position, other.position)
+                && Objects.equals(start, other.start)
+                && Objects.equals(end, other.end)
+                && Objects.equals(token, other.token)
+                && Objects.equals(value, other.value);
     }
 
     long failure() {

@@ -272,9 +272,9 @@ expr.evaluate(order, { shipping: (weight, region) => weight * rates[region] });
 expr.registerFunction("shipping", (weight, region) => weight * rates[region], "<ns:n>");
 ```
 
-- **Arguments and the result** pass through JSON, like the input. `undefined` stands for
-  undefined, and a function argument arrives as a JavaScript function that calls it
-  ([below](#functions-as-arguments)).
+- **Arguments** are new JavaScript values, those that JSON has, and the result passes through
+  JSON, like the input. `undefined` stands for undefined, and a function argument arrives as a
+  JavaScript function that calls it ([below](#functions-as-arguments)).
 - **A signature** (`registerFunction`'s third argument) checks the arguments before each call,
   with the errors of the built-in functions (`T0410`, `T0412`). A parameter with `-` receives the
   context value when the argument is missing: `<n-:n>` makes `price.$double()` work.
@@ -295,9 +295,9 @@ expr.registerFunction("shipping", (weight, region) => weight * rates[region], "<
 
 **The arguments are converted at each call**, into new JavaScript values, a list bound to a
 variable (`$prefixes`) as well as one the expression builds. A large constant argument pays that
-at every call: measured in the Java package on 0.39.0, which converts the same way, a list of
-3,737 prefixes took about 0.16 ms a call, so testing 1,410 codes against it through a host
-function took 223 ms. Written in JSONata, with the list bound once, the same test took 10.3 ms:
+at every call: in Node.js on an Apple M1, a list of 3,737 prefixes takes about 0.14 ms a call to
+convert, so testing 1,410 codes against it through a host function takes 200 ms before it compares
+any. Written in JSONata, with the list bound once, the whole test takes 8 ms:
 
 ```js
 const known = new Expression("items[$substring(code, 0, 8) in $prefixes].code");
@@ -332,13 +332,16 @@ new Expression("$retry(function($i) { $lookup(sku, $i) }, 3)").evaluate(order, {
   result is limited by `maxResultSize`.
 - **It is synchronous**: it returns the result, where jsonata-js returns a promise. Code written
   for jsonata-js with `await step(i)` keeps working.
-- **Arguments and the result pass through JSON.** A sequence comes back as an array or a single
-  value; a JavaScript function among the arguments becomes `undefined`, and a function result
-  comes back as `undefined`.
+- **Arguments pass through JSON, and the result has the values of JSON.** A sequence comes back as
+  an array or a single value; a JavaScript function among the arguments becomes `undefined`, and a
+  function result comes back as `undefined`.
 - **Its `length` is 0** and its `arity` property is the number of parameters, as in jsonata-js.
 - **Errors are thrown** as a `JlensError` with their codes, or as the exception a host function
   threw. The host function can catch them, or let them through, which ends the evaluation with
-  that error.
+  that error, the same object. One that has no place, as that of a function called with arguments
+  that its signature refuses, gets the place of the host function's call. One thrown again later
+  is the error it was while it is among the last eight, and an exception of the host function's
+  own after that.
 - **It is valid until the host function returns** or throws. Called later, from a promise or a
   timer, it throws `U1005`.
 

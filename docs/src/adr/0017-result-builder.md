@@ -1,6 +1,7 @@
 # 0017 — Results written straight into another representation
 
-**Status:** Accepted.
+**Status:** Accepted. Since 0.41 a builder writes the arguments of a host function too
+([ADR 0006, amended](0006-host-functions.md#amendment-what-a-calls-arguments-and-errors-keep-041-15)).
 
 ## Context
 

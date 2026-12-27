@@ -465,3 +465,102 @@ first.
 The rules with a host function (`java-compare functions`), of the code before those changes too, have no row
 marked: the medians on 1 to 200 threads and on virtual ones are −0.3 to +3.6%. The second commit against the
 first has one, which takes 7.4% less.
+
+## #15: host functions and values in the packages
+
+Before is `c7705fe0`, the commit under the item's. All on the M1, with OpenJDK 25.0.5.1, Python 3.14.11 and
+Node.js 24.23.
+
+### What crosses, and what it takes
+
+Ten million numbers in Java and Python, three million in WebAssembly, one evaluation in a process of its own:
+the most native memory, that of the module in WebAssembly, in MiB, and the time in milliseconds.
+
+| | Java, before | after | Python, before | after | WebAssembly, before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| An argument of a host function | 1,280, 423 | 564, 298 | 992, 437 | 536, 291 | 234, 247 | 144, 126 |
+| The result of a function that it calls | 1,020, 448 | 564, 308 | 992, 431 | 536, 292 | 234, 249 | 144, 126 |
+| Its own result | 992, 301 | 992, 297 | 992, 267 | 992, 268 | 411, 326 | 411, 325 |
+| An argument of a function that it calls | 1,084, 305 | 1,084, 303 | 992, 267 | 992, 266 | 411, 326 | 411, 326 |
+
+The first two were made `serde_json::Value`s on their way, 72 bytes for each number, and go straight into the
+package's own form; the last two still are. An object that holds one list of a million ones ten times took
+1,176 MiB and 338 ms as the argument of a Java function, and takes 392 and 195: the memory that it takes as the
+evaluation's result. In WebAssembly the evaluation's own list is 96 MiB of each figure.
+
+A module's memory only grows. A program that ran the four cases in one gave the third 57 MiB more after than
+before: the first had left it less room.
+
+### The errors that a host function catches
+
+One evaluation whose host function catches an error for each item of a list:
+
+| | Before | After |
+|---|---:|---:|
+| Java, 400,000 errors of a JSONata function | 2,259 ms; 406 MiB of heap and 192 of native memory held at the end | 1,828 ms; none held |
+| Python, 80,000 exceptions of a Python function | 1,187 ms; 95 MiB held | 121 ms; none |
+| Python, 80,000 errors of a JSONata function | 163 ms; 97 MiB held | 124 ms; none |
+| WebAssembly, 32,000 exceptions of a JavaScript function | 4,754 ms | 383 ms |
+| WebAssembly, 32,000 errors of a JSONata function | 313 ms; 7.0 MiB of the module held | 299 ms; 0.5 |
+
+Each new exception was compared with all those before it in Python and WebAssembly, so that twice as many took
+almost four times as long: 370 ms for 8,000 in WebAssembly, 1,275 for 16,000. They take 98 and 194 now.
+
+### A call
+
+Nanoseconds for each call, by what the function is given. For Rust, the median of nine processes of the fastest
+of seven evaluations; for WebAssembly, of five and five:
+
+| | Rust, before | After | WebAssembly, before | After |
+|---|---:|---:|---:|---:|
+| Nothing | 71 | 67 | 540 | 527 |
+| A number | 104 | 97 | 897 | 670 |
+| A short text | 123 | 116 | 912 | 816 |
+| A small object | 743 | 742 | 3,109 | 2,525 |
+| A list of 3,737 texts | 90,984 | 90,326 | 390,608 | 134,507 |
+| A function, which it calls with a number | 195 | 194 | 2,876 | 2,653 |
+| A function that calls one that throws, caught | 344 | 350 | 20,091 | 11,899 |
+
+In WebAssembly a value that is no array or object is made without the list of operations that builds the
+others: a number took 0.2 µs through it. The result of an evaluation gains the same.
+
+In Rust, a host function that takes its arguments from the call and one that is given JSON have one path. The
+first version of this change took 7% more instructions for each call given a number, half of them for a closure
+around the function that is given JSON. No measure of a release calls a host function in Rust, and only a
+program made for it showed that (`cargo xtask ab` gets one, #4). A flag does without the closure, where an
+`enum` of the two kinds made a function's value 8 bytes larger, and a recursion that calls no host function
+take 0.8% more instructions. A scalar now drops at once, not by the loop that drops deep values, which spent
+150 of the 1,870 instructions of a call given a number that returns one. They are 1,755 now.
+
+### A list as an argument
+
+`$count(items[$given(code, $prefixes)])`, where the host function is given a list of 3,737 prefixes with each of
+1,410 codes, and reads no more than its size; milliseconds, the median of three processes:
+
+| | Before | After | Each code looked up in JSONata, `$substring(code, 0, 8) in $prefixes` |
+|---|---:|---:|---:|
+| Java | 198 | 121 | 6.6 |
+| Python | 203 | 103 | 6.9 |
+| WebAssembly | 559 | 200 | 8.3 |
+
+### The evaluation's path
+
+- **The core**: `callgrind` counts the same instructions for the benchmark's 18 cases, over a value and over a
+  document: 31 of the 36 within 0.1% of before, the other five −0.6 to +0.1%. `cargo xtask ab`, ten rounds:
+  the 40 rows are −2.0 to +1.8%, 20 of them over a value and 20 over a document.
+- **WebAssembly**: of the 54 cases, those whose result is a number or a short text take less:
+  `path` −16% over a document (0.65 to 0.55 µs), an item by its index −12%, by a variable −8%, and 3 to 4% less
+  over an object. The others are −3.7 to +1.1%; the geometric means −0.6% over an object, +0.2% over JSON text and
+  −2.8% over a document.
+- **Python**, `python.py ab`, five rounds: 35 of the 36 rows are −0.9 to +2.1%. `sort + map` over an
+  object read +4.7%, with a spread of 6%: alone, in 15 processes of each build, it reads −2.8%, and `path`
+  over a document, the +2.1%, −0.1%.
+- **Java**, `java-compare functions`, seven rounds: the rules that call a host function take 1.0, 3.5 and
+  8.2% less over 1, 19 and 141 items, the last with a spread of 23%, and the median of their tasks, on 1 to
+  200 threads and on virtual ones, 1.7 to 4.4% less. No row takes over 2.0% more. The tasks of the rules
+  without a host function, over a document, read 5 to 8% less in the median too, which nothing that changed
+  explains: timed one by one, the same rules read −1.7 to +0.1%.
+
+### Size
+
+797 KiB gzipped, of the 800 of the budget; 796 before.

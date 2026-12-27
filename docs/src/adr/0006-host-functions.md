@@ -2,7 +2,9 @@
 
 **Status:** Accepted; extended by [ADR 0011](0011-host-callbacks.md), which lets host functions
 call the functions they receive. Amended in 0.25: host functions are looked up when no frame
-holds a name ([below](#amendment-host-functions-looked-up-on-a-miss-025)).
+holds a name ([below](#amendment-host-functions-looked-up-on-a-miss-025)); and in 0.41: a function
+may take its arguments from the call, and a package keeps few errors
+([below](#amendment-what-a-calls-arguments-and-errors-keep-041-15)).
 
 ## Context
 
@@ -164,3 +166,57 @@ before; the list a one-name frame no longer makes pays it back. The name is 16 b
 `Box<str>` beside 22 bytes would take: at 24, a frame's variables fill their type and `recursion`,
 which binds no name, took 3.5% more with `mimalloc`
 ([performance notes](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.27.md#names-in-a-frame-027-7)).
+
+## Amendment: what a call's arguments and errors keep (0.41 #15)
+
+### Context
+
+A review of the packages found three faults at this boundary, each in more than one of them:
+
+- **The arguments took memory that no limit counts.** Each was made a `serde_json::Value`, which the
+  package then turned into a value of its language. One takes 72 bytes here, a number too, as the
+  objects keep the order of their fields. An object of ten lists of a million ones, 20 MB of JSON
+  text where `max_result_size` allows 256 MiB, took 1,176 MiB of native memory as the argument of a
+  Java function, and 392 as the evaluation's result.
+- **The errors that a host function caught were kept until the evaluation ended.** A package keeps
+  the exception that an error on its way through the evaluation stands for, and kept them all:
+  400,000 caught by a Java function held 406 MiB of the heap and 192 of native memory. Python and
+  WebAssembly compared each new one with all of those, so that twice as many took four times as long.
+- **An error of the evaluation's own, let through by a host function, had no place** in Python and
+  WebAssembly. A function called with arguments that its signature refuses fails with an error that
+  gets its position, its token and the function's name on its way through the expression, and a host
+  function that calls it is not in the expression: its exception was made before the error had any.
+
+### Decision
+
+1. **A function may take its arguments from the call.** `HostFunction::from_call` and
+   `from_call_with_signature` make one that is given nothing but the call: `HostCall::argument_to`
+   writes an argument with a `Builder` ([ADR 0017](0017-result-builder.md)), as `evaluate_document_to`
+   writes a result, and `Callable::call_to` so writes the result of a function that it calls. The
+   packages make theirs this way. A function made by `HostFunction::new` or `with_signature` is
+   still given JSON, which the call writes in the same way, with the builder of JSON values, before
+   the function runs. The arguments written count together against `max_result_size`, as they did.
+2. **A package keeps the last exception, and the last eight errors of the functions that its host
+   functions called.** An evaluation has one error on its way at a time, so the exception that an
+   error stands for is the last that a host function threw. An error of a function that a host
+   function called may be thrown again by it later: among the last eight it is that error, with its
+   code and its place; an older one is an exception of the host function's own.
+3. **Such an error that is let through gets the place of the host function's call**, and its message
+   the function's name, if it has none. In Python and WebAssembly it is the same object. A Java
+   exception does not change once made, so that one which lacks a place is thrown anew.
+
+Set aside: a weak reference to each error, which would keep one for as long as the host function
+does. Python's own exceptions take none, and what they hold waits for the collector in the others.
+
+### Consequences
+
+- That object takes 392 MiB as an argument too. A list of ten million numbers takes 564 in Java, where
+  it took 1,280, and 536 in Python, where it took 992; one of three million in WebAssembly makes the
+  module grow to 144 MiB, where it grew to 234. A Rust application gains the same with a builder of
+  its own.
+- What a host function *gives* still goes through a `serde_json::Value`: its result, and the arguments
+  of a function that it calls. Ten million numbers take 992 to 1,084 MiB there, in Java and in Python.
+  The core would read them into its own values with a reader that the application drives, as
+  `input::Source` is for the input; no use is known where it shows.
+- A host function that keeps more than eight errors, to throw an old one again, has it told as its own:
+  the same object, without a place that it did not have.

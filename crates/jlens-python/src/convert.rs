@@ -8,6 +8,7 @@ use jlens_core::audit::{AuditLevel, AuditOptions};
 use jlens_core::{Bindings, Options};
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{PyTypeInfo, intern};
@@ -204,13 +205,27 @@ impl Drop for Owned {
 pub fn to_json(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Json> {
     let mut ancestors = Vec::new();
     to_json_level(value, &mut ancestors).map_err(|e| match e {
-        Invalid::Type(message) => {
+        Refused::Invalid(Invalid::Type(message)) => {
             PyTypeError::new_err(format!("{what} cannot be converted to JSON: {message}"))
         }
-        Invalid::Value(message) => {
+        Refused::Invalid(Invalid::Value(message)) => {
             PyValueError::new_err(format!("{what} cannot be converted to JSON: {message}"))
         }
+        Refused::Raised(exception) => exception,
     })
+}
+
+/// Why [`to_json`] failed: a value without a JSON form, or an exception raised as it was read, by
+/// the `__hash__` of an `OrderedDict`'s key ([`ordered`]).
+enum Refused {
+    Invalid(Invalid),
+    Raised(PyErr),
+}
+
+impl From<Invalid> for Refused {
+    fn from(invalid: Invalid) -> Self {
+        Refused::Invalid(invalid)
+    }
 }
 
 /// Why a value has no JSON form: its type (a `TypeError`), or its value (a `ValueError`).
@@ -231,7 +246,7 @@ impl From<Invalid> for String {
 fn to_json_level<'py>(
     value: &Bound<'py, PyAny>,
     ancestors: &mut Vec<Bound<'py, PyAny>>,
-) -> Result<Json, Invalid> {
+) -> Result<Json, Refused> {
     match scalar(value)? {
         Some(Scalar::Null) => return Ok(Json::Null),
         Some(Scalar::Bool(b)) => return Ok(Json::Bool(b)),
@@ -241,20 +256,20 @@ fn to_json_level<'py>(
         None => {}
     }
     if ancestors.iter().any(|a| a.is(value)) {
-        return Err(Invalid::Value(CIRCULAR.into()));
+        return Err(Invalid::Value(CIRCULAR.into()).into());
     }
     if ancestors.len() >= MAX_NESTING {
-        return Err(Invalid::Value(format!(
-            "it is nested more than {MAX_NESTING} levels deep"
-        )));
+        return Err(
+            Invalid::Value(format!("it is nested more than {MAX_NESTING} levels deep")).into(),
+        );
     }
     // The members are taken under the lock, and converted after it, so that the lock of a
     // nested value never waits while this one is held.
-    let members = with_critical_section(value, || members(value));
+    let members = members(value)?;
     ancestors.push(value.clone());
     // What was converted before a failure is dropped without recursion (0.39 #40).
-    let result = jlens_core::stack::grow(|| -> Result<Json, Invalid> {
-        Ok(match members.map_err(Invalid::Type)? {
+    let result = jlens_core::stack::grow(|| -> Result<Json, Refused> {
+        Ok(match members {
             Members::Items(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in &items {
@@ -272,7 +287,7 @@ fn to_json_level<'py>(
                 let mut map = serde_json::Map::with_capacity(fields.len());
                 for (key, item) in &fields {
                     let field = self::key(key)
-                        .map_err(Invalid::Type)
+                        .map_err(|message| Invalid::Type(message).into())
                         .and_then(|key| Ok((key.into_owned(), to_json_level(item, ancestors)?)));
                     match field {
                         Ok((key, value)) => {
@@ -299,15 +314,53 @@ enum Members<'py> {
     Fields(Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>),
 }
 
-fn members<'py>(value: &Bound<'py, PyAny>) -> Result<Members<'py>, String> {
+fn members<'py>(value: &Bound<'py, PyAny>) -> Result<Members<'py>, Refused> {
     if let Ok(dict) = value.cast::<PyDict>() {
-        Ok(Members::Fields(dict.iter().collect()))
+        Ok(Members::Fields(entries(dict).map_err(Refused::Raised)?))
     } else if let Ok(list) = value.cast::<PyList>() {
-        Ok(Members::Items(list.iter().collect()))
+        let items = with_critical_section(value, || list.iter().collect());
+        Ok(Members::Items(items))
     } else {
-        let tuple = value.cast::<PyTuple>().map_err(|e| e.to_string())?;
+        let tuple = value
+            .cast::<PyTuple>()
+            .map_err(|e| Invalid::Type(e.to_string()))?;
         Ok(Members::Items(tuple.iter().collect()))
     }
+}
+
+/// The keys and values of a `dict`.
+type Entries<'py> = Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>;
+
+/// The entries of `dict`, in its order, taken under its lock.
+fn entries<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Entries<'py>> {
+    match ordered(dict)? {
+        Some(entries) => Ok(entries),
+        None => Ok(with_critical_section(dict, || dict.iter().collect())),
+    }
+}
+
+/// The entries of `dict` when it is an `OrderedDict`, in its order, taken under its lock. The
+/// order is its own, which `move_to_end` changes, and not that of the `dict` it extends, the one
+/// PyO3 reads, which gave the fields as they were before (0.41 #15). They are those that
+/// `OrderedDict.items` gives, not the `items` of a class that extends it: a `dict` is read as what
+/// it holds, whichever methods its class has.
+pub fn ordered<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Option<Entries<'py>>> {
+    static ORDERED: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    if dict.is_exact_instance_of::<PyDict>() {
+        return Ok(None);
+    }
+    let py = dict.py();
+    // Before the lock, which an import would let go of.
+    let ordered = ORDERED.import(py, "collections", "OrderedDict")?;
+    if !dict.get_type().is_subclass(ordered)? {
+        return Ok(None);
+    }
+    let items = ordered.getattr(intern!(py, "items"))?;
+    with_critical_section(dict, || {
+        let items = items.call1((dict,))?.try_iter()?;
+        items.map(|entry| entry?.extract()).collect::<PyResult<_>>()
+    })
+    .map(Some)
 }
 
 /// Converts a result into Python objects. An integral number below 10^21 becomes an `int`, as
@@ -389,8 +442,7 @@ pub fn bindings<'py>(
         let dict = value
             .cast::<PyDict>()
             .map_err(|_| PyTypeError::new_err("bindings must be a dict"))?;
-        let entries: Vec<_> = with_critical_section(value, || dict.iter().collect());
-        for (name, value) in entries {
+        for (name, value) in entries(dict)? {
             let name = key(&name)
                 .map_err(|_| PyTypeError::new_err("the names of the bindings must be str"))?
                 .into_owned();
@@ -515,37 +567,18 @@ fn now(value: &Bound<'_, PyAny>) -> PyResult<i64> {
 pub fn error(py: Python<'_>, err: &jlens_core::Error, source: &str) -> PyErr {
     let exception = JlensError::new_err(err.message());
     let instance = exception.value(py);
-    let span = err.span();
-    let offset = |offset: Option<usize>| -> Bound<'_, PyAny> {
-        match offset {
-            Some(offset) => offset
-                .into_pyobject(py)
-                .map_or_else(|e| match e {}, Bound::into_any),
-            None => py.None().into_bound(py),
-        }
-    };
     let value = match err.value().map(|v| to_py(py, v)).transpose() {
-        Ok(value) => value.unwrap_or_else(|| py.None().into_bound(py)),
+        Ok(value) => value,
         Err(e) => return e,
     };
+    let code = PyString::new(py, err.code()).into_any();
+    let [position, token, start, end] = place(py, err, source);
     let fields = [
-        ("code", PyString::new(py, err.code()).into_any()),
-        (
-            "position",
-            offset(err.position().map(|p| utf16_to_chars(source, p))),
-        ),
-        (
-            "start",
-            offset(span.map(|s| bytes_to_chars(source, s.start))),
-        ),
-        ("end", offset(span.map(|s| bytes_to_chars(source, s.end)))),
-        (
-            "token",
-            err.token().map_or_else(
-                || py.None().into_bound(py),
-                |t| PyString::new(py, &t).into_any(),
-            ),
-        ),
+        ("code", Some(code)),
+        position,
+        start,
+        end,
+        token,
         ("value", value),
     ];
     for (name, value) in fields {
@@ -554,6 +587,34 @@ pub fn error(py: Python<'_>, err: &jlens_core::Error, source: &str) -> PyErr {
         }
     }
     exception
+}
+
+/// An attribute of a `JlensError`, and its value when it is known.
+pub type Field<'py> = (&'static str, Option<Bound<'py, PyAny>>);
+
+/// The place of `err`, an error of the expression `source`, as the attributes `position`,
+/// `token`, `start` and `end` of a `JlensError`. Its offsets count code points.
+pub fn place<'py>(py: Python<'py>, err: &jlens_core::Error, source: &str) -> [Field<'py>; 4] {
+    let offset = |offset: usize| match offset.into_pyobject(py) {
+        Ok(offset) => offset.into_any(),
+        Err(e) => match e {},
+    };
+    let span = err.span();
+    [
+        (
+            "position",
+            err.position().map(|p| offset(utf16_to_chars(source, p))),
+        ),
+        (
+            "token",
+            err.token().map(|t| PyString::new(py, &t).into_any()),
+        ),
+        (
+            "start",
+            span.map(|s| offset(bytes_to_chars(source, s.start))),
+        ),
+        ("end", span.map(|s| offset(bytes_to_chars(source, s.end)))),
+    ]
 }
 
 /// The offset in code points of an offset in UTF-16 code units.
@@ -594,8 +655,7 @@ pub fn audit_options(
     }
     // The limits are taken under the lock, so that another thread cannot change the `dict`
     // halfway, and read after it, as `to_json` reads members.
-    let limits =
-        limits.map(|limits| with_critical_section(limits, || limits.iter().collect::<Vec<_>>()));
+    let limits = limits.map(entries).transpose()?;
     for (name, value) in limits.into_iter().flatten() {
         // A lone surrogate becomes U+FFFD, as in the bindings' names: no limit has that name.
         let name = key(&name)

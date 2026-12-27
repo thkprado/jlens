@@ -1,6 +1,8 @@
 # 0011 — Host functions call the functions they receive
 
-**Status:** Accepted
+**Status:** Accepted. Since 0.41, `Callable::call_to` writes a result with a builder, and a package
+keeps the last eight errors that the calls raised
+([ADR 0006, amended](0006-host-functions.md#amendment-what-a-calls-arguments-and-errors-keep-041-15)).
 
 ## Context
 

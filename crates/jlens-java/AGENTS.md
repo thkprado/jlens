@@ -131,7 +131,8 @@ version.
   static does (0.41 #14).
   The upcall never throws: an exception becomes an error reply with its number, and `evaluate`
   throws the same object again. A `JsonataFunction` works on its thread while its call runs.
-  Each evaluation's `Host` keeps its own exceptions and failures, as the C API takes a failure
+  Each evaluation's `Host` keeps its own last exception, as an evaluation has one error on its
+  way at a time, and its last eight failures, as many as the C API (0.41 #15), which takes one
   only in the evaluation it belongs to (0.39 #26); a `JsonataFunction` runs with the `Host` of
   the evaluation its call is made in, though a nested evaluation's host function calls it
   (0.40 #58). The bytes of a call cross in its area (`Host.Area`), the C API's and the

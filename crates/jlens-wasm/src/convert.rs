@@ -664,6 +664,23 @@ pub fn js_error(err: &jlens_core::Error, offsets: &Offsets) -> JsValue {
     error
 }
 
+/// `exception`, which a host function threw for `err`, given the `position` and the `token` of
+/// `err`, those of the call, when it is an object that has none. `own` is given for the
+/// `JlensError` of an error of the evaluation's own that the function let through, the message
+/// it was thrown with: it gets the `start` and the `end` too, and the message of `err`, unless
+/// the function wrote another. A function called with arguments that its signature refuses has
+/// neither a place nor a name until the host function's call gives it its own (0.41 #15).
+pub fn locate(
+    exception: JsValue,
+    own: Option<&str>,
+    err: &jlens_core::Error,
+    offsets: &Offsets,
+) -> JsValue {
+    let fields = Value::Object(error_fields(err, offsets));
+    crate::engine::locate(&exception, &format_json(&fields, false), own);
+    exception
+}
+
 /// Sets the `value` of `err` on `target`, written from the error, not copied: it nests up to
 /// 1,000 levels (0.39 #40). Left out when it cannot be converted (a text past the engine's
 /// longest string): the error is thrown or reported without it.

@@ -158,14 +158,13 @@ impl Expression {
                 let source = source::JsSource::input(input, plan.clone(), &scope, &options);
                 self.inner
                     .evaluate_source_to(&source, &bindings, &options, write)
-                    // A host function's own exception first: a level read in case it was
-                    // needed (`$distinct` comparing items) may have kept one the evaluation
-                    // went past.
-                    .map_err(|e| match scope.exception(&e) {
-                        Some(exception) => locate(exception, &e),
-                        None => scope
-                            .input_exception(&e)
-                            .unwrap_or_else(|| js_error(&e, &self.offsets)),
+                    // A host function's own exception first: it may have the code of a level
+                    // that could not be read, after one that the evaluation went past.
+                    .map_err(|e| {
+                        scope
+                            .exception(&e)
+                            .or_else(|| scope.input_exception(&e))
+                            .unwrap_or_else(|| js_error(&e, &self.offsets))
                     })?
             }
             None => self
@@ -359,10 +358,9 @@ impl Expression {
     /// The exception for an evaluation error: a `JlensError`, or the exception a JavaScript
     /// function threw.
     fn error(&self, scope: &Scope, err: &jlens_core::Error) -> JsValue {
-        match scope.exception(err) {
-            Some(exception) => locate(exception, err),
-            None => js_error(err, &self.offsets),
-        }
+        scope
+            .exception(err)
+            .unwrap_or_else(|| js_error(err, &self.offsets))
     }
 
     /// Reads the `bindings` argument of the evaluation methods. The functions of the bindings,
@@ -371,26 +369,6 @@ impl Expression {
         let registered = self.registered.borrow().clone();
         convert::bindings(&bindings.unwrap_or(JsValue::UNDEFINED), scope, &registered)
     }
-}
-
-/// Adds the call's `position` and `token` to an exception thrown by a JavaScript function, when
-/// it is an object that has none, as for other errors.
-fn locate(exception: JsValue, err: &jlens_core::Error) -> JsValue {
-    if exception.is_object() {
-        let fields = [
-            ("position", err.position().map(|p| JsValue::from(p as u32))),
-            ("token", err.token().map(|t| JsValue::from_str(&t))),
-        ];
-        for (key, value) in fields {
-            let key = JsValue::from_str(key);
-            if let Some(value) = value
-                && !js_sys::Reflect::has(&exception, &key).unwrap_or(true)
-            {
-                let _ = js_sys::Reflect::set(&exception, &key, &value);
-            }
-        }
-    }
-    exception
 }
 
 /// A JSON document converted once into jlens's internal representation, for evaluating

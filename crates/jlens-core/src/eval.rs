@@ -846,6 +846,11 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
             .read_failure()
     }
 
+    fn arguments(&self, read: &mut dyn FnMut(&[Value<'_>])) -> Result<()> {
+        read(self.args);
+        self.read_failure()
+    }
+
     fn arity(&self, index: usize) -> Option<usize> {
         match self.args.get(index)? {
             Value::Function(f) => Some(f.arity()),
@@ -857,7 +862,8 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
         &self,
         index: usize,
         args: &[Option<serde_json::Value>],
-    ) -> Result<Option<serde_json::Value>> {
+        finish: &mut dyn FnMut(&Value<'_>, usize, &dyn value::Poll) -> Result<()>,
+    ) -> Result<()> {
         let mut ev = self.ev.try_borrow_mut().map_err(|_| evaluator_busy())?;
         // The call back may run on another stack than the call did: on the segment
         // `Callable::call` made, or on one the host function moved to. `call_host` puts the floor
@@ -872,23 +878,9 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
             .collect();
         // A host function calls back as jsonata-js's closure would: with no input.
         let result = ev.callback(&func, args, self.env, false)?;
-        let limit = ev.limits.max_result_size;
-        let json = result.to_json_polled(limit, &**ev).map_err(|e| {
-            e.error(|| {
-                format!(
-                    "The result of a function called by a host function would exceed the size limit of {limit} bytes"
-                )
-            })
-        })?;
-        // Converting the result reads it, as converting the arguments of a host call does; what
-        // was read before a failure is dropped without recursion (0.40 #32).
-        if let Err(e) = ev.read_failure() {
-            if let Some(json) = json {
-                crate::drop_json(json);
-            }
-            return Err(e);
-        }
-        Ok(json)
+        finish(&result, ev.limits.max_result_size, &**ev)?;
+        // Writing the result reads it, as writing the arguments of a host call does.
+        ev.read_failure()
     }
 }
 
@@ -4166,7 +4158,7 @@ impl<'a> Evaluator<'_, 'a> {
         // Both are put back here, where every way out of a call back comes, one the host
         // function catches included (0.40 #52).
         let (floor, depth) = (self.stack_floor, self.depth);
-        let result = host.call(args, input, limit, &HostCaller::new(self, args, env));
+        let result = host.call(input, limit, &HostCaller::new(self, args, env));
         (self.stack_floor, self.depth) = (floor, depth);
         let value = result?;
         // The call took as long as the host did and spent a few steps, of the 256 between two

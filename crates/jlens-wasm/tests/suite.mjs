@@ -1140,6 +1140,196 @@ export const cases = [
     equal(audited.error.token, "nan", "NaN found by Object.is");
   }],
 
+  ["an error that a host function lets through has the place of the call (0.41 #15)", (j) => {
+    // The error of a function called with arguments that its signature refuses has no place, and
+    // names no function: `evaluate` threw it so, with the `position` and the `token` alone added.
+    const names = ["code", "message", "position", "start", "end", "token", "value"];
+    const fields = (e) => Object.fromEntries(names.map((name) => [name, e[name]]));
+    const expected = {
+      code: "T0410",
+      message: 'Argument 1 of function "f" does not match function signature',
+      position: 3,
+      start: 0,
+      end: 17,
+      token: "f",
+      value: 1,
+    };
+    const passed = [];
+    const f = (g, ...args) => {
+      try {
+        return g(...args);
+      } catch (e) {
+        passed.push([e, fields(e)]);
+        throw e;
+      }
+    };
+    const expr = new j.Expression("$f($uppercase, 1)");
+    equal(fields(expr.evaluateWithAudit(null, { f }).error), expected, "audited");
+    for (const evaluate of [
+      () => expr.evaluate(undefined, { f }),
+      () => expr.evaluate({ a: 1 }, { f }),
+      () => expr.evaluateJson("{}", { f }),
+      () => expr.evaluateDocument(new j.Document({}), { f }),
+    ]) {
+      throws(evaluate, (e) => {
+        equal(fields(e), expected, "thrown");
+        ok(!e.stack.includes("function undefined"), e.stack);
+        const [seen, had] = passed.at(-1);
+        ok(e === seen, "the error that the host function let through");
+        const message = "Argument 1 of function undefined does not match function signature";
+        equal(had, { code: "T0410", message, value: 1 }, "as the host function had it");
+      });
+    }
+    // Through two host functions, it is that of the first, which the second one is told.
+    throws(() => new j.Expression("$f(function() { $f($uppercase, 1) })").evaluate(null, { f }), (e) => {
+      equal([e.message, e.position, e.start, e.end], [expected.message, 18, 16, 18], "through two");
+      const [seen, had] = passed.at(-1);
+      ok(e === seen, "the same error through two");
+      equal(had, fields(e), "as the second had it");
+    });
+    // An error with a place keeps it, and what the host function wrote in one stays.
+    throws(() => new j.Expression("$f(function() { $error('no') })").evaluate(null, { f }), (e) => {
+      equal([e.message, e.position, e.token], ["no", 22, "error"], "its own place");
+      equal(passed.at(-1)[1], fields(e), "given from the start");
+    });
+    const change = (change) => (g, ...args) => {
+      try {
+        return g(...args);
+      } catch (e) {
+        change(e);
+        throw e;
+      }
+    };
+    throws(() => expr.evaluate(null, { f: change((e) => Object.assign(e, { message: "mine", token: "own" })) }), (e) => {
+      equal([e.message, e.token, e.position], ["mine", "own", 3], "rewritten");
+    });
+    throws(() => expr.evaluate(null, { f: change(Object.freeze) }), (e) => {
+      equal([e.code, "position" in e], ["T0410", false], "frozen");
+    });
+    // The error of another expression is the host function's own: it is given the `position` and
+    // the `token` alone, when it has none.
+    const inner = new j.Expression("$f($uppercase, 1)");
+    const other = () => { try { inner.evaluate(null, { f: (g) => g(1) }); } catch (e) { return e; } };
+    throws(() => new j.Expression("1 + $g()").evaluate(null, { g: () => { throw other(); } }), (e) => {
+      equal(fields(e), fields(other()), "another expression's");
+    });
+    const placeless = Object.assign(new Error("mine"), { code: "MINE" });
+    throws(() => new j.Expression("1 + $g()").evaluate(null, { g: () => { throw placeless; } }), (e) => {
+      equal(fields(e), { code: "MINE", message: "mine", position: 7, token: "g" }, "an application's");
+    });
+  }],
+
+  ["the errors that host functions catch are not kept (0.41 #15)", (j) => {
+    // Each was kept until the evaluation ended, and compared with each that came after: 32,000
+    // took 8 s.
+    const { is } = Object;
+    let compared = 0;
+    const bindings = {
+      safe: (f) => { try { return f(); } catch { return 0; } },
+      bad: (i) => { throw new Error(`bad ${i}`); },
+    };
+    const failures = 300;
+    Object.is = (a, b) => (compared++, is(a, b));
+    try {
+      const source = `$sum([1..${failures}].$safe(function() { $bad($) }))`;
+      equal(new j.Expression(source).evaluate(null, bindings), 0, "caught");
+    } finally {
+      Object.is = is;
+    }
+    ok(compared > 0 && compared <= 8 * failures, `compared ${compared} times`);
+    // 300 MB of messages, which the module held until the evaluation ended.
+    const memory = j.nativeMemory().current;
+    const long = "($s := $pad('', 1000000, 'x'); $sum([1..300].$safe(function() { $error($s) })))";
+    equal(new j.Expression(long).evaluate(null, bindings), 0, "long ones");
+    const grew = j.nativeMemory().current - memory;
+    ok(grew < 60e6, `${grew} bytes`);
+  }],
+
+  ["an error thrown later is one of the last eight, or the host function's own (0.41 #15)", (j) => {
+    for (const others of [0, 7, 8, 100]) {
+      for (const [failing, code] of [["1 * 'a'", "T2002"], ["$rate()", "RATE"]]) {
+        const caught = [];
+        const bindings = {
+          attempt: (f) => { try { return f(); } catch (e) { caught.push(e); } },
+          rate: () => { throw Object.assign(new Error("down"), { code: "RATE" }); },
+          again: () => { throw caught[0]; },
+        };
+        const source = `($attempt(function() { ${failing} }); [1..${others}].$attempt(function() { $error('other') }); $again())`;
+        const expr = new j.Expression(source);
+        const what = `${failing}, after ${others}`;
+        throws(() => expr.evaluate(null, bindings), (e) => {
+          ok(e === caught[0], `${what}: the same object`);
+          equal(e.code, code, what);
+        });
+        caught.length = 0;
+        const { error } = expr.evaluateWithAudit(null, bindings);
+        equal([error.code, error.start], [code, source.indexOf(others < 8 ? failing : "$again")], `${what}, audited`);
+      }
+    }
+  }],
+
+  ["evaluate throws the exception of the level that stopped it (0.41 #15)", (j) => {
+    // `$distinct` reads the level below `v` in case it tells the items apart, and goes past the
+    // one that throws: that exception was the one thrown for the level that then failed.
+    const failing = (text) => ({ toJSON() { throw new Error(text); } });
+    const items = Array.from({ length: 40 }, (_, i) => ({ t: 1, v: { n: i } }));
+    items.splice(3, 0, { t: 2, v: { x: failing("past") } });
+    const groups = Array.from({ length: 5 }, (_, i) => ({ items: items.slice(i * 10, i * 10 + 10) }));
+    const distinct = "$count($distinct(groups.items))";
+    equal(new j.Expression(distinct).evaluate({ groups }), 41, "it does not fail");
+    const seen = [];
+    const f = (g) => { try { return g(); } catch (e) { seen.push(e); throw e; } };
+    for (const source of [`${distinct} + $count(c.d)`, `${distinct} + $f(function() { $count(c.d) })`]) {
+      const expr = new j.Expression(source);
+      throws(() => expr.evaluate({ groups, c: { d: failing("last") } }, { f }), (e) => equal(e.message, "last", source));
+      // One that jlens refuses throws nothing: a JlensError.
+      let deep = [];
+      for (let i = 0; i < 1010; i++) deep = [deep];
+      const refused = source.replace("c.d", "$string(c.d)");
+      throws(() => new j.Expression(refused).evaluate({ groups, c: { d: deep } }, { f }), (e) => {
+        equal([e.name, e.code], ["JlensError", "U1004"], refused);
+      });
+    }
+    equal(seen.map((e) => e.code ?? e.message), ["last", "U1004"], "what the host function was given");
+  }],
+
+  ["arguments of host functions are the values that JSON has (0.41 #15)", (j) => {
+    // They passed through JSON text, and are written as `evaluate` writes its result.
+    const values = [
+      0, -0, 1.5, -1e300, 5e-324, 2 ** 53, "", "a", "é\u{1F600}\u0000\"\\", "x".repeat(2 ** 20 + 1), true, false, null,
+      [], {}, [[], {}], [1, "a", null, true, [2, { b: [] }]], { a: { b: [1, { c: null }] }, "": 0, "é": 1 },
+      JSON.parse('{"__proto__": {"a": 1}, "b": {"__proto__": 2}}'), Array.from({ length: 5000 }, (_, i) => ({ id: i, name: `n${i % 7}` })),
+    ];
+    let got;
+    const f = (...args) => { got = args; return args[0]; };
+    const g = (step) => { got = [step()]; return got[0]; };
+    for (const value of values) {
+      const text = JSON.stringify(value);
+      for (const [source, input, bindings] of [
+        ["$f($$.v, 1)", { v: value }, { f }], ["$f($v, 1)", undefined, { f, v: value }], ["$g(function() { $v })", undefined, { g, v: value }],
+      ]) {
+        const result = new j.Expression(source).evaluate(input, bindings);
+        const what = `${source} of ${text.slice(0, 40)}`;
+        equal(JSON.stringify(got[0]), text, what);
+        ok(!Object.is(got[0], -0), "-0 is written 0, as in JSON");
+        equal(JSON.stringify(result), text, `${what}: the result`);
+        if (source.startsWith("$f")) equal(got.slice(1), [1], `${what}: the argument after it`);
+      }
+    }
+    new j.Expression("$f(nope, 1, nope)").evaluate(undefined, { f });
+    ok(got.length === 3 && got[0] === undefined && got[1] === 1 && got[2] === undefined, "undefined arguments");
+    ok(Object.getPrototypeOf(values.at(-2)) === Object.prototype, "the prototype");
+    // What a host function does to its argument changes neither the input nor a binding.
+    const input = { list: [1, 2] };
+    const push = (list) => { list.push(3); return list.length; };
+    equal(new j.Expression("[$push(list), $push(list), $push($v), $count($v)]").evaluate(input, { push, v: [1] }), [3, 3, 2, 1], "copies");
+    equal(input, { list: [1, 2] }, "the input");
+    // Together they are within the size of a result, counted as they are written.
+    const twice = new j.Expression("$f($pad('', 600000, 'x'), $pad('', 600000, 'x'))");
+    equal(twice.evaluate(undefined, { f: (a, b) => a.length + b.length }), 1200000, "within the size");
+    throws(() => twice.evaluate(undefined, { f }, { maxResultSize: 1000000 }), (e) => equal([e.name, e.code], ["JlensError", "U1001"]));
+  }],
+
   ["host functions call the functions they receive", (j) => {
     const bindings = {
       apply: (f, ...args) => f(...args),
@@ -2242,16 +2432,18 @@ export const cases = [
     ok(!("value" in audited.error), "no value audited");
     usable(sum);
     sum.free();
-    // An argument of a host function, and the result of a JSONata function given to one.
+    // An argument of a host function, and the result of a JSONata function given to one, are made
+    // with no JSON text: they failed with the engine's exception until 0.41 #15.
     const arg = new j.Expression(`$n ? $n + 1 : $f(${nul})`);
-    throws(() => arg.evaluate(null, { f: (s) => s.length }), engine);
+    equal(arg.evaluate(null, { f: (s) => [s.length, s.charCodeAt(5)] }), [90e6, 0], "an argument");
     usable(arg);
     arg.free();
     const back = new j.Expression(`$n ? $n + 1 : $f(function() { ${nul} })`);
-    let thrown;
-    const f = (g) => { try { g(); } catch (e) { thrown = e; } return "caught"; };
-    equal(back.evaluate(null, { f }), "caught", "the callback throws");
-    engine(thrown);
+    equal(back.evaluate(null, { f: (g) => g().length }), 90e6, "the result of a JSONata function");
+    usable(back);
+    // The result of a host function still passes through JSON text.
+    const long = "\u0000".repeat(90e6);
+    throws(() => back.evaluate(null, { f: () => long }), engine);
     usable(back);
     back.free();
   }],

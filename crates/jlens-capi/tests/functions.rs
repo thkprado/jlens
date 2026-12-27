@@ -25,7 +25,9 @@ const FUNCTIONS: &str = r#"[
     {"name": "reach"},
     {"name": "long", "arity": 1},
     {"name": "lie", "arity": 1},
-    {"name": "probe", "arity": 1}
+    {"name": "probe", "arity": 1},
+    {"name": "hold", "arity": 1},
+    {"name": "release"}
 ]"#;
 
 /// The context the bindings are made with, which `function` checks.
@@ -38,6 +40,8 @@ thread_local! {
     /// got from its function, and the code of the error its evaluation failed with.
     static NESTED: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
     static INNER: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) };
+    /// The failure of the first function that failed in `$hold`, since the last `$release`.
+    static HELD: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 extern "C" fn function(
@@ -98,6 +102,20 @@ extern "C" fn function(
         8 => values(&json!("x".repeat(args[0].as_f64().unwrap() as usize))),
         // $lie($n): says its reply has $n bytes, and writes none
         9 => return args[0].as_f64().unwrap() as u64,
+        // $hold($f): $f(), its error caught, the first one's failure kept
+        11 => {
+            let reply = called(frame, jlens_call(frame, 0, 0));
+            let envelope: Value = serde_json::from_slice(&reply[1..]).unwrap();
+            HELD.set(HELD.get().or(envelope["failure"].as_u64()));
+            vec![REPLY_UNDEFINED]
+        }
+        // $release(): fails with the failure held, or as the exception that has its number
+        12 => error(json!({
+            "failure": HELD.take(),
+            "code": "Held",
+            "message": "one held",
+            "exception": 5
+        })),
         // $probe($f): what the exports answer that are given what they should not be
         _ => {
             // An area of a call that is not there, and one that cannot be made.
@@ -668,6 +686,40 @@ fn errors_of_host_functions_keep_their_exception_and_position() {
     assert_eq!(nested["position"], json!(24));
     // `$eval` wraps it, as any error.
     assert_eq!(failed("$eval('$fail()')", bindings)["code"], json!("D3121"));
+    assert_eq!(jlens_bindings_free(bindings), 1);
+}
+
+/// A failure that a host function caught and a later one lets through, after its call returned
+/// and among others, is its error, with its place; the last eight are kept, and one before them
+/// is an exception of the host function's own (0.41 #15). The number of the exception that the
+/// host keeps comes back with either.
+#[test]
+fn a_failure_held_for_later_is_one_of_the_last() {
+    let bindings = bindings();
+    let hold = "$hold(function() { $error('first') })";
+    let others = |n: usize| "$hold(function() { $error('other') }); ".repeat(n);
+    let source = |n: usize| format!("({hold}; {}$release())", others(n));
+    for (between, code, message) in [(0, "D3137", "first"), (7, "D3137", "first")] {
+        let error = failed(&source(between), bindings);
+        assert_eq!(
+            (&error["code"], &error["message"]),
+            (&json!(code), &json!(message))
+        );
+        // After `$error(`, where it was raised.
+        assert_eq!(error["position"], json!(26), "{between}");
+        assert_eq!(error["token"], json!("error"));
+        assert_eq!(error["hostException"], json!(5));
+    }
+    let error = failed(&source(8), bindings);
+    assert_eq!(
+        (&error["code"], &error["message"]),
+        (&json!("Held"), &json!("one held"))
+    );
+    assert_eq!(error["token"], json!("release"));
+    assert_eq!(error["hostException"], json!(5));
+    // A later evaluation has none of them.
+    assert_eq!(ok(&format!("({hold}; 1)"), bindings), json!(1));
+    assert_eq!(failed("$release()", bindings)["code"], json!("Held"));
     assert_eq!(jlens_bindings_free(bindings), 1);
 }
 

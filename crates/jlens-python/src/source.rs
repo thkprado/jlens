@@ -14,9 +14,12 @@
 //! with a lone surrogate by `str.encode`. Nor does a collection run its finalizers there: since
 //! Python 3.12 it runs only between bytecodes, never when an object is allocated. The name of a
 //! type in an error message is what `type` tells of it, not the `__name__` that a metaclass can
-//! define (`convert::type_name`, 0.40 #63). One case is left, not on free-threaded Python, where
-//! the lock is more than the GIL: on Python 3.10 and 3.11, the rare items that allocate Python
-//! objects (those two, and error messages) can start a collection.
+//! define (`convert::type_name`, 0.40 #63). Two cases are left. The order of an `OrderedDict` is
+//! its own, and CPython follows it by looking each key up, which runs the `__hash__` of a key
+//! whose class extends `str` and has its own: its entries are taken whole under the lock, and
+//! written after it (`convert::ordered`, 0.41 #15). And, not on free-threaded Python, where the
+//! lock is more than the GIL: on Python 3.10 and 3.11, the rare items that allocate Python
+//! objects (those of the two functions above, and error messages) can start a collection.
 //!
 //! The arrays and objects of a level are written as members of one [`Level`], so that each
 //! costs the core one allocation, not two. An array or object nested more than
@@ -42,6 +45,7 @@ use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::convert::{self, MAX_NESTING, Scalar};
+use crate::host::{self, Host};
 
 /// The fields an expression reads of its input, as interned `str`s, made once per expression.
 pub type Keys = HashMap<Box<str>, Py<PyString>, foldhash::fast::RandomState>;
@@ -49,20 +53,37 @@ pub type Keys = HashMap<Box<str>, Py<PyString>, foldhash::fast::RandomState>;
 /// The input itself, the only value of its level, and the evaluation's reading.
 pub struct PySource<'k, 'py>(pub Bound<'py, PyAny>, pub &'k Reading<'k>);
 
-/// What the reads of one evaluation's input share: the keys of the expression, and the first
+/// What the reads of one evaluation's input share: the keys of the expression, the first
 /// exception that is not an `Exception` a read raised, which the evaluation raises whatever its
-/// result, as it does a host function's.
+/// result, as it does a host function's, and what the last level that could not be read raised,
+/// which is the cause of the `U1004` that it stops the evaluation with (0.41 #15).
 pub struct Reading<'k> {
     keys: &'k Keys,
     fatal: RefCell<Option<PyErr>>,
+    raised: RefCell<Option<PyErr>>,
+    /// The evaluation's host functions, which are given such a `U1004` too, and so keep its
+    /// cause.
+    host: Option<&'k Host>,
 }
 
 impl<'k> Reading<'k> {
-    /// The reading of an input by an expression whose keys are `keys`.
-    pub fn new(keys: &'k Keys) -> Self {
+    /// The reading of an input by an expression whose keys are `keys`, with the functions of
+    /// `host`.
+    pub fn new(keys: &'k Keys, host: Option<&'k Host>) -> Self {
         Reading {
             keys,
             fatal: RefCell::default(),
+            raised: RefCell::default(),
+            host,
+        }
+    }
+
+    /// Gives `exception`, the `JlensError` of `err`, the exception a read raised as its cause
+    /// when `err` is the error of that read.
+    pub fn explain(&self, py: Python<'_>, exception: &PyErr, err: &jlens_core::Error) {
+        match self.host {
+            Some(host) => host.explain(py, exception, err),
+            None => host::explain(py, exception, err, self.raised.take()),
         }
     }
 
@@ -76,11 +97,30 @@ impl<'k> Reading<'k> {
         self.fatal.borrow().is_some()
     }
 
-    /// The message of `err`, raised by Python code a read ran, which stops the evaluation
-    /// with `U1004`; one that is not an `Exception` is kept, to be raised, and none of its code
-    /// runs. One raised as the text of `err` is read takes its place. PyO3's own text of an
-    /// exception lost it, and panicked on a type whose name it could not read (0.40 #63).
-    fn failed(&self, py: Python<'_>, err: PyErr) -> String {
+    /// Keeps `raised`, what a level that could not be read raised, `None` when jlens refused it:
+    /// the evaluation went past the levels before it that could not be read (one that
+    /// `$distinct` reads in case it tells items apart).
+    fn keep(&self, raised: Option<PyErr>) {
+        match self.host {
+            Some(host) => host.unread(raised),
+            None => drop(self.raised.replace(raised)),
+        }
+    }
+
+    /// The message of `failed`, why a level could not be read, which stops the evaluation with
+    /// `U1004` when it needs that level. An exception that is not an `Exception` is kept, to be
+    /// raised, and none of its code runs. One raised as the text of another is read takes its
+    /// place. PyO3's own text of an exception lost it, and panicked on a type whose name it could
+    /// not read (0.40 #63).
+    #[cold]
+    fn failed(&self, py: Python<'_>, failed: Failed) -> String {
+        let err = match failed {
+            Failed::Refused(message) => {
+                self.keep(None);
+                return message;
+            }
+            Failed::Raised(err) => err,
+        };
         let value = err.value(py);
         let mut message = convert::type_name(value);
         let fatal = if err.is_instance_of::<PyException>(py) {
@@ -90,6 +130,7 @@ impl<'k> Reading<'k> {
                         message.push_str(": ");
                         message.push_str(&text);
                     }
+                    self.keep(Some(err));
                     return message;
                 }
                 Err(fatal) => fatal,
@@ -99,6 +140,26 @@ impl<'k> Reading<'k> {
         };
         self.fatal.borrow_mut().get_or_insert(fatal);
         message
+    }
+}
+
+/// Why a level cannot be read.
+enum Failed {
+    /// jlens refuses it, and this tells why.
+    Refused(String),
+    /// Python code that the read ran raised.
+    Raised(PyErr),
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Failed {
+        Failed::Refused(message)
+    }
+}
+
+impl From<PyErr> for Failed {
+    fn from(err: PyErr) -> Failed {
+        Failed::Raised(err)
     }
 }
 
@@ -127,6 +188,17 @@ impl<'k, 'py> Level<'k, 'py> {
             None => f(&self.first),
             Some(i) => f(&self.others.borrow()[i as usize]),
         }
+    }
+
+    /// Reads values of the member at `index` with `f`, keeping what it raised when they cannot be
+    /// read ([`Reading::failed`]).
+    fn read_with<R>(
+        &self,
+        index: u32,
+        f: impl FnOnce(&Bound<'py, PyAny>) -> Result<R, Failed>,
+    ) -> Result<R, String> {
+        self.with(index, f)
+            .map_err(|e| self.reading.failed(self.first.py(), e))
     }
 
     /// A writer of the values of `member`, one level deeper; an error for a member nested
@@ -243,20 +315,28 @@ impl<'l, 'k, 'py> Writer<'l, 'k, 'py> {
     }
 
     /// Writes the items of the array, or the fields of the object, `value`.
-    fn read<'a>(mut self, value: &Bound<'py, PyAny>, sink: &mut Sink<'_, 'a>) -> Result<(), String>
+    fn read<'a>(mut self, value: &Bound<'py, PyAny>, sink: &mut Sink<'_, 'a>) -> Result<(), Failed>
     where
         'k: 'a,
         'py: 'a,
     {
         if let Ok(dict) = value.cast::<PyDict>() {
+            if let Some(entries) = convert::ordered(dict)? {
+                sink.reserve(entries.len());
+                for (key, item) in &entries {
+                    sink.key(&convert::key(key)?);
+                    self.put(sink, item)?;
+                }
+                return Ok(());
+            }
             with_critical_section(value, || {
                 sink.reserve(dict.len());
                 for (key, item) in dict.iter() {
                     sink.key(&convert::key(&key)?);
                     self.put(sink, &item)?;
                 }
-                Ok(())
-            })
+                Ok::<_, String>(())
+            })?;
         } else if let Ok(list) = value.cast::<PyList>() {
             with_critical_section(value, || {
                 let len = list.len();
@@ -265,16 +345,16 @@ impl<'l, 'k, 'py> Writer<'l, 'k, 'py> {
                     let item = list.get_item(i).map_err(|e| e.to_string())?;
                     self.put(sink, &item)?;
                 }
-                Ok(())
-            })
+                Ok::<_, String>(())
+            })?;
         } else {
             let tuple = value.cast::<PyTuple>().map_err(|e| e.to_string())?;
             sink.reserve(tuple.len());
             for item in tuple.iter() {
                 self.put(sink, &item)?;
             }
-            Ok(())
         }
+        Ok(())
     }
 }
 
@@ -284,7 +364,10 @@ where
     'py: 'a,
 {
     fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
-        Writer::new(self.1, None, None, 1).put(sink, &self.0)
+        let PySource(value, reading) = self;
+        Writer::new(reading, None, None, 1)
+            .put(sink, value)
+            .map_err(|e| reading.failed(value.py(), e.into()))
     }
 }
 
@@ -295,13 +378,13 @@ where
 {
     fn read(&self, index: u32, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
         let this = self.this.upgrade();
-        self.with(index, |member| {
+        self.read_with(index, |member| {
             self.writer(member, this.as_ref())?.read(member, sink)
         })
     }
 
     fn read_field(&self, index: u32, key: &str, sink: &mut Sink<'_, 'a>) -> Result<bool, String> {
-        self.with(index, |member| {
+        self.read_with(index, |member| {
             let Ok(dict) = member.cast::<PyDict>() else {
                 return Ok(false);
             };
@@ -313,7 +396,7 @@ where
                 Some(key) => dict.get_item(key.bind(member.py())),
                 None => dict.get_item(key),
             };
-            if let Some(item) = item.map_err(|e| self.reading.failed(member.py(), e))? {
+            if let Some(item) = item? {
                 writer.put(sink, &item)?;
             }
             Ok(true)
@@ -335,7 +418,7 @@ where
     }
 
     fn read_item(&self, index: u32, item: usize, sink: &mut Sink<'_, 'a>) -> Result<bool, String> {
-        self.with(index, |member| {
+        self.read_with(index, |member| {
             let this = self.this.upgrade();
             let mut writer = self.writer(member, this.as_ref())?;
             if let Ok(list) = member.cast::<PyList>() {

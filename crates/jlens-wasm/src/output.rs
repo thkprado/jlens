@@ -83,6 +83,9 @@ const KEY: u32 = 8;
 /// Followed by the length of a new key.
 const NEW_KEY: u32 = 9;
 
+/// The most bytes of a string that no engine refuses.
+const SHORT: usize = 1 << 20;
+
 /// Writes a result as operations for `jlensBuild`.
 #[derive(Default)]
 pub struct JsBuilder {
@@ -96,9 +99,19 @@ impl JsBuilder {
     /// Builds the JavaScript value of what was written: `undefined` for an undefined result.
     /// An exception building it throws is returned.
     pub fn finish(self, written: Option<()>) -> Result<JsValue, JsValue> {
-        match written {
-            Some(()) => build(&self.ops, &self.nums, &self.text),
-            None => Ok(JsValue::UNDEFINED),
+        if written.is_none() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        // A value that is no array or object takes no list of operations, whose call costs a
+        // host function 0.6 us for each number it is given, as much as the rest of its call
+        // (0.41 #15). A string that the engine may refuse is built by the call, which is caught.
+        match (&self.ops[..], &self.nums[..]) {
+            ([NULL], _) => Ok(JsValue::NULL),
+            ([FALSE], _) => Ok(JsValue::FALSE),
+            ([TRUE], _) => Ok(JsValue::TRUE),
+            ([NUMBER], &[number]) => Ok(JsValue::from_f64(number)),
+            ([STRING, _], _) if self.text.len() <= SHORT => Ok(JsValue::from_str(&self.text)),
+            _ => build(&self.ops, &self.nums, &self.text),
         }
     }
 

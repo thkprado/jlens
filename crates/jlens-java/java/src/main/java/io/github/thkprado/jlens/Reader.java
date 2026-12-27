@@ -131,6 +131,12 @@ final class Reader {
      */
     private final Reader outer;
 
+    /**
+     * What the application's map or list threw when the last level was asked for, {@code null}
+     * when it did not fail so.
+     */
+    private Throwable failure;
+
     /** A reader of an input of which the expression reads {@code input}. */
     Reader(Shape input) {
         this.input = input;
@@ -176,6 +182,7 @@ final class Reader {
             return 0;
         }
         if (reader == null) return 0;
+        reader.failure = null;
         try {
             return reader.answer(op, node, index, key, keyLength);
         } catch (Throwable e) {
@@ -301,8 +308,20 @@ final class Reader {
         at += 4;
     }
 
+    /**
+     * Gives {@code e} its cause, the exception that a map or list threw, when it is the error of
+     * a level that could not be read. That level is the last one asked for: the core asks for
+     * none after it.
+     */
+    void explain(JlensException e) {
+        if (failure != null && e.code().equals("U1004") && e.hostException() < 0) {
+            e.initCause(failure);
+        }
+    }
+
     /** Replaces the level being written with the failure {@code e}. */
     private void fail(Throwable e) {
+        if (!(e instanceof Unreadable)) failure = e;
         at = 4;
         byte[] message = Native.utf8(e instanceof Unreadable ? e.getMessage() : e.toString());
         room(1 + message.length);
@@ -315,7 +334,7 @@ final class Reader {
     private void fields(Map<?, ?> map, int node, Shape shape, boolean with) {
         for (Map.Entry<?, ?> field : map.entrySet()) {
             if (!(field.getKey() instanceof String name)) {
-                throw new IllegalArgumentException("a key of type " + typeName(field.getKey())
+                throw new Unreadable("a key of type " + typeName(field.getKey())
                         + " is not a string");
             }
             text(name);
