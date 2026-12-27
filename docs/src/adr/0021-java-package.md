@@ -2359,7 +2359,9 @@ document of 622 KB held 256 conversions of it, 1.6 GB.
 **Past that, an evaluation waits before it begins** (`Gate`), where it keeps no carrier. The newest
 begins first, as its caller is the likeliest to be there still. Those under way may wait for one that
 does not begin, which holds the lock they need, say: when none ends, a few more begin, and more after
-twice as long.
+twice as long. A carrier counts for 2 MiB as the watch gives them, what it may take where pages are large,
+and for these alone for the 256 KiB it takes at least. With 2 MiB, 22 in a heap of 64 MB waited for a lock
+whose owner was in the middle of those that did not begin, and there was no room for one more.
 
 Set aside:
 

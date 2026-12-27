@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
@@ -48,6 +49,7 @@ final class CarriersProbe {
         waitForAServer();
         waitForALock();
         waitForALockOfOneThatWaitsToBegin();
+        waitForALockOfOneInTheMiddle();
         waitInTheInput();
         waitInAnAudit();
         waitInsideEvaluations();
@@ -141,6 +143,51 @@ final class CarriersProbe {
             } finally {
                 lock.unlock();
             }
+        });
+    }
+
+    /**
+     * The one that has the lock comes in the middle of those that wait to begin, of which the
+     * first and the last do before the others: it does too, though the heap is small.
+     */
+    private static void waitForALockOfOneInTheMiddle() throws Exception {
+        int before = 40;
+        ReentrantLock lock = new ReentrantLock();
+        CountDownLatch taken = new CountDownLatch(1);
+        AtomicReference<Thread> owner = new AtomicReference<>();
+        AtomicInteger come = new AtomicInteger();
+        AtomicInteger inside = new AtomicInteger();
+        evaluations("waits for a lock of one in the middle of those that wait to begin", 60, n -> {
+            if (n == 0) {
+                lock.lock();
+                try {
+                    taken.countDown();
+                    until(() -> inside.get() == before - 1
+                            || come.get() == before - 1 && Gate.closed(), "the others come");
+                    owner.set(Thread.currentThread());
+                    return evaluated(n, m -> m);
+                } finally {
+                    lock.unlock();
+                }
+            }
+            try {
+                taken.await();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            if (n >= before) {
+                until(() -> owner.get() != null && switch (owner.get().getState()) {
+                    case WAITING, TERMINATED -> true;
+                    default -> false;
+                }, "the owner of the lock comes");
+            }
+            come.incrementAndGet();
+            return evaluated(n, m -> {
+                inside.incrementAndGet();
+                lock.lock();
+                lock.unlock();
+                return m;
+            });
         });
     }
 

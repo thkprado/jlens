@@ -530,7 +530,7 @@ as long as it does:
 - **Past that, an evaluation waits before it begins**, where it keeps no carrier, until another
   ends: the newest first, as its caller is the likeliest to be there still. Those under way may wait
   for one of these, which has the lock they need, say: when none ends, a few more begin now and
-  then.
+  then, each counted as 0.25 MiB beside its conversions.
 
 An evaluation that waits so still takes a platform thread, and some 0.2 MB beside what it
 converts, or 2 to 4 MB where [Linux backs all memory with large pages](#measuring-it). Where

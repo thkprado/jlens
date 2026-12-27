@@ -78,6 +78,8 @@ final class Carriers {
      * waits there, and 2 to 4 MB where Linux backs all memory with large pages.
      */
     private static final long CARRIER = 2 << 20;
+    /** The least that it takes there, by which those that others may wait for begin. */
+    private static final long LEAST = 256 << 10;
     /** The nanoseconds after which the system is asked again for a thread that it refused. */
     private static final long RETRY = TimeUnit.MINUTES.toNanos(1);
     /**
@@ -290,11 +292,14 @@ final class Carriers {
                 limit = Integer.MAX_VALUE;
             }
             // Of the pool's, those that the parallelism leaves idle hold nothing yet.
-            int room = room(Math.max(1, Math.min(all, size)), texts);
+            int active = Math.max(1, Math.min(all, size));
+            int room = room(active, texts, CARRIER);
             most = Math.min(limit, Math.max(own, Math.min(room,
                     Integer.getInteger("jdk.virtualThreadScheduler.maxPoolSize", 256))));
-            // The memory's bound and half as much again, which is still less than the limit.
-            fit = Math.max(own, room * 3L / 2);
+            // The memory's bound and half as much again, which is still less than the limit. The
+            // carriers count for the least that they take: with all of 22 waiting for one that
+            // waited to begin, a heap of 64 MB had room for no other, and none ever ended.
+            fit = Math.max(own, room(active, texts, LEAST) * 3L / 2);
             // Those that no wait may keep: the application's own, or, where the maximum leaves
             // no room for them, what it does, one at least.
             spare = Math.clamp(most - own, 1, own);
@@ -341,15 +346,16 @@ final class Carriers {
      * The carriers that there is memory for, when each one more takes as much as each of the
      * {@code active} ones. Of evaluations that waited over one shared document, 256 took
      * sixteen times what 16 did, for a conversion on each carrier. The documents, the {@code
-     * texts} and the carriers themselves may take up to an eighth of the machine's memory, or the
-     * container's, or half of what the heap may when that is less, as the application says how
-     * much its JVM is to take; and the documents up to half of their limit ({@link
-     * Document#setMemoryLimit(long)}), which would refuse evaluations. The allocator's count is no
-     * measure here: it has up to 32 MiB for each thread, of which few are written.
+     * texts} and the carriers themselves, of {@code carrier} bytes each, may take up to an eighth
+     * of the machine's memory, or the container's, or half of what the heap may when that is less,
+     * as the application says how much its JVM is to take; and the documents up to half of their
+     * limit ({@link Document#setMemoryLimit(long)}), which would refuse evaluations. The
+     * allocator's count is no measure here: it has up to 32 MiB for each thread, of which few are
+     * written.
      */
-    private static int room(int active, long texts) {
+    private static int room(int active, long texts, long carrier) {
         long documents = Math.max(1, Native.documentsHeld());
-        double times = (double) roomy / (documents + CONVERSION * texts + CARRIER * active);
+        double times = (double) roomy / (documents + CONVERSION * texts + carrier * active);
         if (Room.limit > 0) times = Math.min(times, Room.limit / 2.0 / documents);
         return (int) (active * times);
     }
