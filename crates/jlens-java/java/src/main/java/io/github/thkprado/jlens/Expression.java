@@ -12,8 +12,7 @@ import java.util.function.Supplier;
 
 /**
  * A compiled JSONata expression. Compile it once and evaluate it as often as needed, from any
- * number of threads, virtual ones included, where a {@link HostFunction} must not wait for
- * another virtual thread.
+ * number of threads, virtual ones included.
  *
  * {@snippet :
  * try (Expression expression = Expression.compile("$sum(items.price)")) {
@@ -223,8 +222,8 @@ public final class Expression implements AutoCloseable {
      * and the list whole, in its order, otherwise. The JDK's maps and lists hold their values,
      * as do those of the classes that extend them and leave the way they are read as it is, and
      * the other maps that are {@link java.io.Serializable}: the fields that the expression reads
-     * anywhere may be read of them ahead of the evaluation. On a virtual thread, one that computes
-     * its values must not wait for another virtual thread, as a {@link HostFunction} must not.
+     * anywhere may be read of them ahead of the evaluation. One that computes its values may wait
+     * for them, as a {@link HostFunction} may, on a virtual thread too.
      *
      * @param input the input
      * @return the result as Java objects, {@code null} when it is undefined or {@code null}
@@ -283,7 +282,7 @@ public final class Expression implements AutoCloseable {
         long bound = bindings.live();
         Reader reader = new Reader(inputShape());
         try {
-            return run(bindings,
+            return run(bindings, true, 0,
                     () -> ScopedValue.where(Reader.CURRENT, reader).call(() -> options.evaluate(
                             o -> Native.evaluateSource(expression, reader, input, bound, o,
                                     Native.VALUES))),
@@ -708,9 +707,16 @@ public final class Expression implements AutoCloseable {
             LongSupplier evaluation = () -> options.<Long>evaluate(
                     o -> Native.evaluateAudited(expression, in, bound, o, recorded));
             Host host = bindings.functions ? new Host(bindings) : null;
-            long reply = host == null
-                    ? evaluation.getAsLong()
-                    : ScopedValue.where(Host.CURRENT, host).call(evaluation::getAsLong);
+            int text = values == null ? 0 : values.length;
+            int at = host == null ? Carriers.NOWHERE : Carriers.enter(text);
+            long reply;
+            try {
+                reply = host == null
+                        ? evaluation.getAsLong()
+                        : ScopedValue.where(Host.CURRENT, host).call(evaluation::getAsLong);
+            } finally {
+                Carriers.leave(at);
+            }
             @SuppressWarnings("unchecked")
             Map<String, Object> decoded = (Map<String, Object>) Native.values(reply);
             return Audits.result(decoded, host);
@@ -728,7 +734,7 @@ public final class Expression implements AutoCloseable {
         long expression = live();
         long bound = bindings.live();
         try {
-            return run(bindings,
+            return run(bindings, false, input == null ? 0 : input.length,
                     () -> options.evaluate(o -> Native.evaluate(expression, input, bound, o, format)),
                     decode);
         } finally {
@@ -744,7 +750,7 @@ public final class Expression implements AutoCloseable {
         long document = input.live();
         long bound = bindings.live();
         try {
-            return run(bindings,
+            return run(bindings, false, 0,
                     () -> options.evaluate(
                             o -> Native.evaluateDocument(expression, document, bound, o, format)),
                     decode);
@@ -767,7 +773,7 @@ public final class Expression implements AutoCloseable {
         byte[] list = listed.bytes();
         long bound = bindings.live();
         try {
-            return run(bindings,
+            return run(bindings, false, 0,
                     () -> options.evaluate(o -> Native.evaluateDocumentWith(expression, document,
                             list, bound, o, format)),
                     decode);
@@ -785,16 +791,23 @@ public final class Expression implements AutoCloseable {
      * with a {@link Host}, and an error that stands for an exception of theirs throws it again.
      * One that the documents' memory limit refused runs again, once, when there may be room for
      * its conversions since: they are made before the expression runs, and so before any host
-     * function.
+     * function. One that may call Java back, for a host function or to {@code read} its input,
+     * tells the {@link Carriers}, with the bytes of its JSON {@code text}, 0 for none.
      */
-    private static <T> T run(Bindings bindings, Supplier<byte[]> evaluation,
-            Function<byte[], T> decode) {
+    private static <T> T run(Bindings bindings, boolean read, long text,
+            Supplier<byte[]> evaluation, Function<byte[], T> decode) {
         Host host = bindings.functions ? new Host(bindings) : null;
         boolean again = false;
         while (true) {
-            byte[] reply = host == null
-                    ? evaluation.get()
-                    : ScopedValue.where(Host.CURRENT, host).call(evaluation::get);
+            byte[] reply;
+            int at = read || host != null ? Carriers.enter(text) : Carriers.NOWHERE;
+            try {
+                reply = host == null
+                        ? evaluation.get()
+                        : ScopedValue.where(Host.CURRENT, host).call(evaluation::get);
+            } finally {
+                Carriers.leave(at);
+            }
             try {
                 T result = decode.apply(reply);
                 if (again) Room.served(true);

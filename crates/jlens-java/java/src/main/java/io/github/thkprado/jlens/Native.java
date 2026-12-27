@@ -71,6 +71,8 @@ final class Native {
     private static final MethodHandle OPTIONS_NEW = function("jlens_options_new", U64, U64);
     private static final MethodHandle OPTIONS_FREE = function("jlens_options_free", U32, U64);
     private static final MethodHandle DOCUMENT_TAKE = function("jlens_document_take", U64, U64, U64, U32);
+    private static final MethodHandle DOCUMENT_IN =
+            function("jlens_document_in", U64, U64, USIZE, USIZE, U32);
     private static final MethodHandle DOCUMENT_FREE = function("jlens_document_free", U32, U64);
     private static final MethodHandle DOCUMENT_DROPPED = function("jlens_document_dropped", U32, U64);
     private static final MethodHandle DOCUMENT_MEMORY = function("jlens_document_memory", U64, U64);
@@ -359,6 +361,28 @@ final class Native {
         }
     }
 
+    /**
+     * Makes a document of {@code text}, with the JSON text {@code read} of the fields to keep,
+     * empty for all, read as {@code flags} say: its handle. Both go through the scratch buffer,
+     * one after the other, and so does the reply, so that a small document makes no buffer
+     * (0.41 #14): together they are no longer than the buffer a thread keeps ({@link #KEPT}).
+     */
+    static long documentIn(byte[] text, byte[] read, int flags) {
+        int slot = slot();
+        Scratch scratch = acquire(slot, text.length + read.length);
+        try {
+            MemorySegment bytes = scratch.bytes();
+            MemorySegment.copy(text, 0, bytes, ValueLayout.JAVA_BYTE, 0, text.length);
+            MemorySegment.copy(read, 0, bytes, ValueLayout.JAVA_BYTE, text.length, read.length);
+            return handle(reply((long) DOCUMENT_IN.invokeExact(scratch.handle(),
+                    (long) text.length, (long) read.length, flags), scratch));
+        } catch (Throwable e) {
+            throw failed(e);
+        } finally {
+            release(slot, scratch);
+        }
+    }
+
     private static void documentFree(long document) {
         try {
             int _ = (int) DOCUMENT_FREE.invokeExact(document);
@@ -640,7 +664,7 @@ final class Native {
      * evaluations wrote there and to their replies, and an input or a reply past this goes in a
      * buffer of its own, made and freed by its evaluation.
      */
-    private static final int KEPT = 64 * 1024;
+    static final int KEPT = 64 * 1024;
 
     /** The slots of the pool of scratch buffers, by thread. */
     static final int SLOTS = 64;
@@ -1082,7 +1106,11 @@ final class Native {
 
     /** Reads and frees reply {@code reply}: the handle it holds. A reply holding an error throws it. */
     static long handle(long reply) {
-        byte[] bytes = take(reply);
+        return handle(take(reply));
+    }
+
+    /** The handle that reply {@code bytes} holds. A reply holding an error throws it. */
+    private static long handle(byte[] bytes) {
         return switch (bytes[0]) {
             case REPLY_HANDLE -> {
                 long handle = 0;

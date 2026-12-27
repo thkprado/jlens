@@ -49,10 +49,11 @@
 //! `U2002` for an unknown or freed handle, `U2003` for an expression that is not UTF-8,
 //! `U2004` for a panic, `U2005` for an argument that is not in its form (its `token` says
 //! which: `options`, `read`, `reads`, `result`, `reader`, `functions`, `variables`, `values`,
-//! `function`, `reply`, `audit`, `schema`, `sources`, `service`, `uses`, `renames`, `input` or
-//! `documents`), and `U1001` when a table of handles is full. A `U1001` with the token
+//! `function`, `reply`, `audit`, `schema`, `sources`, `service`, `uses`, `renames`, `input`,
+//! `flags` or `documents`), and `U1001` when a table of handles is full. A `U1001` with the token
 //! `documents` is the refusal of the documents' memory limit ([`documents`]), before an
-//! evaluation runs: the host may make room and call again. An unknown handle is reported
+//! evaluation runs and once the threads have made what room they could: the host may make more,
+//! as by freeing the documents it dropped, and call again. An unknown handle is reported
 //! before anything wrong with what the other handles hold; those a buffer lists, once the list
 //! is in its form. A reply handle of 0 means that no
 //! buffer could be made for the reply. A reader that fails, or writes a level not in its form,
@@ -73,7 +74,8 @@
 //! ([`api::evaluate_document_with`]). An evaluation whose input is there, or in another buffer
 //! its thread found before, makes no buffer and takes the lock of no table; before, a buffer
 //! made and freed for each input was four to six locks of the table of buffers an evaluation,
-//! at which threads waited for one another (0.40 #48).
+//! at which threads waited for one another (0.40 #48). A document is made from it too, with a
+//! copy of the text there and no buffer ([`api::document_in`], 0.41 #14).
 //!
 //! # Objects
 //!
@@ -180,7 +182,8 @@ pub fn version() -> u64 {
 
 /// Runs `f`, and `fallback` with the panic's payload if `f` panics, so that no panic unwinds
 /// into the caller of an export. First, this thread drops its conversions of the documents
-/// freed since its last call ([`documents`]).
+/// freed since its last call; and as it begins and as it ends, some of the others when a thread
+/// waits for room under the documents' memory limit ([`documents`]).
 pub fn guarded<R>(fallback: impl FnOnce(Box<dyn Any + Send>) -> R, f: impl FnOnce() -> R) -> R {
     // Unwind safety: what a panic can leave half-done is the evaluation's own state, which is
     // dropped; the tables take their locks back from a poisoned mutex, and are never left in
@@ -189,7 +192,10 @@ pub fn guarded<R>(fallback: impl FnOnce(Box<dyn Any + Send>) -> R, f: impl FnOnc
         note_own_stack();
         documents::sweep_if_freed();
         api::sweep_if_freed();
-        f()
+        documents::give_way();
+        let result = f();
+        documents::give_way();
+        result
     }))
     .unwrap_or_else(fallback)
 }

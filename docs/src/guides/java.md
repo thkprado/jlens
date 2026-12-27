@@ -152,8 +152,8 @@ customer, `rows[id = 5].customer.name` asks every row for its `id`, and the one 
   it may fill.
 - **What it throws** ends the evaluation with `U1004` where the expression reads the value, and
   does no harm where it does not.
-- **On a virtual thread**, a view that waits, for a query say, holds more than its own thread:
-  [Threads](#threads) says when that is not safe.
+- **It may wait**, for a query say, on a virtual thread too
+  ([Evaluations that wait](#evaluations-that-wait)).
 
 A map that holds its values has nothing to lose by being asked, so its fields that the expression
 reads anywhere are read together, with the level the map is in, also where a predicate then
@@ -260,7 +260,7 @@ Only some of jlens's allocations can fail with an exception:
 | The UTF-8 `byte[]` of `fromJson(String)`, the copy of a reply into the heap, the Java objects `evaluate` returns | `OutOfMemoryError` from the heap, as for any Java object |
 | The native copy of a document's text, of an expression's or a schema's, or of any other buffer the package fills | `OutOfMemoryError` (`jlens: no buffer of … bytes`), and the JVM goes on |
 | A string, an array or a result past `maxStringLength`, `maxArrayLength` or `maxResultSize` ([Limits](#limits)) | `JlensException` `U1001`, checked before allocating |
-| A document's text or a thread's conversion of it past the documents' limit ([A limit on the documents](#a-limit-on-the-documents)), when one is set | `JlensException` `U1001`, checked before allocating |
+| A document's text or a thread's conversion of it past the documents' limit ([A limit on the documents](#a-limit-on-the-documents)), when one is set and nothing makes room for it | `JlensException` `U1001`, checked before allocating |
 | Anything else jlens allocates: a document's conversion, on each thread, when no limit is set, an evaluation's working memory, its reply | the process ends: `memory allocation of … bytes failed` on standard error, then `SIGABRT` (exit status 134 on Linux), with no exception and no `hs_err` file |
 
 When it does end, every evaluation in the JVM ends with it. On Linux, though, an allocation
@@ -293,27 +293,38 @@ What the documents hold together can be limited for the process, with
 `Document.setMemoryLimit(bytes)`: the text of each, counted when the document takes the copy of it
 in native memory, and each thread's conversion of each, counted by the conversion before it
 allocates. So each thread that makes a document may hold one text more for a moment. A
-document that would pass the limit is not made, and an evaluation whose thread's conversion
-would pass it fails: both throw a `JlensException` with the code `U1001` on the thread that
-asked, holding nothing of it, while the other documents and evaluations go on. A text's bytes
-are given back when its document is closed, a conversion's when its thread drops it (at its next
-call into jlens once the document is closed, or when it ends); `Document.memoryHeld()` says what
-they hold now. The error's `token()` is `documents`, which tells it from the other limits'
-`U1001`.
+document that finds no room under the limit is not made, and an evaluation whose thread's
+conversion finds none fails: both throw a `JlensException` with the code `U1001` on the thread
+that asked, holding nothing of it, while the other documents and evaluations go on. A text's
+bytes are given back when its document is closed, a conversion's when its thread drops it;
+`Document.memoryHeld()` says what they hold now. The error's `token()` is `documents`, which
+tells it from the other limits' `U1001`.
 
 ```java
 {{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:documents_limit}}
 ```
 
-A document dropped without being closed holds its memory until the JVM collects
-([Native objects](#native-objects)). So before the limit refuses, jlens has the JVM collect, with
-`System.gc()`, frees the documents it found, and tries once more, as the JDK does for its direct
-buffers. An application that closes its documents gains nothing by that, and a
-collection stops all its threads: after one that made no room, no other is asked for during 20
-times what it took, and twice as long after each that found no document at all, up to 10 minutes.
-The larger the heap in use, the longer it takes (24 ms with 400 MB of live objects): with G1, the
-JVM's default on servers, `-XX:+ExplicitGCInvokesConcurrent` has most of it done while the threads
-run. A JVM run with `-XX:+DisableExplicitGC` ignores the call, and the refusal stands.
+Before the limit refuses, others make room, in this order:
+
+- **The thread's own conversions** that no evaluation uses are dropped, those used the longest ago
+  first. It converts a document again when it next evaluates against it, so that a limit with
+  room for the conversions in use alone works, and costs the time of converting.
+- **The other threads'** are dropped by each of them, as its next call into jlens begins or ends.
+  The thread that needs the room waits for that: 50 ms while nothing changes, a second at most.
+  After one that waited in vain, none waits for 200 ms, unless a conversion is dropped.
+- **Documents dropped without being closed** hold their memory until the JVM collects ([Native
+  objects](#native-objects)). So jlens has it collect, with `System.gc()`, frees the documents it
+  found, and tries once more, as the JDK does for its direct buffers. An application that closes
+  its documents gains nothing by that, and a collection stops all its threads: after one that made
+  no room, no other is asked for during 20 times what it took, and twice as long after each that
+  found no document at all, up to 10 minutes. The larger the heap in use, the longer it takes
+  (24 ms with 400 MB of live objects): with G1, the JVM's default on servers,
+  `-XX:+ExplicitGCInvokesConcurrent` has most of it done while the threads run. A JVM run with
+  `-XX:+DisableExplicitGC` ignores the call, and the refusal stands.
+
+A thread that calls jlens no more gives nothing back until the document is closed or the thread
+ends. Making a document converts it on the thread that makes it, so one that only makes documents
+for others to use, such as the loader of a cache, had better end once it has.
 
 The limit complements the budget above rather than replacing it. The application knows a
 document's size before it reads it, so its budget decides which documents to admit; the limit
@@ -377,6 +388,13 @@ while the system gets it back when mimalloc next returns memory: after six threa
 converted a document ended, the count read 64 MiB with 190 MiB still committed for jlens, which
 the next conversions used again. To watch the process there, read its own commit beside the
 count.
+
+Each thread that evaluates takes a region of 32 MiB for itself, however little it writes there, so
+on Linux and macOS the count says little of many threads that evaluate small inputs: with 200
+evaluations that [wait](#evaluations-that-wait), each on a carrier of its own, it read 33 MB for
+each on Linux, where the resident size grew by 0.14 MB for each. It grew by 2.1 MB where the
+system backs all memory with large pages (`always` in
+`/sys/kernel/mm/transparent_hugepage/enabled`), as some distributions have it.
 
 On a document like the table's (80,000 items of the same eight fields, 22.6 MB of text, whole),
 `memorySize()` counted 5.1 times the text, and on Windows the count went from 32 to 128 MiB,
@@ -451,13 +469,16 @@ needs the room.
 The JAR carries the native library of each platform it supports. At first use, the package copies
 the library of the running platform to a directory of its own in `java.io.tmpdir`, named after
 the user and the library's content, and loads it from there; later JVMs find it there, read it to
-check that it is whole, and write it again if it is not.
+check that it is whole, and write it again if it is not. The JAR lists the library's length and
+checksum, so that only the JVM that copies it reads it there.
 
 - **The directory is the user's alone**, as whoever can write there could have the application run
   code of theirs. The package makes it so, and refuses one that is a link, that another user owns
   or that others may write to. On Windows, where a new directory lets in whom the temporary
   directory does, it takes their permission to write from a directory of the user's own. A volume
   that keeps no permissions, such as one formatted as FAT, leaves only the content to check.
+- **What the JAR holds is checked** against the checksum it lists, which the JDK does not do: a
+  damaged library is refused with an `UnsatisfiedLinkError`, where it would end the JVM.
 - **When it cannot be loaded**, the `UnsatisfiedLinkError` says why and names the two settings that
   lead out of it: `java.io.tmpdir`, for a directory of the user's, and `jlens.library`, the path of
   the library to load from elsewhere, such as where the temporary directory is mounted `noexec`.
@@ -478,32 +499,45 @@ An evaluation runs on the calling thread, the carrier thread for a virtual threa
 evaluations of one expression on several threads proceed in parallel. A virtual thread stays on
 its carrier during an evaluation, as during any native call.
 
-**On a virtual thread, an evaluation must not wait for another virtual thread.** A
-[host function](#host-functions), or a [view](#views-of-the-applications-data) of the input, that
-waits keeps its carrier, and the JDK adds none in its place. Once as many evaluations wait as
-there are carriers (one for each core, by default), the virtual threads they wait for have none
-to run on, and every virtual thread of the JVM stops for good. No limit of an evaluation ends it,
-`timeout` included, which is looked at between the steps of the expression, not inside a call.
-These wait for another virtual thread:
+### Evaluations that wait
 
-- a task given to an executor of virtual threads, and its `get()`;
-- a lock, or a connection of a pool, that a virtual thread holds while it waits for something;
-- **on Linux, any answer read from a socket**, a database's or an HTTP server's: the JDK watches
-  the sockets there from virtual threads of its own, in Java 25 and in 27.
-
-With two carriers, not one of 16 evaluations whose host function did the first or the last had
-ended after 6 seconds. What only computes, sleeps or waits for a platform thread is safe, and
-keeps its carrier busy that long.
-
-So evaluate the expressions that wait on platform threads, which keep no carrier, from the
-virtual threads that need their results:
+What an evaluation calls may wait, on a virtual thread too: a [host function](#host-functions), or
+a [view](#views-of-the-applications-data) of the input, that asks a service, or takes a lock or a
+connection of a pool.
 
 ```java
-{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:platform_threads}}
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:waiting}}
 ```
 
-Or fetch what the expression [reads](#the-fields-an-expression-reads) first, and evaluate it
-against what was fetched.
+On a virtual thread, that keeps the carrier meanwhile, and the JVM has one for each core. With all
+of them kept, no virtual thread would run any more: neither the one that has the lock or the
+connection nor, on Linux, the JDK's own, which learn that a socket has received an answer. The
+JDK adds no carrier for a native call. So jlens has it add one for each evaluation that waits, for
+as long as it does:
+
+- **A thread of jlens's looks**, every 10 ms, at the evaluations on virtual threads that may call
+  Java, and sets the parallelism of the JVM's scheduler, by the interface that the JDK has for it
+  (`jdk.management.VirtualThreadSchedulerMXBean`). An evaluation that computes gets no carrier. The
+  application may set the parallelism too, at any time: jlens adds to that. A runtime image
+  made with `jlink` needs the module `jdk.management`, without which there are no more carriers.
+- **The carriers stay within the scheduler's own maximum**, the system property
+  `jdk.virtualThreadScheduler.maxPoolSize`, 256 by default.
+- **They stay within the memory**, as each has [its conversion](#what-a-document-costs) of the
+  documents that it evaluates against, and some memory of its own, counted as 2 MiB. With the
+  documents and the JSON texts under evaluation, that may take an eighth of the memory of the
+  machine, or of the container, or half of what the heap may take when that is less. With [a limit
+  on the documents](#a-limit-on-the-documents), they may take half of it.
+- **Past that, an evaluation waits before it begins**, where it keeps no carrier, until another
+  ends: the newest first, as its caller is the likeliest to be there still. Those under way may wait
+  for one of these, which has the lock they need, say: when none ends, a few more begin now and
+  then.
+
+An evaluation that waits so still takes a platform thread, and some 0.2 MB beside what it
+converts, or 2 to 4 MB where [Linux backs all memory with large pages](#measuring-it). Where
+thousands wait at a time, fetch what the expression [reads](#the-fields-an-expression-reads)
+first, and evaluate it against what was fetched.
+
+### What threads keep
 
 Each operating system thread remembers the expressions, bindings and options it has used, so
 that threads evaluating thousands of expressions in turn wait for no lock: about 70 bytes for
@@ -513,27 +547,31 @@ nothing more to do; each of those drops its 70 bytes at its next call into jlens
 
 JSON text and Java objects cross into the native library in a buffer the package keeps for the
 evaluating thread, and the result comes back in it, so that threads evaluating small inputs
-wait for no lock either, and allocate no native memory for them. The package keeps these
+wait for no lock either, and allocate no native memory for them. The text of a `Document` crosses
+in it too, and is copied from there. The package keeps these
 buffers for as long as its classes are loaded: up to 64 of them, and up to three more beside
 each where threads that share one evaluate at the same time. Each is 4 KiB at first and as large
 as the inputs written in it and the results read from it, up to 64 KiB, so they hold 4 MiB
 at most as a rule, and 16 MiB at the very most. A longer text, a
 longer level of Java objects or a longer result has native memory of its own while its
-evaluation runs, made and freed through a table the threads share: many threads that evaluate
-such inputs, or get such results, at once may wait there for one another.
+evaluation runs, or its document is made, made and freed through a table the threads share: many
+threads that evaluate such inputs, or get such results, at once may wait there for one another.
 
 A `Document` used by several threads is converted once more on each operating system thread,
 the first time that thread evaluates against it, and a thread keeps its conversion until the
-document is closed. After that, each thread drops its conversion at its next call into jlens: a
-carrier thread that never evaluates again keeps at most one conversion per document closed.
+document is closed, or until another needs its room under
+[the documents' limit](#a-limit-on-the-documents). Once a document is closed, each thread drops its
+conversion at its next call into jlens: a carrier thread that never evaluates again keeps at most
+one conversion per document closed.
 
 Virtual threads share their carriers, so a document evaluated from many virtual threads is
 converted once per carrier that runs one of them: as many as the cores, by default
-(`jdk.virtualThreadScheduler.parallelism`), and more when the scheduler adds carriers in place
-of blocked ones, up to `jdk.virtualThreadScheduler.maxPoolSize` (256 by default). A large
-document evaluated from a virtual thread per task can thus cost a conversion per core: evaluate
-it from a bounded pool of platform threads instead, and its conversions are as many as the pool's
-threads.
+(`jdk.virtualThreadScheduler.parallelism`), and more [while evaluations
+wait](#evaluations-that-wait), as the memory allows. A large document evaluated from a virtual
+thread per task can thus cost a conversion per core: evaluate it from a bounded pool of platform
+threads instead, and its conversions are as many as the pool's threads.
+
+### The stack a thread needs
 
 The evaluation grows its stack as it needs, so threads with a small stack (`-Xss`, or a
 platform thread's `stackSize`) work: an evaluation nested too deep stops with `D1011` or
@@ -579,9 +617,9 @@ an arity or a signature:
   higher-order functions how many arguments to pass: `$map` passes the index only to functions
   of two or more. An invalid signature throws a `JlensException`.
 - **Asynchronous functions are not supported.** A function that returns a `CompletionStage` or
-  a `Future` fails with `U1002`. Fetch what the expression needs before evaluating it. A function
-  may wait for its result itself, but not for another virtual thread when it runs on one:
-  [Threads](#threads) says why.
+  a `Future` fails with `U1002`. Fetch what the expression needs before evaluating it, or have the
+  function wait for its result itself, on a virtual thread too
+  ([Evaluations that wait](#evaluations-that-wait)).
 - **Precedence:** a variable and a function cannot share a name in one `Bindings`, as binding one
   replaces the other; both replace a built-in function of the same name. There is no
   `registerFunction`: `Bindings` are made once and serve every expression.
@@ -784,7 +822,7 @@ dropped, their recorded descendants going to their parent, and `truncated()` is 
 | Entries of a regular expression's backtrack stack (`maxBacktrackStack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in a value that is read, returned, compared or serialized | 1,000 levels | `U1001` |
-| The thread's own stack left to call a host function, or the reader of a Java input ([Threads](#threads)) | 256 KiB | `U1001`, `U1004` |
+| The thread's own stack left to call a host function, or the reader of a Java input ([The stack a thread needs](#the-stack-a-thread-needs)) | 256 KiB | `U1001`, `U1004` |
 
 The size of the result counts a value each time it appears, as the JSON text does, and also
 limits the arguments passed to a host function. The stack grows as needed, so the depth limit is

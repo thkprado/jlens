@@ -20,6 +20,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 
 class DocumentTest {
@@ -178,6 +179,64 @@ class DocumentTest {
             }
             assertTrue(document.memorySize() > TEXT.length());
         }
+    }
+
+    /**
+     * A small document's text, and the fields it keeps, go through the thread's scratch buffer,
+     * and a larger one's in buffers of their own (0.41 #14): the sizes on both sides, alike, on
+     * threads that make them at once.
+     */
+    @Test
+    void textsOfEverySizeMakeTheirDocument() throws Exception {
+        Read read = Read.fromJson("{\"a\":true}");
+        int kept = read.toJson().length();
+        DocumentOptions noNulls = DocumentOptions.DEFAULTS.withDropNullFields(true);
+        try (Expression all = Expression.compile("[$length(a), b, $exists(c)]");
+                ExecutorService threads = Executors.newFixedThreadPool(4)) {
+            List<Future<Void>> tasks = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                tasks.add(threads.submit(() -> {
+                    for (int size : new int[] {100, 5_000, Native.KEPT - kept, Native.KEPT, 200_000}) {
+                        for (int length = size - 1; length <= size + 1; length++) {
+                            String around = "{\"a\":\"\",\"b\":\"\u00e9\",\"c\":null}";
+                            int a = length - around.getBytes(StandardCharsets.UTF_8).length;
+                            byte[] text = around.replaceFirst("\"\"", "\"" + "x".repeat(a) + "\"")
+                                    .getBytes(StandardCharsets.UTF_8);
+                            assertEquals(length, text.length);
+                            try (Document whole = Document.fromJson(text);
+                                    Document bare = Document.fromJson(text, null, noNulls);
+                                    Document cut = Document.fromJson(text, read)) {
+                                assertEquals(List.of((long) a, "\u00e9", true), all.evaluate(whole));
+                                assertEquals(List.of((long) a, "\u00e9", false), all.evaluate(bare));
+                                assertEquals(List.of((long) a, false), all.evaluate(cut));
+                            }
+                            // No JSON, for want of its last byte.
+                            assertEquals("U2001", assertThrows(JlensException.class,
+                                    () -> Document.fromJson(Arrays.copyOf(text, text.length - 1)))
+                                    .code());
+                        }
+                    }
+                    return null;
+                }));
+            }
+            for (Future<Void> task : tasks) task.get();
+        }
+    }
+
+    /**
+     * A small document makes no buffer (0.41 #14), which the C API makes in the entry that was
+     * freed last, of the next generation. The Cleaner may free another meanwhile.
+     */
+    @Test
+    void aSmallDocumentMakesNoBuffer() {
+        assertTrue(IntStream.range(0, 100).anyMatch(_ -> {
+            long before = Native.bufferNew(1);
+            Native.free(before);
+            Document.fromJson("[1]", Read.WHOLE).close();
+            long after = Native.bufferNew(1);
+            Native.free(after);
+            return after - before == 1L << 32;
+        }));
     }
 
     @Test

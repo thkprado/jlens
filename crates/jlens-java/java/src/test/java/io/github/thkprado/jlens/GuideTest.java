@@ -11,20 +11,20 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -252,35 +252,34 @@ class GuideTest {
     }
 
     @Test
-    void platformThreads() throws Exception {
-        ExecutorService requests = Executors.newVirtualThreadPerTaskExecutor();
-        // Answered by a virtual thread, which needs a carrier.
-        HostFunction fetchRate = args -> {
-            try {
-                return requests.submit(() -> args.get(0).equals("south") ? 2.0 : 1.5).get();
-            } catch (InterruptedException | ExecutionException e) {
-                throw new IllegalStateException(e);
+    void evaluationsThatWait() throws Exception {
+        List<Map<String, Object>> orders =
+                Collections.nCopies(200, Map.of("region", "south", "weight", 5));
+        List<Future<Object>> costs = new ArrayList<>();
+        // ANCHOR: waiting
+        try (Bindings bindings = Bindings.builder()
+                        // Asks a service, and waits for its answer.
+                        .function("rate", 1, args -> fetchRate((String) args.get(0)))
+                        .build();
+                Expression shipping = Expression.compile("weight * $rate(region)");
+                ExecutorService requests = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (Map<String, Object> order : orders) {
+                costs.add(requests.submit(() -> shipping.evaluate(order, bindings)));
             }
-        };
-        Map<String, Object> order = Map.of("region", "south", "weight", 5);
-        List<Future<Object>> served = new ArrayList<>();
-        // ANCHOR: platform_threads
-        // Once, at start-up: as many threads as evaluations may wait at a time.
-        ExecutorService evaluations = Executors.newFixedThreadPool(64);
+        }
+        // ANCHOR_END: waiting
+        for (Future<Object> cost : costs) assertEquals(10L, cost.get());
+    }
 
-        Bindings bindings = Bindings.builder().function("rate", 1, fetchRate).build();
-        Expression shipping = Expression.compile("weight * $rate(region)");
-
-        // Each request, on a virtual thread, which gives its carrier back until the result is there:
-        Callable<Object> request =
-                () -> evaluations.submit(() -> shipping.evaluate(order, bindings)).get();
-        // ANCHOR_END: platform_threads
-        for (int i = 0; i < 200; i++) served.add(requests.submit(request));
-        for (Future<Object> cost : served) assertEquals(10L, cost.get(30, TimeUnit.SECONDS));
-        shipping.close();
-        bindings.close();
-        evaluations.shutdown();
-        requests.shutdown();
+    /** Answered by a virtual thread, which needs a carrier. */
+    private static double fetchRate(String region) {
+        FutureTask<Double> answer = new FutureTask<>(() -> region.equals("south") ? 2.0 : 1.5);
+        Thread.startVirtualThread(answer);
+        try {
+            return answer.get();
+        } catch (InterruptedException | ExecutionException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @Test

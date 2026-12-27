@@ -245,21 +245,19 @@ impl Document {
     /// the conversion fails with `U1001`, having given back what it counted and freed what it
     /// allocated.
     pub fn new_within(json: &JsonValue, budget: &Arc<MemoryBudget>) -> crate::Result<Self> {
-        let mut keys = Keys::counted(Counting::new(budget));
-        let value = Value::from_json_counted(json, &mut keys);
-        let Some(counting) = keys.take_counting() else {
-            return Ok(Document::of(value));
-        };
-        if counting.refused() {
-            // Freed before the budget is given back.
-            drop(value);
-            return Err(counting.finish().err().unwrap_or_else(|| budget.refusal()));
+        let mut counting = Counting::new(budget);
+        loop {
+            let mut keys = Keys::counted(counting);
+            let value = Value::from_json_counted(json, &mut keys);
+            counting = match keys.take_counting() {
+                Some(refused) if refused.refused() => {
+                    // Freed before the budget is given back.
+                    drop((value, keys));
+                    refused.again()?
+                }
+                counted => return Ok(Document::counted(value, counted)),
+            };
         }
-        let charge = counting.finish()?;
-        Ok(Document {
-            value,
-            charge: Some(charge),
-        })
     }
 
     /// Serializes a Rust value straight into the internal representation, without a
@@ -361,9 +359,14 @@ impl Document {
     }
 
     fn of(value: Value<'static>) -> Self {
+        Document::counted(value, None)
+    }
+
+    /// The document of a conversion, which `counting` counted if it was counted.
+    fn counted(value: Value<'static>, counting: Option<Counting>) -> Self {
         Document {
             value,
-            charge: None,
+            charge: counting.map(Counting::finish),
         }
     }
 
@@ -429,34 +432,23 @@ fn parse_counted<const DROP: bool>(
     read: Option<&Read>,
     budget: &Arc<MemoryBudget>,
 ) -> Result<Document, ParseError> {
-    let mut keys = Keys::counted(Counting::new(budget));
-    let parsed = match read {
-        None => parse_seed(text, ValueSeed::<true, DROP>(&mut keys, 0, PhantomData)),
-        Some(read) => parse_seed(text, CutSeed::<true, DROP>(&mut keys, read, 0, PhantomData)),
-    };
-    let counting = keys.take_counting();
-    match (parsed, counting) {
-        // A root object whose index passed the limit once it was read: freed before the
-        // budget is given back, as `new_within` does.
-        (Ok(value), Some(counting)) if counting.refused() => {
-            drop(value);
-            Err(ParseError::Limit(
-                counting.finish().err().unwrap_or_else(|| budget.refusal()),
-            ))
-        }
-        (Ok(value), Some(counting)) => match counting.finish() {
-            Ok(charge) => Ok(Document {
-                value,
-                charge: Some(charge),
-            }),
-            Err(error) => Err(ParseError::Limit(error)),
-        },
-        (Err(error), Some(counting)) if counting.refused() => match counting.finish() {
-            Err(error) => Err(ParseError::Limit(error)),
-            Ok(_) => Err(ParseError::Json(error)),
-        },
-        (Err(error), _) => Err(ParseError::Json(error)),
-        (Ok(value), None) => Ok(Document::of(value)),
+    let mut counting = Counting::new(budget);
+    loop {
+        let mut keys = Keys::counted(counting);
+        let parsed = match read {
+            None => parse_seed(text, ValueSeed::<true, DROP>(&mut keys, 0, PhantomData)),
+            Some(read) => parse_seed(text, CutSeed::<true, DROP>(&mut keys, read, 0, PhantomData)),
+        };
+        counting = match (parsed, keys.take_counting()) {
+            // A value too: a root object whose index passed the limit once it was read. Freed
+            // before the budget is given back, as `new_within` does.
+            (parsed, Some(refused)) if refused.refused() => {
+                drop((parsed, keys));
+                refused.again().map_err(ParseError::Limit)?
+            }
+            (Ok(value), counted) => return Ok(Document::counted(value, counted)),
+            (Err(error), _) => return Err(ParseError::Json(error)),
+        };
     }
 }
 
@@ -1126,7 +1118,7 @@ mod tests {
         assert!(!counting.count(usize::MAX));
         assert!(counting.refused());
         assert!(!counting.count(1), "refused from then on");
-        assert_eq!(counting.finish().unwrap_err().code(), "U1001");
+        assert_eq!(counting.again().err().unwrap().code(), "U1001");
         assert_eq!(shared.held(), 0);
     }
 

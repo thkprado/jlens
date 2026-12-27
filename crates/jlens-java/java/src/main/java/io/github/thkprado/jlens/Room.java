@@ -9,7 +9,8 @@ import java.util.function.Supplier;
 
 /**
  * Makes room under the documents' memory limit ({@link Document#setMemoryLimit(long)}), by having
- * the JVM collect the documents dropped without being closed (0.41 #14).
+ * the JVM collect the documents dropped without being closed (0.41 #14), once the threads'
+ * conversions have made none: the C API has them do so before it refuses ({@code documents.rs}).
  *
  * <p>A document's object is a few bytes of the heap over what may be hundreds of megabytes of
  * native memory: the heap never fills up for its sake, so nothing asks for the collection that
@@ -31,6 +32,9 @@ final class Room {
     private static final int REST = 20;
     /** The longest time during which none is asked for, in nanoseconds. */
     private static final long LONGEST = TimeUnit.MINUTES.toNanos(10);
+
+    /** The documents' memory limit as last set, 0 for none. */
+    static volatile long limit;
 
     /** The documents open, and those dropped that no collection found yet. */
     private static final Set<Open> OPEN = ConcurrentHashMap.newKeySet();

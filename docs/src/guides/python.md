@@ -161,17 +161,25 @@ application that keeps many documents sizes a budget with them, as the same sect
 What the documents hold together can be limited for the process, with
 `jlens.set_documents_memory_limit(bytes)`: the source of each, and each thread's conversion of
 each, counted by the conversion before it allocates (the JSON a Python value converts to is
-counted once made). A document that would pass the limit is not made, and an evaluation whose
-thread's conversion would pass it fails: both raise a `JlensError` with the code `U1001` and the
-token `documents`, which tells this limit from the others, on the thread that asked, holding
+counted once made). A document that finds no room under the limit is not made, and an evaluation
+whose thread's conversion finds none fails: both raise a `JlensError` with the code `U1001` and
+the token `documents`, which tells this limit from the others, on the thread that asked, holding
 nothing of it, while the other documents and evaluations go on. A source's bytes are given back
-when its document is gone, a conversion's when its thread drops it (at its next conversion, or
-when it ends); `jlens.documents_memory_held()` says what they hold now. There is no limit until
-one is set.
+when its document is gone, a conversion's when its thread drops it;
+`jlens.documents_memory_held()` says what they hold now. There is no limit until one is set.
 
 ```python
 {{#include ../../../crates/jlens-python/tests/guide/document.py:limit}}
 ```
+
+Before the limit refuses, conversions that no evaluation uses make room. The thread drops its own
+first, those used the longest ago before the others; then the other threads drop theirs, each as
+its next call into jlens begins or ends, while the first waits: 50 ms while nothing changes, a
+second at most. A thread converts a document again when it next evaluates against it, so that a
+limit with room for the conversions in use alone works, and costs the time of converting. A thread
+that calls jlens no more gives nothing back until the document is gone or the thread ends. Making a
+document from JSON text converts it on the thread that makes it, so one that only makes documents
+for others to use, such as the loader of a cache, had better end once it has.
 
 The limit complements an application's own budget, which knows a document's size before it
 reads it: it turns an underestimate into an exception where the process would have ended. The

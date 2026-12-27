@@ -44,13 +44,16 @@ version.
   `IllegalStateException`; `U2002` from the C API means an object was closed during the call, and
   becomes the same exception.
 - **What the documents' limit refuses is tried again, once** (`Room`, 0.41 #14), after a
-  collection that freed documents dropped without being closed: never an evaluation that ran,
+  collection that freed documents dropped without being closed, once the threads' conversions have
+  made no room, which the core sees to (`shed` in `jlens-capi`): never an evaluation that ran,
   whose host functions would run twice. The refusal is told by its code, its token and its lack
   of a position. The thread refused frees what the collection found, by a weak reference to each
   open document: the Cleaner's does so later, and tells no one when it is done. A collection that
   made no room has others wait.
 - **The library's file is `LibraryFile`'s** (0.41 #14): copied to a directory that is the user's
-  alone, on Windows by its owner and its entries, and read again before it is loaded. It is on
+  alone, on Windows by its owner and its entries, and read again before it is loaded. Its length
+  and checksum are those that the JAR's directory lists, so that only the JVM that copies it
+  inflates it, and compares it, as the JDK does not. It is on
   the path of every JVM's first evaluation, where nothing is compiled yet: a hash of the library
   or a random number costs some 50 ms there, a stream over a file's lines 11, and a regular
   expression 4. What fails there fails until the JVM ends, so nothing may on a thread that was
@@ -60,6 +63,19 @@ version.
 - **No downcall is `Linker.Option.critical`**, which holds the garbage collector off while it
   runs: every export may drop the conversions of a closed document, and most lock or free
   (0.37 #4).
+- **An evaluation that may call Java begins with `Carriers.enter` and ends with `leave`** (0.41
+  #14), so that the watch, a thread of the package's, has the JVM add a carrier for each that waits
+  on a virtual thread. They take no lock, and write nothing that threads share. By its source, the
+  JDK's scheduler wakes no idle carrier as its parallelism is raised and starts one at most; a
+  virtual thread that is started wakes one only from a queue that was empty; and a carrier that the
+  system refuses throws in whichever thread asked for it, whose virtual thread is then lost. So the
+  watch starts carriers one at a time, from platform threads of its own (`apart`), and never waits
+  for a lock that an evaluation may have while it waits for a carrier (`Gate.look` only tries it).
+  The system property `io.github.thkprado.jlens.carriers` tells the application's changes of the
+  parallelism from those of this class in any of a server's class loaders. The memory's bound
+  (`Carriers.room`) counts documents, texts and carriers, and not what the allocator counts, 32 MiB
+  for a thread that wrote 0.1. `CarriersProbe` has a case for each kind of wait, which
+  `CarriersTest` runs with few carriers, a low maximum and a small heap.
 - **A buffer is freed in a `finally`**, its copy and the call it feeds inside the `try`.
 - **An evaluation makes no buffer** (0.40 #48): making one, asking its address and freeing it
   are three locks of the table every thread shares, at which threads wait for one another.
@@ -72,7 +88,8 @@ version.
   (0.40 #49). A slot keeps four buffers, in entries beside one another (0.40 #50): threads whose
   numbers fall on one slot and that evaluate at once, and an evaluation inside a host function,
   each find one. A test counts the buffers made (`Native.scratchesMade`); a change to the slots
-  keeps that count.
+  keeps that count. A document's text of up to 64 KiB crosses there too (`Native.documentIn`, 0.41
+  #14).
 - **Offsets in `JlensException` are UTF-16**, as the C API gives them: no conversion in Java.
 - **Results are Java objects or JSON text** (ADR 0021, results of 0.25 #5). `evaluate` and
   `evaluateFromJson` decode the C API's values (`Values`): `LinkedHashMap`, `ArrayList`,

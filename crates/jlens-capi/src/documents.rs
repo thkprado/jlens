@@ -13,14 +13,22 @@
 //!
 //! What the documents hold counts against one budget for the process (`BUDGET`, 0.40 #2): the
 //! text of each, counted before it is copied or taken, and each thread's conversion, counted by
-//! the conversion before it allocates. A document or a conversion that would pass the limit the
-//! host sets fails with `U1001`, with the token `documents`, on the thread that makes it, as
-//! its text is given back or its conversion dropped; a conversion gives its bytes back when its
-//! thread drops it. A host with a garbage collector may hold the documents its application
-//! dropped without freeing until it collects, which nothing asks of it while its own memory is
-//! mostly free: it collects when the limit refuses, and tries again. It frees what it finds with
-//! an export that counts them ([`crate::api::document_dropped`]), so that it knows whether the
-//! collection was of any use (0.41 #14).
+//! the conversion before it allocates, which gives its bytes back when its thread drops it.
+//!
+//! What would pass the limit that the host sets has room made for it first (0.41 #14). The
+//! thread that makes it drops its conversions that no evaluation uses, those it used the
+//! longest ago first (`shed`): it makes them again from their texts when it next evaluates
+//! against them. When it has none left, the other threads are asked to drop some of theirs, as
+//! a call of theirs begins or ends ([`guarded`](crate::guarded)), and it waits for that a
+//! while; a thread that makes no call keeps what it has. What there is still no room for fails
+//! with `U1001`, with the token `documents`, on the thread that makes it, as its text is given
+//! back or its conversion dropped.
+//!
+//! No thread drops a text. A host with a garbage collector may hold the documents its
+//! application dropped without freeing until it collects, which nothing asks of it while its
+//! own memory is mostly free: it collects when the limit refuses, and tries again. It frees
+//! what it finds with an export that counts them ([`crate::api::document_dropped`]), so that it
+//! knows whether the collection was of any use (0.41 #14).
 //!
 //! A document made with [`DROP_NULL_FIELDS`] among its flags is converted, on every thread,
 //! without the object members whose value is `null` (0.40 #42); its text is kept as given, and
@@ -48,7 +56,7 @@ use crate::handles::Table;
 
 /// The budget of the documents' memory, with no limit until the host sets one.
 pub(crate) static BUDGET: LazyLock<Arc<MemoryBudget>> =
-    LazyLock::new(|| Arc::new(MemoryBudget::new(usize::MAX)));
+    LazyLock::new(|| Arc::new(MemoryBudget::shedding(usize::MAX, shed)));
 
 /// Sets the limit of the documents' memory, in bytes; 0 removes it. What the documents hold
 /// already stays held.
@@ -141,6 +149,8 @@ struct Kept {
     handle: u64,
     document: Rc<Document>,
     threads: Arc<AtomicUsize>,
+    /// Its last use, by the number of this thread's uses ([`next_use`]).
+    used: Cell<u64>,
 }
 
 impl Kept {
@@ -150,6 +160,7 @@ impl Kept {
             handle,
             document,
             threads: text.threads.clone(),
+            used: Cell::new(next_use()),
         }
     }
 }
@@ -167,6 +178,44 @@ thread_local! {
     static CONVERTED: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
     /// [`Table::removed`] of [`DOCUMENTS`] as this thread last swept.
     static SWEPT: Cell<u64> = const { Cell::new(0) };
+    /// How many times this thread used a conversion of its own.
+    static USES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The number of one more use of a conversion by this thread.
+fn next_use() -> u64 {
+    USES.set(USES.get() + 1);
+    USES.get()
+}
+
+/// Drops this thread's conversions that no evaluation uses, those used the longest ago first,
+/// until they give back `bytes`: whether there was any. The budget calls it on a thread that
+/// the limit refuses, in the middle of a conversion too, and on one that gives way to it.
+fn shed(bytes: usize) -> bool {
+    let mut given = 0;
+    let mut dropped = false;
+    while given < bytes {
+        // Dropped once the cache is no longer borrowed.
+        let Some(kept) = CONVERTED.with_borrow_mut(|cache| {
+            let idle = cache
+                .iter()
+                .enumerate()
+                .filter(|(_, kept)| Rc::strong_count(&kept.document) == 1);
+            let (at, _) = idle.min_by_key(|(_, kept)| kept.used.get())?;
+            Some(cache.swap_remove(at))
+        }) else {
+            break;
+        };
+        given += kept.document.charged().unwrap_or(0);
+        dropped = true;
+    }
+    dropped
+}
+
+/// Drops some of this thread's conversions when another thread waits for room: one atomic load
+/// when none does. Every export calls it as it begins and as it ends ([`crate::guarded`]).
+pub(crate) fn give_way() {
+    BUDGET.give_way();
 }
 
 /// Converts `text`, to fail on text that is not JSON, adds it to the documents and keeps the
@@ -192,10 +241,10 @@ pub(crate) fn converted(handle: u64) -> Result<Rc<Document>, NotNamed> {
         return Err(NotNamed::Unknown(handle));
     }
     let kept = CONVERTED.with_borrow(|cache| {
-        cache
-            .iter()
-            .find(|kept| kept.handle == handle)
-            .map(|kept| kept.document.clone())
+        cache.iter().find(|kept| kept.handle == handle).map(|kept| {
+            kept.used.set(next_use());
+            kept.document.clone()
+        })
     });
     if let Some(document) = kept {
         return Ok(document);

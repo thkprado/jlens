@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use jlens_core::input::{Sink, Source};
 use jlens_core::output::Output;
 use jlens_core::reads::{Read, Reads};
-use jlens_core::{Bindings, Document, Error, Expression, Options, ParseError};
+use jlens_core::{Bindings, Charge, Document, Error, Expression, Options, ParseError};
 use serde_json::{Map, Value};
 
 use crate::documents::{self, DOCUMENTS, Named, NotNamed};
@@ -243,6 +243,46 @@ pub fn document_take(text: u64, read: u64, flags: u32) -> u64 {
     reply(document_text(text, read, flags, true))
 }
 
+/// Parses as [`document_new`] does the JSON text in the first `text_len` bytes of buffer
+/// `scratch`, with the JSON `read` in the `read_len` bytes after it (0 keeps every field), and
+/// replies there when the reply fits (see [Replies](crate#replies)). The text is copied out, and
+/// the buffer is found as the scratch is, so that a host whose texts fit the buffer it keeps for
+/// its evaluations makes none for them, and takes no lock of their table (0.41 #14).
+pub fn document_in(scratch: u64, text_len: usize, read_len: usize, flags: u32) -> u64 {
+    reply_into(document_within(scratch, text_len, read_len, flags), scratch)
+}
+
+fn document_within(
+    scratch: u64,
+    text_len: usize,
+    read_len: usize,
+    flags: u32,
+) -> Result<Vec<u8>, Vec<u8>> {
+    let (text, read, drop_null_fields, charge) = buffers::with_cached(scratch, |bytes| {
+        let end = text_len.checked_add(read_len);
+        let (text, read) = end
+            .and_then(|end| bytes.get(..end))
+            .ok_or_else(|| {
+                let len = bytes.len();
+                invalid(
+                    "input",
+                    format!("{text_len} and {read_len} bytes of a buffer of {len}"),
+                )
+            })?
+            .split_at(text_len);
+        let read = match read {
+            [] => None,
+            read => Some(fields(read)?),
+        };
+        let drop_null_fields = drops_null_fields(flags)?;
+        // Counted before it is copied.
+        let charge = documents::charge_text(text_len).map_err(|e| failure(&e, ""))?;
+        Ok::<_, Vec<u8>>((text.to_vec(), read, drop_null_fields, charge))
+    })
+    .ok_or_else(|| unknown("buffer", scratch))??;
+    document(text, read, drop_null_fields, charge)
+}
+
 fn document_text(text: u64, read: u64, flags: u32, take: bool) -> Result<Vec<u8>, Vec<u8>> {
     // The handles are checked before what they hold, so that an unknown one is always `U2002`.
     // A buffer taken is taken first: the call frees it, whatever it replies.
@@ -256,15 +296,10 @@ fn document_text(text: u64, read: u64, flags: u32, take: bool) -> Result<Vec<u8>
     let read = match read {
         0 => None,
         read => Some(
-            buffers::with(read, |bytes| serde_json::from_slice::<Read>(bytes))
-                .ok_or_else(|| unknown("buffer", read))?
-                .map_err(|e| invalid("read", e.to_string()))?,
+            buffers::with(read, |bytes| fields(bytes)).ok_or_else(|| unknown("buffer", read))??,
         ),
     };
-    if flags & !documents::DROP_NULL_FIELDS != 0 {
-        return Err(invalid("flags", format!("no document flags {flags}")));
-    }
-    let drop_null_fields = flags & documents::DROP_NULL_FIELDS != 0;
+    let drop_null_fields = drops_null_fields(flags)?;
     // The text is counted against the documents' budget before it is copied; a buffer taken,
     // as it is.
     let length = taken
@@ -272,22 +307,41 @@ fn document_text(text: u64, read: u64, flags: u32, take: bool) -> Result<Vec<u8>
         .map_or_else(|| buffers::len(text), Vec::capacity);
     let charge = documents::charge_text(length).map_err(|e| failure(&e, ""))?;
     let text = match taken {
-        Some(bytes) => String::from_utf8(bytes),
-        None => buffers::with(text, |bytes| String::from_utf8(bytes.clone()))
-            .ok_or_else(|| unknown("buffer", text))?,
+        Some(bytes) => bytes,
+        None => {
+            buffers::with(text, |bytes| bytes.clone()).ok_or_else(|| unknown("buffer", text))?
+        }
     };
-    let text = text.map_err(|e| not_json(e.utf8_error().to_string()))?;
-    let Some(handle) =
-        documents::insert(documents::Text::new(text, read, drop_null_fields, charge)).map_err(
-            |e| match e {
-                ParseError::Json(e) => not_json(e.to_string()),
-                ParseError::Limit(e) => failure(&e, ""),
-            },
-        )?
-    else {
-        return Err(full());
-    };
-    handle_reply(Some(handle))
+    document(text, read, drop_null_fields, charge)
+}
+
+/// The fields of a document that the JSON `read` keeps.
+fn fields(read: &[u8]) -> Result<Read, Vec<u8>> {
+    serde_json::from_slice(read).map_err(|e| invalid("read", e.to_string()))
+}
+
+/// Whether a document made with `flags` leaves out the members whose value is `null`.
+fn drops_null_fields(flags: u32) -> Result<bool, Vec<u8>> {
+    match flags & !documents::DROP_NULL_FIELDS {
+        0 => Ok(flags & documents::DROP_NULL_FIELDS != 0),
+        _ => Err(invalid("flags", format!("no document flags {flags}"))),
+    }
+}
+
+/// Makes a document of the JSON `text`, whose bytes `charge` counts: the reply with its handle.
+fn document(
+    text: Vec<u8>,
+    read: Option<Read>,
+    drop_null_fields: bool,
+    charge: Charge,
+) -> Result<Vec<u8>, Vec<u8>> {
+    let text = String::from_utf8(text).map_err(|e| not_json(e.utf8_error().to_string()))?;
+    let text = documents::Text::new(text, read, drop_null_fields, charge);
+    let made = documents::insert(text).map_err(|e| match e {
+        ParseError::Json(e) => not_json(e.to_string()),
+        ParseError::Limit(e) => failure(&e, ""),
+    })?;
+    handle_reply(made)
 }
 
 /// Frees a document: 1 when it was live, 0 for an unknown or freed handle. An evaluation

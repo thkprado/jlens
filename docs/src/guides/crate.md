@@ -187,6 +187,13 @@ against the same document, convert it once into a
 `Document::new` converts a `serde_json::Value`. A `Document` is not `Send`: use it on the thread
 that created it. [Performance](../architecture/performance.md) has measurements.
 
+A `MemoryBudget` limits what the documents of all threads hold together:
+`Document::parse_within` counts what a conversion allocates before it does, and fails with `U1001`
+on the one that would pass the limit. Where each thread keeps its conversions of the documents that
+the threads share, for its next evaluations, a budget made with `MemoryBudget::shedding` has them
+make room before it refuses: the thread it would refuse drops some of its own, and then the others
+do, each where it calls `MemoryBudget::give_way`.
+
 ### Fields that are `null`
 
 JSONata tells a field whose value is `null` from a field that is not there: `discount > 10`

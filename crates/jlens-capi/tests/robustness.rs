@@ -171,7 +171,11 @@ enum Replied {
 /// Reads and frees a reply, checking its form.
 fn reply(handle: u64) -> Result<Replied, TestCaseError> {
     prop_assert_ne!(handle, 0, "a reply is always made");
-    let bytes = buffers::take(handle).expect("the reply is live");
+    replied(&buffers::take(handle).expect("the reply is live"))
+}
+
+/// What the bytes of a reply hold, checking their form.
+fn replied(bytes: &[u8]) -> Result<Replied, TestCaseError> {
     let (status, rest) = bytes.split_first().expect("a status byte");
     match *status {
         REPLY_UNDEFINED => prop_assert!(rest.is_empty()),
@@ -443,6 +447,62 @@ proptest! {
             prop_assert_eq!(jlens_document_free(made.handle), 1);
         }
         prop_assert_eq!(jlens_capi::documents::cached(), 0, "every conversion dropped");
+    }
+
+    /// A document made from the scratch buffer (0.41 #14) is the one made from buffers of its
+    /// text and its read, or fails as that does; more bytes than the buffer has always fail.
+    #[test]
+    fn a_document_from_the_scratch_buffer_is_the_one_from_buffers(
+        text in bytes(),
+        read in bytes(),
+        flags in 0u32..3,
+        room in 0usize..64,
+        past in 1usize..64,
+    ) {
+        let whole = {
+            let source = buffers::insert(b"$".to_vec());
+            let Replied::Handle(whole) = reply(jlens_compile(source))? else { unreachable!() };
+            jlens_buffer_free(source);
+            whole
+        };
+        let written = |document: u64| {
+            let bytes = buffers::take(jlens_evaluate_document(whole, document, 0, 0, 0, 0));
+            let memory = buffers::take(jlens_document_memory(document));
+            (bytes.unwrap(), memory.unwrap(), jlens_document_free(document))
+        };
+        let from = buffers::insert(text.clone());
+        let read_from = if read.is_empty() { 0 } else { buffers::insert(read.clone()) };
+        let expected = reply(jlens_document_new(from, read_from, flags))?;
+
+        let mut bytes = [&text[..], &read[..]].concat();
+        bytes.resize(bytes.len() + room, b' ');
+        let len = bytes.len();
+        let scratch = buffers::insert(bytes);
+        let make = |text_len: usize, read_len: usize| {
+            let made = jlens_document_in(scratch, text_len, read_len, flags);
+            match made as u32 {
+                0 => {
+                    let written = |bytes: &mut Vec<u8>| bytes[..(made >> 32) as usize].to_vec();
+                    replied(&buffers::with(scratch, written).unwrap())
+                }
+                _ => reply(made),
+            }
+        };
+        match (make(text.len(), read.len())?, expected) {
+            (Replied::Handle(made), Replied::Handle(expected)) => {
+                prop_assert_eq!(written(made), written(expected));
+            }
+            (made, expected) => prop_assert_eq!(made, expected),
+        }
+        for (text, read) in [(len + past, 0), (0, len + past), (len, past), (usize::MAX, past)] {
+            prop_assert_eq!(make(text, read)?, Replied::Error("U2005".to_owned()));
+        }
+        for buffer in [from, scratch] {
+            prop_assert_eq!(jlens_buffer_free(buffer), 1);
+        }
+        prop_assert_eq!(jlens_buffer_free(read_from), u32::from(read_from != 0));
+        prop_assert_eq!(reply(jlens_document_in(scratch, 0, 0, flags))?, unknown());
+        prop_assert_eq!(jlens_expression_free(whole), 1);
     }
 
     #[test]

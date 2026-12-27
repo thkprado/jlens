@@ -1011,6 +1011,90 @@ fn a_document_drops_its_null_fields_on_every_thread() {
     }
 }
 
+/// A text and a read in the scratch buffer, copied out of it before the reply is written there
+/// (0.41 #14): each document that the Java package made took a buffer, with four locks of the
+/// table of buffers, at which threads waited for one another.
+#[test]
+fn a_document_is_made_from_the_scratch_buffer() {
+    use jlens_capi::handles::locks;
+    let text = r#"{"a": {"b": 1, "x": null}, "c": [1, null]}"#;
+    let whole = compile("$");
+    let scratch = jlens_buffer_new(256);
+    let make = |text: &[u8], read: &str, flags| {
+        fill(scratch, &[text, read.as_bytes()].concat());
+        let made = jlens_document_in(scratch, text.len(), read.len(), flags);
+        reply(buffers::insert(in_scratch(scratch, made)))
+    };
+    let cases = [
+        ("", 0, r#"{"a":{"b":1,"x":null},"c":[1,null]}"#),
+        ("", DROP_NULL_FIELDS, r#"{"a":{"b":1},"c":[1,null]}"#),
+        (r#"{"a": true}"#, 0, r#"{"a":{"b":1,"x":null}}"#),
+        (r#"{"a": true}"#, DROP_NULL_FIELDS, r#"{"a":{"b":1}}"#),
+    ];
+    for (read, flags, expected) in cases {
+        let made = handle(make(text.as_bytes(), read, flags));
+        // The text is the document's own: another thread converts it from there.
+        fill(scratch, &[b' '; 256]);
+        let there = std::thread::spawn(move || on_document(whole, made, 0));
+        assert_eq!(there.join().unwrap(), Reply::Json(expected.into()));
+        assert_eq!(on_document(whole, made, 0), Reply::Json(expected.into()));
+        // It holds what one made of buffers does.
+        let read = (!read.is_empty()).then_some(read);
+        if flags == 0 {
+            let same = document(text, read);
+            assert_eq!(memory(made), memory(same));
+            assert_eq!(jlens_document_free(same), 1);
+        }
+        assert_eq!(jlens_document_free(made), 1);
+    }
+    for (text, read, flags, expected) in [
+        (&b"{\"a\": "[..], "", 0, "U2001"),
+        (b"\"\xff\"", "", 0, "U2001"),
+        (b"{}", "[false]", 0, "U2005"),
+        (b"{}", "", 2, "U2005"),
+    ] {
+        assert_eq!(code(&make(text, read, flags)), expected);
+    }
+    // More bytes than the buffer has.
+    for (text, read) in [
+        (257, 0),
+        (0, 257),
+        (200, 57),
+        (usize::MAX, 1),
+        (1, usize::MAX),
+    ] {
+        let refused = in_scratch(scratch, jlens_document_in(scratch, text, read, 0));
+        let Reply::Error(error) = reply(buffers::insert(refused)) else {
+            panic!("{text} and {read} bytes of 256")
+        };
+        assert_eq!(
+            (&error["code"], &error["token"]),
+            (&json!("U2005"), &json!("input"))
+        );
+    }
+    // A reply that does not fit comes in a buffer of its own, as an evaluation's does.
+    let small = buffer("[]");
+    let made = handle(reply(jlens_document_in(small, 2, 0, 0)));
+    assert_eq!(on_document(whole, made, 0), Reply::Json("[]".into()));
+    assert_eq!(jlens_document_free(made), 1);
+    assert_eq!(jlens_buffer_free(small), 1);
+    // The table of documents alone is locked, once to add it and once to remove it.
+    fill(scratch, text.as_bytes());
+    let before = locks();
+    let made = jlens_document_in(scratch, text.len(), 0, 0);
+    assert_eq!(locks() - before, 1);
+    let made = handle(reply(buffers::insert(in_scratch(scratch, made))));
+    let before = locks();
+    assert_eq!(jlens_document_free(made), 1);
+    assert_eq!(locks() - before, 1);
+
+    assert_eq!(jlens_buffer_free(scratch), 1);
+    for freed in [scratch, 0] {
+        assert_eq!(code(&reply(jlens_document_in(freed, 0, 0, 2))), "U2002");
+    }
+    assert_eq!(jlens_expression_free(whole), 1);
+}
+
 #[test]
 fn a_document_flag_there_is_not_is_refused() {
     for flags in [2, 3, 1 << 31, u32::MAX] {

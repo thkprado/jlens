@@ -6,6 +6,12 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `MemoryBudget::shedding` makes a budget for threads that keep what they convert for their next
+  evaluations (0.41 #14): before it refuses, the thread drops some of what it keeps, and then the
+  others do, each where it calls `MemoryBudget::give_way`.
+
 ### Fixed
 
 - A timeout stops an evaluation at the call of a host function, or at the read of its input,
@@ -67,6 +73,7 @@ All notable changes are recorded here. The format follows
   a library of theirs in its place, and one damaged by a power failure stopped every JVM until
   someone deleted it. A temporary directory whose name the system's code page does not write
   works too, and when no library can be loaded the error names the settings that lead out of it.
+  A library damaged inside the JAR is refused, where it ended the JVM.
 - Java on Linux finds its native library on every system that uses musl, and on a thread that was
   interrupted (0.41 #14). It knew musl by the name that Alpine gives its file: where musl keeps its
   own, `libc.so`, a JVM took glibc's library, which does not load there. On Alpine, one whose first
@@ -76,7 +83,19 @@ All notable changes are recorded here. The format follows
 - A class loader that used the Java package is collected with it (0.41 #14), and frees the native
   memory of what it left unclosed: an application that a server deployed again stayed in the heap
   with all that its static fields held.
-- In Java, what the documents' memory limit refuses is tried once more after a collection (0.41
+- An evaluation on a virtual thread may wait, in a host function or a map of its input (Java,
+  0.41 #14): for another virtual thread, a lock that one holds or, on Linux, an answer read from a
+  socket. It keeps its carrier meanwhile, and once as many waited as there are carriers, no virtual
+  thread of the JVM ran, often for good. jlens has the JVM add a carrier for each that waits, by the
+  JDK's interface for its scheduler: 1,500 evaluations of 50 ms each on four carriers took 19 s, and
+  take 0.4. The module requires `jdk.management`.
+- The conversions of documents that no evaluation uses make room before the documents' memory limit
+  refuses, in Java and Python (0.41 #14). Each thread keeps its conversion of a document for its next
+  evaluations, so that of 144 evaluations by four threads over twelve documents of 720 KB, under a
+  limit of 128 MB, 123 failed, and none does now. The thread that needs the room drops those that it
+  does not use, and the others then drop theirs, each as it next calls jlens, to be made again when
+  they are needed. A thread that makes no more calls keeps its own.
+- In Java, what the documents' memory limit still refuses is tried once more after a collection (0.41
   #14). Documents dropped without being closed hold their memory until the JVM collects, which
   their few bytes of its heap never ask for, so that a limit refused every new document for their
   sake. After a collection that made no room, no other is asked for for a while.
@@ -89,10 +108,13 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
-- The first evaluation of a JVM takes less time (0.41 #14): 105 ms on an Apple M1, where it took
-  124, and on a Ryzen 181 ms under Windows and 222 under Linux, where it took 200 and 247. The first
-  of all, which also writes the native library to the temporary directory, takes 218, 199 and 233 ms,
-  where it took 251, 248 and 266.
+- The first evaluation of a JVM takes less time (0.41 #14): 96 ms on an Apple M1, where it took 124,
+  and on a Ryzen 147 ms under Windows and 187 under Linux, where it took 176 and 240. The first of
+  all, which also writes the native library to the temporary directory, takes 222, 185 and 232 ms,
+  where it took 251, 220 and 263.
+- A Java `Document` of up to 64 KiB of text takes less time to make (0.41 #14): 0.40 µs with its
+  closing for 20 bytes, on an Apple M1, where it took 0.54, and 12.5 when eight threads make some at
+  once, where it took 21.1.
 - The error of the documents' memory limit, `U1001`, has the token `documents` in the Rust, Python
   and Java packages (0.41 #14), which tells it from the other limits'.
 - Most calls of a function with a signature take less time, the built-in ones among them, as the
@@ -128,11 +150,9 @@ All notable changes are recorded here. The format follows
 - [Compatibility](docs/src/language/compatibility.md) tells what jsonata-js 2.3.3 does, and CI runs
   examples of each row in both engines (0.41 #12). Two rows told of differences that are gone, ten
   were wrong or incomplete, and five differences had no row.
-- The Java guide tells what an evaluation must not wait for on a virtual thread (0.41 #14), as it
-  keeps its carrier: another virtual thread, a lock that one may hold and, on Linux, an answer read
-  from a socket, such as a database's. Once as many evaluations wait as there are carriers, every
-  virtual thread of the JVM stops for good. It tells too which maps are read ahead, and that
-  documents never closed can take the memory of the process with an almost empty heap.
+- The Java guide tells what an evaluation that waits on a virtual thread costs, which maps are read
+  ahead, and that documents never closed can take the memory of the process with an almost empty heap
+  (0.41 #14).
 
 ## [0.40.0]
 

@@ -1,6 +1,6 @@
 //! Property tests: no input, however malformed, makes the parser or the evaluator panic.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -683,6 +683,26 @@ fn stretched_x() -> serde_json::Value {
     x
 }
 
+thread_local! {
+    /// The conversions this thread keeps, which [`shed`] drops to make room.
+    static KEPT: RefCell<Vec<Document>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Drops the first of [`KEPT`] until they give back `bytes`, as a thread does for a budget that
+/// makes room.
+fn shed(bytes: usize) -> bool {
+    let mut given = 0;
+    let dropped: Vec<Document> = KEPT.with_borrow_mut(|kept| {
+        let enough = kept.iter().position(|document| {
+            given += document.charged().unwrap();
+            given >= bytes
+        });
+        let dropped = enough.map_or(kept.len(), |last| last + 1);
+        kept.drain(..dropped).collect()
+    });
+    !dropped.is_empty()
+}
+
 /// A result as a step limit promises it: whole, but for the position of `U1006`, which may
 /// differ with a tracer (ADR 0018).
 fn limited_outcome(result: &Result<Option<serde_json::Value>, Error>) -> String {
@@ -1054,6 +1074,52 @@ proptest! {
                 prop_assert_eq!(error.code(), "U1001");
             }
         }
+        prop_assert_eq!(budget.held(), 0);
+    }
+
+    /// A budget that makes room (0.41 #14) refuses only the conversions that pass its limit alone,
+    /// when the thread can drop all that it keeps, and counts what it keeps and nothing else.
+    #[test]
+    fn a_budget_that_makes_room_refuses_only_what_passes_its_limit(
+        documents in prop::collection::vec(prop::collection::vec(json_value(), 0..40), 1..8),
+        share in 0.3f64..2.5,
+        cut in any::<bool>(),
+    ) {
+        let read: Read = serde_json::from_str(r#"{"a": {"b": true}, "items": true, "s": true}"#)
+            .unwrap();
+        let read = cut.then_some(&read);
+        // The text of each, and what its conversions hold: parsed, and converted from JSON.
+        let documents: Vec<_> = documents
+            .into_iter()
+            .map(|items| {
+                let json = serde_json::Value::Array(items);
+                let text = serde_json::to_string(&json).unwrap();
+                let parsed = match read {
+                    Some(read) => Document::parse_cut(&text, read),
+                    None => Document::parse(&text),
+                };
+                let sizes = (parsed.unwrap().memory_size(), Document::new(&json).memory_size());
+                (json, text, sizes)
+            })
+            .collect();
+        let largest = documents.iter().map(|(_, _, (a, b))| a.max(b)).max().unwrap();
+        let limit = (*largest as f64 * share) as usize;
+        KEPT.with_borrow_mut(Vec::clear);
+        let budget = Arc::new(MemoryBudget::shedding(limit, shed));
+        for (json, text, (parsed, converted)) in &documents {
+            let made = Document::parse_within(text, read, &budget).ok();
+            prop_assert_eq!(made.is_some(), *parsed <= limit);
+            KEPT.with_borrow_mut(|kept| kept.extend(made));
+            let made = Document::new_within(json, &budget).ok();
+            prop_assert_eq!(made.is_some(), *converted <= limit);
+            KEPT.with_borrow_mut(|kept| kept.extend(made));
+            let kept: usize = KEPT.with_borrow(|kept| {
+                kept.iter().map(|document| document.charged().unwrap()).sum()
+            });
+            prop_assert_eq!(budget.held(), kept);
+            prop_assert!(kept <= limit);
+        }
+        KEPT.with_borrow_mut(Vec::clear);
         prop_assert_eq!(budget.held(), 0);
     }
 

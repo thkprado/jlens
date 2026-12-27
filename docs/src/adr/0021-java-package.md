@@ -880,8 +880,8 @@ packages do, through one more upcall (`host.rs` in `jlens-capi`):
   as a result fails with `U1002`, as a promise or a coroutine does.
 
 Host functions run while their virtual thread is pinned: one that blocks holds its carrier for
-that time. One that waits for another virtual thread can stop them all, which the Java chapter
-says [since 0.41 #14](#on-virtual-threads).
+that time. Since [0.41 #14](#amendment-a-carrier-for-each-that-an-evaluation-keeps-041-14) the
+package has the JVM add one meanwhile: with every carrier held, no virtual thread ran.
 
 Measured on the maintainer's Windows machine, Java 25.0.4. The evaluations that take no bindings
 did not change: #4's harness on 1,000 items, 02a69e1 against this item, gave the same times
@@ -2141,6 +2141,11 @@ that failed to load its library never works again.
   again. The checksum is against damage, as the permissions are against others. The directory is
   named after both. SHA-256 took 40 to 60 ms of a JVM's first evaluation, as the JDK's code for it runs
   interpreted there; the CRC-32 of the same 5 MB, which the JVM has in its own code, takes 4.
+- **Both are read in the JAR's directory**, which lists them for each of its files, so that only the
+  JVM that copies the library inflates it, some 35 ms on Windows. A JAR inside an application's, as
+  Spring Boot packs it, lists them too; where the classes are in a folder, the library is read
+  there. What is inflated is compared with the list, as the JDK does not compare it: a JAR with one
+  byte of the library changed ended the JVM as the library was loaded.
 - **A path the JDK cannot open** is opened by Windows's `LoadLibraryW`, called as the library is.
 - **musl is told by either name**, read as an interrupt does not stop, and the wait for another JVM's
   copy of the library is as long on a thread that was interrupted.
@@ -2152,17 +2157,17 @@ that failed to load its library never works again.
 
 ### Consequences
 
-- `LoaderTest` starts JVMs of its own on a damaged file, a truncated one, a directory open to others,
-  one of another user (for an administrator, as in CI), a path of another alphabet and a library of
-  another version; and eight JVMs at once, half of them on a thread that was interrupted, which leave
-  one library and no other file. The whole suite passes on a JVM built for musl under Ubuntu, too.
+- `LoaderTest` starts JVMs of its own on a damaged file, a truncated one, a damaged JAR, a directory
+  open to others, one of another user (for an administrator, as in CI), a path of another alphabet
+  and a library of another version; and eight JVMs at once, half of them on a thread that was
+  interrupted, which leave one library and no other file. The whole suite passes on a JVM built for
+  musl under Ubuntu, too.
 - The first evaluation of a JVM takes less time, though it checks more, as neither SHA-256 nor
   `Files.createTempFile` (25 ms for its first random numbers) is on its path, nor on Linux a stream
-  over the lines of what is mapped (11 ms more than a loop): with the library there, 105 ms on the M1,
-  where it took 124, and on the Ryzen 181 under Windows and 222 under Linux, where it took 200 and
-  247; when it is copied first, 218, 199 and 233, where they took 251, 248 and 266.
-- Left: each JVM inflates the library from the JAR to know its length and checksum, some 35 ms on
-  Windows. Written into the JAR when it is built, they would save that wherever the file is there.
+  over the lines of what is mapped (11 ms more than a loop), nor the library in the JAR once it was
+  copied: with the library there, 96 ms on the M1, where it took 124, and on the Ryzen 147 under
+  Windows and 187 under Linux, where it took 176 and 240; when it is copied first, 222, 185 and 232,
+  where they took 251, 220 and 263.
 
 ## Amendment: a class loader collected, and a collection before the limit refuses (0.41 #14)
 
@@ -2190,7 +2195,8 @@ handle accepted by a `Consumer`, which `MethodHandleProxies` makes over the down
 kept by their `Bindings` and by the `Host` of an evaluation that runs with them.
 
 **What the documents' limit refuses is tried again, once**, after a collection that found documents
-(`Room`), as the JDK does for its direct buffers. The refusal happens before an evaluation runs, so that
+(`Room`), as the JDK does for its direct buffers. It refuses once the threads' conversions have made
+no room ([below](#amendment-conversions-make-room-for-one-another-041-14)), before an evaluation runs, so that
 no host function runs twice; it is told from a size limit met during one by the token `documents`, which
 the core now gives it, and by its lack of a position, as a host function named `documents` gives its
 errors that token too. The thread refused frees what the collection found: the package keeps a weak
@@ -2217,26 +2223,177 @@ asked for; the guide says what an unclosed document costs, and that a limit has 
   keeps softly the class of the last record compared, which may hold the last class loader until the
   heap needs the room.
 - With a limit of 500 MB, the 300 documents are made with 3 collections, in 1.2 s, where closing them
-  takes 1.0 s; 2,000 refused one after the other, by documents that are open, ask for 6, and the 200
-  among small ones dropped take 0.6 s. A JVM run with `-XX:+DisableExplicitGC` ignores the call, and
+  takes 1.0 s, and with none since [conversions make
+  room](#amendment-conversions-make-room-for-one-another-041-14) too; 2,000 refused one after the other,
+  by documents that are open, ask for 6. A JVM run with `-XX:+DisableExplicitGC` ignores the call, and
   refuses as before. With `-XX:+ExplicitGCInvokesConcurrent` the call may only wait for a collection
   under way, which finds nothing dropped since it began: `Room` then asks for a second.
-- A document takes 70 ns more to make and close on the Ryzen, of the 0.7 µs that the smallest does.
+- The weak reference to a document and the count of those dropped take 70 ns of the 0.7 µs that the
+  smallest took to make and close on the Ryzen.
 
-### On virtual threads
+## Amendment: conversions make room for one another (0.41 #14)
 
-An evaluation pins its virtual thread to its carrier, and so whatever a host function or a view waits
-for. The chapter said that such a thread "stays on its carrier", and invited views that fetch. With as
-many evaluations waiting for a virtual thread as there are carriers, that thread never runs: of 32
-evaluations on 16 cores whose host function gave a task to an executor of virtual threads and waited for
-it, none ended in 15 s, and no other virtual thread of the JVM ran either. The same goes for a lock that
-a virtual thread holds and, under Linux, for a read from a socket: the JDK's pollers are virtual threads
-there (`Poller.Mode.VTHREAD_POLLERS`), and of 16 evaluations with two carriers, none had read its answer
-after 6 s, in Java 25 and in 27, where Windows, macOS and Linux with `-Djdk.pollerMode=1`, a setting of the
-JDK's own, took 1.1.
+### Context
 
-The package cannot tell what a function will wait for, and the JDK has no call by which a pinned thread
-asks for another carrier. The guide and the Javadoc of `HostFunction` now say what must not be waited
-for, and to evaluate on platform threads otherwise. Set aside: evaluating on a platform thread of the
-package's whenever a virtual one asks, since host functions would lose what their thread carries, such as
-a transaction or a user (thread locals and scoped values).
+A thread keeps its conversion of a document for its next evaluations, and the documents' limit
+([0.40 #2](#amendment-a-limit-on-the-documents-memory-040-2)) counts every one, used or not. So it
+refused evaluations for the sake of conversions that no evaluation used. Of twelve open documents of
+720 KB, whose texts take 9 MB together, three could not be made under a limit of 64 MB. Under one of
+128 MB, with four threads that each evaluated over every document three times, 123 evaluations of 144
+failed. A collection finds nothing there, as the documents are open.
+
+### Decision
+
+**What would pass the limit has room made for it first**, by the core's `MemoryBudget`
+(`MemoryBudget::shedding`), in the C API and in the Python package, whose threads keep conversions too:
+
+1. **Its thread drops conversions of its own** that no evaluation uses, those used the longest ago
+   first, and goes on with the one under way. It converts a document again when it next evaluates
+   against it.
+2. **Another thread then drops as much**, as its next call begins or ends: only the thread that made
+   a conversion can free it ([0.25 #3](#freed-documents-025-3)). Each call looks at what is asked for,
+   one load of a cache line that is written only when a thread asks. One thread answers, and the
+   others drop nothing meanwhile. The thread that asked waits as long as one drops something or the
+   bytes held change, 50 ms more, and a second at most.
+3. **The limit then refuses**, and the Java package has the JVM collect.
+
+One thread waits at a time, as each of two conversions half done would hold what the other lacks: the
+others give theirs back, and begin again in their turn. What has no room beside the documents' texts,
+which no thread drops, is refused at once, with nothing dropped for it. After a wait in vain, what was
+asked for stays asked for 200 ms, and what the limit refuses meanwhile is refused at once, until a
+thread drops something: an application whose limit is too low waited 50 ms for each of its refusals
+otherwise.
+
+Set aside: one conversion that the threads share, whose counters of references would be atomic, at a
+cost to every evaluation; dropping what a thread has not used for some time, with a limit or without,
+which has it convert again for memory that nothing asked for.
+
+### Consequences
+
+- The limit counts what is in use: the twelve documents are made under 64 MB, and all of the 144
+  evaluations under 128 MB run. Where the conversions in use alone fit, each evaluation takes the
+  time of a conversion more, 6 ms for these.
+- Documents dropped without being closed need fewer collections, as their conversions go first: 300
+  of 914 KiB take one under a limit of 200 MB, where they took nine, and none under 500 MB, where they
+  took three.
+- **A thread that makes no more calls keeps its conversions** until their documents are closed or it
+  ends. One that makes documents for others to use, and then nothing else, takes the room of theirs:
+  the guides say so.
+- A document that the limit refuses all the same takes longer to be refused, by the wait and by what of
+  it is converted before the room runs out: at worst nearly all of it, twice, as a document of 4.8 MB
+  beside another as large, 20 ms where it took 3.
+- Python's threads wait detached from the interpreter, which the others need for the calls in which
+  they give way.
+
+## Amendment: a small document through the thread's buffer (0.41 #14)
+
+### Context
+
+The text of a document crossed in a buffer of its own, which the document then took without a copy.
+Making the buffer, asking its address and taking it from its table are three locks of a table that
+every thread shares, which evaluations no longer make for their inputs
+([0.40 #48](#amendment-an-evaluations-input-in-its-scratch-buffer-040-48)). Eight threads that made
+and closed documents of 20 bytes took 21 µs for each on the M1, and one thread 0.54.
+
+### Decision
+
+A text of up to 64 KiB, as large as a thread's scratch buffer gets, is written there, and
+`jlens_document_in` makes the document with a copy of it, and replies there too. The copy takes a
+hundredth of the conversion. A longer text crosses as before, since a second copy of a large one is
+memory that the application may not have.
+
+### Consequences
+
+- On the M1, a document of 20 bytes takes 0.40 µs to make and close, where it took 0.54, and 12.5 µs
+  with eight threads, where it took 21.1; one of 900 bytes, 0.56 µs, where it took 0.70, and 13.4 with
+  eight threads, where it took 23.9. On the Ryzen, eight threads take 7 µs, where they took 19. What they
+  still wait for is the table of the documents.
+
+## Amendment: a carrier for each that an evaluation keeps (0.41 #14)
+
+### Context
+
+An evaluation pins its virtual thread to its carrier, as any native call does, and so whatever a host
+function or a view waits for. With as many evaluations that wait as there are carriers, no virtual
+thread of the JVM runs. Where what they wait for is one, none ever does again: of 32 evaluations on 16
+cores whose host function gave a task to an executor of virtual threads and waited for it, none ended
+in 15 s. The same goes for a lock that a virtual thread holds and, under Linux, for a read from a
+socket, as the JDK's pollers are virtual threads there (`Poller.Mode.VTHREAD_POLLERS`): of 16
+evaluations with two carriers, none had read its answer after 6 s, in Java 25 and in 27.
+
+The first answer was a chapter on what an evaluation must not wait for, on the ground that the JDK has
+no call by which a pinned thread asks for another carrier. That is so for a thread, and not for the
+scheduler: since JDK 24, `jdk.management.VirtualThreadSchedulerMXBean` sets its parallelism as it
+runs.
+
+### Decision
+
+**A thread of the package's watches the evaluations, and has the scheduler add a carrier for each that
+waits** (`Carriers`). An evaluation on a virtual thread that may call Java writes its thread in a table
+as it begins, and erases it as it ends, with no lock. While there are any, the watch looks at them
+every 10 ms, and the state of each thread tells whether it waits: one that computes gets no carrier. The
+parallelism is then the application's own and as many as wait, twice as many while all do, as as many
+more may be about to; the excess goes an eighth at a time.
+
+**What the JDK leaves undone, the watch does**, from platform threads of its own:
+
+- Raising the parallelism wakes no carrier that the pool has idle, and starts one new at most: the
+  watch raises it one at a time while carriers are to be started.
+- A virtual thread that is started wakes a carrier only when the queue it is put in was empty: the
+  watch starts one from a new thread, whose queue is.
+- When the system refuses a carrier, the error is thrown in whichever virtual thread wakes one, which
+  never runs again. After a refusal, the watch keeps to seven eighths of what there is for a minute.
+
+**The application's own parallelism stays its own**: the watch adds to it, and takes back what it
+added. Each class loader of a server may have the package, so that a system property
+(`io.github.thkprado.jlens.carriers`) says what the last of them left: another value is the
+application's, or an operator's, and holds from then on.
+
+**The carriers stay within the scheduler's maximum**, 256 unless the application sets another, **and
+within the memory**, as each has a conversion of every document it evaluates against. The watch reckons
+what the documents, the JSON texts under evaluation and the carriers take for each that is active, and
+gives as many as fit in an eighth of the machine's memory, or the container's, in half of what the heap
+may take, and in half of the documents' limit. With no such bound, 1,500 evaluations that waited over one
+document of 622 KB held 256 conversions of it, 1.6 GB.
+
+**Past that, an evaluation waits before it begins** (`Gate`), where it keeps no carrier. The newest
+begins first, as its caller is the likeliest to be there still. Those under way may wait for one that
+does not begin, which holds the lock they need, say: when none ends, a few more begin, and more after
+twice as long.
+
+Set aside:
+
+- **The evaluation on a platform thread of the package's**, when a virtual one asks: a host function
+  would not find there what its thread carries, such as a transaction or a user (thread locals and
+  scoped values), and the way there and back takes 12 µs on the M1, 28 on Windows and 126 under WSL.
+- **A carrier asked for by each call back**, with no watch: 16 µs for each evaluation under Linux.
+- **The JDK's own call for the reads that it knows to pin** (`jdk.internal.misc.Blocker`), which an
+  application would have to export to the package by an option of the JVM.
+- **The chapter alone**: what an evaluation waits for may be deep in a library that its author did not write.
+
+### Consequences
+
+- Evaluations that waited on four carriers, on the Ryzen and the M1, in milliseconds until all had
+  ended:
+
+  | What each waits for | Windows, before | after | Linux, before | after | macOS, before | after |
+  |---|---|---|---|---|---|---|
+  | 32, for another virtual thread | never | 38 | never | 41 | never | 28 |
+  | 1,500, for another virtual thread | never | 83 | never | 126 | never | 122 |
+  | 1,500, for 50 ms | 19,000 | 419 | 19,000 | 480 | 22,100 | 515 |
+  | 64, for an answer from a socket after 50 ms | 848 | 119 | never | 152 | 981 | 127 |
+  | 1,500, for the same | 19,700 | 539 | never | 849 | 22,400 | 502 |
+
+- An evaluation on a virtual thread that may call Java takes some 12 ns more on the M1, where the
+  smallest over a map takes 0.45 µs, and 13 to 32 on the Ryzen, of 0.9 µs over a map and 1.5 with a host
+  function. One that waits takes a platform thread, 0.14 to 0.26 MB beside its conversions, and 2 to
+  4 MB where Linux backs all memory with large pages. The first that waits may do so for 10 ms more,
+  and 50 ms once, as the JVM loads the scheduler's interface.
+- The module requires `jdk.management`. On the class path of a runtime image made without it, the
+  package works, and adds no carriers.
+- Where the system refuses more threads, evaluations that wait for a virtual thread may still stop all:
+  1,500 did with 130 threads at most for the user.
+- The watch ends two seconds after the last evaluation, so that it keeps no class loader
+  ([above](#amendment-a-class-loader-collected-and-a-collection-before-the-limit-refuses-041-14)).
+- `CarriersTest` runs each kind of wait in JVMs of its own, with few carriers, a maximum that is low, a
+  small heap, and an application that changes the parallelism meanwhile.

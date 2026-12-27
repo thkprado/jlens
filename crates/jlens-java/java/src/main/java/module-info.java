@@ -7,4 +7,7 @@
  */
 module io.github.thkprado.jlens {
     exports io.github.thkprado.jlens;
+
+    // The scheduler of the virtual threads (`Carriers`).
+    requires jdk.management;
 }

@@ -25,7 +25,7 @@ mod host;
 mod output;
 mod source;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
@@ -188,6 +188,7 @@ impl Expression {
             now,
             seed,
         })?;
+        BUDGET.give_way();
         let mut builder = PyBuilder::new(py);
         let write = |out: jlens_core::output::Output<'_, '_>| out.write(&mut builder);
         let input = input.filter(|input| !input.is_none());
@@ -256,7 +257,7 @@ impl Expression {
             true => &Read::Whole,
             false => self.input_read(),
         };
-        let result = py.detach(|| {
+        let result = detached(py, || {
             let document = match input {
                 Some(text) => Some(
                     jlens_core::Document::parse_cut(text, read)
@@ -315,7 +316,7 @@ impl Expression {
         let document = document.get();
         // An array or object is written attached again, once the evaluation has succeeded; any
         // other result once the evaluation has returned, which spares attaching twice.
-        let result = py.detach(|| {
+        let result = detached(py, || {
             let document = converted(document).map_err(|e| match e {
                 ParseError::Json(e) => {
                     Failure::Input(format!("the document is not valid JSON: {e}"))
@@ -394,7 +395,7 @@ impl Expression {
         })?;
         let source = &*self.source;
         // The evaluation, the audit's explanation and its JSON form run detached.
-        let (result, audit) = py.detach(|| {
+        let (result, audit) = detached(py, || {
             let (result, tree) =
                 self.inner
                     .evaluate_audited(input.0.as_ref(), &bindings, &options, &audit_options);
@@ -710,8 +711,8 @@ impl Document {
         // The JSON is counted once made, as its size is known only then, after this thread's
         // conversions of documents gone are dropped.
         purge();
-        let charge = BUDGET
-            .charge(source.memory_size())
+        let size = source.memory_size();
+        let charge = detached(value.py(), || BUDGET.charge(size))
             .map_err(|e| convert::error(value.py(), &e, ""))?;
         Ok(Document::of(source, charge))
     }
@@ -728,17 +729,17 @@ impl Document {
             ),
             None => None,
         };
-        // The text is counted before it is copied, after this thread's conversions of documents
-        // gone are dropped.
-        purge();
-        let charge = BUDGET
-            .charge(text.len())
-            .map_err(|e| convert::error(py, &e, ""))?;
-        let document = Document::of(Source::Text(text.to_owned(), read), charge);
-        // Parsed now, to raise on invalid JSON; this thread keeps the conversion.
-        py.detach(|| converted(&document).map(drop))
-            .map_err(|e| parse_error(py, e))?;
-        Ok(document)
+        detached(py, || {
+            // The text is counted before it is copied, after this thread's conversions of
+            // documents gone are dropped.
+            purge();
+            let charge = BUDGET.charge(text.len()).map_err(ParseError::Limit)?;
+            let document = Document::of(Source::Text(text.to_owned(), read), charge);
+            // Parsed now, to raise on invalid JSON; this thread keeps the conversion.
+            converted(&document)?;
+            Ok(document)
+        })
+        .map_err(|e| parse_error(py, e))
     }
 
     /// The bytes the document holds in memory: its source (its JSON text, or the JSON a Python
@@ -746,7 +747,7 @@ impl Document {
     /// included, which converts it first if it has not, as an evaluation would. A conversion is
     /// counted as it is made.
     fn memory_size(&self, py: Python<'_>) -> PyResult<usize> {
-        py.detach(|| {
+        detached(py, || {
             let document = converted(self).map_err(|e| Python::attach(|py| parse_error(py, e)))?;
             let size = *self
                 .size
@@ -762,6 +763,8 @@ struct Kept {
     source: Weak<Source>,
     document: Rc<jlens_core::Document>,
     threads: Arc<AtomicUsize>,
+    /// Its last use, by the number of this thread's uses ([`next_use`]).
+    used: Cell<u64>,
 }
 
 impl Drop for Kept {
@@ -773,6 +776,26 @@ impl Drop for Kept {
 thread_local! {
     /// The documents this thread has converted, each with a weak reference to its source.
     static CONVERTED: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
+    /// How many times this thread used a conversion of its own.
+    static USES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The number of one more use of a conversion by this thread.
+fn next_use() -> u64 {
+    USES.set(USES.get() + 1);
+    USES.get()
+}
+
+/// Runs `f` detached from the interpreter, so that other Python threads run. As it begins and as
+/// it ends, this thread drops some of its conversions when another waits for room under the
+/// documents' limit ([`shed`]).
+fn detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+    py.detach(|| {
+        BUDGET.give_way();
+        let result = f();
+        BUDGET.give_way();
+        result
+    })
 }
 
 /// The exception of a document that does not convert: a `ValueError` for text that is not JSON,
@@ -786,17 +809,45 @@ fn parse_error(py: Python<'_>, error: ParseError) -> PyErr {
     }
 }
 
-/// The budget of the documents' memory, with no limit until one is set.
+/// The budget of the documents' memory, with no limit until one is set. What would pass it has
+/// room made for it first (0.41 #14), as in the C API's `documents` module: its thread drops the
+/// conversions that no evaluation uses, then waits for the other threads to. It waits detached
+/// from the interpreter, which the others need for the calls in which they give way.
 static BUDGET: LazyLock<Arc<MemoryBudget>> =
-    LazyLock::new(|| Arc::new(MemoryBudget::new(usize::MAX)));
+    LazyLock::new(|| Arc::new(MemoryBudget::shedding(usize::MAX, shed)));
+
+/// Drops this thread's conversions that no evaluation uses, those used the longest ago first,
+/// until they give back `bytes`: whether there was any. The thread converts the documents again
+/// when it next evaluates against them.
+fn shed(bytes: usize) -> bool {
+    let mut given = 0;
+    let mut dropped = false;
+    while given < bytes {
+        // Dropped once the cache is no longer borrowed.
+        let Some(kept) = CONVERTED.with_borrow_mut(|cache| {
+            let idle = cache
+                .iter()
+                .enumerate()
+                .filter(|(_, kept)| Rc::strong_count(&kept.document) == 1);
+            let (at, _) = idle.min_by_key(|(_, kept)| kept.used.get())?;
+            Some(cache.swap_remove(at))
+        }) else {
+            break;
+        };
+        given += kept.document.charged().unwrap_or(0);
+        dropped = true;
+    }
+    dropped
+}
 
 /// Limits the memory the documents hold in the process, together, in bytes: the source of each
 /// (its JSON text, or the JSON a Python value converts to), and each thread's conversion of
-/// each, counted before it allocates. `None` removes the limit. A document that would pass it
-/// is not made, and an evaluation whose thread's conversion would pass it fails: both raise a
-/// `JlensError` with the code `U1001`, holding nothing, while the other documents and
-/// evaluations go on. Raises a `TypeError` when `limit` is not an `int` (a `bool` is not one),
-/// and a `ValueError` when it is negative, or past 64 bits.
+/// each, counted before it allocates. `None` removes the limit. What would pass it has the
+/// threads drop conversions that no evaluation uses, which they make again when they need them.
+/// When that makes no room, the document is not made, or the evaluation whose thread converts it
+/// fails: both raise a `JlensError` with the code `U1001`, holding nothing, while the other
+/// documents and evaluations go on. Raises a `TypeError` when `limit` is not an `int` (a `bool`
+/// is not one), and a `ValueError` when it is negative, or past 64 bits.
 #[pyfunction]
 #[pyo3(signature = (limit))]
 fn set_documents_memory_limit(limit: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
@@ -823,23 +874,28 @@ fn purge() {
 /// are gone are dropped first.
 fn converted(document: &Document) -> Result<Rc<jlens_core::Document>, ParseError> {
     let source = &document.source;
-    CONVERTED.with_borrow_mut(|cache| {
-        cache.retain(|kept| kept.source.strong_count() > 0);
-        if let Some(kept) = cache
+    purge();
+    let kept = CONVERTED.with_borrow(|cache| {
+        let kept = cache
             .iter()
-            .find(|kept| std::ptr::eq(kept.source.as_ptr(), Arc::as_ptr(source)))
-        {
-            return Ok(kept.document.clone());
-        }
-        let converted = Rc::new(source.convert()?);
-        document.threads.fetch_add(1, Ordering::Relaxed);
-        cache.push(Kept {
-            source: Arc::downgrade(source),
-            document: converted.clone(),
-            threads: document.threads.clone(),
-        });
-        Ok(converted)
-    })
+            .find(|kept| std::ptr::eq(kept.source.as_ptr(), Arc::as_ptr(source)))?;
+        kept.used.set(next_use());
+        Some(kept.document.clone())
+    });
+    if let Some(kept) = kept {
+        return Ok(kept);
+    }
+    // The cache is not borrowed meanwhile: the limit may have this thread drop some of it.
+    let converted = Rc::new(source.convert()?);
+    document.threads.fetch_add(1, Ordering::Relaxed);
+    let kept = Kept {
+        source: Arc::downgrade(source),
+        document: converted.clone(),
+        threads: document.threads.clone(),
+        used: Cell::new(next_use()),
+    };
+    CONVERTED.with_borrow_mut(|cache| cache.push(kept));
+    Ok(converted)
 }
 
 /// The native memory the package holds: what its allocator has committed now, and at most

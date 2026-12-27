@@ -59,6 +59,10 @@ export! {
     /// Parses as `jlens_document_new` does, taking the bytes of buffer `text` instead of a
     /// copy: the call frees that buffer, whatever it replies.
     jlens_document_take(text: u64, read: u64, flags: u32) -> u64 = crate::api::document_take, crate::api::panicked;
+    /// Parses as `jlens_document_new` does the JSON text in the first `text_len` bytes of buffer
+    /// `scratch`, copied out of it, with the read in the `read_len` bytes after it (0 for all the
+    /// fields): a reply with the document's handle or the error, in `scratch` when it fits.
+    jlens_document_in(scratch: u64, text_len: usize, read_len: usize, flags: u32) -> u64 = crate::api::document_in, crate::api::panicked;
     /// Frees a document: 1 when it was live, 0 for an unknown or freed handle.
     jlens_document_free(document: u64) -> u32 = crate::api::document_free, crate::zero;
     /// Frees a document that the host dropped without freeing, and counts it
@@ -70,8 +74,9 @@ export! {
     /// conversion past the documents' memory limit (`U1001`).
     jlens_document_memory(document: u64) -> u64 = crate::api::document_memory, crate::api::panicked;
     /// Sets the limit of the native memory the documents hold, in bytes (0 for none): their texts
-    /// and each thread's conversion, counted before they allocate; a document or a conversion
-    /// that would pass it fails with `U1001` and the token `documents`. Replies 1.
+    /// and each thread's conversion, counted before they allocate. A document or a conversion
+    /// that would pass it has the threads drop conversions that no evaluation uses, and fails
+    /// with `U1001` and the token `documents` when that makes no room for it. Replies 1.
     jlens_documents_limit(limit: u64) -> u32 = crate::documents::set_limit, crate::zero;
     /// The bytes the documents hold against their limit now: their texts and their conversions.
     jlens_documents_held() -> u64 = crate::documents::held, crate::zero;

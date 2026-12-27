@@ -231,7 +231,10 @@ What a partial application of a built-in still pays is 32 ns a call, the check i
 
 ## #14: the Java package
 
-Before is `cbeb523d`, the commit under the item's. The JDK is OpenJDK 25.0.5.1 on the three systems.
+Before is `cbeb523d`, the commit under the item's. The JDK is OpenJDK 25.0.5.1 on the three systems. The
+item came in two commits: the first, `a053b4fe`, left to the guide what an evaluation may wait for, had
+only a collection make room under the documents' limit, and had each JVM inflate the library; "after" is
+the second, which put better methods in their place.
 
 ### The first evaluation of a JVM
 
@@ -240,15 +243,15 @@ packages in turn; medians:
 
 | | Before | After |
 |---|---:|---:|
-| M1, the library already in the temporary directory (20 JVMs of each) | 124.0 ms | 104.8 ms |
-| M1, the library copied there first (10) | 250.7 ms | 217.5 ms |
-| Ryzen under Windows, the library there (20) | 199.6 ms | 181.1 ms |
-| Ryzen under Windows, copied first (3) | 248.3 ms | 199.1 ms |
-| Ryzen under Linux (WSL 2, glibc), the library there (21) | 246.5 ms | 222.0 ms |
-| Ryzen under Linux, copied first (10) | 266.3 ms | 233.4 ms |
-| M1, after that, the first over Java objects (20) | 6.9 ms | 7.3 ms |
-| Ryzen under Windows, the same (21) | 12.7 ms | 14.1 ms |
-| Ryzen under Linux, the same (21) | 13.1 ms | 16.3 ms |
+| M1, the library already in the temporary directory (20 JVMs of each) | 124.3 ms | 96.3 ms |
+| M1, the library copied there first (10) | 251.0 ms | 221.9 ms |
+| Ryzen under Windows, the library there (21) | 176.5 ms | 146.6 ms |
+| Ryzen under Windows, copied first (11) | 219.6 ms | 185.1 ms |
+| Ryzen under Linux (WSL 2, glibc), the library there (21) | 239.7 ms | 186.8 ms |
+| Ryzen under Linux, copied first (10) | 263.2 ms | 231.9 ms |
+| M1, after that, the first over Java objects (21) | 6.8 ms | 7.4 ms |
+| Ryzen under Windows, the same (21) | 10.9 ms | 11.9 ms |
+| Ryzen under Linux, the same (21) | 12.5 ms | 14.2 ms |
 
 The package now reads the file and checks its permissions, and still takes less, as what it no longer
 does costs more. The first call of each in a new JVM, on the Ryzen, where the JDK's code for it runs
@@ -267,8 +270,9 @@ interpreted:
 | on Linux, what the process has mapped, by `Files.lines` and a stream | 17.3 ms |
 | the same by a loop, in its place | 6.4 ms |
 
-The last but two is left: each JVM inflates the library to know its length and checksum, which the JAR
-could hold.
+The last but two was left at first, as each JVM inflated the library to know its length and checksum: the
+first evaluation took 104.3 ms so on the M1, and 163.2 under Windows. The JAR's directory lists both, which
+the JDK reads for any entry it opens, so that only the JVM that copies the library inflates it.
 
 The first evaluation over Java objects took 18.5 ms on the Ryzen at first: to tell which maps hold their
 values, the reader made an instance of each of some 40 of the JDK's classes, with a stream. It compares
@@ -277,52 +281,135 @@ them. No loop over a warm JVM shows any of this: each was measured in new JVMs.
 
 ### Documents dropped without being closed
 
-300 documents of 0.9 MB of text, 6.2 MB each with its conversion, dropped as soon as they are made, under
-a limit of 500 MB, on the Ryzen with `-Xmx1g`; the median of three JVMs, which differ by 7% at most:
+300 documents of 0.9 MB of text, 6.2 MB each with its conversion, dropped as soon as they are made, on the
+Ryzen with `-Xmx1g`; the median of three JVMs, which differ by 7% at most:
 
 | | Made | Collections | In all | The slowest document |
 |---|---:|---:|---:|---:|
-| Before: the first 80 fill the limit | 80 | none | 890 ms | 7 ms |
-| After | 300 | 3, of 12 ms in all | 1,204 ms | 64 ms |
-| After, with 400 MB of live heap | 300 | 4, of 95 ms in all | 1,234 ms | 79 ms |
-| Each closed, before | 300 | none | 980 ms | 8 ms |
-| Each closed, after | 300 | none | 1,004 ms | 10 ms |
+| Limit of 500 MB, before: the first 80 fill it | 80 | none | 871 ms | 7 ms |
+| The same, by a collection alone | 300 | 3, of 13 ms in all | 1,177 ms | 69 ms |
+| The same, after | 300 | none | 1,137 ms | 10 ms |
+| Limit of 200 MB, before | 32 | none | 325 ms | 6 ms |
+| The same, by a collection alone | 300 | 9, of 44 ms in all | 1,155 ms | 30 ms |
+| The same, after | 300 | 1, of 5 ms | 1,135 ms | 15 ms |
+| The same, by a collection alone, with 400 MB of live heap | 300 | 10, of 203 ms in all | 1,332 ms | 48 ms |
+| The same, after | 300 | 1, of 18 ms | 1,149 ms | 30 ms |
+| Limit of 500 MB, each closed, before (11 JVMs) | 300 | none | 959 ms | 7 ms |
+| The same, after (11) | 300 | none | 1,034 ms | 10 ms |
 
-The Serial and the Z collectors, and G1 with `-XX:+ExplicitGCInvokesConcurrent`, make the 300 too; with
-`-XX:+DisableExplicitGC` they are 80, as before. Of 2,000 documents kept, under a limit of 60 MB, 9 are
-made; the 1,991 refused ask for 6 collections, of 30 ms in all, and take as long as before (5.2 s): after
-one that found nothing, no other is asked for during 20 times what it took, then twice as long each time.
+The conversions of the documents dropped are the thread's own, which it drops before the limit refuses, so
+that only their texts wait for a collection.
+
+The 75 ms more that the closed ones take are where the library's code lies under Windows, and none of its
+work. A program of the conversion alone runs 35.5 million instructions for each document with the core of
+either commit, and takes 2.40 ms under Linux with both. With every block of the library aligned to 32 bytes
+(`-C llvm-args=-align-all-nofallthru-blocks=5`), which makes it 11% larger, the closed ones take 936 ms, and
+961 with the library of `a053b4fe` built so.
+
+The Serial and the Z collectors, and G1 with `-XX:+ExplicitGCInvokesConcurrent`, made the 300 by the
+collection alone too; with `-XX:+DisableExplicitGC` they were 80, as before. Of 2,000 documents kept, under
+a limit of 60 MB, 9 were made, and 62 are, as their conversions make room for their texts. The others,
+refused, ask for 6 collections, of 29 ms in all: after one that found nothing, no other is asked for during
+20 times what it took, then twice as long each time.
 
 Small documents dropped among large ones that the limit refuses whatever is collected had each refusal ask
 for a collection at first, as each found some: 200 refusals took 5,520 ms, where the limit alone took 584.
 After one that made no room for anything refused, none is asked for during 20 times what it took: 570 ms.
-Eight threads that never close, under a limit of 20 documents of 0.24 MB and their conversions, had 343 of
-400 refused, and have 3: each is tried again once, and others can take the room meanwhile.
+They take 3,960 since the conversions make room, 20 ms each: that of the document kept, as large, gives way
+to that of the one refused, which nearly ends before the room does, and is tried twice. Eight threads that
+never close, under a limit of 20 documents of 0.24 MB and their conversions, had 344 of 400 refused; 4 to 17
+were by a collection alone, with 31 collections, and none is now, with 5.
 
 The thread refused frees what the collection found itself, by the weak references that the collection
 cleared. It waited for the `Cleaner`'s thread at first, until that had freed nothing for 10 ms: 100
 documents with room for one took 2,776 ms so, and take 698; with 128 threads that keep the machine busy,
 60 took 6,551 ms, and take 3,595.
 
-### What an object costs to make and close
+### The limit, with the documents open
 
-Nanoseconds, on the Ryzen, the two packages with one library, the best of seven of each JVM and the median of
-the JVMs:
+Twelve documents of 720 KB of text, 6.8 MB each with one conversion, kept open; each thread evaluates over
+every one three times. On the Ryzen under Windows, three JVMs of each, which differ by a few evaluations:
 
 | | Before | After |
-|---|---:|---:|
-| A document of 7 bytes, made and closed | 670 | 742 |
-| An expression, compiled and closed | | +1.6% |
-| A call of a host function | | +0.2% |
-| 100 calls, from a `$map` | | +1.4% |
+|---|---|---|
+| One thread, a limit of 64 MB | 9 made; 27 evaluations, 0.7 ms each | 12 made; 36, 5.5 ms each |
+| The same, made by a thread that does nothing else | 9 made; all evaluations refused, 2.7 ms each | 12 made; all refused, 2.7 ms each |
+| Four threads, 128 MB | 18 to 22 evaluations of 144; the others refused | 144, 7.0 ms each |
+| Four threads, 256 MB | 88 to 91 of 144 | 144, 7.1 ms each |
 
-Of the document's 72 ns, 32 tell one closed from one dropped, and 40 keep the weak reference by which the
-thread that the limit refused finds it.
+Under 256 MB, too, each evaluation converts its document again, though 40 of the 48 conversions would fit:
+the threads go over the documents in the same order, and what a thread drops, the one used the longest ago,
+is what it needs next. A thread that makes no more calls keeps its conversions, as the second row has it.
 
-What eight threads that make and close small documents at once wait for was there before: 19 µs for each
-document of 10 or 1,000 bytes, where one thread alone takes 0.8 or 1.0, so that the eight make fewer in all. The
-samples of their stacks are in the calls that make, read and free buffers of the C API's, of which a
-document takes some nine locks (an evaluation takes none since 0.40 #48).
+A refusal waited 50 ms for the other threads at first, whatever had been refused just before. What a wait in
+vain asked for stays asked for since, and nothing is waited for again during 200 ms.
+
+Each wake-up of the thread that waits asked for room again at first, and two or three documents were dropped
+for one that was asked for. Under Windows a thread that waits on a condition variable is woken by whoever
+tells another whose address falls in the same place of the system's table (`WaitOnAddress`): 1.8 million
+times in 1.5 s with one at the same offset in another page of 4 KiB, and never at the other offsets tried.
+Only one thread gives at a time now, and nothing more is asked for meanwhile.
+
+### What an object costs to make and close
+
+Nanoseconds, the median of the medians of five JVMs of each, on virtual threads; on platform threads they
+are within 8% of these:
+
+| | Ryzen, before | after | M1, before | after |
+|---|---:|---:|---:|---:|
+| A document of 20 bytes, made and closed | 807 | 658 | 543 | 404 |
+| A document of 900 bytes | 971 | 829 | 695 | 558 |
+| The first, by eight threads at once | 18,806 | 7,059 | 21,139 | 12,491 |
+| The second, by eight threads at once | 19,010 | 7,240 | 23,917 | 13,362 |
+| `id + 1` over JSON text | 700 | 695 | 409 | 391 |
+| `a + b` over a map | 862 | 893 | 460 | 471 |
+| `$f(id) + 1`, with a host function | 1,598 | 1,639 | 711 | 765 |
+
+The first commit added 72 ns to a document on the Ryzen: 32 tell one closed from one dropped, and 40 keep the
+weak reference by which the thread that the limit refused finds it. The second has its text cross in the
+thread's buffer, where it had a buffer of its own: a document takes one lock of a table that the threads
+share as it is made and one as it is freed, where its buffer took four more. What eight threads at
+once still wait for is the table of the documents.
+
+The last two rows are of evaluations that the watch looks at, as they may call Java: the thread of each is
+written down, and erased. That takes 12 ns over the map on the M1, and none that shows with the host
+function; on the Ryzen 19 and 54 ns, where on platform threads, of which nothing is written, the same
+classes take 6 and 22 more. These are of a program with one case for each JVM, after 1.2 s of it, and of the
+old classes and the new over the new library, six JVMs of each. In the table the host function's row has the
+JVM's compiler in it still, as the first case of its program: its 54 ns on the M1 are not there otherwise.
+
+### Evaluations that wait
+
+Milliseconds until all had ended, on a JVM whose scheduler has four carriers
+(`-Djdk.virtualThreadScheduler.parallelism=4`); the median of three JVMs after, and one before:
+
+| What each waits for | Windows, before | after | Linux, before | after | macOS, before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| 32, for another virtual thread | never | 38 | never | 41 | never | 28 |
+| 1,500, for another virtual thread | never | 83 | never | 126 | never | 122 |
+| 1,500, for 50 ms | 19,000 | 419 | 19,000 | 480 | 22,100 | 515 |
+| 64, for an answer from a socket after 50 ms | 848 | 119 | never | 152 | 981 | 127 |
+| 1,500, for the same | 19,700 | 539 | never | 849 | 22,400 | 502 |
+
+On macOS the 1,500 sockets have 16 servers: a system that keeps 128 connections waiting to be accepted resets
+those past them, and the host function fails.
+
+An evaluation that waits keeps a platform thread, the carrier, and what that thread allocated. What the
+process has resident for each of 200 that wait, by the text they read:
+
+| | Linux, as Ubuntu sets large pages (`madvise`) | Linux, large pages for all memory (`always`) | macOS |
+|---|---:|---:|---:|
+| 20 bytes | 0.13 to 0.22 MB | 2.1 MB | 0.26 MB |
+| 19 KB | 0.34 MB | 3.5 MB | 0.58 MB |
+| 97 KB | 0.77 MB | 4.2 MB | 1.0 MB |
+
+The allocator's count, which `NativeMemory` gives, rises 33.4 MB for each whatever is evaluated, as it counts
+the 32 MiB that it reserves for a thread. A bound by that count would allow few: the package's counts 2 MiB
+for a carrier, the documents and the texts.
+
+1,500 evaluations of 20 ms each over one document of 622 KB, which each carrier converts for itself, took 256
+conversions and 1.6 GB with no bound. With it they take 0.4 s in a JVM of `-Xmx2g`, and 2.1 s with 256 or 512
+MB, on fewer carriers.
 
 ### Reading Java objects
 
@@ -370,5 +457,11 @@ with 100,000 items too, of the code before the last changes to the reader and to
 medians within 1.3 points of these, and the threads −0.1 to +0.5% over JSON text and −2.0 to −1.2% over Java
 objects.
 
+These are the first commit's. The second against the first, in seven rounds of the rows over documents and
+JSON text: −10.5 to +1.7% over documents converted once, −0.1% in the median, and −3.2 to +5.1% over JSON
+text, −0.2%. The one row marked is `recursion` over JSON text, 5.1% more, which had taken 6.4% less with the
+first.
+
 The rules with a host function (`java-compare functions`), of the code before those changes too, have no row
-marked: the medians on 1 to 200 threads and on virtual ones are −0.3 to +3.6%.
+marked: the medians on 1 to 200 threads and on virtual ones are −0.3 to +3.6%. The second commit against the
+first has one, which takes 7.4% less.

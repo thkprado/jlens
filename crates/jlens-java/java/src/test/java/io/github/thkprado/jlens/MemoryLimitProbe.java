@@ -1,5 +1,6 @@
 package io.github.thkprado.jlens;
 
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -25,18 +26,39 @@ final class MemoryLimitProbe {
             check(one == first.memorySize(), "its text and one conversion: " + one);
             long conversion = one - json.length();
 
-            // Room for a conversion on another thread, not for a second document.
-            Document.setMemoryLimit(one + conversion + 100);
-            check(code(() -> Document.fromJson(json).close()).equals("U1001"), "a second document refused");
+            // No room for another text, though this thread dropped its conversion: it keeps it.
+            Document.setMemoryLimit(2L * json.length() - 1);
+            check("U1001".equals(code(() -> Document.fromJson(json).close())), "a second document refused");
             check(Document.memoryHeld() == one, "a refused document holds nothing");
+
+            // Room for a conversion on another thread, or for a second document in place of this
+            // thread's conversion of the first (0.41 #14), which its next evaluation makes again.
+            Document.setMemoryLimit(one + conversion + 100);
+            try (Document _ = Document.fromJson(json)) {
+                check(Document.memoryHeld() == one + json.length(), "one conversion for another");
+            }
+            check(((Number) expression.evaluate(first)).intValue() == 2_000, "converted again");
+            check(Document.memoryHeld() == one, "its text and one conversion again");
             check(onAnotherThread(expression, first) == null, "a conversion on another thread");
             check(heldComesTo(one), "the thread's conversion given back as it ended");
 
-            // Another thread's conversion is refused: the evaluation throws.
+            // Another thread's conversion is refused, as this one makes no call meanwhile: the
+            // evaluation throws. This thread gives its own up if it calls soon enough after that.
             Document.setMemoryLimit(one + 100);
             check("U1001".equals(onAnotherThread(expression, first)), "a conversion refused");
-            check(Document.memoryHeld() == one, "a refused conversion holds nothing");
-            check(((Number) expression.evaluate(first)).intValue() == 2_000, "this thread's conversion kept");
+            long held = Document.memoryHeld();
+            check(held == one || held == json.length(), "a refused conversion holds nothing");
+            check(((Number) expression.evaluate(first)).intValue() == 2_000, "this thread evaluates");
+            check(Document.memoryHeld() == one, "its text and one conversion once more");
+
+            // This thread gives its own up to it, at the next call to the library (0.41 #14).
+            FutureTask<String> other = new FutureTask<>(() -> code(() -> expression.evaluate(first)));
+            Thread thread = Thread.ofPlatform().start(other);
+            while (!other.isDone()) NativeMemory.read();
+            check(other.get() == null, "a conversion that this thread gives way to");
+            thread.join();
+            check(heldComesTo(json.length()), "this thread's conversion given up, the other's back");
+            check(((Number) expression.evaluate(first)).intValue() == 2_000, "converted once more");
 
             try {
                 Document.setMemoryLimit(-1);

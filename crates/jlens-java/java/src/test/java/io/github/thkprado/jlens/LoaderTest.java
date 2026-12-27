@@ -28,7 +28,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 import java.util.stream.Stream;
+import java.util.zip.Deflater;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -37,6 +41,30 @@ import org.junit.jupiter.api.io.TempDir;
 /** The loading of the native library from the JAR (0.25 #12). */
 class LoaderTest {
     private static final String LIBRARY = System.mapLibraryName("jlens_capi");
+
+    /** A JAR of the package's classes and this platform's library, as an application has it. */
+    private static Path jar;
+
+    @BeforeAll
+    static void makeTheJar(@TempDir Path directory) throws IOException {
+        jar = directory.resolve("jlens.jar");
+        Path classes = Path.of(System.getProperty("jlens.test.classes"));
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar));
+                Stream<Path> files = Files.walk(classes)) {
+            // The bytes of the library are in the JAR as they are, for a test to change one.
+            out.setLevel(Deflater.NO_COMPRESSION);
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                String name = classes.relativize(file).toString().replace(File.separatorChar, '/');
+                if (name.contains("/native/")
+                        && !name.contains("/native/" + LibraryFile.platform() + "/")) {
+                    continue;
+                }
+                out.putNextEntry(new JarEntry(name));
+                Files.copy(file, out);
+                out.closeEntry();
+            }
+        }
+    }
 
     /**
      * The JAR holds a library for the platform the loader detects. CI names the platform each
@@ -110,6 +138,41 @@ class LoaderTest {
             }
             assertTheLibrary(directory.resolve(LIBRARY));
         }
+    }
+
+    /** Classes in a directory, as when they are built, have no JAR to tell of the library. */
+    @Test
+    void theLibraryOfADirectoryIsLoaded(@TempDir Path temporary) throws Exception {
+        for (int i = 0; i < 2; i++) {
+            Path output = temporary.resolve("output.txt");
+            ProcessBuilder probe =
+                    probe(Path.of(System.getProperty("jlens.test.classes")), temporary, output);
+            assertEquals(0, probe.start().waitFor(), Files.readString(output));
+            assertTheLibrary(extracted(temporary).resolve(LIBRARY));
+        }
+    }
+
+    /**
+     * The JAR's own directory tells whether the copy made before is the library's (0.41 #14):
+     * nothing of the library is read there again, here where a byte of it is another. With no
+     * copy, that is an error: the JDK reads such a JAR without one, and the library, damaged,
+     * ended the JVM.
+     */
+    @Test
+    void aDamagedJarWorksWithACopyMadeBefore(@TempDir Path temporary, @TempDir Path directory)
+            throws Exception {
+        assertRuns(temporary);
+        byte[] bytes = Files.readAllBytes(jar);
+        // The library is most of the JAR.
+        bytes[bytes.length / 2] ^= 1;
+        Path damaged = Files.write(directory.resolve("damaged.jar"), bytes);
+        Path output = temporary.resolve("output.txt");
+        assertEquals(0, probe(damaged, temporary, output).start().waitFor(),
+                Files.readString(output));
+        Files.delete(extracted(temporary).resolve(LIBRARY));
+        assertNotEquals(0, probe(damaged, temporary, output).start().waitFor());
+        String failure = Files.readString(output);
+        assertTrue(failure.contains("java.lang.UnsatisfiedLinkError: jlens: "), failure);
     }
 
     /** Users whose names differ only where the names of files may not share no directory. */
@@ -333,14 +396,19 @@ class LoaderTest {
 
     /** A JVM that evaluates one expression, with {@code temporary} as its temporary directory. */
     private static ProcessBuilder probe(Path temporary, Path output, String... arguments) {
+        return probe(jar, temporary, output, arguments);
+    }
+
+    /** One with the package's classes in {@code classes}. */
+    private static ProcessBuilder probe(Path classes, Path temporary, Path output,
+            String... arguments) {
         List<String> command = new ArrayList<>();
         command.add(ProcessHandle.current().info().command().orElseThrow());
         command.add("--enable-native-access=ALL-UNNAMED");
         command.add("-Djava.io.tmpdir=" + temporary);
         command.add("-Dstdout.encoding=" + StandardCharsets.UTF_8.name());
         command.add("-cp");
-        command.add(System.getProperty("jlens.test.classes") + File.pathSeparator
-                + System.getProperty("jlens.test.testClasses"));
+        command.add(classes + File.pathSeparator + System.getProperty("jlens.test.testClasses"));
         command.add(NativeAccessProbe.class.getName());
         command.addAll(List.of(arguments));
         return new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile());

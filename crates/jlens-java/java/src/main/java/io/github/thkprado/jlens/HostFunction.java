@@ -37,13 +37,14 @@ import java.util.List;
  * <p>An exception the function throws stops the evaluation, which throws it again, the same
  * object, unchanged. One a {@link JsonataFunction} threw, let through, does the same.
  *
- * <p>The function runs on the thread of the evaluation. A virtual thread keeps its carrier
- * during one, so a function called there must not wait for another virtual thread: for a task
- * given to one, for a lock or a pool's connection that one may hold, nor, on Linux, for an answer
- * read from a socket, as the JDK watches the sockets there from virtual threads. Once as many
- * evaluations wait as there are carriers, no virtual thread of the JVM runs any more, and no
- * limit of the evaluations ends that. Evaluate such an expression on a platform thread, or fetch
- * what it reads first ({@link Expression#reads()}).
+ * <p>The function runs on the thread of the evaluation, where it may wait. A virtual thread keeps
+ * its carrier during an evaluation, so while functions wait on virtual threads jlens gives the
+ * JVM's scheduler as many carriers more, for the other virtual threads to run on: up to its own
+ * maximum, the system property {@code jdk.virtualThreadScheduler.maxPoolSize}, 256 by default,
+ * and to what there is memory for, as each carrier has its conversion of a {@link Document}.
+ * Near that, an evaluation waits before it begins until another ends. One that waits is still a
+ * platform thread kept: where thousands do at a time, fetch what the expression reads first
+ * ({@link Expression#reads()}).
  */
 @FunctionalInterface
 public interface HostFunction {

@@ -7,6 +7,9 @@ import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -27,6 +30,10 @@ final class ReleaseProbe {
                 .value("text", "x".repeat(1 << 20))
                 .function("twice", 1, args -> ((Number) args.getFirst()).longValue() * 2)
                 .function("apply", 1, args -> ((JsonataFunction) args.getFirst()).call(21))
+                .function("wait", 0, _ -> {
+                    LockSupport.parkNanos(50_000_000);
+                    return 5;
+                })
                 .build();
         static final Document DOCUMENT = Document.fromJson("[" + "1,".repeat(200_000) + "1]");
         static final Schema SCHEMA =
@@ -40,6 +47,15 @@ final class ReleaseProbe {
             check(200_001L, evaluate("$count($)", DOCUMENT, Options.DEFAULTS));
             check(3L, evaluate("1 + 2", null, Options.builder().maxDepth(50).build()));
             check(42L, evaluate("$apply(function($x) { $x * 2 })", null, Options.DEFAULTS));
+            // The thread that gives the JVM a carrier meanwhile (`Carriers`) ends soon after.
+            FutureTask<Object> wait =
+                    new FutureTask<>(() -> evaluate("$wait()", null, Options.DEFAULTS));
+            Thread.startVirtualThread(wait);
+            try {
+                check(5L, wait.get());
+            } catch (InterruptedException | ExecutionException e) {
+                throw new AssertionError(e);
+            }
             // Never closed, nor kept.
             Document.fromJson("[" + "2,".repeat(200_000) + "2]").memorySize();
         }

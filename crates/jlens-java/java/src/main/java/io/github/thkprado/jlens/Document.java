@@ -12,7 +12,8 @@ import java.util.Objects;
 /**
  * JSON text parsed once, for evaluating several expressions, or one several times, against it.
  * It can be shared between threads: each OS thread converts it once, on its first evaluation,
- * and keeps that conversion until the document is closed.
+ * and keeps that conversion until the document is closed, or another needs its room under the
+ * documents' limit.
  *
  * {@snippet :
  * try (Expression expression = Expression.compile("items[0].name");
@@ -38,10 +39,10 @@ import java.util.Objects;
  * holds in all.
  *
  * <p>What the documents hold can be limited for the process ({@link #setMemoryLimit(long)}): their
- * texts, and each thread's conversion, counted before they allocate. A document or a conversion
- * that would pass the limit fails with {@code U1001} on the thread that makes it, holding
- * nothing, while the others go on, unless a collection finds documents that were dropped without
- * being closed and makes room for it.
+ * texts, and each thread's conversion, counted before they allocate. The conversions that no
+ * evaluation uses make room for others, and are made again when an evaluation needs them, and so
+ * do the documents dropped without being closed. A document or a conversion that finds no room
+ * fails with {@code U1001} on the thread that makes it, holding nothing, while the others go on.
  */
 public final class Document implements AutoCloseable {
     private static final VarHandle I32 =
@@ -143,7 +144,11 @@ public final class Document implements AutoCloseable {
      */
     public static Document fromJson(byte[] text, Read read, DocumentOptions options) {
         int flags = options.flags();
-        long readBuffer = read == null ? 0 : Native.buffer(read.toJson());
+        byte[] kept = read == null ? new byte[0] : Native.utf8(read.toJson());
+        if ((long) text.length + kept.length <= Native.KEPT) {
+            return Room.within(() -> new Document(Native.documentIn(text, kept, flags)));
+        }
+        long readBuffer = read == null ? 0 : Native.buffer(kept);
         try {
             // The document takes the buffer's bytes for its text, rather than a copy.
             return Room.within(() -> new Document(
@@ -170,13 +175,24 @@ public final class Document implements AutoCloseable {
      * process. The bytes are those jlens asks of its allocator, as {@link #memorySize()}
      * counts them; the allocator holds somewhat more ({@link NativeMemory}).
      *
-     * <p>Before the limit refuses, the documents dropped without being closed are looked for: the
-     * JVM is asked for a collection ({@link System#gc}), those it found are freed, and the
-     * document or the conversion is tried once more. After a collection that made no room for it,
-     * no other is asked for during 20 times what it took; while they find no document at all, as
-     * in an application that closes its own, twice as long after each, up to 10 minutes. The error
-     * has the {@linkplain JlensException#token() token} {@code documents}, which tells it from the
-     * other limits'.
+     * <p>Before the limit refuses, others make room, in this order:
+     * <ul>
+     * <li>The thread drops its own conversions that no evaluation uses, those it used the longest
+     *     ago first. It makes one again, from the text, when it next evaluates against that
+     *     document: a limit with room for the conversions in use alone is slower, and works.
+     * <li>The other threads drop some of theirs, each as a call of its own to jlens begins or
+     *     ends, and this one waits for that: 50 ms while nothing changes, and a second at most. A
+     *     thread that makes no more calls keeps its conversions until it ends or their documents
+     *     are closed: one that only makes documents for others to use had better end.
+     * <li>The documents dropped without being closed are looked for: the JVM is asked for a
+     *     collection ({@link System#gc}), those it found are freed, and the document or the
+     *     conversion is tried once more. After a collection that made no room for it, no other is
+     *     asked for during 20 times what it took; while they find no document at all, as in an
+     *     application that closes its own, twice as long after each, up to 10 minutes.
+     * </ul>
+     *
+     * <p>The error has the {@linkplain JlensException#token() token} {@code documents}, which
+     * tells it from the other limits'.
      *
      * @param bytes the limit, in bytes; 0 removes it
      * @throws IllegalArgumentException when {@code bytes} is negative
@@ -184,6 +200,7 @@ public final class Document implements AutoCloseable {
     public static void setMemoryLimit(long bytes) {
         if (bytes < 0) throw new IllegalArgumentException("jlens: a negative memory limit");
         Native.documentsLimit(bytes);
+        Room.limit = bytes;
     }
 
     /**
@@ -240,8 +257,8 @@ public final class Document implements AutoCloseable {
     /**
      * The bytes the document holds in native memory: its text, and its conversion on each OS
      * thread that keeps one. The conversion is the same on every thread, and counted as it was
-     * made; this call converts the document on this thread first if it has not been, as an
-     * evaluation would.
+     * made; this call converts the document on this thread first if it has none, as an evaluation
+     * would.
      *
      * <p>The bytes are those jlens asks its allocator for, which rounds each allocation up and
      * keeps freed memory for reuse, so {@link NativeMemory} grows by somewhat more.

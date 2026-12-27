@@ -1752,26 +1752,79 @@ one = jlens.documents_memory_held()
 assert one == first.memory_size(), (one, first.memory_size())
 conversion = one - len(text)
 
-# Room for a conversion on another thread, not for a second document.
+# Room for a conversion on another thread.
 jlens.set_documents_memory_limit(one + conversion + 100)
-assert code(lambda: jlens.Document.from_json(text)) == "U1001"
-assert jlens.documents_memory_held() == one
 assert on_another_thread(first) is None
 assert held_comes_to(one), "the thread's conversion given back as it ended"
 
-# Another thread's conversion is refused; this thread's is kept.
+# Another thread's conversion is refused, as this one, which makes no call, keeps its own.
 jlens.set_documents_memory_limit(one + 100)
 assert on_another_thread(first) == "U1001"
 assert jlens.documents_memory_held() == one
 assert expr.evaluate_document(first) == 2000
 
-# A document of Python values counts its JSON, then each thread's conversion.
+# A second document has no room beside the first one's conversion, which this thread drops, and
+# makes again when it evaluates against the first (0.41 #14).
+jlens.set_documents_memory_limit(one + conversion)
+second = jlens.Document.from_json(text)
+for document in (first, second, first):
+    assert expr.evaluate_document(document) == 2000
+    assert jlens.documents_memory_held() == one + len(text)
+
+# An evaluation keeps the conversion it uses: one within another needs room for both.
+nested = jlens.Expression("$count(items) + $inner()")
+inner = {"inner": lambda: expr.evaluate_document(second)}
+assert code(lambda: nested.evaluate_document(first, inner)) == "U1001"
+jlens.set_documents_memory_limit(2 * one)
+assert nested.evaluate_document(first, inner) == 4000
+assert jlens.documents_memory_held() == 2 * one
+
+# The one used the longest ago goes first: the second's, once the first is used again.
+assert expr.evaluate_document(first) == 2000
+jlens.set_documents_memory_limit(2 * one + len(text))
+third = jlens.Document.from_json(text)
+assert jlens.documents_memory_held() == 2 * one + len(text)
+del second
+assert jlens.documents_memory_held() == 2 * one, "its text, and no conversion"
+del third, document
+
+# Another thread keeps a conversion that it does not use, and gives it back at a call.
+ready, stop = threading.Event(), threading.Event()
+
+def calls():
+    own = jlens.Document.from_json(text)
+    ready.set()
+    deadline = time.monotonic() + 60
+    while not stop.is_set() and time.monotonic() < deadline:
+        expr.evaluate({"items": []})
+    del own
+
 jlens.set_documents_memory_limit(None)
+second = jlens.Document.from_json(text)
+other = threading.Thread(target=calls)
+other.start()
+assert ready.wait(60)
+jlens.set_documents_memory_limit(3 * len(text) + 2 * conversion)
+# It waits for a moment, in which a loaded machine may not run the other thread.
+for _ in range(50):
+    refused = code(lambda: nested.evaluate_document(first, inner))
+    if refused is None:
+        break
+stop.set()
+other.join()
+assert refused is None, refused
+del second
+jlens.set_documents_memory_limit(None)
+assert expr.evaluate_document(first) == 2000
+assert held_comes_to(one)
+
+# A document of Python values counts its JSON, then each thread's conversion.
 value = jlens.Document({"items": [{"id": i} for i in range(2000)]})
 source = jlens.documents_memory_held() - one
 assert source > 0
-jlens.set_documents_memory_limit(one + source + 100)
+jlens.set_documents_memory_limit(len(text) + source + 100)
 assert code(lambda: expr.evaluate_document(value)) == "U1001"
+assert jlens.documents_memory_held() == one + source, "nothing dropped where none is enough"
 jlens.set_documents_memory_limit(None)
 assert expr.evaluate_document(value) == 2000
 del value, first

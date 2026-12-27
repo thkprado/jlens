@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -39,11 +40,12 @@ class LimitTest {
     }
 
     /**
-     * Waits until the tests before this one hold next to nothing, for a limit of less than they
-     * did: a thread that ended gives its conversions back once the system is done with it.
+     * Waits until the tests before this one hold little, for a limit of less than they did: a
+     * thread that ended gives its conversions back once the system is done with it, and a carrier
+     * of virtual threads at its next call.
      */
     private static void settled() throws InterruptedException {
-        for (int i = 0; i < 500 && Document.memoryHeld() > 1_000; i++) {
+        for (int i = 0; i < 500 && Document.memoryHeld() > 20_000; i++) {
             System.gc();
             Thread.sleep(10);
         }
@@ -104,6 +106,73 @@ class LimitTest {
             }
             assertEquals(1, calls.get());
         }
+    }
+
+    /**
+     * Documents that are all open, with room for the conversions of a few: a thread drops the one
+     * it used least lately, and asks for no collection, which would find nothing (0.41 #14).
+     */
+    @Test
+    void theConversionsOfOpenDocumentsMakeRoomForOthers() {
+        List<Document> documents = new ArrayList<>();
+        try (Expression count = Expression.compile("$count($)")) {
+            limit(8);
+            int before = Room.collections();
+            for (int i = 0; i < 12; i++) documents.add(Document.fromJson(TEXT));
+            for (int i = 0; i < 36; i++) {
+                assertEquals(8_001L, count.evaluate(documents.get(i % documents.size())));
+            }
+            assertEquals(before, Room.collections());
+        } finally {
+            for (Document document : documents) document.close();
+        }
+    }
+
+    /**
+     * Four threads, with room for the conversions of three: each gives way to the others at its
+     * calls, where all but the first few were refused (0.41 #14). Some may still be on a machine
+     * that keeps the others from running.
+     */
+    @Test
+    void threadsMakeRoomForOneAnother() throws Exception {
+        List<Document> documents = new ArrayList<>();
+        AtomicInteger refused = new AtomicInteger();
+        try (Expression count = Expression.compile("$count($)")) {
+            long conversion;
+            try (Document document = Document.fromJson(TEXT)) {
+                conversion = document.memorySize() - TEXT.length();
+            }
+            long before = Document.memoryHeld();
+            // By a thread that ends, and gives its conversions back.
+            for (int i = 0; i < 8; i++) {
+                documents.add(onAnotherThread(() -> Document.fromJson(TEXT)));
+            }
+            long texts = before + 8L * TEXT.length();
+            for (int i = 0; i < 500 && Document.memoryHeld() > texts; i++) Thread.sleep(10);
+            Document.setMemoryLimit(texts + 7 * conversion / 2);
+            List<FutureTask<Void>> tasks = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                int first = t;
+                FutureTask<Void> task = new FutureTask<>(() -> {
+                    for (int i = 0; i < 24; i++) {
+                        try {
+                            Document document = documents.get((first + i) % documents.size());
+                            assertEquals(8_001L, count.evaluate(document));
+                        } catch (JlensException e) {
+                            assertEquals("documents", e.token().orElseThrow());
+                            refused.incrementAndGet();
+                        }
+                    }
+                    return null;
+                });
+                tasks.add(task);
+                Thread.ofPlatform().start(task);
+            }
+            for (FutureTask<Void> task : tasks) task.get();
+        } finally {
+            for (Document document : documents) document.close();
+        }
+        assertTrue(refused.get() <= 24, refused + " of 96 refused");
     }
 
     @Test

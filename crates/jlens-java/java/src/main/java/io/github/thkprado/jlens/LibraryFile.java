@@ -4,6 +4,8 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.JarURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystemException;
@@ -29,6 +31,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
 
@@ -49,12 +53,22 @@ final class LibraryFile {
         String name = System.mapLibraryName("jlens_capi");
         String resource = "native/" + platform() + "/" + name;
         String temporary = System.getProperty("java.io.tmpdir");
+        long listed = listed(LibraryFile.class.getResource(resource));
+        Path before = listed == 0 ? null : copiedBefore(listed, Path.of(temporary), name);
+        if (before != null) return before;
         try (InputStream in = LibraryFile.class.getResourceAsStream(resource)) {
             if (in == null) {
                 throw failure("the JAR has no native library for " + platform() + " (" + resource
                         + ")", null);
             }
-            return copied(in.readAllBytes(), Path.of(temporary), name);
+            byte[] bytes = in.readAllBytes();
+            long content = content(bytes);
+            // The JDK does not look at the checksum of what it reads, and such a library may end
+            // the JVM.
+            if (listed != 0 && listed != content) {
+                throw failure("the JAR is damaged: " + resource + " is not what it lists", null);
+            }
+            return copied(bytes, content, Path.of(temporary), name);
         } catch (IOException e) {
             throw failure("the native library cannot be copied to " + temporary, e);
         }
@@ -70,26 +84,77 @@ final class LibraryFile {
     }
 
     /**
-     * The path of the copy of {@code bytes} in the directory {@code temporary}, made when it is
-     * not there. Several JVMs can start at once: each writes a file of its own, then moves it in
-     * place.
+     * What tells one library from another, and a damaged one from the JAR's: its length, and in
+     * the lower 32 bits its CRC-32. What others may write is the permissions' to refuse. SHA-256
+     * took 40 to 60 ms of a JVM's first evaluation, compiled only once it had read most of the
+     * library.
      */
-    private static Path copied(byte[] bytes, Path temporary, String name) throws IOException {
+    private static long content(byte[] bytes) {
+        CRC32 checksum = new CRC32();
+        checksum.update(bytes);
+        return (long) bytes.length << 32 | checksum.getValue();
+    }
+
+    /**
+     * The {@link #content} of the library at {@code resource} that the directory of its JAR says,
+     * or 0 when there is none to say it. With it, nothing of the library is read when it was
+     * copied before, nor inflated, which took 17 ms of a first evaluation on Windows and 8 on an
+     * M1 (0.41 #14).
+     */
+    private static long listed(URL resource) {
+        try {
+            if (resource == null || !(resource.openConnection() instanceof JarURLConnection jar)) {
+                return 0;
+            }
+            // A file of its own, which closing takes from no one else.
+            jar.setUseCaches(false);
+            try (JarFile _ = jar.getJarFile()) {
+                JarEntry entry = jar.getJarEntry();
+                if (entry == null || entry.getSize() < 0 || entry.getCrc() < 0) return 0;
+                return entry.getSize() << 32 | entry.getCrc();
+            }
+        } catch (IOException | RuntimeException e) {
+            // Of a server's own kind of URL, too.
+            return 0;
+        }
+    }
+
+    /**
+     * The path of the copy that this user has of the library of {@code content}, or {@code null}
+     * for {@link #copied} to make it.
+     */
+    private static Path copiedBefore(long content, Path temporary, String name) {
+        try {
+            Path directory = directory(temporary, content);
+            Path library = directory.resolve(name);
+            if (!Files.exists(library, LinkOption.NOFOLLOW_LINKS)) return null;
+            return alone(library, own(temporary, directory)) && holds(library, content)
+                    ? library : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** The directory of this user's, in {@code temporary}, for the library of {@code content}. */
+    private static Path directory(Path temporary, long content) {
         String user = System.getProperty("user.name", "");
         String plain = plain(user);
         // Two users whose names differ in such characters alone do not share a directory.
         if (!plain.equals(user)) plain += "-" + Integer.toHexString(user.hashCode());
-        // The checksum tells one library from another, and a damaged one from the JAR's: what
-        // others may write is the permissions' to refuse. SHA-256 took 40 to 60 ms of a JVM's
-        // first evaluation, compiled only once it had read most of the library.
-        CRC32 checksum = new CRC32();
-        checksum.update(bytes);
-        long sum = checksum.getValue();
-        Path directory = temporary.resolve("jlens-" + plain + "-"
-                + Long.toHexString((long) bytes.length << 32 | sum));
+        return temporary.resolve("jlens-" + plain + "-" + Long.toHexString(content));
+    }
+
+    /**
+     * The path of the copy of {@code bytes}, of the {@code content} given, in the directory {@code
+     * temporary}, made when it is not there. Several JVMs can start at once: each writes a file of
+     * its own, then moves it in place.
+     */
+    private static Path copied(byte[] bytes, long content, Path temporary, String name)
+            throws IOException {
+        Path directory = directory(temporary, content);
         Set<UserPrincipal> users = own(temporary, directory);
         Path library = directory.resolve(name);
-        if (alone(library, users) && holds(library, bytes.length, sum)) return library;
+        if (alone(library, users) && holds(library, content)) return library;
         Path part = unused(directory, ".part");
         try {
             Files.write(part, bytes);
@@ -104,7 +169,7 @@ final class LibraryFile {
                     if (users != null && Files.exists(library, LinkOption.NOFOLLOW_LINKS)) {
                         close(library, users);
                     }
-                    if (alone(library, users) && holds(library, bytes.length, sum)) return library;
+                    if (alone(library, users) && holds(library, content)) return library;
                     if (tries == 0) throw e;
                     pause();
                 }
@@ -142,14 +207,15 @@ final class LibraryFile {
         if (interrupted) Thread.currentThread().interrupt();
     }
 
-    /** Whether {@code file} is a file, not a link to one, of the length and checksum given. */
-    private static boolean holds(Path file, long length, long sum) throws IOException {
-        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) != length) {
+    /** Whether {@code file} is a file, not a link to one, of the {@link #content} given. */
+    private static boolean holds(Path file, long content) throws IOException {
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(file) != content >>> 32) {
             return false;
         }
         try (CheckedInputStream in = new CheckedInputStream(Files.newInputStream(file), new CRC32())) {
             in.transferTo(OutputStream.nullOutputStream());
-            return in.getChecksum().getValue() == sum;
+            return in.getChecksum().getValue() == (content & 0xFFFF_FFFFL);
         }
     }
 
