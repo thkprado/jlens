@@ -12,12 +12,12 @@ import java.util.concurrent.Future;
  * threw for one evaluation: the evaluation throws it again once it fails with it.
  *
  * <p>The C API calls {@link #call} back on the evaluating thread, which finds the evaluation's
- * host in {@link #CURRENT}, and the function by the context its {@link Bindings} were made with:
- * the host keeps the functions of its evaluation's bindings, which closing them during the
- * evaluation leaves it (0.37 #4). A host function may evaluate again, with a host of its own; a
- * {@link JsonataFunction} of the outer evaluation called there runs with the outer one's host
- * (0.38 #25).
- * An exception gets a number, which the error the evaluation fails with carries back ({@code
+ * host in {@link #CURRENT}: every evaluation with host functions has one, which keeps those of
+ * its {@link Bindings}, though they are closed during it (0.37 #4). A host function may evaluate
+ * again, with a host of its own; a {@link JsonataFunction} of the outer evaluation called there
+ * runs with the outer one's host (0.38 #25).
+ *
+ * <p>An exception gets a number, which the error the evaluation fails with carries back ({@code
  * hostException}). The error of a function a host function called gets a number from the C API
  * ({@code failure}); when the host function lets it through, it replies with that number, so the
  * error keeps its code and position. Each number is an evaluation's own, as the C API takes a
@@ -38,8 +38,7 @@ final class Host {
     private static final byte REPLY_ERROR = 2;
     private static final byte REPLY_VALUES = 4;
 
-    /** The context of the evaluation's bindings, and their functions; 0 and none without them. */
-    private final long context;
+    /** The functions of the evaluation's bindings. */
     private final Bindings.Function[] functions;
 
     /** The exceptions the host functions threw, by their numbers. */
@@ -52,13 +51,7 @@ final class Host {
 
     /** The host of an evaluation with {@code bindings}. */
     Host(Bindings bindings) {
-        this.context = bindings.context;
         this.functions = bindings.hosted;
-    }
-
-    private Host() {
-        this.context = 0;
-        this.functions = null;
     }
 
     /**
@@ -139,35 +132,26 @@ final class Host {
     }
 
     /**
-     * The C API's call back: runs function {@code index} of the bindings made with {@code
-     * context}, with the arguments in the first {@code arguments} bytes of the call's area, the
-     * {@code length} bytes at {@code address}, writes its reply at the area's start and returns
-     * the reply's length. It never throws, since an exception cannot cross into Rust: a failure
-     * is a reply, and 0 says that none could be written.
+     * The C API's call back: runs function {@code index} of the evaluation's bindings ({@code
+     * context} is what they were made with, which tells nothing here), with the arguments in the
+     * first {@code arguments} bytes of the call's area, the {@code length} bytes at {@code
+     * address}, writes its reply at the area's start and returns the reply's length. It never
+     * throws, since an exception cannot cross into Rust: a failure is a reply, and 0 says that
+     * none could be written.
      */
     static long call(long context, int index, long frame, long address, long length,
             long arguments) {
         try {
-            Host host = CURRENT.isBound() ? CURRENT.get() : new Host();
             Area area = new Area(frame, address, length);
-            return area.write(host.run(context, index, area, arguments));
+            return area.write(CURRENT.get().run(index, area, arguments));
         } catch (Throwable e) {
             return 0;
         }
     }
 
-    /**
-     * Function {@code index} of the bindings made with {@code context}: of this evaluation, which
-     * keeps them though their bindings were closed, or else of the bindings.
-     */
-    private Bindings.Function function(long context, int index) {
-        if (functions != null && context == this.context) return functions[index];
-        return Bindings.function(context, index);
-    }
-
-    private byte[] run(long context, int index, Area area, long arguments) {
+    private byte[] run(int index, Area area, long arguments) {
         try {
-            Bindings.Function function = function(context, index);
+            Bindings.Function function = functions[index];
             @SuppressWarnings("unchecked")
             List<Object> args = (List<Object>) Values.decode(area.read(arguments), 0);
             Call call = new Call(this, function.name(), area, Thread.currentThread());
@@ -186,7 +170,11 @@ final class Host {
                 return error("{\"code\":\"U1002\",\"token\":" + Json.quote(function.name()) + "}");
             }
             if (result == null) return new byte[] {REPLY_UNDEFINED};
-            return Writer.value(REPLY_VALUES, result, "the result of $" + function.name());
+            byte[] reply = Writer.value(REPLY_VALUES, result, "the result of $" + function.name());
+            // Nested too deep, an error of the evaluation's, with the position of the call: not
+            // an exception of the host function's.
+            return reply != null ? reply : error("{\"code\":\"U1001\",\"message\":"
+                    + Json.quote(JlensException.NESTED) + "}");
         } catch (Throwable e) {
             return keep(e);
         }

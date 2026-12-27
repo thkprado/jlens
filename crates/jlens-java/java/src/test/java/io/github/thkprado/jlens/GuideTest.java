@@ -17,11 +17,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -246,6 +249,38 @@ class GuideTest {
             }
         }
         // ANCHOR_END: threads
+    }
+
+    @Test
+    void platformThreads() throws Exception {
+        ExecutorService requests = Executors.newVirtualThreadPerTaskExecutor();
+        // Answered by a virtual thread, which needs a carrier.
+        HostFunction fetchRate = args -> {
+            try {
+                return requests.submit(() -> args.get(0).equals("south") ? 2.0 : 1.5).get();
+            } catch (InterruptedException | ExecutionException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        Map<String, Object> order = Map.of("region", "south", "weight", 5);
+        List<Future<Object>> served = new ArrayList<>();
+        // ANCHOR: platform_threads
+        // Once, at start-up: as many threads as evaluations may wait at a time.
+        ExecutorService evaluations = Executors.newFixedThreadPool(64);
+
+        Bindings bindings = Bindings.builder().function("rate", 1, fetchRate).build();
+        Expression shipping = Expression.compile("weight * $rate(region)");
+
+        // Each request, on a virtual thread, which gives its carrier back until the result is there:
+        Callable<Object> request =
+                () -> evaluations.submit(() -> shipping.evaluate(order, bindings)).get();
+        // ANCHOR_END: platform_threads
+        for (int i = 0; i < 200; i++) served.add(requests.submit(request));
+        for (Future<Object> cost : served) assertEquals(10L, cost.get(30, TimeUnit.SECONDS));
+        shipping.close();
+        bindings.close();
+        evaluations.shutdown();
+        requests.shutdown();
     }
 
     @Test

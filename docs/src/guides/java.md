@@ -102,7 +102,8 @@ an application that keeps a few of them pays nothing per evaluation for them.
 first reaches it, as the Python and WebAssembly packages do
 ([ADR 0010](../adr/0010-lazy-input.md)). A path such as `customer.name` reads one entry of two
 maps, however large the rest of the input is, and an index (`items[0]`, `items[$i]`) one item of
-a list.
+a list that is `RandomAccess`, such as an `ArrayList`, or that extends `AbstractList`. Another
+list, such as a `LinkedList`, is read whole.
 
 | Java | JSONata |
 |---|---|
@@ -122,16 +123,8 @@ that deep is not parsed. Three consequences follow from reading the input as the
 - **The input must not change during the evaluation.** A [host function](#host-functions), or
   another thread, that modifies it can change what the rest of the evaluation reads. Copy the
   input first if something must modify it.
-- **A map may compute its values.** The input can be a view of the application's own data: a
-  map that computes, or fetches, the value of a field when it is asked for it. A field read by
-  name asks for that field alone, with `get`, and with `containsKey` where `get` gives `null`.
-  A map read whole (by `$keys`, by `*`, or as the context of a call to a function that is not
-  built in) is read once, from `size` and `entrySet`, and is not asked again. So the four must
-  agree: a field that `get` answers and `entrySet` does not list is found or not according to
-  how the expression reads the map, with no error. A class that extends `AbstractMap` and
-  writes `entrySet` alone, with entries that compute in `getValue`, keeps them in agreement.
-  What a view answers must not change during the evaluation, as for any input; a cache behind
-  it may fill.
+- **A map or a list may compute its values.** The input can be a [view](#views-of-the-applications-data)
+  of the application's own data, which computes a value, or fetches it, when it is asked for it.
 
 ```java
 {{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:input}}
@@ -139,6 +132,37 @@ that deep is not parsed. Three consequences follow from reading the input as the
 
 Evaluations never modify their input. A map or list of the input that the result holds unchanged
 comes back as itself, not as a copy, as `$` returns the input: modifying it modifies the input.
+
+### Views of the application's data
+
+A map or a list of the application's own class is taken for a view: it is asked only for what
+the evaluation reaches, and once for each field, item or size. With rows that fetch their
+customer, `rows[id = 5].customer.name` asks every row for its `id`, and the one it picks for its
+`customer`.
+
+- **A field read by name** asks for that field alone, with `get`, and with `containsKey` where
+  `get` gives `null`. An item read by its index asks for that item, with `size` and `get`, and
+  `$count` of a list asks for its `size` alone.
+- **A map read whole** (by `$keys`, by `*`, or as the context of a call to a function that is not
+  built in) is read from `size` and `entrySet`. So the four must agree: a field that `get`
+  answers and `entrySet` does not list is found or not according to how the expression reads the
+  map, with no error. A class that extends `AbstractMap` and writes `entrySet` alone, with
+  entries that compute in `getValue`, keeps them in agreement.
+- **What a view answers must not change** during the evaluation, as for any input; a cache behind
+  it may fill.
+- **What it throws** ends the evaluation with `U1004` where the expression reads the value, and
+  does no harm where it does not.
+- **On a virtual thread**, a view that waits, for a query say, holds more than its own thread:
+  [Threads](#threads) says when that is not safe.
+
+A map that holds its values has nothing to lose by being asked, so its fields that the expression
+reads anywhere are read together, with the level the map is in, also where a predicate then
+leaves it out. The maps and lists of the JDK are read so, and those of the classes that extend
+one and leave `get`, `containsKey`, `entrySet`, `size` and `iterator` as they are; so is a map of
+any other class that is `Serializable`, as those of Gson and Guava are. A map of the
+application's that only holds its values, and is neither, takes 1.5 to 3 times as long to read as
+a `HashMap`. A wrapper of `Collections`, such as `unmodifiableMap`, counts as holding its values,
+though it may wrap a view: give the view itself.
 
 ### JSON text
 
@@ -266,18 +290,30 @@ The container's limit stays the last barrier, and an estimate is not a hard boun
 #### A limit on the documents
 
 What the documents hold together can be limited for the process, with
-`Document.setMemoryLimit(bytes)`: the text of each, counted before it is copied into native
-memory, and each thread's conversion of each, counted by the conversion before it allocates. A
+`Document.setMemoryLimit(bytes)`: the text of each, counted when the document takes the copy of it
+in native memory, and each thread's conversion of each, counted by the conversion before it
+allocates. So each thread that makes a document may hold one text more for a moment. A
 document that would pass the limit is not made, and an evaluation whose thread's conversion
 would pass it fails: both throw a `JlensException` with the code `U1001` on the thread that
 asked, holding nothing of it, while the other documents and evaluations go on. A text's bytes
 are given back when its document is closed, a conversion's when its thread drops it (at its next
 call into jlens once the document is closed, or when it ends); `Document.memoryHeld()` says what
-they hold now.
+they hold now. The error's `token()` is `documents`, which tells it from the other limits'
+`U1001`.
 
 ```java
 {{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:documents_limit}}
 ```
+
+A document dropped without being closed holds its memory until the JVM collects
+([Native objects](#native-objects)). So before the limit refuses, jlens has the JVM collect, with
+`System.gc()`, frees the documents it found, and tries once more, as the JDK does for its direct
+buffers. An application that closes its documents gains nothing by that, and a
+collection stops all its threads: after one that made no room, no other is asked for during 20
+times what it took, and twice as long after each that found no document at all, up to 10 minutes.
+The larger the heap in use, the longer it takes (24 ms with 400 MB of live objects): with G1, the
+JVM's default on servers, `-XX:+ExplicitGCInvokesConcurrent` has most of it done while the threads
+run. A JVM run with `-XX:+DisableExplicitGC` ignores the call, and the refusal stands.
 
 The limit complements the budget above rather than replacing it. The application knows a
 document's size before it reads it, so its budget decides which documents to admit; the limit
@@ -295,7 +331,8 @@ read cut):
 - **Each further thread** that evaluates a document adds one conversion.
 - **The allocator** held 10 to 18% beyond what `memorySize()` and the limit count: it rounds
   each allocation up and keeps memory for reuse. Set the limit that much below the native memory
-  the container leaves, after the heap and the JVM's own.
+  the container leaves, after the heap and the JVM's own, and one text lower for each thread that
+  makes documents.
 
 The count costs a conversion a few instructions per value, whether a limit is set or not, and
 the evaluations nothing.
@@ -392,16 +429,41 @@ A name that `bindings()` does not list is a variable the expression does not rea
 
 ## Native objects
 
-`Expression`, `Document`, `Bindings`, `Schema` and `LanguageService` hold native memory. They are `AutoCloseable`: close them
-when done, with `try`-with-resources or when the application stops. One never closed is freed
-once it becomes unreachable, by a `Cleaner`, so forgetting to close costs memory for a while,
-never a crash. Using a closed object throws an `IllegalStateException`.
+`Expression`, `Document`, `Bindings`, `Schema` and `LanguageService` hold native memory. They are
+`AutoCloseable`: close them when done, with `try`-with-resources or when the application stops.
+Using a closed object throws an `IllegalStateException`.
+
+One never closed is freed by a `Cleaner`, once the JVM collects and finds it unreachable. That is
+for the object forgotten once, not a way to free them: the JVM collects when its heap fills, and
+these objects are a few bytes of the heap each, whatever they hold in native memory, which the
+JVM does not see. 300 documents of 0.9 MB of text, dropped without being closed, held 2.6 GB with
+28 MB of heap in use and no collection: enough of them end the process for lack of memory
+([above](#when-native-memory-runs-out)). [A limit on the documents](#a-limit-on-the-documents) has
+the JVM collect when it is reached.
+
+A class loader that has used the package, such as an application's that a server deploys again,
+can be collected once its evaluations have ended, and what it left unclosed is freed with it. The
+JDK keeps some of what it caches softly, which can hold the last such class loader until the heap
+needs the room.
+
+### The native library
 
 The JAR carries the native library of each platform it supports. At first use, the package copies
-the library of the running platform to a directory named after its content in `java.io.tmpdir`,
-private to the user, and loads it from there. It refuses a directory that another user could
-write to. Set the system property `jlens.library` to the path of the library to load it from
-elsewhere, such as where the temporary directory is mounted `noexec`.
+the library of the running platform to a directory of its own in `java.io.tmpdir`, named after
+the user and the library's content, and loads it from there; later JVMs find it there, read it to
+check that it is whole, and write it again if it is not.
+
+- **The directory is the user's alone**, as whoever can write there could have the application run
+  code of theirs. The package makes it so, and refuses one that is a link, that another user owns
+  or that others may write to. On Windows, where a new directory lets in whom the temporary
+  directory does, it takes their permission to write from a directory of the user's own. A volume
+  that keeps no permissions, such as one formatted as FAT, leaves only the content to check.
+- **When it cannot be loaded**, the `UnsatisfiedLinkError` says why and names the two settings that
+  lead out of it: `java.io.tmpdir`, for a directory of the user's, and `jlens.library`, the path of
+  the library to load from elsewhere, such as where the temporary directory is mounted `noexec`.
+- **The library is that of the classes' release.** One of another release, which a JAR shaded with
+  two versions of the package may hold, or a `jlens.library` left behind by an update, is refused
+  with an `UnsatisfiedLinkError` that names both versions.
 
 ## Threads
 
@@ -416,6 +478,33 @@ An evaluation runs on the calling thread, the carrier thread for a virtual threa
 evaluations of one expression on several threads proceed in parallel. A virtual thread stays on
 its carrier during an evaluation, as during any native call.
 
+**On a virtual thread, an evaluation must not wait for another virtual thread.** A
+[host function](#host-functions), or a [view](#views-of-the-applications-data) of the input, that
+waits keeps its carrier, and the JDK adds none in its place. Once as many evaluations wait as
+there are carriers (one for each core, by default), the virtual threads they wait for have none
+to run on, and every virtual thread of the JVM stops for good. No limit of an evaluation ends it,
+`timeout` included, which is looked at between the steps of the expression, not inside a call.
+These wait for another virtual thread:
+
+- a task given to an executor of virtual threads, and its `get()`;
+- a lock, or a connection of a pool, that a virtual thread holds while it waits for something;
+- **on Linux, any answer read from a socket**, a database's or an HTTP server's: the JDK watches
+  the sockets there from virtual threads of its own, in Java 25 and in 27.
+
+With two carriers, not one of 16 evaluations whose host function did the first or the last had
+ended after 6 seconds. What only computes, sleeps or waits for a platform thread is safe, and
+keeps its carrier busy that long.
+
+So evaluate the expressions that wait on platform threads, which keep no carrier, from the
+virtual threads that need their results:
+
+```java
+{{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:platform_threads}}
+```
+
+Or fetch what the expression [reads](#the-fields-an-expression-reads) first, and evaluate it
+against what was fetched.
+
 Each operating system thread remembers the expressions, bindings and options it has used, so
 that threads evaluating thousands of expressions in turn wait for no lock: about 70 bytes for
 each one. It remembers where they are and holds none of them. Closing one frees its memory at
@@ -425,8 +514,8 @@ nothing more to do; each of those drops its 70 bytes at its next call into jlens
 JSON text and Java objects cross into the native library in a buffer the package keeps for the
 evaluating thread, and the result comes back in it, so that threads evaluating small inputs
 wait for no lock either, and allocate no native memory for them. The package keeps these
-buffers for the life of the process: up to 64 of them, and up to three more beside each
-where threads that share one evaluate at the same time. Each is 4 KiB at first and as large
+buffers for as long as its classes are loaded: up to 64 of them, and up to three more beside
+each where threads that share one evaluate at the same time. Each is 4 KiB at first and as large
 as the inputs written in it and the results read from it, up to 64 KiB, so they hold 4 MiB
 at most as a rule, and 16 MiB at the very most. A longer text, a
 longer level of Java objects or a longer result has native memory of its own while its
@@ -490,7 +579,9 @@ an arity or a signature:
   higher-order functions how many arguments to pass: `$map` passes the index only to functions
   of two or more. An invalid signature throws a `JlensException`.
 - **Asynchronous functions are not supported.** A function that returns a `CompletionStage` or
-  a `Future` fails with `U1002`. Fetch what the expression needs before evaluating it.
+  a `Future` fails with `U1002`. Fetch what the expression needs before evaluating it. A function
+  may wait for its result itself, but not for another virtual thread when it runs on one:
+  [Threads](#threads) says why.
 - **Precedence:** a variable and a function cannot share a name in one `Bindings`, as binding one
   replaces the other; both replace a built-in function of the same name. There is no
   `registerFunction`: `Bindings` are made once and serve every expression.

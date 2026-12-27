@@ -139,8 +139,9 @@ channel lacks the version and fix it apart.
 
 1. Update the version in `[workspace.package]` and in the `jlens-core`, `jlens-schema` and
    `jlens-lsp` entries of `[workspace.dependencies]` (`Cargo.toml`; not `jlens-regress`'s, which
-   [has its own](#checks)), and the project's `<version>` in `crates/jlens-java/java/pom.xml`
-   (`cargo xtask java` fails while they differ). Also the version of the Maven and Gradle snippets of `docs/src/getting-started/installation.md` and
+   [has its own](#checks)), the project's `<version>` in `crates/jlens-java/java/pom.xml` and
+   `VERSION` in that project's `Native.java` (`cargo xtask java` fails while they differ). Also
+   the version of the Maven and Gradle snippets of `docs/src/getting-started/installation.md` and
    `docs/src/guides/java.md`, and of the `Cargo.toml` snippets of the installation page and of
    `docs/src/guides/crate.md`, and the versions that a project's CI takes: `JLENS_VERSION` and
    `rev` in the CLI guide's [section on CI](docs/src/guides/cli.md#in-continuous-integration),

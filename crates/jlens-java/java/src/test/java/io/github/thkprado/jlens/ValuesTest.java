@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -111,6 +112,17 @@ class ValuesTest {
             assertEquals(100, ((List<?>) expression.evaluate()).size());
         }
         assertEquals("T2001", assertThrows(JlensException.class, () -> evaluate("\"a\" + 1")).code());
+    }
+
+    @Test
+    void aReplyLongerThanAnArrayIsAnOutOfMemoryError() {
+        // Roadmap 0.41 #14: the JDK's IllegalStateException told of a segment. Refused by its
+        // length, before the address, which holds nothing here, is read.
+        for (long length : new long[] {Writer.LONGEST + 1L, 1L << 31, 1L << 40}) {
+            OutOfMemoryError error =
+                    assertThrows(OutOfMemoryError.class, () -> Native.bytesAt(1, length));
+            assertTrue(error.getMessage().contains(length + " bytes"), error.getMessage());
+        }
     }
 
     @Test

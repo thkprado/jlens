@@ -1058,7 +1058,8 @@ mod tests {
                 let limited = budget(limit);
                 let refused = Document::parse_within(&text, None, &limited);
                 assert!(
-                    matches!(&refused, Err(ParseError::Limit(e)) if e.code() == "U1001"),
+                    matches!(&refused, Err(ParseError::Limit(e))
+                        if e.code() == "U1001" && e.token().as_deref() == Some("documents")),
                     "{text} at {limit}: {refused:?}"
                 );
                 assert_eq!(limited.held(), 0, "{text} at {limit}");

@@ -7,6 +7,13 @@
 //! address too, of bytes that are Rust's and valid during the call: a key of the input
 //! ([`source`]), the area of a host function's call ([`host`]).
 //!
+//! # Version
+//!
+//! The exports and what crosses in the buffers change from one version to the next with no
+//! notice, so a host works with the library of its own version alone. It asks for
+//! `jlens_version` before anything else, and refuses a library of another version, or an older
+//! one, which lacks the export (0.41 #14).
+//!
 //! # Handles
 //!
 //! A handle is a `u64`, never 0, that names a live buffer or expression. It carries the
@@ -43,7 +50,9 @@
 //! `U2004` for a panic, `U2005` for an argument that is not in its form (its `token` says
 //! which: `options`, `read`, `reads`, `result`, `reader`, `functions`, `variables`, `values`,
 //! `function`, `reply`, `audit`, `schema`, `sources`, `service`, `uses`, `renames`, `input` or
-//! `documents`), and `U1001` when a table of handles is full. An unknown handle is reported
+//! `documents`), and `U1001` when a table of handles is full. A `U1001` with the token
+//! `documents` is the refusal of the documents' memory limit ([`documents`]), before an
+//! evaluation runs: the host may make room and call again. An unknown handle is reported
 //! before anything wrong with what the other handles hold; those a buffer lists, once the list
 //! is in its form. A reply handle of 0 means that no
 //! buffer could be made for the reply. A reader that fails, or writes a level not in its form,
@@ -142,6 +151,32 @@ pub const REPLY_ERROR: u8 = 2;
 pub const REPLY_HANDLE: u8 = 3;
 /// The first byte of a reply holding the result as values ([`values`]).
 pub const REPLY_VALUES: u8 = 4;
+
+/// The library's version, as `jlens_version` gives it: the major number from bit 32 up, the
+/// minor one in the 16 bits below, the patch in the last 16.
+pub const VERSION: u64 = number(env!("CARGO_PKG_VERSION_MAJOR")) << 32
+    | number(env!("CARGO_PKG_VERSION_MINOR")) << 16
+    | number(env!("CARGO_PKG_VERSION_PATCH"));
+
+// The form has no place for a pre-release's name.
+const _: () = assert!(env!("CARGO_PKG_VERSION_PRE").is_empty());
+
+/// The number that the decimal digits of `text` write.
+const fn number(text: &str) -> u64 {
+    let digits = text.as_bytes();
+    let mut number = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        number = number * 10 + (digits[i] - b'0') as u64;
+        i += 1;
+    }
+    number
+}
+
+/// The library's version ([`VERSION`]).
+pub fn version() -> u64 {
+    VERSION
+}
 
 /// Runs `f`, and `fallback` with the panic's payload if `f` panics, so that no panic unwinds
 /// into the caller of an export. First, this thread drops its conversions of the documents

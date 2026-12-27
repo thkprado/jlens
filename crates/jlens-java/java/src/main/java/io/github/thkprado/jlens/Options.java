@@ -110,9 +110,8 @@ public record Options(
     private static final AtomicLong MADE = new AtomicLong();
 
     /**
-     * A native object of options, freed by the {@link Native#CLEANER} once neither {@link
-     * #NATIVE} nor an evaluation holds it, so that letting it go never frees it during an
-     * evaluation on another thread.
+     * A native object of options, freed once neither {@link #NATIVE} nor an evaluation holds
+     * it, so that letting it go never frees it during an evaluation on another thread.
      */
     private static final class Kept {
         final long handle;
@@ -125,15 +124,7 @@ public record Options(
 
         Kept(long handle) {
             this.handle = handle;
-            this.cleanable = Native.CLEANER.register(this, new Free(handle));
-        }
-    }
-
-    /** Frees native options; never refers to the {@link Kept}. */
-    private record Free(long handle) implements Runnable {
-        @Override
-        public void run() {
-            Native.optionsFree(handle);
+            this.cleanable = Native.cleanable(this, Native.OPTIONS, handle);
         }
     }
 

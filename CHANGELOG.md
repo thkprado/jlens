@@ -56,9 +56,45 @@ All notable changes are recorded here. The format follows
 - A range that is empty or too long is so wherever its ends are, as in jsonata-js (0.41 #12):
   `[1e21..5]` is `[]` and `[1..9007199254740992]` fails with `D2014`, where both failed as if an end
   were no integer. `b@$`, which names no variable, binds none: it gives the items of `b`.
+- Java asks a map or a list that computes its values only for what the evaluation reaches, and once
+  (0.41 #14). Over 1,000 rows that fetch their customer, `rows[id = 5].customer.name` asked each
+  for it, and asks the one it picks; `items[0].id` and `$count(items)` over an `AbstractList` of
+  100,000 items asked for all of them, and ask for one and for none. The JDK's own maps and lists,
+  and other maps that are `Serializable`, hold their values and are read ahead, as before.
+- Java on Windows loads the native library from a directory that is the user's alone, as it did
+  on Linux and macOS, and on every system reads the library there before it loads it (0.41 #14).
+  It looked at the file's size alone: where users share a temporary directory, another could put
+  a library of theirs in its place, and one damaged by a power failure stopped every JVM until
+  someone deleted it. A temporary directory whose name the system's code page does not write
+  works too, and when no library can be loaded the error names the settings that lead out of it.
+- Java on Linux finds its native library on every system that uses musl, and on a thread that was
+  interrupted (0.41 #14). It knew musl by the name that Alpine gives its file: where musl keeps its
+  own, `libc.so`, a JVM took glibc's library, which does not load there. On Alpine, one whose first
+  evaluation ran on a thread that was interrupted did the same, and no evaluation of that JVM worked.
+- The Java classes refuse a native library of another version (0.41 #14): a JAR shaded again with
+  an older one ran it under the new classes, without an error.
+- A class loader that used the Java package is collected with it (0.41 #14), and frees the native
+  memory of what it left unclosed: an application that a server deployed again stayed in the heap
+  with all that its static fields held.
+- In Java, what the documents' memory limit refuses is tried once more after a collection (0.41
+  #14). Documents dropped without being closed hold their memory until the JVM collects, which
+  their few bytes of its heap never ask for, so that a limit refused every new document for their
+  sake. After a collection that made no room, no other is asked for for a while.
+- In Java, a view of data that nests without end, such as entities that refer to each other, fails
+  with `U1001` at 1,000 levels as a variable, a host function's result, an argument of a
+  `JsonataFunction` and the input of an audit (0.41 #14), as it does as the input of an evaluation:
+  it filled the heap. What a map of the input throws, of any class, fails the evaluation with
+  `U1004` where the expression reads the value, and there alone, also at the input's first level.
+  A result past 2 GiB throws an `OutOfMemoryError`, not an `IllegalStateException`.
 
 ### Changed
 
+- The first evaluation of a JVM takes less time (0.41 #14): 105 ms on an Apple M1, where it took
+  124, and on a Ryzen 181 ms under Windows and 222 under Linux, where it took 200 and 247. The first
+  of all, which also writes the native library to the temporary directory, takes 218, 199 and 233 ms,
+  where it took 251, 248 and 266.
+- The error of the documents' memory limit, `U1001`, has the token `documents` in the Rust, Python
+  and Java packages (0.41 #14), which tells it from the other limits'.
 - Most calls of a function with a signature take less time, the built-in ones among them, as the
   arguments that go each to the parameter in its place are checked where they are, with no memory
   taken (0.41 #12). On an Apple M1, the benchmark's regular expression in a filter takes 29% less,
@@ -92,6 +128,11 @@ All notable changes are recorded here. The format follows
 - [Compatibility](docs/src/language/compatibility.md) tells what jsonata-js 2.3.3 does, and CI runs
   examples of each row in both engines (0.41 #12). Two rows told of differences that are gone, ten
   were wrong or incomplete, and five differences had no row.
+- The Java guide tells what an evaluation must not wait for on a virtual thread (0.41 #14), as it
+  keeps its carrier: another virtual thread, a lock that one may hold and, on Linux, an answer read
+  from a socket, such as a database's. Once as many evaluations wait as there are carriers, every
+  virtual thread of the JVM stops for good. It tells too which maps are read ahead, and that
+  documents never closed can take the memory of the process with an almost empty heap.
 
 ## [0.40.0]
 

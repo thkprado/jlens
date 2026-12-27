@@ -10,8 +10,9 @@ use crate::error::Error;
 /// convert them: [`Document::parse_within`](crate::Document::parse_within) and
 /// [`Document::new_within`](crate::Document::new_within) count what a conversion allocates
 /// before allocating it, and fail with `U1001` on the conversion that would pass the limit,
-/// leaving nothing of it allocated or counted. The other conversions, and the evaluations, go
-/// on. A document gives its bytes back when it is dropped.
+/// leaving nothing of it allocated or counted. The error's token is `documents`, which tells it
+/// from the other limits'. The other conversions, and the evaluations, go on. A document gives
+/// its bytes back when it is dropped.
 ///
 /// It bounds what an application that converts large documents on several threads holds in
 /// all, which no limit of one evaluation does: two conversions, each within the memory a
@@ -103,9 +104,10 @@ impl MemoryBudget {
         self.held.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    /// The error of a conversion refused.
+    /// The error of a conversion refused, told from the other size limits by its token: a host
+    /// may make room, as by collecting the documents it dropped, and convert again.
     pub(crate) fn refusal(&self) -> Error {
-        Error::new("U1001").with(
+        Error::new("U1001").with("token", "documents").with(
             "message",
             format!(
                 "The documents' conversions would pass their memory limit of {} bytes",

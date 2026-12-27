@@ -7,8 +7,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.StringJoiner;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Variables and host functions made available to an expression as {@code $name}. A name holds
@@ -38,11 +36,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class Bindings implements AutoCloseable {
     /** No bindings. Closing them does nothing. */
-    public static final Bindings NONE = new Bindings(0, 0, null);
-
-    /** The host functions of the live bindings, by the context the C API calls them with. */
-    private static final Map<Long, Function[]> FUNCTIONS = new ConcurrentHashMap<>();
-    private static final AtomicLong CONTEXTS = new AtomicLong();
+    public static final Bindings NONE = new Bindings(0, null);
 
     /** A host function and its name. */
     record Function(String name, HostFunction implementation) {}
@@ -50,31 +44,21 @@ public final class Bindings implements AutoCloseable {
     private final long handle;
     /** Whether the bindings hold host functions, which an evaluation then needs a {@link Host} for. */
     final boolean functions;
-    /** The context the C API calls the host functions with. */
-    final long context;
     /**
      * The host functions, {@code null} for none: an evaluation's {@link Host} keeps them from its
-     * start, so that closing the bindings during the evaluation leaves it its functions.
+     * start, so that closing the bindings during the evaluation leaves it its functions. Nothing
+     * else does: a map of those of all bindings kept them for as long as theirs were open, and
+     * the application's classes with them (0.41 #14).
      */
     final Function[] hosted;
     private final Cleaner.Cleanable cleanable;
     private volatile boolean closed;
 
-    private Bindings(long handle, long context, Function[] hosted) {
+    private Bindings(long handle, Function[] hosted) {
         this.handle = handle;
         this.functions = hosted != null;
-        this.context = context;
         this.hosted = hosted;
-        this.cleanable = handle == 0 ? null : Native.CLEANER.register(this, new Free(handle, context));
-    }
-
-    /** Frees the native bindings and forgets their functions; never refers to the {@code Bindings}. */
-    private record Free(long handle, long context) implements Runnable {
-        @Override
-        public void run() {
-            FUNCTIONS.remove(context);
-            Native.bindingsFree(handle);
-        }
+        this.cleanable = handle == 0 ? null : Native.cleanable(this, Native.BINDINGS, handle);
     }
 
     /** {@return a builder of bindings, empty} */
@@ -93,13 +77,6 @@ public final class Bindings implements AutoCloseable {
         Builder builder = builder();
         values.forEach(builder::value);
         return builder.build();
-    }
-
-    /** The host function {@code index} of the bindings made with {@code context}. */
-    static Function function(long context, int index) {
-        Function[] functions = FUNCTIONS.get(context);
-        if (functions == null) throw new IllegalStateException("jlens: the bindings were closed");
-        return functions[index];
     }
 
     /** The native bindings' handle, 0 for {@link #NONE}. */
@@ -208,16 +185,14 @@ public final class Bindings implements AutoCloseable {
                     values.put(name, entry);
                 }
             });
-            byte[] variables = values.isEmpty() ? null : Writer.value(values, "the bindings");
-            long context = CONTEXTS.incrementAndGet();
+            byte[] variables = values.isEmpty() ? null : Writer.variables(values);
             long specBuffer = functions.isEmpty() ? 0 : Native.buffer(specs.toString());
             long valueBuffer = 0;
             try {
                 if (variables != null) valueBuffer = Native.buffer(variables);
-                long handle = Native.handle(Native.bindingsNew(specBuffer, valueBuffer, context));
-                Function[] hosted = functions.isEmpty() ? null : functions.toArray(Function[]::new);
-                if (hosted != null) FUNCTIONS.put(context, hosted);
-                return new Bindings(handle, context, hosted);
+                long handle = Native.handle(Native.bindingsNew(specBuffer, valueBuffer));
+                return new Bindings(handle,
+                        functions.isEmpty() ? null : functions.toArray(Function[]::new));
             } finally {
                 if (specBuffer != 0) Native.free(specBuffer);
                 if (valueBuffer != 0) Native.free(valueBuffer);

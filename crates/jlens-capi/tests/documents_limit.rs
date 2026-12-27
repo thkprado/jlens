@@ -5,7 +5,8 @@ use jlens_capi::buffers;
 use jlens_capi::exports::*;
 use jlens_capi::{REPLY_ERROR, REPLY_HANDLE, REPLY_JSON};
 
-/// A reply's handle or number, or its error's code.
+/// A reply's handle or number, or its error's code. The documents' limit is told from the others
+/// by its token (0.41 #14).
 fn reply(reply: u64) -> Result<u64, String> {
     let bytes = buffers::take(reply).expect("a reply");
     match bytes[0] {
@@ -13,6 +14,7 @@ fn reply(reply: u64) -> Result<u64, String> {
         REPLY_JSON => Ok(std::str::from_utf8(&bytes[1..]).unwrap().parse().unwrap()),
         REPLY_ERROR => {
             let error: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
+            assert_eq!(error["token"], "documents", "{error}");
             Err(error["code"].as_str().unwrap().to_owned())
         }
         _ => Ok(0),
@@ -112,4 +114,16 @@ fn documents_count_against_one_limit_for_the_process() {
     assert_eq!(jlens_documents_held(), one);
     assert_eq!(jlens_document_free(second), 1);
     assert_eq!(jlens_documents_held(), 0);
+
+    // A document the host's garbage collector found is freed as any other, and counted; one the
+    // host freed itself is not, as the collector finds what the host freed too.
+    assert_eq!(jlens_document_dropped(second), 0);
+    assert_eq!(jlens_documents_dropped(), 0);
+    let third = document(&text).unwrap();
+    assert_eq!(jlens_document_dropped(third), 1);
+    assert_eq!(jlens_documents_held(), 0);
+    assert_eq!(jlens_documents_dropped(), 1);
+    assert_eq!(jlens_document_dropped(third), 0);
+    assert_eq!(jlens_document_dropped(0), 0);
+    assert_eq!(jlens_documents_dropped(), 1);
 }

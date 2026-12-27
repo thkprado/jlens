@@ -24,18 +24,37 @@ It needs a JDK 25 or later on `PATH` or in `JAVA_HOME`. CI runs it on Linux and 
 Java 25 and on the latest release; on each push to `main`, the JAR workflow (`jar.yml`) runs the
 suite against the release JAR on its seven targets, macOS and musl included.
 
-The system property `jlens.library` points the package at a library outside the JAR.
+The system property `jlens.library` points the package at a library outside the JAR, of the same
+version.
 
 ## Rules
 
 - **Java 25 is the floor.** Do not add code for older releases.
 - **Every public item has Javadoc**, with `@param`, `@return` and `@throws`: the compiler runs
   with `-Xdoclint:all/protected -Xlint:all -Werror`.
-- **Native objects are `AutoCloseable` with a `Cleaner` behind them.** The cleaning action never
-  refers to the object it cleans (a `record` holding the handle). A method that passes a handle
-  to the C API ends with `Reference.reachabilityFence(this)`, so that the Cleaner cannot free
-  the handle during the call. Using a closed object throws `IllegalStateException`; `U2002`
-  from the C API means an object was closed during the call, and becomes the same exception.
+- **Native objects are `AutoCloseable` with a `Cleaner` behind them.** What frees one is made by
+  `Native.cleanable`, or `Native.document`, of the JDK's classes alone. It never refers to the
+  object it frees, nor to a class of the package, as a lambda or a `record` would: the Cleaner's
+  thread keeps it until the object is found, and an object in a static field is not found while
+  its class is kept, so that the class loader of an application that a server deploys again
+  stayed with all it held. The stubs of the calls back find their methods weakly for the same
+  reason (`Native.stub`). `ReleaseTest` checks that class loaders are collected (0.41 #14). A
+  method that passes a handle to the C API ends with `Reference.reachabilityFence(this)`, so that
+  the Cleaner cannot free the handle during the call. Using a closed object throws
+  `IllegalStateException`; `U2002` from the C API means an object was closed during the call, and
+  becomes the same exception.
+- **What the documents' limit refuses is tried again, once** (`Room`, 0.41 #14), after a
+  collection that freed documents dropped without being closed: never an evaluation that ran,
+  whose host functions would run twice. The refusal is told by its code, its token and its lack
+  of a position. The thread refused frees what the collection found, by a weak reference to each
+  open document: the Cleaner's does so later, and tells no one when it is done. A collection that
+  made no room has others wait.
+- **The library's file is `LibraryFile`'s** (0.41 #14): copied to a directory that is the user's
+  alone, on Windows by its owner and its entries, and read again before it is loaded. It is on
+  the path of every JVM's first evaluation, where nothing is compiled yet: a hash of the library
+  or a random number costs some 50 ms there, a stream over a file's lines 11, and a regular
+  expression 4. What fails there fails until the JVM ends, so nothing may on a thread that was
+  interrupted, as `Files.lines` does.
 - **The restricted methods stay in `Native`**, the one class that suppresses the `restricted`
   warning (JEP 472).
 - **No downcall is `Linker.Option.critical`**, which holds the garbage collector off while it
@@ -63,7 +82,12 @@ The system property `jlens.library` points the package at a library outside the 
   recursion, as results nest up to 1,000 levels.
 - **Java objects as input** (`evaluate(Object)`, 0.25 #6) are read by `Reader`, called back by
   the C API on the evaluating thread, which finds it in a `ScopedValue`. An upcall must never
-  throw: every failure becomes a level the evaluation fails with (`U1004`). A map or list of the
+  throw: every failure becomes a level the evaluation fails with (`U1004`), of any class, as the
+  application's maps throw what they like (`catch (Throwable e)`). A map or list that may
+  compute its values is asked only for what the evaluation reaches, and once (`Reader.ask`);
+  one that holds them has the fields the expression reads written ahead. `Stored` says which
+  do, by their classes: one that computes must never be taken for one that holds, where the
+  opposite costs only time (0.41 #14). A map or list of the
   input that the result holds unchanged comes back as itself (`INPUT` in `Values`). The levels
   are copied into the evaluation's scratch buffer, one after the other; a level that does not
   fit goes in a buffer of the reader's own, which `Native.evaluateSource` keeps as the thread's
@@ -85,9 +109,9 @@ The system property `jlens.library` points the package at a library outside the 
   until the call returns (`Document.Listed`), not the map, which may lose them meanwhile
   (0.40 #31).
 - **Host functions** (0.25 #7) are run by `Host`, called back on the evaluating thread, which
-  finds the evaluation's `Host` in a `ScopedValue` and the function by its `Bindings`' context;
-  the `Host` keeps the functions from the evaluation's start, so that closing the bindings during
-  it leaves them (0.37 #4).
+  finds the evaluation's `Host` in a `ScopedValue`. The `Host` keeps the functions from the
+  evaluation's start, so that closing the bindings during it leaves them (0.37 #4), and nothing
+  static does (0.41 #14).
   The upcall never throws: an exception becomes an error reply with its number, and `evaluate`
   throws the same object again. A `JsonataFunction` works on its thread while its call runs.
   Each evaluation's `Host` keeps its own exceptions and failures, as the C API takes a failure
@@ -119,7 +143,8 @@ The system property `jlens.library` points the package at a library outside the 
 - **API changes** need the Javadoc, the JUnit suite and the Java chapter of the book
   (`docs/src/guides/java.md`). Its snippets live in `GuideTest.java`, between `ANCHOR`
   comments, so that the suite runs them.
-- **The version** in `pom.xml` is the workspace's; `cargo xtask java` fails otherwise.
+- **The version** in `pom.xml` and in `Native.VERSION` is the workspace's; `cargo xtask java` fails
+  otherwise. The classes refuse a library of another version (`jlens_version`, 0.41 #14).
 - **Releases go to Maven Central** from `release.yml`, with the profile `release` of `pom.xml`
   (sources, Javadoc, signatures, the upload; `CONTRIBUTING.md`). The JAR must stay
   reproducible, as the job compares it with the JAR the suite ran against: keep

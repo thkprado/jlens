@@ -279,6 +279,21 @@ fn unknown_and_freed_handles_fail_with_u2002() {
     assert_eq!(code(&reply(jlens_compile(0))), "U2002");
 }
 
+/// The Java package compares it with its own (roadmap 0.41 #14).
+#[test]
+fn the_version_is_the_crates() {
+    let version = jlens_version();
+    assert_eq!(
+        format!(
+            "{}.{}.{}",
+            version >> 32,
+            version >> 16 & 0xffff,
+            version & 0xffff
+        ),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 #[test]
 fn a_panic_becomes_u2004_or_zero() {
     let caught = jlens_capi::guarded(jlens_capi::api::panicked, || panic!("on purpose"));

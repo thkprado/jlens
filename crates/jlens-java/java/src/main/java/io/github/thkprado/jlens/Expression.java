@@ -12,7 +12,8 @@ import java.util.function.Supplier;
 
 /**
  * A compiled JSONata expression. Compile it once and evaluate it as often as needed, from any
- * number of threads, virtual ones included.
+ * number of threads, virtual ones included, where a {@link HostFunction} must not wait for
+ * another virtual thread.
  *
  * {@snippet :
  * try (Expression expression = Expression.compile("$sum(items.price)")) {
@@ -59,15 +60,7 @@ public final class Expression implements AutoCloseable {
     private Expression(String source, long handle) {
         this.source = source;
         this.handle = handle;
-        this.cleanable = Native.CLEANER.register(this, new Free(handle));
-    }
-
-    /** Frees the native expression; never refers to the {@code Expression}. */
-    private record Free(long handle) implements Runnable {
-        @Override
-        public void run() {
-            Native.expressionFree(handle);
-        }
+        this.cleanable = Native.cleanable(this, Native.EXPRESSION, handle);
     }
 
     /**
@@ -220,9 +213,18 @@ public final class Expression implements AutoCloseable {
      *
      * <p>A map or list of the input that the result holds unchanged is returned as itself, not
      * copied, as {@code $} returns the input: modifying it modifies the input. The objects must
-     * not change during the evaluation. A map may compute its values when it is asked for them:
-     * a field is read with {@code get} and {@code containsKey}, a map whole with {@code size}
-     * and {@code entrySet}, and the four must agree.
+     * not change during the evaluation.
+     *
+     * <p>A map or list may compute its values when it is asked for them. One of the application's
+     * own class is asked only for what the evaluation reaches, once: a field with {@code get}
+     * and {@code containsKey}, a map whole with {@code size} and {@code entrySet}, and the four
+     * must agree; the length of a list with {@code size}, an item by its index with {@code get}
+     * when the list is {@link java.util.RandomAccess} or extends {@link java.util.AbstractList},
+     * and the list whole, in its order, otherwise. The JDK's maps and lists hold their values,
+     * as do those of the classes that extend them and leave the way they are read as it is, and
+     * the other maps that are {@link java.io.Serializable}: the fields that the expression reads
+     * anywhere may be read of them ahead of the evaluation. On a virtual thread, one that computes
+     * its values must not wait for another virtual thread, as a {@link HostFunction} must not.
      *
      * @param input the input
      * @return the result as Java objects, {@code null} when it is undefined or {@code null}
@@ -781,16 +783,28 @@ public final class Expression implements AutoCloseable {
     /**
      * Runs {@code evaluation} and decodes its reply. With host functions, the evaluation runs
      * with a {@link Host}, and an error that stands for an exception of theirs throws it again.
+     * One that the documents' memory limit refused runs again, once, when there may be room for
+     * its conversions since: they are made before the expression runs, and so before any host
+     * function.
      */
     private static <T> T run(Bindings bindings, Supplier<byte[]> evaluation,
             Function<byte[], T> decode) {
-        if (!bindings.functions) return decode.apply(evaluation.get());
-        Host host = new Host(bindings);
-        byte[] reply = ScopedValue.where(Host.CURRENT, host).call(evaluation::get);
-        try {
-            return decode.apply(reply);
-        } catch (JlensException e) {
-            throw Host.sneaky(host.thrown(e));
+        Host host = bindings.functions ? new Host(bindings) : null;
+        boolean again = false;
+        while (true) {
+            byte[] reply = host == null
+                    ? evaluation.get()
+                    : ScopedValue.where(Host.CURRENT, host).call(evaluation::get);
+            try {
+                T result = decode.apply(reply);
+                if (again) Room.served(true);
+                return result;
+            } catch (JlensException e) {
+                if (!Room.made(e, again)) {
+                    throw host == null ? e : Host.sneaky(host.thrown(e));
+                }
+                again = true;
+            }
         }
     }
 

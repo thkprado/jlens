@@ -796,8 +796,10 @@ at a time, as the evaluation reaches them, through one upcall per level (`source
 - **One field or one item alone.** The reader has four operations: a whole level, one field of
   a map (`read_field`; Java gets the key's UTF-8 bytes from Rust's memory), the length of a list
   and one of its items (`length`, `read_item`), so a path or an index reads what it picks. A list
-  that is not `RandomAccess` (a `LinkedList`) tells no length, and is read whole. A reader may
-  also decline a field or an item; the level is then read whole.
+  that is not `RandomAccess` (a `LinkedList`) tells no length, and is read whole
+  ([amended](#amendment-a-view-is-asked-for-what-the-evaluation-reaches-041-14): it declines an
+  item, and tells its length). A reader may also decline a field or an item; the level is then
+  read whole.
 - **One buffer.** Java encodes a level into a byte array and copies it into one C API buffer per
   evaluation, made larger when a level does not fit: a level costs one upcall and no downcall.
 - **The input returned as itself.** A map or list the result holds unchanged comes back as the
@@ -878,7 +880,8 @@ packages do, through one more upcall (`host.rs` in `jlens-capi`):
   as a result fails with `U1002`, as a promise or a coroutine does.
 
 Host functions run while their virtual thread is pinned: one that blocks holds its carrier for
-that time, which the Java chapter says (0.25 #13).
+that time. One that waits for another virtual thread can stop them all, which the Java chapter
+says [since 0.41 #14](#on-virtual-threads).
 
 Measured on the maintainer's Windows machine, Java 25.0.4. The evaluations that take no bindings
 did not change: #4's harness on 1,000 items, 02a69e1 against this item, gave the same times
@@ -1075,11 +1078,12 @@ on musl (`linux-aarch64-musl`).
   checks. The export tests, built the same way in the same container, check that a panic is
   still caught (`U2004`). The suite runs in `alpine:3.24` on its `openjdk25-jdk`, which has no
   `libgcc`.
-- **The loader tells musl from glibc** by the dynamic loader mapped into the process
-  (`/ld-musl-` in `/proc/self/maps`). Files on disk do not tell: a glibc system can have musl
-  installed.
-- **Extraction.** The library is copied to `jlens-<user>-<SHA-256 of its bytes>` in
-  `java.io.tmpdir`. Each JVM writes its own temporary file there, then moves it in place
+- **The loader tells musl from glibc** by the file of it mapped into the process, in
+  `/proc/self/maps`: `/ld-musl-`, and `/libc.so` since [0.41
+  #14](#amendment-the-native-librarys-file-and-its-version-041-14). Files on disk do not tell: a
+  glibc system can have musl installed.
+- **Extraction** ([amended](#amendment-the-native-librarys-file-and-its-version-041-14)). The library
+  is copied to `jlens-<user>-<SHA-256 of its bytes>` in `java.io.tmpdir`. Each JVM writes its own temporary file there, then moves it in place
   atomically; a failed move is accepted when the file in place has the library's size, as on
   Windows, where a library another JVM moved in first and holds open cannot be replaced. The
   temporary directory is shared on Linux and macOS, so another user could make the directory
@@ -2045,3 +2049,194 @@ no time that shows).
 - `tests/idle_memory.rs` holds the memory of a pool's idle threads, and the unit tests of
   `api.rs` and `handles.rs` see an object of each kind dropped while a thread that used it is
   idle.
+
+## Amendment: a view is asked for what the evaluation reaches (0.41 #14)
+
+### Context
+
+A level of the input is written with the fields of its maps that the expression reads anywhere
+([0.26 #4](#amendment-maps-written-with-what-the-expression-reads-026-4)), which saves a call back
+for each. The guide told applications that a map may compute its values, and is asked for a field
+when the expression reads it. The two did not agree: over 1,000 rows that fetch their customer when
+asked for it, `rows[id = 5].customer.name` asked every one, a query each where one would do. A list
+that is not `RandomAccess` was read whole for one item or for its length, 100,000 items of an
+`AbstractList` for `$count(items)`.
+
+### Decision
+
+A map or list that **holds its values** is read ahead, as before. Any other is a **view**, asked only
+for what the evaluation reaches, and once: `Reader` keeps a view's answers for the evaluation, as the
+core asks again for a string or a number each time the expression reads it. The class tells one from
+the other (`Stored`):
+
+- **The JDK's maps and lists hold them**, and so do those of the classes that extend one and leave
+  `get`, `containsKey`, `entrySet`, `size` and `iterator` as they are. They are listed, not told by
+  their class loader, as the JDK has views too: the lazy lists and maps of JEP 502 compute. The
+  seven most common are compared first, as making an instance of each of the others takes 4 ms of
+  the first evaluation of a JVM over Java objects.
+- **A map of another class that is `Serializable` holds them**, as what it answers can be written out
+  with it. Gson's, Guava's, Spring's and MongoDB's are, and the views of those libraries, or one
+  written over `AbstractMap`, are not. This is a guess that favours time: a list of another class is a
+  view, as Guava's `Lists.transform` computes its items and is `Serializable`.
+
+An item is read by its index when the list is `RandomAccess`, or is an application's that extends
+`AbstractList`, which stands on `get`; another declines, and is read whole, in its order. Every list
+tells its length.
+
+A view may also nest without end, as entities that refer to each other do when each map is made as it
+is asked for: the check for a cycle never sees the same map twice. `Writer`, which writes a value
+whole for a variable, a host function's result, the arguments of a `JsonataFunction` and an audit's
+input, stops at 1,000 levels with the `U1001` that the C API would give, where it filled the heap. And
+a view throws what it likes, a checked exception or an `Error` too: `Reader` catches any at the
+input's first level, as it did below it, so that a value the evaluation does not reach does no harm.
+
+Set aside: asking every map field by field (one that holds its values took 1.5 to 3 times as long); a
+marker by which an application tells its views (the default must be right for those who do not know of
+it); reading ahead, from a view, the fields that an evaluation reads for certain, which takes an
+analysis that `reads` does not make.
+
+### Consequences
+
+- `rows[id = 5].customer.name` asks one row for its customer, `items[0].id` one item of 100,000 of an
+  `AbstractList`, and `$count(items)` none.
+- A wrapper of `Collections` around a view counts as holding its values, though it does not: more
+  often it wraps what an object stores, for its callers to read.
+- A map that holds its values and is neither the JDK's nor `Serializable` takes 1.5 to 3 times as long
+  to read. The guide says how to have it read ahead.
+- What holds its values is read as before. On the M1, the benchmark's cases over Java objects made once take
+  2% more time in the median. The smallest evaluations, of 1 µs, take 25 to 50 ns more, of which the
+  check of the class takes none that shows (`docs/notes/perf-0.41.md`).
+
+## Amendment: the native library's file, and its version (0.41 #14)
+
+### Context
+
+The loader named the library's directory after the SHA-256 of its bytes, and trusted the file it found
+there by its size. On Windows it checked neither whose the directory was nor who could write to it,
+taking the temporary directory for the user's own. `C:\Temp` is not, nor is a service's: another user
+of the machine could put a library of theirs there, and the process ran it. A file of the right size
+and other bytes, as a power failure leaves, failed every JVM until someone deleted it. The JDK opens
+no library whose path the system's code page does not write, such as `Łukasz` on a Western European
+Windows, and the error did not say how to go on. And a JAR shaded again with an older library of
+jlens's ran it under the new classes without an error.
+
+On Linux, the loader knew musl by `/ld-musl-`, which is how Alpine names the one file that musl's C
+library and its dynamic loader are. musl installs itself as `libc.so`, with that name a link to it, as
+Debian and Ubuntu keep it: a JVM built for musl took glibc's library there, which does not load. And
+the loader read what the process has mapped by `Files.lines`, which fails on a thread that was
+interrupted: a JVM on Alpine whose first evaluation ran on one took glibc's library too, and a class
+that failed to load its library never works again.
+
+### Decision
+
+- **On Windows too, the directory is the user's alone**, by its owner and the entries of its access
+  list (`AclFileAttributeView`). The user is the owner of a file the process makes, and the process's
+  user by name, as what an administrator's process makes is the administrators'. Whoever may write
+  to Windows's own directory, the system and the administrators, may write here: no group is asked for by
+  name, as Windows translates them. A directory of the user's that lets others in, as one made in a
+  shared temporary directory does, is closed to them, and what it holds is checked after that; another
+  user's is refused, as its owner can open it again. A volume without access lists leaves nothing to
+  check but the content.
+- **The file is read before it is loaded**: its length and its CRC-32 are the JAR's, or it is written
+  again. The checksum is against damage, as the permissions are against others. The directory is
+  named after both. SHA-256 took 40 to 60 ms of a JVM's first evaluation, as the JDK's code for it runs
+  interpreted there; the CRC-32 of the same 5 MB, which the JVM has in its own code, takes 4.
+- **A path the JDK cannot open** is opened by Windows's `LoadLibraryW`, called as the library is.
+- **musl is told by either name**, read as an interrupt does not stop, and the wait for another JVM's
+  copy of the library is as long on a thread that was interrupted.
+- **The library tells its version** (`jlens_version`) and the classes theirs (`Native.VERSION`):
+  another's is refused with an `UnsatisfiedLinkError` that names both. The classes hold it as a
+  constant, since a resource could come from another JAR, as the library did, and `cargo xtask java`
+  checks that it is the workspace's.
+- **Every error of the loader names the ways out**, `java.io.tmpdir` and `jlens.library`.
+
+### Consequences
+
+- `LoaderTest` starts JVMs of its own on a damaged file, a truncated one, a directory open to others,
+  one of another user (for an administrator, as in CI), a path of another alphabet and a library of
+  another version; and eight JVMs at once, half of them on a thread that was interrupted, which leave
+  one library and no other file. The whole suite passes on a JVM built for musl under Ubuntu, too.
+- The first evaluation of a JVM takes less time, though it checks more, as neither SHA-256 nor
+  `Files.createTempFile` (25 ms for its first random numbers) is on its path, nor on Linux a stream
+  over the lines of what is mapped (11 ms more than a loop): with the library there, 105 ms on the M1,
+  where it took 124, and on the Ryzen 181 under Windows and 222 under Linux, where it took 200 and
+  247; when it is copied first, 218, 199 and 233, where they took 251, 248 and 266.
+- Left: each JVM inflates the library from the JAR to know its length and checksum, some 35 ms on
+  Windows. Written into the JAR when it is built, they would save that wherever the file is there.
+
+## Amendment: a class loader collected, and a collection before the limit refuses (0.41 #14)
+
+### Context
+
+A server deploys an application again in a class loader of its own, and drops the old one. None that
+had used the package was ever collected, 20 of 20 after 30 collections, with all that the
+application's static fields held. Three things kept them: the stubs of the two calls back, made in the
+global arena, which keep their targets; the `Cleaner`, whose thread keeps what each object has it do,
+a `record` of the package's, until the object is found, and an object in a static field is not
+found while its class loader is kept; and a static map of the host functions of the open bindings.
+
+The `Cleaner` has another gap. A document's object is a few bytes of the heap, so that the heap never
+asks for the collection that would find it: 300 documents of 914 KiB, dropped without being closed,
+held 2.6 GB of native memory with no collection and 28 MB of heap in use. The documents' limit
+([0.40 #2](#amendment-a-limit-on-the-documents-memory-040-2)) then refused every new one, though none of
+those that held the memory could be reached.
+
+### Decision
+
+**Nothing outside the package's own static fields keeps its classes.** The stubs live in an automatic
+arena and find their methods through a weak reference, which the package's static fields hold. What
+frees an object is made of the JDK's classes alone: the task by which a `CompletableFuture` has a
+handle accepted by a `Consumer`, which `MethodHandleProxies` makes over the downcall. Host functions are
+kept by their `Bindings` and by the `Host` of an evaluation that runs with them.
+
+**What the documents' limit refuses is tried again, once**, after a collection that found documents
+(`Room`), as the JDK does for its direct buffers. The refusal happens before an evaluation runs, so that
+no host function runs twice; it is told from a size limit met during one by the token `documents`, which
+the core now gives it, and by its lack of a position, as a host function named `documents` gives its
+errors that token too. The thread refused frees what the collection found: the package keeps a weak
+reference to each open document, which the collection clears before it ends, where the `Cleaner`'s
+thread comes to it some time later, and tells no one when it is done. The call by which either frees a
+document counts it (`jlens_document_dropped`), so that the package knows whether any was found. One that
+found none, in an application that closes its documents and has the limit refuse what does not fit, has
+no other asked for during 20 times what it took, then twice as long after each such one, up to 10
+minutes. One that found some, but too few for anything that the limit had refused, has none asked for
+during 20 times what it took either, and no longer, as an application that drops documents needs the
+next: among small documents dropped, each refusal of a large one asked for a collection of its own
+otherwise, and 200 of them took 5.5 s, where the limit alone took 0.6.
+
+Set aside: a public method that closes the package before its class loader goes (nothing needs it now);
+a wait for the `Cleaner`'s thread, until it has freed nothing for 10 ms, in place of the weak references,
+which saves the 40 ns that each takes a document and makes each collection take 21 ms more; a
+collection when documents not closed pass some size, with no limit set (a stop of all threads that no one
+asked for; the guide says what an unclosed document costs, and that a limit has them collected).
+
+### Consequences
+
+- `ReleaseTest` loads the package in class loaders of its own, uses every kind of object, leaves some in
+  static fields and some unclosed, and finds the class loaders collected and no document held. The JDK
+  keeps softly the class of the last record compared, which may hold the last class loader until the
+  heap needs the room.
+- With a limit of 500 MB, the 300 documents are made with 3 collections, in 1.2 s, where closing them
+  takes 1.0 s; 2,000 refused one after the other, by documents that are open, ask for 6, and the 200
+  among small ones dropped take 0.6 s. A JVM run with `-XX:+DisableExplicitGC` ignores the call, and
+  refuses as before. With `-XX:+ExplicitGCInvokesConcurrent` the call may only wait for a collection
+  under way, which finds nothing dropped since it began: `Room` then asks for a second.
+- A document takes 70 ns more to make and close on the Ryzen, of the 0.7 µs that the smallest does.
+
+### On virtual threads
+
+An evaluation pins its virtual thread to its carrier, and so whatever a host function or a view waits
+for. The chapter said that such a thread "stays on its carrier", and invited views that fetch. With as
+many evaluations waiting for a virtual thread as there are carriers, that thread never runs: of 32
+evaluations on 16 cores whose host function gave a task to an executor of virtual threads and waited for
+it, none ended in 15 s, and no other virtual thread of the JVM ran either. The same goes for a lock that
+a virtual thread holds and, under Linux, for a read from a socket: the JDK's pollers are virtual threads
+there (`Poller.Mode.VTHREAD_POLLERS`), and of 16 evaluations with two carriers, none had read its answer
+after 6 s, in Java 25 and in 27, where Windows, macOS and Linux with `-Djdk.pollerMode=1`, a setting of the
+JDK's own, took 1.1.
+
+The package cannot tell what a function will wait for, and the JDK has no call by which a pinned thread
+asks for another carrier. The guide and the Javadoc of `HostFunction` now say what must not be waited
+for, and to evaluate on platform threads otherwise. Set aside: evaluating on a platform thread of the
+package's whenever a virtual one asks, since host functions would lose what their thread carries, such as
+a transaction or a user (thread locals and scoped values).

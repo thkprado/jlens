@@ -54,7 +54,7 @@ public final class Schema implements AutoCloseable {
 
     private Schema(long handle) {
         this.handle = handle;
-        this.cleanable = Native.CLEANER.register(this, new Free(handle));
+        this.cleanable = Native.cleanable(this, Native.SCHEMA, handle);
         try {
             String report = Native.json(Native.schemaReport(handle));
             this.unresolved = report(report, "unresolved", UnresolvedRef::of);
@@ -81,14 +81,6 @@ public final class Schema implements AutoCloseable {
         } catch (IllegalArgumentException | NullPointerException e) {
             throw new IllegalStateException(
                     "jlens: unexpected report from the C API: " + json, e);
-        }
-    }
-
-    /** Frees the native schema; never refers to the {@code Schema}. */
-    private record Free(long handle) implements Runnable {
-        @Override
-        public void run() {
-            Native.schemaFree(handle);
         }
     }
 

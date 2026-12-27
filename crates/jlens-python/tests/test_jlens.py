@@ -1734,6 +1734,8 @@ def code(action):
     try:
         action()
     except jlens.JlensError as e:
+        # What tells this limit from the others (0.41 #14).
+        assert e.token == "documents", e.token
         return e.code
     return None
 

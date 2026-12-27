@@ -8,6 +8,8 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
+import java.util.AbstractSequentialList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -25,7 +27,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * the C API reads it without calling back: a small one whole when the expression reads it whole,
  * a map with the fields the expression reads (its {@link Shape}, from {@link Expression#reads()})
  * when it reads some. The C API calls back for any other field, so that a result never depends
- * on the fields written.
+ * on the fields written. Only a map or list that holds its values is ({@link Stored}): one that
+ * may compute them is asked for a value when the evaluation reaches it, and once, its answer
+ * kept for the next time the expression reads it (0.41 #14).
  *
  * <p>A reader serves one evaluation, on the thread that runs it: the C API calls back on that
  * thread, which finds its reader in {@link #CURRENT}, or among the readers it runs inside, by its
@@ -51,6 +55,7 @@ final class Reader {
     private static final byte VALUES = 0;
     private static final byte FIELDS = 1;
     private static final byte FAILED = 2;
+    private static final byte DECLINED = 3;
 
     // The tags of a map or list written with its contents, or some of them.
     private static final byte ARRAY_WITH = 11;
@@ -74,6 +79,28 @@ final class Reader {
     private int[] parents = new int[16];
     private Shape[] shapes = new Shape[16];
     private int count;
+
+    /**
+     * What the maps and lists that may compute their values answered, but for the maps and
+     * lists among their answers, which the core keeps: it reads a string or a number again from
+     * its map each time the expression does. {@code null} until there is one.
+     */
+    private Map<Asked, Object> answers;
+
+    /** Field, item or length {@code what} of map or list {@code node}, by its number. */
+    private record Asked(int node, Object what) {}
+
+    /** What is asked of a list for its length, and no field's name nor item's index. */
+    private static final Object LENGTH_OF = new Object();
+
+    /** The answer of a map without the field asked for. */
+    private static final Object ABSENT = new Object();
+
+    /**
+     * The class of the last map or list met that holds its values and is not one of the most
+     * common: those that follow most often are of it too.
+     */
+    private Class<?> stored;
 
     /** What the expression reads of the input, {@code null} when it does not read it. */
     private final Shape input;
@@ -125,7 +152,9 @@ final class Reader {
         try {
             start(VALUES, 1);
             value(input, -1, this.input, true);
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            // As in `read`: of any class, since a map or a number of the application's throws
+            // what it likes, a checked exception too (0.41 #14).
             fail(e);
         }
         return publish();
@@ -151,7 +180,7 @@ final class Reader {
             return reader.answer(op, node, index, key, keyLength);
         } catch (Throwable e) {
             // A length is a number, not a level: one that cannot be told has the list read
-            // whole, which fails with the error again.
+            // whole, which asks for it again and fails with the error.
             if (op == LENGTH) return -1;
             try {
                 reader.fail(e);
@@ -163,46 +192,104 @@ final class Reader {
     }
 
     private long answer(int op, int node, long index, long key, long keyLength) {
-        Object value = nodes[node];
-        Shape shape = shapes[node];
         switch (op) {
-            case READ -> {
-                if (value instanceof Map<?, ?> map) {
-                    start(FIELDS, map.size());
-                    fields(map, node, shape, true);
-                } else {
-                    List<?> list = (List<?>) value;
-                    start(VALUES, list.size());
-                    items(list, node, shape, true);
-                }
-            }
-            case FIELD -> {
-                Map<?, ?> map = (Map<?, ?>) value;
-                String field = new String(Native.bytesAt(key, keyLength), StandardCharsets.UTF_8);
-                Object found = map.get(field);
-                if (found == null && !map.containsKey(field)) {
-                    start(VALUES, 0);
-                } else {
-                    start(VALUES, 1);
-                    value(found, node, Shape.field(shape, field), true);
-                }
-            }
-            // A list that is not random access reads its items in order, whole.
+            case READ -> whole(node, shapes[node]);
+            case FIELD -> field(node, shapes[node],
+                    new String(Native.bytesAt(key, keyLength), StandardCharsets.UTF_8));
             case LENGTH -> {
-                return value instanceof RandomAccess ? ((List<?>) value).size() : -1;
+                return (int) ask(node, LENGTH_OF);
             }
-            case ITEM -> {
-                List<?> list = (List<?>) value;
-                if (index < list.size()) {
-                    start(VALUES, 1);
-                    value(list.get((int) index), node, shape, true);
-                } else {
-                    start(VALUES, 0);
-                }
-            }
+            case ITEM -> item(node, shapes[node], index);
             default -> throw new IllegalStateException("no operation " + op);
         }
         return publish();
+    }
+
+    /** Map or list {@code node}, read as {@code shape}, whole. */
+    private void whole(int node, Shape shape) {
+        if (nodes[node] instanceof Map<?, ?> map) {
+            start(FIELDS, map.size());
+            fields(map, node, shape, true);
+        } else {
+            List<?> list = (List<?>) nodes[node];
+            start(VALUES, list.size());
+            items(list, node, shape, true);
+        }
+    }
+
+    /** Field {@code name} of map {@code node}, read as {@code shape}: a value, or none. */
+    private void field(int node, Shape shape, String name) {
+        Object found = ask(node, name);
+        if (found == ABSENT) {
+            start(VALUES, 0);
+        } else {
+            start(VALUES, 1);
+            value(found, node, Shape.field(shape, name), true);
+        }
+    }
+
+    /**
+     * Item {@code index} of list {@code node}, read as {@code shape}: a value, or none past the
+     * end. A list that is not read by its indexes declines, and is read whole, in its order.
+     */
+    private void item(int node, Shape shape, long index) {
+        if (!indexed((List<?>) nodes[node])) {
+            at = 4;
+            room(1);
+            out[at++] = DECLINED;
+        } else if (index < (int) ask(node, LENGTH_OF)) {
+            start(VALUES, 1);
+            value(ask(node, (int) index), node, shape, true);
+        } else {
+            start(VALUES, 0);
+        }
+    }
+
+    /**
+     * What map or list {@code node} answers for {@code what}: a field's name, an item's index or
+     * {@link #LENGTH_OF}. One that may compute its values is asked once.
+     */
+    private Object ask(int node, Object what) {
+        Object of = nodes[node];
+        if (holds(of)) return answer(of, what);
+        if (answers == null) answers = new HashMap<>();
+        Asked asked = new Asked(node, what);
+        Object known = answers.get(asked);
+        if (known == null && !answers.containsKey(asked)) {
+            known = answer(of, what);
+            if (!(known instanceof Map<?, ?> || known instanceof List<?>)) answers.put(asked, known);
+        }
+        return known;
+    }
+
+    /** Whether map or list {@code value} holds its values ({@link Stored}). */
+    private boolean holds(Object value) {
+        Class<?> type = value.getClass();
+        if (Stored.common(type) || type == stored) return true;
+        if (!Stored.holds(type)) return false;
+        stored = type;
+        return true;
+    }
+
+    private static Object answer(Object of, Object what) {
+        if (of instanceof Map<?, ?> map) {
+            Object found = map.get(what);
+            return found == null && !map.containsKey(what) ? ABSENT : found;
+        }
+        List<?> list = (List<?>) of;
+        return what == LENGTH_OF ? list.size() : list.get((int) what);
+    }
+
+    /**
+     * Whether an item of {@code list} is read by its index: when the list says so, or when it is
+     * one of the application's that extends {@link AbstractList}, which stands on {@code get}.
+     * The JDK's own say so when they are, and a list read in its order ({@link
+     * AbstractSequentialList}, {@code LinkedList}) would be walked again for each item.
+     */
+    private static boolean indexed(List<?> list) {
+        return list instanceof RandomAccess
+                || list instanceof AbstractList<?> && !(list instanceof AbstractSequentialList<?>)
+                        && list.getClass().getClassLoader() != null;
     }
 
     /** Starts a level of {@code kind} holding {@code count} values or fields. */
@@ -244,18 +331,19 @@ final class Reader {
     /**
      * A value of level {@code parent}, read as {@code shape}. A map or list the expression reads
      * is written {@code with} its contents, or some of them, when it is a value of the level
-     * itself, not of the contents of another. Contents that cannot be written, a value that is
-     * not JSON or a cycle among them, leave the map or list to be read alone, so that only what
-     * the evaluation reads fails.
+     * itself, not of the contents of another, and holds its values. Contents that cannot be
+     * written, a value that is not JSON or a cycle among them, leave the map or list to be read
+     * alone, so that only what the evaluation reads fails.
      */
     private void value(Object value, int parent, Shape shape, boolean with) {
-        if (with && shape != null && (value instanceof Map<?, ?> || value instanceof List<?>)) {
+        if (with && shape != null && (value instanceof Map<?, ?> || value instanceof List<?>)
+                && holds(value)) {
             int start = at;
             int nodesBefore = count;
             try {
                 contents(value, parent, shape);
                 return;
-            } catch (RuntimeException e) {
+            } catch (Throwable e) {
                 at = start;
                 count = nodesBefore;
             }

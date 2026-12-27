@@ -1,5 +1,6 @@
 package io.github.thkprado.jlens;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -10,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -23,6 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -188,23 +191,32 @@ class HostFunctionTest {
     @Test
     void aCycleIsFoundInConstantTimePerLevel() {
         // Each level looked through those around it for itself, O(depth²): seconds for a cycle
-        // 300,000 levels down (0.40 #10).
-        List<Object> root = new ArrayList<>();
-        List<Object> at = root;
-        for (int i = 0; i < 300_000; i++) {
-            List<Object> inner = new ArrayList<>();
-            at.add(inner);
-            at = inner;
+        // 300,000 levels down (0.40 #10). One past 1,000 levels is now a value nested too deep,
+        // refused there (0.41 #14).
+        for (int levels : new int[] {20, 900, 300_000}) {
+            List<Object> root = new ArrayList<>();
+            List<Object> inside = root;
+            for (int i = 1; i < levels; i++) {
+                List<Object> inner = new ArrayList<>();
+                inside.add(inner);
+                inside = inner;
+            }
+            inside.add(root);
+            RuntimeException cycle = assertTimeout(Duration.ofSeconds(1),
+                    () -> assertThrows(RuntimeException.class,
+                            () -> Bindings.of(Map.of("deep", root))));
+            if (levels > 1_000) {
+                assertEquals("U1001", assertInstanceOf(JlensException.class, cycle).code());
+            } else {
+                assertInstanceOf(IllegalArgumentException.class, cycle);
+                assertTrue(cycle.getMessage().contains("Circular reference detected"),
+                        cycle.getMessage());
+            }
         }
-        at.add(root);
-        IllegalArgumentException cycle = assertTimeout(Duration.ofSeconds(1),
-                () -> assertThrows(IllegalArgumentException.class,
-                        () -> Bindings.of(Map.of("deep", root))));
-        assertTrue(cycle.getMessage().contains("Circular reference detected"), cycle.getMessage());
         // A map or list met twice, not inside itself, is no cycle.
         List<Object> shared = List.of(1);
         List<Object> twice = new ArrayList<>();
-        at = twice;
+        List<Object> at = twice;
         for (int i = 0; i < 40; i++) {
             List<Object> inner = new ArrayList<>(List.of(shared));
             at.add(inner);
@@ -213,6 +225,81 @@ class HostFunctionTest {
         try (Bindings kept = Bindings.of(Map.of("twice", twice))) {
             assertEquals(true, evaluate("$exists($twice)", kept));
         }
+    }
+
+    /**
+     * A client whose last order names its client, and so on: a view that makes its maps as they
+     * are asked for, so that none is met twice, and gives up after 100,000 of them.
+     */
+    private static final class Endless extends AbstractMap<String, Object> {
+        private final int[] made;
+
+        Endless(int[] made) {
+            this.made = made;
+        }
+
+        @Override
+        public Set<Entry<String, Object>> entrySet() {
+            if (++made[0] > 100_000) throw new IllegalStateException("nested without end");
+            return Set.of(Map.entry("last", List.of(new Endless(made))));
+        }
+    }
+
+    /** What writes a Java value whole for the C API, by name. */
+    private static final Map<String, Consumer<Object>> WRITTEN = Map.of(
+            "a variable", value -> Bindings.of(Map.of("x", value)).close(),
+            "the input of an audit", value -> {
+                try (Expression one = Expression.compile("1")) {
+                    one.evaluateWithAudit(value);
+                }
+            },
+            "the result of a host function", value -> {
+                try (Bindings bindings =
+                        Bindings.builder().function("f", 0, args -> value).build()) {
+                    evaluate("1 + $count($f())", bindings);
+                }
+            },
+            "an argument of a function", value -> {
+                try (Bindings bindings = Bindings.builder().function("f", 1,
+                        args -> ((JsonataFunction) args.get(0)).call(value)).build()) {
+                    evaluate("$f(function($x) { $count($x) })", bindings);
+                }
+            });
+
+    @Test
+    void aViewThatNestsWithoutEndFailsWithU1001() {
+        // Roadmap 0.41 #14: each of these wrote the value whole before the C API refused it past
+        // 1,000 levels, so that entities that refer to each other filled the heap.
+        WRITTEN.forEach((route, write) -> {
+            int[] made = new int[1];
+            JlensException error = assertThrows(JlensException.class,
+                    () -> write.accept(new Endless(made)), route);
+            assertEquals("U1001", error.code(), route);
+            assertTrue(made[0] < 1_000, route + ": " + made[0] + " maps made");
+        });
+    }
+
+    @Test
+    void aValueNestsAThousandLevelsWhereverItIsWritten() {
+        // The depth at which the writer stops is the C API's own: 1,000 maps and lists around a
+        // value pass, and one more does not, with the message the C API gives it.
+        WRITTEN.forEach((route, write) -> {
+            for (Object inner : new Object[] {1, List.of(), Map.of()}) {
+                Object value = inner;
+                for (int i = 0; i < 1_000; i++) {
+                    value = i % 2 == 0 ? List.of(value) : Map.of("a", value);
+                }
+                Object deepest = value;
+                assertDoesNotThrow(() -> write.accept(deepest), route);
+                JlensException error = assertThrows(JlensException.class,
+                        () -> write.accept(List.of(deepest)), route);
+                assertEquals("U1001", error.code(), route);
+                assertEquals("A value is nested more than 1000 levels deep", error.getMessage());
+                // A host function's result fails the evaluation where it is called.
+                assertEquals(route.contains("result") ? OptionalInt.of(14) : OptionalInt.empty(),
+                        error.position(), route);
+            }
+        });
     }
 
     @Test

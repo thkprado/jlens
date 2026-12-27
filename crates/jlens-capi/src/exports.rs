@@ -16,6 +16,10 @@ macro_rules! export {
 }
 
 export! {
+    /// The version of the library, as a number: its major number from bit 32 up, its minor one in
+    /// the 16 bits below and its patch in the last 16. A host asks for it before anything else,
+    /// as one made for another version calls the exports as they were there.
+    jlens_version() -> u64 = crate::version, crate::zero;
     /// Creates a buffer of `len` zero bytes: its handle, or 0 when it cannot be allocated.
     jlens_buffer_new(len: usize) -> u64 = crate::buffers::create, crate::zero;
     /// The address of a buffer's bytes, valid until the buffer is freed (0 for an unknown
@@ -57,6 +61,9 @@ export! {
     jlens_document_take(text: u64, read: u64, flags: u32) -> u64 = crate::api::document_take, crate::api::panicked;
     /// Frees a document: 1 when it was live, 0 for an unknown or freed handle.
     jlens_document_free(document: u64) -> u32 = crate::api::document_free, crate::zero;
+    /// Frees a document that the host dropped without freeing, and counts it
+    /// (`jlens_documents_dropped`): 1 when it was live, 0 for an unknown or freed handle.
+    jlens_document_dropped(document: u64) -> u32 = crate::api::document_dropped, crate::zero;
     /// A reply with the bytes a document holds in native memory, as a JSON number: its text, and
     /// its conversion on each thread that keeps one, the calling thread included, which converts
     /// it if it has not; or the error of an unknown or freed handle (`U2002`), or of that
@@ -64,10 +71,12 @@ export! {
     jlens_document_memory(document: u64) -> u64 = crate::api::document_memory, crate::api::panicked;
     /// Sets the limit of the native memory the documents hold, in bytes (0 for none): their texts
     /// and each thread's conversion, counted before they allocate; a document or a conversion
-    /// that would pass it fails with `U1001`. Replies 1.
+    /// that would pass it fails with `U1001` and the token `documents`. Replies 1.
     jlens_documents_limit(limit: u64) -> u32 = crate::documents::set_limit, crate::zero;
     /// The bytes the documents hold against their limit now: their texts and their conversions.
     jlens_documents_held() -> u64 = crate::documents::held, crate::zero;
+    /// The documents that `jlens_document_dropped` freed so far.
+    jlens_documents_dropped() -> u64 = crate::documents::dropped, crate::zero;
     /// The native memory the library's allocator holds now, in bytes.
     jlens_native_memory() -> u64 = crate::allocator::current, crate::zero;
     /// The most native memory the library's allocator has held since it was loaded, in bytes.

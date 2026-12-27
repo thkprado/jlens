@@ -411,6 +411,14 @@ fn check_version() -> Result<String> {
     if ours != Some(version.as_str()) {
         bail!("crates/jlens-java/java/pom.xml must have the workspace's version, {version}");
     }
+    // The classes' own, which they compare with the library's when they load it.
+    let native = "src/main/java/io/github/thkprado/jlens/Native.java";
+    let classes = fs::read_to_string(project().join(native))?;
+    if !classes.contains(&format!("String VERSION = \"{version}\";")) {
+        bail!(
+            "VERSION in crates/jlens-java/java/{native} must be the workspace's version, {version}"
+        );
+    }
     Ok(version)
 }
 

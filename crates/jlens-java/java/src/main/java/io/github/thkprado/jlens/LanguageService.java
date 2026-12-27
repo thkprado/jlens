@@ -52,15 +52,7 @@ public final class LanguageService implements AutoCloseable {
 
     private LanguageService(long handle) {
         this.handle = handle;
-        this.cleanable = Native.CLEANER.register(this, new Free(handle));
-    }
-
-    /** Frees the native service; never refers to the {@code LanguageService}. */
-    private record Free(long handle) implements Runnable {
-        @Override
-        public void run() {
-            Native.serviceFree(handle);
-        }
+        this.cleanable = Native.cleanable(this, Native.SERVICE, handle);
     }
 
     /**

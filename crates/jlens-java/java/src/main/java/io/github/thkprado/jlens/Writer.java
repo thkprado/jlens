@@ -18,8 +18,10 @@ import java.util.Map;
  * functions and the arguments of the {@link JsonataFunction}s they call. The objects written are
  * those {@link Expression#evaluate(Object)} reads; any other, a key that is not a string, or a
  * map or list inside itself throws an {@link IllegalArgumentException}. The walk keeps its own
- * stack, so a deep value writes on a thread with a small stack; the C API refuses one nested
- * more than 1,000 levels deep ({@code U1001}).
+ * stack, so a deep value writes on a thread with a small stack. It stops at a value nested more
+ * than 1,000 levels deep, as the C API would ({@code U1001}): a view that makes its maps as they
+ * are asked for, of entities that refer to each other, nests without end and never holds the
+ * same map twice (0.41 #14).
  */
 final class Writer {
     private static final byte UNDEFINED = Values.UNDEFINED;
@@ -51,29 +53,49 @@ final class Writer {
      */
     private IdentityHashMap<Object, Boolean> open;
 
+    /**
+     * The most maps and lists around a value, as many as the C API reads ({@code MAX_NESTING} in
+     * {@code values.rs}).
+     */
+    private static final int DEEPEST = 1_000;
+
+    /** The levels that are not of the value: the map around the variables of bindings. */
+    private final int around;
+
     /** The longest array every JVM can make, as the JDK's own collections count it. */
     static final int LONGEST = Integer.MAX_VALUE - 8;
 
     /** The depth to which a cycle is looked for in the stack, with no set. */
     private static final int SCAN = 32;
 
-    private Writer(String what) {
+    private Writer(String what, int around) {
         this.what = what;
+        this.around = around;
     }
 
-    /** {@code first}, then {@code value}. */
+    /**
+     * {@code first}, then {@code value}; {@code null} for a value nested too deep, which the
+     * caller tells in its own way.
+     */
     static byte[] value(byte first, Object value, String what) {
-        Writer writer = new Writer(what);
+        Writer writer = new Writer(what, 0);
         writer.out[writer.at++] = first;
-        writer.write(value);
-        return writer.bytes();
+        return writer.write(value) ? writer.bytes() : null;
     }
 
     /** {@code value}, alone. */
     static byte[] value(Object value, String what) {
-        Writer writer = new Writer(what);
-        writer.write(value);
-        return writer.bytes();
+        return new Writer(what, 0).whole(value);
+    }
+
+    /** The variables of bindings, a map in which each is a value of its own (0.39 #47). */
+    static byte[] variables(Map<String, Object> variables) {
+        return new Writer("the bindings", 1).whole(variables);
+    }
+
+    private byte[] whole(Object value) {
+        if (!write(value)) throw JlensException.nested();
+        return bytes();
     }
 
     /**
@@ -81,7 +103,7 @@ final class Writer {
      * undefined.
      */
     static byte[] arguments(Object[] arguments) {
-        Writer writer = new Writer("the arguments of the function");
+        Writer writer = new Writer("the arguments of the function", 0);
         writer.room(5);
         writer.out[writer.at++] = Values.ARRAY;
         writer.u32(arguments.length);
@@ -90,8 +112,8 @@ final class Writer {
             if (argument == null || argument instanceof JsonataFunction) {
                 writer.room(1);
                 writer.out[writer.at++] = UNDEFINED;
-            } else {
-                writer.write(argument);
+            } else if (!writer.write(argument)) {
+                throw JlensException.nested();
             }
         }
         return writer.bytes();
@@ -101,9 +123,11 @@ final class Writer {
         return Arrays.copyOf(out, at);
     }
 
-    private void write(Object root) {
+    /** Writes {@code root}: {@code false} when a value in it is nested too deep. */
+    private boolean write(Object root) {
         Object value = root;
         while (true) {
+            if (depth - around > DEEPEST) return false;
             if (!open(value)) written();
             // The next value: the next entry of the innermost container not done yet.
             value = null;
@@ -135,7 +159,7 @@ final class Writer {
                 depth--;
                 written();
             }
-            if (!next) return;
+            if (!next) return true;
         }
     }
 

@@ -228,3 +228,147 @@ What a partial application of a built-in still pays is 32 ns a call, the check i
 ### Size
 
 796 KiB gzipped, of the 800 of the budget; 794 before.
+
+## #14: the Java package
+
+Before is `cbeb523d`, the commit under the item's. The JDK is OpenJDK 25.0.5.1 on the three systems.
+
+### The first evaluation of a JVM
+
+Microseconds from the start of `main` to the first result of `1 + 1`, a new JVM each time, the two
+packages in turn; medians:
+
+| | Before | After |
+|---|---:|---:|
+| M1, the library already in the temporary directory (20 JVMs of each) | 124.0 ms | 104.8 ms |
+| M1, the library copied there first (10) | 250.7 ms | 217.5 ms |
+| Ryzen under Windows, the library there (20) | 199.6 ms | 181.1 ms |
+| Ryzen under Windows, copied first (3) | 248.3 ms | 199.1 ms |
+| Ryzen under Linux (WSL 2, glibc), the library there (21) | 246.5 ms | 222.0 ms |
+| Ryzen under Linux, copied first (10) | 266.3 ms | 233.4 ms |
+| M1, after that, the first over Java objects (20) | 6.9 ms | 7.3 ms |
+| Ryzen under Windows, the same (21) | 12.7 ms | 14.1 ms |
+| Ryzen under Linux, the same (21) | 13.1 ms | 16.3 ms |
+
+The package now reads the file and checks its permissions, and still takes less, as what it no longer
+does costs more. The first call of each in a new JVM, on the Ryzen, where the JDK's code for it runs
+interpreted:
+
+| First call | Time |
+|---|---:|
+| SHA-256 of the library's 5 MB | 48 to 51 ms |
+| `Files.createTempFile`, which asks for random numbers | 49 ms |
+| `String.replaceAll`, on the user's name | 3.6 ms |
+| a loop over its characters, in its place | 0.03 ms |
+| the CRC-32 of the 5 MB, which the JVM has in its own code | 4 ms |
+| the owner and the entries of a file on Windows | 3.5 ms |
+| the first interface made over a method handle, which frees the native objects | 11 ms |
+| the library inflated from the JAR | 35 ms |
+| on Linux, what the process has mapped, by `Files.lines` and a stream | 17.3 ms |
+| the same by a loop, in its place | 6.4 ms |
+
+The last but two is left: each JVM inflates the library to know its length and checksum, which the JAR
+could hold.
+
+The first evaluation over Java objects took 18.5 ms on the Ryzen at first: to tell which maps hold their
+values, the reader made an instance of each of some 40 of the JDK's classes, with a stream. It compares
+the seven most common classes first now, and makes the others, in 4 ms, when it meets one that is none of
+them. No loop over a warm JVM shows any of this: each was measured in new JVMs.
+
+### Documents dropped without being closed
+
+300 documents of 0.9 MB of text, 6.2 MB each with its conversion, dropped as soon as they are made, under
+a limit of 500 MB, on the Ryzen with `-Xmx1g`; the median of three JVMs, which differ by 7% at most:
+
+| | Made | Collections | In all | The slowest document |
+|---|---:|---:|---:|---:|
+| Before: the first 80 fill the limit | 80 | none | 890 ms | 7 ms |
+| After | 300 | 3, of 12 ms in all | 1,204 ms | 64 ms |
+| After, with 400 MB of live heap | 300 | 4, of 95 ms in all | 1,234 ms | 79 ms |
+| Each closed, before | 300 | none | 980 ms | 8 ms |
+| Each closed, after | 300 | none | 1,004 ms | 10 ms |
+
+The Serial and the Z collectors, and G1 with `-XX:+ExplicitGCInvokesConcurrent`, make the 300 too; with
+`-XX:+DisableExplicitGC` they are 80, as before. Of 2,000 documents kept, under a limit of 60 MB, 9 are
+made; the 1,991 refused ask for 6 collections, of 30 ms in all, and take as long as before (5.2 s): after
+one that found nothing, no other is asked for during 20 times what it took, then twice as long each time.
+
+Small documents dropped among large ones that the limit refuses whatever is collected had each refusal ask
+for a collection at first, as each found some: 200 refusals took 5,520 ms, where the limit alone took 584.
+After one that made no room for anything refused, none is asked for during 20 times what it took: 570 ms.
+Eight threads that never close, under a limit of 20 documents of 0.24 MB and their conversions, had 343 of
+400 refused, and have 3: each is tried again once, and others can take the room meanwhile.
+
+The thread refused frees what the collection found itself, by the weak references that the collection
+cleared. It waited for the `Cleaner`'s thread at first, until that had freed nothing for 10 ms: 100
+documents with room for one took 2,776 ms so, and take 698; with 128 threads that keep the machine busy,
+60 took 6,551 ms, and take 3,595.
+
+### What an object costs to make and close
+
+Nanoseconds, on the Ryzen, the two packages with one library, the best of seven of each JVM and the median of
+the JVMs:
+
+| | Before | After |
+|---|---:|---:|
+| A document of 7 bytes, made and closed | 670 | 742 |
+| An expression, compiled and closed | | +1.6% |
+| A call of a host function | | +0.2% |
+| 100 calls, from a `$map` | | +1.4% |
+
+Of the document's 72 ns, 32 tell one closed from one dropped, and 40 keep the weak reference by which the
+thread that the limit refused finds it.
+
+What eight threads that make and close small documents at once wait for was there before: 19 µs for each
+document of 10 or 1,000 bytes, where one thread alone takes 0.8 or 1.0, so that the eight make fewer in all. The
+samples of their stacks are in the calls that make, read and free buffers of the C API's, of which a
+document takes some nine locks (an evaluation takes none since 0.40 #48).
+
+### Reading Java objects
+
+A map that may compute its values is asked for each field when the evaluation reaches it, which is a call
+back each, where the fields read were written ahead. A map of a class that holds its values but does not
+tell so, neither the JDK's nor `Serializable`, takes 1.5 to 3 times as long to read as a `HashMap`. Those
+that hold them are read as before. 1,000 maps of three fields each, on the Ryzen, the two packages with one
+library; microseconds, the median of six JVMs of each:
+
+| | `$sum(items.price)`, before | After | `items[price > 98].id`, before | After |
+|---|---:|---:|---:|---:|
+| `LinkedHashMap` | 131.7 | 131.3 | 236.4 | 240.4 |
+| `TreeMap` | 130.5 | 128.0 | 236.4 | 236.1 |
+| `ConcurrentHashMap` | 135.1 | 133.0 | 242.2 | 245.5 |
+
+The smallest evaluations over Java objects take some 25 to 50 ns more on the M1: 3 to 5% of an item read by its
+index from a list, which takes 1.05 µs, and of `$count(items)`, which takes 0.68. A program of those alone, seven
+or nine JVMs of each package in turn, looked for the cause. The new library under the old classes takes 14 to
+22 ns of them, though nothing that an evaluation runs in it changed: where its code lies did. The check of a
+class takes none that shows: a reader that takes every map and list for one that holds its values is as slow,
+over an item, a length or 141 maps. Nor does any other part give time back when it alone is as before: a strong
+reference in place of the weak one by which the stubs find their methods, one method for all of the reader's
+operations or one for each, and no `Integer` made for an index. The class of the last map or list met is kept
+only for those that are not of the seven most common, which are compared first: without it, 1,000 `TreeMap`s
+took 5% longer to sum on the Ryzen. There, the same program takes as long with either package, within 2%.
+
+### The evaluation's path
+
+`cargo xtask java-compare ab` on the M1, three rounds of the workload with 1,000 items; how much more time the
+new package takes, and how many more evaluations a second it makes on threads:
+
+| | Rows | From the least to the most | Median |
+|---|---:|---:|---:|
+| Documents, converted once | 24 | −2.0 to +2.2% | +0.4% |
+| JSON text at each call | 24 | −6.4 to +3.9% | +0.4% |
+| Java objects, made once | 24 | −7.0 to +6.8% | +2.2% |
+| Java objects, made from JSON text at each call | 24 | −0.7 to +2.2% | +0.8% |
+| Threads, over JSON text: 1, 2, 4, 8 and 1,000 virtual ones | 5 | −0.8 to −0.2% | −0.7% |
+| The same over Java objects | 5 | −1.4 to −0.5% | −0.9% |
+
+Four rows differ by more than 5%, in every run. Two take less, `$` over Java objects (0.39 µs) and `recursion`
+over JSON text. Two take more, `$count(items)` over Java objects and `index into 10,000 items`, the smallest
+evaluations of the paragraph above; the same item by a variable, 1.39 µs, takes as long as before. Five rounds
+with 100,000 items too, of the code before the last changes to the reader and to the limit, had given
+medians within 1.3 points of these, and the threads −0.1 to +0.5% over JSON text and −2.0 to −1.2% over Java
+objects.
+
+The rules with a host function (`java-compare functions`), of the code before those changes too, have no row
+marked: the medians on 1 to 200 threads and on virtual ones are −0.3 to +3.6%.

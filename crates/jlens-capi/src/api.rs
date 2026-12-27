@@ -5,7 +5,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use jlens_core::input::{Sink, Source};
 use jlens_core::output::Output;
@@ -298,6 +298,21 @@ pub fn document_free(document: u64) -> u32 {
     drop(freed);
     documents::sweep_if_freed();
     u32::from(live)
+}
+
+/// Frees a document that the host dropped without freeing, which its garbage collector found, and
+/// counts it: 1 when it was live, 0 for an unknown handle or one already freed. One at a time: two
+/// of the host's threads may free what a collection found, the one that does so for every object and
+/// one that the documents' limit refused, for which the memory must be free once this returns,
+/// whichever of them freed it.
+pub fn document_dropped(document: u64) -> u32 {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let freed = document_free(document);
+    if freed == 1 {
+        documents::count_dropped();
+    }
+    freed
 }
 
 /// Replies with the bytes a document holds in native memory, as `documents::memory` counts

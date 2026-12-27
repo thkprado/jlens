@@ -14,8 +14,13 @@
 //! What the documents hold counts against one budget for the process (`BUDGET`, 0.40 #2): the
 //! text of each, counted before it is copied or taken, and each thread's conversion, counted by
 //! the conversion before it allocates. A document or a conversion that would pass the limit the
-//! host sets fails with `U1001` on the thread that makes it, as its text is given back or its
-//! conversion dropped; a conversion gives its bytes back when its thread drops it.
+//! host sets fails with `U1001`, with the token `documents`, on the thread that makes it, as
+//! its text is given back or its conversion dropped; a conversion gives its bytes back when its
+//! thread drops it. A host with a garbage collector may hold the documents its application
+//! dropped without freeing until it collects, which nothing asks of it while its own memory is
+//! mostly free: it collects when the limit refuses, and tries again. It frees what it finds with
+//! an export that counts them ([`crate::api::document_dropped`]), so that it knows whether the
+//! collection was of any use (0.41 #14).
 //!
 //! A document made with [`DROP_NULL_FIELDS`] among its flags is converted, on every thread,
 //! without the object members whose value is `null` (0.40 #42); its text is kept as given, and
@@ -33,7 +38,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use jlens_core::reads::Read;
@@ -58,6 +63,20 @@ pub(crate) fn set_limit(limit: u64) -> u32 {
 /// The bytes the documents hold against the budget now: their texts and their conversions.
 pub(crate) fn held() -> u64 {
     BUDGET.held() as u64
+}
+
+/// The documents that [`crate::api::document_dropped`] freed.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a document that the host dropped without freeing.
+pub(crate) fn count_dropped() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The documents the host dropped without freeing, which its garbage collector found and freed
+/// so far.
+pub(crate) fn dropped() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
 }
 
 /// Counts against the budget the `bytes` of a document's text, about to be held.

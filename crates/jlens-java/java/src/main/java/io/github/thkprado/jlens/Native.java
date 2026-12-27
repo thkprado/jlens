@@ -1,41 +1,29 @@
 package io.github.thkprado.jlens;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout.PathElement;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.StructLayout;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandleProxies;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.Cleaner;
+import java.lang.ref.WeakReference;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileAlreadyExistsException;
-import java.nio.file.FileSystemException;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFileAttributes;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.nio.file.attribute.UserPrincipal;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.EnumSet;
-import java.util.HexFormat;
-import java.util.Locale;
-import java.util.Set;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.stream.Stream;
+import java.util.function.Consumer;
 
 /**
  * The C API of {@code jlens-capi} (ADR 0021), loaded at first use. Bytes cross in buffers owned
@@ -53,12 +41,19 @@ final class Native {
     private static final byte REPLY_HANDLE = 3;
 
     /** Frees the native objects that were never closed. */
-    static final Cleaner CLEANER = Cleaner.create();
+    private static final Cleaner CLEANER = Cleaner.create();
 
-    private static final SymbolLookup LIBRARY = SymbolLookup.libraryLookup(library(), Arena.global());
+    /**
+     * The version of these classes, the workspace's, which {@code cargo xtask java} checks: in the
+     * class itself, as a resource of the JAR may come from another one, like the library.
+     */
+    static final String VERSION = "0.40.0";
+
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfLong USIZE = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfInt U32 = ValueLayout.JAVA_INT;
+
+    private static final SymbolLookup LIBRARY = load();
 
     private static final MethodHandle BUFFER_NEW = function("jlens_buffer_new", U64, USIZE);
     // No downcall is critical (`Linker.Option.critical`), which would hold the garbage collector
@@ -77,9 +72,11 @@ final class Native {
     private static final MethodHandle OPTIONS_FREE = function("jlens_options_free", U32, U64);
     private static final MethodHandle DOCUMENT_TAKE = function("jlens_document_take", U64, U64, U64, U32);
     private static final MethodHandle DOCUMENT_FREE = function("jlens_document_free", U32, U64);
+    private static final MethodHandle DOCUMENT_DROPPED = function("jlens_document_dropped", U32, U64);
     private static final MethodHandle DOCUMENT_MEMORY = function("jlens_document_memory", U64, U64);
     private static final MethodHandle DOCUMENTS_LIMIT = function("jlens_documents_limit", U32, U64);
     private static final MethodHandle DOCUMENTS_HELD = function("jlens_documents_held", U64);
+    private static final MethodHandle DOCUMENTS_DROPPED = function("jlens_documents_dropped", U64);
     private static final MethodHandle NATIVE_MEMORY = function("jlens_native_memory", U64);
     private static final MethodHandle NATIVE_MEMORY_PEAK = function("jlens_native_memory_peak", U64);
     private static final MethodHandle BINDINGS_NEW =
@@ -115,26 +112,94 @@ final class Native {
     private static final MethodHandle USES_CHANGES =
             function("jlens_uses_changes", U64, U64, U64);
 
-    /** The function the C API calls back to read Java objects: {@link Reader#read}. */
-    static final MemorySegment READER;
-    /** The function the C API calls back to run host functions: {@link Host#call}. */
-    static final MemorySegment HOST;
+    // What the stubs below call, which they do not keep.
+    private static final MethodHandle READ = calledBack(Reader.class, "read",
+            MethodType.methodType(long.class, long.class, int.class, int.class, long.class,
+                    long.class, long.class));
+    private static final MethodHandle RUN = calledBack(Host.class, "call",
+            MethodType.methodType(long.class, long.class, int.class, long.class, long.class,
+                    long.class, long.class));
 
-    static {
+    /** The function the C API calls back to read Java objects: {@link Reader#read}. */
+    static final MemorySegment READER =
+            stub(READ, FunctionDescriptor.of(U64, U64, U32, U32, U64, USIZE, USIZE));
+    /** The function the C API calls back to run host functions: {@link Host#call}. */
+    static final MemorySegment HOST =
+            stub(RUN, FunctionDescriptor.of(U64, U64, U32, U64, USIZE, USIZE, USIZE));
+
+    private static MethodHandle calledBack(Class<?> type, String name, MethodType signature) {
         try {
-            MethodHandle read = MethodHandles.lookup().findStatic(Reader.class, "read",
-                    MethodType.methodType(long.class, long.class, int.class, int.class, long.class,
-                            long.class, long.class));
-            READER = Linker.nativeLinker().upcallStub(read,
-                    FunctionDescriptor.of(U64, U64, U32, U32, U64, USIZE, USIZE), Arena.global());
-            MethodHandle call = MethodHandles.lookup().findStatic(Host.class, "call",
-                    MethodType.methodType(long.class, long.class, int.class, long.class, long.class,
-                            long.class, long.class));
-            HOST = Linker.nativeLinker().upcallStub(call,
-                    FunctionDescriptor.of(U64, U64, U32, U64, USIZE, USIZE, USIZE), Arena.global());
+            return MethodHandles.lookup().findStatic(type, name, signature);
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
+    }
+
+    /**
+     * A function that C calls to run {@code target}, which must be kept elsewhere. The JVM keeps
+     * what a stub calls until the stub is freed: holding a class of this package's, it held the
+     * class loader, and with it all its classes, static fields and all, of an application that
+     * its server had long unloaded (0.41 #14). The stub calls handles of the JDK's instead, which
+     * find {@code target} by a weak reference, and is freed once this class is.
+     */
+    private static MemorySegment stub(MethodHandle target, FunctionDescriptor descriptor) {
+        try {
+            MethodHandle found = MethodHandles.publicLookup()
+                    .bind(new WeakReference<>(target), "get", MethodType.methodType(Object.class))
+                    .asType(MethodType.methodType(MethodHandle.class));
+            return Linker.nativeLinker().upcallStub(
+                    MethodHandles.foldArguments(MethodHandles.exactInvoker(target.type()), found),
+                    descriptor, Arena.ofAuto());
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    // What frees the native objects of each kind, given a handle.
+    static final Consumer<Object> EXPRESSION = freeing(EXPRESSION_FREE);
+    static final Consumer<Object> OPTIONS = freeing(OPTIONS_FREE);
+    static final Consumer<Object> BINDINGS = freeing(BINDINGS_FREE);
+    static final Consumer<Object> SCHEMA = freeing(SCHEMA_FREE);
+    static final Consumer<Object> SERVICE = freeing(SERVICE_FREE);
+    private static final Consumer<Object> BUFFER = freeing(BUFFER_FREE);
+    /** What frees a document dropped without being closed, and counts it ({@link Room}). */
+    private static final Consumer<Object> DROPPED = freeing(DOCUMENT_DROPPED);
+
+    @SuppressWarnings("unchecked")
+    private static Consumer<Object> freeing(MethodHandle free) {
+        return MethodHandleProxies.asInterfaceInstance(Consumer.class,
+                free.asType(MethodType.methodType(void.class, Object.class)));
+    }
+
+    /**
+     * What frees the native object {@code handle}, given to {@code free}, once: when it is
+     * called, or when {@code object}, which has the handle, is found unreachable. Until then the
+     * {@link Cleaner}'s thread keeps what is to run, so none of it is of this package's classes,
+     * which would keep their class loader as a stub's would ({@link #stub}): an object in a
+     * static field, which that loader keeps, would stay for ever. The task is a future's of the
+     * JDK's, the one it gives an executor to have {@code free} accept the handle.
+     */
+    static Cleaner.Cleanable cleanable(Object object, Consumer<Object> free, long handle) {
+        Runnable[] task = new Runnable[1];
+        CompletableFuture.completedFuture((Object) handle)
+                .thenAcceptAsync(free, given -> task[0] = given);
+        return CLEANER.register(object, task[0]);
+    }
+
+    /**
+     * What frees document {@code handle} of {@code object}, as {@link #cleanable} does, telling
+     * the document closed from the one dropped, which is counted: closing completes the future
+     * first, whose task then has nothing accepted.
+     */
+    static Cleaner.Cleanable document(Object object, long handle) {
+        Runnable[] task = new Runnable[1];
+        CompletableFuture<Void> freed = CompletableFuture.completedFuture((Object) handle)
+                .thenAcceptAsync(DROPPED, given -> task[0] = given);
+        Cleaner.Cleanable dropped = CLEANER.register(object, task[0]);
+        return () -> {
+            if (freed.complete(null)) documentFree(handle);
+            dropped.clean();
+        };
     }
 
     /** The result format of the evaluations: JSON text. */
@@ -143,6 +208,84 @@ final class Native {
     static final int VALUES = 1;
 
     private static final byte REPLY_VALUES = 4;
+
+    /** Loads the library, which must be these classes' own. */
+    private static SymbolLookup load() {
+        Path path = LibraryFile.path();
+        SymbolLookup library = open(path);
+        MemorySegment version = library.find("jlens_version").orElse(null);
+        try {
+            check(version == null ? 0 : (long) Linker.nativeLinker()
+                    .downcallHandle(version, FunctionDescriptor.of(U64))
+                    .invokeExact(), path);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+        return library;
+    }
+
+    /**
+     * Refuses the library at {@code path} when its version, as {@code jlens_version} gives it, 0
+     * without that export, is not these classes'. In a JAR shaded again, the classes of one
+     * version ran an older version's library with no error, and called its exports as they are no
+     * more (0.41 #14).
+     */
+    static void check(long version, Path path) {
+        String its = version == 0 ? "older than 0.41.0"
+                : (version >>> 32) + "." + (version >>> 16 & 0xffff) + "." + (version & 0xffff);
+        if (its.equals(VERSION)) return;
+        throw new UnsatisfiedLinkError("jlens: the version of these classes is " + VERSION
+                + ", and the native library's " + its + " (" + path + "): put the library of the"
+                + " same release in the JAR, or in the path that jlens.library names");
+    }
+
+    /**
+     * Opens the library at {@code path}. The JDK gives Windows the path in the machine's code
+     * page, where the name of a user, and so the temporary directory's, may have no place; {@link
+     * #wide} gives it whole (0.41 #14).
+     */
+    private static SymbolLookup open(Path path) {
+        try {
+            return SymbolLookup.libraryLookup(path, Arena.global());
+        } catch (IllegalArgumentException e) {
+            if (LibraryFile.platform().startsWith("windows") && Files.exists(path)) return wide(path);
+            throw LibraryFile.failure("the native library " + path + " cannot be loaded", e);
+        }
+    }
+
+    /** Opens the library at {@code path} as Windows's own functions do. */
+    private static SymbolLookup wide(Path path) {
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup system = SymbolLookup.libraryLookup("kernel32", Arena.global());
+        StructLayout state = Linker.Option.captureStateLayout();
+        MethodHandle load = linker.downcallHandle(system.findOrThrow("LoadLibraryW"),
+                FunctionDescriptor.of(U64, ValueLayout.ADDRESS),
+                Linker.Option.captureCallState("GetLastError"));
+        MethodHandle address = linker.downcallHandle(system.findOrThrow("GetProcAddress"),
+                FunctionDescriptor.of(U64, U64, ValueLayout.ADDRESS));
+        long module;
+        int error;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment captured = arena.allocate(state);
+            module = (long) load.invokeExact(captured, arena.allocateFrom(
+                    path.toAbsolutePath().toString(), StandardCharsets.UTF_16LE));
+            error = captured.get(U32, state.byteOffset(PathElement.groupElement("GetLastError")));
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+        if (module == 0) {
+            throw LibraryFile.failure("the native library " + path + " cannot be loaded (error "
+                    + error + " of Windows)", null);
+        }
+        return name -> {
+            try (Arena arena = Arena.ofConfined()) {
+                long found = (long) address.invokeExact(module, arena.allocateFrom(name));
+                return found == 0 ? Optional.empty() : Optional.of(MemorySegment.ofAddress(found));
+            } catch (Throwable e) {
+                throw failed(e);
+            }
+        };
+    }
 
     private static MethodHandle function(String name, ValueLayout result, ValueLayout... arguments) {
         return Linker.nativeLinker().downcallHandle(symbol(name), FunctionDescriptor.of(result, arguments));
@@ -159,14 +302,6 @@ final class Native {
     static long compile(long source) {
         try {
             return (long) COMPILE.invokeExact(source);
-        } catch (Throwable e) {
-            throw failed(e);
-        }
-    }
-
-    static void expressionFree(long expression) {
-        try {
-            int _ = (int) EXPRESSION_FREE.invokeExact(expression);
         } catch (Throwable e) {
             throw failed(e);
         }
@@ -212,14 +347,6 @@ final class Native {
         }
     }
 
-    static void optionsFree(long options) {
-        try {
-            int _ = (int) OPTIONS_FREE.invokeExact(options);
-        } catch (Throwable e) {
-            throw failed(e);
-        }
-    }
-
     /**
      * Makes a document from buffer {@code text}, which the call frees, whatever it replies,
      * read as {@code flags} say ({@link DocumentOptions#flags()}).
@@ -232,7 +359,7 @@ final class Native {
         }
     }
 
-    static void documentFree(long document) {
+    private static void documentFree(long document) {
         try {
             int _ = (int) DOCUMENT_FREE.invokeExact(document);
         } catch (Throwable e) {
@@ -273,6 +400,27 @@ final class Native {
         }
     }
 
+    /**
+     * Frees document {@code document}, which a collection found dropped. When the {@link
+     * Cleaner}'s thread is freeing it, this returns once that is done.
+     */
+    static void documentDropped(long document) {
+        try {
+            int _ = (int) DOCUMENT_DROPPED.invokeExact(document);
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
+    /** The documents freed so far because they were dropped without being closed. */
+    static long documentsDropped() {
+        try {
+            return (long) DOCUMENTS_DROPPED.invokeExact();
+        } catch (Throwable e) {
+            throw failed(e);
+        }
+    }
+
     /** The native memory the library's allocator holds now, in bytes. */
     static long nativeMemory() {
         try {
@@ -292,17 +440,9 @@ final class Native {
     }
 
     /** Makes bindings: a reply with their handle. Their host functions run through {@link #HOST}. */
-    static long bindingsNew(long functions, long variables, long context) {
+    static long bindingsNew(long functions, long variables) {
         try {
-            return (long) BINDINGS_NEW.invokeExact(functions, variables, HOST, context);
-        } catch (Throwable e) {
-            throw failed(e);
-        }
-    }
-
-    static void bindingsFree(long bindings) {
-        try {
-            int _ = (int) BINDINGS_FREE.invokeExact(bindings);
+            return (long) BINDINGS_NEW.invokeExact(functions, variables, HOST, 0L);
         } catch (Throwable e) {
             throw failed(e);
         }
@@ -453,7 +593,7 @@ final class Native {
                 free(own);
                 release(slot, kept);
             } else {
-                free(kept.handle());
+                kept.free();
                 release(slot, new Scratch(own, reader.ownBytes()));
             }
         }
@@ -466,8 +606,31 @@ final class Native {
      * uses it at a time. A reply that does not fit comes in a buffer of its own: made, asked
      * its address and its length, and freed, four locks of the table of buffers, at which
      * threads wait for one another, so the scratch buffer grows to the replies too (0.40 #49).
+     * One in the pool goes with it, when the class loader of this class does.
      */
-    private record Scratch(long handle, MemorySegment bytes) {}
+    private static final class Scratch {
+        private final long handle;
+        private final MemorySegment bytes;
+        private final Cleaner.Cleanable cleanable;
+
+        Scratch(long handle, MemorySegment bytes) {
+            this.handle = handle;
+            this.bytes = bytes;
+            this.cleanable = Native.cleanable(this, BUFFER, handle);
+        }
+
+        long handle() {
+            return handle;
+        }
+
+        MemorySegment bytes() {
+            return bytes;
+        }
+
+        void free() {
+            cleanable.clean();
+        }
+    }
 
     /** The bytes of a new scratch buffer. Larger replies come in a buffer of their own. */
     private static final int SCRATCH = 4096;
@@ -503,7 +666,7 @@ final class Native {
      * a slot, each kept making a buffer the other's release then freed, three locks of the
      * table of buffers and seven more for a reply that the new buffer was too small for (0.40
      * #50). The buffers kept, 4 KiB each or as large as an input written there or a reply, at
-     * most 16 MiB in all, live as long as the process; a slot has as many as its threads that
+     * most 16 MiB in all, live as long as this class; a slot has as many as its threads that
      * were in evaluations at once.
      */
     private static final AtomicReferenceArray<Scratch> POOL = new AtomicReferenceArray<>(SLOTS * STRIDE);
@@ -523,7 +686,7 @@ final class Native {
         long size = need > SCRATCH && need <= KEPT ? Long.highestOneBit(need - 1) << 1 : SCRATCH;
         if (scratch != null) {
             if (scratch.bytes().byteSize() >= size) return scratch;
-            free(scratch.handle());
+            scratch.free();
         }
         return scratch(size);
     }
@@ -582,7 +745,7 @@ final class Native {
         long handle = bufferOrNone(size);
         if (handle == 0) return scratch;
         Scratch larger = held(handle, size);
-        free(scratch.handle());
+        scratch.free();
         return larger;
     }
 
@@ -609,7 +772,7 @@ final class Native {
         for (int place = slot + 1; place < slot + PLACES; place++) {
             if (POOL.compareAndSet(place, null, scratch)) return;
         }
-        free(scratch.handle());
+        scratch.free();
     }
 
     /**
@@ -658,14 +821,6 @@ final class Native {
         }
     }
 
-    static void schemaFree(long schema) {
-        try {
-            int _ = (int) SCHEMA_FREE.invokeExact(schema);
-        } catch (Throwable e) {
-            throw failed(e);
-        }
-    }
-
     /**
      * Makes a language service of schema {@code schema} (0 for none) and the declarations in
      * buffer {@code declarations} (JSON text, 0 for none): a reply with the service's handle.
@@ -673,14 +828,6 @@ final class Native {
     static long serviceNew(long schema, long declarations) {
         try {
             return (long) SERVICE_NEW.invokeExact(schema, declarations);
-        } catch (Throwable e) {
-            throw failed(e);
-        }
-    }
-
-    static void serviceFree(long service) {
-        try {
-            int _ = (int) SERVICE_FREE.invokeExact(service);
         } catch (Throwable e) {
             throw failed(e);
         }
@@ -775,16 +922,23 @@ final class Native {
     /** A copy of the bytes of buffer {@code buffer}, which stays live. */
     static byte[] bytes(long buffer) {
         try {
-            long address = (long) BUFFER_ADDRESS.invokeExact(buffer);
-            long len = (long) BUFFER_LEN.invokeExact(buffer);
-            return MemorySegment.ofAddress(address).reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
+            return bytesAt((long) BUFFER_ADDRESS.invokeExact(buffer),
+                    (long) BUFFER_LEN.invokeExact(buffer));
         } catch (Throwable e) {
             throw failed(e);
         }
     }
 
-    /** A copy of the {@code length} bytes at {@code address}, which the C API gave. */
+    /**
+     * A copy of the {@code length} bytes at {@code address}, which the C API gave. More than the
+     * longest array holds, the reply of a large {@code maxResultSize}, is an {@code
+     * OutOfMemoryError}, as for what Java writes ({@link Writer#longer}), and not the
+     * exception of the JDK's segments (0.41 #14).
+     */
     static byte[] bytesAt(long address, long length) {
+        if (length > Writer.LONGEST) {
+            throw new OutOfMemoryError("jlens: no array for " + length + " bytes, past the longest");
+        }
         return MemorySegment.ofAddress(address).reinterpret(length).toArray(ValueLayout.JAVA_BYTE);
     }
 
@@ -975,132 +1129,5 @@ final class Native {
             case Error error -> throw error;
             default -> new IllegalStateException("jlens: a native call failed", e);
         };
-    }
-
-    /**
-     * The path of the native library: the system property {@code jlens.library} when it is set,
-     * or the host platform's library in the JAR, copied to the temporary directory once per user
-     * and content. Several JVMs can start at once: each writes its own file, then moves it in
-     * place. The directory must be this user's alone, or another user could put a library of
-     * their own there for this one to load.
-     */
-    private static Path library() {
-        String given = System.getProperty("jlens.library");
-        if (given != null) return Path.of(given);
-        String name = System.mapLibraryName("jlens_capi");
-        String resource = "native/" + platform() + "/" + name;
-        byte[] bytes;
-        try (InputStream in = Native.class.getResourceAsStream(resource)) {
-            if (in == null) {
-                throw new UnsatisfiedLinkError("jlens: no native library for " + platform()
-                        + " in the JAR (" + resource + ")");
-            }
-            bytes = in.readAllBytes();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-        try {
-            Path temporary = Path.of(System.getProperty("java.io.tmpdir"));
-            String user = System.getProperty("user.name", "").replaceAll("[^A-Za-z0-9._-]", "_");
-            Path directory = temporary.resolve("jlens-" + user + "-" + digest(bytes));
-            own(temporary, directory);
-            Path library = directory.resolve(name);
-            if (Files.isRegularFile(library, LinkOption.NOFOLLOW_LINKS)
-                    && Files.size(library) == bytes.length) {
-                return library;
-            }
-            Path part = Files.createTempFile(directory, name, ".part");
-            Files.write(part, bytes);
-            try {
-                Files.move(part, library, StandardCopyOption.ATOMIC_MOVE);
-            } catch (FileSystemException e) {
-                // On Windows, a file another JVM moved in first and holds open cannot be
-                // replaced; it has the same bytes.
-                Files.deleteIfExists(part);
-                if (!Files.isRegularFile(library, LinkOption.NOFOLLOW_LINKS)
-                        || Files.size(library) != bytes.length) {
-                    throw e;
-                }
-            }
-            return library;
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    /**
-     * Makes {@code directory}, only its owner allowed in, or checks that it is so: a directory
-     * of this user's, not a link, that no one else may write to. Where files have no POSIX
-     * permissions (Windows), the temporary directory is the user's own.
-     */
-    private static void own(Path temporary, Path directory) throws IOException {
-        if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
-            Files.createDirectories(directory);
-            return;
-        }
-        try {
-            Files.createDirectory(directory,
-                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-            return;
-        } catch (FileAlreadyExistsException e) {
-            // Made before, by this JVM's user or not: checked below.
-        }
-        Path probe = Files.createTempFile(temporary, "jlens-", ".owner");
-        UserPrincipal self;
-        try {
-            self = Files.getOwner(probe);
-        } finally {
-            Files.deleteIfExists(probe);
-        }
-        PosixFileAttributes attributes =
-                Files.readAttributes(directory, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        Set<PosixFilePermission> others = EnumSet.of(PosixFilePermission.GROUP_WRITE,
-                PosixFilePermission.OTHERS_WRITE);
-        others.retainAll(attributes.permissions());
-        if (!attributes.isDirectory() || !attributes.owner().equals(self) || !others.isEmpty()) {
-            throw new UnsatisfiedLinkError("jlens: " + directory + " is not a directory of this"
-                    + " user's alone; remove it, or set java.io.tmpdir or jlens.library");
-        }
-    }
-
-    /**
-     * The host platform, as the JAR's directories name it: {@code windows-x86_64},
-     * {@code linux-x86_64-musl} and so on.
-     */
-    static String platform() {
-        String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
-        String arch = System.getProperty("os.arch").toLowerCase(Locale.ROOT);
-        String system = os.startsWith("windows") ? "windows"
-                : os.startsWith("mac") ? "macos"
-                : os.startsWith("linux") ? "linux"
-                : os.replace(' ', '_');
-        String machine = switch (arch) {
-            case "amd64", "x86_64" -> "x86_64";
-            case "aarch64", "arm64" -> "aarch64";
-            default -> arch;
-        };
-        return system + "-" + machine + (system.equals("linux") && musl() ? "-musl" : "");
-    }
-
-    /**
-     * Whether this JVM runs on musl, as on Alpine Linux: musl's dynamic loader is mapped into the
-     * process. Files on disk do not tell, as a glibc system can have musl installed too.
-     */
-    private static boolean musl() {
-        try (Stream<String> maps =
-                Files.lines(Path.of("/proc/self/maps"), StandardCharsets.ISO_8859_1)) {
-            return maps.anyMatch(line -> line.contains("/ld-musl-"));
-        } catch (IOException | UncheckedIOException e) {
-            return false;
-        }
-    }
-
-    private static String digest(byte[] bytes) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
-            return HexFormat.of().formatHex(digest, 0, 8);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
     }
 }

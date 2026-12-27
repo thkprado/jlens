@@ -12,7 +12,8 @@ import java.util.OptionalInt;
  * the token and the value. Offsets count UTF-16 code units, as Java strings and jsonata-js do.
  *
  * <p>Codes are the stable part: match on {@link #code()}, never on the message. The package's
- * own failures use {@code U} codes: {@code U1001} for a size limit, {@code U1005} for a {@link
+ * own failures use {@code U} codes: {@code U1001} for a size limit, with the token {@code
+ * documents} for the documents' ({@link Document#setMemoryLimit}), {@code U1005} for a {@link
  * JsonataFunction} called after its host function returned, {@code U1006} for the step limit,
  * {@code U2001} for input that is not JSON, {@code U2005} for a read that is not in its form.
  */
@@ -50,6 +51,17 @@ public final class JlensException extends RuntimeException {
                 + name + " returned", null, null, null, name, null, 0, -1);
     }
 
+    /**
+     * The {@code U1001} error of a value nested more than 1,000 levels deep, which {@link Writer}
+     * finds before the C API does, in the C API's words.
+     */
+    static JlensException nested() {
+        return new JlensException("U1001", NESTED, null, null, null, null, null, 0, -1);
+    }
+
+    /** The message of {@link #nested}. */
+    static final String NESTED = "A value is nested more than 1000 levels deep";
+
     /** The exception of the C API's error envelope {@code envelope}. */
     static JlensException fromEnvelope(String envelope) {
         Map<String, String> members = Json.members(envelope);
@@ -65,6 +77,15 @@ public final class JlensException extends RuntimeException {
                         ? ((BigDecimal) Json.parse(members.get("failure"))).longValueExact()
                         : 0,
                 members.containsKey("hostException") ? integer(members.get("hostException")) : -1);
+    }
+
+    /**
+     * Whether this is the documents' memory limit refusing a document, or a thread's conversion
+     * of one before an evaluation ran. An error of an evaluation that ran has a position: a host
+     * function named {@code documents} gives its errors that token too.
+     */
+    boolean ofDocumentsLimit() {
+        return code.equals("U1001") && "documents".equals(token) && position == null;
     }
 
     long failure() {

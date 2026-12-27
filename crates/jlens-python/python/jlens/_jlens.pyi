@@ -200,12 +200,12 @@ def set_documents_memory_limit(limit: int | None) -> None:
     each (its JSON text, or the JSON a Python value converts to), and each thread's conversion of
     each, counted before it allocates. `None` removes the limit; there is none until one is set.
     A document that would pass it is not made, and an evaluation whose thread's conversion would
-    pass it fails: both raise a `JlensError` with code `U1001`, holding nothing, while the other
-    documents and evaluations go on. A source's bytes are given back when its document is gone,
-    and a conversion's when its thread drops it: at its next conversion of a document, or when
-    it ends. What is held stays held under a lower limit. Raises a `TypeError` when `limit` is
-    not an `int` (a `bool` is not one here), and a `ValueError` when it is negative or past 64
-    bits."""
+    pass it fails: both raise a `JlensError` with code `U1001` and token `documents`, holding
+    nothing, while the other documents and evaluations go on. A source's bytes are given back
+    when its document is gone, and a conversion's when its thread drops it: at its next
+    conversion of a document, or when it ends. What is held stays held under a lower limit.
+    Raises a `TypeError` when `limit` is not an `int` (a `bool` is not one here), and a
+    `ValueError` when it is negative or past 64 bits."""
 
 def documents_memory_held() -> int:
     """The bytes the documents hold now against their limit: their sources and their

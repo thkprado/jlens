@@ -30,8 +30,9 @@ import java.util.Objects;
  * <p>A document is the value of a variable too, for an expression that reads more than one:
  * {@link Expression#evaluate(Document, Map)} binds documents by name, none of them copied.
  *
- * <p>A document holds native memory: close it when done. One never closed is freed once it
- * becomes unreachable, by a {@link Cleaner}. Once it is closed, each thread drops its conversion
+ * <p>A document holds native memory: close it when done. One never closed is freed by a {@link
+ * Cleaner} once a collection finds it unreachable, and the JVM collects for its heap, where a
+ * document is a few bytes whatever it holds. Once it is closed, each thread drops its conversion
  * at its next call into jlens; a thread that never calls jlens again keeps it until it exits.
  * {@link #memorySize()} says how much it holds, and {@link NativeMemory} how much the library
  * holds in all.
@@ -39,7 +40,8 @@ import java.util.Objects;
  * <p>What the documents hold can be limited for the process ({@link #setMemoryLimit(long)}): their
  * texts, and each thread's conversion, counted before they allocate. A document or a conversion
  * that would pass the limit fails with {@code U1001} on the thread that makes it, holding
- * nothing, while the others go on.
+ * nothing, while the others go on, unless a collection finds documents that were dropped without
+ * being closed and makes room for it.
  */
 public final class Document implements AutoCloseable {
     private static final VarHandle I32 =
@@ -49,19 +51,13 @@ public final class Document implements AutoCloseable {
 
     private final long handle;
     private final Cleaner.Cleanable cleanable;
+    private final Room.Open open;
     private volatile boolean closed;
 
     private Document(long handle) {
         this.handle = handle;
-        this.cleanable = Native.CLEANER.register(this, new Free(handle));
-    }
-
-    /** Frees the native document; never refers to the {@code Document}. */
-    private record Free(long handle) implements Runnable {
-        @Override
-        public void run() {
-            Native.documentFree(handle);
-        }
+        this.cleanable = Native.document(this, handle);
+        this.open = Room.opened(this, handle);
     }
 
     /**
@@ -150,8 +146,8 @@ public final class Document implements AutoCloseable {
         long readBuffer = read == null ? 0 : Native.buffer(read.toJson());
         try {
             // The document takes the buffer's bytes for its text, rather than a copy.
-            return new Document(
-                    Native.handle(Native.documentTake(Native.buffer(text), readBuffer, flags)));
+            return Room.within(() -> new Document(
+                    Native.handle(Native.documentTake(Native.buffer(text), readBuffer, flags))));
         } finally {
             if (readBuffer != 0) Native.free(readBuffer);
         }
@@ -159,20 +155,28 @@ public final class Document implements AutoCloseable {
 
     /**
      * Limits the native memory the documents hold in the process, together: the text of each,
-     * counted before it is copied into native memory, and each OS thread's conversion of each,
-     * counted by the conversion before it allocates. A document that would pass the limit is
-     * not made ({@link #fromJson(String)} throws a {@link JlensException} with the code {@code
-     * U1001}); an evaluation whose thread's conversion would pass it throws the same, and the
-     * thread converts the document again at its next evaluation. Nothing of what failed stays
-     * held, and the other documents and evaluations go on. A conversion's bytes are given back
-     * when its thread drops it, after the document is closed, and the text's when the document
-     * is closed.
+     * counted when the document takes the copy of it in native memory, and each OS thread's
+     * conversion of each, counted by the conversion before it allocates. A document that would
+     * pass the limit is not made ({@link #fromJson(String)} throws a {@link JlensException} with
+     * the code {@code U1001}); an evaluation whose thread's conversion would pass it throws the
+     * same, and the thread converts the document again at its next evaluation. Nothing of what
+     * failed stays held, and the other documents and evaluations go on. A conversion's bytes are
+     * given back when its thread drops it, after the document is closed, and the text's when the
+     * document is closed.
      *
      * <p>There is no limit until one is set. It does not replace the application's own
      * admission of documents, which knows their sizes before they are read: it turns an
      * underestimate of what they convert to into an exception instead of the end of the
      * process. The bytes are those jlens asks of its allocator, as {@link #memorySize()}
      * counts them; the allocator holds somewhat more ({@link NativeMemory}).
+     *
+     * <p>Before the limit refuses, the documents dropped without being closed are looked for: the
+     * JVM is asked for a collection ({@link System#gc}), those it found are freed, and the
+     * document or the conversion is tried once more. After a collection that made no room for it,
+     * no other is asked for during 20 times what it took; while they find no document at all, as
+     * in an application that closes its own, twice as long after each, up to 10 minutes. The error
+     * has the {@linkplain JlensException#token() token} {@code documents}, which tells it from the
+     * other limits'.
      *
      * @param bytes the limit, in bytes; 0 removes it
      * @throws IllegalArgumentException when {@code bytes} is negative
@@ -250,7 +254,7 @@ public final class Document implements AutoCloseable {
     public long memorySize() {
         long document = live();
         try {
-            return Native.documentMemory(document);
+            return Room.within(() -> Native.documentMemory(document));
         } finally {
             Reference.reachabilityFence(this);
         }
@@ -260,6 +264,7 @@ public final class Document implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        Room.closed(open);
         cleanable.clean();
     }
 

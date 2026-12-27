@@ -1,26 +1,40 @@
 package io.github.thkprado.jlens;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.Serializable;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.AbstractList;
 import java.util.AbstractMap;
+import java.util.AbstractSequentialList;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Hashtable;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.Vector;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -109,8 +123,68 @@ class SourceTest {
         assertEquals(1L, evaluate("a", Map.of("a", 1, "b", new Object())));
     }
 
+    /** Throws {@code e} as it is, checked or not, as Lombok's or a script's code does. */
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException sneaky(Throwable e) throws T {
+        throw (T) e;
+    }
+
+    @Test
+    void whateverAValueThrowsStopsOnlyTheEvaluationThatReachesIt() {
+        // Roadmap 0.41 #14: an exception that is not a RuntimeException left evaluate as an
+        // IllegalStateException, or as itself, from the level of the input written first, though
+        // the expression did not reach the value.
+        for (Throwable thrown : new Throwable[] {
+            new IOException("disk"), new AssertionError("disk"), new StackOverflowError("disk"),
+            new IllegalStateException("disk"),
+        }) {
+            // A map that throws for one field.
+            Map<String, Object> view = new HashMap<>(Map.of("flag", false, "on", true)) {
+                @java.io.Serial
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Object get(Object key) {
+                    if (key.equals("bad")) throw sneaky(thrown);
+                    return super.get(key);
+                }
+            };
+            // One of the JDK's own that does, by its order.
+            Map<String, Object> sorted = new TreeMap<>((a, b) -> {
+                if (a.equals("bad") || b.equals("bad")) throw sneaky(thrown);
+                return a.compareTo(b);
+            });
+            sorted.putAll(Map.of("flag", false, "on", true));
+            for (Map<String, Object> map : List.of(view, sorted)) {
+                for (Object input : List.of(map, List.of(map), Map.of("map", map))) {
+                    String at = input instanceof Map<?, ?> m && m.containsKey("map") ? "map" : "$";
+                    String on = thrown + ", " + input.getClass().getSimpleName();
+                    assertEquals("none", evaluate(at + ".(flag ? bad : 'none')", input), on);
+                    JlensException error = assertThrows(JlensException.class,
+                            () -> evaluate(at + ".(on ? bad : 'none')", input), on);
+                    assertEquals("U1004", error.code(), on);
+                    assertTrue(error.getMessage().contains(thrown.toString()), error.getMessage());
+                }
+            }
+            // The input itself.
+            BigDecimal number = new BigDecimal(1) {
+                @java.io.Serial
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public double doubleValue() {
+                    throw sneaky(thrown);
+                }
+            };
+            JlensException error =
+                    assertThrows(JlensException.class, () -> evaluate("$ + 1", number), thrown.toString());
+            assertEquals("U1004", error.code());
+            assertTrue(error.getMessage().contains(thrown.toString()), error.getMessage());
+        }
+    }
+
     /** A list whose size cannot be told. */
-    private static final class Sizeless extends java.util.AbstractList<Object>
+    private static final class Sizeless extends AbstractList<Object>
             implements java.util.RandomAccess {
         @Override
         public Object get(int index) {
@@ -294,6 +368,260 @@ class SourceTest {
         }
     }
 
+    /** A map of the application's that counts what is asked of it, by field. */
+    private static final class Asked extends AbstractMap<String, Object> {
+        private final Map<String, Object> stored;
+        private final Map<String, Integer> asked;
+
+        Asked(Map<String, Object> stored, Map<String, Integer> asked) {
+            this.stored = stored;
+            this.asked = asked;
+        }
+
+        @Override
+        public Object get(Object key) {
+            asked.merge((String) key, 1, Integer::sum);
+            return stored.get(key);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            asked.merge("containsKey " + key, 1, Integer::sum);
+            return stored.containsKey(key);
+        }
+
+        @Override
+        public Set<Entry<String, Object>> entrySet() {
+            asked.merge("entrySet", 1, Integer::sum);
+            return stored.entrySet();
+        }
+    }
+
+    @Test
+    void aMapIsAskedOnlyForWhatTheEvaluationReaches() {
+        // Roadmap 0.41 #14: the fields an expression reads anywhere were asked of every item of
+        // a list before its predicate chose one, and of the input itself: a query a row, in a
+        // view over a database.
+        Map<String, Integer> asked = new HashMap<>();
+        List<Object> rows = new ArrayList<>();
+        for (int i = 0; i < 1_000; i++) {
+            Map<String, Object> row = new HashMap<>();
+            row.put("id", i);
+            row.put("price", i % 4);
+            row.put("customer", new Asked(Map.of("name", "customer " + i), asked));
+            rows.add(new Asked(row, asked));
+        }
+        Map<String, Object> input = new Asked(Map.of("rows", rows, "flag", false), asked);
+        Map<String, Map<String, Integer>> cases = new LinkedHashMap<>();
+        cases.put("rows[id = 5].customer.name", Map.of("rows", 1, "id", 1_000, "customer", 1, "name", 1));
+        cases.put("rows[5].customer.name", Map.of("rows", 1, "customer", 1, "name", 1));
+        cases.put("flag ? rows.price : 'none'", Map.of("flag", 1));
+        cases.put("$count(rows)", Map.of("rows", 1));
+        // What it computed for one part of the expression serves the others: the evaluation
+        // keeps the maps and lists it was given, and the reader the other values.
+        cases.put("$sum(rows[price > 2].price)", Map.of("rows", 1, "price", 1_000));
+        cases.put("rows[0].(price < 1 and price < 2 ? customer.name & customer.name & price)",
+                Map.of("rows", 1, "price", 1, "customer", 1, "name", 1));
+        // A field that is not there is told by both, once.
+        cases.put("$exists(rows[0].no) or $exists(rows[0].no)",
+                Map.of("rows", 1, "no", 1, "containsKey no", 1));
+        cases.forEach((expression, expected) -> {
+            asked.clear();
+            evaluate(expression, input);
+            assertEquals(expected, asked, expression);
+        });
+        assertEquals("customer 5", evaluate("rows[id = 5].customer.name", input));
+        assertEquals(750L, evaluate("$sum(rows[price > 2].price)", input));
+        assertEquals("customer 0customer 00", evaluate(
+                "rows[0].(price < 1 and price < 2 ? customer.name & customer.name & price)", input));
+    }
+
+    /** A list of the application's that counts the items asked of it. */
+    private static class Rows extends AbstractList<Object> {
+        final int size;
+        int items;
+        int sizes;
+
+        Rows(int size) {
+            this.size = size;
+        }
+
+        @Override
+        public Object get(int index) {
+            items++;
+            return index % 2 == 0 ? index : Map.of("id", index);
+        }
+
+        @Override
+        public int size() {
+            sizes++;
+            return size;
+        }
+    }
+
+    @Test
+    void aListIsAskedOnlyForTheItemsTheEvaluationReaches() {
+        // Roadmap 0.41 #14: a list that is not RandomAccess was read whole for one item and for
+        // its length, and an AbstractList is not one unless it says so.
+        for (int size : new int[] {8, 100_000}) {
+            Map<String, Integer> items = new LinkedHashMap<>();
+            items.put("rows[1].id", 1);
+            items.put("$count(rows)", 0);
+            items.put("rows[-1].id", 1);
+            items.put("rows[0] + rows[0] + rows[2]", 2);
+            items.put("rows[1].id + rows[1].id", 1);
+            items.put("$count(rows[id > 3])", size);
+            items.forEach((expression, expected) -> {
+                Rows rows = new Rows(size);
+                evaluate(expression, Map.of("rows", rows));
+                assertEquals(expected, rows.items, expression + " on " + size);
+                // An AbstractList's iterator asks for it at each item.
+                if (expected < size) assertEquals(1, rows.sizes, expression + " on " + size);
+            });
+            assertEquals(1L, evaluate("rows[1].id", Map.of("rows", new Rows(size))));
+            assertEquals(size - 1L, evaluate("rows[-1].id", Map.of("rows", new Rows(size))));
+            assertEquals((long) size, evaluate("$count(rows)", Map.of("rows", new Rows(size))));
+        }
+    }
+
+    @Test
+    void aListReadInItsOrderIsReadWholeForAnItem() {
+        // Each item of a linked list costs a walk from its end: past a few of them, one after
+        // the other, the time would grow with the square of its length.
+        int[] walks = new int[1];
+        AbstractSequentialList<Object> chain = new AbstractSequentialList<>() {
+            private final List<Object> stored = new LinkedList<>(List.of(3, Map.of("id", 4), 5));
+
+            @Override
+            public ListIterator<Object> listIterator(int index) {
+                walks[0]++;
+                return stored.listIterator(index);
+            }
+
+            @Override
+            public int size() {
+                return stored.size();
+            }
+        };
+        assertEquals(3L, evaluate("$count(rows)", Map.of("rows", chain)));
+        assertEquals(0, walks[0], "the length asks for no item");
+        assertEquals(12L, evaluate("rows[0] + rows[1].id + rows[2]", Map.of("rows", chain)));
+        assertEquals(1, walks[0], "one walk for the three");
+        List<Object> linked = new LinkedList<>();
+        for (int i = 0; i < 1_000; i++) linked.add(i);
+        assertEquals(1_998L, evaluate("rows[999] + rows[-1]", Map.of("rows", linked)));
+        assertEquals(1_000L, evaluate("$count(rows)", Map.of("rows", linked)));
+    }
+
+    /** A map that adds nothing to how its class reads. */
+    private static final class Named extends LinkedHashMap<String, Object> {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Object put(String key, Object value) {
+            return super.put(key, value);
+        }
+    }
+
+    /** A map of a library's that holds its values, as Gson's and Guava's are written. */
+    private static final class Library extends AbstractMap<String, Object> implements Serializable {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        private final HashMap<String, Object> entries;
+
+        Library(Map<String, Object> entries) {
+            this.entries = new HashMap<>(entries);
+        }
+
+        @Override
+        public Object get(Object key) {
+            return entries.get(key);
+        }
+
+        @Override
+        public Set<Entry<String, Object>> entrySet() {
+            return entries.entrySet();
+        }
+    }
+
+    /** A list that computes its items and is Serializable, as Guava's {@code Lists.transform}. */
+    private static final class Transformed extends AbstractList<Object> implements Serializable {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Object get(int index) {
+            return index;
+        }
+
+        @Override
+        public int size() {
+            return 3;
+        }
+    }
+
+    @Test
+    void theClassesThatHoldTheirValues() {
+        Map<String, Object> map = new HashMap<>(Map.of("a", 1, "b", 2));
+        List<Object> list = new ArrayList<>(List.of(1, 2, 3));
+        TreeMap<String, Object> sorted = new TreeMap<>(map);
+        for (Object holds : new Object[] {
+            map, new LinkedHashMap<>(map), sorted, new ConcurrentHashMap<>(map),
+            new ConcurrentSkipListMap<>(map), new Hashtable<>(map), new Properties(),
+            Map.of(), Map.of("a", 1), Map.of("a", 1, "b", 2), Map.copyOf(map),
+            Collections.emptyMap(), Collections.singletonMap("a", 1),
+            Collections.unmodifiableMap(map), Collections.synchronizedMap(map),
+            Collections.unmodifiableSortedMap(sorted), new Named(), new Library(map),
+            list, Arrays.asList(1, 2), new LinkedList<>(list), new Vector<>(list),
+            new CopyOnWriteArrayList<>(list), List.of(), List.of(1), List.of(1, 2, 3),
+            List.copyOf(list), Stream.of(1, 2, 3).toList(), Collections.emptyList(),
+            Collections.singletonList(1), Collections.nCopies(3, 1),
+            Collections.unmodifiableList(list), Collections.unmodifiableList(new LinkedList<>()),
+            Collections.synchronizedList(list), list.subList(0, 2), List.of(1, 2, 3).subList(0, 2),
+            new ArrayList<>() {
+                @java.io.Serial
+                private static final long serialVersionUID = 1L;
+            },
+        }) {
+            assertTrue(Stored.holds(holds.getClass()), holds.getClass().getName());
+        }
+        for (Object computes : new Object[] {
+            new Asked(map, new HashMap<>()), new View(map, "c", () -> 1), new Rows(3),
+            new Rows(3).subList(0, 2), new Transformed(),
+            new HashMap<>(map) {
+                @java.io.Serial
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Object get(Object key) {
+                    return super.get(key);
+                }
+            },
+            new TreeMap<String, Object>(map) {
+                @java.io.Serial
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Set<Map.Entry<String, Object>> entrySet() {
+                    return super.entrySet();
+                }
+            },
+            new ArrayList<Object>(list) {
+                @java.io.Serial
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Iterator<Object> iterator() {
+                    return super.iterator();
+                }
+            },
+        }) {
+            assertFalse(Stored.holds(computes.getClass()), computes.getClass().getName());
+        }
+    }
+
     @Test
     void aComputedFieldIsReadWhereAFunctionReadsItsContextWhole() {
         // The analysis does not know $below, so it takes each item as read whole: an item is
@@ -454,13 +782,30 @@ class SourceTest {
                 Map<String, Object> map = random.nextBoolean() ? new LinkedHashMap<>() : new HashMap<>();
                 int n = random.nextInt(4);
                 for (int i = 0; i < n; i++) map.put(KEYS[random.nextInt(KEYS.length)], value(random, depth - 1));
-                yield map;
+                yield random.nextInt(3) == 0 ? new Asked(map, new HashMap<>()) : map;
             }
             default -> {
                 int n = random.nextInt(4);
                 Object[] items = new Object[n];
                 for (int i = 0; i < n; i++) items[i] = value(random, depth - 1);
-                yield random.nextBoolean() ? Arrays.asList(items) : new ArrayList<>(Arrays.asList(items));
+                List<Object> list = Arrays.asList(items);
+                yield switch (random.nextInt(4)) {
+                    case 0 -> list;
+                    case 1 -> new LinkedList<>(list);
+                    // A list of the application's, read by index.
+                    case 2 -> new AbstractList<>() {
+                        @Override
+                        public Object get(int index) {
+                            return items[index];
+                        }
+
+                        @Override
+                        public int size() {
+                            return n;
+                        }
+                    };
+                    default -> new ArrayList<>(list);
+                };
             }
         };
     }
