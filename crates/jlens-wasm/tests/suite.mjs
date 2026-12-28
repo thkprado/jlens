@@ -786,10 +786,10 @@ export const cases = [
       equal(add.evaluate(null, { f: (g) => g(1) }), 2, `${what}: evaluates again`);
       equal(new j.Expression("1 + 1").evaluate(), 2, `${what}: another expression`);
     };
-    const code = (fn, what, expected = "D1011") => {
+    const code = (fn, what, ...others) => {
       let thrown;
       throws(fn, (e) => (thrown = e));
-      equal([thrown.name, thrown.code], ["JlensError", expected], `${what}: ${thrown.message}`);
+      ok(thrown.name === "JlensError" && ["D1011", ...others].includes(thrown.code), `${what}: ${thrown.name} ${thrown.code}: ${thrown.message}`);
     };
     // Made once: with too little stack left for it, `new Document` fails with a TypeError.
     const empty = new j.Document({});
@@ -824,8 +824,9 @@ export const cases = [
     usable("after the engine's error");
     // Rules that call each other, each compiled when it is called.
     const rule = (name) => new j.Expression(`$rule('${name}x') + 1`).evaluate(null, { rule });
-    // In a worker of Safari's the parser is the first to find the stack too short.
-    code(() => rule("a"), "rules that call rules", engineStack().kib > 100 ? "D1011" : "U1001");
+    // In a worker of Safari's the first to find the stack too short is the parser, or the evaluation: a few
+    // KiB more or less, or other frames, change which. From 1,500 KiB on it is always the evaluation.
+    code(() => rule("a"), "rules that call rules", ...(engine === "JavaScriptCore" && !pageStack() ? ["U1001"] : []));
     // An expression alone, with a host function that calls what it is given: at the default
     // depth, once V8 optimized the module, its error was that of a busy evaluation.
     const apply = (f, ...args) => f(...args);
