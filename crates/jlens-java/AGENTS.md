@@ -72,7 +72,8 @@ version.
   watch starts carriers one at a time, from platform threads of its own (`apart`), and never waits
   for a lock that an evaluation may have while it waits for a carrier (`Gate.look` only tries it).
   The system property `io.github.thkprado.jlens.carriers` tells the application's changes of the
-  parallelism from those of this class in any of a server's class loaders. The memory's bound
+  parallelism from those of this class in any of a server's class loaders, and `Carriers.set`, which
+  alone changes it, leaves one made while the watch starts carriers. The memory's bound
   (`Carriers.room`) counts documents, texts and carriers, and not what the allocator counts, which
   holds for some seconds what was freed. `CarriersProbe` has a case for each kind of wait, which
   `CarriersTest` runs with few carriers, a low maximum and a small heap.

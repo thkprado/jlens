@@ -2356,7 +2356,10 @@ more may be about to; the excess goes an eighth at a time.
 **The application's own parallelism stays its own**: the watch adds to it, and takes back what it
 added. Each class loader of a server may have the package, so that a system property
 (`io.github.thkprado.jlens.carriers`) says what the last of them left: another value is the
-application's, or an operator's, and holds from then on.
+application's, or an operator's, and holds from then on. The watch looks for one before each change it
+makes, as it starts carriers for milliseconds: at first it did so once, and what the application set
+meanwhile was lost. The JDK's interface does not compare and set at once, so that a value set in the
+instant between the two still is.
 
 **The carriers stay within the scheduler's maximum**, 256 unless the application sets another, **and
 within the memory**, as each has a conversion of every document it evaluates against. The watch reckons

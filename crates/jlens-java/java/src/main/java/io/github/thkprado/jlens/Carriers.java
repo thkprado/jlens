@@ -108,6 +108,8 @@ final class Carriers {
     private static long roomy;
     /** The carriers given to it. */
     private static int given;
+    /** The parallelism as this class last read it or set it. */
+    private static int last;
     /** How many times the application had set its parallelism, by {@link #LEFT}. */
     private static int changes;
 
@@ -288,6 +290,7 @@ final class Carriers {
         synchronized (VirtualThreadSchedulerMXBean.class) {
             int all = scheduler.getParallelism();
             int own = own(all);
+            last = all;
             if (limit < Integer.MAX_VALUE && System.nanoTime() - expiry >= 0) {
                 limit = Integer.MAX_VALUE;
             }
@@ -314,16 +317,15 @@ final class Carriers {
             boolean idle = scheduler.getMountedVirtualThreadCount() < size;
             int target = size < own ? own : idle ? Math.min(own + wanted, size) : own + wanted;
             try {
-                if (target != all) {
-                    scheduler.setParallelism(Math.min(target, Math.max(own, size)));
+                if (target != all && set(Math.min(target, Math.max(own, size)))) {
                     while (size >= own && size < target && grown(size)) {
                         size = scheduler.getPoolSize();
                     }
                 }
             } finally {
-                all = scheduler.getParallelism();
-                given = all - own;
-                System.setProperty(LEFT, all + " " + changes);
+                // Not the parallelism by now: another is the application's, as the next look finds.
+                given = last - own;
+                System.setProperty(LEFT, last + " " + changes);
             }
         }
         if (scheduler.getQueuedVirtualThreadCount() > 0
@@ -331,6 +333,20 @@ final class Carriers {
             apart(() -> Thread.startVirtualThread(() -> {}));
         }
         Gate.look(evaluating, waiting, Math.max(1, most - spare), fit);
+    }
+
+    /**
+     * Sets the parallelism, unless it is no longer the one that this class left: starting carriers
+     * takes milliseconds, and what the application sets meanwhile holds. Returns whether it did.
+     * The JDK has no call that compares and sets at once, so that the time between the two, far
+     * below a microsecond, is left.
+     */
+    private static boolean set(int parallelism) {
+        if (scheduler.getParallelism() != last) return false;
+        // Before the call, which sets it and then starts a carrier, where it may throw.
+        last = parallelism;
+        scheduler.setParallelism(parallelism);
+        return true;
     }
 
     /** The application's own carriers, of {@code all}: each of them once it set the parallelism. */
@@ -369,9 +385,9 @@ final class Carriers {
     private static boolean grown(int size) {
         return apart(() -> {
             try {
-                scheduler.setParallelism(size + 1);
+                set(size + 1);
             } catch (OutOfMemoryError e) {
-                scheduler.setParallelism(size);
+                set(size);
                 throw e;
             }
         }) && scheduler.getPoolSize() > size;

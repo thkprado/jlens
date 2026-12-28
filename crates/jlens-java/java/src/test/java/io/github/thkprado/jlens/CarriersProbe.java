@@ -45,6 +45,8 @@ final class CarriersProbe {
     public static void main(String[] args) throws Exception {
         platformThreadsNeedNoCarrier();
         computingGetsNoCarrier();
+        // While the JVM has few carriers, and those given are started one at a time.
+        waitWhileTheApplicationSetsItsOwn();
         waitForVirtualThreads();
         waitForAServer();
         waitForALock();
@@ -289,12 +291,19 @@ final class CarriersProbe {
         check(most.get() < requests / 4, most + " carriers for " + requests + " requests");
     }
 
-    /** The parallelism set while carriers are given is the application's from then on. */
+    /**
+     * The parallelism set while carriers are given is the application's from then on. It is set as
+     * soon as one was, while the others are started: the watch once went on from its own count.
+     */
     private static void waitWhileTheApplicationSetsItsOwn() throws Exception {
         int before = own;
         CountDownLatch set = new CountDownLatch(1);
         Thread application = Thread.ofPlatform().daemon().start(() -> {
-            until(() -> SCHEDULER.getParallelism() > before + 1, "carriers given");
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(PATIENCE);
+            while (SCHEDULER.getParallelism() <= before + 1) {
+                check(System.nanoTime() < end, "carriers given");
+                Thread.onSpinWait();
+            }
             own = before + 1;
             SCHEDULER.setParallelism(own);
             set.countDown();
