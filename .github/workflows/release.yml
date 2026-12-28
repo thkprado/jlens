@@ -283,7 +283,7 @@ jobs:
       - name: The builder's image
         id: buildkit
         run: |
-          image=$(sed -n 's/^FROM \(.*\) AS buildkit$/\1/p' .github/containers/Dockerfile)
+          image=$(sed -n 's/^FROM \(.*\) AS buildkit$/\1/p' containers/Dockerfile)
           test -n "$image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

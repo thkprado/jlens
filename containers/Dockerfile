@@ -1,9 +1,10 @@
 # The images that a release is built with, each at its digest: the same one in every run until a
 # commit changes it. Nothing is built here. They are in this file because Dependabot reads none
-# that a workflow names (.github/dependabot.yml).
+# that a workflow names (.github/dependabot.yml), and not under .github because GitHub refused the
+# pull request that Dependabot made for it there.
 #
 # The wheels and the JAR's Linux libraries are built and tested in the first five (wheels.yml,
-# jar.yml). A job takes one by its stage, `docker build --target <stage> .github/containers`, and
+# jar.yml). A job takes one by its stage, `docker build --target <stage> containers`, and
 # mounts the runner's Rust in it: none of them gives its own.
 
 # glibc 2.28: the wheels and the JAR's libraries for glibc, on x86-64 and on ARM64.

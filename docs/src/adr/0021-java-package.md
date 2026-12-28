@@ -1068,7 +1068,7 @@ JAR's, and `LoaderTest` checks that the loader picked the platform CI names in
 `JLENS_TEST_PLATFORM`. The JAR's directories are Rust's `{OS}-{ARCH}`, with `-musl` after them
 on musl (`linux-aarch64-musl`).
 
-- **The containers** are those of `.github/containers/Dockerfile`, each at its digest, and Rust is
+- **The containers** are those of `containers/Dockerfile`, each at its digest, and Rust is
   the newest stable, which the runner's rustup installs and the job mounts in them (0.41 #25: until
   then, the images of the day, and in manylinux's the script of rustup's site).
 - **glibc 2.28**, as the manylinux wheels: the glibc libraries are built in

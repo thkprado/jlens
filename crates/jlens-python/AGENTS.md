@@ -31,7 +31,7 @@ other paths before Python 3.11, and so does the abi3 wheel on any Python: run th
 
 `.github/workflows/wheels.yml` builds the abi3 and abi3t wheels of every release target and the
 source distribution, and tests each (CI, on pushes to `main`), with the uv, the maturin and the
-pytest of `uv.lock`, on Linux in the containers of `.github/containers/Dockerfile`, with the
+pytest of `uv.lock`, on Linux in the containers of `containers/Dockerfile`, with the
 runner's Rust mounted; the `Release` workflow publishes them to PyPI (CONTRIBUTING.md). Never take
 the newest of a tool there, nor an image by its tag alone: Dependabot moves the lock and the
 images' digests, once a release is three days old (`.github/dependabot.yml` says for which images

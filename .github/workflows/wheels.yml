@@ -8,7 +8,7 @@ name: Wheels
 # the caller, never a ref given as input (see binaries.yml).
 # What builds and tests them, maturin and pytest and uv itself, has the version and the hash that
 # crates/jlens-python/uv.lock holds, and the containers have the digests of
-# .github/containers/Dockerfile: never the newest of the day, but for Rust, the runner's.
+# containers/Dockerfile: never the newest of the day, but for Rust, the runner's.
 # Called by CI on each push to main, so that a target that stops building is found before a
 # release, and by the Release workflow, which uploads them as the artifacts python-<target> and
 # python-sdist and publishes them to PyPI.
@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # `container` is a stage of .github/containers/Dockerfile.
+          # `container` is a stage of containers/Dockerfile.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, platform: manylinux_2_28, container: glibc }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, platform: manylinux_2_28, container: glibc }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, platform: musllinux_1_2, container: musl-x86_64 }
@@ -88,7 +88,7 @@ jobs:
         run: |
           uv sync --locked --only-group dev
           if [ -n "$CONTAINER" ]; then
-            docker build --tag build --target "$CONTAINER" "$GITHUB_WORKSPACE/.github/containers"
+            docker build --tag build --target "$CONTAINER" "$GITHUB_WORKSPACE/containers"
             docker run --rm -e CARGO_TERM_COLOR -e PLATFORM -e TARGET \
               -v "$(rustc +stable --print sysroot):/rust:ro" -v "$GITHUB_WORKSPACE:/w" \
               -w /w/crates/jlens-python build sh -c "$BUILD"
@@ -114,7 +114,7 @@ jobs:
             # tests read crates/jlens-core/tests/steps.json.
             UV_PROJECT_ENVIRONMENT=uv-musl \
               uv sync --locked --only-group uv --python-platform ${{ matrix.target }}
-            docker build --tag test --target alpine "$GITHUB_WORKSPACE/.github/containers"
+            docker build --tag test --target alpine "$GITHUB_WORKSPACE/containers"
             docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w/crates/jlens-python test sh -c \
               "PATH=\$PWD/uv-musl/bin:\$PATH && $TEST"
           else

@@ -71,12 +71,13 @@ updates:
       python:
         patterns: ["*"]
 
-  # The images that a release is built with. The wait holds for Docker Hub's alone: Dependabot
-  # finds no date on quay.io and ghcr.io, and proposes their newest at once. Merge such an update
-  # when the image is three days old: manylinux's tag is its date, and rust-musl-cross's page on
-  # GitHub tells its own. CI builds with them after the merge, on main, not in the pull request.
+  # The images that a release is built with, in a directory outside .github, where GitHub refused
+  # Dependabot's pull request with a 400. The wait holds for Docker Hub's alone: Dependabot finds
+  # no date on quay.io and ghcr.io, and proposes their newest at once. Merge such an update when
+  # the image is three days old: manylinux's tag is its date, and rust-musl-cross's page on GitHub
+  # tells its own. CI builds with them after the merge, on main, not in the pull request.
   - package-ecosystem: docker
-    directory: /.github/containers
+    directory: /containers
     schedule:
       interval: weekly
     cooldown:

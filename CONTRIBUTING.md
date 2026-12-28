@@ -157,7 +157,7 @@ channel lacks the version and fix it apart.
    waits the three days by itself (`exclude-newer` in its `pyproject.toml`); the versions in both
    `pom.xml` files, the Maven Wrapper's and the actions' (each pinned by commit SHA with its
    version in a comment; `dtolnay/rust-toolchain`, which has no tags, at the newest commit of its
-   `master`); the images of `.github/containers/Dockerfile`, each at its digest, which a release
+   `master`); the images of `containers/Dockerfile`, each at its digest, which a release
    is built with (Dependabot waits for Docker Hub's alone, so look at the date of the others:
    manylinux's is its tag); and those that no tool proposes: `binaryen` in `xtask/src/wasm.rs`,
    and TypeScript and actionlint in `.github/workflows/ci.yml`. Keep an older version only for a
