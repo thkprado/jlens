@@ -113,8 +113,9 @@ impl Browser {
                     Ok(News::Ended { passed: true, log }) => return Ok(log),
                     Ok(News::Ended { passed: false, log }) => {
                         running.print_log();
-                        let last =
-                            last.map_or(String::new(), |last| format!(", the last in: {last}"));
+                        let last = last.map_or(String::new(), |last| {
+                            format!(", the last case begun: {last}")
+                        });
                         bail!("{url} failed in {self}{last}:\n{log}");
                     }
                     Err(RecvTimeoutError::Timeout) => {

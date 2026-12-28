@@ -10,7 +10,19 @@
   const asked = new URLSearchParams(location.search);
   const global = asked.has("global");
   const page = typeof document !== "undefined";
-  const post = (path, body) => fetch(path, { method: "POST", body });
+  // Asks again when no answer came: Windows refuses a socket now and then, one in thousands (`Failed to
+  // fetch`, of ERR_NO_BUFFER_SPACE), which is no failure of the package.
+  const ask = async (url, options) => {
+    for (let left = 4; ; left--) {
+      try {
+        return await fetch(url, options);
+      } catch (e) {
+        if (left === 0) throw e;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+  };
+  const post = (path, body) => ask(path, { method: "POST", body });
 
   if (page && asked.has("worker")) {
     const worker = new Worker(`browser.js${location.search}`, { type: global ? "classic" : "module" });
@@ -42,7 +54,7 @@
   async function run() {
     // Reads a file of the repository, relative to this directory.
     const load = async (path) => {
-      const response = await fetch(new URL(path, location.href));
+      const response = await ask(new URL(path, location.href));
       if (!response.ok) throw new Error(`${path}: ${response.status}`);
       return response.text();
     };
