@@ -122,6 +122,10 @@ impl Read {
     }
 
     fn unite(&mut self, other: &Read) {
+        if crate::stack::exhausted() {
+            // On WebAssembly, whose stack does not grow: more than either needs.
+            *self = Read::Whole;
+        }
         crate::stack::grow(|| match (&mut *self, other) {
             (Read::Whole, _) => {}
             (_, Read::Whole) => *self = Read::Whole,
@@ -160,6 +164,7 @@ impl Read {
 
 impl Serialize for Read {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::stack::serialized()?;
         match self {
             Read::Whole => serializer.serialize_bool(true),
             Read::Fields(fields) => fields.serialize(serializer),
@@ -1249,10 +1254,28 @@ impl<'n> Analysis<'n> {
         };
         self.site = node.span;
         self.visits += 1;
-        let value = crate::stack::grow(|| self.node(node, context, scope));
+        let value = match crate::stack::exhausted() {
+            true => {
+                self.give_up();
+                Places::new()
+            }
+            false => crate::stack::grow(|| {
+                let level = crate::stack::Level::new();
+                level.hold();
+                self.node(node, context, scope)
+            }),
+        };
         self.conditional = around;
         self.site = node.span;
         value
+    }
+
+    /// Gives up where the stack is short, on WebAssembly, whose stack cannot grow: what the analysis
+    /// does not see may read any binding (0.41 #13).
+    #[cold]
+    fn give_up(&mut self) {
+        self.everything = true;
+        self.every_binding = true;
     }
 
     /// Analyses a node whose value is used.
@@ -1306,6 +1329,10 @@ impl<'n> Analysis<'n> {
         let key = std::ptr::from_ref(node) as usize;
         if let Some(&binds) = self.binds.get(&key) {
             return binds;
+        }
+        if crate::stack::exhausted() {
+            self.give_up();
+            return true;
         }
         let binds = crate::stack::grow(|| {
             let mut binds = matches!(node.kind, NodeKind::Bind { .. });

@@ -226,18 +226,41 @@ pub(super) fn sqrt<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_
     Ok(Value::Number(v.sqrt()))
 }
 
+/// JavaScript's `Math.pow`, which unlike IEEE `pow` gives NaN for 1^NaN and (±1)^±Infinity.
+pub(crate) fn pow(base: f64, exponent: f64) -> f64 {
+    if base.abs() == 1.0 && !exponent.is_finite() {
+        return f64::NAN;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        POW.get()(base, exponent)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        base.powf(exponent)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static POW: std::cell::Cell<fn(f64, f64) -> f64> = const { std::cell::Cell::new(f64::powf) };
+}
+
+/// Has `$power`, and `$parseInteger` of letters, compute with `pow` from now on: the host's, in
+/// JavaScript `Math.pow`. Rust's own for WebAssembly gives another last digit than JavaScript
+/// engines for one power in ten, where that of the other platforms gives the same (0.41 #13).
+#[cfg(target_arch = "wasm32")]
+pub fn use_pow(pow: fn(f64, f64) -> f64) {
+    POW.set(pow);
+}
+
 pub(super) fn power<'a>(_: &mut Evaluator<'_, 'a>, a: Vec<Value<'a>>, _: &Call<'_, 'a>) -> R<'a> {
     let Some(base) = num(&a, 0) else {
         return Ok(Value::Undefined);
     };
     let given = num(&a, 1);
     let exp = given.unwrap_or(f64::NAN);
-    // JavaScript's `Math.pow`, which unlike IEEE `pow` gives NaN for 1^NaN and (±1)^±Infinity.
-    let result = if base.abs() == 1.0 && !exp.is_finite() {
-        f64::NAN
-    } else {
-        base.powf(exp)
-    };
+    let result = pow(base, exp);
     if !result.is_finite() {
         let error = Error::new("D3061").with("value", base).with("index", 1);
         return Err(match given {

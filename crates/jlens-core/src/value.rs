@@ -1158,6 +1158,9 @@ pub(crate) struct Visits<'p> {
     /// The visits left before the next poll.
     left: u32,
     poll: Option<&'p dyn Poll>,
+    /// The levels the walk may enter before it looks at the engine's stack ([`Visits::enter`]).
+    #[cfg(target_arch = "wasm32")]
+    levels: usize,
 }
 
 impl<'p> Visits<'p> {
@@ -1166,10 +1169,7 @@ impl<'p> Visits<'p> {
 
     /// The visits of a walk that polls `poll`.
     pub(crate) fn new(poll: &'p dyn Poll) -> Visits<'p> {
-        Visits {
-            left: Visits::PER_STEP,
-            poll: Some(poll),
-        }
+        Visits::going_on(poll, Visits::PER_STEP)
     }
 
     /// The visits of a walk that goes on from a count kept between walks, `left` visits before the
@@ -1178,6 +1178,8 @@ impl<'p> Visits<'p> {
         Visits {
             left,
             poll: Some(poll),
+            #[cfg(target_arch = "wasm32")]
+            levels: crate::stack::FIRST_LEVELS,
         }
     }
 
@@ -1198,6 +1200,8 @@ impl<'p> Visits<'p> {
         Visits {
             left: u32::MAX,
             poll: None,
+            #[cfg(target_arch = "wasm32")]
+            levels: crate::stack::FIRST_LEVELS,
         }
     }
 
@@ -1209,6 +1213,37 @@ impl<'p> Visits<'p> {
     /// Whether the walk may read the levels of a [`Source`] the evaluation has not read.
     fn may_read_input(&self) -> bool {
         self.poll.is_none_or(|poll| poll.reads_input())
+    }
+
+    /// Fails where the walk may not enter an array or object nested in `depth` others: with `U1001`
+    /// past [`MAX_NESTING`] levels and, on WebAssembly, where [`nest`] has no stack to grow, with
+    /// `D1011` when little of the engine's is left. A walk takes some 200 bytes of V8's for each
+    /// level, and as few as 16 of the stack in linear memory, which tells nothing of it then: so it
+    /// looks at V8's as it first enters the levels that [`crate::stack::next_look`] gives. One of 1,000
+    /// levels overflowed what an evaluation near its end had left, through the module (0.41 #13).
+    #[inline]
+    pub(crate) fn enter(&mut self, depth: usize) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        let levels = self.levels;
+        #[cfg(not(target_arch = "wasm32"))]
+        let levels = MAX_NESTING;
+        match depth < levels {
+            true => Ok(()),
+            false => self.enter_far(depth),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_far(&mut self, depth: usize) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        if depth < MAX_NESTING {
+            let next = crate::stack::next_look(depth).ok_or_else(|| Error::new("D1011"))?;
+            self.levels = next.min(MAX_NESTING);
+            return Ok(());
+        }
+        let _ = depth;
+        Err(too_deep())
     }
 
     /// Counts a visit, polling once every [`Visits::PER_STEP`].
@@ -1706,11 +1741,12 @@ impl<'a> Value<'a> {
             nest(depth + 1, || x.deep_eq_at(y, depth + 1, equal))
         };
         match (self, other) {
-            (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_))
-                if depth >= MAX_NESTING =>
-            {
-                Err(too_deep())
+            (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_)) => {
+                equal.visits.enter(depth)?;
             }
+            _ => {}
+        }
+        match (self, other) {
             (Value::Array(a), Value::Array(b)) => {
                 if Rc::ptr_eq(a, b) {
                     return Ok(true);
@@ -1773,9 +1809,15 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// Converts input JSON into a value.
+    /// Converts input JSON into a value. On WebAssembly, whose stack cannot grow, what is nested past
+    /// where it is short converts to `null` ([`crate::stack::whole`] tells it, 0.41 #13).
     pub fn from_json(json: &JsonValue) -> Value<'a> {
         Value::from_json_with::<false>(json, &mut Keys::default(), 0)
+    }
+
+    /// [`Value::from_json`] of what the host gives an evaluation; `D1011` where the stack is short.
+    pub(crate) fn given(json: &JsonValue) -> Result<Value<'a>> {
+        crate::stack::whole(|| Value::from_json(json)).ok_or_else(|| Error::new("D1011"))
     }
 
     /// [`Value::from_json`] counted by the conversion of `keys`: once it is refused, what is
@@ -1793,6 +1835,9 @@ impl<'a> Value<'a> {
         depth: usize,
     ) -> Value<'a> {
         let count = |keys: &mut Keys, bytes: usize| !COUNTED || keys.count(bytes);
+        if crate::stack::short_at(depth) {
+            return Value::Null;
+        }
         match json {
             JsonValue::Null => Value::Null,
             JsonValue::Bool(b) => Value::Bool(*b),
@@ -1863,6 +1908,9 @@ impl<'a> Value<'a> {
         let Needed::Fields(fields) = read else {
             return Value::from_json_with::<false>(json, keys, depth);
         };
+        if crate::stack::short_at(depth) {
+            return Value::Null;
+        }
         match json {
             JsonValue::Object(map) => {
                 let mut out = Map::with_capacity(fields.len().min(map.len()));
@@ -1974,13 +2022,18 @@ impl<'a> Value<'a> {
 
     /// Converts a result into JSON, following `JSON.stringify`: undefined and functions are
     /// dropped from objects and become `null` in arrays; a top-level one yields `None`. It has
-    /// no nesting limit: it converts documents, whose depth their JSON bounds.
+    /// no nesting limit: it converts documents, whose depth their JSON bounds. On WebAssembly, whose
+    /// stack cannot grow, what is nested past where it is short is left out, which
+    /// `stack::Entry::ran_short` tells the host's call.
     pub fn to_json(&self) -> Option<JsonValue> {
         self.to_json_at(0)
     }
 
     /// [`Value::to_json`] for a value nested in `depth` arrays and objects.
     fn to_json_at(&self, depth: usize) -> Option<JsonValue> {
+        if crate::stack::short_at(depth) {
+            return None;
+        }
         if let Some(json) = self.unread() {
             return Some(copy_json(json, depth));
         }
@@ -2067,8 +2120,8 @@ impl<'a> Value<'a> {
                 return Err(TooLarge::Limit(Error::new("U1004")));
             }
         }
-        if matches!(self, Value::Array(_) | Value::Object(_)) && depth >= MAX_NESTING {
-            return Err(TooLarge::Nesting);
+        if matches!(self, Value::Array(_) | Value::Object(_)) {
+            visits.enter(depth).map_err(TooLarge::Limit)?;
         }
         Ok(Some(match self {
             Value::Undefined | Value::Function(_) => return Ok(None),
@@ -2360,6 +2413,7 @@ impl<'a> Sink<'_, 'a> {
 
     /// Writes a string.
     pub fn string(&mut self, value: &str) {
+        crate::memory::grow_ahead();
         self.push(Value::string(value));
     }
 
@@ -2429,6 +2483,7 @@ impl<'a> Sink<'_, 'a> {
     }
 
     fn pending(&self, sources: Rc<dyn Sources<'a> + 'a>) -> Pending<'a> {
+        crate::memory::grow_ahead();
         Pending {
             origin: Origin::Source(sources),
             shared: self.shared.clone(),
@@ -2456,6 +2511,9 @@ impl<'a> Sink<'_, 'a> {
 /// [`Value::to_json`] writes them: what converting it to a value and back gives, without
 /// building the value.
 fn copy_json(json: &JsonValue, depth: usize) -> JsonValue {
+    if crate::stack::short_at(depth) {
+        return JsonValue::Null;
+    }
     match json {
         JsonValue::Number(n) => json_number(n.as_f64().unwrap_or(f64::NAN)),
         JsonValue::Array(items) => JsonValue::Array(
@@ -2484,8 +2542,8 @@ fn write_json_within<B: Builder>(
     visits: &mut Visits<'_>,
     depth: usize,
 ) -> std::result::Result<B::Value, TooLarge> {
-    if matches!(json, JsonValue::Array(_) | JsonValue::Object(_)) && depth >= MAX_NESTING {
-        return Err(TooLarge::Nesting);
+    if matches!(json, JsonValue::Array(_) | JsonValue::Object(_)) {
+        visits.enter(depth).map_err(TooLarge::Limit)?;
     }
     Ok(match json {
         JsonValue::Null => {
@@ -2731,7 +2789,8 @@ pub(crate) const MAX_NESTING: usize = 1_000;
 
 /// Runs the step of a recursive walk over values that enters level `depth`, growing the stack
 /// natively every 16 levels: the red zone of [`crate::stack::grow`] covers the frames between,
-/// and checking at each value would slow the walks down.
+/// and checking at each value would slow the walks down. On WebAssembly, whose stack cannot grow,
+/// it only runs the step: a walk that may fail stops by [`Visits::enter`].
 #[inline]
 pub(crate) fn nest<R>(depth: usize, step: impl FnOnce() -> R) -> R {
     if depth.is_multiple_of(16) {
@@ -2753,7 +2812,8 @@ pub(crate) const ARRAY_HELD: usize = held_by_rc(size_of::<Array<'static>>());
 pub(crate) const OBJECT_HELD: usize = held_by_rc(size_of::<Object<'static>>());
 
 impl Value<'_> {
-    /// The bytes the value holds on the heap, as [`crate::Document::memory_size`] counts them.
+    /// The bytes the value holds on the heap, as [`crate::Document::memory_size`] counts them: without
+    /// what is nested past where the stack is short, on WebAssembly, as [`Value::to_json`].
     pub(crate) fn memory_size(&self) -> usize {
         let mut held = 0.0;
         self.hold(1.0, 0, &mut held);
@@ -2769,6 +2829,9 @@ impl Value<'_> {
         }
         fn of<T: ?Sized>(share: f64, rc: &Rc<T>) -> f64 {
             share / Rc::strong_count(rc) as f64
+        }
+        if crate::stack::short_at(depth) {
+            return;
         }
         let items = |items: &[Value<'_>], share: f64, held: &mut f64| {
             for item in items {
@@ -2879,12 +2942,14 @@ impl DeepHasher {
     fn value(&mut self, value: &Value<'_>, depth: usize, visits: &mut Visits<'_>) -> Hashed {
         match value {
             Value::Array(a) => {
+                self.enter(depth, visits)?;
                 let address = Rc::as_ptr(a).cast::<()>().addr();
                 self.nested(address, depth, |this| {
                     this.array(a.try_items()?, depth, visits)
                 })
             }
             Value::Object(o) => {
+                self.enter(depth, visits)?;
                 let address = Rc::as_ptr(o).cast::<()>().addr();
                 self.nested(address, depth, |this| {
                     this.object(&*o.try_borrow()?, depth, visits)
@@ -2902,6 +2967,15 @@ impl DeepHasher {
         }
     }
 
+    /// `None` for an array or object at `depth` that has no hash, being too deep, or that the walk may
+    /// not enter ([`Visits::enter`]), keeping the error.
+    fn enter(&mut self, depth: usize, visits: &mut Visits<'_>) -> Option<()> {
+        if depth >= MAX_NESTING {
+            return None;
+        }
+        visits.enter(depth).map_err(|e| self.stopped = Some(e)).ok()
+    }
+
     /// The hash that `walk` gives the array or object at `address`, remembered past the budget.
     fn nested(
         &mut self,
@@ -2909,9 +2983,6 @@ impl DeepHasher {
         depth: usize,
         walk: impl FnOnce(&mut DeepHasher) -> Hashed,
     ) -> Hashed {
-        if depth >= MAX_NESTING {
-            return None;
-        }
         if self.budget == 0
             && let Some(&(hash, levels)) = self.known.get(&address)
         {
@@ -3008,7 +3079,6 @@ pub(crate) fn write_scalar(hasher: &mut impl Hasher, value: &Value<'_>, string: 
 #[derive(Debug)]
 pub(crate) enum TooLarge {
     Size,
-    Nesting,
     Limit(Error),
 }
 
@@ -3017,7 +3087,6 @@ impl TooLarge {
     pub(crate) fn error(self, size: impl FnOnce() -> String) -> Error {
         match self {
             TooLarge::Size => Error::new("U1001").with("message", size()),
-            TooLarge::Nesting => too_deep(),
             TooLarge::Limit(e) => e,
         }
     }
@@ -3132,28 +3201,37 @@ fn utf16_order(c: char) -> u32 {
     }
 }
 
-/// Writes `s` as a JSON string literal with `JSON.stringify` escaping.
+/// Writes `s` as a JSON string literal with `JSON.stringify` escaping. What needs no escape is copied
+/// a run at a time, never a character at a time.
 pub(crate) fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+    let mut copied = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        if copied < i {
+            out.push_str(&s[copied..i]);
+        }
+        copied = i + 1;
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x8 => out.push_str("\\b"),
+            0xc => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
                 // Not through `write!`, which made a text of U+0000s ten times slower.
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 out.push_str("\\u00");
-                out.push(HEX[c as usize >> 4] as char);
-                out.push(HEX[c as usize & 0xf] as char);
+                out.push(HEX[usize::from(b >> 4)] as char);
+                out.push(HEX[usize::from(b & 0xf)] as char);
             }
-            c => out.push(c),
         }
     }
+    out.push_str(&s[copied..]);
     out.push('"');
 }
 
@@ -3221,6 +3299,9 @@ fn write_json<'a>(
         write_json_string(out, s);
         Ok(())
     };
+    if matches!(value, Value::Array(_) | Value::Object(_)) {
+        visits.enter(depth)?;
+    }
     match value {
         Value::Undefined | Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -3233,7 +3314,6 @@ fn write_json<'a>(
         }
         Value::String(s) => string(out, s, visits)?,
         Value::Function(_) => out.push_str("\"\""),
-        Value::Array(_) | Value::Object(_) if depth >= MAX_NESTING => return Err(too_deep()),
         Value::Array(a) if a.items().is_empty() => out.push_str("[]"),
         Value::Array(a) => {
             out.push('[');
@@ -3350,6 +3430,9 @@ impl Copier<'_, '_> {
         if let Some(json) = value.unread() {
             return self.json(json, depth);
         }
+        if matches!(value, Value::Array(_) | Value::Object(_)) {
+            self.visits.enter(depth)?;
+        }
         let copy = match value {
             Value::Undefined | Value::Null => {
                 self.add(4);
@@ -3369,7 +3452,6 @@ impl Copier<'_, '_> {
                 self.add(2);
                 Value::string("")
             }
-            Value::Array(_) | Value::Object(_) if depth >= MAX_NESTING => return Err(too_deep()),
             Value::Array(a) => {
                 let items = a.items();
                 if items.is_empty() {
@@ -3429,6 +3511,9 @@ impl Copier<'_, '_> {
 
     /// Copies input JSON not read yet, as [`Copier::value`] copies the values read from it.
     fn json<'a>(&mut self, json: &JsonValue, depth: usize) -> Result<Value<'a>> {
+        if matches!(json, JsonValue::Array(_) | JsonValue::Object(_)) {
+            self.visits.enter(depth)?;
+        }
         let copy = match json {
             JsonValue::Null => {
                 self.add(4);
@@ -3443,9 +3528,6 @@ impl Copier<'_, '_> {
                 self.visits.read(s.len())?;
                 self.add(json_string_len(s));
                 Value::string(s.as_str())
-            }
-            JsonValue::Array(_) | JsonValue::Object(_) if depth >= MAX_NESTING => {
-                return Err(too_deep());
             }
             JsonValue::Array(items) => {
                 if items.is_empty() {

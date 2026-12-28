@@ -83,7 +83,7 @@ impl Drop for Node {
                 std::mem::replace(&mut self.kind, NodeKind::Placeholder),
                 self.attrs.take(),
             );
-            crate::stack::grow(|| drop(held));
+            crate::stack::drop_held(held);
         }
     }
 }
@@ -191,7 +191,8 @@ struct NodeJson<'n> {
 }
 
 // The serialization of a node follows the nodes it holds by recursion, as its clone does: each
-// node serializes on a stack `grow` makes room on.
+// node serializes on a stack `grow` makes room on. On WebAssembly, whose stack cannot grow, it fails
+// when little is left (0.41 #13).
 impl Serialize for Node {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Node {
@@ -204,6 +205,7 @@ impl Serialize for Node {
             annotation,
             untraced: _,
         } = self;
+        crate::stack::serialized()?;
         crate::stack::grow(|| {
             NodeJson {
                 id: *id,
@@ -712,11 +714,15 @@ pub struct SortTerm {
 }
 
 /// Walks a child on a stack [`grow`](crate::stack::grow) makes room on, unless the walk of one
-/// before it failed: what calls a function for each child calls it for all of them.
+/// before it failed: what calls a function for each child calls it for all of them. On
+/// WebAssembly, whose stack does not grow, it fails with `D1011` where little is left.
 #[inline]
 pub(crate) fn walk_on(walked: &mut Result<()>, walk: impl FnOnce() -> Result<()>) {
     if walked.is_ok() {
-        *walked = crate::stack::grow(walk);
+        *walked = match crate::stack::exhausted() {
+            true => Err(crate::Error::new("D1011")),
+            false => crate::stack::grow(walk),
+        };
     }
 }
 
@@ -856,11 +862,17 @@ impl Node {
         }
     }
 
-    /// Visits this node and all its descendants in pre-order (children in source order).
+    /// Visits this node and all its descendants in pre-order (children in source order), without
+    /// recursion: the parser caps nesting at 1,000 levels, more than a small thread's stack may
+    /// hold, or what an evaluation has left of a WebAssembly engine's (0.41 #13).
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
-        f(self);
-        // The parser caps nesting at 1,000 levels, more than a small thread's stack may hold.
-        self.for_each_child(|c| crate::stack::grow(|| c.walk(f)));
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            f(node);
+            let children = pending.len();
+            node.for_each_child(|child| pending.push(child));
+            pending[children..].reverse();
+        }
     }
 
     /// Visits this node and all its descendants in pre-order, up to where `f` fails.

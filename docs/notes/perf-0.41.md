@@ -564,3 +564,200 @@ take 0.8% more instructions. A scalar now drops at once, not by the loop that dr
 ### Size
 
 797 KiB gzipped, of the 800 of the budget; 796 before.
+
+## #13: the WebAssembly package
+
+Before is `1bd40e35`, the commit under the item's, and 0.40.0 the package on npm. On the M1 with Node.js 24.23,
+unless it says otherwise.
+
+### What the module holds
+
+Its code by crate before, in KB, not compressed: `jlens-core` 724, `jlens-schema` 362, `jlens-regress` 361,
+`hashbrown` 91, `serde_json` 89, `jlens-wasm` 88; and 409 of data. The matcher of the regular expressions, some 60 KB,
+was there four times, as each type of interrupt gets one of its own: a search that counts its steps gave it a closure,
+where the others give a pointer. With the closure behind a pointer it is there twice, and the module 11 KiB smaller
+gzipped, of which what this item added took 6 back: 792 of the 800 of the budget, where it was 797.
+
+What else would make it smaller, tried and not taken, in KiB gzipped: `wasm-opt -Oz` 783, `-O3 -Os` 781, and
+`-Os --converge` 779, which takes 61 s instead of 20. Left for when it is needed, with `opt-level = "z"` for
+`jlens-schema`, and what is there many times over: 45 KB of sorts, 25 of the code that drops values, 13 of the one
+that grows hash tables. The tables of Unicode take 38.5 KiB gzipped.
+
+### A memory that grows ahead
+
+The allocator asked the engine for 64 KiB at a time. Past 64 MiB, V8 runs a full collection of the page's garbage at each
+growth, whatever it asks for. The memory now grows by a quarter of its size, 1 MiB at least and 128 at most, from safe
+code: what makes values looks, every few of them, whether the memory has grown, and then asks the allocator for a block of
+that size and gives it back, which leaves the allocator with the pages. Milliseconds, and the module's memory at the end:
+
+| | Before | After |
+|---|---:|---:|
+| The first `evaluateJson` of 30 MB | 29,428, 247 MiB | 761, 268 MiB |
+| The first of 10 MB | 1,050 | 251 |
+| `Document.fromJson` of 18 MB | 1,047 | 278 |
+| `inferSchema` of the same | 811 | 406 |
+| `$eval` of a text of 18 MB | 11,169 | 1,945 |
+| 24 MB of small documents | 63, in 122 growths | 39, in 10 |
+| An evaluation that builds 16 MB | 125, in 258 | 97, in 3 |
+
+By an eighth of its size, the first took 907 ms and 271 MiB.
+
+### The engine's stack
+
+What a recursion takes of it for each byte of the module's own stack, in the compilers of the engine: the most of
+119 forms of the language, each eight times around the recursive call, and that of a function of the host that calls
+back, whose own frames come between. A look asks for two bytes, and 48 KiB, and Safari's engine for six times as much;
+past eight calls back, one in four looks:
+
+| | x86-64 | Through the host | ARM64 | Through the host |
+|---|---:|---:|---:|---:|
+| Before, Node.js 24 | 3.9 | | | |
+| Node.js 20 (V8 11.3), which has it ask for half as much again | 2.57 | 2.48 | 2.97 | 2.75 |
+| Node.js 22 (V8 12.4) | 1.81 | 2.41 | 1.95 | 2.53 |
+| Node.js 24 (V8 13.6) | 1.95 | 2.35 | 2.31 | 2.70 |
+| Node.js 26 (V8 14.6) | 1.97 | 2.33 | 2.06 | 2.46 |
+| Edge 159 | 1.79 | 2.89 | | |
+| Firefox 162 | 2.75 | 6.10 | | |
+| Safari of macOS 27.3.1, the first evaluations | | | 9.72 | 7.71 |
+| the same, after 40 evaluations | | | 4.39 | 2.80 |
+| Its engine's own shell, in the interpreter alone | | | 5.20 | 4.74 |
+| the same, in its baseline compiler alone | | | 11.73 | 9.86 |
+| the same, all optimized | | | 3.20 | 2.31 |
+
+The most are `$reduce`, `$sort` and `$filter`, whose function calls, and the least 0.6, of `$f($n - 1) + 1`. Thirty shapes
+chosen by hand had shown 2.1 at most on ARM64. In Safari a function runs in the baseline compiler for a moment, each at
+another, so that what a page shows is less than what it takes there: the shell, `jsc`, runs everything in the compiler it
+is told to. The first version asked for five times as much, and an evaluation in a worker ran out of the stack all the same.
+
+A walk over a value takes up to 210 bytes of V8's stack a level on x86-64 and 240 on ARM64, 360 of Firefox's, and 2,120 of
+that baseline compiler's, for 16 to 160 of the module's, which tell nothing of it. It looks every 64 levels, 10 in Safari.
+
+Random recursions, of up to five of the 119 forms one within another, in one function or in two that call each other, with
+a function of the host that calls back or none, audited or not, at the default `maxDepth` or a higher one, from a random
+point of the stack with at least seven tenths of it left: 417,484 runs in 24 combinations of an engine, its compilers, a
+page or a worker, and a processor. Others go as deep as the stack lets them, and call there what takes most of it at once
+(a regular expression, a compile, a value nested 400 levels, the package again from the host): 57,887 runs in 19
+combinations. In `jsc`, with a worker's stack and in each of its compilers, 42,620 and 42,149. Every one ended with a value or
+with an error of jlens. The first version had passed all but six of these, which showed Safari's baseline compiler.
+
+The stack there is: 984 KiB in Node.js and in a page of Chrome or Edge, and 500 in a Web Worker of theirs; 1.9 MB
+in a page of Firefox and 1 MB in its workers; 4,982 KiB in a page of Safari and 391 to 416 in its workers. A thread of
+Node.js has 4 MB less 192 KiB, or what `resourceLimits.stackSizeMb` says.
+
+The calls of `$f := function($n) { $n <= 0 ? 0 : … }` that fit with `maxDepth` raised, once the module has run for a
+while, not audited and audited. In the worker, 0.40.0's ended with V8's `RangeError`, and every other with `D1011`:
+
+| | Node.js 24, x86-64: 0.40.0 | Now | ARM64: 0.40.0 | Now | A worker of Edge 159: 0.40.0 | Now |
+|---|---:|---:|---:|---:|---:|---:|
+| `{'a': 1} ~> \|$\|{'b': $f($n - 1)}\|` | 235, 227 | 246, 221 | 201, 194 | 202, 185 | 117, 97 | 117, 106 |
+| `[$n, $n]^($f($n - 1))` | 333, 298 | 340, 305 | 285, 275 | 290, 261 | 145, 139 | 162, 146 |
+| `{'a': $f($n - 1)}` | 349, 310 | 364, 325 | 322, 284 | 304, 275 | 175, 141 | 175, 157 |
+| `[$n][$f($n - 1)]` | 387, 334 | 387, 344 | 351, 300 | 333, 299 | 173, 162 | 185, 164 |
+| `[$f($n - 1)]` | 423, 401 | 442, 384 | 384, 327 | 376, 331 | 219, 168 | 212, 184 |
+| `$f($n - 1) + 1` | 437, 380 | 441, 384 | 400, 345 | 377, 332 | 194, 182 | 212, 185 |
+| `$sum($f($n - 1))` | 775, 705 | 802, 735 | 684, 629 | 676, 627 | 338, 347 | 383, 355 |
+
+And in a worker of Safari's at the default `maxDepth`, where each of 0.40.0's ended with a `RangeError`: the first evaluation
+of a module, which the engine interprets, and one after 300 small ones:
+
+| | First, 0.40.0 | Now | After 300, 0.40.0 | Now |
+|---|---:|---:|---:|---:|
+| `{'a': 1} ~> \|$\|{'b': $f($n - 1)}\|` | 24 | 20 | 59 | 59 |
+| `[$n, $n]^($f($n - 1))` | 31 | 30 | 114 | 99 |
+| `{'a': $f($n - 1)}` | 37 | 31 | 125 | 104 |
+| `[$n][$f($n - 1)]` | 44 | 32 | 130 | 108 |
+| `$f($n - 1) + 1` | 68 | 58 | 151 | 125 |
+| `$sum($f($n - 1))` | 91 | 78 | 277 | 238 |
+| `$map([$n], function($x) { $f($n - 1) })` | 86 | 62 | 426 | 348 |
+
+What it costs. A look for 112 KiB takes 10 µs in V8, 15 to 20 in Firefox and 5 to 9 in Safari. One that the engine
+refuses is asked again for half as much, three times at most, so an evaluation that ends for want of stack takes 0.39 ms
+where it took 0.17. An evaluation nested some 300 levels of `maxDepth` or less looks at nothing, and takes 1% more. Those
+that go to the default of 500, in microseconds, the median of six processes on the M1:
+
+| | Before | After |
+|---|---:|---:|
+| `$f($n - 1) + 1` | 46.7 | 62.6 |
+| `[$f($n - 1)]` | 53.4 | 70.0 |
+| `[$n][$f($n - 1)]` | 64.7 | 81.2 |
+| `{'a': $f($n - 1)}` | 67.4 | 92.5 |
+| `[$n, $n]^($f($n - 1))` | 137 | 165 |
+| `$sum($f($n - 1))` | 202 | 215 |
+| `$map([$n], function($x) { $f($n - 1) })` | 374 | 373 |
+| `{'a': 1} ~> \|$\|{'b': $f($n - 1)}\|` | 573 | 601 |
+
+The first expression that a module compiles takes 0.16 ms more on the M1, and 0.5 on the Ryzen, where the stack is measured:
+once, by calls that nest to its end or to 1 MiB of it, and one error caught where it ends first.
+
+### A timeout within the read of an array
+
+Sixty items whose getter takes 20 ms, under a timeout of 100: 60 getters ran, and 12 at most do. An
+evaluation that reads an array under a timeout takes 2 to 6% more, and nothing more without one.
+
+### Powers
+
+`$power` gave another last digit than `Math.pow` in 178 of 1,829 compound interests and in 9.3% of random pairs, and
+`$parseInteger` in 835 of 1,000 texts of 18 letters or more. None differs now. 100,000 powers take 61.1 ms, where they took
+60.1.
+
+### Functions and symbols in what describes a schema
+
+`JSON.stringify` calls a function for each value, to refuse what it would leave out: 5.4 ms, and 1.7 before, for a schema of
+707 KiB, whose load takes 41.7.
+
+### JSON texts and copies
+
+What writes a value as JSON, copies or compares it called itself for each level, 1,000 of them at most, which a small stack
+has no room for: a thread's grows, the engine's does not. A loop with a list of what is open does the same work, and
+the writer calls itself for the first 16 levels, as the loop took 8% longer on x86-64 over records of a few objects one
+inside another. A text is copied a run at a time, up to what needs an escape. The least of the rounds, in µs on the M1, and
+what the Ryzen gains or loses:
+
+| | `format_json` | Ryzen | Indented | Ryzen | `clone_json` | Ryzen | `$string` | Ryzen |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 items | 633 → 493, −22% | −17% | −46% | −60% | 1,433 → 1,114, −22% | −3% | −8% | +1% |
+| 200 orders | 39.3 → 29.9, −24% | −12% | −43% | −55% | 68.9 → 44.3, −36% | −24% | −12% | −2% |
+| 200,000 floats | 8,864 → 8,547, −4% | −4% | −23% | −25% | −4% | −21% | | |
+| as many integers | −4% | −10% | −35% | −42% | −4% | −21% | | |
+| 50,000 short texts of three escapes each | 2,153 → 1,382, −36% | −15% | −44% | −48% | −1% | −9% | −31% | +1% |
+| 200 texts of 7 KB | 2,909 → 931, −68% | −57% | −68% | −57% | −1% | −2% | −66% | −52% |
+| an object of a few fields | 0.287 → 0.251, −13% | −7% | −26% | −32% | −7% | −6% | −1% | −1% |
+| a value nested 1,000 levels | 14.4 → 10.3, −28% | −41% | −41% | −5% | 67.8 → 78.4, +16% | +5% | | |
+
+A `Document`'s `to_json`, the compiler and an evaluation are within 1% on the M1; on the Ryzen the compiler takes 1 to 2%
+more. The hash of an audit's input is worked out as its text is written, with no text kept: `$sum(items.price)` with an
+audit takes 6 to 11% less.
+
+### The evaluation's path
+
+- **The core**: `callgrind` counts, for the benchmark's 18 cases over a value and over a document, 31 of the 36 within 0.6%
+  of before; `transform` and the object constructor take 1% less, and the 24 instructions more of `path` over a document
+  are the C library's, as it reads the process's memory map. `cargo xtask ab`, twelve rounds over a value, a document and a
+  source: the fastest rounds are −1.5 to +1.6%, and the medians −2.6 to +2.8%.
+- **WebAssembly**, six rounds: the 54 measures' geometric means are −1.0% over an object, +0.5% over JSON text and −0.5% over a
+  document, and the most is +3.4%, `max and min` over a document (22.6 to 23.4 µs), which read +2.1% in another run. `path`,
+  an item by its index and the number formats take 6 to 10% less.
+
+Against 0.40.0's package, the geometric means are −5.2, −1.9 and −9.3%, and none takes over 1.9% more. In µs, the median of
+six rounds:
+
+| | `evaluate` | | `evaluateJson` | | `evaluateDocument` | |
+|---|---:|---:|---:|---:|---:|---:|
+| path | 2.45 → 2.10 | −14.3% | 73.1 → 73.1 | +0.0% | 0.65 → 0.50 | −23.1% |
+| names over items | 28.8 → 28.6 | −1.0% | 99.5 → 100.0 | +0.5% | 3.68 → 3.46 | −6.0% |
+| filter + aggregate | 88.7 → 89.7 | +1.2% | 145.6 → 147.0 | +1.0% | 27.6 → 27.6 | +0.1% |
+| group-by | 126.2 → 126.4 | +0.2% | 173.7 → 175.9 | +1.2% | 56.1 → 56.8 | +1.3% |
+| sort + map | 295.9 → 269.9 | −8.8% | 344.5 → 316.1 | −8.2% | 232.8 → 205.0 | −11.9% |
+| strings | 124.9 → 119.6 | −4.3% | 182.4 → 172.9 | −5.2% | 51.2 → 44.2 | −13.8% |
+| regex | 116.0 → 92.4 | −20.4% | 181.9 → 155.8 | −14.4% | 79.5 → 53.6 | −32.6% |
+| number formatting | 42.2 → 36.3 | −14.0% | 120.2 → 118.4 | −1.5% | 16.4 → 12.7 | −22.8% |
+| object constructor | 152.5 → 154.4 | +1.3% | 277.8 → 281.7 | +1.4% | 87.5 → 88.0 | +0.6% |
+| transform | 354.0 → 357.0 | +0.8% | 476.7 → 485.7 | +1.9% | 189.2 → 190.0 | +0.4% |
+| recursion | 371.1 → 357.1 | −3.8% | 438.6 → 423.3 | −3.5% | 364.1 → 350.8 | −3.7% |
+| shipping rule | 192.6 → 191.7 | −0.4% | 202.6 → 202.1 | −0.2% | 64.5 → 64.7 | +0.3% |
+| index into 10,000 items | 3.56 → 3.17 | −11.0% | 2,352 → 2,354 | +0.1% | 0.98 → 0.77 | −21.4% |
+| index in a variable | 3.68 → 3.33 | −9.5% | 2,351 → 2,354 | +0.1% | 1.13 → 0.95 | −15.9% |
+| regex over a long text | 183.7 → 177.1 | −3.6% | 184.2 → 178.2 | −3.3% | 157.6 → 152.1 | −3.5% |
+| distinct items | 178.2 → 176.4 | −1.0% | 163.4 → 162.2 | −0.8% | 16.8 → 16.3 | −3.4% |
+| max and min | 67.6 → 67.5 | −0.2% | 126.7 → 126.0 | −0.5% | 23.2 → 23.0 | −0.6% |
+| tuples | 157.2 → 156.0 | −0.8% | 215.1 → 212.3 | −1.3% | 97.8 → 96.0 | −1.9% |

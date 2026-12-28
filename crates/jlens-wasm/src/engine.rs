@@ -1,6 +1,6 @@
 //! What the package asks of the JavaScript engine it runs on where a failure must not go
 //! through Rust: the calls of host functions, the errors it throws, and whether the engine's
-//! stack has room (0.40 #53).
+//! stack has room (0.40 #53). Its `Math.pow` too, whose last digit is the engine's (0.41 #13).
 //!
 //! An exception thrown through Rust skips every destructor, and leaves what was borrowed
 //! borrowed for good. So each helper here is caught, and what must end with a call of a host
@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(inline_js = r#"
 const { apply } = Reflect;
-const { isArray } = Array;
+const { pow } = Math;
 
 // The error named JlensError with `message` and `fields`.
 function failure(message, fields) {
@@ -75,12 +75,60 @@ export function jlensCall(f, args, arities, ended, token) {
   }
 }
 
-const slots = new Array(14336).fill(0);
+// How many times larger than V8's the frames of the engine are, for the module. JavaScriptCore, which
+// alone gives an error a `line` of its own, has a baseline compiler that keeps every variable of a
+// function in its frame: up to 11.7 bytes for each of the module's stack, where V8 takes 2.3 at most,
+// and its interpreter 5.2. V8 took 3 before Chrome 121 and Node.js 22, which had no `Array.fromAsync`.
+const larger = Object.getOwnPropertyDescriptor(new Error(), "line") ? 6 : Array.fromAsync ? 1 : 1.5;
 
-// Throws the engine's own error when its stack has no room for `n` values more: a call with as
-// many arguments puts them there, about a nanosecond each.
-export function jlensRoom(n) {
-  apply(isArray, undefined, n === slots.length ? slots : new Array(n).fill(0));
+// Every engine puts the arguments of a call on its stack, 0.7 ns each, if the function is
+// JavaScript's: SpiderMonkey keeps a native one's elsewhere, and those of a function that it has
+// not compiled, as it does after ten calls.
+const slots = new Array(14336).fill(0);
+let asked = 0;
+const descend = () => {
+  asked -= slots.length;
+  if (asked > 0) apply(descend, undefined, asked < slots.length ? slots.slice(0, asked) : slots);
+};
+function compiled() {
+  asked = 0;
+  for (let i = 0; i < 16; i++) descend();
+}
+
+// Throws the engine's own error when its stack has no room for `n` values more of V8's frames, and
+// for `margin` values.
+export function jlensRoom(n, margin) {
+  compiled();
+  asked = slots.length + n * larger + margin;
+  descend();
+}
+
+// The values that this thread's stack has room for, of V8's frames, 128 Ki at most.
+export function jlensStack() {
+  const most = 32 * larger;
+  const page = slots.slice(0, 4096);
+  let pages = most;
+  const next = () => {
+    if (++pages < most) apply(next, undefined, page);
+  };
+  for (let i = 0; i < 16; i++) next();
+  pages = 0;
+  try {
+    apply(next, undefined, page);
+  } catch {
+    // The stack has as many pages.
+  }
+  return Math.floor((pages * page.length) / larger);
+}
+
+// The levels of a walk over a value that take 25 KiB of this thread's stack at most: V8 takes 240 bytes
+// for each, SpiderMonkey 360 and JavaScriptCore's baseline compiler 2,120.
+export function jlensLevels() {
+  return Math.floor(64 / larger);
+}
+
+export function jlensPow(base, exponent) {
+  return pow(base, exponent);
 }
 "#)]
 extern "C" {
@@ -101,7 +149,17 @@ extern "C" {
     ) -> Result<JsValue, JsValue>;
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(catch, js_name = jlensRoom)]
-    fn has_room(values: u32) -> Result<(), JsValue>;
+    fn has_room(values: u32, margin: u32) -> Result<(), JsValue>;
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(catch, js_name = jlensStack)]
+    fn stack_values() -> Result<u32, JsValue>;
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(catch, js_name = jlensLevels)]
+    fn walk_levels() -> Result<u32, JsValue>;
+    // Not caught: two numbers are all it takes, and the `Math.pow` the page had as it loaded.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = jlensPow)]
+    fn power(base: f64, exponent: f64) -> f64;
 }
 
 /// A `JlensError` with `message` and `fields`, a JSON object; the exception that building it
@@ -129,12 +187,24 @@ const MARGIN: usize = 48 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub use jlens_core::stack::Entry;
 
-/// Has jlens look at the engine's stack too as it recurses.
 #[cfg(target_arch = "wasm32")]
-pub fn watch_stack() {
-    jlens_core::stack::watch_engine(|bytes| {
-        has_room((bytes.saturating_add(MARGIN) / 8) as u32).is_ok()
-    });
+thread_local! {
+    static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Has jlens look at the engine's stack too as it recurses, and compute powers with its `Math.pow`.
+/// The first call measures that stack, which takes 0.1 to 1 ms.
+#[cfg(target_arch = "wasm32")]
+pub fn install() {
+    if INSTALLED.replace(true) {
+        return;
+    }
+    jlens_core::stack::watch_engine(
+        |bytes| has_room((bytes / 8) as u32, (MARGIN / 8) as u32).is_ok(),
+        stack_values().map_or(0, |values| values as usize * 8),
+        walk_levels().map_or(0, |levels| levels as usize),
+    );
+    jlens_core::functions::use_pow(power);
 }
 
 /// A call from JavaScript: nothing to look at natively, where the stack grows.
@@ -143,11 +213,26 @@ pub struct Entry;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Entry {
-    /// Enters the module.
+    /// Enters the module to evaluate.
     pub fn new() -> Option<Entry> {
         Some(Entry)
+    }
+
+    /// Enters the module for what does not evaluate.
+    pub fn aside() -> Entry {
+        Entry
+    }
+
+    /// Enters a part of a call that nests as deep as what it reads.
+    pub fn part() -> Entry {
+        Entry
+    }
+
+    /// Whether the stack was found short.
+    pub fn ran_short(&self) -> bool {
+        false
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn watch_stack() {}
+pub fn install() {}

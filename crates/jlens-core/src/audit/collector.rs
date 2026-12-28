@@ -6,7 +6,7 @@ use web_time::Instant;
 use super::source::SourceText;
 use super::{
     AuditError, AuditHeader, AuditLevel, AuditNode, AuditOptions, AuditTree, Branch, EvalInfo,
-    FilterAudit, MAX_TREE_DEPTH, Outcome, OutcomeKind, Tracer, ValueRef, describe, fnv1a,
+    FilterAudit, Fnv1a, MAX_TREE_DEPTH, Outcome, OutcomeKind, Tracer, ValueRef, describe, fnv1a,
 };
 use crate::ast::{BinaryOp, Node, NodeKind};
 
@@ -97,14 +97,15 @@ impl AuditCollector {
     /// A collector for an evaluation of `input` (used for the header's input hash).
     pub fn new(options: AuditOptions, input: Option<&JsonValue>) -> Self {
         // As `serde_json` writes it, so that the hash of an input does not change with jlens.
-        let input_text = input
-            .and_then(|input| serde_json::to_string(&crate::json::Deep(input, 0)).ok())
-            .unwrap_or_default();
+        let mut input_hash = Fnv1a::new();
+        if let Some(input) = input {
+            let _ = crate::json::write_serde_text(&mut input_hash, input);
+        }
         AuditCollector {
             options,
             source: SourceText::default(),
             expression_hash: fnv1a(""),
-            input_hash: fnv1a(&input_text),
+            input_hash: input_hash.finish(),
             timestamp: 0.0,
             started: None,
             steps: 0,

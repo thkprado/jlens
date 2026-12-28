@@ -668,6 +668,9 @@ const ANNOTATIONS: [&str; 5] = [
 ];
 
 fn export<'a>(shape: &'a Shape, to: &Written<'a>) -> JsonValue {
+    if jlens_core::stack::exhausted() {
+        return JsonValue::Bool(true);
+    }
     jlens_core::stack::grow(|| export_inner(shape, to))
 }
 
@@ -2787,6 +2790,9 @@ fn give_back(shape: &mut Shape) {
 /// What else they say only narrows the values, as any schema beside `shape` does, and is left
 /// out.
 fn add_conditions(shape: &mut Shape, conditions: Vec<Shape>, copies: &mut Copies) {
+    if jlens_core::stack::exhausted() {
+        return;
+    }
     jlens_core::stack::grow(|| add_conditions_inner(shape, conditions, copies));
 }
 
@@ -2928,6 +2934,9 @@ fn add_type(shape: &mut Shape, name: &str) {
 /// refers to definitions, which adds them, as shapes the value may have besides those of the
 /// other branches ([`Shape::references`]).
 fn either(branches: Vec<Shape>, copies: &mut Copies) -> Shape {
+    if jlens_core::stack::exhausted() {
+        return Shape::default();
+    }
     jlens_core::stack::grow(|| either_inner(branches, copies))
 }
 
@@ -3345,6 +3354,9 @@ fn merge_all(shape: &mut Shape, other: Shape, copies: &mut Copies) {
 }
 
 fn merge_as(shape: &mut Shape, other: Shape, holds: Holds, copies: &mut Copies) {
+    if jlens_core::stack::exhausted() {
+        return;
+    }
     jlens_core::stack::grow(|| merge_as_inner(shape, other, holds, copies));
 }
 

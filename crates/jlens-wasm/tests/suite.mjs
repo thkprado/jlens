@@ -43,6 +43,49 @@ function throws(fn, check) {
   throw new Error("expected an exception");
 }
 
+/** What `run` gives, or the code of the error of jlens that it throws, or another error as text. */
+function outcome(run) {
+  try {
+    return run();
+  } catch (e) {
+    return e.name === "JlensError" ? e.code : String(e);
+  }
+}
+
+/**
+ * Gives a function that runs `run` with about `kib` KiB of the engine's stack left, or all there is of a
+ * smaller one. They are KiB of V8's frames: JavaScriptCore's are up to six times as large.
+ */
+function engineStack() {
+  // The arguments of a call are put on the stack, 8 bytes each. SpiderMonkey keeps elsewhere those of
+  // a native function, of one it has not compiled, called less than ten times, and more than 20,000;
+  // JavaScriptCore takes them off before a call that is all a function returns.
+  const { apply } = Reflect;
+  const page = new Array(16000).fill(0);
+  const none = () => {};
+  const fits = (n) => { try { apply(none, undefined, page.slice(0, n)); return true; } catch { return false; } };
+  function left() {
+    if (fits(page.length)) {
+      try { return page.length + apply(left, undefined, page); } catch { /* No room for the call itself. */ }
+    }
+    let room = 0;
+    for (let step = 1 << 13; step >= 1; step /= 2) if (fits(room + step)) room += step;
+    return room;
+  }
+  const under = (n, run) => {
+    let result;
+    if (n <= 0) result = run();
+    else apply(() => { result = under(n - page.length, run); }, undefined, page.slice(0, n));
+    return result;
+  };
+  for (let i = 0; i < 20; i++) (left(), under(1, none));
+  const room = left();
+  const larger = "line" in new Error() ? 6 : "fileName" in new Error() ? 1.5 : 1;
+  const within = (kib, run) => under(room - kib * 128 * larger, run);
+  within.kib = room / 128 / larger;
+  return within;
+}
+
 export const cases = [
   ["version", (j) => ok(/^\d+\.\d+\.\d+/.test(j.version()), "a semantic version")],
 
@@ -222,6 +265,9 @@ export const cases = [
       // `toJSON` is called once, and what it returns is told too.
       "a toJSON that gives a Number": () => ({ toJSON: () => new Number(5) }),
       "a toJSON that gives its own object": () => new Money(9),
+      // A function is an object too, whose `toJSON` was not asked for (0.41 #13).
+      "a function with a toJSON": () => Object.assign(() => 1, { toJSON: () => ({ from: "function" }) }),
+      "a class with a toJSON": () => class { static toJSON() { return "a class"; } },
     };
     if (JSON.rawJSON) {
       for (const text of ["42", '"s"', "null"]) values[`the raw JSON ${text}`] = () => JSON.rawJSON(text);
@@ -246,6 +292,8 @@ export const cases = [
         "a level read whole": () => value("$", Array.from({ length: 20 }, () => make()))[0],
         "a variable": () => new j.Expression("$v").evaluate(null, { v: make() }),
       })) {
+        // A function in the bindings is one that the expression may call.
+        if (where === "a variable" && typeof make() === "function") continue;
         equal(outcome(read), expected, `${name}, ${where}`);
       }
     }
@@ -808,13 +856,17 @@ export const cases = [
       [around("[", 250, "]"), "v"],
       [around("(?:", 125, ")+", around("[", 125, "]")), "v"],
       // Each level the last of 200 alternatives, which takes some 400 KiB of V8's stack.
-      [around(`(?:${list(199, (i) => `${code(i)}|`).join("")}`, 250, ")"), "", "a", 100],
+      [around(`(?:${list(199, (i) => `${code(i)}|`).join("")}`, 250, ")"), "", "a", 40],
     ];
+    // V8 takes most of a second to compile the long ones, and refuses some.
+    const inJavaScript = (pattern, flags, text) => {
+      if (pattern.length >= 3000) return true;
+      try { return new RegExp(pattern, flags).test(text); } catch (e) { return /too large/.test(e.message) || String(e); }
+    };
     // Within nearly as many calls as the stack lets nest, 163.
     for (const [pattern, flags = "", text = "a", calls = 160] of patterns) {
       const name = `/${pattern.slice(0, 24)}…/${flags}, ${pattern.length} long`;
-      // V8 takes most of a second to compile the long ones, and refuses some in a browser.
-      if (pattern.length < 3000) ok(new RegExp(pattern, flags).test(text), `${name} in JavaScript`);
+      equal(inJavaScript(pattern, flags, text), true, `${name} in JavaScript`);
       const source = `$contains(text, /${pattern}/${flags})`;
       equal(new j.Expression(source).evaluate({ text }), true, name);
       const nested = `($f := function($n) { $n = 0 ? (${source} ? 0 : 1000) : 1 + $f($n - 1) }; $f(${calls}))`;
@@ -828,19 +880,12 @@ export const cases = [
   }],
 
   ["a nested pattern short of the engine's stack fails with D1011 and holds nothing (0.40 #70)", (j) => {
-    // A call with `n` arguments leaves so many values of 8 bytes on the engine's stack.
-    const { apply } = Reflect;
-    const slots = (n) => new Array(n).fill(0);
-    const fits = (n) => { try { apply(Array.isArray, undefined, slots(n)); return true; } catch { return false; } };
-    let room = 0;
-    for (let step = 1 << 18; step >= 1; step /= 2) if (fits(room + step)) room += step;
-    const within = (kib, run) => apply(() => run(), undefined, slots(room - kib * 128));
+    const within = engineStack();
     const around = (open, n, close) => open.repeat(n) + "a" + close.repeat(n);
     const patterns = [
       [around("(", 250, ")")], [around("(?:b?", 250, "c?)+")], [around("(?=", 250, ")")], [around("(?<=a|", 250, ")")],
       [around("[", 250, "]"), "v"], [around("(?:b|c|d|e|f|g|h|i|", 250, ")")],
     ];
-    const outcome = (run) => { try { return run(); } catch (e) { return e.name === "JlensError" ? e.code : String(e); } };
     const failed = new Set();
     // Again and again, so that the engine's optimizing compiler, whose frames are larger, has its turn.
     for (let i = 0; i < 6; i++) {
@@ -865,8 +910,273 @@ export const cases = [
     equal([...failed].sort(), ["compiling", "matching"], "both stopped for want of stack");
   }],
 
+  ["a recursion of any shape stops short of the engine's stack, and holds nothing (0.41 #13)", (j) => {
+    // The engine's stack is looked at as the module's own fills. The levels of `$not` or `$sum`
+    // take most of theirs from the engine's, so that it ran out with no look: a RangeError came
+    // out of the module, whose stack stayed where it was, and the expression could not be freed.
+    const within = engineStack();
+    const shapes = {
+      not: (call) => `$not($not($not($not($not(${call})))))`,
+      sum: (call) => `$sum(${call})`,
+      lookup: (call) => `$lookup({'a': 1}, $string(${call}))`,
+      add: (call) => `1 + ${call}`,
+      transform: (call) => `{'a': 1} ~> |$|{'b': ${call}}|`,
+    };
+    const endless = (name, shape) => `$${name} := function($n) { ${shapes[shape](`$${name}($n - 1)`)} }`;
+    for (const shape of Object.keys(shapes)) {
+      const expr = new j.Expression(`(${endless("f", shape)}; $f(1))`);
+      // Again and again, for the engine's optimizing compiler to have its turn.
+      for (let i = 0; i < 12; i++) {
+        for (const part of [0.57, 0.65, 0.75, 0.85, 1]) {
+          const kib = Math.round(part * within.kib);
+          equal(outcome(() => within(kib, () => expr.evaluate(null, null, { maxDepth: 1e5 }))), "D1011", `${shape} within ${kib} KiB, run ${i}`);
+        }
+      }
+      expr.free();
+    }
+    // What a look finds is for the levels it was made under. One recursion went far down the
+    // module's stack, and another after it ran out of the engine's sooner, with no look.
+    const down = (name, shape) => `$${name} := function($n) { $n <= 0 ? 1 : ${shapes[shape](`$${name}($n - 1)`)} }`;
+    for (const [first, second] of [["add", "not"], ["add", "sum"], ["add", "lookup"], ["transform", "not"]]) {
+      const expr = new j.Expression(`(${down("f", first)}; ${down("g", second)}; $x := $f(p); $g(q))`);
+      for (let p = 100; p <= 420; p += 40) {
+        for (let q = 100; q <= 1000; q += 60) {
+          const result = outcome(() => expr.evaluate({ p, q }, null, { maxDepth: 1e5 }));
+          ok(["number", "boolean", "undefined"].includes(typeof result) || result === "D1011", `${first} ${p}, then ${second} ${q}: ${result}`);
+        }
+      }
+      expr.free();
+    }
+  }],
+
+  ["every form of the language stops short of the engine's stack, around a recursion (0.41 #13)", (j) => {
+    // Each takes its own share of the engine's stack for what it takes of the module's: from 0.6 to
+    // 2.3 bytes of V8's a byte, 2.8 of SpiderMonkey's and 11.7 of JavaScriptCore's.
+    const forms = `
+      X + 1  1 - X  -(X)  X & 'a'  'a' & X  X = 1  X != 1  X < 2  X in [1]  1 in X  X and true  true and X  false or X
+      X ? 1 : 2  X ?? 1  X ?: 1  [X]  [1, X]  [1..X]  [X..3]  {'a': X}  {$string(X): 1}  [1]{'k': X}  [1]{$string(X): 1}
+      [1, 2][X]  [1, 2][$ = X]  (X; 1)  ($v := X; $v)  $$.(X)  $$.a.(X)  $$.a[X]  $$.*[X]  $$.**[X]  (X).b  (X)[0]
+      [3, 1]^(X)  [3, 1]^(>X, $)  $$.a@$w.(X)  $$.a#$i.(X)  $$.a.(X; %)
+      function($p){$p}(X)  X ~> $string  1 ~> function($p){X}  (function($p){X} ~> $string)(1)
+      {'a': 1} ~> |$|{'b': X}|  {'a': 1} ~> |$[X]|{'b': 1}|  {'a': 1} ~> |$|{}, [$string(X)]|
+      $map([1], function($p){X})  $filter([1], function($p){X})  $single([1], function($p){X})
+      $reduce([1, 2], function($p, $q){X})  $sort([1, 2], function($p, $q){X})  $sift({'a': 1}, function($p){X})
+      $each({'a': 1}, function($p){X})  $replace('a', /a/, function($m){$string(X)})  $map(?, function($p){X})([1])
+      $sum(X)  $max([1, X])  $append(X, 1)  $not(X)  $lookup({'a': 1}, $string(X))  $merge([{'a': X}])  $zip([X], [1])
+      $distinct([X, 1])  $match($string(X), /a/)  $split($string(X), '')  $formatNumber(X, '0')  $power(X, 2)
+      $string({'a': X}, true)  $clone({'a': X})  $error($string(X))  $h(X)  $c(function(){X})  $c(function(){[X]})
+    `.trim().split(/\s{2,}/);
+    const within = engineStack();
+    const host = { h: (value) => value, c: (f) => f(1) };
+    const input = { a: [{ b: 1 }, { b: 2 }] };
+    for (const form of forms) {
+      let body = "$f($n)";
+      for (let i = 0; i < 4; i++) {
+        const inner = body;
+        body = form.replaceAll("X", () => inner);
+      }
+      const expr = new j.Expression(`($f := function($n) { ${body} }; $f(1))`);
+      // Seven tenths of a stack go by before the first look at it, at the most.
+      for (const part of [1, 0.75, 1]) {
+        const run = () => expr.evaluate(input, host, { maxDepth: 1e5 });
+        equal(outcome(() => within(part * within.kib, run)), "D1011", `${form} within ${part} of the stack`);
+      }
+      const audited = () => expr.evaluateWithAudit(input, host, { maxDepth: 1e5, level: "full" }).error?.code;
+      equal(outcome(audited), "D1011", `${form}, audited`);
+      expr.free();
+    }
+  }],
+
+  ["what does not evaluate stops short of the engine's stack too (0.41 #13)", (j) => {
+    // These calls were not watched but by the parser, once the module's stack was 256 KiB down.
+    // A RangeError out of one left that stack lower for good: evaluations fit half their depth.
+    const within = engineStack();
+    const around = (open, n, close, body = "1") => open.repeat(n) + body + close.repeat(n);
+    const deep = new j.Expression("($f := function($n) { $n = 0 ? 0 : 1 + $f($n - 1) }; $f(n))");
+    const fits = (n) => outcome(() => deep.evaluate({ n }, null, { maxDepth: 1e5 })) === n;
+    let most;
+    // Again and again: fewer fit once the engine has optimized them.
+    for (let i = 0; i < 5; i++) {
+      most = 0;
+      while (fits(most + 20)) most += 20;
+    }
+    const texts = [
+      (n) => around("{'a':", n, "}"), (n) => around("(", n, ")"), (n) => around("[", n, "]"), (n) => around("$sum(", n, ")"),
+      (n) => "a" + around("[a", n, "]", ""), (n) => around("{'é':", n, "}", "'é'"),
+    ];
+    const calls = [];
+    for (const levels of [100, 400, 990]) {
+      for (const [i, text] of texts.entries()) {
+        const source = text(levels);
+        const of = (name, run) => calls.push([`${name} of text ${i} of ${levels} levels`, run]);
+        of("compiling", () => new j.Expression(source).free());
+        of("parseRecover", () => j.parseRecover(source));
+        of("diagnostics", () => new j.LanguageService().diagnostics(source));
+        of("complete", () => new j.LanguageService().complete(source, source.length >> 1));
+        of("hover", () => new j.LanguageService().hover(source, source.length >> 1));
+        of("rename", () => new j.LanguageService().rename(source, { "a.b": "a.c" }));
+        // Some of the longest are past the parser's 1,000 levels.
+        const compiled = outcome(() => new j.Expression(source));
+        if (compiled === "U1001") continue;
+        for (const name of ["ast", "reads", "builtins"]) of(name, () => compiled[name]());
+      }
+      for (const [open, close] of [['{"a":', "}"], ["[", "]"]]) {
+        const json = around(open, levels, close);
+        const input = JSON.parse(json);
+        const same = new j.Expression("$");
+        const of = (name, run) => calls.push([`${name} of a value ${json.slice(0, 5)}… of ${levels} levels`, run]);
+        of("Document", () => new j.Document(input).free());
+        of("fromJson", () => j.Document.fromJson(json).free());
+        // A small stack has no room for the longest.
+        const document = outcome(() => j.Document.fromJson(json));
+        if (document instanceof j.Document) {
+          of("toJSON", () => document.toJSON());
+          of("memorySize", () => document.memorySize());
+        }
+        of("inferSchema", () => j.inferSchema([input]));
+        of("missingOverridePaths", () => j.missingOverridePaths([input], {}));
+        of("valueLiteral", () => j.valueLiteral(input));
+        of("evaluate", () => same.evaluate(input));
+        of("evaluateJson", () => same.evaluateJson(json));
+        of("evaluateWithAudit", () => same.evaluateWithAudit(input, null, { level: "full", limits: { maxDepth: 1000 } }));
+      }
+    }
+    // A schema nests as deep as a service reads one.
+    const nested = (levels, of) => { let schema = { type: "integer" }; for (let i = 0; i < levels; i++) schema = of(schema); return schema; };
+    for (const [i, of] of [
+      (a) => ({ type: "object", properties: { a } }), (items) => ({ type: "array", items }), (a) => ({ anyOf: [{ properties: { a } }, { items: a }] }),
+      (a) => ({ if: { required: ["b"] }, then: { properties: { a } }, else: a }), (a) => ({ allOf: [{ properties: { a } }, { properties: { a } }] }),
+    ].entries()) {
+      const schema = nested(i < 2 ? 60 : 8, of);
+      calls.push([`schemaReport of schema ${i}`, () => j.schemaReport(schema)]);
+      calls.push([`a service of schema ${i}`, () => { const service = new j.LanguageService({ schema }); service.complete("a.a.a.", 6); service.fields(); service.free(); }]);
+    }
+    for (const [name, run] of calls) {
+      for (const kib of [120, 140, 160, 200, 250, 300, 400, 500, 600, 700]) {
+        for (let i = 0; i < 3; i++) {
+          let thrown;
+          try { within(kib, run); } catch (e) { thrown = e; }
+          ok(!thrown || ["JlensError", "TypeError"].includes(thrown.name), `${name} within ${kib} KiB: ${thrown}`);
+        }
+      }
+    }
+    ok(most > 0 && fits(Math.max(0, most - 40)), `${most} calls no longer fit`);
+    // What an expression reads of its input is not told there: it is evaluated all the same.
+    for (const kib of [120, 200, 400]) {
+      const branch = outcome(() => new j.Expression(`a = 1 ? 1 : ${around("(", 900, ")", "b")}`));
+      if (branch === "U1001") break;
+      equal(within(kib, () => branch.evaluate({ a: 1 })), 1, `evaluate within ${kib} KiB`);
+      equal(within(kib, () => branch.evaluateJson('{"a":1}')), "1", `evaluateJson within ${kib} KiB`);
+      branch.free();
+    }
+  }],
+
+  ["a deep value is read, compared and written within the engine's stack (0.41 #13)", (j) => {
+    // A walk over a value takes little of the module's stack at each level, and it was looked at
+    // in none: a RangeError came out where the calls around it had left too little of the engine's.
+    const value = (n) => { let v = 1; for (let i = 0; i < n; i++) v = { a: v }; return v; };
+    const walks = {
+      string: "$length($string($$.a))", equal: "$$.a = $$.b", distinct: "$count($distinct([$$.a, $$.b]))",
+      descendants: "$count($$.a.**)", transform: "$count($$ ~> |$|{'c': 1}|)", host: "$h($$.a)", held: "$h({'c': [$$.b]})",
+      sort: "$count($sort([2, 1], function($l, $r) { $$.a = $$.b }))",
+      // Whole, or not at all.
+      returned: "$g() = $$.a or $error('cut')", bound: "$d = $$.a or $error('cut')",
+    };
+    const stopped = new Set();
+    const within = engineStack();
+    for (const levels of [990, 100, 40]) {
+      const input = { a: value(levels), b: value(levels) };
+      for (const [name, walk] of Object.entries(walks)) {
+        const expr = new j.Expression(`($f := function($n) { $n = 0 ? $exists(${walk}) : [$f($n - 1)][0] }; $f(n))`);
+        const bindings = name === "bound" ? { d: input.a } : { h: () => 1, g: () => input.a };
+        const run = (n) => outcome(() => expr.evaluate({ ...input, n }, bindings, { maxDepth: 1e5 }));
+        const fits = (result, where) => {
+          // What the host gives that is too deep, for the engine's JSON.stringify too, is refused with a TypeError.
+          const refused = result === "D1011" || (["bound", "returned"].includes(name) && /^TypeError/.test(result));
+          ok(result === true || refused, `${name} of ${levels} levels ${where}: ${result}`);
+          return result === true;
+        };
+        const under = (n) => fits(run(n), `under ${n} calls`);
+        // The stack of a worker of Safari's has no room for the deepest.
+        ok(under(1) || levels > 40, `${name} of ${levels} levels`);
+        // Under JavaScript's calls, and under its own, down to the last that fit, as many as the engine
+        // has room for: its compilers take their turns as they run.
+        for (let kib = 120; kib < 400; kib += 20) {
+          if (!fits(within(kib, () => run(1)), `within ${kib} KiB`)) stopped.add(name);
+        }
+        let most = 1;
+        for (let step = 2048; step >= 8; step /= 2) if (under(most + step)) most += step;
+        for (let n = Math.max(1, most - 24); n < most + 32; n += 3) under(n);
+        expr.free();
+      }
+    }
+    // Those of an engine whose walks take less fit.
+    ok(stopped.size > 0, "none stopped for want of stack");
+  }],
+
+  ["an object is refused once freed, and freed once (0.41 #13)", (j) => {
+    // Rust refused it, by an exception thrown through its own frames, whose stack was lost: some
+    // 7,000 calls, each caught, left the module none, and every other object failed.
+    const freed = { Expression: new j.Expression("a"), Document: new j.Document({ a: 1 }), LanguageService: new j.LanguageService() };
+    const { Expression, Document, LanguageService } = freed;
+    for (const object of Object.values(freed)) object.free();
+    const live = new j.Expression("a + 1");
+    const calls = {
+      ast: () => Expression.ast(), builtins: () => Expression.builtins(), reads: () => Expression.reads(), source: () => Expression.source,
+      evaluate: () => Expression.evaluate({}), evaluateJson: () => Expression.evaluateJson("{}"), evaluateWithAudit: () => Expression.evaluateWithAudit({}),
+      evaluateDocument: () => Expression.evaluateDocument(new j.Document({})), registerFunction: () => Expression.registerFunction("f", () => 1),
+      toJSON: () => Document.toJSON(), memorySize: () => Document.memorySize(), "as an input": () => live.evaluate(Document), "as a binding": () => live.evaluate({}, { d: Document }),
+      "as an argument": () => live.evaluateDocument(Document),
+      complete: () => LanguageService.complete("a", 1), diagnostics: () => LanguageService.diagnostics("a"), fields: () => LanguageService.fields(),
+      hover: () => LanguageService.hover("a", 1), rename: () => LanguageService.rename("a", { a: "b" }), resultType: () => LanguageService.resultType("a"),
+      signatureHelp: () => LanguageService.signatureHelp("$sum(", 5), uses: () => LanguageService.uses({}),
+    };
+    // Every method the classes have is among them.
+    const methods = Object.values(freed).flatMap((object) => Object.getOwnPropertyNames(Object.getPrototypeOf(object)));
+    equal(methods.filter((name) => !/^(_.*|constructor|free|evaluate|source)$/.test(name) && !(name in calls)), [], "methods not tried");
+    for (const [name, call] of Object.entries(calls)) {
+      throws(call, (e) => ok(e instanceof TypeError && /freed/.test(e.message), `${name}: ${e}`));
+    }
+    throws(() => live.evaluateDocument({}), (e) => ok(e instanceof TypeError, `not a document: ${e}`));
+    for (let i = 0; i < 20_000; i++) {
+      try { Expression.evaluate({}); } catch { /* as a program may, that frees what it still uses */ }
+    }
+    equal(live.evaluate({ a: 1 }), 2, "another after them");
+    // As `[Symbol.dispose]` does to an object that the block has freed.
+    for (const object of Object.values(freed)) equal(object.free(), undefined, "freed again");
+    // Freed by a host function of its own evaluation, which goes on: it threw, by Rust too.
+    const text = JSON.stringify({ a: 1, text: "x".repeat(300_000) });
+    const memory = j.nativeMemory().current;
+    for (let i = 0; i < 300; i++) {
+      const document = j.Document.fromJson(text);
+      const expr = new j.Expression("$f() + a + $length(text)");
+      const f = () => (document.free(), expr.free(), 1);
+      equal(expr.evaluateDocument(document, { f }), 300_002, "freed in use");
+      throws(() => expr.evaluate({}), (e) => ok(e instanceof TypeError, `${e}`));
+      throws(() => document.memorySize(), (e) => ok(e instanceof TypeError, `${e}`));
+    }
+    ok(j.nativeMemory().current - memory < 20e6, `${j.nativeMemory().current - memory} bytes kept`);
+  }],
+
+  ["a power has the last digit that Math.pow gives it (0.41 #13)", (j) => {
+    // Rust's own for WebAssembly rounds one in ten another way: `$power(0.63, 5)` gave
+    // 0.09924365430000001, and jsonata-js, as jlens natively, 0.0992436543.
+    const power = new j.Expression("$power(base, exponent)");
+    const same = (base, exponent) => equal(power.evaluate({ base, exponent }), Math.pow(base, exponent), `${base}^${exponent}`);
+    same(0.63, 5);
+    for (let base = 85; base <= 115; base++) for (let exponent = 2; exponent <= 60; exponent++) same(base / 100, exponent);
+    for (let i = 1; i < 500; i++) same(i * 0.37, 20 - i * 0.07);
+    // The same of the letters of an integer, whose jsonata-js sums powers of 26.
+    const integer = new j.Expression("$parseInteger(letters, 'a')");
+    for (let n = 1; n <= 200; n++) {
+      const letters = Array.from({ length: n }, (_, i) => String.fromCharCode(97 + ((i * i + n) % 26))).join("");
+      let expected = 0;
+      for (let i = 0; i < n; i++) expected += (letters.charCodeAt(n - i - 1) - 96) * Math.pow(26, i);
+      equal(integer.evaluate({ letters }), expected, letters);
+    }
+  }],
+
   ["$eval stays within the limits as it parses and as it fails (0.40 #71)", (j, env) => {
-    const outcome = (run) => { try { return run(); } catch (e) { return e.name === "JlensError" ? e.code : String(e); } };
     const usable = (what) => equal(new j.Expression("$eval('1 + 1')").evaluate(), 2, `${what}: usable`);
     // The limits were asked only once the whole tree was made, which passed the 4 GiB a module
     // may have, and each error quoted the one before twice as long: the module trapped.
@@ -891,9 +1201,10 @@ export const cases = [
     const calls = (n, end) => `($f := function($n) { $n = 0 ? ${end} : 1 + $f($n - 1) }; $f(${n}))`;
     const stopped = new Set();
     for (const text of ["1", "(".repeat(400) + "1" + ")".repeat(400)]) {
-      for (let n = 0; n < 900; n += 9) {
-        const alone = outcome(() => new j.Expression(calls(n, "1")).evaluate(null, null, { maxDepth: 5000 }));
-        const result = outcome(() => new j.Expression(calls(n, "$eval($$)")).evaluate(text, null, { maxDepth: 5000 }));
+      for (let n = 0, over = 0; over < 40; n += 9) {
+        const alone = outcome(() => new j.Expression(calls(n, "1")).evaluate(null, null, { maxDepth: 1e6 }));
+        const result = outcome(() => new j.Expression(calls(n, "$eval($$)")).evaluate(text, null, { maxDepth: 1e6 }));
+        if (alone === "D1011") over++;
         ok(result === n + 1 || result === "D1011", `${text.length} bytes under ${n} calls: ${result}`);
         if (alone !== result) stopped.add(text.length);
       }
@@ -1005,7 +1316,7 @@ export const cases = [
     // A cycle, a BigInt and a getter that throws fail as in a shorter array.
     const cyclic = Array.from({ length: n }, (_, i) => ({ i }));
     cyclic[19_000].up = cyclic;
-    throws(() => whole(cyclic), (e) => ok(e instanceof TypeError && /circular/.test(e.message), e.message));
+    throws(() => whole(cyclic), (e) => ok(e instanceof TypeError && /circular|cyclic/.test(e.message), e.message));
     throws(() => whole(Array(n).fill(1n)), (e) => ok(e instanceof TypeError && /BigInt/.test(e.message), e.message));
     const boom = new Error("boom");
     const throwing = Object.defineProperty(Array(n).fill(1), 7000, { get() { throw boom; } });
@@ -1040,6 +1351,53 @@ export const cases = [
       const took = performance.now() - started;
       ok(took < 1000, `stopped after ${took} ms`);
       ok(j.nativeMemory().current - memory < 200e6, `${j.nativeMemory().current - memory} bytes`);
+    }
+  }],
+
+  ["an array stops being read once the timeout has passed (0.41 #13)", (j, env) => {
+    // Up to 16,384 items were read in one call, the getters and the `toJSON` of all of them: 50
+    // getters of 50 ms took 2.5 s under a timeout of 100 ms.
+    const long = { timeout: 600_000 };
+    const again = { toJSON: () => ({ a: 1, toJSON: () => "twice" }) };
+    const key = { toJSON: (key) => ({ key }) };
+    // Under a timeout each reads as it does with none.
+    for (const n of [16, 17, 25, 100]) {
+      for (const [name, value] of [
+        ["undefined", undefined], ["a function", () => 1], ["null", null], ["NaN", NaN], ["a lone surrogate", "\ud800"],
+        ["an object", { a: [1, { b: "x" }] }], ["an array", [[], {}, [1]]], ["a boxed number", new Number(4)],
+        ["a Date", new Date(0)], ["a toJSON", key], ["a toJSON of a toJSON", again],
+      ]) {
+        for (const make of [(i) => i, (i) => ({ a: i }), (i) => [{ a: i }]]) {
+          const items = Array.from({ length: n }, (_, i) => ([0, 1, 7, 8, 16, 24].includes(i) ? value : make(i)));
+          for (const source of ["$lookup($, 'items')", "items.a", "$count(items)", "items"]) {
+            const expr = new j.Expression(`{'r': ${source}}`);
+            equal(expr.evaluate({ items }, null, long), expr.evaluate({ items }), `${source} of ${n} items, ${name}`);
+          }
+        }
+      }
+    }
+    // Headless browsers run on virtual time, which stands still during the evaluation.
+    if (env.virtualTime) return;
+    let calls = 0;
+    const wait = () => {
+      calls++;
+      for (const until = performance.now() + 20; performance.now() < until; );
+      return 1;
+    };
+    const slow = {
+      "a getter": () => ({ get a() { return wait(); } }),
+      "a toJSON": () => ({ toJSON: () => ({ a: wait() }) }),
+      "a getter in a nested object": () => ({ a: { b: { get c() { return wait(); } } } }),
+      "a getter beside a lone surrogate": () => ({ b: "\ud800", get a() { return wait(); } }),
+    };
+    for (const [name, make] of Object.entries(slow)) {
+      const items = Array.from({ length: 60 }, make);
+      for (const source of ["$string(items.a)", "$string(items)", "$count(items[$string(a) = 'x'])"]) {
+        calls = 0;
+        const what = `${source} of ${name}`;
+        throws(() => new j.Expression(source).evaluate({ items }, null, { timeout: 50 }), (e) => equal(e.code, "D1012", what));
+        ok(calls <= 12, `${what}: ${calls} calls`);
+      }
     }
   }],
 
@@ -2253,7 +2611,30 @@ export const cases = [
       "reads.input": () => service.uses({ input: f, bindings: {} }),
       "renames": () => service.rename("a", f),
       "renames.a": () => service.rename("a", { a: f }),
+      // At any level: past the first, what the call took lacked them, or had `null` in an array
+      // (0.41 #13).
+      "overrides.a.description": () => j.inferSchema([{ a: 1 }], { a: { description: f } }),
+      "overrides.a.enum[1]": () => j.inferSchema([{ a: 1 }], { a: { enum: ["x", Symbol("q"), 1] } }),
+      "read.a.b": () => j.Document.fromJson(text, { a: { b: f } }),
+      "schema": () => j.schemaReport(f),
+      "schema.properties.a": () => j.schemaReport({ type: "object", properties: { a: f } }),
+      "reads[1].input.a": () => j.unionReads([{ input: {}, bindings: {} }, { input: { a: f }, bindings: {} }]),
+      "reads[0].a.b": () => j.unionRead([{ a: { b: f } }]),
+      "old.input": () => j.usesChanges({ input: f }, {}),
+      "value": () => j.valueLiteral(f),
+      "value[1].a": () => j.valueLiteral([1, { a: f }]),
+      "options.functions[1].signature": () => new j.LanguageService({ functions: [{ name: "f" }, { name: "g", signature: f }] }),
+      "options.schema.properties.a.examples[0][1].b": () => new j.LanguageService({ schema: { ...schema, properties: { b: {}, a: { type: "array", examples: [[1, { b: f }]] } } } }),
+      // The place of the last, after others of the same objects.
+      "options.schema.properties.c.type": () => {
+        const same = { type: "string" };
+        return new j.LanguageService({ schema: { type: "object", properties: { a: same, b: { items: same }, c: { ...same, type: f } } } });
+      },
     };
+    // `undefined` is as a member not given, and a function with a `toJSON` is what that gives.
+    equal(j.inferSchema([{ a: 1 }], { a: { description: undefined } }), j.inferSchema([{ a: 1 }]), "a member undefined");
+    equal(j.schemaReport(Object.assign(f.bind(), { toJSON: () => schema })), {}, "a function with a toJSON");
+    equal(j.valueLiteral(null), "null", "a null value");
     for (const [name, call] of Object.entries(calls)) {
       throws(call, (e) => {
         ok(e instanceof TypeError && e.message.startsWith(`${name.trim()} is a function or a symbol`), `${name}: ${e}`);
@@ -2349,6 +2730,77 @@ export const cases = [
       for (let i = 0; i < 5; i++) run();
       equal(used() - before, 0, `slots that five of ${name} keep`);
     }
+  }],
+
+  ["an exception that JavaScript throws into the module keeps no slot of its table (0.41 #13)", async (j) => {
+    // Each one kept a slot for good, whether the call failed or a host function caught it, and
+    // the module ended after 8,388,600 of them: V8's tables hold 10,000,000.
+    const { __wbindgen_externrefs: table } = await (j.init ?? j.default)();
+    const used = () => {
+      let slots = 0;
+      for (let i = 0; i < table.length; i++) if (table.get(i) !== null) slots++;
+      return slots;
+    };
+    const throws = (value) => () => { throw value; };
+    const caught = (f) => { try { return f(); } catch { return "caught"; } };
+    const getter = { get a() { throw new Error("no"); } };
+    const [expr, call, twice] = ["a", "$f(a)", "$g(function() { $f(a) })"].map((source) => new j.Expression(source));
+    const failing = {
+      "a host function's error": () => call.evaluate({ a: 1 }, { f: throws(new Error("no")) }),
+      "a host function's text": () => call.evaluate({ a: 1 }, { f: throws("no") }),
+      "a host function's undefined": () => call.evaluate({ a: 1 }, { f: throws(undefined) }),
+      "a JSONata error through a host function": () => new j.Expression("$g(function() { 1 + 'a' })").evaluate(null, { g: (f) => f() }),
+      "an audited one": () => call.evaluateWithAudit({ a: 1 }, { f: throws(new Error("no")) }),
+      "a result's bigint": () => call.evaluate({ a: 1 }, { f: () => ({ a: 1n }) }),
+      "a callback's argument": () => new j.Expression("$g(function($x) { $x })").evaluate(null, { g: (f) => f(1n) }),
+      "the input": () => expr.evaluate({ a: 1n }),
+      "the input under a timeout": () => expr.evaluate({ a: [1n] }, null, { timeout: 5000 }),
+      "the input's getter": () => expr.evaluate(getter),
+      "a getter of its items": () => expr.evaluate({ a: [getter] }),
+      "a binding": () => expr.evaluate(null, { a: 1n }),
+      "an audited input": () => expr.evaluateWithAudit({ a: 1n }),
+      "a Document": () => new j.Document({ a: 1n }),
+      "a Document's getter": () => new j.Document(getter),
+      "a schema": () => new j.LanguageService({ schema: { const: 1n } }),
+      "a schema's getter": () => new j.LanguageService({ get schema() { throw new Error("no"); } }),
+      "the sources": () => new j.LanguageService({ schema: {}, sources: { documents: { a: 1n } } }),
+      "samples": () => j.inferSchema([1n]),
+      "a sample's getter": () => j.inferSchema([getter]),
+      "overrides": () => j.inferSchema([1], { a: 1n }),
+      "missing overrides": () => j.missingOverridePaths([1n]),
+      "a report": () => j.schemaReport({ const: 1n }),
+      "a literal": () => j.valueLiteral(1n),
+      "uses": () => j.usesChanges({ a: 1n }, {}),
+      "reads": () => j.unionReads([{ a: 1n }]),
+      "options": () => expr.evaluate(null, null, { get timeout() { throw new Error("no"); } }),
+    };
+    const kept = [];
+    const count = (name, run) => {
+      run();
+      const before = used();
+      for (let i = 0; i < 5; i++) run();
+      if (used() !== before) kept.push(`${name}: ${used() - before}`);
+    };
+    let fail = 0;
+    for (const [name, run] of Object.entries(failing)) {
+      count(name, () => {
+        let failed = false;
+        try {
+          failed = run()?.error !== undefined;
+        } catch {
+          failed = true;
+        }
+        if (failed) fail++;
+        else kept.push(`${name} did not fail`);
+      });
+    }
+    equal(fail, 6 * Object.keys(failing).length, "calls that failed");
+    for (const value of [new Error("no"), "no", undefined, null, 5]) {
+      const name = `${value} caught by a host function`;
+      count(name, () => equal(twice.evaluate({ a: 1 }, { f: throws(value), g: caught }), "caught", name));
+      count(`${name}, audited`, () => equal(twice.evaluateWithAudit({ a: 1 }, { f: throws(value), g: caught }).result, "caught", name));
+    }
+    equal(kept, [], "slots that five calls keep");
   }],
 
   ["uses and usesChanges", (j) => {

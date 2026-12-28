@@ -17,6 +17,10 @@ All notable changes are recorded here. The format follows
   function that it calls. A list of numbers goes straight into the application's own form, with no
   `serde_json::Value` of 72 bytes for each.
 
+- `jlens_core::memory::grow_ahead` has a WebAssembly module's memory grow ahead of its allocator, as the
+  package's does, and `jlens_core::functions::use_pow`, on wasm32 alone, has the host compute powers
+  (0.41 #13).
+
 ### Fixed
 
 - A timeout stops an evaluation at the call of a host function, or at the read of its input,
@@ -26,8 +30,7 @@ All notable changes are recorded here. The format follows
   calls passed its timeout gave its result. The clock is now also read after each call of a host
   function, before each call back of a function it was given, and after the reads of a Rust
   `Source`, a JavaScript object, a Python dictionary or a Java `Map`, up to 16 of them together
-  while they are quick; a JavaScript array is one read, with the getters of the objects it holds.
-  Once a read has passed the timeout, no other is made.
+  while they are quick. Once a read has passed the timeout, no other is made.
 - A call of a function takes memory for the arguments it is given, and a partial application for
   those it keeps, where each took room for every parameter of the function (0.41 #11): with 33,000
   parameters, a recursion took 2.9 GB within 40,000 steps, and 1,000 partial applications 2.7 GB;
@@ -129,6 +132,43 @@ All notable changes are recorded here. The format follows
 - `evaluate` in WebAssembly throws the exception of the level of the input that stopped it (0.41 #15).
   With two getters that throw, one read by `$distinct` only in case it told items apart, it threw
   that one's.
+- In WebAssembly, a deep recursion of any shape ends with `D1011` before the JavaScript engine's stack
+  does (0.41 #13). One through `$sum`, `$not` or `$lookup` ran past its end, and so did a second
+  recursion of another shape in the same evaluation, with `maxDepth` raised or far less of the stack
+  left: the engine's `RangeError` left what the call used in the module's memory for good, and
+  after enough of them the module unusable. What compiles, analyses or converts an expression, reads
+  or writes a deep value or an audit, or loads a schema looks at that stack too: with little of it left,
+  compiling fails with `U1001`, and the others with `D1011`: `ast()`, `reads()` and `parseRecover()`, a
+  document's `toJSON()` and `memorySize()`, `evaluateWithAudit()`, `inferSchema()`,
+  `missingOverridePaths()`, `schemaReport()` and `new LanguageService()`.
+- The same holds in a Web Worker, in Firefox and in Safari (0.41 #13). The package asked for room in a
+  way that Firefox never refuses, and counted on the 1 MiB that V8 gives a page: in a worker of Chrome's,
+  which has half of it, and of Safari's, with 400 KiB and larger frames, recursions within the default
+  `maxDepth` ended in the engine's error, some after 25 calls in Safari's. They end with `D1011` there, in
+  Safari's after up to three tenths fewer calls. The [guide](docs/src/guides/wasm.md#limits-and-memory)
+  says how many fit in each.
+- A timeout stops the read of an array between two of its items in WebAssembly (0.41 #13). An array of
+  up to 16,384 was read in one call, with the getters and the `toJSON`s of all its items: fifty getters
+  of 50 ms ran for 2.5 s under a timeout of 100 ms.
+- An exception that JavaScript throws into the WebAssembly module leaves nothing there (0.41 #13), with
+  `wasm-bindgen` 0.2.131. That of a host function, caught by another or not, of a getter of the input, or
+  of a `BigInt` in it kept a place in a table for good, and the module ended after 8,388,600 of them.
+- An object of the WebAssembly package that was freed throws a `TypeError` when it is used (0.41 #13).
+  The call entered the module and failed there, where each kept some of its stack: after 7,101 of
+  them no call worked. `free()` called again does nothing, and called while an expression or a document
+  is in use, by a host function, releases it when that ends, where it threw and lost its
+  memory. One freed through a `Proxy`, as Vue's `reactive` makes, was freed again by the garbage
+  collector, and took the memory of another with it: a live document could read as `null`.
+- The WebAssembly module's memory grows ahead of what fills it (0.41 #13), by a quarter of its size. It grew
+  by 64 KiB at a time, and past 64 MiB V8 collects the garbage of the whole page at each growth: the first
+  `evaluateJson` of 30 MB took 29 s in Node.js, and takes 0.8, and that of 10 MB 1.05 s, and takes 0.25.
+- `$power` gives the last digit that `Math.pow` gives in WebAssembly (0.41 #13), as in jsonata-js, where one in
+  ten differed (`$power(1.01, 11)`), and `$parseInteger` reads texts of more than 17 letters in every
+  package as jsonata-js does.
+- What describes a schema, an override or a variable in JavaScript is refused with a `TypeError` when it
+  holds a function or a symbol at any level (0.41 #13), named by its place (`overrides.a.enum[1]`), where one
+  below the first was left out without a word. A function or a class with a `toJSON` in the input is what
+  that returns, as `JSON.stringify` reads it.
 
 ### Changed
 
@@ -158,6 +198,19 @@ All notable changes are recorded here. The format follows
   room for four (0.41 #11).
 - The WebAssembly module is optimized by binaryen 134, where 132 did it: 0.06% smaller, as
   fast, and V8's stack holds the same recursion or more (0.41 #1).
+- The WebAssembly module holds the regular expressions' matcher twice, where it held it four times (0.41
+  #13): the 11 KiB gzipped that it gives back are those that this version adds, so that the module is as
+  large as 0.40.0's.
+- In WebAssembly, an evaluation that goes past some 300 levels of `maxDepth` takes 5 to 40% more time, to
+  look at the engine's stack (0.41 #13). With `maxDepth` raised, V8's holds from 6% fewer levels of a
+  recursion than with 0.40.0 to 5% more.
+- For a WebAssembly module of one's own over `jlens-core` (0.41 #13): `memory::grow_ahead` grows its memory
+  ahead of its allocator, and, on wasm32 alone, `functions::use_pow` gives `$power` the host's, and
+  `stack::watch_engine` takes the size of the engine's stack too, and how many levels of a value fit in
+  a part of it, to look at it the more often the smaller it is.
+- `format_json` takes 12 to 24% less time for records on an Apple M1, a third of it for long texts, and 23 to 46%
+  less when it indents them (0.41 #13). `clone_json` takes 7 to 36% less for records, and 16% more for a value
+  nested 1,000 levels deep; `$string` takes 1 to 12% less for records, and a third of the time for long texts.
 - The VS Code extension bundles `minimatch` 11.0.22, instead of 11.0.12 (0.41 #1).
 
 ### Step counts

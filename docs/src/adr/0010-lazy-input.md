@@ -577,3 +577,22 @@ read every 256 steps (0.41 #11).
 3. **Once a read has failed the evaluation, no other is made**: the step that reads a level of each
    item of a list read the others too, each as long as the host takes, for a result that nothing
    would see.
+
+## Amendment: the clock within a read, in WebAssembly (0.41)
+
+A level is read in one call, which ran the getters and the `toJSON`s of up to 16,384 items: fifty
+getters of 50 ms took 2.5 s under a timeout of 100 ms (0.41 #13).
+
+1. **The helpers are given the time at which the timeout has passed**, and look at the clock between
+   the items of an array: after the first, after each one that took a millisecond, and every eight
+   of the others. Once it has passed they stop, and the evaluation fails with `D1012`, as after a
+   read.
+2. **An array read as JSON text looks too.** `JSON.stringify` runs the getters of all it is given, and
+   calls nothing between two items but a `toJSON`: one item in eight, and the first ones, are given
+   to it in an object whose `toJSON` looks at the clock and gives the item. The text is the same.
+3. **It costs 2 to 6% of an evaluation that reads an array, under a timeout alone.** Parts of an
+   array, sized by how long the ones before took, would have cost quick arrays more calls and stopped
+   no sooner where slow items come after quick ones.
+
+What one item holds is still read in one piece, as are the fields of an object read whole, and what
+`new Document(value)`, the bindings and `evaluateWithAudit` convert.

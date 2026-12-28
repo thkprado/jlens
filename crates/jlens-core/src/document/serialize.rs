@@ -61,8 +61,10 @@ pub(super) struct Serializer<'k> {
 impl<'k> Serializer<'k> {
     /// The level of the values of an array or object at `depth`, or the error of one nested
     /// more than [`MAX_NESTING`] levels deep, as `Document::new` fails. On WebAssembly, whose
-    /// stack cannot grow, the error of a stack too small comes first.
+    /// stack cannot grow, the error of a stack too small comes first, and the memory is grown
+    /// ahead of what the conversion allocates.
     fn nested(depth: usize) -> Result<usize> {
+        crate::memory::grow_ahead();
         if depth >= MAX_NESTING {
             return Err(too_deep());
         }

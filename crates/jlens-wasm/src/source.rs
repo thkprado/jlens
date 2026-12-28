@@ -30,7 +30,9 @@
 //! held whole, and so is one of more than [`TIMED_ITEMS`] under a timeout, looking at the clock
 //! between the parts; one of more than [`MAX_ITEMS`] is not read (0.40 #53). An array
 //! made longer by its `length` alone holds nothing in JavaScript, and each of its items is a
-//! `null` here. What a level read whole holds is still read in one call.
+//! `null` here. Under a timeout, the helper also looks at the clock between the items it reads in
+//! one call, whose getters and `toJSON`s may take any time, and stops once it is past (0.41 #13).
+//! What an item holds is still read in one go, and so are the fields of an object read whole.
 //!
 //! The arrays and objects of a level are the members of one [`Sources`], the list of their
 //! nodes that the helper returns, so that each costs one allocation. What the expression reads
@@ -60,12 +62,31 @@ const tagOf = Object.prototype.toString;
 const isRawJSON = JSON.isRawJSON ?? (() => false);
 const NO_KEYS = [];
 
+const clock = globalThis.performance;
+// Under a timeout, the items read between two looks at the clock, which takes some 30 ns.
+const PACE = 8;
+// What is thrown, and returned as `true`, once the timeout has passed while a level is read.
+const LATE = {};
+
+// The time at which a timeout of `timeout` milliseconds has passed, as the helpers take it in
+// `until`: 0 stands for no timeout.
+export function jlensUntil(timeout) {
+  return clock.now() + timeout;
+}
+
+// Whether JSON.stringify asks `v` for a `toJSON`: an object, which a function is too, or a BigInt.
+// V8 compares a `typeof` written where it is compared at no cost, and one kept in a variable as a
+// text: 1.5% of an evaluation that reads a list.
+function converts(v) {
+  return (typeof v === "object" && v !== null) || typeof v === "bigint" || typeof v === "function";
+}
+
 // The value JSON.stringify writes for `v`, the value of `key`: what `toJSON` returns, and a
 // boxed primitive unwrapped. The prototypes tell the objects that box nothing, almost all of them,
 // at no cost V8 shows (asking each object for its tag cost 3% of a sum, 0.40 #62); `unbox` tells
 // those they cannot. Only a boxed primitive given the prototype of a plain object is missed.
 function unwrap(v, key) {
-  if ((typeof v === "object" && v !== null) || typeof v === "bigint") {
+  if (converts(v)) {
     const toJSON = v.toJSON;
     if (typeof toJSON === "function") v = toJSON.call(v, key);
   }
@@ -115,12 +136,13 @@ function whole(up, length, n) {
   return stringify(v);
 }
 
-// The JSON text of `v`, undefined or null as `whole` says.
+// The JSON text of `v`, undefined or null as `whole` says, or true when it threw LATE.
 function stringify(v) {
   let json;
   try {
     json = JSON.stringify(v);
   } catch (e) {
+    if (e === LATE) return true;
     // Firefox runs out of stack with an InternalError.
     if (e instanceof RangeError || (e instanceof Error && e.name === "InternalError")) return null;
     throw e;
@@ -128,18 +150,29 @@ function stringify(v) {
   return typeof json === "string" ? json : undefined;
 }
 
-// The JSON text of the items `from` to `to` of `items`, as `whole` gives an array's. They are
-// read one by one, as JSON.stringify reads them, from an array that has the length the first
-// part read. An item's `toJSON` is given its index in `items`, not in the part.
-function partOf(items, from, to) {
+// The JSON text of the items `from` to `to` of `items`, as `whole` gives an array's, or true when
+// the time is past `until` before it is whole. They are read one by one, as JSON.stringify reads
+// them, from an array that has the length the first part read. An item's `toJSON` is given its
+// index in `items`, not in the part. Some items look at the clock, by a `toJSON` that gives them,
+// before JSON.stringify runs their getters: the first ones, and then one in PACE.
+function partOf(items, from, to, until) {
   const part = [];
   if (typeof part.toJSON === "function") return undefined;
   for (let i = from; i < to; i++) {
     let v = items[i];
-    if ((typeof v === "object" && v !== null) || typeof v === "bigint") {
+    if (converts(v)) {
       const item = v;
       const toJSON = item.toJSON;
-      if (typeof toJSON === "function") v = { toJSON: () => toJSON.call(item, String(i)) };
+      const own = typeof toJSON === "function";
+      const looks = until !== 0 && (i % PACE === 0 || i - from < 4);
+      if (own || looks) {
+        v = {
+          toJSON: () => {
+            if (looks && clock.now() > until) throw LATE;
+            return own ? toJSON.call(item, String(i)) : item;
+          },
+        };
+      }
     }
     part.push(v);
   }
@@ -191,8 +224,9 @@ function child(v, up, flat) {
 // cycle back to an ancestor passes through it again, so JSON.stringify sees it). An array of more
 // than `most` items is not read: its length is returned, for jlensPart to read it. An item past
 // the end of its array, which a getter may have shortened since its length was read, is
-// undefined, for the array to be read whole.
-export function jlensRead(node, kind, index, n, most) {
+// undefined, for the array to be read whole. True when the time was past `until` while an array
+// was read, which is then not read.
+export function jlensRead(node, kind, index, n, most, until) {
   const nums = [2];
   let text = "";
   const nested = [];
@@ -237,6 +271,7 @@ export function jlensRead(node, kind, index, n, most) {
     const items = up.v;
     const length = lengthOf(items);
     if (length > most) return length;
+    if (until !== 0 && (length > n || n === AGAIN)) return byItems(up, 0, length, flat, until);
     const json = whole(up, length, n);
     if (typeof json === "string") return json;
     if (json === null) flat = true;
@@ -265,35 +300,40 @@ export function jlensRead(node, kind, index, n, most) {
 // fields `keys` of each object, as jlensRead does a level of `n` values or fewer. A longer
 // array of objects (its first item one) is not returned as JSON text, but as `readItems` says;
 // one of more than `most` items as its length. Null for a node deeper than MAX_NESTING; an array
-// at MAX_NESTING, whose objects are below it, is read as a level, whose objects then fail.
-export function jlensItems(nodes, index, n, keys, most) {
+// at MAX_NESTING, whose objects are below it, is read as a level, whose objects then fail. True as
+// jlensRead gives it.
+export function jlensItems(nodes, index, n, keys, most, until) {
   const up = nodes[index];
   if (up.d > MAX_NESTING) return null;
   const items = up.v;
   const length = lengthOf(items);
   if (length > most) return length;
-  if (length <= n || up.d === MAX_NESTING) return jlensRead(nodes, 1, index, n, most);
+  if (length <= n || up.d === MAX_NESTING) return jlensRead(nodes, 1, index, n, most, until);
   const first = items[0];
-  if (!isObject(first)) return jlensRead(nodes, 1, index, n, most);
-  return readItems(up, 0, length, first, keys, up.flat);
+  if (!isObject(first)) return jlensRead(nodes, 1, index, n, most, until);
+  return readItems(up, 0, length, first, keys, up.flat, until);
 }
 
 // Reads the items `from` to `to` of the array of the node `nodes[index]`, as jlensRead (with no
 // `keys`) or jlensItems reads a level of that many.
-export function jlensPart(nodes, index, from, to, n, keys) {
+export function jlensPart(nodes, index, from, to, n, keys, until) {
   const up = nodes[index];
-  const items = up.v;
-  let flat = up.flat || n === AGAIN;
   if (keys !== undefined && up.d < MAX_NESTING) {
-    const first = items[from];
-    if (isObject(first)) return readItems(up, from, to, first, keys, up.flat);
+    const first = up.v[from];
+    if (isObject(first)) return readItems(up, from, to, first, keys, up.flat, until);
   }
+  return byItems(up, from, to, up.flat || n === AGAIN, until);
+}
+
+// Reads the items `from` to `to` of the array of the node `up` one by one: as JSON text, or value
+// by value when `flat` or when they have none.
+function byItems(up, from, to, flat, until) {
   if (!flat) {
-    const json = partOf(items, from, to);
-    if (typeof json === "string") return json;
+    const json = partOf(up.v, from, to, until);
+    if (typeof json === "string" || json === true) return json;
     if (json === null) flat = true;
   }
-  return readItems(up, from, to, items[from], undefined, flat);
+  return readItems(up, from, to, up.v[from], undefined, flat, until);
 }
 
 // Reads the items `from` to `to` of the array of the node `up`, `first` the first of them, value
@@ -302,7 +342,9 @@ export function jlensPart(nodes, index, from, to, n, keys) {
 // and the value of each key in turn, 0 for one JSON.stringify leaves out, 9 for one that throws
 // while it is read (a getter, a BigInt, a cycle, a text past the engine's longest string), left
 // to be read alone: a field fails when the expression reads it, as in a level of WHOLE values.
-function readItems(up, from, to, first, keys, flat) {
+// True when the time is past `until` before the last item, which looks at the clock after each
+// item that took a millisecond, and after PACE of the others.
+function readItems(up, from, to, first, keys, flat, until) {
   const items = up.v;
   const nums = [(to - from) * 2];
   let text = "";
@@ -337,7 +379,15 @@ function readItems(up, from, to, first, keys, flat) {
         return false;
     }
   };
+  let look = until === 0 ? -1 : from + 1;
+  let looked = 0;
   for (let i = from; i < to; i++) {
+    if (i === look) {
+      const now = clock.now();
+      if (now > until) return true;
+      look += now - looked > 1 ? 1 : PACE;
+      looked = now;
+    }
     const v = unwrap(i === from ? first : items[i], String(i));
     if (keys === undefined || !isObject(v)) {
       if (!put(v, up)) nums.push(1);
@@ -404,6 +454,8 @@ export function jlensDepth(nodes, index) {
 }
 "#)]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = jlensUntil)]
+    fn time_after(timeout: f64) -> Result<f64, JsValue>;
     #[wasm_bindgen(catch, js_name = jlensRead)]
     fn read_js(
         node: &JsValue,
@@ -411,6 +463,7 @@ extern "C" {
         index: u32,
         n: u32,
         most: u32,
+        until: f64,
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = jlensItems)]
     fn read_items_js(
@@ -419,7 +472,9 @@ extern "C" {
         n: u32,
         keys: &JsValue,
         most: u32,
+        until: f64,
     ) -> Result<JsValue, JsValue>;
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(catch, js_name = jlensPart)]
     fn read_part_js(
         nodes: &JsValue,
@@ -428,6 +483,7 @@ extern "C" {
         to: u32,
         n: u32,
         keys: &JsValue,
+        until: f64,
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = jlensField)]
     fn read_field_js(nodes: &JsValue, index: u32, key: &str) -> Result<JsValue, JsValue>;
@@ -470,8 +526,12 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// What `read` reads, `None` when it reads the value whole.
+    /// What `read` reads, `None` when it reads the value whole, or nests too deep for the stack left:
+    /// the levels below are then read whole.
     pub fn new(read: &Read) -> Option<Rc<Plan>> {
+        if jlens_core::stack::exhausted() {
+            return None;
+        }
         jlens_core::stack::grow(|| {
             let fields: Vec<_> = read
                 .fields()?
@@ -510,6 +570,9 @@ struct Shared {
     frame: usize,
     /// The most items of an array read in one call.
     most: u32,
+    /// The time, by the helpers' clock, past which they read no more items of an array; 0 for
+    /// none.
+    until: f64,
     /// The members of the levels read with a plan, each level's in a run from its `base`.
     members: RefCell<Vec<Member>>,
     /// The values of the fields written with their objects, in the order of their plans.
@@ -528,11 +591,12 @@ thread_local! {
 const SPARE_MEMBERS: usize = 1 << 12;
 
 impl Shared {
-    fn new(frame: usize, most: u32) -> Rc<Shared> {
+    fn new(frame: usize, most: u32, until: f64) -> Rc<Shared> {
         let (members, held, text) = SPARE.with_borrow_mut(std::mem::take);
         Rc::new(Shared {
             frame,
             most,
+            until,
             members: RefCell::new(members),
             held: RefCell::new(held),
             text: RefCell::new(text),
@@ -603,21 +667,25 @@ impl JsSource {
         scope: &Scope,
         options: &Options,
     ) -> JsSource {
-        let most = match options.timeout {
-            Some(_) => TIMED_ITEMS,
-            None => WHOLE_ITEMS,
+        let (most, until) = match options.timeout {
+            // The evaluation's own clock starts after this one, and tells whether it ends.
+            Some(timeout) => (
+                TIMED_ITEMS,
+                time_after(timeout.as_secs_f64() * 1e3 + 1.0).unwrap_or(0.0),
+            ),
+            None => (WHOLE_ITEMS, 0.0),
         };
         JsSource {
             value,
             plan,
-            shared: Shared::new(scope.frame(), most),
+            shared: Shared::new(scope.frame(), most, until),
         }
     }
 }
 
 impl<'a> Source<'a> for JsSource {
     fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
-        let parts = read_js(&self.value, INPUT, 0, 0, 0);
+        let parts = read_js(&self.value, INPUT, 0, 0, 0, 0.0);
         let parts = keep(&self.shared, parts)?;
         write(
             array(&self.shared, parts)?,
@@ -698,15 +766,15 @@ impl Nested {
 
 impl Nested {
     /// Reads values of member `index` with `read`, given the number of values above which they
-    /// are read as JSON text: `None` when they were, and written to `sink`; otherwise what
-    /// `read` returned.
+    /// are read as JSON text, and the time past which they are not: `None` when they were, and
+    /// written to `sink`; otherwise what `read` returned.
     fn read_text(
         &self,
         index: u32,
         sink: &mut Sink<'_, '_>,
-        read: impl Fn(u32) -> Result<JsValue, JsValue>,
+        read: impl Fn(u32, f64) -> Result<JsValue, JsValue>,
     ) -> Result<Option<JsValue>, String> {
-        let parts = keep(&self.shared, read(WHOLE))?;
+        let parts = self.read_in_time(WHOLE, sink, &read)?;
         let Some(text) = parts.as_string() else {
             return Ok(Some(parts));
         };
@@ -718,7 +786,25 @@ impl Nested {
         }
         // Text that does not parse (a lone surrogate, or nesting too deep): the values are read
         // again, one by one, and the levels below them too (`AGAIN`).
-        keep(&self.shared, read(u32::MAX)).map(Some)
+        self.read_in_time(u32::MAX, sink, &read).map(Some)
+    }
+
+    /// What `read` returns, given `n` and the time past which it reads no more: when it is, the
+    /// evaluation fails.
+    fn read_in_time(
+        &self,
+        n: u32,
+        sink: &Sink<'_, '_>,
+        read: &impl Fn(u32, f64) -> Result<JsValue, JsValue>,
+    ) -> Result<JsValue, String> {
+        let parts = keep(&self.shared, read(n, self.shared.until))?;
+        if self.shared.until == 0.0 || parts.as_bool() != Some(true) {
+            return Ok(parts);
+        }
+        sink.check_limits()?;
+        // The evaluation's own clock has some time left, which the two start apart for: the level
+        // is read whatever it takes.
+        keep(&self.shared, read(n, 0.0))
     }
 
     /// Reads the array of `length` items that member `index` is, [`PART`] at a time, looking at the
@@ -743,7 +829,7 @@ impl Nested {
             sink.check_limits()?;
             sink.reserve((length - from) as usize);
             let to = (from + PART).min(length);
-            let read = |n| read_part_js(&self.nodes, index, from, to, n, &keys);
+            let read = |n, until| read_part_js(&self.nodes, index, from, to, n, &keys, until);
             if let Some(parts) = self.read_text(index, sink, read)? {
                 write(array(&self.shared, parts)?, sink, &self.shared, plan)?;
             }
@@ -761,9 +847,10 @@ impl<'a> Sources<'a> for Nested {
         let items = plan
             .as_ref()
             .filter(|plan| array && !plan.keys.is_undefined());
-        let read = |n| match items {
-            Some(plan) => read_items_js(&self.nodes, index, n, &plan.keys, self.shared.most),
-            None => read_js(&self.nodes, LEVEL, index, n, self.shared.most),
+        let most = self.shared.most;
+        let read = |n, until| match items {
+            Some(plan) => read_items_js(&self.nodes, index, n, &plan.keys, most, until),
+            None => read_js(&self.nodes, LEVEL, index, n, most, until),
         };
         let parts = self.read_text(index, sink, read)?;
         let Some(parts) = parts else { return Ok(()) };
@@ -829,7 +916,7 @@ impl<'a> Sources<'a> for Nested {
         let Ok(item) = u32::try_from(item) else {
             return Ok(false);
         };
-        let parts = read_js(&self.nodes, ITEM, index, item, 0);
+        let parts = read_js(&self.nodes, ITEM, index, item, 0, 0.0);
         let parts = keep(&self.shared, parts)?;
         // Past the end of an array shortened since its length was read: read whole, the array
         // has no such item.

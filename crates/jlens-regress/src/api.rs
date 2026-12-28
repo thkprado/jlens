@@ -606,10 +606,13 @@ impl Regex {
             "start index is not on a char boundary"
         );
         let asked = core::cell::Cell::new(0_u64);
-        let counting = || {
+        let mut counting = || {
             asked.set(asked.get() + 1);
             interrupt.should_stop()
         };
+        // Behind a pointer: each type of interrupt has a backtracker of its own, some 60 KB of
+        // WebAssembly, which these searches share with any other that gives one as they do.
+        let counting: &mut dyn FnMut() -> bool = &mut counting;
         let mut executor = classicalbacktrack::BacktrackExecutor::with_interrupt(
             &self.cr,
             text,

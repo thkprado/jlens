@@ -95,7 +95,7 @@ fn with_frame<R>(frame: usize, f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
 /// The JavaScript functions of one evaluation. Dropping it releases them.
 pub struct Scope {
     frame: usize,
-    _entry: Entry,
+    entry: Entry,
 }
 
 impl Scope {
@@ -103,10 +103,19 @@ impl Scope {
     /// `D1011` when the stack is close to exhaustion, as in a host function that evaluates an
     /// expression that calls it, before the evaluation holds anything.
     pub fn enter(offsets: &Rc<Offsets>) -> Result<Scope, JsValue> {
-        let Some(entry) = Entry::new() else {
-            return Err(js_error(&Error::new("D1011"), offsets));
-        };
-        Ok(FRAMES.with(|frames| {
+        match Entry::new() {
+            Some(entry) => Ok(Scope::within(entry, offsets)),
+            None => Err(js_error(&Error::new("D1011"), offsets)),
+        }
+    }
+
+    /// A scope for a call that reads the functions of the bindings and does not evaluate.
+    pub fn aside(offsets: &Rc<Offsets>) -> Scope {
+        Scope::within(Entry::aside(), offsets)
+    }
+
+    fn within(entry: Entry, offsets: &Rc<Offsets>) -> Scope {
+        FRAMES.with(|frames| {
             let mut frames = frames.borrow_mut();
             frames.push(Frame {
                 functions: Vec::new(),
@@ -118,9 +127,9 @@ impl Scope {
             });
             Scope {
                 frame: frames.len() - 1,
-                _entry: entry,
+                entry,
             }
-        }))
+        })
     }
 
     /// A host function that calls `function`, bound as `$name`. Without a signature, its arity
@@ -172,6 +181,11 @@ impl Scope {
     /// The scope's frame, which a [`JsSource`](crate::source::JsSource) keeps its exception in.
     pub(crate) fn frame(&self) -> usize {
         self.frame
+    }
+
+    /// Whether what ran in this scope, with no other entered since, found the stack short.
+    pub(crate) fn ran_short(&self) -> bool {
+        self.entry.ran_short()
     }
 }
 

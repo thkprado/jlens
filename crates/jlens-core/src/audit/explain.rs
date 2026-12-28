@@ -134,6 +134,9 @@ fn explain_node(
     judged: Option<Judged>,
     out: &mut Vec<ExplanationLine>,
 ) {
+    if crate::stack::exhausted() {
+        return;
+    }
     let shown = is_check(n) || judged.is_some_and(|judged| judged.operand);
     let child_depth = if shown { depth + 1 } else { depth };
     let annotated = annotated(n);

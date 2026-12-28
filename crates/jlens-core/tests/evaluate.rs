@@ -4177,6 +4177,25 @@ fn a_year_not_in_digits_is_whole_and_parse_int_reads_hexadecimal() {
     );
 }
 
+/// The letters of an integer add powers of 26, which jsonata-js has from `Math.pow`, rounded once
+/// each: products of products gave another last digit from 18 letters on (0.41 #13).
+#[test]
+fn an_integer_of_many_letters_is_that_of_jsonata_js() {
+    for (letters, expected) in [
+        ("xebcidsvaaoplgfjhu", 2.743_347_011_728_911e25),
+        ("qzmzmlzrmebxcvhpbpd", 5.312_425_769_534_301e26),
+        ("fifcazxjaynwlnbghgim", 4.871_056_388_151_229e27),
+        ("hhxbqmawohoyztxtxzywe", 1.662_674_684_587_495_5e29),
+    ] {
+        let source = format!("$parseInteger('{letters}', 'a')");
+        assert_eq!(
+            eval(&source, json!(null)),
+            Some(json!(expected)),
+            "{source}"
+        );
+    }
+}
+
 /// Small differences from jsonata-js 2.3.1, a fourth pass, each checked there (0.39 #18).
 #[test]
 fn small_differences_from_jsonata_js_fourth_pass() {

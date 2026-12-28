@@ -8,7 +8,7 @@ You need Rust 1.88 or later (stable). Some tasks need more:
 
 | Task | Needs |
 |---|---|
-| The WebAssembly package | the `wasm32-unknown-unknown` target; `wasm-bindgen-cli` at the version in `Cargo.lock`; Node.js 20+ |
+| The WebAssembly package | the `wasm32-unknown-unknown` target; `wasm-bindgen-cli` at the version in `Cargo.lock`; Node.js 22+ |
 | Browser tests | Chrome, Chromium or Edge (`JLENS_BROWSER` to choose) |
 | The Python package | [uv](https://docs.astral.sh/uv/), which brings maturin and pytest at the versions CI uses (the [Python guide](docs/src/guides/python.md#building-from-source)) |
 | The VS Code extension | Node.js 24.5+ and `npm ci` in `editors/vscode` |

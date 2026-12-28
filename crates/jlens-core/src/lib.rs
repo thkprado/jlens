@@ -47,6 +47,7 @@ pub mod input;
 mod json;
 mod lexer;
 mod map;
+pub mod memory;
 mod offsets;
 pub mod output;
 mod parser;
@@ -230,7 +231,9 @@ impl Expression {
     /// ([`reads::Read::cut`]), the expression gives the same result or error code. See the
     /// [`reads`] module.
     ///
-    /// The analysis runs on each call, in time linear in the size of the expression.
+    /// The analysis runs on each call, in time linear in the size of the expression. On
+    /// WebAssembly, whose stack cannot grow, one that runs short of it gives up: everything is
+    /// read (`stack::Entry::ran_short` tells it).
     ///
     /// [ADR 0016]: https://github.com/thkprado/jlens/blob/main/docs/src/adr/0016-fields-read.md
     pub fn reads(&self) -> reads::Reads {

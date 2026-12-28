@@ -530,6 +530,15 @@ const KEYS_AT_ONCE: usize = 4_096;
 /// steps late. What waits for the host reads it too: a host function's call, a source's read.
 const CLOCK_EVERY: u64 = 256;
 
+/// The steps an evaluation with `left` of its budget takes before its next checkpoint: all of them
+/// without a timeout, but on WebAssembly, where it looks at the memory too ([`crate::memory`]).
+fn until_checkpoint(left: u64, timeout: Option<Duration>) -> u64 {
+    match timeout.is_some() || cfg!(target_arch = "wasm32") {
+        true => left.min(CLOCK_EVERY),
+        false => left,
+    }
+}
+
 /// The length from which a string or regex literal's comparison with the one kept for its node,
 /// or its copy, counts its bytes, at the next step: shorter, they cost less than 64 visits.
 const LONG_LITERAL: usize = 1024;
@@ -661,6 +670,7 @@ pub(crate) struct Evaluator<'t, 'a> {
 impl value::Poll for Evaluator<'_, '_> {
     fn poll(&self, steps: u64) -> Result<()> {
         self.charge(steps)?;
+        crate::memory::grow_ahead();
         self.timeout()?;
         self.watch()
     }
@@ -874,8 +884,8 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
         let func = self.args.get(index).cloned().unwrap_or_default();
         let args = args
             .iter()
-            .map(|a| a.as_ref().map_or(Value::Undefined, Value::from_json))
-            .collect();
+            .map(|a| a.as_ref().map_or(Ok(Value::Undefined), Value::given))
+            .collect::<Result<_>>()?;
         // A host function calls back as jsonata-js's closure would: with no input.
         let result = ev.callback(&func, args, self.env, false)?;
         finish(&result, ev.limits.max_result_size, &**ev)?;
@@ -953,10 +963,7 @@ fn evaluate_above<'t, 'a, 'v, R>(
         return Err(Error::new("S0500").at(Default::default(), 0));
     }
     let budget = limits.max_steps.unwrap_or(u64::MAX);
-    let first = match limits.timeout {
-        Some(_) => budget.min(CLOCK_EVERY),
-        None => budget,
-    };
+    let first = until_checkpoint(budget, limits.timeout);
     let limits_cancel = limits.cancel_token.is_some();
     let started = limits.timeout.map(|_| Instant::now());
     if let Some(shared) = &source
@@ -1000,17 +1007,23 @@ fn evaluate_above<'t, 'a, 'v, R>(
     // or a document and holds no frame, so the variables are set before the frame is made, and
     // the frame goes on `cyclic` only when the expression binds a function in it (0.35 #9).
     let mut vars = Vars::Empty;
-    for (name, value) in variables {
-        if name == HOST_CLONE {
-            continue;
+    let set = crate::stack::whole(|| {
+        for (name, value) in variables {
+            if name == HOST_CLONE {
+                continue;
+            }
+            if name == "clone" {
+                vars.set(HOST_CLONE, value.clone());
+            }
+            // The input takes the place of a variable named `$`, as it did when it was bound.
+            if name != "$" {
+                vars.set(name, value);
+            }
         }
-        if name == "clone" {
-            vars.set(HOST_CLONE, value.clone());
-        }
-        // The input takes the place of a variable named `$`, as it did when it was bound.
-        if name != "$" {
-            vars.set(name, value);
-        }
+    });
+    // A variable nested too deep for the stack was not converted whole ([`Value::from_json`]).
+    if set.is_none() {
+        return Err(Error::new("D1011"));
     }
     let mut env = Rc::new(Frame {
         vars: RefCell::new(vars),
@@ -1363,12 +1376,10 @@ impl<'a> Evaluator<'_, 'a> {
                 Error::new("U1006").with("value", self.limits.max_steps.unwrap_or(u64::MAX))
             );
         };
-        let next = match self.limits.timeout {
-            Some(_) => left.min(CLOCK_EVERY),
-            None => left,
-        };
+        let next = until_checkpoint(left, self.limits.timeout);
         self.steps.set(next);
         self.reserve.set(left - next);
+        crate::memory::grow_ahead();
         self.timeout()
     }
 
@@ -1517,7 +1528,7 @@ impl<'a> Evaluator<'_, 'a> {
             );
         }
         let mut stopped = None;
-        let found = searcher.find_from(from, || {
+        let mut poll = || {
             // Each poll reads the clock: one stands for 1,024 steps of the backtracker.
             stopped = self
                 .charge(1)
@@ -1525,7 +1536,11 @@ impl<'a> Evaluator<'_, 'a> {
                 .and_then(|()| self.cancelled())
                 .err();
             stopped.is_some()
-        });
+        };
+        // Behind a pointer, as `Regex::find_from_counted` gives its own: a closure would have a
+        // backtracker compiled for it alone, 5% of the WebAssembly module (0.41 #13).
+        let poll: &mut dyn FnMut() -> bool = &mut poll;
+        let found = searcher.find_from(from, poll);
         // A search the closure did not stop outgrew its backtrack stack.
         match found {
             Ok(m) => Ok(m),
@@ -1726,11 +1741,12 @@ impl<'a> Evaluator<'_, 'a> {
     #[cfg_attr(target_arch = "wasm32", inline(always))]
     #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn eval_grow(&mut self, expr: &Node, input: &Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
-        if crate::stack::above(self.stack_floor) {
-            return self.eval_inner(expr, input, env);
-        }
+        // Only on WebAssembly, whose stack does not grow: what is not exhausted runs as it is.
         if crate::stack::exhausted() {
             return Err(self.too_deep());
+        }
+        if cfg!(target_arch = "wasm32") || crate::stack::above(self.stack_floor) {
+            return self.eval_inner(expr, input, env);
         }
         self.grown(|ev| ev.eval_inner(expr, input, env))
     }
@@ -1783,6 +1799,8 @@ impl<'a> Evaluator<'_, 'a> {
     /// Evaluates a node a level deeper, the level given back on an error too: a host function
     /// that calls a function back can catch its error and go on (0.38 #23).
     fn eval_inner(&mut self, expr: &Node, input: &Value<'a>, env: &Env<'a>) -> Result<Value<'a>> {
+        let level = crate::stack::Level::new();
+        level.hold();
         self.depth += 1;
         let result = self.eval_node(expr, input, env);
         self.depth -= 1;
@@ -3851,10 +3869,10 @@ impl<'a> Evaluator<'_, 'a> {
             },
             _ => Value::Null,
         };
-        let deep = !crate::stack::above(self.stack_floor);
-        if deep && crate::stack::exhausted() {
+        if crate::stack::exhausted() {
             return Err(self.too_deep());
         }
+        let deep = !cfg!(target_arch = "wasm32") && !crate::stack::above(self.stack_floor);
         self.depth += 1;
         let result = if deep {
             self.grown(|ev| {
@@ -4905,8 +4923,8 @@ fn recurse_descendants<'a>(
     depth: usize,
     visits: &mut Visits<'_>,
 ) -> Result<()> {
-    if matches!(input, Value::Array(_) | Value::Object(_)) && depth >= value::MAX_NESTING {
-        return Err(value::too_deep());
+    if matches!(input, Value::Array(_) | Value::Object(_)) {
+        visits.enter(depth)?;
     }
     let nested = |v: &Value<'a>, out: &mut Vec<Value<'a>>, visits: &mut Visits<'_>| {
         visits.visit()?;

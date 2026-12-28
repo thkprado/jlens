@@ -7,6 +7,8 @@
 # `module::<Type as Trait>::method`; `module::<Type as *>` lists every impl of the type.
 # `wasm32: crate::path` lists a cycle that only `stack::grow` guards, which does nothing in
 # wasm32, without hiding it from the check of the other targets.
+# `looks: crate::path` names a function that looks at the stack in wasm32 and by whose answer its
+# callers stop: a recursion through it is guarded there.
 # `json: crate::path` lists a function of the core, the schema crate or the bindings that clones,
 # compares, writes, copies, drops, holds, converts or deserializes a `serde_json::Value` as
 # `serde_json` does, by recursion, without hiding a cycle of its own.
@@ -30,7 +32,6 @@ jlens-core::functions::merge_sort  Halves its input: logarithmic depth.
 jlens-core::functions::boolean  any_true calls it on the leaves of an array only, never on an array: two levels.
 jlens-core::functions::strings::substring_range  Calls itself once, with a start of 0, which does not recurse again.
 jlens-core::functions::collections::FirstFields::kept_level  One level per level of the keys the expression names, which the parser caps at 1,000 levels.
-jlens-core::reads::<Read as Serialize>::serialize  A Read is as deep as the expression's paths, whose steps the parser caps at 1,000 levels (U1001).
 jlens-core::eval::Evaluator::ropes_read  The poll it reaches through `visit` reads the ropes again only once as many bytes were copied since, a count this read reset: two levels.
 jlens-core::eval::Evaluator::transform  Applies the transform's `$clone` copy, a built-in function, which applies nothing further.
 jlens-core::eval::Evaluator::apply_inner  A partial application's target is a built-in, host, transform or regex function, never a partial application: one level more. One of a lambda evaluates the lambda's body, which `eval` guards.
@@ -53,7 +54,8 @@ json: jlens-core::debug::raw_tree  For `jlens ast --raw`, which runs on the CLI'
 json: jlens-core::debug::tokens  Converts a literal: `true`, `false` or `null`.
 json: jlens-core::document::serialize::json_key  Converts a map of one key to `null`.
 refuses: jlens-core::document::serialize::json_key  Refuses what is not that map.
-json: jlens-core::json::*  The walks that stand for `serde_json`'s, on a stack that grows: what they leave to it is a scalar.
+json: jlens-core::json::*  The walks that stand for `serde_json`'s, without recursion or on a stack that grows: what they leave to it holds no array or object.
+jlens-core::json::write  Calls itself for `SHALLOW` (16) levels alone; `write_deep`, which does not, writes the rest.
 refuses: jlens-core::json::drop_json  Leaves a scalar to the compiler's drop.
 json: jlens-core::value::copy_json  Clones a string, a boolean or `null`: it copies arrays and objects itself, through `nest`.
 jlens-core::text::<Joined as Drop>::drop  Takes its parts out and drops them in a loop: the drop of its fields finds none.
@@ -66,7 +68,6 @@ jlens-core::reads::<Read as Drop>::drop  `Read`s nest at most `MAX_DEPTH` (100) 
 jlens-core::reads::<Read as PartialEq>::eq  `Read`s nest at most `MAX_DEPTH` (100) levels, which a thread of 128 KiB holds in a release build.
 
 # jlens-core: false, a method of the same name of another type, which the check cannot tell
-jlens-core::document::<CutSeed as Visitor>::visit_map  Calls ValueSeed's visit_map, which counts the depth (`deeper`).
 jlens-core::eval::<HostCaller as Poll>::*  Calls the evaluator's method of the same name, through its RefCell.
 jlens-core::value::<Detail as Poll>::*  Calls the method of the same name of the poll it wraps, the evaluation's: an error's detail is written with no detail of its own, so that no Detail wraps another.
 jlens-core::value::<Value as Inspect>::signature_symbol  Calls Value's inherent method of the same name.
@@ -75,18 +76,19 @@ jlens-core::value::LazyItems::len  Calls the len of the items it reads.
 jlens-core::value::Object::read_field  Calls a source's read_field.
 jlens-core::document::serialize::<Object as Drop>::drop  A serializer's object, which holds values; the check takes `value::Object`, whose drop goes through `nested_drop`, for it, by their name.
 
-# jlens-core: wasm32, where V8's stack, about 1 MiB, runs out before the module's own stack of 4 MiB,
-# which `exhausted` measures: these walks are bounded, and the JS suite walks values and syntax
-# trees at their limits (`suite.mjs`, "deep recursion and nesting fail cleanly").
-wasm32: jlens-core::ast::*  Syntax trees, which the parser caps at 1,000 levels.
-wasm32: jlens-core::audit::*  Audit trees nest at most `MAX_TREE_DEPTH` (250) levels, and the values they capture at most 1,000.
-wasm32: jlens-core::document::<CutSeed as DeserializeSeed>::deserialize  Documents nest at most 1,000 levels (`MAX_NESTING`).
-wasm32: jlens-core::eval::recurse_descendants  Values nest at most 1,000 levels (`MAX_NESTING`).
-wasm32: jlens-core::json::*  Values nest at most 1,000 levels (`MAX_NESTING`).
-wasm32: jlens-core::parser::*  The parser stops at 1,000 levels of nesting.
-wasm32: jlens-core::process::*  Syntax trees, which the parser caps at 1,000 levels.
-wasm32: jlens-core::reads::*  Syntax trees, which the parser caps at 1,000 levels, and `Read`s, at most `MAX_DEPTH` (100).
-wasm32: jlens-core::value::*  Values nest at most 1,000 levels (`MAX_NESTING`).
+# jlens-core: wasm32, where the stack does not grow. The engine's own, 390 KiB in a Web Worker of
+# Safari, runs out before the module's of 4 MiB, by an exception that no destructor sees: every
+# recursion over a tree or a value stops where little is left, and what cannot fail gives less than
+# the whole, which `Entry::ran_short` tells the package's call, for it to fail (0.41 #13). None is
+# bounded by what was walked before it: a function that JavaScriptCore has not optimized yet takes
+# several times the stack of one that it has.
+looks: jlens-core::ast::walk_on  Fails, and with it the walk of what holds the child.
+looks: jlens-core::parser::Parser::deeper  Fails the parse.
+looks: jlens-core::value::DeepHasher::enter  Gives no hash, and keeps the error.
+looks: jlens-core::value::Visits::enter  Fails the walk.
+wasm32: jlens-core::ast::<Node as Clone>::clone  The package clones no syntax tree.
+wasm32: jlens-core::audit::<AuditNode as Clone>::clone  The package clones no audit.
+wasm32: jlens-core::reads::Read::cut  The package cuts a document's text as it parses it, never a value.
 
 # jlens-regress
 jlens-regress::*  Upstream's code, ported one commit at a time (ADR 0009, 0020): its recursions are upstream's, over patterns its parser caps at MAX_NESTING_DEPTH, and most cycles found are false (the trait methods of its input types). The guard is in its callers: jlens-core and jlens-schema compile and match under jlens_core::stack::with_headroom, with the stack regex_compile_headroom and regex_match_headroom give, which a test on threads of 192 KiB to 1 MiB checks (0.40 #26).
@@ -131,10 +133,10 @@ json: jlens-schema::shape::Shape::observe_within  Clones a string or a number of
 json: jlens-schema::uses::<ListedField as *>  Values of a shape.
 json: jlens-schema::uses::<Use as *>  Values of a shape.
 
-# jlens-schema: wasm32, as jlens-core's.
-wasm32: jlens-schema::jsonschema::*  Shapes nest as deep as the values they are inferred from (1,000 levels), the paths of overrides (1,000 steps) or a schema the reader allows.
-wasm32: jlens-schema::service::regex_literals  Syntax trees, which the parser caps at 1,000 levels.
-wasm32: jlens-schema::shape::*  Shapes nest as deep as the values they are inferred from (1,000 levels), the paths of overrides (1,000 steps) or a schema the reader allows.
+# jlens-schema: wasm32, as jlens-core's. Shapes nest at most 64 levels (`shape::MAX_LEVELS`).
+wasm32: jlens-schema::jsonschema::Shape::without_state  The package compares no shapes read back.
+wasm32: jlens-schema::shape::<Shape as Serialize>::serialize  The package gives a shape as a JSON Schema.
+wasm32: jlens-schema::shape::Shape::type_summary  The package's summaries are the service's.
 
 # jlens-wasm
 jlens-wasm::source::<Plan as Drop>::drop  A plan is as deep as the `Read` it is made from: at most `MAX_DEPTH` (100) levels.
@@ -145,7 +147,4 @@ json: jlens-wasm::service::LanguageService::diagnostics  Converts a list of diag
 json: jlens-wasm::service::LanguageService::hover  Converts a hover, a few levels deep.
 json: jlens-wasm::service::LanguageService::rename  Converts a list of edits, each a few levels deep.
 json: jlens-wasm::service::LanguageService::result_type  Converts a `ResultType` and its check, a few levels deep.
-wasm32: jlens-wasm::convert::convert_audit_spans::walk  Audit trees nest at most `MAX_TREE_DEPTH` (250) levels.
-wasm32: jlens-wasm::source::Plan::new  A plan is as deep as the `Read` it is made from: at most `MAX_DEPTH` (100) levels.
-jlens-wasm::convert::convert_spans  Walks JSON that serde_json has just built from a syntax tree or a language-service result, which the parser caps at 1,000 levels.
 jlens-wasm::convert::timestamp  Evaluates a jlens_core::Expression, not the package's Expression.

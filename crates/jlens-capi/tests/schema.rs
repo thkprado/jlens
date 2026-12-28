@@ -806,10 +806,9 @@ fn renames_fail_with_the_codes_of_the_c_api() {
     assert_eq!(error(rename(r#"{"a.b": 1}"#)), renames("U2005"));
     assert_eq!(error(rename(r#"{"a.b": "c.b"}"#)), renames("U2005"));
     assert_eq!(json(rename(r#"{"a.b": "a.c"}"#))["text"], json!("a.c"));
+    // Not the expression's handle: a buffer of another test may have the same.
     assert_eq!(
-        error(reply(jlens_service_rename(
-            renaming, expression, expression
-        ))),
+        error(reply(jlens_service_rename(renaming, expression, u64::MAX))),
         ("U2002".to_owned(), Some("buffer".to_owned()))
     );
     assert_eq!(jlens_expression_free(expression), 1);

@@ -34,7 +34,10 @@ export type Callable = ((...args: any[]) => unknown) & { readonly arity: number 
  * `Infinity` throw a `TypeError`, as other invalid values do.
  */
 export interface EvaluateOptions {
-  /** Maximum duration of one evaluation, in milliseconds (error `D1012`). */
+  /**
+   * Maximum duration of one evaluation, in milliseconds (error `D1012`). A host function, a getter
+   * or a `toJSON` is not stopped while it runs: the evaluation ends once it returns.
+   */
   timeout?: number | null;
   /** Maximum evaluation depth (default 500; error `D1011`). */
   maxDepth?: number | null;
@@ -834,7 +837,8 @@ export class Expression {
   /**
    * Evaluates the expression and records how the result was reached. Evaluation errors are
    * reported in the returned `error`, not thrown; an exception of a host function is reported
-   * with its `code` (or its `name`) and its `message`.
+   * with its `code` (or its `name`) and its `message`. Throws a `JlensError` (`D1011`) when the
+   * engine's stack has no room to write the audit, which nests as deep as the values it holds.
    */
   evaluateWithAudit(
     input?: unknown,
@@ -853,6 +857,8 @@ export class Expression {
    * The fields of the input and of the bindings the expression reads: an input cut down to them
    * gives the same result. The functions in `bindings`, and those registered on the expression,
    * read only their arguments; a call to a function it does not know reads its context whole.
+   * Throws a `JlensError` (`D1011`) for an expression nested deeper than the engine's stack has
+   * room to follow, as where the JavaScript that calls has taken most of it.
    */
   reads(bindings?: Bindings | null): Reads;
   /**
@@ -864,11 +870,15 @@ export class Expression {
    * only a binding of its name refuses there.
    */
   builtins(): string[];
-  /** The processed syntax tree, as plain objects. */
+  /**
+   * The processed syntax tree, as plain objects. Throws a `JlensError` (`D1011`) for one nested
+   * deeper than the engine's stack has room to write, as `reads()`.
+   */
   ast(): AstNode;
   /**
-   * Releases the compiled expression. Never while it evaluates (from a host function, a getter
-   * of the input or a `toJSON` it calls): it throws then, and the expression's memory is lost.
+   * Releases the compiled expression: at once, or when the evaluation ends that it is called from
+   * (by a host function, a getter of the input or a `toJSON` it calls). The expression then throws
+   * a `TypeError` when it is called, and freeing it again does nothing.
    */
   free(): void;
   [Symbol.dispose](): void;
@@ -889,18 +899,21 @@ export class Document {
   static fromJson(text: string, read?: Read | null): Document;
   /**
    * The document as a JavaScript value. `JSON.stringify` calls it, so that a `Document` given
-   * where a value is expected (the input of `evaluate`, a binding) reads as its contents.
+   * where a value is expected (the input of `evaluate`, a binding) reads as its contents. Throws a
+   * `JlensError` (`D1011`) for one nested deeper than the engine's stack has room to write, as
+   * where the JavaScript that calls has taken most of it.
    */
   toJSON(): unknown;
   /**
    * The bytes the document holds in the module's memory: its arrays, objects, keys and strings,
    * as asked of the allocator. It walks the document, in about a quarter of the time its
-   * conversion took. A document holds no text beside them.
+   * conversion took, and throws as `toJSON()` does. A document holds no text beside them.
    */
   memorySize(): number;
   /**
-   * Releases the document. Never while an expression evaluates it (from a host function): it
-   * throws then, and the document's memory is lost.
+   * Releases the document: at once, or when the evaluation ends that reads it and that it is
+   * called from (by a host function). The document then throws a `TypeError` when it is called or
+   * given to `evaluateDocument`, and freeing it again does nothing.
    */
   free(): void;
   [Symbol.dispose](): void;
@@ -929,7 +942,8 @@ export class LanguageService {
    * A service made from one object of options, each optional: `new LanguageService({ schema })`.
    * With no options, functions and variables are still completed. Throws a `TypeError` for
    * options not in their form, and for a call in the form before 0.35, whose arguments were
-   * positional: a schema in place of the options, or more than one argument.
+   * positional: a schema in place of the options, or more than one argument; and a `JlensError`
+   * (`D1011`) for a schema nested deeper than the engine's stack has room to read.
    *
    * An `offset` is in UTF-16 code units, a number that is whole and from 0; past the end of the
    * text, it is the end. Any other offset (`-1`, `1.5`, `NaN`, `null`, `"3"`) throws a
@@ -983,6 +997,7 @@ export class LanguageService {
    * to the same path, a name holding a backquote.
    */
   rename(text: string, renames: Record<string, string>): Renamed;
+  /** Releases the service, which then throws a `TypeError` when it is called. */
   free(): void;
   [Symbol.dispose](): void;
 }
@@ -1041,7 +1056,8 @@ export function unionRead(reads: Read[]): Read;
  * What a load of `schema` does not read, with the documents that `sources` gives: the `$ref`s
  * it does not follow. A `LanguageService` made of the same schema and sources leaves their
  * places unknown, so that nothing is warned under them. Throws a `TypeError` for a document
- * that is not a schema, or sources not in their form.
+ * that is not a schema, or sources not in their form, and a `JlensError` (`D1011`) as the
+ * constructor of `LanguageService` does.
  */
 export function schemaReport(schema: JsonSchema, sources?: SchemaSources | null): LoadReport;
 
@@ -1060,7 +1076,8 @@ export function usesChanges(old: Uses, current: Uses): UsesChanges;
  * `"items[].type"`.
  * Paths missing from the samples are declared; a malformed path or override, or a path of more
  * than 64 steps, throws a `TypeError`. The schema describes 64 levels of fields and items, those
- * a `LanguageService` reads: what is deeper in a sample is left unknown.
+ * a `LanguageService` reads: what is deeper in a sample is left unknown. Throws a `JlensError`
+ * (`D1011`) for samples nested deeper than the engine's stack has room to read.
  */
 export function inferSchema(
   samples: unknown[],

@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use crate::error::{Error, Result};
-use crate::functions::{Decimal, radix_value};
+use crate::functions::{Decimal, pow, radix_value};
 use crate::value::{Poll, Visits, is_js_space, js_number};
 
 const FEW: [&str; 20] = [
@@ -193,15 +193,20 @@ fn words_to_number(text: &str) -> f64 {
     let table = word_values();
     static SPLITTER: LazyLock<regress::Regex> =
         LazyLock::new(|| regress::Regex::new(r",\s|\sand\s|[\s\\-]").expect("valid regex"));
-    let splitter = &*SPLITTER;
+    // As the evaluation searches, not by `Regex::find_iter`: it and `Regex::find` would be the
+    // only ones to use the backtracker compiled for them, 60 KB of WebAssembly (0.41 #13).
+    let mut splitter = SPLITTER.searcher(text);
+    let mut from = 0;
+    let matches = std::iter::from_fn(|| {
+        let found = splitter.find_from(from, regress::NoInterrupt).ok()??;
+        from = found.end();
+        Some(found.range)
+    });
     // The words are read as they are found, not collected first, and the first that is no
     // number makes the whole NaN, as it would at the end: a million spaces took 1.7 s
     // (0.39 #42).
     let mut last = 0;
-    let ends = splitter
-        .find_iter(text)
-        .map(|m| m.range)
-        .chain(std::iter::once(text.len()..text.len()));
+    let ends = matches.chain(std::iter::once(text.len()..text.len()));
     let mut segs = vec![0.0];
     for range in ends {
         let part = &text[last..range.start];
@@ -301,7 +306,8 @@ fn letters_to_decimal(letters: &str, a: char) -> f64 {
         .chars()
         .rev()
         .enumerate()
-        .map(|(i, c)| (c as i64 - a as i64 + 1) as f64 * 26f64.powi(i as i32))
+        // Not `powi`, whose products round more than once from 26^17 on: `Math.pow` rounds once.
+        .map(|(i, c)| (c as i64 - a as i64 + 1) as f64 * pow(26.0, i as f64))
         .sum()
 }
 
@@ -1449,7 +1455,7 @@ fn write_component(
         if m.component == 'Y' && m.n != -1 {
             // `Math.pow(10, n)`: a width past 32 bits stays itself (`[Y,1--4294967294]` is
             // "NaN", as 10 to that power is 0), where `powi` would wrap it.
-            v %= 10f64.powf(m.n as f64);
+            v %= pow(10.0, m.n as f64);
         }
         if let Some(names) = m.names {
             let name = match m.component {
@@ -1610,8 +1616,11 @@ fn parse_iso8601(s: &str) -> Option<f64> {
         )
         .expect("valid regex")
     });
-    let re = &*ISO8601;
-    let m = re.find(s)?;
+    // As the evaluation searches (see `words_to_number`).
+    let m = ISO8601
+        .searcher(s)
+        .find_from(0, regress::NoInterrupt)
+        .ok()??;
     let group = |i: usize| m.group(i).map(|r| &s[r]);
     let int =
         |i: usize, default: f64| group(i).map_or(default, |g| g.parse::<f64>().unwrap_or(f64::NAN));

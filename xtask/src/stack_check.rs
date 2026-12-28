@@ -43,8 +43,13 @@
 //!   Types are told apart by name, merged across modules, so a type that holds another of the
 //!   same name makes a false cycle.
 //! - In the crates built for wasm32 ([`WASM`]), where `grow` does nothing, a cycle that only
-//!   `grow` (or a helper of it, such as `value::nest`) guards; `exhausted` and `above` stop one.
-//!   Listed as `wasm32: crate::path`, so that the listing leaves the check of the other targets.
+//!   `grow` (or a helper of it, such as `value::nest`) guards; `exhausted`, `above`, `short_at` and
+//!   the others of [`GUARDS`] that stop there stop one, and so does a function that looks at the stack
+//!   and by whose answer its callers stop, as `Visits::enter`: the check cannot tell that they do, so
+//!   it is listed, as `looks: crate::path`, and must call one of those guards, itself or through what
+//!   it calls. A cycle is listed as `wasm32: crate::path`, so that the listing leaves the check of the
+//!   other targets: one function at a time, as a whole module listed hid the walks that overflowed the
+//!   stack of Safari's workers (0.41 #13).
 //! - In the libraries ([`LIBRARIES`]), what `serde_json` does to a `Value` by recursion
 //!   ([`JsonUse`]), in a function that calls neither a guard nor what does the same without
 //!   recursion: a clone, a comparison, a `drop(..)`, the text of one (`to_string`, `format!`), one
@@ -81,15 +86,45 @@ use syn::{
 /// The file of exceptions, beside this one's crate.
 const EXCEPTIONS: &str = "xtask/stack-check.txt";
 
-/// The functions of `jlens_core::stack` that guard a recursive step.
-const GUARDS: [&str; 3] = ["grow", "exhausted", "above"];
+/// A function of `jlens_core::stack` that guards a recursive step.
+struct Guard {
+    name: &'static str,
+    /// On a stack that grows.
+    natively: bool,
+    /// In wasm32, where a recursion has to stop.
+    stops: bool,
+}
 
-/// The crates built for wasm32, where `grow` does nothing: a recursion there stops only by
-/// `exhausted` or `above`.
+/// The functions of `jlens_core::stack` that guard a recursive step.
+const GUARDS: [Guard; 7] = {
+    const fn guard(name: &'static str, natively: bool, stops: bool) -> Guard {
+        Guard {
+            name,
+            natively,
+            stops,
+        }
+    }
+    [
+        guard("grow", true, false),
+        guard("exhausted", true, true),
+        guard("above", true, true),
+        guard("serialized", true, true),
+        guard("drop_held", true, true),
+        guard("short_at", false, true),
+        guard("next_look", false, true),
+    ]
+};
+
+/// The crates built for wasm32, where `grow` does nothing: a recursion there stops only by a guard
+/// that does ([`Guard::stops`]).
 const WASM: [&str; 3] = ["jlens-core", "jlens-schema", "jlens-wasm"];
 
 /// What starts the exceptions of the check for wasm32.
 const WASM32: &str = "wasm32: ";
+
+/// What starts the lines that name a function that looks at the stack for its callers in wasm32
+/// ([`Crate::look`]).
+const LOOKS: &str = "looks: ";
 
 /// What starts the exceptions for what a function does with a `serde_json::Value`
 /// ([`JsonUse`]), apart from the cycles of calls it is in.
@@ -358,7 +393,9 @@ pub fn run(explain: bool) -> Result<()> {
                 file: file.strip_prefix(&root).unwrap_or(&file).to_path_buf(),
             });
         }
-        crates.push((name, read_crate(&sources)?));
+        let mut krate = read_crate(&sources)?;
+        krate.look(&name, &exceptions);
+        crates.push((name, krate));
     }
     crates.sort_by(|a, b| a.0.cmp(&b.0));
     let report = check(&crates, &exceptions, explain);
@@ -372,7 +409,7 @@ pub fn run(explain: bool) -> Result<()> {
     print!("{report}");
     bail!(
         "recursion without the stack's guard; guard it with jlens_core::stack (grow, exhausted, \
-         above), or list it in {EXCEPTIONS} with its reason"
+         above, short_at, drop_held), or list it in {EXCEPTIONS} with its reason"
     )
 }
 
@@ -389,6 +426,8 @@ struct Source {
 struct Crate {
     functions: Vec<Function>,
     traits: BTreeSet<String>,
+    /// The lines of [`LOOKS`] that name a function of it that does look at the stack.
+    looks: BTreeSet<String>,
 }
 
 /// One function, method or associated function with a body.
@@ -675,6 +714,55 @@ impl Crate {
         }
     }
 
+    /// Has a recursion through the functions that `exceptions` lists as [`LOOKS`] stop in wasm32,
+    /// those that do look at the stack, themselves or through what they call.
+    fn look(&mut self, name: &str, exceptions: &BTreeMap<String, String>) {
+        let listed: Vec<Option<String>> = self
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let key = format!("{LOOKS}{name}::{}", f.path);
+                (exceptions.contains_key(&key) && self.reaches_stop(i)).then_some(key)
+            })
+            .collect();
+        let looking: Vec<usize> = (0..self.functions.len())
+            .filter(|&i| {
+                self.functions[i].calls.iter().any(|callee| {
+                    !matches!(callee, Callee::Method(Ty::Unknown, _))
+                        && (self.functions.iter().zip(&listed))
+                            .any(|(f, listed)| listed.is_some() && self.reaches(callee, f))
+                })
+            })
+            .collect();
+        for i in looking {
+            self.functions[i].stops = true;
+        }
+        self.looks = listed.into_iter().flatten().collect();
+    }
+
+    /// Whether function `from` calls a guard that stops in wasm32, itself or through what it calls.
+    fn reaches_stop(&self, from: usize) -> bool {
+        let mut seen = BTreeSet::from([from]);
+        let mut pending = vec![from];
+        while let Some(i) = pending.pop() {
+            if self.functions[i].stops {
+                return true;
+            }
+            for callee in &self.functions[i].calls {
+                if matches!(callee, Callee::Method(Ty::Unknown, _)) {
+                    continue;
+                }
+                for (j, f) in self.functions.iter().enumerate() {
+                    if self.reaches(callee, f) && seen.insert(j) {
+                        pending.push(j);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// The helpers that run a closure under a guard, each with whether a recursion through it
     /// stops: a function that takes a closure and does not call itself, and that names the
     /// closure inside a guard's arguments (`stack::grow(step)`) or gives it what a check of
@@ -753,6 +841,7 @@ fn check(
     let mut report = String::new();
     let mut used = BTreeSet::new();
     for (name, krate) in crates {
+        used.extend(krate.looks.iter().cloned());
         let functions = &krate.functions;
         let listed = |f: &Function| exception(exceptions, name, f);
         // Which listed functions are in a cycle at all, for the stale entries.
@@ -797,7 +886,7 @@ fn check(
                 if cycle.iter().any(|&i| functions[i].guarded) {
                     print(
                         "a cycle of calls that only stack::grow guards, which does nothing in \
-                         wasm32 (stop it with stack::exhausted or above)",
+                         wasm32 (stop it with stack::exhausted, short_at or drop_held)",
                         &cycle,
                     );
                 }
@@ -829,9 +918,11 @@ fn check(
     }
     for key in exceptions.keys() {
         if !used.contains(key) {
-            report.push_str(&format!(
-                "{EXCEPTIONS}: {key} is told of no longer (in no unguarded cycle); remove it\n"
-            ));
+            let why = match key.starts_with(LOOKS) {
+                true => "names no function that looks at the stack; correct or remove it",
+                false => "is told of no longer (in no unguarded cycle); remove it",
+            };
+            report.push_str(&format!("{EXCEPTIONS}: {key} {why}\n"));
         }
     }
     report
@@ -2328,8 +2419,9 @@ impl Body<'_> {
         {
             return self.names.ty(ty);
         }
-        if let Some(name) = p.path.get_ident()
-            && let ty @ Ty::Named(_) = self.constructed(&name.to_string())
+        // `Seed(..)` and `Seed::<T>(..)`.
+        if segments.len() == 1
+            && let ty @ Ty::Named(_) = self.constructed(&segments[0].ident.to_string())
         {
             return ty;
         }
@@ -2802,12 +2894,12 @@ impl<'ast> Visit<'ast> for Body<'_> {
             let segments = &p.path.segments;
             let name = segments.last().unwrap().ident.to_string();
             // `stack::grow(..)`, or `grow(..)` imported from it.
-            if GUARDS.contains(&name.as_str())
+            if let Some(called) = GUARDS.iter().find(|guard| guard.name == name)
                 && (segments.len() == 1 || segments.iter().any(|s| s.ident == "stack"))
             {
-                self.guarded = true;
-                self.stops |= name != "grow";
-                guard = Some(name != "grow");
+                self.guarded |= called.natively;
+                self.stops |= called.stops;
+                guard = Some(called.stops);
             }
             closure = segments.len() == 1 && self.closures.contains(&name);
             // `serde_json::to_value(..)`, or `to_value(..)` imported from it.
@@ -3156,11 +3248,12 @@ mod tests {
                 text: (*text).to_owned(),
             })
             .collect();
-        let krate = read_crate(&sources).unwrap();
+        let mut krate = read_crate(&sources).unwrap();
         let exceptions = exceptions
             .iter()
             .map(|k| ((*k).to_owned(), "reason".to_owned()))
             .collect();
+        krate.look(name, &exceptions);
         check(&[(name.to_owned(), krate)], &exceptions, false)
     }
 
@@ -3432,7 +3525,7 @@ mod tests {
         assert_eq!(
             report,
             "jlens-core: a cycle of calls that only stack::grow guards, which does nothing in \
-             wasm32 (stop it with stack::exhausted or above):\n  grown (lib.rs)\n"
+             wasm32 (stop it with stack::exhausted, short_at or drop_held):\n  grown (lib.rs)\n"
         );
         assert_eq!(
             report_in(
@@ -3450,6 +3543,58 @@ mod tests {
             &["wasm32: jlens-core::grown"],
         );
         assert!(report.contains("without a guard:\n  grown"), "{report}");
+    }
+
+    #[test]
+    fn what_looks_at_the_stack_for_its_callers_stops_them_in_wasm32_once_listed() {
+        let source = "
+            fn enter(n: u32) -> Result<(), ()> { if stack::next_look(n) { room() } else { Ok(()) } }
+            fn room() -> Result<(), ()> { if stack::exhausted() { Err(()) } else { Ok(()) } }
+            fn walk(n: u32) -> Result<(), ()> { enter(n)?; stack::grow(|| walk(n + 1)) }
+            fn idle(n: u32) -> Result<(), ()> { Ok(()) }
+        ";
+        let listed = |exceptions: &[&str]| report_in("jlens-core", &[("", source)], exceptions);
+        assert!(listed(&[]).contains("only stack::grow guards"));
+        assert_eq!(listed(&["looks: jlens-core::enter"]), "");
+        // One that does not look stops nothing, and neither does a name of none.
+        for key in ["looks: jlens-core::idle", "looks: jlens-core::gone"] {
+            let report = listed(&[key]);
+            assert!(report.contains("only stack::grow guards"), "{report}");
+            assert!(
+                report.contains(&format!("{key} names no function")),
+                "{report}"
+            );
+        }
+        assert_eq!(
+            listed(&["looks: jlens-core::enter", "looks: jlens-core::idle"]),
+            "xtask/stack-check.txt: looks: jlens-core::idle names no function that looks at the \
+             stack; correct or remove it\n"
+        );
+    }
+
+    #[test]
+    fn a_guard_of_wasm32_alone_guards_nothing_natively() {
+        let source = "
+            fn looked(n: usize) { if !stack::short_at(n) { looked(n + 1) } }
+            fn both(n: usize) { if !stack::short_at(n) { stack::grow(|| both(n + 1)) } }
+            fn held(n: usize) { stack::drop_held(n); held(n) }
+        ";
+        assert_eq!(
+            report_in("jlens-core", &[("", source)], &[]),
+            "jlens-core: a cycle of calls without a guard:\n  looked (lib.rs)\n"
+        );
+    }
+
+    #[test]
+    fn a_constructor_with_type_arguments_tells_the_type() {
+        // `Whole::<T>(..).read()` calls `Whole`'s method, not every `read`.
+        let source = "
+            struct Whole<T>(T);
+            impl<T> Whole<T> { fn read(self) {} }
+            struct Part<T>(T);
+            impl<T> Part<T> { fn read(self) { Whole::<T>(self.0).read() } }
+        ";
+        assert_eq!(report(source, &[]), "");
     }
 
     #[test]

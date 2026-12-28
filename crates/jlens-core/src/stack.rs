@@ -11,10 +11,118 @@
 #[cfg(target_arch = "wasm32")]
 const RED_ZONE: usize = 128 * 1024;
 
+/// The bytes that a [`Level`] takes of the stack in linear memory.
+#[cfg(target_arch = "wasm32")]
+const LEVEL: usize = 384;
+
+/// What a level of an evaluation, or of an analysis of its expression, takes of the stack besides its
+/// own frame: on WebAssembly, [`LEVEL`] bytes in linear memory, never written, for that stack to tell
+/// how deep the engine's is; nothing natively. The engine keeps a function's variables in frames of
+/// its own, and only what is borrowed is in linear memory: on x86-64, the levels of `$sum($f($n - 1))`
+/// took 3.7 bytes of V8's stack for each of this one's, those of `$map([$n - 1], $f)` 1.6, so that the
+/// first ran out of V8's before it was looked at (0.41 #13).
+///
+/// A value to keep in scope, not a function that runs the level: with the level in a closure, the
+/// native compiler gave each node 1.3% more instructions.
+pub(crate) struct Level {
+    #[cfg(target_arch = "wasm32")]
+    room: std::mem::MaybeUninit<[u8; LEVEL]>,
+}
+
+impl Level {
+    #[inline(always)]
+    pub(crate) const fn new() -> Level {
+        Level {
+            #[cfg(target_arch = "wasm32")]
+            room: std::mem::MaybeUninit::uninit(),
+        }
+    }
+
+    /// Has the room keep a place of its own from here to the end of its scope: what is told its
+    /// address, for all the compiler knows, may use it until then.
+    #[inline(always)]
+    pub(crate) fn hold(&self) {
+        #[cfg(target_arch = "wasm32")]
+        std::hint::black_box(&self.room);
+    }
+}
+
+/// The level at which a walk over values first asks [`next_look`]: fewer go by with no look on any
+/// engine.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FIRST_LEVELS: usize = 8;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use engine::next_look;
+
+/// Whether a walk over values, of an audit, finds the stack short at level `depth`, looking at the
+/// engine's as [`next_look`] does; `false` on native targets, whose stack grows.
+#[inline]
+pub(crate) fn short_at(depth: usize) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        depth >= FIRST_LEVELS && engine::short_at(depth)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = depth;
+        false
+    }
+}
+
+/// What `walk` gives, which cannot fail: `None` where it found the stack short, on WebAssembly, and
+/// gave less than the whole.
+#[inline]
+pub(crate) fn whole<T>(walk: impl FnOnce() -> T) -> Option<T> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        engine::whole(walk)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(walk())
+    }
+}
+
+/// Drops `held`, what a node of a tree holds, whose drops nest as deep as the tree: on a stack that
+/// grows, natively. On WebAssembly, whose stack does not, where it is short they are left for the drop
+/// they are all within, which drops them one by one (0.41 #13).
+#[inline]
+pub(crate) fn drop_held<T: 'static>(held: T) {
+    #[cfg(not(target_arch = "wasm32"))]
+    grow(|| drop(held));
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::any::Any;
+        use std::cell::{Cell, RefCell};
+
+        thread_local! {
+            /// The drops in progress, each within the one before.
+            static NESTED: Cell<usize> = const { Cell::new(0) };
+            static LEFT: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
+        }
+        let depth = NESTED.get();
+        if depth >= FIRST_LEVELS && !engine::holds(depth) {
+            LEFT.with_borrow_mut(|left| left.push(Box::new(held)));
+            return;
+        }
+        NESTED.set(depth + 1);
+        drop(held);
+        while depth == 0
+            && let Some(held) = LEFT.with_borrow_mut(Vec::pop)
+        {
+            drop(held);
+        }
+        NESTED.set(depth);
+    }
+}
+
 /// Whether the stack is close to exhaustion. Only meaningful on WebAssembly; native targets
 /// grow the stack instead and always return `false`. There, it also looks at the stack of the
 /// engine that runs the module, once its host has told how (`watch_engine`).
-#[inline]
+// Compiled for size, the module would call it at each node of an evaluation: 3% of a recursion.
+#[cfg_attr(target_arch = "wasm32", inline(always))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn exhausted() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -22,11 +130,22 @@ pub fn exhausted() -> bool {
         // linear memory and grows down towards address 0, so the address of a local is the
         // space left.
         let position = position();
-        position < engine::looked() && engine::short(position)
+        engine::outside(position) && engine::short(position)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         false
+    }
+}
+
+/// Fails a serialization that recurses when the stack is short ([`exhausted`]).
+#[inline]
+pub(crate) fn serialized<E: serde::ser::Error>() -> Result<(), E> {
+    match exhausted() {
+        true => Err(E::custom(
+            "the stack is too small for a tree nested so deeply",
+        )),
+        false => Ok(()),
     }
 }
 
@@ -36,72 +155,196 @@ pub use engine::{Entry, watch_engine};
 /// The stack of the engine that runs the module (0.40 #53). A WebAssembly function has a frame on
 /// it besides what it keeps in linear memory, no instruction tells how much of it is left, and
 /// past its end the engine throws an exception through the module: no destructor runs, what was
-/// borrowed stays borrowed, and the stack pointer in linear memory stays where it was. V8's is
-/// about 1 MiB, which JavaScript's own frames share.
+/// borrowed stays borrowed, and the stack pointer in linear memory stays where it was. V8 gives a
+/// page about 1 MiB, SpiderMonkey 2 and JavaScriptCore 5, and a Web Worker less, 500 KiB, 1 MiB and
+/// 400 KiB, which JavaScript's own frames share (0.41 #13).
 ///
-/// So the host is asked whether there is room ([`watch_engine`]), which costs microseconds:
-/// only once the stack in linear memory, which grows with the engine's, is past where it was
-/// last found to have room, and [`STEP`] bytes on from there.
+/// So the host is asked whether there is room ([`watch_engine`]), which costs microseconds: only
+/// where the stack in linear memory, which grows with the engine's, is past the part that a call
+/// takes with no look, or past what the last look was for ([`Watch`]).
 #[cfg(target_arch = "wasm32")]
 mod engine {
     use std::cell::Cell;
 
-    use super::RED_ZONE;
+    use super::{RED_ZONE, position};
 
-    /// The stack in linear memory a call from the host may take before the engine's is looked
-    /// at.
-    const UNWATCHED: usize = 256 * 1024;
+    /// How far the stack in linear memory goes with no look at the engine's, by how much of that one
+    /// there is.
+    #[derive(Clone, Copy)]
+    struct Pace {
+        /// What an evaluation, or a call back, may take before the first look: as much as a quarter of
+        /// the engine's, of which it takes up to seven tenths by then ([`PER_BYTE`]). The
+        /// default depth takes 250 to 420 KiB, so that a recursion as deep looks one to six times in a
+        /// page, 5 to 40% of its time, and one of 280 levels does not.
+        unwatched: usize,
+        /// What a look is for, below it, and near the end of the engine's stack down to an eighth of it.
+        /// It is the unwatched part too of a call that does not evaluate, whose walks nest some thirty
+        /// levels or more within it: it is rarely as deep, and may come from JavaScript that is.
+        step: usize,
+        /// The levels of a walk over values between two looks, which its bytes in linear memory do not
+        /// tell: 16 to 160 a level, for 200 to 2,120 of the engine's.
+        levels: usize,
+    }
 
-    /// The stack in linear memory between two looks at the engine's.
-    const STEP: usize = 32 * 1024;
+    impl Pace {
+        /// For an engine whose stack has `bytes`, of frames as large as V8's.
+        const fn of(bytes: usize, levels: usize) -> Pace {
+            const fn within(bytes: usize, least: usize, most: usize) -> usize {
+                if bytes < least {
+                    least
+                } else if bytes > most {
+                    most
+                } else {
+                    bytes
+                }
+            }
+            Pace {
+                unwatched: within(bytes / 4, 8 * 1024, 256 * 1024),
+                step: within(bytes / 14, 4 * 1024, 32 * 1024),
+                levels: within(levels, super::FIRST_LEVELS, 64),
+            }
+        }
 
-    /// The bytes of the engine's stack that an evaluation takes for each byte of the stack in
-    /// linear memory: 1.2 to 1.9 of V8's, measured in ten shapes of recursion, audited or not, in
-    /// both of its compilers.
+        /// The least that a look is for.
+        const fn least(self) -> usize {
+            self.step / 8
+        }
+    }
+
+    /// The bytes of the engine's stack that a look asks for each byte of the stack in linear memory
+    /// that it is for. An evaluation, whose levels take more of the latter for it ([`super::Level`]), takes
+    /// 0.6 to 2 of V8's on x86-64, 0.8 to 2.3 on ARM64, whose frames are a fifth larger, and up to 2.8 of
+    /// SpiderMonkey's: measured in 119 forms of the language, each around the call of a recursion, in both of
+    /// their compilers; and up to 2.9 and 6.1 through a function of the host that calls back ([`FREE_ENTRIES`]).
+    /// What does not evaluate takes 1.8 at most, but for walks of up to 240 bytes of V8's a level that take
+    /// next to none of the other. What a look finds is 48 KiB more than it asks (`jlens-wasm`'s `MARGIN`), and
+    /// more again for an engine of larger frames (its `engine.rs`).
     pub(super) const PER_BYTE: usize = 2;
 
     /// The calls from the host, each within the one before, among which the engine's stack is
-    /// looked at only as [`UNWATCHED`] says. The frames of the host's functions between them take
+    /// looked at only as [`Pace`] says. The frames of the host's functions between them take
     /// none of the stack in linear memory, so past them one call in [`LOOK_EVERY`] looks.
     const FREE_ENTRIES: usize = 8;
     const LOOK_EVERY: usize = 4;
 
     type Room = fn(usize) -> bool;
 
+    /// The part of the stack in linear memory that takes no look at the engine's: `span` bytes from
+    /// `floor` up.
+    ///
+    /// A look has a ceiling too, half as far above it as its floor is below. What it found is for the
+    /// frames it was made under: past them, the stack may come down again through others, that take
+    /// more of the engine's to reach the same place. A recursion through `+` reached far down, and one
+    /// through `$not` after it ran out of V8's stack short of there, with no look (0.41 #13).
+    #[derive(Clone, Copy)]
+    struct Watch {
+        floor: usize,
+        span: usize,
+        /// The floor of the part that the call takes with no look.
+        free: usize,
+        /// What the next look is for: less than [`Pace`] says once the engine has refused as much,
+        /// until the stack is back in the part above `free`.
+        step: usize,
+    }
+
+    impl Watch {
+        /// A span that leaves no ceiling.
+        const ALL: usize = 1 << 31;
+
+        /// Down to `floor` with no look, and then one for `step`.
+        const fn down_to(floor: usize, step: usize) -> Watch {
+            Watch {
+                floor,
+                span: Watch::ALL,
+                free: floor,
+                step,
+            }
+        }
+
+        /// The part around `position`, where a look was made, or where the stack is back up.
+        fn around(self, position: usize) -> Watch {
+            if position >= self.free {
+                return Watch::down_to(self.free, PACE.get().step);
+            }
+            Watch {
+                floor: position.saturating_sub(self.step).max(RED_ZONE),
+                span: self.step + self.step / 2,
+                ..self
+            }
+        }
+    }
+
+    /// Before the host has told of its engine's stack.
+    const UNTOLD: Pace = Pace::of(1024 * 1024, 64);
+
     thread_local! {
         static ROOM: Cell<Option<Room>> = const { Cell::new(None) };
-        /// The address the stack may reach before the engine's is looked at again.
-        static LOOKED: Cell<usize> = const { Cell::new(RED_ZONE) };
+        static WATCH: Cell<Watch> = const { Cell::new(Watch::down_to(RED_ZONE, UNTOLD.step)) };
+        static PACE: Cell<Pace> = const { Cell::new(UNTOLD) };
         /// The calls from the host in progress.
         static ENTRIES: Cell<usize> = const { Cell::new(0) };
+        /// Whether the call in progress found a stack short.
+        static SHORT: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Has `room` tell, from now on, whether the engine's stack has room for the bytes it is given,
-    /// of that stack, and for what does not look.
-    pub fn watch_engine(room: Room) {
+    /// of that stack, and for what does not look. `stack` is how many it has: the fewer they are under
+    /// 1 MiB, the more often it is asked. Both count bytes of V8's frames: for an engine whose frames are
+    /// larger, fewer than its own. `levels` is how many levels of a walk over values fit in half of the
+    /// room for what does not look: 64 of V8's, and at least 8.
+    pub fn watch_engine(room: Room, stack: usize, levels: usize) {
+        let pace = Pace::of(stack, levels);
+        PACE.set(pace);
         if ROOM.replace(Some(room)).is_none() {
-            LOOKED.set(unwatched());
+            WATCH.set(Watch::down_to(after(pace.step), pace.step));
         }
     }
 
-    /// Where a call from the host, with none before it, first looks at the engine's stack.
-    fn unwatched() -> usize {
-        super::position().saturating_sub(UNWATCHED).max(RED_ZONE)
+    /// Where the stack in linear memory has taken `bytes` more than it has.
+    fn after(bytes: usize) -> usize {
+        position().saturating_sub(bytes).max(RED_ZONE)
     }
 
     #[inline(always)]
-    pub(super) fn looked() -> usize {
-        LOOKED.get()
+    pub(super) fn floor() -> usize {
+        WATCH.get().floor
     }
 
-    /// Whether either stack is close to exhaustion at `position`, below [`looked`].
+    /// Whether `position` is outside the part of the stack that takes no look.
+    #[inline(always)]
+    pub(super) fn outside(position: usize) -> bool {
+        let watch = WATCH.get();
+        position.wrapping_sub(watch.floor) > watch.span
+    }
+
+    /// Whether either stack is close to exhaustion at `position`, [`outside`] that part.
     #[cold]
     #[inline(never)]
     pub(super) fn short(position: usize) -> bool {
-        if position < RED_ZONE || !has_room(STEP * PER_BYTE) {
-            return true;
+        let mut watch = WATCH.get();
+        // Back up there is the room that was found further down.
+        if position < watch.floor {
+            // A call within another asks for as much as that one did. If it went on to where the engine
+            // has room for little more, what runs out in an endless recursion through the host might be
+            // the compiling of an expression there, or a document's reading, not an evaluation.
+            let least = match ENTRIES.get() {
+                0 | 1 => PACE.get().least(),
+                _ => watch.step,
+            };
+            loop {
+                if position >= RED_ZONE && has_room(watch.step * PER_BYTE) {
+                    break;
+                }
+                if position < RED_ZONE || watch.step <= least {
+                    // The next look asks for no more than was refused here.
+                    WATCH.set(watch);
+                    SHORT.set(true);
+                    return true;
+                }
+                watch.step /= 2;
+            }
         }
-        LOOKED.set(position.saturating_sub(STEP).max(RED_ZONE));
+        WATCH.set(watch.around(position));
         false
     }
 
@@ -110,8 +353,16 @@ mod engine {
     /// than that takes between two looks it is asked, as the first look comes far down a stack
     /// that the call from the host may have found nearly full.
     pub(super) fn has_headroom(position: usize, bytes: usize) -> bool {
-        let unlooked = position.saturating_sub(looked()).min(STEP);
+        let unlooked = position.saturating_sub(floor()).min(PACE.get().step);
         bytes <= unlooked * PER_BYTE || has_room(bytes)
+    }
+
+    /// What `walk` gives, unless it found a stack short. What the call in progress found before is as
+    /// it was.
+    pub(super) fn whole<T>(walk: impl FnOnce() -> T) -> Option<T> {
+        let before = SHORT.replace(false);
+        let given = walk();
+        (!SHORT.replace(before)).then_some(given)
     }
 
     /// What the host tells; `true` when nothing asks it.
@@ -119,32 +370,123 @@ mod engine {
         ROOM.get().is_none_or(|room| room(bytes))
     }
 
-    /// A call from the host: an evaluation, or a call back from a function of the host. It ends
-    /// when dropped.
+    /// Whether the engine's stack has room for `levels` more of a walk over values, each of up to 210
+    /// bytes of V8's on x86-64 and 240 on ARM64.
+    fn holds_levels(levels: usize) -> bool {
+        has_room(levels * 256)
+    }
+
+    /// [`holds_levels`], for a walk that ends there, or gives less than the whole.
+    fn has_levels(levels: usize) -> bool {
+        let room = holds_levels(levels);
+        SHORT.set(SHORT.get() || !room);
+        room
+    }
+
+    /// The levels that a walk over values made here goes down between two looks at the engine's stack:
+    /// [`Pace`]'s, and four times as many where the only call from the host has not taken yet what it
+    /// may with no look, which leaves three tenths of the stack.
+    fn levels_apart() -> usize {
+        let levels = PACE.get().levels;
+        match ENTRIES.get() <= 1 && position() >= WATCH.get().free {
+            true => 4 * levels,
+            false => levels,
+        }
+    }
+
+    /// The level at which a walk over values that has come to `depth` looks at the engine's stack next;
+    /// `None` when it looked here, and there is no room to go on.
+    #[cold]
+    pub(crate) fn next_look(depth: usize) -> Option<usize> {
+        let levels = levels_apart();
+        match depth < levels {
+            true => Some(levels),
+            false => has_levels(levels).then_some(depth + levels),
+        }
+    }
+
+    /// Whether a walk that keeps no count of its looks, only its level `depth`, is short of stack there.
+    #[cold]
+    pub(super) fn short_at(depth: usize) -> bool {
+        let levels = levels_apart();
+        depth.is_multiple_of(levels) && !has_levels(levels)
+    }
+
+    /// Whether there is room at the level `depth` of a walk that ends whole all the same.
+    #[cold]
+    pub(super) fn holds(depth: usize) -> bool {
+        let levels = levels_apart();
+        !depth.is_multiple_of(levels) || holds_levels(levels)
+    }
+
+    /// A call from the host: an evaluation, or a call back from a function of the host; or a part of
+    /// one. It ends when dropped.
     pub struct Entry {
-        looked: usize,
+        watch: Watch,
+        short: bool,
     }
 
     impl Entry {
-        /// Enters the module; `None` when the stack is close to exhaustion.
+        /// Enters the module to evaluate; `None` when the stack is close to exhaustion.
         pub fn new() -> Option<Entry> {
-            let entries = ENTRIES.get();
-            let entry = Entry {
-                looked: LOOKED.get(),
-            };
-            ENTRIES.set(entries + 1);
-            if entries == 0 && ROOM.get().is_some() {
-                LOOKED.set(unwatched());
-            } else if entries >= FREE_ENTRIES && entries.is_multiple_of(LOOK_EVERY) {
-                LOOKED.set(usize::MAX);
-            }
+            let entry = Entry::within(PACE.get().unwatched);
             (!super::exhausted()).then_some(entry)
+        }
+
+        /// Enters the module for a walk that does not evaluate, and gives less than the whole near
+        /// the end of the stack, which [`Entry::ran_short`] then tells.
+        pub fn aside() -> Entry {
+            Entry::within(PACE.get().step)
+        }
+
+        /// Enters a part of the call in progress that nests as deep as what it reads, as JSON text: it
+        /// is looked at as a call that does not evaluate is, though an evaluation makes it.
+        pub fn part() -> Entry {
+            Entry::taking(PACE.get().step)
+        }
+
+        /// Whether a walk of this call, the last one entered, found the stack short.
+        pub fn ran_short(&self) -> bool {
+            SHORT.get()
+        }
+
+        /// Enters the module, as [`Entry::taking`] says, but for one call in [`LOOK_EVERY`] past
+        /// [`FREE_ENTRIES`], which looks at once.
+        fn within(unwatched: usize) -> Entry {
+            let entries = ENTRIES.get();
+            let entry = Entry::taking(unwatched);
+            if entries >= FREE_ENTRIES && entries.is_multiple_of(LOOK_EVERY) && ROOM.get().is_some()
+            {
+                // Above any stack.
+                WATCH.set(Watch::down_to(1 << 30, WATCH.get().step));
+            }
+            entry
+        }
+
+        /// Looks at the engine's stack once this has taken `unwatched` bytes of the one in linear
+        /// memory, or sooner, where the call it is within would.
+        fn taking(unwatched: usize) -> Entry {
+            let entry = Entry {
+                watch: WATCH.get(),
+                short: SHORT.replace(false),
+            };
+            let entries = ENTRIES.get();
+            ENTRIES.set(entries + 1);
+            if ROOM.get().is_some() {
+                let floor = after(unwatched);
+                WATCH.set(match entries {
+                    0 => Watch::down_to(floor, PACE.get().step),
+                    _ => Watch::down_to(floor.max(entry.watch.floor), entry.watch.step),
+                });
+            }
+            entry
         }
     }
 
     impl Drop for Entry {
         fn drop(&mut self) {
-            LOOKED.set(self.looked);
+            WATCH.set(self.watch);
+            SHORT.set(self.short);
             ENTRIES.set(ENTRIES.get().saturating_sub(1));
         }
     }
@@ -338,7 +680,7 @@ pub fn regex_match_headroom(lookarounds: usize) -> Option<Headroom> {
 pub fn floor() -> usize {
     #[cfg(target_arch = "wasm32")]
     {
-        engine::looked()
+        engine::floor()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

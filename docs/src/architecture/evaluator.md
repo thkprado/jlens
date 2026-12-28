@@ -131,15 +131,36 @@ needs limits so that it fails with an error instead of crashing the process.
   unusable. jlens links the module with a 4 MiB stack and checks the space left before each
   recursive step (`jlens_core::stack`), failing with `D1011` (evaluation, the parse of the text of
   `$eval` included) or `U1001` (parsing an expression) instead. WebAssembly frames also use the
-  JavaScript engine's own stack, about 1 MiB in V8, which no instruction measures, and whose
+  JavaScript engine's own stack, 400 KiB to 5 MiB of it, which no instruction measures, and whose
   overflow throws through the module without running a destructor. So the package gives the core a
-  function that asks the engine for room (a call to a built-in function with thousands of arguments,
+  function that asks the engine for room (a call to a JavaScript function with thousands of arguments,
   which the engine refuses with an exception that JavaScript catches). It costs microseconds, so the
-  check of the space left asks it only once an evaluation has used 256 KiB of the module's stack,
-  then every 32 KiB, and at one entry in four once eight evaluations or calls back are nested. The
-  common path compares one address, as before. The lower default depth limit (500) ends most
-  recursions before that. The [WebAssembly guide](../guides/wasm.md#limits-and-memory) says how deep
-  evaluations fit.
+  check of the space left asks it only once an evaluation has used 256 KiB of the module's stack, or
+  another call 32 KiB, then every 32 KiB, and at one entry in four once eight evaluations or calls
+  back are nested. Those are for an engine's stack of 1 MiB or more, which the package measures, once,
+  before the first evaluation: under it, each is in proportion. Refused, it asks for half as much, down
+  to an eighth, so that an evaluation comes near the end of the stack before it fails. What a look
+  found holds down to the next and half as far above it, no further up: the levels that come next may
+  be of others, which take more of the engine's stack. The common path compares one address with that
+  range. The lower default depth limit (500) ends most recursions before that. The
+  [WebAssembly guide](../guides/wasm.md#limits-and-memory) says how deep evaluations fit.
+
+  The module's stack stands for the engine's, so the two have to go down together. An engine keeps
+  a function's variables in its own frames, where only what is borrowed is in the module's: a level
+  of `$sum($f($n - 1))` took 3.7 bytes of V8's stack for each of the module's, and one of `$map` 1.6.
+  Each level of an evaluation now takes 384 bytes more of the module's 4 MiB (`stack::Level`), so
+  that no form of the language takes more than two bytes of V8's for each on x86-64, 2.3 on ARM64,
+  whose frames are a fifth larger, and 2.8 of Firefox's; a look asks for two, and 48 KiB. Safari's
+  baseline compiler, which keeps every variable of a function in its frame, takes up to twelve, so
+  there the package asks for six times as much, and counts the stack as a sixth of what it is.
+
+  The walks over values take next to none of the module's stack, and up to 240 bytes of V8's a level.
+  They look at the engine's every 64 levels instead, or 10 in Safari, and a quarter as often while the
+  call has taken little of it (`value::Visits`). Every other recursion that the package can reach looks
+  too, which `cargo xtask stack-check` checks. One that has no error to give, such as the analysis of
+  what an expression reads, stops and gives less than the whole, and what called it then fails with
+  `D1011` (`stack::whole`, `Entry::ran_short`). The drop of a tree, which cannot stop, leaves what is too
+  deep to the outermost drop, in a list (`stack::drop_held`).
 - **Calls from native functions.** A lambda whose body is a tail call leaves no expression on
   the stack, so a recursion through a higher-order function
   (`function($n){ $map([$n], function($v){ $f($v) }) }`) deepens only through the native

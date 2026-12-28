@@ -6,49 +6,48 @@ use serde_json::Value;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
+use crate::engine::Entry;
 use crate::host::Scope;
 
-/// Rewrites, recursively, every `span` and `range` object (`{start, end}`) from byte offsets to
-/// UTF-16 offsets.
+/// Rewrites every `span` and `range` object (`{start, end}`) of `value`, however deep, from byte
+/// offsets to UTF-16 offsets.
 pub fn convert_spans(offsets: &Offsets, value: &mut Value) {
-    if offsets.is_ascii() {
-        return;
-    }
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(|v| convert_spans(offsets, v)),
-        Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                if (key == "span" || key == "range")
-                    && let Value::Object(span) = v
-                    && span.len() == 2
-                {
-                    convert_bounds(offsets, span);
-                } else {
-                    convert_spans(offsets, v);
-                }
-            }
-        }
-        _ => {}
-    }
+    convert_spans_in(offsets, value, |_| true);
 }
 
 /// Rewrites the spans of the nodes of `tree`, an audit tree, from byte offsets to UTF-16
 /// offsets. Only the nodes are walked: a captured value may have a field named `span` too.
 pub fn convert_audit_spans(offsets: &Offsets, tree: &mut Value) {
-    fn walk(offsets: &Offsets, node: &mut Value) {
-        jlens_core::stack::grow(|| {
-            if let Some(Value::Object(span)) = node.get_mut("span") {
-                convert_bounds(offsets, span);
-            }
-            if let Some(Value::Array(children)) = node.get_mut("children") {
-                children.iter_mut().for_each(|child| walk(offsets, child));
-            }
-        })
+    if let Some(root) = tree.get_mut("root") {
+        convert_spans_in(offsets, root, |member| member == "children");
     }
-    if !offsets.is_ascii()
-        && let Some(root) = tree.get_mut("root")
-    {
-        walk(offsets, root);
+}
+
+/// Rewrites the spans of `value` and of what it holds in its members `within`, without recursion: a
+/// tree nests more levels than the engine's stack may hold (0.41 #13).
+fn convert_spans_in(offsets: &Offsets, value: &mut Value, within: fn(&str) -> bool) {
+    if offsets.is_ascii() {
+        return;
+    }
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(map) => {
+                for (key, member) in map.iter_mut() {
+                    match member {
+                        Value::Object(span)
+                            if (key == "span" || key == "range") && span.len() == 2 =>
+                        {
+                            convert_bounds(offsets, span);
+                        }
+                        member if within(key) => pending.push(member),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -79,7 +78,7 @@ pub const LEVELS: usize = 1_000;
 
 /// Converts a JS value to JSON, through `JSON.stringify`. `undefined` (and values that
 /// stringify to nothing, such as functions) become `None`: for a value of the expression's, its
-/// input or a variable. The options and declarations of a call are read by [`given`].
+/// input or a variable. The options and declarations of a call are read by [`data`].
 pub fn from_js(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
     from_js_within(value, what, LEVELS)
 }
@@ -100,55 +99,47 @@ pub fn from_js_within(
     }
 }
 
-/// The JSON of `value`, the options or declarations of a call named `what`: `None` for
-/// `undefined` and `null`, which both mean that none are given. A function or a symbol in their
-/// place, or in that of one of their members, is a `TypeError`: `JSON.stringify` leaves it out,
-/// so the call would go on as if it had not been given (0.40 #62).
+/// The JSON of `value`, the options or declarations of a call named `what`, as [`data`] reads it:
+/// `None` for `undefined` and `null`, which both mean that none are given.
 pub fn given(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
-    if value.is_undefined() || value.is_null() {
+    Ok(data(value, what)?.filter(|json| !json.is_null()))
+}
+
+/// The JSON of `value`, what a call is given as data, named `what`: `None` for `undefined`. A
+/// function or a symbol in its place, or in that of a member at any level, is a `TypeError` that
+/// names it: `JSON.stringify` leaves it out, so the call would go on as if it had not been given
+/// (0.40 #62, 0.41 #13).
+pub fn data(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
+    if value.is_undefined() {
         return Ok(None);
     }
-    refuse_left_out(value, what)?;
-    match from_js(value, what)? {
-        Some(Value::Null) => Ok(None),
-        Some(json) => Ok(Some(json)),
-        None => Err(type_error(&format!("{what} has no JSON form"))),
+    let text = data_text(value, what).map_err(|e| no_json(what, &e))?;
+    let Some(text) = text.as_string() else {
+        return Err(type_error(&format!("{what} has no JSON form")));
+    };
+    if let Some(place) = text.strip_prefix('!') {
+        return Err(type_error(&format!(
+            "{place} is a function or a symbol, which has no JSON form"
+        )));
     }
+    parse_json(&text, what, LEVELS).map(Some)
 }
 
-/// A `TypeError` when `value`, named `what`, or one of its members is a function or a symbol.
-pub fn refuse_left_out(value: &JsValue, what: &str) -> Result<(), JsValue> {
-    match left_out(value, what)?.as_string() {
-        Some(name) => Err(type_error(&format!(
-            "{name} is a function or a symbol, which has no JSON form"
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Member `name` of `value`; `undefined` when it cannot be read. Nothing is asked of a value that
-/// is no object, as the options or the sources that a call leaves out: `Reflect.get` throws for
-/// one, and each exception an imported function throws keeps a slot of the module's table for
-/// good (0.40 #73).
-pub fn member(value: &JsValue, name: &str) -> JsValue {
-    if !(value.is_object() || value.is_function()) {
-        return JsValue::UNDEFINED;
-    }
-    js_sys::Reflect::get(value, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
-}
-
-/// `JSON.stringify(value)`, its exception a `TypeError` that names `what`. The exception's
-/// message is read with [`message`]: formatting it with `Debug` would run its getters, and walk
-/// a circular array, with no `catch` (0.38 #25).
+/// `JSON.stringify(value)`, its exception a `TypeError` that names `what`.
 fn stringify(value: &JsValue, what: &str) -> Result<JsValue, JsValue> {
     js_sys::JSON::stringify(value)
         .map(JsValue::from)
-        .map_err(|e| {
-            type_error(&format!(
-                "{what} cannot be converted to JSON: {}",
-                message(&e)
-            ))
-        })
+        .map_err(|e| no_json(what, &e))
+}
+
+/// The `TypeError` of a value named `what` that JSON cannot hold, for the exception `e`. Its
+/// message is read with [`message`]: formatting it with `Debug` would run its getters, and walk
+/// a circular array, with no `catch` (0.38 #25).
+fn no_json(what: &str, e: &JsValue) -> JsValue {
+    type_error(&format!(
+        "{what} cannot be converted to JSON: {}",
+        message(e)
+    ))
 }
 
 /// The message of an exception: its `message`, read with `Reflect.get`, which catches a
@@ -199,10 +190,20 @@ fn well_formed<T>(
     text: &str,
     parse: impl Fn(&str) -> serde_json::Result<T>,
 ) -> serde_json::Result<T> {
-    parse(text).or_else(|e| match replace_lone_surrogates(text) {
-        Some(text) => parse(&text),
-        None => Err(e),
+    reading(|| {
+        parse(text).or_else(|e| match replace_lone_surrogates(text) {
+            Some(text) => parse(&text),
+            None => Err(e),
+        })
     })
+}
+
+/// Runs `read`, which nests as deep as the JSON text it reads. The engine's stack is looked at as
+/// for any call that does not evaluate, also when an evaluation reads the text (its input, a
+/// variable, what a host function gave), whose own first look comes later (0.41 #13).
+pub fn reading<T>(read: impl FnOnce() -> T) -> T {
+    let _part = Entry::part();
+    read()
 }
 
 /// JSON text with each escape of a lone surrogate (`\ud800`, not part of a pair) replaced with
@@ -252,8 +253,10 @@ fn replace_lone_surrogates(text: &str) -> Option<String> {
 struct Deep(usize);
 
 impl Deep {
-    /// The levels left inside an array or object at this one.
+    /// The levels left inside an array or object at this one. The memory is grown ahead of what
+    /// it holds, as `Document::parse` grows it.
     fn deeper<E: serde::de::Error>(&self) -> Result<usize, E> {
+        jlens_core::memory::grow_ahead();
         let Some(left) = self.0.checked_sub(1) else {
             return Err(E::custom("a value is nested more than 1000 levels deep"));
         };
@@ -298,6 +301,7 @@ impl<'de> serde::de::Visitor<'de> for Deep {
     }
 
     fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+        jlens_core::memory::grow_ahead();
         Ok(Value::String(s.to_owned()))
     }
 
@@ -371,9 +375,28 @@ pub fn to_js(value: &Value) -> Result<JsValue, JsValue> {
     js_sys::JSON::parse(&format_json(value, false))
 }
 
+/// Runs `call`, which does not evaluate: `D1011` where the engine's stack has no room for all of it,
+/// as what cannot fail in it gives less than the whole there (0.41 #13).
+pub fn aside<T>(call: impl FnOnce() -> Result<T, JsValue>) -> Result<T, JsValue> {
+    install_hooks();
+    let entry = Entry::aside();
+    let given = call()?;
+    match entry.ran_short() {
+        true => Err(too_deep()),
+        false => Ok(given),
+    }
+}
+
+/// The error of a call that does not evaluate, where the engine's stack has no room for it.
+#[cold]
+fn too_deep() -> JsValue {
+    js_error(&jlens_core::Error::new("D1011"), &Offsets::new(""))
+}
+
 /// Serializes a Rust value to a JS value through JSON.
 pub fn ser_to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    let json = serde_json::to_value(value).expect("serializable");
+    // It fails for a value too deep for the stack alone.
+    let json = serde_json::to_value(value).map_err(|_| too_deep())?;
     let js = to_js(&json);
     drop_json(json);
     js
@@ -498,14 +521,42 @@ export function jlensNow() {
   return text;
 }
 
-// `what`, the name of `value`, when it is a function or a symbol, or `what.key` for the first of
-// its members that is one; undefined when there is none.
-export function jlensLeftOut(value, what) {
-  const leftOut = (v) => typeof v === "function" || typeof v === "symbol";
-  if (leftOut(value)) return what;
-  if (typeof value !== "object" || value === null) return undefined;
-  const key = Object.keys(value).find((key) => leftOut(value[key]));
-  return key === undefined ? undefined : `${what}.${key}`;
+// The text of `JSON.stringify(value)`, with one difference: where `value`, named `what`, is a
+// function or a symbol, or has one at any level, which would be left out, the text is `!` and its
+// place, as `what.key[0].key`.
+export function jlensData(value, what) {
+  // The arrays and objects around what is being written, and the key of each in the one before.
+  const around = [];
+  const keys = [];
+  const within = (holder) => {
+    while (around.length > 0 && around[around.length - 1] !== holder) {
+      around.pop();
+      keys.pop();
+    }
+  };
+  let place;
+  try {
+    return JSON.stringify(value, function (key, v) {
+      const type = typeof v;
+      if (type === "function" || type === "symbol") {
+        within(this);
+        place = what;
+        [...keys, key].slice(1).forEach((key, i) => {
+          place += Array.isArray(around[i]) ? `[${key}]` : `.${key}`;
+        });
+        throw place;
+      }
+      if (type === "object" && v !== null) {
+        within(this);
+        around.push(v);
+        keys.push(key);
+      }
+      return v;
+    });
+  } catch (e) {
+    if (place === undefined) throw e;
+    return `!${place}`;
+  }
 }
 "#)]
 extern "C" {
@@ -517,8 +568,8 @@ extern "C" {
     fn options_read() -> js_sys::Float64Array;
     #[wasm_bindgen(js_name = jlensNow)]
     fn options_now() -> String;
-    #[wasm_bindgen(catch, js_name = jlensLeftOut)]
-    fn left_out(value: &JsValue, what: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = jlensData)]
+    fn data_text(value: &JsValue, what: &str) -> Result<JsValue, JsValue>;
 }
 
 thread_local! {
@@ -698,7 +749,7 @@ use console_error_panic_hook as _;
 /// Has jlens look at the engine's stack, and reports Rust panics on the browser console (debug
 /// builds only).
 pub fn install_hooks() {
-    crate::engine::watch_stack();
+    crate::engine::install();
     #[cfg(debug_assertions)]
     console_error_panic_hook::set_once();
 }

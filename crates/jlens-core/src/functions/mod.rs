@@ -21,6 +21,9 @@ use crate::error::{Error, Result};
 use crate::eval::{Env, Evaluator};
 use crate::signature::Signature;
 use crate::value::{self, Function, Value, Visits};
+pub(crate) use numeric::pow;
+#[cfg(target_arch = "wasm32")]
+pub use numeric::use_pow;
 
 /// The context of a call to a built-in function.
 pub(crate) struct Call<'c, 'a> {

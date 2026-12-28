@@ -604,11 +604,10 @@ impl RegexVerdicts {
 
 /// The regular expression literals of the tree under `node`, with their patterns and flags.
 fn regex_literals<'a>(node: &'a Node, out: &mut Vec<(&'a Node, &'a str, &'a str)>) {
-    jlens_core::stack::grow(|| {
+    node.walk(&mut |node| {
         if let NodeKind::Regex { pattern, flags } = &node.kind {
             out.push((node, pattern, flags));
         }
-        node.for_each_child(|child| regex_literals(child, out));
     });
 }
 

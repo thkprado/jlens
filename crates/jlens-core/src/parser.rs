@@ -65,7 +65,7 @@ impl Drop for Raw {
         );
         if !leaf {
             let kind = std::mem::replace(&mut self.kind, RawKind::Placeholder);
-            crate::stack::grow(|| drop(kind));
+            crate::stack::drop_held(kind);
         }
     }
 }

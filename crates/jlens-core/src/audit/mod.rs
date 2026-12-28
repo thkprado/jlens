@@ -615,11 +615,13 @@ mod deep {
         out.write_all(b"\n")
     }
 
-    /// A node, serialized by its derived implementation.
+    /// A node, serialized by its derived implementation. On WebAssembly, whose stack cannot grow,
+    /// it fails when little is left (0.41 #13).
     struct Node<'a>(&'a AuditNode);
 
     impl Serialize for Node<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            crate::stack::serialized()?;
             crate::stack::grow(|| self.0.serialize(serializer))
         }
     }
@@ -678,7 +680,9 @@ pub(crate) fn capture(v: &Value<'_>, limits: &CaptureLimits, depth: usize) -> Op
             }
             JsonValue::String(t)
         }
-        Value::Array(_) | Value::Object(_) if depth >= limits.max_depth.min(MAX_NESTING) => {
+        Value::Array(_) | Value::Object(_)
+            if depth >= limits.max_depth.min(MAX_NESTING) || crate::stack::short_at(depth) =>
+        {
             JsonValue::String("…".into())
         }
         Value::Array(a) => {
@@ -729,12 +733,40 @@ fn cut(s: &str, max: usize) -> String {
 
 /// FNV-1a, 64 bits, as 16 hexadecimal digits.
 pub(crate) fn fnv1a(text: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut hash = Fnv1a::new();
+    hash.add(text.as_bytes());
+    hash.finish()
+}
+
+/// The [`fnv1a`] of a text written to it, which is not kept.
+pub(crate) struct Fnv1a(u64);
+
+impl Fnv1a {
+    pub(crate) fn new() -> Fnv1a {
+        Fnv1a(0xcbf2_9ce4_8422_2325)
     }
-    format!("{hash:016x}")
+
+    fn add(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn finish(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+impl std::io::Write for Fnv1a {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.add(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A short description of a node for audits: its kind and operator/name.

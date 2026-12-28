@@ -185,7 +185,8 @@ expr.free();                                 // release it (or let the garbage c
 
 - **`input`** can be any JSON-compatible value. `undefined`, or no argument, means there is no
   input document, so `$` is undefined. Values are read as `JSON.stringify` reads them. As a
-  result, `Date` objects become strings, functions and `undefined` fields are dropped, and a boxed
+  result, `Date` objects become strings, `undefined` fields and functions (but for one with a
+  `toJSON`) are dropped, and a boxed
   primitive (`new Number(42)`) is its value, one of another realm (a frame, `node:vm`) too. See
   [how the input is read](#how-the-input-is-read).
 - **`bindings`** is an object of variables and functions: `{limit: 10}` makes `$limit`
@@ -546,8 +547,10 @@ of `evaluate`: the schema describes the first 64, those a `LanguageService` read
 
 What the functions of this section and the options of the language service take is data, read as
 `JSON.stringify` reads it, with one difference: a function or a symbol, which has no JSON form and
-would be left out without a word, throws a `TypeError` that names it (`overrides.a is a function or
-a symbol, …`). `null` is as `undefined` for an argument or an option that may be left out.
+would be left out without a word, throws a `TypeError` that names its place, at any level
+(`overrides.a.enum[1] is a function or a symbol, …`). The samples alone are read as the input of
+`evaluate` is, without them. `null` is as `undefined` for an argument or an option that may be left
+out.
 
 The result is an ordinary JSON Schema object. Store it, edit it by hand, or pass it to
 `LanguageService`.
@@ -875,15 +878,15 @@ no cancellation: use `timeout` or `maxSteps`.
 
 A sparse array holds almost nothing in JavaScript, whatever its `length`, but each of its items is a
 `null` for the expression, as `JSON.stringify` writes it, and takes memory once read. So an array
-of the input has a limit of its own, and under a `timeout` one of more than 16,384 items is read
-4,096 at a time, looking at the clock between them. An array nested in an item of another is read
-with it, in one piece, and so are the arrays of a `new Document(value)`, of the bindings and of
-`evaluateWithAudit`'s input.
+of the input has a limit of its own.
 
 A timeout reads the clock, so the same evaluation can pass natively and fail in WebAssembly,
 which is slower, or pass on one machine and fail on another. It does not stop a function of yours
-while it runs, nor the read of an array or object, with the getters and the `toJSON` it calls: the
-evaluation stops when that returns. `maxSteps` does not depend on the machine: each node evaluated is a
+while it runs, nor a getter or a `toJSON` that the read of the input calls: the evaluation stops when
+that returns. An array of the input stops being read between two of its items, a few items later at
+most. What one item holds is read in one piece, though, and so are the fields of an object of more
+than 16 that the expression takes whole, and all that a `new Document(value)`, the bindings and
+`evaluateWithAudit`'s input hold. `maxSteps` does not depend on the machine: each node evaluated is a
 step, and so is each function a built-in or a host function calls back, each 1,024 steps of compiling or
 matching a regular expression, and each 1,024 values a walk over arrays and objects visits. The same
 expression, input and options take the same steps in every browser, in Node.js and natively, and fail with
@@ -894,50 +897,69 @@ outcome on every platform, set `maxDepth` too, since its default differs nativel
 terminating the worker stops it; the web editor does this.
 
 The depth limit is lower than on native targets (50,000). WebAssembly runs on the JavaScript
-engine's stack, which is about 1 MiB in V8 and shared with the JavaScript that called jlens. An
-evaluation that goes deep asks the engine whether there is room for more, and fails with `D1011`
-when there is not, whatever `maxDepth` says; the expression and the module stay usable. So do
-rules that evaluate one another through host functions without end, and a function passed to a
-host function that calls it back without end. A regular expression asks for what its deepest nesting
-takes, however many groups and classes it has side by side: V8's stack has room for one of 250
-groups one within another but where little of it is left.
+engine's stack, which it shares with the JavaScript that called jlens: about 1 MiB in Node.js and in a
+page of Chrome or Edge, 2 MiB in one of Firefox, 5 MiB in one of Safari, and less in a browser's Web
+Worker (500 KiB, 1 MiB and 400 KiB). An evaluation that goes deep asks the engine whether there is room
+for more, and fails with `D1011` when there is not, whatever `maxDepth` says; the expression and the
+module stay usable. So do rules that evaluate one another through host functions without end, and a
+function passed to a host function that calls it back without end. What does not evaluate asks too:
+where little of the stack is left, an expression nested hundreds of levels deep may fail to compile
+(`U1001`), and what nests as deep may fail to be analysed, read or written (`D1011`): by `ast()` and
+`reads()`, a document's `toJSON()` and `memorySize()`, an audit, `inferSchema()` and the load of a schema.
+A regular expression asks for what its deepest nesting takes, however many groups and classes it has
+side by side: 1 MiB has room for one of 250 groups one within another but where little of it is left.
 
-How deep an evaluation fits depends on the shape of the recursion and on V8's compiler. V8
-first runs the module with its baseline compiler (Liftoff), then recompiles the functions an
-evaluation uses often with its optimizing compiler (TurboFan), whose frames for jlens's
-evaluator are larger. Measured in Node.js 24 once the module is optimized, with `maxDepth` raised,
-`$f := function($n) { $n <= 0 ? 0 : … }` ends with `D1011` past this many calls:
+How deep an evaluation fits depends on the shape of the recursion, on the engine and on which of its
+compilers has compiled the module: V8's optimizing compiler (TurboFan), which recompiles what runs
+often, makes larger frames than its first (Liftoff). With `maxDepth` raised,
+`$f := function($n) { $n <= 0 ? 0 : … }` ends with `D1011` past this many calls once the module has
+run for a while:
 
-| The recursive function's body | Calls | Audited |
-|---|---:|---:|
-| `{'a': 1} ~> \|$\|{'b': $f($n - 1)}\|` (transform) | 234 | 226 |
-| `[$n, $n]^($f($n - 1))` (order-by) | 339 | 315 |
-| `$n = 0 ? 0 : 1 + $f($n - 1)` | 347 | 312 |
-| `{'a': $f($n - 1)}`, `[$n]{'k': $f($n - 1)}` (group) | 355 | 343 |
-| `[$n][$f($n - 1)]` (filter) | 390 | 355 |
-| `[$f($n - 1)]` | 433 | 390 |
-| `$f($n - 1) + 1` | 440 | 402 |
+| The recursive function's body | Node.js, Chrome, Edge | in a worker of Chrome's | Firefox | in its worker | Safari | in its worker |
+|---|---:|---:|---:|---:|---:|---:|
+| `{'a': 1} ~> \|$\|{'b': $f($n - 1)}\|` (transform) | 244 | 117 | 543 | 287 | 1,000 | 70 |
+| `[$n, $n]^($f($n - 1))` (order-by) | 340 | 162 | 805 | 428 | 1,475 | 98 |
+| `{'a': $f($n - 1)}`, `[$n]{'k': $f($n - 1)}` (group) | 364 | 175 | 900 | 479 | 1,000 | 102 |
+| `[$n][$f($n - 1)]` (filter) | 385 | 185 | 879 | 469 | 1,588 | 107 |
+| `[$f($n - 1)]` | 439 | 212 | 1,038 | 554 | 1,842 | 124 |
+| `$f($n - 1) + 1` | 441 | 212 | 1,039 | 553 | 1,841 | 124 |
+| `$sum($f($n - 1))` | 802 | 383 | 1,816 | 970 | 3,440 | 228 |
 
-Each call here takes three or four levels of `maxDepth`, so the default of 500 ends all of them
-sooner, at the same call every time. Other engines were not measured. A tail call takes none
-([the evaluator chapter](../architecture/evaluator.md#guardrails) has the details).
+They are an x86-64 PC's figures but for Safari's, which are a Mac's. The two of 1,000 are not the stack's: a value
+nests as many levels at most (`U1001`). On ARM64, Node.js and Chrome hold up to a fifth fewer; audited, an
+evaluation holds up to a sixth fewer.
 
-One case is left where the engine's stack can still run out inside jlens. An evaluation that
-starts when the JavaScript that calls it is itself deep in a recursion, near the end of the
-stack, is not checked until it goes deep on its own account. The engine then throws a `RangeError`
-through the module, which leaves the expression in use (`free()` fails), or the whole module
-unusable. The jlens errors themselves (`JlensError`, `TypeError`) never affect the module.
+The default `maxDepth` of 500 ends the first of these at 123 calls, the last at 495 and the others at 165, in
+every one of them but two. In a worker of Chrome's, the stack ends a few of them sooner, the transform at 117
+and `$sum` at 383. In a worker of Safari's it ends them all sooner, as the table says, and the first evaluations
+of the module, which Safari interprets, sooner still: the transform at 20 calls. A recursion that does not fit there
+fits in the page, or as a tail call, which takes none of the stack
+([the evaluator chapter](../architecture/evaluator.md#guardrails) has the details), or as a `$reduce`.
+
+One case is left where the engine's stack can still run out inside jlens: a call made by JavaScript
+that is itself deep in a recursion. An evaluation asks the engine for room only once it has gone deep
+on its own account, by up to seven tenths of the engine's stack, which is what a deep one needs to find;
+one that nests little needs little. A call that does not evaluate asks sooner, and needs to find 110 KiB
+of V8's stack at most, however deep the value or the expression. Where there is less, the engine throws a
+`RangeError` (an `InternalError` in Firefox) through the module, which keeps what the call was using, for
+good, and some of the module's own stack: many of them leave the module unusable. The jlens errors
+themselves (`JlensError`, `TypeError`) never affect the module.
 
 `Expression`, `Document` and `LanguageService` objects live in WebAssembly memory. The garbage collector
 frees them through `FinalizationRegistry`. Call `free()`, or use `using`, to release them
-promptly in loops. Never free an expression or a document while it evaluates, from a host
-function, a getter of the input or a `toJSON` it calls: `free()` then throws, and the object's
-memory is lost for good, as the object has already let go of it.
+promptly in loops. A freed object throws a `TypeError` when it is called, or given to
+`evaluateDocument`, and freeing it again does nothing. An expression or a document that is freed while
+it evaluates, from a host function, a getter of the input or a `toJSON` it calls, is released when
+that evaluation ends. One freed through a `Proxy`, as Vue's `reactive` makes of the objects it is
+given, takes no more calls either, but is released when the garbage collector takes it.
 
 A document's `memorySize()` gives the bytes it holds there, as asked of the allocator, which
 rounds them up; it walks the document, in about a quarter of the time its conversion took.
 `nativeMemory()` gives the size of the module's WebAssembly memory, which holds everything the
-package allocates and grows as it needs, never shrinking: its `current` and `peak` are the same.
+package allocates and never shrinks: its `current` and `peak` are the same. It grows ahead of what is
+to fill it, by a quarter of its size (1 MiB at least, 128 at most), as V8 collects the garbage of the
+whole page at each growth of a memory past 64 MiB. The operating system gives the machine's memory only
+as it is used.
 
 ```js
 const held = doc.memorySize();

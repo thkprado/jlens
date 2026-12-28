@@ -295,8 +295,14 @@ impl Shape {
 /// of the stack: a schema the reader allows, cloned by `either_of`, overflowed a 256 KiB
 /// debug thread on Linux. Each shape is copied through [`jlens_core::stack::grow`]; listing
 /// the fields keeps a new one from being left out.
+///
+/// On WebAssembly, whose stack does not grow, a walk over shapes that finds it short leaves unknown
+/// what is below, and the package's call then fails (`stack::Entry::ran_short`, 0.41 #13).
 impl Clone for Shape {
     fn clone(&self) -> Self {
+        if jlens_core::stack::exhausted() {
+            return Shape::default();
+        }
         jlens_core::stack::grow(|| Shape {
             types: self.types.clone(),
             fields: field_copies(&self.fields),
@@ -370,6 +376,9 @@ impl PartialEq for Shape {
             distinct,
             common_format,
         } = self;
+        if jlens_core::stack::exhausted() {
+            return false;
+        }
         jlens_core::stack::grow(|| {
             *types == other.types
                 && *fields == other.fields
@@ -1526,6 +1535,9 @@ impl Shape {
     /// Records one value, with `levels` levels of what it holds: with none left, an object is
     /// one whose fields are not known, and an array one whose items are not.
     fn observe_within(&mut self, value: &JsonValue, levels: usize) {
+        if jlens_core::stack::exhausted() {
+            return;
+        }
         self.count += 1;
         let ty = match value {
             JsonValue::Null => JsonType::Null,

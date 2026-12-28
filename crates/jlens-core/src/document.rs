@@ -594,6 +594,7 @@ impl<'de, 'a, const COUNTED: bool, const DROP: bool> Visitor<'de>
 
     fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Value<'a>, E> {
         counted::<COUNTED, E>(self.0, || held_by_rc(s.len()))?;
+        crate::memory::grow_ahead();
         Ok(Value::string(s))
     }
 
@@ -703,6 +704,7 @@ impl<'de, 'a, const COUNTED: bool, const DROP: bool> Visitor<'de>
 
     fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Value<'a>, E> {
         counted::<COUNTED, E>(self.0, || held_by_rc(s.len()))?;
+        crate::memory::grow_ahead();
         Ok(Value::string(s))
     }
 
@@ -894,8 +896,9 @@ impl<'de, 'r> Visitor<'de> for ReadNameSeed<'r> {
 /// The level of the values of an array or object read at `depth`, or the error of one nested
 /// more than [`MAX_NESTING`] levels deep, as a value converted to JSON fails (`serde_json`
 /// alone stops at 128). On WebAssembly, whose stack cannot grow, the error of a stack too
-/// small comes first.
+/// small comes first, and the memory is grown ahead of what the conversion allocates.
 fn deeper<E: serde::de::Error>(depth: usize) -> Result<usize, E> {
+    crate::memory::grow_ahead();
     if depth >= MAX_NESTING {
         return Err(E::custom(format!(
             "a value is nested more than {MAX_NESTING} levels deep"

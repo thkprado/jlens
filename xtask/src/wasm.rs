@@ -82,7 +82,16 @@ pub fn build(dev: bool) -> Result<()> {
     if !dev {
         optimize(&bg)?;
     }
-    refuse_other_than_strings(&out.join(format!("{OUT_NAME}.js")))?;
+    let module = out.join(format!("{OUT_NAME}.js"));
+    let adjusted = refuse_other_than_strings(&fs::read_to_string(&module)?)
+        .and_then(|text| refuse_freed(&text))
+        .with_context(|| {
+            format!(
+                "adjusting {} (xtask/src/wasm.rs): wasm-bindgen changed the module it generates",
+                module.display()
+            )
+        })?;
+    fs::write(&module, adjusted)?;
     let global = wasm_global::write(&out, OUT_NAME, &workspace_version()?)?;
     fs::copy(
         root().join("crates/jlens-wasm/src/global.d.ts"),
@@ -110,25 +119,121 @@ pub fn build(dev: bool) -> Result<()> {
     Ok(())
 }
 
-/// Has the generated module at `path` throw a `TypeError` for a value that is no string where the
-/// Rust function takes one. wasm-bindgen generates a check only with `--debug`: without it, a
-/// number written as a string traps, and an object with a `length` keeps as many bytes of the
-/// module's memory for good (0.40 #53). The check runs before anything is allocated, and costs
-/// nothing that was measured, where one in Rust cost `evaluateJson` 0.2 µs a call.
-fn refuse_other_than_strings(path: &Path) -> Result<()> {
-    const COPY: &str = "function passStringToWasm0(arg, malloc, realloc) {\n";
-    const CHECK: &str = "    if (typeof arg !== 'string') throw new TypeError(\
-                         `expected a string, got ${arg === null ? 'null' : typeof arg}`);\n";
-    let module = fs::read_to_string(path)?;
-    if module.matches(COPY).count() != 1 {
-        bail!(
-            "{} does not copy strings with one `passStringToWasm0`, which refuses other values \
-             (xtask/src/wasm.rs): wasm-bindgen changed the module it generates",
-            path.display()
-        );
+/// Has the generated `module` throw a `TypeError` for a value that is no string where the Rust
+/// function takes one. wasm-bindgen generates a check only with `--debug`: without it, a number
+/// written as a string traps, and an object with a `length` keeps as many bytes of the module's
+/// memory for good (0.40 #53). The check runs before anything is allocated, and costs nothing
+/// that was measured, where one in Rust cost `evaluateJson` 0.2 µs a call.
+fn refuse_other_than_strings(module: &str) -> Result<String> {
+    replace_once(
+        module,
+        "function passStringToWasm0(arg, malloc, realloc) {\n",
+        "function passStringToWasm0(arg, malloc, realloc) {
+    if (typeof arg !== 'string') throw new TypeError(\
+         `expected a string, got ${arg === null ? 'null' : typeof arg}`);
+",
+    )
+}
+
+/// Has the generated `module` refuse, by a `TypeError`, a call of a method on an object already
+/// freed, or with one as an argument, and has it free each object once.
+///
+/// wasm-bindgen leaves the first to Rust, which throws the exception through its own frames, so
+/// that each call kept some of the module's stack: 7,000 of them, each caught, left it none (0.41
+/// #13). Its `free` did so too for an object freed before, and for one in use, which a host
+/// function may free during the evaluation: the first is now nothing to do, as
+/// `[Symbol.dispose]` should be, and the second ends the object's life when that use ends.
+///
+/// An object is freed by the garbage collector unless its `free` is called, for which it is
+/// registered with itself as the token. Called through a `Proxy`, as Vue's `reactive` makes of
+/// the objects it holds, `free` gave another token: the memory was freed, and freed again once
+/// the object was collected, when another object had it. Now the collector alone frees that one.
+fn refuse_freed(module: &str) -> Result<String> {
+    let mut module = replace_once(
+        module,
+        "function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new Error(`expected instance of ${klass.name}`);
     }
-    fs::write(path, module.replace(COPY, &format!("{COPY}{CHECK}")))?;
-    Ok(())
+}
+",
+        "function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new TypeError(`expected an instance of ${klass.name}`);
+    }
+    _assertLive(instance, klass);
+}
+
+function _assertLive(instance, klass) {
+    if (!instance.__wbg_ptr) {
+        throw new TypeError(`the ${klass.name} was freed`);
+    }
+}
+",
+    )?;
+    const CLASS: &str = "export class ";
+    let name = |line: &str| Some(line.strip_prefix(CLASS)?.split(' ').next()?.to_owned());
+    for class in module.lines().filter_map(name).collect::<Vec<_>>() {
+        let lower = class.to_lowercase();
+        for (from, to) in [
+            (
+                format!("        {class}Finalization.unregister(this);\n        return ptr;\n"),
+                format!("        return {class}Finalization.unregister(this) ? ptr : 0;\n"),
+            ),
+            (
+                format!("        wasm.__wbg_{lower}_free(ptr, 0);\n"),
+                format!("        if (ptr) wasm.__wbg_{lower}_free(ptr, 1);\n"),
+            ),
+            // Where there is no `FinalizationRegistry`, `free` alone frees.
+            (
+                format!(
+                    "const {class}Finalization = (typeof FinalizationRegistry === 'undefined')\n    \
+                     ? {{ register: () => {{}}, unregister: () => {{}} }}\n"
+                ),
+                format!(
+                    "const {class}Finalization = (typeof FinalizationRegistry === 'undefined')\n    \
+                     ? {{ register: () => {{}}, unregister: () => true }}\n"
+                ),
+            ),
+        ] {
+            module = replace_once(&module, &from, &to)?;
+        }
+    }
+    let mut out = String::with_capacity(module.len() + 4096);
+    // The class being read, and where the body of its method starts in `out`.
+    let (mut class, mut body) = (None, 0);
+    for line in module.split_inclusive('\n') {
+        class = name(line).or(class);
+        // What passes a pointer to Rust: the object's, or an argument's, which `_assertClass` has
+        // looked at.
+        if line.contains(".__wbg_ptr") && line.contains(" wasm.") {
+            let own = line.matches("this.__wbg_ptr").count();
+            let checked = out[body..].matches("_assertClass(").count();
+            match &class {
+                Some(class) if own == 1 && line.matches(".__wbg_ptr").count() == own + checked => {
+                    out.insert_str(body, &format!("        _assertLive(this, {class});\n"));
+                }
+                _ => bail!("a pointer that nothing checks: {line}"),
+            }
+        }
+        out.push_str(line);
+        if line.starts_with("    ") && !line.starts_with("     ") && line.ends_with("{\n") {
+            body = out.len();
+        }
+    }
+    if class.is_none() {
+        bail!("it has no class");
+    }
+    Ok(out)
+}
+
+/// `text` with `from`, which it has once, replaced.
+fn replace_once(text: &str, from: &str, to: &str) -> Result<String> {
+    let found = text.matches(from).count();
+    if found != 1 {
+        bail!("it has this {found} times, not once:\n{from}");
+    }
+    Ok(text.replace(from, to))
 }
 
 /// The CLI must match the `wasm-bindgen` version in Cargo.lock exactly.
@@ -378,7 +483,8 @@ pub fn test(require_browser: bool, example: bool) -> Result<()> {
 /// carries schema overrides. Two more addresses hold an input nested more levels than a schema
 /// describes, and one nested more than jlens reads, which stopped the page (0.40 #62). The editor
 /// evaluates in a Web Worker, and the headless browser's virtual time does not wait for a worker:
-/// it would dump the page before the worker has loaded the package. Each fetch pauses virtual time, so the page fetches until the editor is ready.
+/// it would dump the page before the worker has loaded the package. A pending fetch holds virtual
+/// time, so the page fetches until the editor is ready, and the server keeps each a while (`HOLD`).
 const EDITOR_CHECK: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <iframe id="editor"></iframe>
@@ -398,7 +504,7 @@ const EDITOR_CHECK: &str = r#"<!doctype html>
     for (let i = 0; i < 20000; i++) {
       const page = frame.contentDocument;
       if (page?.body?.dataset.ready === "true") return page;
-      await fetch(location.href, { cache: "no-store" });
+      await fetch("?hold", { cache: "no-store" });
     }
     return null;
   }
@@ -447,6 +553,9 @@ fn check_editor(browser: &Path, url: &str) -> Result<()> {
         return Ok(());
     };
     dump.print_log();
+    // What each frame showed tells an error of jlens from an editor that was not ready.
+    let shown = dom.split("<script").next().unwrap_or_default();
+    println!("the page showed:\n{}", unescape(shown.trim()));
     bail!("the web editor {failure} ({url})")
 }
 
@@ -624,6 +733,13 @@ fn find_browser() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// How long the answer to a request that ends in `?hold` is kept, for a page that fetches until
+/// something else is ready. Virtual time passes between one fetch and the next, and each takes a
+/// port: answered at once, they spent the 30 s of `--virtual-time-budget` in 7 s where esm.sh was
+/// slow, and the page was dumped before the editor was ready. Kept so, they last over a minute.
+/// The timers of a page need some to pass too, so no fetch is kept until the end.
+const HOLD: Duration = Duration::from_millis(50);
+
 /// Serves the files under `dir` over HTTP on a free local port, from a background thread.
 pub fn serve(dir: PathBuf) -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -652,6 +768,9 @@ fn respond(mut stream: TcpStream, dir: &Path) -> Result<()> {
     let mut request = String::new();
     BufReader::new(&stream).read_line(&mut request)?;
     let path = request.split_whitespace().nth(1).unwrap_or("/");
+    if path.ends_with("?hold") {
+        thread::sleep(HOLD);
+    }
     let path = path.split(['?', '#']).next().unwrap_or("/");
     let relative = path.trim_start_matches('/');
     let safe = below(relative);
@@ -713,6 +832,78 @@ pub fn serve_forever(site: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What wasm-bindgen generates for one class.
+    const CLASS: &str = "\
+export class Document {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        DocumentFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_document_free(ptr, 0);
+    }
+    /**
+     * @param {Document} other
+     */
+    same(text, other) {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        _assertClass(other, Document);
+        const ret = wasm.document_same(this.__wbg_ptr, ptr0, len0, other.__wbg_ptr);
+        return ret;
+    }
+}
+const DocumentFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_document_free(ptr, 1));
+function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new Error(`expected instance of ${klass.name}`);
+    }
+}
+";
+
+    #[test]
+    fn a_method_asks_whether_its_objects_live_before_it_allocates() {
+        let module = refuse_freed(CLASS).unwrap();
+        for part in [
+            "    same(text, other) {
+        _assertLive(this, Document);
+        const ptr0 = ",
+            "        this.__wbg_ptr = 0;
+        return DocumentFinalization.unregister(this) ? ptr : 0;
+",
+            "        if (ptr) wasm.__wbg_document_free(ptr, 1);\n",
+            "unregister: () => true }",
+            "    _assertLive(instance, klass);\n",
+        ] {
+            assert_eq!(module.matches(part).count(), 1, "{part} in {module}");
+        }
+        assert_eq!(module.matches("_assertLive(this").count(), 1, "{module}");
+    }
+
+    #[test]
+    fn another_shape_of_the_generated_module_stops_the_build() {
+        for (from, to) in [
+            ("_free(ptr, 0)", "_free(ptr)"),
+            ("Finalization.unregister(this)", "Finalization.delete(this)"),
+            ("unregister: () => {}", "unregister() {}"),
+            ("expected instance of", "expected an instance of"),
+            ("_assertClass(other, Document);", ""),
+            ("export class", "class"),
+            (
+                "wasm.document_same(this.__wbg_ptr",
+                "wasm.document_same(this",
+            ),
+        ] {
+            let module = CLASS.replace(from, to);
+            assert_ne!(module, CLASS, "{from}");
+            assert!(refuse_freed(&module).is_err(), "{from} → {to}");
+        }
+    }
 
     #[test]
     fn only_names_below_the_folder_are_served() {

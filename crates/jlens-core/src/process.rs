@@ -83,7 +83,7 @@ impl<'a, 'p> Processor<'a, 'p> {
         let slots = &self.slots;
         let visits = &mut *self.visits;
         let mut next_id = 0;
-        root.walk_mut(&mut |node| {
+        let walked = root.walk_mut(&mut |node| {
             visits.visit()?;
             node.id = next_id;
             next_id += 1;
@@ -106,9 +106,14 @@ impl<'a, 'p> Processor<'a, 'p> {
             node.place_group(&offsets);
             node.trim_attrs();
             mark_frame(node, eval, visits)
-        })?;
-        place_params(&mut root, None, self.visits)?;
-        Ok(root)
+        });
+        let placed = walked.and_then(|()| place_params(&mut root, None, self.visits));
+        match placed {
+            Ok(()) => Ok(root),
+            // The limits of an evaluation stop `$eval`'s; the rest, a short stack alone.
+            Err(err) if self.purpose == Purpose::Eval => Err(err),
+            Err(_) => Err(self.too_deep(root.span, root.pos)),
+        }
     }
 
     fn error(&self, code: &str, span: Span, pos: usize) -> Error {
@@ -160,7 +165,7 @@ impl<'a, 'p> Processor<'a, 'p> {
     #[inline(never)]
     fn process(&mut self, raw: &mut Raw) -> Result<Node> {
         if crate::stack::exhausted() {
-            return Err(self.too_deep(raw));
+            return Err(self.too_deep(raw.span, raw.pos));
         }
         self.visits.add(NODE)?;
         crate::stack::grow(|| self.process_inner(raw))
@@ -169,13 +174,13 @@ impl<'a, 'p> Processor<'a, 'p> {
     /// The error of a tree the stack left does not hold: in `$eval`, whose caller took the rest,
     /// the evaluation's own.
     #[cold]
-    fn too_deep(&self, raw: &Raw) -> Error {
+    fn too_deep(&self, span: Span, pos: usize) -> Error {
         if self.purpose == Purpose::Eval {
             return Error::new("D1011");
         }
         Error::new("U1001")
             .with("message", "The expression is nested too deeply")
-            .located(self.src, raw.span, raw.pos)
+            .located(self.src, span, pos)
     }
 
     /// Every level of the tree passes this function's frame and that of the function its kind
@@ -987,6 +992,9 @@ impl<'a, 'p> Processor<'a, 'p> {
     /// Walks back from `node` to find the step that a parent operator refers to.
     fn seek_parent(&mut self, node: &mut Node, slot: SlotId) -> Result<()> {
         self.visits.visit()?;
+        if crate::stack::exhausted() {
+            return Err(self.too_deep(node.span, node.pos));
+        }
         crate::stack::grow(|| self.seek_parent_inner(node, slot))
     }
 
@@ -1206,10 +1214,15 @@ fn is_constant(node: &Node) -> bool {
 /// Whether a predicate is built as [`is_constant`] says, with `variables` or without them. A
 /// variable holds one value for every item of a sequence but a tuple stream, which binds the
 /// variables of `#` and `@` for each item: `filter` tests those items one by one unless the
-/// predicate reads no variable.
+/// predicate reads no variable. One too deep for the stack left, on WebAssembly, is not told so: it
+/// is evaluated for each item, to the same end.
 pub(crate) fn constant_from(node: &Node, variables: bool) -> bool {
     let attrs = node.attrs();
-    if !attrs.stages.is_empty() || !attrs.predicate.is_empty() || attrs.group.is_some() {
+    if !attrs.stages.is_empty()
+        || !attrs.predicate.is_empty()
+        || attrs.group.is_some()
+        || crate::stack::exhausted()
+    {
         return false;
     }
     match &node.kind {
@@ -1258,8 +1271,12 @@ fn variable_name(raw: &Raw) -> String {
 ///
 /// The trampoline makes the call alone, so an expression whose result is processed further, by
 /// a predicate, a group-by or `[]`, is left as it is, and so is every call inside it, as in
-/// jsonata-js since 2.3.1 (pull request #885; 2.3.0 left out a call with a predicate only).
+/// jsonata-js since 2.3.1 (pull request #885; 2.3.0 left out a call with a predicate only). So is
+/// one too deep for the stack left, on WebAssembly.
 fn tail_call_optimize(expr: Node) -> Node {
+    if crate::stack::exhausted() {
+        return expr;
+    }
     // A chain of conditions in a lambda's body recurses hundreds of times, with nodes by value.
     crate::stack::grow(|| tail_call_optimize_inner(expr))
 }
@@ -1414,10 +1431,14 @@ fn place_params(
 ///
 /// `$eval` binds in the frame of its caller, as in jsonata-js, so when `eval` is set (the
 /// expression names `$eval`, or was parsed by it) a block whose expressions call a function
-/// keeps its frame too: the function called may be `$eval` under another name.
+/// keeps its frame too: the function called may be `$eval` under another name. So does one too
+/// deep for the stack left, on WebAssembly.
 fn mark_frame(node: &mut Node, eval: bool, visits: &mut Visits<'_>) -> Result<()> {
     fn binds(node: &Node, eval: bool, visits: &mut Visits<'_>) -> Result<bool> {
         visits.visit()?;
+        if crate::stack::exhausted() {
+            return Ok(true);
+        }
         let mut found = Ok(false);
         let mut visit = |c| {
             if matches!(found, Ok(false)) {

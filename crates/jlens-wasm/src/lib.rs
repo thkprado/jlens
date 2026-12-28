@@ -35,7 +35,7 @@ pub use service::{LanguageService, functions, infer_schema};
 
 use jlens_core::audit::{self, AuditLevel, AuditOptions, CaptureLimits};
 use jlens_core::reads::Read;
-use jlens_core::{Bindings, Offsets, Options};
+use jlens_core::{Bindings, Error, Offsets, Options};
 use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -44,6 +44,7 @@ use convert::{
     Owned, Registered, convert_audit_spans, convert_spans, error_fields, from_js, js_error,
     ser_to_js, set_error_value, to_js, type_error,
 };
+use engine::Entry;
 use host::Scope;
 use output::{JsBuilder, NoInput};
 
@@ -69,7 +70,7 @@ pub struct Expression {
     /// keeps those it started with, and a function may register another during it.
     registered: RefCell<Rc<Vec<Registered>>>,
     /// What the expression reads of its input, which cuts the input of `evaluateJson`; worked
-    /// out on the first call.
+    /// out on the first call that has the stack for it.
     input_read: OnceCell<Read>,
     /// The same, made ready for reading the input of `evaluate`.
     input_plan: OnceCell<Option<Rc<source::Plan>>>,
@@ -152,10 +153,7 @@ impl Expression {
         let write = |out: jlens_core::output::Output<'_, '_>| out.write(&mut builder);
         let written = match input.filter(|input| !input.is_undefined()) {
             Some(input) => {
-                let plan = self
-                    .input_plan
-                    .get_or_init(|| source::Plan::new(self.input_read()));
-                let source = source::JsSource::input(input, plan.clone(), &scope, &options);
+                let source = source::JsSource::input(input, self.input_plan(), &scope, &options);
                 self.inner
                     .evaluate_source_to(&source, &bindings, &options, write)
                     // A host function's own exception first: it may have the code of a level
@@ -191,14 +189,15 @@ impl Expression {
         let bindings = self.bindings(&scope, bindings)?;
         let options = convert::options(options.as_ref())?;
         let read = match self.inner.hides_builtin(&bindings) {
-            true => &Read::Whole,
+            true => None,
             false => self.input_read(),
         };
         let document = match &input {
-            Some(text) => Some(
-                jlens_core::Document::parse_cut(text, read)
-                    .map_err(|e| type_error(&format!("input is not valid JSON: {e}")))?,
-            ),
+            Some(text) => {
+                let read = read.unwrap_or(&Read::Whole);
+                let parsed = convert::reading(|| jlens_core::Document::parse_cut(text, read));
+                Some(parsed.map_err(|e| type_error(&format!("input is not valid JSON: {e}")))?)
+            }
             None => None,
         };
         let result = self.run(&scope, document.as_ref(), &bindings, &options)?;
@@ -253,6 +252,11 @@ impl Expression {
         let (result, tree) =
             self.inner
                 .evaluate_audited(input.0.as_ref(), &bindings, &eval_options, &audit_options);
+        // The audit keeps a result of its own, `None` where the stack was too short to write it.
+        let cut = matches!(result, Ok(Some(_))) && tree.header.result.is_none();
+        // The explanation and the audit nest as deep as the evaluation did, whose own `D1011` is
+        // told in `error`.
+        let writing = Entry::aside();
         let explanation = audit::explain(&tree);
         // The result, the input and the values the audit captures nest up to 1,000 levels,
         // which their recursive drops overflow the stack with (0.39 #20).
@@ -270,18 +274,21 @@ impl Expression {
                 failed = Some(err);
             }
         }
-        let json = serde_json::to_value(&tree).expect("serializable");
+        // It fails where the stack is short alone, as the explanation then stops.
+        let mut json = serde_json::to_value(&tree).unwrap_or_default();
         audit::drop_tree(tree);
-        let mut tree = json;
-        convert_audit_spans(&self.offsets, &mut tree);
-        out.insert("audit".into(), tree);
+        convert_audit_spans(&self.offsets, &mut json);
+        out.insert("audit".into(), json);
         out.insert("explanationText".into(), explanation.to_string().into());
         out.insert(
             "explanation".into(),
             serde_json::to_value(&explanation).expect("serializable"),
         );
         let out = Value::Object(out);
-        let js = to_js(&out);
+        let js = match cut || writing.ran_short() {
+            true => Err(js_error(&Error::new("D1011"), &self.offsets)),
+            false => to_js(&out),
+        };
         jlens_core::drop_json(out);
         let js = js?;
         if let Some(err) = failed {
@@ -299,9 +306,13 @@ impl Expression {
     /// function the analysis does not know reads its context whole.
     #[wasm_bindgen(skip_typescript)]
     pub fn reads(&self, bindings: Option<JsValue>) -> Result<JsValue, JsValue> {
-        let scope = Scope::enter(&self.offsets)?;
+        let scope = Scope::aside(&self.offsets);
         let bindings = self.bindings(&scope, bindings)?;
-        ser_to_js(&self.inner.reads_with(&bindings))
+        let reads = self.inner.reads_with(&bindings);
+        if scope.ran_short() {
+            return Err(js_error(&Error::new("D1011"), &self.offsets));
+        }
+        ser_to_js(&reads)
     }
 
     /// The built-in functions the expression names, without the `$`, sorted and each once
@@ -317,20 +328,42 @@ impl Expression {
 
     /// What the expression reads of its input, without bindings: a superset of what it reads
     /// with any bindings. An expression that does not read its input needs none of its fields.
-    fn input_read(&self) -> &Read {
-        self.input_read.get_or_init(|| {
-            self.inner
-                .reads()
-                .input()
-                .cloned()
-                .unwrap_or_else(|| Read::Fields(Default::default()))
-        })
+    /// `None` where the stack is too short to tell, for this evaluation, which then reads it whole.
+    fn input_read(&self) -> Option<&Read> {
+        if let Some(read) = self.input_read.get() {
+            return Some(read);
+        }
+        let analysis = Entry::part();
+        let reads = self.inner.reads();
+        if analysis.ran_short() {
+            return None;
+        }
+        let read = reads.input().cloned();
+        Some(
+            self.input_read
+                .get_or_init(|| read.unwrap_or_else(|| Read::Fields(Default::default()))),
+        )
+    }
+
+    /// [`Expression::input_read`], ready for reading the input of `evaluate`: `None` for the whole.
+    fn input_plan(&self) -> Option<Rc<source::Plan>> {
+        if let Some(plan) = self.input_plan.get() {
+            return plan.clone();
+        }
+        let read = self.input_read()?;
+        let making = Entry::part();
+        let plan = source::Plan::new(read);
+        match making.ran_short() {
+            true => None,
+            false => self.input_plan.get_or_init(|| plan).clone(),
+        }
     }
 
     /// The processed syntax tree, as plain objects (spans in UTF-16 code units).
     #[wasm_bindgen(skip_typescript)]
     pub fn ast(&self) -> Result<JsValue, JsValue> {
-        let mut tree = serde_json::to_value(&self.inner.ast().root).expect("serializable");
+        let mut tree = serde_json::to_value(&self.inner.ast().root)
+            .map_err(|_| js_error(&Error::new("D1011"), &self.offsets))?;
         convert_spans(&self.offsets, &mut tree);
         let js = to_js(&tree);
         // As deep as the expression, which the parser caps at 1,000 levels.
@@ -402,10 +435,10 @@ impl Document {
                     .map_err(|e| type_error(&format!("invalid read: {e}")))?,
             ),
         };
-        let inner = match &read {
+        let inner = convert::reading(|| match &read {
             Some(read) => jlens_core::Document::parse_cut(text, read),
             None => jlens_core::Document::parse(text),
-        }
+        })
         .map_err(|e| type_error(&format!("the document is not valid JSON: {e}")))?;
         Ok(Document { inner })
     }
@@ -414,18 +447,18 @@ impl Document {
     /// where a value is expected (the input of `evaluate`, a binding) reads as its contents.
     #[wasm_bindgen(js_name = toJSON, skip_typescript)]
     pub fn to_json(&self) -> Result<JsValue, JsValue> {
-        // Up to 1,000 levels (0.39 #40).
-        let json = self.inner.to_json();
-        let js = to_js(&json);
-        jlens_core::drop_json(json);
-        js
+        convert::aside(|| {
+            // Up to 1,000 levels (0.39 #40).
+            let json = Owned(Some(self.inner.to_json()));
+            to_js(json.0.as_ref().unwrap_or(&Value::Null))
+        })
     }
 
     /// The bytes the document holds in the module's memory, as the core's
     /// `Document::memory_size` counts them.
     #[wasm_bindgen(js_name = memorySize, skip_typescript)]
-    pub fn memory_size(&self) -> f64 {
-        self.inner.memory_size() as f64
+    pub fn memory_size(&self) -> Result<f64, JsValue> {
+        convert::aside(|| Ok(self.inner.memory_size() as f64))
     }
 }
 
@@ -489,7 +522,7 @@ fn audit_options(options: Option<&JsValue>) -> Result<AuditOptions, JsValue> {
 pub fn union_reads(reads: JsValue) -> Result<JsValue, JsValue> {
     convert::install_hooks();
     // Read by reference and dropped without recursion on every way out (0.40 #32).
-    let given = Owned(from_js(&reads, "reads")?);
+    let given = Owned(convert::given(&reads, "reads")?);
     let Some(Value::Array(items)) = &given.0 else {
         return Err(type_error("reads must be an array"));
     };
@@ -509,7 +542,7 @@ pub fn union_reads(reads: JsValue) -> Result<JsValue, JsValue> {
 pub fn union_read(reads: JsValue) -> Result<JsValue, JsValue> {
     convert::install_hooks();
     // Read by reference and dropped without recursion on every way out (0.40 #32).
-    let given = Owned(from_js(&reads, "reads")?);
+    let given = Owned(convert::given(&reads, "reads")?);
     let Some(Value::Array(items)) = &given.0 else {
         return Err(type_error("reads must be an array"));
     };
@@ -523,7 +556,8 @@ pub fn union_read(reads: JsValue) -> Result<JsValue, JsValue> {
 }
 
 /// Parses an expression, recovering from syntax errors: returns the (partial) syntax tree and
-/// every problem found. It throws only a result past the engine's longest string.
+/// every problem found. It throws only a result past the engine's longest string, or a tree the
+/// engine's stack has no room to write.
 #[wasm_bindgen(js_name = parseRecover, unchecked_return_type = "ParseResult")]
 pub fn parse_recover(source: &str) -> Result<JsValue, JsValue> {
     convert::install_hooks();
@@ -531,7 +565,8 @@ pub fn parse_recover(source: &str) -> Result<JsValue, JsValue> {
     let ast = jlens_core::parse_recover(source);
     // The tree is as deep as the parser lets it be, 1,000 levels of several JSON ones each.
     let mut out = serde_json::Map::new();
-    let tree = serde_json::to_value(&ast.root).expect("serializable");
+    let tree =
+        serde_json::to_value(&ast.root).map_err(|_| js_error(&Error::new("D1011"), &offsets))?;
     out.insert("ast".into(), tree);
     let diagnostics = serde_json::to_value(&ast.diagnostics).expect("serializable");
     out.insert("diagnostics".into(), diagnostics);

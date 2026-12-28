@@ -253,9 +253,9 @@ impl HostFunction {
             Ok(JsonArguments(Vec::new()))
         };
         let result = json.and_then(|json| (self.imp)(&json.0, &call));
-        let result = result.map(|result| {
-            result.map_or(Value::Undefined, |json| {
-                let value = Value::from_json(&json);
+        let result = result.and_then(|result| {
+            result.map_or(Ok(Value::Undefined), |json| {
+                let value = Value::given(&json);
                 drop_json(json);
                 value
             })
