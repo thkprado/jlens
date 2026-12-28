@@ -1836,6 +1836,7 @@ dependencies = [
  "flate2",
  "jlens-core",
  "jlens-regress",
+ "jlens-schema",
  "serde_json",
  "syn 3.0.10",
 ]

@@ -972,3 +972,76 @@ With ten more runs of the Python tests that load the module on a thread that end
 2,000 children of `fork` that allocate and end. The test left out on ARM64 converts five million objects on two
 threads, and holds 3.1 GB with either mimalloc, more than the containers' machine has. The `manylinux_2_28` image
 builds the library, which needs glibc 2.28 at most, as before.
+
+## #4: the load of a schema, and a host function written in Rust
+
+`cargo xtask ab --mode schema`, and the cases of `hostFunctions` in `benches/cases.json`, which its other modes
+run. All on the M1; the times are the medians of ten rounds, and the instructions those of one load or evaluation,
+the difference of many and of few by `/usr/bin/time -l`. "Now" is `a0eb93de`, the commit under the item's.
+
+### The schemas it loads
+
+| | KB | Values | Instructions | Time | What 0.40 had found in its like |
+|---|---:|---:|---:|---:|---|
+| 2,000 definitions, each of eight plain fields and three that lead to others, all in one cycle | 1,664 | 96,203 | 427 M | 32.9 ms | #61's walk, in FHIR's schema (#81) |
+| 300 branches of one `oneOf`, each a shared part and 30 fields of its own | 703 | 40,080 | 374 M | 26.2 ms | fields multiplied by branches (#72) |
+| 100 documents in five folders, each leading to two of the next | 331 | 18,863 | 212 M | 13.8 ms | the schema read again for each document given (#61) |
+
+A load reads the schema and its documents, already parsed, by `SchemaLoader::load_asking`, as the command and the
+language server do, and drops what it gives. The copies of the documents that it is given are made before the clock
+starts. Where every branch has typed other fields, or a pattern of its own, the load is another one: 1.5 G
+instructions, and the schema simplified; so one branch in a hundred has each.
+
+### What the loads show
+
+| Time, B against A | 2,000 definitions | 300 branches | 100 documents |
+|---|---:|---:|---:|
+| Now against itself | +0.4% | −0.1% | −0.1% |
+| 0.40 #61's walk put back, against now | +22.2% | +9.3% | +2.9% |
+| `1b494675` against `a164b735`, the two sides of 0.40 #81 | −17.7% | −8.8% | −0.9% |
+| Now against 0.40.0 | +0.1% | +0.7% | +1.5% |
+
+| Instructions, against now | 2,000 definitions | 300 branches | 100 documents |
+|---|---:|---:|---:|
+| The walk put back | +24.3% | +10.1% | +0.4% |
+| `a164b735` | +24.4% | +9.9% | +0.6% |
+| 0.40.0 | −0.1% | +0.4% | +0.3% |
+| 0.39.0 | −0.7% | 14 times as many | +116.2% |
+
+The walk is put back by the `while` of `load_asking` made a `loop` again. In FHIR's schema it had cost 15% of the
+command's time, which reads the text and evaluates too. The 300 branches took 484 ms and 1.1 GB in 0.39.0, and take 26 ms
+and 92 MB, the whole process.
+
+### A host function's call
+
+A function is called for each of the workload's 200 items, but for the long list, 10,000 texts given at once.
+
+| Time, B against A | A number | A text | An object | A long list | A function, called back |
+|---|---:|---:|---:|---:|---:|
+| Now against itself, `evaluate` | −0.0% | +1.8% | +0.9% | +0.7% | +1.0% |
+| #15's first version put back, `evaluate` | +15.0% | +10.6% | +2.8% | +0.8% | +3.4% |
+| the same, `document` | +15.5% | +14.1% | +4.5% | +0.7% | +5.5% |
+| This item against 0.40.0, `evaluate` | −7.1% | −6.7% | −2.1% | −0.8% | +1.5% |
+| the same, `document` | −7.1% | −6.7% | −3.3% | −3.0% | +1.9% |
+| the same, `source` | −5.0% | −5.7% | −0.3% | −2.1% | −0.5% |
+
+| Instructions, against 0.40.0, `evaluate` | A number | A text | An object | A long list | A function, called back |
+|---|---:|---:|---:|---:|---:|
+| After #11 | +0.5% | +0.3% | +0.1% | +0.1% | −0.4% |
+| After #12 | −0.3% | −0.3% | +0.1% | +0.3% | −0.7% |
+| After #15 | −3.8% | −3.1% | −0.4% | +0.1% | −0.1% |
+| After #13 | −4.9% | −3.7% | −0.6% | −0.3% | +1.0% |
+| Now | −4.8% | −3.6% | −0.8% | −0.3% | +1.1% |
+| This item | −4.9% | −3.5% | −0.6% | −0.1% | −0.6% |
+
+**Found by it.** #13 had each argument of a function called back converted whole or refused, by a `collect` into a
+`Result`, which does not know how many there are and makes room for four: 48 instructions more for each call back. With
+room for as many as there are it takes 68 fewer. The 25 rows of the workload against the commit under this one, ten
+rounds: −1.8 to +0.9% over a value and −2.1 to +0.5% over a document, the call back's −1.8 and −1.3%.
+
+**On Windows**, with the system's allocator, `cargo xtask ab` reads that case at 106 to 109 µs in 0.40.0, at 226 to 237
+before the correction and at 151 to 159 with it, alone or after other cases; started by hand, the same programs read 106 to
+116 in most runs, and 150 to 158 in some. It is the heap, which gives a process one of two speeds, as in 0.32 and 0.35:
+a call back allocates five blocks in each, and what differs is the size of two: one has 64 bytes since 0.41, where it
+had 80, and the other 24, but 96 before the correction. With `mimalloc` in the three they take 78, 81 and 79 µs. A
+row that jumps on Windows is to be compared with `mimalloc` on both sides before it is followed.

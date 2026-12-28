@@ -16,7 +16,9 @@
 //!
 //! `--mode` picks how the cases read their input: `evaluate` from the `serde_json::Value`,
 //! `document` from a `Document` converted once, `source` through a `Source` in the probe, one
-//! level at a time, as the Python package reads its values.
+//! level at a time, as the Python package reads its values. `--mode schema` evaluates nothing:
+//! it loads schemas that its own program writes (`ab_schemas.rs`, against the revision's
+//! `jlens-schema`), as no evaluation loads one (roadmap 0.41 #4).
 //!
 //! A revision is anything `git rev-parse` accepts, or `.` for the working tree with its
 //! uncommitted changes. The program of a commit is built once, in a temporary git worktree,
@@ -50,8 +52,12 @@ use crate::root;
 
 const PROBE: &str = include_str!("ab_probe.rs");
 
-/// The probe crate, depending on the `jlens-core` at `{core}`. Its own `[workspace]` keeps it
-/// out of the repository's workspace; the profile is the repository's release profile.
+/// The probe of `--mode schema`.
+const SCHEMA_PROBE: &str = include_str!("ab_schemas.rs");
+
+/// The probe crate, depending on the crate `{crate}` of the checkout at `{checkout}`. Its own
+/// `[workspace]` keeps it out of the repository's workspace; the profile is the repository's
+/// release profile.
 const MANIFEST: &str = r#"[package]
 name = "jlens-ab-probe"
 version = "0.0.0"
@@ -65,7 +71,7 @@ name = "{bin}"
 path = "main.rs"
 
 [dependencies]
-jlens-core = { path = "{core}" }
+{crate} = { path = "{checkout}/crates/{crate}" }
 serde_json = "1"
 {extra}
 
@@ -88,12 +94,14 @@ const OPTIONS: &str = "let options = Options::default();";
 /// `Sources::read_item` (0.24); left out for a revision whose `jlens-core` has no `read_item`.
 const ITEMS_ALONE: (&str, &str) = ("    // ab: items alone {\n", "    // ab: }\n");
 
-/// How B's program differs from A's.
+/// What a program is besides its revision. The allocator and the step limit are B's alone.
 #[derive(Clone, Copy, Default)]
 struct Variant {
+    /// Whether it loads schemas ([`SCHEMA_PROBE`]), and evaluates nothing.
+    schema: bool,
     mimalloc: bool,
     max_steps: Option<u64>,
-    /// The timeout, in milliseconds, of both programs.
+    /// In milliseconds.
     timeout: Option<u64>,
 }
 
@@ -152,8 +160,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let [a, b] = positional.as_slice() else {
         bail!("ab needs two revisions\n\n{}", super::USAGE);
     };
-    if !["evaluate", "document", "source"].contains(&mode.as_str()) {
-        bail!("--mode is `evaluate`, `document` or `source`, not {mode:?}");
+    if !["evaluate", "document", "source", "schema"].contains(&mode.as_str()) {
+        bail!("--mode is `evaluate`, `document`, `source` or `schema`, not {mode:?}");
+    }
+    let schema = mode == "schema";
+    if schema && (b_max_steps.is_some() || timeout.is_some()) {
+        bail!("--b-max-steps and --timeout limit an evaluation, and --mode schema has none");
     }
     if b_allocator != "system" && b_allocator != "mimalloc" {
         bail!("--b-allocator is `system` or `mimalloc`, not {b_allocator:?}");
@@ -166,6 +178,7 @@ pub fn run(args: &[String]) -> Result<()> {
         work.build(
             a,
             Variant {
+                schema,
                 timeout,
                 ..Variant::default()
             },
@@ -173,6 +186,7 @@ pub fn run(args: &[String]) -> Result<()> {
         work.build(
             b,
             Variant {
+                schema,
                 mimalloc: b_allocator == "mimalloc",
                 max_steps: b_max_steps,
                 timeout,
@@ -186,10 +200,11 @@ pub fn run(args: &[String]) -> Result<()> {
         eprintln!("round {} of {rounds}", round + 1);
         let sides = if round % 2 == 0 { [0, 1] } else { [1, 0] };
         for side in sides {
-            let program = work.fresh(&programs[side], round, side)?;
-            let output = Command::new(&program)
-                .arg(&benches)
-                .arg(&mode)
+            let mut program = Command::new(work.fresh(&programs[side], round, side)?);
+            if !schema {
+                program.arg(&benches).arg(&mode);
+            }
+            let output = program
                 .arg(sample_ms.to_string())
                 .args(&cases)
                 .output()
@@ -214,7 +229,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     if order.is_empty() {
-        bail!("no case of benches/cases.json matched");
+        bail!("no case of that name in --mode {mode}");
     }
 
     let width = order.iter().map(|n| n.len()).max().unwrap_or(0).max(4);
@@ -302,11 +317,14 @@ impl Work {
         Ok(copy)
     }
 
-    /// Builds the probe against the `jlens-core` of `rev`, as `with` asks, and returns the path
-    /// of the program.
+    /// Builds the probe against the crates of `rev`, as `with` asks, and returns the path of the
+    /// program.
     fn build(&self, rev: &str, with: Variant) -> Result<PathBuf> {
-        // Programs that differ in allocator, step limit or target are kept apart.
+        // Programs that differ in probe, allocator, step limit or target are kept apart.
         let mut variant = String::new();
+        if with.schema {
+            variant.push_str("-schema");
+        }
         if with.mimalloc {
             variant.push_str("-mimalloc");
         }
@@ -329,7 +347,8 @@ impl Work {
         let commit = git(&["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
             .with_context(|| format!("{rev:?} is not a revision"))?;
         let short = &commit[..12];
-        let name = format!("{short}{variant}-{}", made_with(&compiler()?, &settings()));
+        let made_with = made_with(&compiler()?, &settings(), with.probe().0);
+        let name = format!("{short}{variant}-{made_with}");
         let file = format!("{name}{}", env::consts::EXE_SUFFIX);
         let program = root().join("target/ab/bin").join(&file);
         if program.is_file() {
@@ -350,9 +369,8 @@ impl Work {
         Ok(program)
     }
 
-    /// Builds the probe crate `probe-{name}` against the `jlens-core` of the checkout at
-    /// `checkout`, with the versions of that checkout's lock file, and copies the program to
-    /// `program`.
+    /// Builds the probe crate `probe-{name}` against the crates of the checkout at `checkout`,
+    /// with the versions of that checkout's lock file, and copies the program to `program`.
     fn compile(
         &self,
         rev: &str,
@@ -363,14 +381,15 @@ impl Work {
     ) -> Result<()> {
         let crate_dir = self.dir.join(format!("probe-{name}"));
         fs::create_dir_all(&crate_dir)?;
-        let core = path(&checkout.join("crates/jlens-core"));
         // The program's name is the run's own, so that runs building at once do not overwrite
         // each other's in the shared target directory.
         let bin = format!("probe-{}", std::process::id());
+        let (probe, library) = with.probe();
         fs::write(
             crate_dir.join("Cargo.toml"),
             MANIFEST
-                .replace("{core}", &core)
+                .replace("{crate}", library)
+                .replace("{checkout}", &path(checkout))
                 .replace("{bin}", &bin)
                 .replace(
                     "{extra}",
@@ -381,7 +400,7 @@ impl Work {
                     },
                 ),
         )?;
-        let mut source = PROBE.to_owned();
+        let mut source = probe.to_owned();
         let mut options = String::new();
         if let Some(steps) = with.max_steps {
             options.push_str(&format!(".max_steps({steps})"));
@@ -400,8 +419,17 @@ impl Work {
                 &format!("let options = Options::default(){options};"),
             );
         }
-        let value = fs::read_to_string(checkout.join("crates/jlens-core/src/value.rs"))?;
-        if !value.contains("fn read_item(") {
+        let has = |file: &str, function: &str| -> Result<bool> {
+            Ok(fs::read_to_string(checkout.join(file))?.contains(function))
+        };
+        if with.schema {
+            if !has("crates/jlens-schema/src/jsonschema.rs", "fn load_asking(")? {
+                bail!(
+                    "--mode schema loads by `SchemaLoader::load_asking`, which {rev} does not \
+                     have (0.33.0 was the first)"
+                );
+            }
+        } else if !has("crates/jlens-core/src/value.rs", "fn read_item(")? {
             let (begin, end) = ITEMS_ALONE;
             let (Some(start), Some(stop)) = (source.find(begin), source.find(end)) else {
                 bail!("the probe has no lines {begin:?} and {end:?} around its items read alone");
@@ -433,6 +461,16 @@ impl Work {
         fs::copy(&built, program).with_context(|| format!("copying {}", built.display()))?;
         let _ = fs::remove_file(&built);
         Ok(())
+    }
+}
+
+impl Variant {
+    /// The program's source, and the crate of its revision that it measures.
+    fn probe(self) -> (&'static str, &'static str) {
+        match self.schema {
+            true => (SCHEMA_PROBE, "jlens-schema"),
+            false => (PROBE, "jlens-core"),
+        }
     }
 }
 
@@ -475,9 +513,9 @@ fn settings() -> BTreeMap<String, OsString> {
 
 /// What a program is made with besides its revision and its variant, in eight digits for its
 /// name.
-fn made_with(compiler: &[u8], settings: &BTreeMap<String, OsString>) -> String {
+fn made_with(compiler: &[u8], settings: &BTreeMap<String, OsString>, probe: &str) -> String {
     let mut hasher = DefaultHasher::new();
-    (compiler, settings, PROBE, MANIFEST, MIMALLOC).hash(&mut hasher);
+    (compiler, settings, probe, MANIFEST, MIMALLOC).hash(&mut hasher);
     format!("{:08x}", hasher.finish() >> 32)
 }
 
@@ -530,17 +568,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_program_is_kept_apart_for_each_compiler_and_its_flags() {
+    fn a_program_is_kept_apart_for_each_probe_compiler_and_its_flags() {
         let none = BTreeMap::new();
         let aligned = BTreeMap::from([(
             "RUSTFLAGS".to_owned(),
             "-C llvm-args=-align-all-functions=6".into(),
         )]);
-        let plain = made_with(b"rustc 1.100.1", &none);
+        let plain = made_with(b"rustc 1.100.1", &none, PROBE);
         assert_eq!(plain.len(), 8);
-        assert_eq!(plain, made_with(b"rustc 1.100.1", &none));
-        assert_ne!(plain, made_with(b"rustc 1.101.0", &none));
-        assert_ne!(plain, made_with(b"rustc 1.100.1", &aligned));
+        assert_eq!(plain, made_with(b"rustc 1.100.1", &none, PROBE));
+        assert_ne!(plain, made_with(b"rustc 1.101.0", &none, PROBE));
+        assert_ne!(plain, made_with(b"rustc 1.100.1", &aligned, PROBE));
+        assert_ne!(plain, made_with(b"rustc 1.100.1", &none, SCHEMA_PROBE));
     }
 
     #[test]

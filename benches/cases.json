@@ -20,6 +20,13 @@
     { "name": "max and min", "expr": "$max(items.unitPrice) - $min(items.(unitPrice * quantity))" },
     { "name": "tuples", "expr": "items#$n@$i[$n % 2 = 0]{$i.type: $sum($i.(unitPrice * quantity))}" }
   ],
+  "hostFunctions": [
+    { "name": "host function: number", "expr": "$count(items.$given(quantity))" },
+    { "name": "host function: text", "expr": "$count(items.$given(code))" },
+    { "name": "host function: object", "expr": "$count(items.$given($))" },
+    { "name": "host function: long list", "input": "items-10000.json", "expr": "$given(items.code)" },
+    { "name": "host function: callback", "expr": "$count(items.$calls(function($n) { $n + 1 }))" }
+  ],
   "rules": {
     "name": "2,000 rules",
     "count": 2000,

@@ -40,7 +40,8 @@ implementations:
   formatting, an object constructor, a transform, a recursive function, the shipping rule from
   the guides, two indexes into a long array (one of them held in a variable), a regex over a
   20 KB text, `$distinct` over the items, `$max` and `$min`, and a path with tuples. Its `rules`,
-  2,000 expressions of one shape, are timed in a row and in turn ([below](#using-the-api-efficiently)).
+  2,000 expressions of one shape, are timed in a row and in turn ([below](#using-the-api-efficiently)),
+  and its `hostFunctions`, which call functions written in Rust, in `cargo xtask ab` alone.
 - `benches/orders-200.json` is a 24 KB store order with 200 items, the input of most cases.
 - `benches/items-10000.json` is an array of 10,000 small items, the input of the two index
   cases, `items[0].code` and `($i := 0; items[$i].code)`: they cost little only when an index
@@ -79,15 +80,15 @@ machine, natively and in Python under Linux, and what that finds is in the relea
 
 ### Comparing two revisions
 
-To measure a change, compare the revision before it with the revision that makes it. Criterion
-alone can mislead here: on some machines its results are bimodal, so two runs of one build can
-differ by more than the change. `cargo xtask ab` is built for this:
+To measure a change, compare the revision before it with the one that makes it by `cargo xtask ab`.
+Criterion can mislead: on some machines, two runs of one build differ by more than the change.
 
 ```sh
 cargo xtask ab main .                         # main against the working tree
 cargo xtask ab v0.9.0 HEAD --case regex --case strings --rounds 20
 cargo xtask ab main . --mode document         # evaluate_document instead of evaluate
 cargo xtask ab main . --mode source           # evaluate_source instead of evaluate
+cargo xtask ab main . --mode schema           # the loads of schemas, and no evaluation
 ```
 
 - A revision is anything git names, or `.` for the working tree. Each is built once with the
@@ -95,22 +96,21 @@ cargo xtask ab main . --mode source           # evaluate_source instead of evalu
 - `--mode` picks how the cases read their input: a `serde_json::Value` (`evaluate`, the
   default), a `Document` converted beforehand (`document`), or a `Source` written in the
   program, one level at a time, as the Python and Java packages read their values (`source`).
+  `schema` loads schemas that the program writes instead: one of 2,000 definitions that lead back
+  to one another, one of 300 branches of 30 fields each, and one in 100 documents.
 - It runs the two programs in alternation, ten rounds by default (`--rounds`), A then B, then B
   then A, so that a drift of the machine reaches both, each on a new copy of its program. It
   prints the median of the rounds for each case and how much slower B is. Judge by the median.
 - Run one comparison at a time: two at once disturb each other, by 8% on the Ryzen.
 
-A time also follows the memory a program's code was given, which stays with a file while it is
-cached: six copies of one program differed by up to 5.6% on Windows, and by 10% on one case under
-Linux. The new copy for each round turns that into spread, and a revision compared with itself
-shows the floor of a comparison: most cases within 1.7%, the transform within 2.9% and the object
-constructor within 4.1% on Windows; within 2.6% under Linux; within 0.8% on the M1.
+A time also follows the memory that a program's code was given, which stays with a file while it is
+cached: copies of one program differed by up to 10%. The new copies turn that into spread, and a
+revision compared with itself shows what is left: up to 4.1% on Windows, 2.6 on Linux, 0.8 on the M1.
 
-Code placement moves cases too: a change can make a case that runs none of its code 5 to 8%
-slower or faster, as the release profile (LTO, one codegen unit) lays the whole program out again.
-To set that aside, build both programs with functions and blocks aligned, as the [engine's
-benchmark](#the-regular-expression-engine) does, through `RUSTFLAGS`: `ab` keeps a commit's
-programs apart for each compiler and its flags.
+Code placement moves cases too: a change can make a case that runs none of its code 5 to 8% slower
+or faster, as the release profile lays the whole program out again. To set that aside, build both
+programs with functions and blocks aligned, as the [engine's
+benchmark](#the-regular-expression-engine) does, through `RUSTFLAGS`.
 
 The Python and Java packages are compared the same way with `python.py ab` and `cargo xtask
 java-compare ab`, five rounds by default. `*` marks a difference on which no run of one build

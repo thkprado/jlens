@@ -10,6 +10,9 @@ mod ab;
 // Also built on its own by `ab`, against each revision it compares.
 #[allow(dead_code)]
 mod ab_probe;
+#[cfg(test)]
+#[allow(dead_code)]
+mod ab_schemas;
 mod bench_table;
 mod browser;
 mod compatibility;
@@ -92,13 +95,14 @@ commands:
                                     or with --site the site built by `site`
   site                              build the book and the web editor into target/site
   release-notes <version>           print the GitHub release notes of <version>, from CHANGELOG.md
-  ab <rev A> <rev B> [--rounds N] [--mode evaluate|document|source] [--case NAME]...
+  ab <rev A> <rev B> [--rounds N] [--mode evaluate|document|source|schema] [--case NAME]...
      [--sample-ms MS] [--b-allocator system|mimalloc] [--b-max-steps N] [--timeout MS]
      [--target TRIPLE]
                                     compare the speed of two revisions (`.` is the working tree)
-                                    on benches/cases.json, by running them in alternation; B can
-                                    use mimalloc or a step limit, both can have a timeout, and
-                                    both can be built for another local target
+                                    on benches/cases.json, or at loading schemas (--mode schema),
+                                    by running them in alternation; B can use mimalloc or a step
+                                    limit, both can have a timeout, and both can be built for
+                                    another local target
   bench-table [--runs N] [--reuse]  run the native benchmark (cargo bench -p jlens-core --bench
                                     evaluate) N times (3), each on a new copy of its program, and
                                     print each case's median and spread, for the performance page;

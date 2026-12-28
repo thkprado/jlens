@@ -882,12 +882,13 @@ impl crate::host::Caller for HostCaller<'_, '_, '_> {
         // The host function may have taken any time since its call, or since the last call back.
         ev.timeout()?;
         let func = self.args.get(index).cloned().unwrap_or_default();
-        let args = args
-            .iter()
-            .map(|a| a.as_ref().map_or(Ok(Value::Undefined), Value::given))
-            .collect::<Result<_>>()?;
+        // Room for as many as there are, which `collect` into a `Result` does not know.
+        let mut given = Vec::with_capacity(args.len());
+        for arg in args {
+            given.push(arg.as_ref().map_or(Ok(Value::Undefined), Value::given)?);
+        }
         // A host function calls back as jsonata-js's closure would: with no input.
-        let result = ev.callback(&func, args, self.env, false)?;
+        let result = ev.callback(&func, given, self.env, false)?;
         finish(&result, ev.limits.max_result_size, &**ev)?;
         // Writing the result reads it, as writing the arguments of a host call does.
         ev.read_failure()

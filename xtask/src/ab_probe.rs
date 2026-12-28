@@ -7,7 +7,12 @@
 //! the fastest time of one evaluation in nanoseconds, over five samples of about `sample ms`
 //! each.
 //!
-//! After the cases come the two of `cases.json`'s `rules`: `count` expressions of one shape that
+//! After the cases come those of `cases.json`'s `hostFunctions`, which call functions written in
+//! Rust: `$given`, which answers 1 whatever it is given, and `$calls`, which calls the function it
+//! is given with 1. No case calls one, so what a call costs showed in no comparison (roadmap
+//! 0.41 #4).
+//!
+//! Last come the two of `cases.json`'s `rules`: `count` expressions of one shape that
 //! differ in their literals (`{n}` in `expr` is 1,000 plus the rule's number), all compiled
 //! first. "In a row" evaluates each rule [`ROW`] times before the next, so that an evaluation
 //! finds its compiled expression in the processor's caches, as every case above does; "in turn"
@@ -25,7 +30,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use jlens_core::input::{Sink, Source, Sources};
-use jlens_core::{Bindings, Document, Expression, Options};
+use jlens_core::{Bindings, Document, Expression, HostFunction, Options};
 use serde_json::Value;
 
 const SAMPLES: usize = 5;
@@ -72,7 +77,18 @@ pub fn main() {
     let bindings = Bindings::new();
     // `cargo xtask ab --b-max-steps` and `--timeout` replace this line.
     let options = Options::default();
-    for case in spec["cases"].as_array().into_iter().flatten() {
+    let functions = Bindings::new()
+        .function("given", HostFunction::new(1, |_, _| Ok(Some(1.into()))))
+        .function(
+            "calls",
+            HostFunction::new(1, |_, call| match call.function(0) {
+                Some(function) => function.call(&[Some(1.into())]),
+                None => Ok(None),
+            }),
+        );
+    let cases = |section: &str| spec[section].as_array().into_iter().flatten();
+    let host = cases("hostFunctions").map(|case| (case, &functions));
+    for (case, bindings) in cases("cases").map(|case| (case, &bindings)).chain(host) {
         let name = case["name"].as_str().unwrap_or_default();
         if !wanted.is_empty() && !wanted.iter().any(|w| w == name) {
             continue;
@@ -90,7 +106,7 @@ pub fn main() {
             (input, doc)
         });
         let expr = Expression::compile(&source).unwrap_or_else(|e| fail(&format!("{name}: {e}")));
-        let run = || evaluate(mode, &expr, input, doc, &bindings, &options, name);
+        let run = || evaluate(mode, &expr, input, doc, bindings, &options, name);
         println!("{name}\t{}", fastest(run, sample));
     }
 

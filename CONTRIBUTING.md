@@ -57,6 +57,7 @@ Other useful tasks:
 cargo xtask conformance                        # full suite run, writes tests/conformance/REPORT.md
 cargo bench -p jlens-core                      # criterion benchmarks
 cargo xtask ab main .                          # compare the speed of main and the working tree
+cargo xtask ab main . --mode schema            # the same, of the loads of schemas
 PROPTEST_CASES=100000 cargo test -p jlens-core --test robustness
 cargo xtask serve                              # serve the repository, for examples/web-editor
 cargo xtask site && cargo xtask serve --site   # build and preview the site (book + web editor)
@@ -100,15 +101,15 @@ package that fails to install, an advisory of a dependency; never a feature, nor
 behaviour that fixes nothing. An adopter can then plan for each minor and take a patch at once.
 
 A patch release follows the [steps](#steps) below, with three differences. Step 1 moves only
-the dependency of an advisory. Step 3 measures nothing unless the fix touches the evaluation,
-and then compares the patch with the release before it (`cargo xtask ab`, into
-`docs/notes/perf-X.Y.md`); the tables keep the version of the minor. And when `main` has
-changes since the last release other than the fix, the patch is made on a branch of the last
-tag, `git switch -c release-X.Y vX.Y.Z`, with the fix alone (committed to `main` too, with its
-changelog entry). On that branch, before the tag, add `release-X.Y` to the `push` branches of
-`.github/workflows/ci.yml`, and give the `ci` job of `.github/workflows/release.yml`
-`--branch release-X.Y` instead of `--branch main`, so that the release waits for the CI run of
-that branch.
+the dependency of an advisory. Step 3 measures nothing unless the fix touches the evaluation or
+the load of a schema, and then compares the patch with the release before it (`cargo xtask ab`,
+with `--mode schema` for a load, into `docs/notes/perf-X.Y.md`); the tables keep the version of the
+minor. And when `main` has changes since the last release other than the fix, the patch is made on
+a branch of the last tag, `git switch -c release-X.Y vX.Y.Z`, with the fix alone (committed to
+`main` too, with its changelog entry). On that branch, before the tag, add `release-X.Y` to the
+`push` branches of `.github/workflows/ci.yml`, and give the `ci` job of
+`.github/workflows/release.yml` `--branch release-X.Y` instead of `--branch main`, so that the
+release waits for the CI run of that branch.
 
 ### Channels
 
@@ -181,13 +182,14 @@ channel lacks the version and fix it apart.
    docstring says how), and the Java ones with `cargo xtask java-compare`
    (`benches/compare/README.md`), together with the text that quotes their numbers. Compare the new
    numbers with the old table, not only one revision with another: a change in the benchmark
-   scripts shows only there. The Python and Java packages are compared with the previous release
-   by `python.py ab` and `cargo xtask java-compare ab`. Update the summary at the top of the page,
-   and replace its "X against the previous release" section with the new one, its full
-   comparison in `docs/notes/perf-X.Y.md`. Write there also the size of the `.wasm` that
-   `cargo xtask wasm` prints, gzipped, against the release before it, and the reason for any
-   raise of its budget (`SIZE_BUDGET_GZIP` in `xtask/src/wasm.rs`). Condense the finished plan of the
-   [roadmap](docs/src/architecture/roadmap.md) into a paragraph of the
+   scripts shows only there. Compare the release with the one before it too: with `cargo xtask ab
+   vX.Y.Z main` in each of its modes, of which `--mode schema` is the only measure of a schema's
+   load, and the Python and Java packages with `python.py ab` and `cargo xtask java-compare ab`.
+   Update the summary at the top of the page, and replace its "X against the previous release"
+   section with the new one, its full comparison in `docs/notes/perf-X.Y.md`. Write there also the
+   size of the `.wasm` that `cargo xtask wasm` prints, gzipped, against the release before it, and
+   the reason for any raise of its budget (`SIZE_BUDGET_GZIP` in `xtask/src/wasm.rs`). Condense the
+   finished plan of the [roadmap](docs/src/architecture/roadmap.md) into a paragraph of the
    [roadmap history](docs/src/architecture/roadmap-history.md).
 4. Check that everything passes, including the packages:
 

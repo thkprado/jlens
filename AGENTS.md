@@ -59,7 +59,7 @@ cargo xtask java                                  # after touching jlens-java, j
   - Diverging favours jlens when copying would lose precision (an exact result replaced by
     JavaScript's rounding), give a result that is wrong by the JSONata documentation or exposes
     a JavaScript internal (a leaked flag), or slow down a common path. Measure with `cargo xtask ab`
-    when a change touches one.
+    when a change touches one, and with its `--mode schema` when it touches a schema's load.
   - Record the decision and its reason in `compatibility.md`, both when jlens differs and when
     it reproduces a jsonata-js bug on purpose. A divergence the differential tests can meet
     also needs a narrow rule in `xtask/src/differential.rs`.

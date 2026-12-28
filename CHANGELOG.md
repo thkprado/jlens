@@ -16,10 +16,13 @@ All notable changes are recorded here. The format follows
   `output::Builder`, as `evaluate_document_to` writes a result, and `Callable::call_to` the result of a
   function that it calls. A list of numbers goes straight into the application's own form, with no
   `serde_json::Value` of 72 bytes for each.
-
 - `jlens_core::memory::grow_ahead` has a WebAssembly module's memory grow ahead of its allocator, as the
   package's does, and `jlens_core::functions::use_pow`, on wasm32 alone, has the host compute powers
   (0.41 #13).
+- `cargo xtask ab --mode schema` compares two revisions at loading JSON Schemas that its program writes
+  (0.41 #4): 2,000 definitions that lead back to one another, 300 branches of 30 fields each, and a
+  schema in 100 documents. The other modes also time host functions written in Rust, given a number, a
+  text, an object, a long list and a function to call back. No measure of a release did either.
 
 ### Fixed
 
