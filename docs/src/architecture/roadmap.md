@@ -47,7 +47,7 @@ An item of the review is done when each of its findings is fixed where the ones 
 cause, with a test that failed before, or the reason it is not is recorded; and when what it changes
 on the path of an evaluation, or of a load, is measured on the M1 before and after. The numbers are
 the review's; its cases stay in the maintainer's notes until each fix, whose tests will have them.
-An item too large for one session is divided when it runs, the likeliest being #13.
+An item too large for one session is divided when it runs.
 
 | # | Deliverable | Definition of done | Status |
 |---|---|---|---|
