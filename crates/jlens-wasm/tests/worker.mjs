@@ -12,7 +12,7 @@ for (const [name, run] of cases) {
   if (!name.includes("engine's stack")) continue;
   let failure;
   try {
-    await run(jlens, { virtualTime: false });
+    await run(jlens, {});
   } catch (e) {
     failure = String(e);
   }

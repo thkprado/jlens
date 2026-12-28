@@ -1,14 +1,15 @@
 //! `cargo xtask wasm` and `cargo xtask wasm-test`: the browser package.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
 use std::{env, fs, thread};
 
 use anyhow::{Context, Result, bail};
 
+use crate::browser::{Browser, Kind, file_url};
+use crate::serve::Server;
 use crate::{root, site, wasm_global};
 
 /// Upper bound for the gzipped `.wasm` of a release build, in bytes. Raise it deliberately, and
@@ -387,9 +388,13 @@ fn gzip_len(bytes: &[u8]) -> Result<u64> {
     Ok(encoder.finish()?.len() as u64)
 }
 
-/// Builds the package, then runs the JavaScript test suite in Node.js and in a headless
-/// browser (Chrome, Chromium or Edge; set `JLENS_BROWSER` to choose the executable). With
-/// `example`, also tests the shared addresses of `examples/web-editor` in Node.js, and checks
+/// Builds the package, then runs its test suite (`crates/jlens-wasm/tests/suite.mjs`):
+/// - in Node.js, and on macOS in the shell of Safari's engine;
+/// - in a page and in a worker of each headless browser: Chrome, Chromium or Edge, and Firefox
+///   (`JLENS_BROWSER` and `JLENS_FIREFOX` choose the executables). One that is not installed is
+///   left out, unless `require_browser`.
+///
+/// With `example`, also tests the shared addresses of `examples/web-editor` in Node.js, and checks
 /// that the editor loads, evaluates its sample, restores a shared address with its schema
 /// overrides (warning about a path the input lacks), and goes on with an input it cannot infer a
 /// schema from, both from the repository and as `cargo xtask site` assembles it (this loads
@@ -398,78 +403,69 @@ pub fn test(require_browser: bool, example: bool) -> Result<()> {
     build(false)?;
     let tests = root().join("crates/jlens-wasm/tests");
 
-    let status = Command::new("node")
-        .arg("--test")
-        .arg(tests.join("node.test.mjs"))
-        .status()
-        .context("running node (Node.js 20 or later is required)")?;
-    if !status.success() {
-        bail!("the Node.js tests failed");
+    // Each file is a process of its own, and they run at once.
+    let mut files = vec!["node.test.mjs", "global.test.mjs"];
+    if cfg!(target_os = "macos") {
+        files.push("safari.test.mjs");
     }
+    node_tests(files.iter().map(|file| tests.join(file)))
+        .context("the Node.js tests failed (Node.js 22 or later is required)")?;
 
-    let Some(browser) = find_browser() else {
-        if require_browser || example {
-            bail!("no browser found; set JLENS_BROWSER to a Chrome, Chromium or Edge executable");
-        }
-        println!("no browser found; skipping the browser tests (set JLENS_BROWSER)");
-        return Ok(());
-    };
-    let port = serve(root())?;
-
-    for (url, what) in [
-        (
-            format!("http://127.0.0.1:{port}/crates/jlens-wasm/tests/browser.html"),
-            "browser tests",
-        ),
-        (
-            format!("http://127.0.0.1:{port}/crates/jlens-wasm/tests/browser.html?global"),
-            "browser tests of jlens.global.js",
-        ),
-        // Neither a module nor a fetch: the package from one classic script.
-        (
-            file_url(&tests.join("file.html")),
-            "jlens.global.js from file://",
-        ),
+    let chromium = Browser::find(Kind::Chromium);
+    let firefox = Browser::find(Kind::Firefox);
+    for (kind, found) in [
+        (Kind::Chromium, chromium.is_some()),
+        (Kind::Firefox, firefox.is_some()),
     ] {
-        let dump = dump_dom(&browser, &url)?;
-        let log = dump
-            .dom
-            .split_once("<pre id=\"log\">")
-            .and_then(|(_, rest)| rest.split_once("</pre>"))
-            .map_or("", |(log, _)| log);
-        print!("{}", unescape(log));
-        if !dump.dom.contains("data-status=\"pass\"") {
-            dump.print_log();
-            bail!("the {what} failed in {} ({url})", browser.display());
+        if found {
+            continue;
         }
-        println!("{what} passed ({})", browser.display());
+        let (name, variable) = (kind.name(), kind.variable());
+        if require_browser || (example && kind == Kind::Chromium) {
+            bail!("{name} not found; set {variable} to the executable");
+        }
+        println!("{name} not found; skipping its tests (set {variable})");
+    }
+    let page = |query: &str| format!("/crates/jlens-wasm/tests/browser.html{query}");
+    // The module and the classic script, in a page and in a worker: a page of Chrome's compiles
+    // the classic script's module on its thread, which Chrome limits.
+    let in_chromium = [page(""), page("?global"), page("?worker")];
+    let in_firefox = [page(""), page("?global&worker")];
+    // The two at once, but each page after the one before it: a page fills up to 4 GiB.
+    let failures: Vec<String> = thread::scope(|scope| {
+        let runs = [
+            chromium.as_ref().map(|b| (b, &in_chromium[..])),
+            firefox.as_ref().map(|b| (b, &in_firefox[..])),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(browser, pages)| scope.spawn(move || test_in(browser, pages)))
+        .collect::<Vec<_>>();
+        runs.into_iter()
+            .filter_map(|run| run.join().expect("a browser's thread").err())
+            .map(|failure| format!("{failure:#}"))
+            .collect()
+    });
+    if !failures.is_empty() {
+        bail!("{}", failures.join("\n\n"));
     }
 
-    if example {
-        let status = Command::new("node")
-            .arg("--test")
-            .arg(root().join("examples/web-editor/share.test.mjs"))
-            .status()
-            .context("running node")?;
-        if !status.success() {
-            bail!("the tests of the web editor's shared addresses failed");
-        }
+    if let (true, Some(browser)) = (example, &chromium) {
+        node_tests([root().join("examples/web-editor/share.test.mjs")])
+            .context("the tests of the web editor's shared addresses failed")?;
         fs::write(root().join("target/editor-check.html"), EDITOR_CHECK)?;
-        let url = format!(
-            "http://127.0.0.1:{port}/target/editor-check.html?editor=/examples/web-editor/"
-        );
-        check_editor(&browser, &url)?;
+        check_editor(
+            browser,
+            root(),
+            "/target/editor-check.html?editor=/examples/web-editor/",
+        )?;
         println!("web editor example loaded, evaluated its sample and restored a shared address");
 
         // The editor as the site serves it, without building the book.
         let site = root().join("target/site-editor-test");
         site::assemble_editor(&site.join("editor"))?;
         fs::write(site.join("editor-check.html"), EDITOR_CHECK)?;
-        let port = serve(site)?;
-        check_editor(
-            &browser,
-            &format!("http://127.0.0.1:{port}/editor-check.html?editor=/editor/"),
-        )?;
+        check_editor(browser, site, "/editor-check.html?editor=/editor/")?;
         println!(
             "web editor of the site loaded, evaluated its sample and restored a shared address"
         );
@@ -477,356 +473,108 @@ pub fn test(require_browser: bool, example: bool) -> Result<()> {
     Ok(())
 }
 
-/// A page that loads the web editor named by `?editor=` in a frame and copies its result once
-/// the editor is ready, then loads it again from a shared address (`#s=`) and copies that result
-/// and schema too; that expression calls the editor's host function `$try`, and the address
-/// carries schema overrides. Two more addresses hold an input nested more levels than a schema
-/// describes, and one nested more than jlens reads, which stopped the page (0.40 #62). The editor
-/// evaluates in a Web Worker, and the headless browser's virtual time does not wait for a worker:
-/// it would dump the page before the worker has loaded the package. A pending fetch holds virtual
-/// time, so the page fetches until the editor is ready, and the server keeps each a while (`HOLD`).
+fn node_tests(files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+    let status = Command::new("node")
+        .arg("--test")
+        .args(files)
+        .status()
+        .context("running node")?;
+    if !status.success() {
+        bail!("node --test ended with {status}");
+    }
+    Ok(())
+}
+
+/// Runs the suite in `pages`, one after the other, then the package from `file://`, where a page
+/// has neither modules nor fetch.
+fn test_in(browser: &Browser, pages: &[String]) -> Result<()> {
+    let server = Server::start(root())?;
+    let from_disk = format!(
+        "{}?{}",
+        file_url(&root().join("crates/jlens-wasm/tests/file.html")),
+        server.url("")
+    );
+    for url in pages.iter().map(|p| server.url(p)).chain([from_disk]) {
+        let started = Instant::now();
+        let log = browser.run(&server, &url)?;
+        let took = started.elapsed().as_secs();
+        // The last line counts the cases.
+        let counted = log.lines().last().unwrap_or_default();
+        println!("{url} in {browser}: {counted} ({took} s)");
+    }
+    Ok(())
+}
+
+/// A page that loads the web editor named by `?editor=` in a frame and tells its result once the
+/// editor is ready, then loads it again from a shared address (`#s=`) and tells that result and
+/// schema too; that expression calls the editor's host function `$try`, and the address carries
+/// schema overrides. Two more addresses hold an input nested more levels than a schema describes,
+/// and one nested more than jlens reads, which stopped the page (0.40 #62).
 const EDITOR_CHECK: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <iframe id="editor"></iframe>
 <iframe id="shared"></iframe>
 <iframe id="deep"></iframe>
 <iframe id="deeper"></iframe>
-<pre id="result"></pre>
-<pre id="shared-result"></pre>
-<pre id="shared-schema"></pre>
-<pre id="shared-warnings"></pre>
-<pre id="deep-result"></pre>
-<pre id="deeper-result"></pre>
 <script type="module">
   const editor = new URLSearchParams(location.search).get("editor");
-  async function pageOf(frame, src) {
+  const post = (path, body) => fetch(path, { method: "POST", body });
+  async function pageOf(id, src) {
+    await post("/progress", `loading the editor in the frame "${id}"`);
+    const frame = document.getElementById(id);
     frame.src = src;
-    for (let i = 0; i < 20000; i++) {
+    for (const until = Date.now() + 60_000; Date.now() < until; ) {
       const page = frame.contentDocument;
       if (page?.body?.dataset.ready === "true") return page;
-      await fetch("?hold", { cache: "no-store" });
+      await new Promise((done) => setTimeout(done, 50));
     }
-    return null;
+    throw new Error(`the editor was not ready in the frame "${id}" after 60 s`);
   }
-  const $ = (id) => document.getElementById(id);
-  const text = (page, id) => page?.getElementById(id).textContent ?? "(not ready)";
-  $("result").textContent = text(await pageOf($("editor"), editor), "result");
-  const { encodeShare } = await import(`${editor}share.js`);
-  const fragment = await encodeShare({
-    expression: '($n := name; $try(function() { $error("x") }, function($e) { $tag & ": " & $n }))',
-    input: { name: "jlens" },
-    bindings: { tag: "shared-ok" },
-    overrides: { name: { label: "overrides-ok" }, nme: { label: "A misspelt path" } },
-  });
-  const shared = await pageOf($("shared"), editor + fragment);
-  $("shared-result").textContent = text(shared, "result");
-  $("shared-schema").textContent = text(shared, "schema");
-  $("shared-warnings").textContent = text(shared, "overrides-warnings");
-  const nested = (levels) => JSON.parse('{"a":'.repeat(levels) + '"jlens"' + "}".repeat(levels));
-  for (const [id, levels] of [["deep", 100], ["deeper", 1001]]) {
-    const state = { expression: "$x & '!'", input: nested(levels), bindings: { x: id, y: nested(levels) } };
-    const page = await pageOf($(id), editor + (await encodeShare(state)));
-    $(`${id}-result`).textContent = `${id}: ${text(page, "result")} [${text(page, "input-error")}]`;
+  const shown = [];
+  const tell = (page, ...ids) => {
+    for (const id of ids) shown.push(`${id}: ${page.getElementById(id).textContent}`);
+  };
+  async function check() {
+    tell(await pageOf("editor", editor), "result");
+    const { encodeShare } = await import(`${editor}share.js`);
+    const fragment = await encodeShare({
+      expression: '($n := name; $try(function() { $error("x") }, function($e) { $tag & ": " & $n }))',
+      input: { name: "jlens" },
+      bindings: { tag: "shared-ok" },
+      overrides: { name: { label: "overrides-ok" }, nme: { label: "A misspelt path" } },
+    });
+    tell(await pageOf("shared", editor + fragment), "result", "schema", "overrides-warnings");
+    const nested = (levels) => JSON.parse('{"a":'.repeat(levels) + '"jlens"' + "}".repeat(levels));
+    for (const [id, levels] of [["deep", 100], ["deeper", 1001]]) {
+      const state = { expression: "$x & '!'", input: nested(levels), bindings: { x: id, y: nested(levels) } };
+      tell(await pageOf(id, editor + (await encodeShare(state))), "result", "input-error");
+    }
   }
-  document.body.dataset.ready = "true";
+  check().then(() => post("/passed", shown.join("\n")), (e) => post("/failed", [...shown, e].join("\n")));
 </script>
 "#;
 
-fn check_editor(browser: &Path, url: &str) -> Result<()> {
-    let dump = dump_dom(browser, url)?;
-    let dom = &dump.dom;
-    let failure = if !dom.contains("data-ready=\"true\"") || !dom.contains("FREE_SHIPPING") {
-        "did not load or evaluate its sample"
-    } else if !dom.contains("shared-ok: jlens") {
+fn check_editor(browser: &Browser, dir: PathBuf, path: &str) -> Result<()> {
+    let server = Server::start(dir)?;
+    let shown = browser.run(&server, &server.url(path))?;
+    let failure = if !shown.contains("FREE_SHIPPING") {
+        "did not evaluate its sample"
+    } else if !shown.contains("shared-ok: jlens") {
         "did not restore a shared address, or call its host function"
-    } else if !dom.contains("overrides-ok") {
+    } else if !shown.contains("overrides-ok") {
         "did not apply the schema overrides of a shared address"
-    } else if !dom.contains("did you mean name?") {
+    } else if !shown.contains("did you mean name?") {
         "did not warn about an override path the input lacks"
-    } else if !dom.contains("deep: \"deep!\" []") {
+    } else if !shown.contains("result: \"deep!\"\ninput-error: \n") {
         "did not go on with an input nested more levels than a schema describes"
-    } else if !dom.contains("[Input document: samples is not valid JSON: a value is nested")
-        || !dom.contains("Binding y: samples is not")
+    } else if !shown.contains("input-error: Input document: samples is not valid JSON: a value is")
+        || !shown.contains("Binding y: samples is not")
     {
         "did not show the error of an input nested deeper than jlens reads, or stopped there"
     } else {
         return Ok(());
     };
-    dump.print_log();
-    // What each frame showed tells an error of jlens from an editor that was not ready.
-    let shown = dom.split("<script").next().unwrap_or_default();
-    println!("the page showed:\n{}", unescape(shown.trim()));
-    bail!("the web editor {failure} ({url})")
-}
-
-/// What a headless browser returned: the DOM it dumped, and the last console messages and errors
-/// it logged, which explain a page that did not finish or failed.
-struct Dump {
-    dom: String,
-    log: Vec<String>,
-}
-
-impl Dump {
-    fn print_log(&self) {
-        print_browser_log(&self.log);
-    }
-}
-
-fn print_browser_log(lines: &[String]) {
-    if lines.is_empty() {
-        println!("the browser logged no console messages or errors");
-        return;
-    }
-    println!("last browser log lines:");
-    for line in lines {
-        println!("  {line}");
-    }
-}
-
-/// Loads `url` in a headless browser and returns the DOM once the page has settled. Headless
-/// browsers occasionally hang, so each attempt is bounded and retried once. A page whose body
-/// still says `data-status="running"` was dumped before it finished, which virtual time allows
-/// while the page waits on work it does not track (a WebAssembly compile, a worker): that is
-/// retried once too, and returned as it is the second time, for the caller to report.
-fn dump_dom(browser: &Path, url: &str) -> Result<Dump> {
-    const ATTEMPTS: u32 = 2;
-    for attempt in 1..=ATTEMPTS {
-        match dump_dom_once(browser, url, Duration::from_secs(90))? {
-            Some(dump) if dump.dom.contains("data-status=\"running\"") && attempt < ATTEMPTS => {
-                println!(
-                    "{} dumped {url} before the page finished (attempt {attempt})",
-                    browser.display()
-                );
-            }
-            Some(dump) => return Ok(dump),
-            None => println!(
-                "{} did not finish loading {url} (attempt {attempt})",
-                browser.display()
-            ),
-        }
-    }
-    bail!("{} hung loading {url}", browser.display())
-}
-
-fn dump_dom_once(browser: &Path, url: &str, timeout: Duration) -> Result<Option<Dump>> {
-    let profile = env::temp_dir().join(format!(
-        "jlens-browser-test-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
-    ));
-    let mut command = Command::new(browser);
-    // CI runners (GitHub's Ubuntu images, containers) cannot start the browser sandbox.
-    if env::var_os("CI").is_some() {
-        command.arg("--no-sandbox");
-    }
-    let mut child = command
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--virtual-time-budget=30000",
-            "--dump-dom",
-            // Console messages and errors go to stderr, to explain a page that never finishes.
-            "--enable-logging=stderr",
-            "--v=0",
-        ])
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running {}", browser.display()))?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let log_reader = thread::spawn(move || {
-        let mut log = Vec::new();
-        let _ = stderr.read_to_end(&mut log);
-        log
-    });
-    let started = Instant::now();
-    let finished = loop {
-        if child.try_wait()?.is_some() {
-            break true;
-        }
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            break false;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    let out = reader.join().unwrap_or_default();
-    let log = log_reader.join().unwrap_or_default();
-    // What the page logged last tells which step hung, or why it failed.
-    let log = String::from_utf8_lossy(&log);
-    let mut lines: Vec<String> = log
-        .lines()
-        .filter(|l| l.contains("CONSOLE") || l.contains("ERROR"))
-        .map(str::to_owned)
-        .collect();
-    lines.drain(..lines.len().saturating_sub(15));
-    if !finished {
-        print_browser_log(&lines);
-    }
-    let _ = fs::remove_dir_all(&profile);
-    Ok(finished.then(|| Dump {
-        dom: String::from_utf8_lossy(&out).into_owned(),
-        log: lines,
-    }))
-}
-
-/// The `file://` address of `path`.
-fn file_url(path: &Path) -> String {
-    let path = path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace(' ', "%20");
-    if path.starts_with('/') {
-        format!("file://{path}")
-    } else {
-        format!("file:///{path}")
-    }
-}
-
-fn unescape(html: &str) -> String {
-    html.replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-}
-
-fn find_browser() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("JLENS_BROWSER") {
-        return Some(PathBuf::from(path));
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        for base in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
-            if let Some(base) = env::var_os(base) {
-                let base = PathBuf::from(base);
-                candidates.push(base.join("Google/Chrome/Application/chrome.exe"));
-                candidates.push(base.join("Microsoft/Edge/Application/msedge.exe"));
-            }
-        }
-    } else if cfg!(target_os = "macos") {
-        candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
-        candidates.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".into());
-    } else {
-        for name in [
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium",
-            "chromium-browser",
-            "microsoft-edge",
-        ] {
-            for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
-                candidates.push(dir.join(name));
-            }
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// How long the answer to a request that ends in `?hold` is kept, for a page that fetches until
-/// something else is ready. Virtual time passes between one fetch and the next, and each takes a
-/// port: answered at once, they spent the 30 s of `--virtual-time-budget` in 7 s where esm.sh was
-/// slow, and the page was dumped before the editor was ready. Kept so, they last over a minute.
-/// The timers of a page need some to pass too, so no fetch is kept until the end.
-const HOLD: Duration = Duration::from_millis(50);
-
-/// Serves the files under `dir` over HTTP on a free local port, from a background thread.
-pub fn serve(dir: PathBuf) -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let dir = dir.clone();
-            thread::spawn(move || {
-                let _ = respond(stream, &dir);
-            });
-        }
-    });
-    Ok(port)
-}
-
-/// Whether `relative` names a file below the served folder, checked before anything is read:
-/// no `..`, no root, and on Windows no drive, share or device (`C:/`, a backslash, a colon).
-fn below(relative: &str) -> bool {
-    !relative.contains(['\\', ':'])
-        && Path::new(relative)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-}
-
-fn respond(mut stream: TcpStream, dir: &Path) -> Result<()> {
-    let mut request = String::new();
-    BufReader::new(&stream).read_line(&mut request)?;
-    let path = request.split_whitespace().nth(1).unwrap_or("/");
-    if path.ends_with("?hold") {
-        thread::sleep(HOLD);
-    }
-    let path = path.split(['?', '#']).next().unwrap_or("/");
-    let relative = path.trim_start_matches('/');
-    let safe = below(relative);
-    let mut file = dir.join(relative);
-    if safe && file.is_dir() {
-        file = file.join("index.html");
-    }
-    match safe.then(|| fs::read(&file)) {
-        Some(Ok(body)) => {
-            let content_type = match file.extension().and_then(|e| e.to_str()) {
-                Some("html") => "text/html; charset=utf-8",
-                Some("js" | "mjs") => "text/javascript; charset=utf-8",
-                Some("wasm") => "application/wasm",
-                Some("json") => "application/json",
-                Some("css") => "text/css",
-                Some("jsonata" | "txt" | "md") => "text/plain; charset=utf-8",
-                _ => "application/octet-stream",
-            };
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-                 Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-                body.len()
-            )?;
-            stream.write_all(&body)?;
-        }
-        _ => {
-            write!(
-                stream,
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// Serves the repository, or with `site` the site built by `cargo xtask site`, and prints the
-/// address of the web editor.
-pub fn serve_forever(site: bool) -> Result<()> {
-    if site {
-        let dir = site::dir();
-        if !dir.join("index.html").is_file() {
-            bail!("{} is not built; run `cargo xtask site`", dir.display());
-        }
-        let port = serve(dir)?;
-        println!("serving the site at http://127.0.0.1:{port}/");
-        println!("web editor: http://127.0.0.1:{port}/editor/");
-    } else {
-        let port = serve(root())?;
-        println!("serving the repository at http://127.0.0.1:{port}/");
-        println!("web editor: http://127.0.0.1:{port}/examples/web-editor/");
-    }
-    println!("press Ctrl+C to stop");
-    loop {
-        thread::park();
-    }
+    bail!("the web editor {failure} ({path}), which showed:\n{shown}")
 }
 
 #[cfg(test)]
@@ -902,26 +650,6 @@ function _assertClass(instance, klass) {
             let module = CLASS.replace(from, to);
             assert_ne!(module, CLASS, "{from}");
             assert!(refuse_freed(&module).is_err(), "{from} → {to}");
-        }
-    }
-
-    #[test]
-    fn only_names_below_the_folder_are_served() {
-        for served in ["", "index.html", "crates/jlens-wasm/pkg/jlens_wasm.js"] {
-            assert!(below(served), "{served}");
-        }
-        for refused in [
-            "..",
-            "a/../../b",
-            "./a",
-            "/etc/passwd",
-            "C:/Windows/win.ini",
-            "C:Windows",
-            "a\\..\\..\\b",
-            "//host/share/a",
-            "a/b:stream",
-        ] {
-            assert!(!below(refused), "{refused}");
         }
     }
 }

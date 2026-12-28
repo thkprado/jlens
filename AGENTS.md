@@ -9,7 +9,7 @@ jlens is a JSONata 2.3 engine in Rust, ported from jsonata-js 2.2.2 and followin
 | Path | What lives there |
 |---|---|
 | `crates/jlens-regress` | jlens's own fork of `regress` 0.12.0 with interruptible matches (ADR 0009, 0020); upstream fixes are ported one commit at a time, never rebased; keep the diff to upstream small, mark changes `jlens-regress` |
-| `crates/jlens-wasm` | wasm-bindgen bindings; `src/source.rs` reads `evaluate`'s input object (a JavaScript helper per level); `src/types.d.ts` holds the hand-written TypeScript declarations; `tests/` holds the JS suite (`suite.mjs`), shared by Node and the browser; its own rules are in `crates/jlens-wasm/AGENTS.md` |
+| `crates/jlens-wasm` | wasm-bindgen bindings; `src/source.rs` reads `evaluate`'s input object (a JavaScript helper per level); `src/types.d.ts` holds the hand-written TypeScript declarations; `tests/` holds the JS suite (`suite.mjs`), shared by Node.js, the browsers and the shell of Safari's engine; its own rules are in `crates/jlens-wasm/AGENTS.md` |
 | `crates/jlens-python` | the Python package `jlens` (ADR 0014), PyO3 bindings built by maturin; its Rust code is not unit-tested by `cargo test`; its own rules are in `crates/jlens-python/AGENTS.md` |
 | `crates/jlens-capi` | the C API under the Java package (ADR 0021), not published; its own rules are in `crates/jlens-capi/AGENTS.md` |
 | `crates/jlens-java` | the Java package (ADR 0021), not a Cargo crate (the workspace excludes it): a Maven project in `java/` over `jlens-capi`, built with its Maven Wrapper; `cargo xtask java` builds the C API and runs its JUnit suite; its own rules are in `crates/jlens-java/AGENTS.md` |

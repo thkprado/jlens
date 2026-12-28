@@ -11,6 +11,7 @@ mod ab;
 #[allow(dead_code)]
 mod ab_probe;
 mod bench_table;
+mod browser;
 mod compatibility;
 mod differential;
 mod docs;
@@ -25,6 +26,7 @@ mod regex_differential;
 mod regress_version;
 mod release;
 mod scoop;
+mod serve;
 mod site;
 mod stack_check;
 mod vscode;
@@ -74,7 +76,8 @@ commands:
                                     release archives, into target/vscode
   wasm [--dev]                      build the browser package in crates/jlens-wasm/pkg
   wasm-test [--require-browser] [--example]
-                                    build the package and test it in Node.js and a headless browser;
+                                    build the package and test it in Node.js, in headless Chrome or
+                                    Edge and Firefox, and on macOS in the shell of Safari's engine;
                                     --example also loads the web editor, from the repository and
                                     as the site assembles it
   java [<maven argument>...]        build the C API and test the Java package with the Maven
@@ -173,7 +176,7 @@ fn main() -> Result<()> {
         Some("ab") => ab::run(&args[1..]),
         Some("bench-table") => bench_table::run(&args[1..]),
         Some("growth") => growth::run(&args[1..]),
-        Some("serve") => wasm::serve_forever(args.iter().any(|a| a == "--site")),
+        Some("serve") => serve::forever(args.iter().any(|a| a == "--site")),
         Some("site") => site::build(),
         Some("release-notes") => match args.get(1) {
             Some(version) => release::print(version),

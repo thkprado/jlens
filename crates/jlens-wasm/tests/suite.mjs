@@ -1,8 +1,8 @@
-// Tests of the jlens WebAssembly package, shared by the Node.js runner (node.test.mjs) and the
-// browser runner (browser.html). Each case receives the initialized module and the environment:
-// `virtualTime` is true under headless Chrome's virtual time (`--virtual-time-budget`),
-// `load(path)` reads a file of the repository, relative to the tests directory, as text, and
-// `realm(source)` gives the value of a script run in another realm (a frame, a `vm` context).
+// Tests of the jlens WebAssembly package, shared by what runs them: Node.js (node.test.mjs), a
+// browser's page or worker (browser.js) and JavaScriptCore's shell (safari.test.mjs). Each case
+// receives the initialized module and the environment: `load(path)` reads a file of the
+// repository, relative to the tests directory, as text, and `realm(source)` gives the value of a
+// script run in another realm (a frame, a `vm` context), where the environment can make one.
 
 const order = {
   number: "SO-12345",
@@ -52,6 +52,9 @@ function outcome(run) {
   }
 }
 
+/** The JavaScript engine, told by what its errors have. */
+const engine = "line" in new Error() ? "JavaScriptCore" : "fileName" in new Error() ? "SpiderMonkey" : "V8";
+
 /**
  * Gives a function that runs `run` with about `kib` KiB of the engine's stack left, or all there is of a
  * smaller one. They are KiB of V8's frames: JavaScriptCore's are up to six times as large.
@@ -80,11 +83,18 @@ function engineStack() {
   };
   for (let i = 0; i < 20; i++) (left(), under(1, none));
   const room = left();
-  const larger = "line" in new Error() ? 6 : "fileName" in new Error() ? 1.5 : 1;
+  const larger = { JavaScriptCore: 6, SpiderMonkey: 1.5, V8: 1 }[engine];
   const within = (kib, run) => under(room - kib * 128 * larger, run);
   within.kib = room / 128 / larger;
   return within;
 }
+
+/**
+ * Whether the engine's stack is about as large as a page's: 830 KiB or more, as `engineStack` counts
+ * them. A worker's has 670 in Firefox, 500 in Chrome and 65 in Safari, where what nests as deep as jlens
+ * allows does not fit, and fails with `D1011`.
+ */
+const pageStack = () => engineStack().kib > 800;
 
 export const cases = [
   ["version", (j) => ok(/^\d+\.\d+\.\d+/.test(j.version()), "a semantic version")],
@@ -234,12 +244,14 @@ export const cases = [
       "a Boolean": () => new Boolean(false),
       "a BigInt": () => Object(1n),
       "a Symbol": () => Object(Symbol("s")),
-      // `instanceof` told none of another realm: they read as objects.
-      "another realm's Number": () => env.realm("new Number(42)"),
-      "another realm's String": () => env.realm("new String('s')"),
-      "another realm's Boolean": () => env.realm("new Boolean(true)"),
-      "another realm's BigInt": () => env.realm("Object(1n)"),
-      "another realm's object": () => env.realm("({ x: [1] })"),
+      // `instanceof` told none of another realm: they read as objects. A worker has no other realm.
+      ...(env.realm && {
+        "another realm's Number": () => env.realm("new Number(42)"),
+        "another realm's String": () => env.realm("new String('s')"),
+        "another realm's Boolean": () => env.realm("new Boolean(true)"),
+        "another realm's BigInt": () => env.realm("Object(1n)"),
+        "another realm's object": () => env.realm("({ x: [1] })"),
+      }),
       // And took these for boxed primitives, whose methods throw.
       "an object that inherits from Number.prototype": () => inherits(Number.prototype),
       "an object that inherits from String.prototype": () => inherits(String.prototype),
@@ -462,18 +474,14 @@ export const cases = [
     });
   }],
 
-  ["guardrails", (j, env) => {
-    // Virtual time does not always advance during a synchronous loop, so there a wall-clock
-    // timeout might never fire and the page would hang. Node.js runs this check.
-    if (!env.virtualTime) {
-      const loop = new j.Expression("($f := function($n){ $f($n + 1) }; $f(0))");
-      throws(() => loop.evaluate(undefined, null, { timeout: 20 }), (e) => equal(e.code, "D1012"));
-      // A catastrophic backtrack stops inside the match (ADR 0009); unbounded, it runs for minutes.
-      const backtrack = new j.Expression("$contains($, /^(a+)+$/)");
-      const started = Date.now();
-      throws(() => backtrack.evaluate("a".repeat(30) + "!", null, { timeout: 50 }), (e) => equal(e.code, "D1012"));
-      ok(Date.now() - started < 2000, "the match stops near the timeout");
-    }
+  ["guardrails", (j) => {
+    const loop = new j.Expression("($f := function($n){ $f($n + 1) }; $f(0))");
+    throws(() => loop.evaluate(undefined, null, { timeout: 20 }), (e) => equal(e.code, "D1012"));
+    // A catastrophic backtrack stops inside the match (ADR 0009); unbounded, it runs for minutes.
+    const backtrack = new j.Expression("$contains($, /^(a+)+$/)");
+    const started = Date.now();
+    throws(() => backtrack.evaluate("a".repeat(30) + "!", null, { timeout: 50 }), (e) => equal(e.code, "D1012"));
+    ok(Date.now() - started < 2000, "the match stops near the timeout");
     const deep = new j.Expression("($f := function($n){ $n = 0 ? 0 : 1 + $f($n - 1) }; $f(100))");
     throws(() => deep.evaluate(undefined, null, { maxDepth: 100 }), (e) => equal(e.code, "D1011"));
     equal(deep.evaluate(), 100);
@@ -568,7 +576,9 @@ export const cases = [
     throws(() => new j.Expression(nested), (e) => equal(e.code, "U1001"));
     const ok999 = "(".repeat(999) + "1" + ")".repeat(999);
     // Each level of nesting is a level of evaluation too, beyond the default depth of 500.
-    equal(new j.Expression(ok999).evaluate(undefined, null, { maxDepth: 1000 }), 1, "999 levels");
+    const levels999 = outcome(() => new j.Expression(ok999).evaluate(undefined, null, { maxDepth: 1000 }));
+    // A worker's stack may have no room to parse them, or to evaluate them.
+    ok(levels999 === 1 || (["U1001", "D1011"].includes(levels999) && !pageStack()), `999 levels: ${levels999}`);
     equal(j.parseRecover(nested).diagnostics[0].code, "U1001", "recovering parse");
     // Values nested more than 1,000 levels deep, in the input or built by a tail-recursive
     // function, fail with U1001 where they are converted, compared or serialized.
@@ -776,11 +786,13 @@ export const cases = [
       equal(add.evaluate(null, { f: (g) => g(1) }), 2, `${what}: evaluates again`);
       equal(new j.Expression("1 + 1").evaluate(), 2, `${what}: another expression`);
     };
-    const code = (fn, what) => {
+    const code = (fn, what, expected = "D1011") => {
       let thrown;
       throws(fn, (e) => (thrown = e));
-      equal([thrown.name, thrown.code], ["JlensError", "D1011"], `${what}: ${thrown.message}`);
+      equal([thrown.name, thrown.code], ["JlensError", expected], `${what}: ${thrown.message}`);
     };
+    // Made once: with too little stack left for it, `new Document` fails with a TypeError.
+    const empty = new j.Document({});
     // The JavaScript frames between the evaluations: none to speak of, and a few kilobytes.
     const deeper = (n, f) => (n === 0 ? f() : deeper(n - 1, f));
     for (const frames of [0, 20]) {
@@ -788,7 +800,7 @@ export const cases = [
         for (const evaluate of [
           (f) => expr.evaluate(null, { f }),
           (f) => expr.evaluateJson("{}", { f }),
-          (f) => expr.evaluateDocument(new j.Document({}), { f }),
+          (f) => expr.evaluateDocument(empty, { f }),
         ]) {
           const passed = [];
           const f = (g) => {
@@ -796,7 +808,7 @@ export const cases = [
             return deeper(frames, () => evaluate(f));
           };
           code(() => evaluate(f), "an expression that evaluates itself");
-          ok(passed.length > 50, `nested ${passed.length} times`);
+          ok(passed.length > (pageStack() ? 50 : 10), `nested ${passed.length} times`);
           for (const g of passed) {
             throws(() => g(10), (e) => equal([e.name, e.code, e.token], ["JlensError", "U1005", "f"]));
           }
@@ -812,7 +824,8 @@ export const cases = [
     usable("after the engine's error");
     // Rules that call each other, each compiled when it is called.
     const rule = (name) => new j.Expression(`$rule('${name}x') + 1`).evaluate(null, { rule });
-    code(() => rule("a"), "rules that call rules");
+    // In a worker of Safari's the parser is the first to find the stack too short.
+    code(() => rule("a"), "rules that call rules", engineStack().kib > 100 ? "D1011" : "U1001");
     // An expression alone, with a host function that calls what it is given: at the default
     // depth, once V8 optimized the module, its error was that of a busy evaluation.
     const apply = (f, ...args) => f(...args);
@@ -841,6 +854,7 @@ export const cases = [
   ["patterns of hundreds of groups, classes and lookarounds match as RegExp's do (0.40 #70)", (j) => {
     // The stack asked for before a pattern compiled counted every `(` and `[` of it as a level of
     // nesting: 100 of them side by side, escaped or in a class failed with D1011.
+    const page = pageStack();
     const code = (i) => String.fromCharCode(65 + (i % 26)) + i;
     const list = (n, f) => Array.from({ length: n }, (_, i) => f(i));
     const around = (open, n, close, body = "a") => open.repeat(n) + body + close.repeat(n);
@@ -855,16 +869,17 @@ export const cases = [
       [around("(?:b?", 250, "c?)*")],
       [around("[", 250, "]"), "v"],
       [around("(?:", 125, ")+", around("[", 125, "]")), "v"],
-      // Each level the last of 200 alternatives, which takes some 400 KiB of V8's stack.
-      [around(`(?:${list(199, (i) => `${code(i)}|`).join("")}`, 250, ")"), "", "a", 40],
+      // Each level the last of 200 alternatives: 250 of them take some 400 KiB of V8's stack.
+      [around(`(?:${list(199, (i) => `${code(i)}|`).join("")}`, page ? 250 : 100, ")"), "", "a", 40],
     ];
     // V8 takes most of a second to compile the long ones, and refuses some.
     const inJavaScript = (pattern, flags, text) => {
       if (pattern.length >= 3000) return true;
       try { return new RegExp(pattern, flags).test(text); } catch (e) { return /too large/.test(e.message) || String(e); }
     };
-    // Within nearly as many calls as the stack lets nest, 163.
-    for (const [pattern, flags = "", text = "a", calls = 160] of patterns) {
+    // Within nearly as many calls as a page's stack lets nest, 163, and fewer in a worker's.
+    for (const [pattern, flags = "", text = "a", most = 160] of patterns) {
+      const calls = page ? most : most / 4;
       const name = `/${pattern.slice(0, 24)}…/${flags}, ${pattern.length} long`;
       equal(inJavaScript(pattern, flags, text), true, `${name} in JavaScript`);
       const source = `$contains(text, /${pattern}/${flags})`;
@@ -886,19 +901,22 @@ export const cases = [
       [around("(", 250, ")")], [around("(?:b?", 250, "c?)+")], [around("(?=", 250, ")")], [around("(?<=a|", 250, ")")],
       [around("[", 250, "]"), "v"], [around("(?:b|c|d|e|f|g|h|i|", 250, ")")],
     ];
+    // A worker of Safari's has no room for these patterns at all: each call fails there.
+    const room = within.kib > 100;
+    const fits = (result, what) => ok(result === true || (!room && result === "D1011"), `${what}: ${result}`);
     const failed = new Set();
     // Again and again, so that the engine's optimizing compiler, whose frames are larger, has its turn.
     for (let i = 0; i < 6; i++) {
       for (const [n, [pattern, flags = ""]] of patterns.entries()) {
         const source = `$contains(text, /${pattern}/${flags})`;
         const compiled = new j.Expression(source);
-        equal(compiled.evaluate({ text: "a" }), true, "compiled with room");
+        fits(outcome(() => compiled.evaluate({ text: "a" })), "compiled with room");
         for (const kib of [64, 80, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768]) {
           for (const [what, expr] of [["compiling", new j.Expression(source)], ["matching", compiled]]) {
             const result = outcome(() => within(kib, () => expr.evaluate({ text: "a" })));
-            ok(result === true || (kib < 640 && result === "D1011"), `${what} pattern ${n} within ${kib} KiB: ${result}`);
+            ok(result === true || ((kib < 640 || !room) && result === "D1011"), `${what} pattern ${n} within ${kib} KiB: ${result}`);
             if (result !== true) failed.add(what);
-            equal(expr.evaluate({ text: "a" }), true, `${what} pattern ${n} after ${kib} KiB`);
+            fits(outcome(() => expr.evaluate({ text: "a" })), `${what} pattern ${n} after ${kib} KiB`);
             expr === compiled || expr.free();
           }
           const checked = outcome(() => within(kib, () => new j.LanguageService().diagnostics(source).length));
@@ -1176,17 +1194,14 @@ export const cases = [
     }
   }],
 
-  ["$eval stays within the limits as it parses and as it fails (0.40 #71)", (j, env) => {
+  ["$eval stays within the limits as it parses and as it fails (0.40 #71)", (j) => {
     const usable = (what) => equal(new j.Expression("$eval('1 + 1')").evaluate(), 2, `${what}: usable`);
     // The limits were asked only once the whole tree was made, which passed the 4 GiB a module
     // may have, and each error quoted the one before twice as long: the module trapped.
     const memory = j.nativeMemory().current;
     const text = `[${"1,".repeat(10_000_000)}1]`;
     const parse = new j.Expression("$eval($)");
-    // Headless browsers run on virtual time, which stands still during the evaluation.
-    if (!env.virtualTime) {
-      equal(outcome(() => parse.evaluate(text, null, { timeout: 50 })), "D1012", "a timeout");
-    }
+    equal(outcome(() => parse.evaluate(text, null, { timeout: 50 })), "D1012", "a timeout");
     equal(outcome(() => parse.evaluate(text, null, { maxSteps: 25_000 })), "U1006", "a budget");
     ok(j.nativeMemory().current - memory < 600e6, `${j.nativeMemory().current - memory} bytes`);
     usable("after the long text");
@@ -1277,7 +1292,7 @@ export const cases = [
     equal(j.nativeMemory().current, before, "memory kept");
   }],
 
-  ["a long array is read in parts under a timeout, as it is read whole (0.40 #53)", (j, env) => {
+  ["a long array is read in parts under a timeout, as it is read whole (0.40 #53)", (j) => {
     // With a timeout an array of more than 16,384 items is read 4,096 at a time.
     let timeout = 600_000;
     const read = (source, items, options = { timeout }) => new j.Expression(source).evaluate({ items }, null, options);
@@ -1344,17 +1359,15 @@ export const cases = [
     const sparse = (length) => Object.assign([], { length });
     throws(() => read("$sum(items)", sparse(2 ** 26 + 1)), (e) => equal([e.name, e.code], ["JlensError", "U1004"]));
     equal(read("$count(items)", sparse(2 ** 30)), 2 ** 30, "counted, not read");
-    if (!env.virtualTime) {
-      const memory = j.nativeMemory().current;
-      const started = performance.now();
-      throws(() => read("$sum(items)", sparse(2 ** 26), { timeout: 20 }), (e) => equal([e.name, e.code, e.value], ["JlensError", "D1012", 20]));
-      const took = performance.now() - started;
-      ok(took < 1000, `stopped after ${took} ms`);
-      ok(j.nativeMemory().current - memory < 200e6, `${j.nativeMemory().current - memory} bytes`);
-    }
+    const memory = j.nativeMemory().current;
+    const started = performance.now();
+    throws(() => read("$sum(items)", sparse(2 ** 26), { timeout: 20 }), (e) => equal([e.name, e.code, e.value], ["JlensError", "D1012", 20]));
+    const took = performance.now() - started;
+    ok(took < 1000, `stopped after ${took} ms`);
+    ok(j.nativeMemory().current - memory < 200e6, `${j.nativeMemory().current - memory} bytes`);
   }],
 
-  ["an array stops being read once the timeout has passed (0.41 #13)", (j, env) => {
+  ["an array stops being read once the timeout has passed (0.41 #13)", (j) => {
     // Up to 16,384 items were read in one call, the getters and the `toJSON` of all of them: 50
     // getters of 50 ms took 2.5 s under a timeout of 100 ms.
     const long = { timeout: 600_000 };
@@ -1376,8 +1389,6 @@ export const cases = [
         }
       }
     }
-    // Headless browsers run on virtual time, which stands still during the evaluation.
-    if (env.virtualTime) return;
     let calls = 0;
     const wait = () => {
       calls++;
@@ -1912,7 +1923,9 @@ export const cases = [
     const f = (x) => x;
     Object.defineProperty(f, "length", { value: Infinity });
     const expr = new j.Expression("$f(?)(5)");
-    equal(expr.evaluate(null, { f }), 5);
+    // Called with 65,535 arguments, for which a worker of Chrome's has no room on its stack.
+    const called = outcome(() => expr.evaluate(null, { f }));
+    ok(called === 5 || (/^RangeError/.test(called) && !pageStack()), called);
     throws(() => expr.evaluate(null, { f }, { maxArrayLength: 10 }), (e) => equal(e.code, "U1001"));
     Object.defineProperty(f, "length", { value: NaN });
     // An arity of 0, whose partial application passes its argument all the same (0.39 #42).
@@ -2867,7 +2880,7 @@ export const cases = [
   // cannot be given a value past the longest string.
   ["a value whose JSON text the engine cannot hold fails without a trap (0.40 #27)", (j) => {
     // The engine's exception: a RangeError in a browser, an Error in Node.js.
-    const engine = (e) => ok(e instanceof Error && e.name !== "JlensError" && !(e instanceof WebAssembly.RuntimeError), String(e));
+    const thrown = (e) => ok(e instanceof Error && e.name !== "JlensError" && !(e instanceof WebAssembly.RuntimeError), String(e));
     // 90 MB of U+0000, within the default limits, written six times as long: past V8's
     // longest string (2^29 - 24 code units). Made by the expression: a binding is converted
     // through JSON.stringify, which refuses it with a TypeError.
@@ -2893,9 +2906,11 @@ export const cases = [
     const back = new j.Expression(`$n ? $n + 1 : $f(function() { ${nul} })`);
     equal(back.evaluate(null, { f: (g) => g().length }), 90e6, "the result of a JSONata function");
     usable(back);
-    // The result of a host function still passes through JSON text.
+    // The result of a host function still passes through JSON text. The longest string of SpiderMonkey is
+    // twice V8's and JavaScriptCore's four times: they hold it.
     const long = "\u0000".repeat(90e6);
-    throws(() => back.evaluate(null, { f: () => long }), engine);
+    if (engine === "V8") throws(() => back.evaluate(null, { f: () => long }), thrown);
+    else equal(back.evaluate(null, { f: () => long }).length, 90e6, "the result of a host function");
     usable(back);
     back.free();
   }],

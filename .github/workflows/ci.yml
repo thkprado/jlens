@@ -279,7 +279,7 @@ jobs:
           version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
           cargo install wasm-bindgen-cli --locked --version "$version"
       - run: cargo clippy -p jlens-wasm --target wasm32-unknown-unknown
-      - name: Build and test the package (Node.js, headless Chrome, web editor example)
+      - name: Build and test the package (Node.js, headless Chrome and Firefox, web editor example)
         run: cargo xtask wasm-test --require-browser --example
       - name: TypeScript declarations
         run: >-
@@ -288,6 +288,37 @@ jobs:
           crates/jlens-wasm/tests/types.ts
       - name: Report package size
         run: ls -l crates/jlens-wasm/pkg/*.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm
+          path: crates/jlens-wasm/pkg
+          if-no-files-found: error
+
+  # The suite of that package where the frames of the engine's stack are larger than in the job
+  # above (0.41 #26): in Node.js on ARM64, whose are a fifth larger, and in the shell of Safari's
+  # engine, which macOS brings, in the compiler with the largest. On Intel, as the other macOS jobs
+  # here: on Apple silicon it runs by hand, before a release (CONTRIBUTING.md).
+  wasm-engines:
+    name: Wasm (${{ matrix.engine }})
+    needs: wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { engine: Node.js on ARM64, os: ubuntu-24.04-arm, tests: node.test.mjs global.test.mjs }
+          - { engine: Safari's engine, os: macos-15-intel, tests: safari.test.mjs }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wasm
+          path: crates/jlens-wasm/pkg
+      - run: node --test ${{ matrix.tests }}
+        working-directory: crates/jlens-wasm/tests
 
   # The release binaries for every target, built as the Release workflow builds them, so that a
   # target that stops building is found on main and not when a tag is pushed. Not on pull

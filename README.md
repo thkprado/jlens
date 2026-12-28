@@ -103,7 +103,7 @@ cargo xtask conformance                # full suite run, writes tests/conformanc
 cargo clippy --workspace --all-targets
 mdbook build docs                      # requires mdbook
 cargo xtask wasm                       # browser package in crates/jlens-wasm/pkg (needs wasm-bindgen-cli)
-cargo xtask wasm-test                  # its tests, in Node.js and a headless browser
+cargo xtask wasm-test                  # its tests, in Node.js and headless browsers
 cargo xtask serve                      # serve the repository; open /examples/web-editor/
 cargo xtask doc-check                  # run the book's examples, check its links
 cargo bench -p jlens-core              # benchmarks

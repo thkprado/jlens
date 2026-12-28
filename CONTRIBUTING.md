@@ -9,7 +9,7 @@ You need Rust 1.88 or later (stable). Some tasks need more:
 | Task | Needs |
 |---|---|
 | The WebAssembly package | the `wasm32-unknown-unknown` target; `wasm-bindgen-cli` at the version in `Cargo.lock`; Node.js 22+ |
-| Browser tests | Chrome, Chromium or Edge (`JLENS_BROWSER` to choose) |
+| Browser tests | Chrome, Chromium or Edge, and Firefox (`JLENS_BROWSER` and `JLENS_FIREFOX` to choose); one that is missing is left out |
 | The Python package | [uv](https://docs.astral.sh/uv/), which brings maturin and pytest at the versions CI uses (the [Python guide](docs/src/guides/python.md#building-from-source)) |
 | The VS Code extension | Node.js 24.5+ and `npm ci` in `editors/vscode` |
 | The book | `mdbook` |
@@ -27,7 +27,7 @@ cargo test --workspace                         # includes the conformance baseli
 cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt  # and --doc: its UTF-16 searches
 cargo xtask gen-docs --check                   # generated pages are up to date
 cargo xtask doc-check                          # the book's examples and the differences' run, its links resolve
-cargo xtask wasm-test                          # the browser package, in Node.js and a browser
+cargo xtask wasm-test                          # the browser package, in Node.js and the browsers
 cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp  # the API against the last release on crates.io
 cargo semver-checks -p jlens-regress --only-explicit-features --features std,alloc,backend-pikevm,index-positions,prohibit-unsafe,utf16  # all but `pattern`, which follows the latest nightly's std
 cargo xtask regress-version                    # jlens-regress's version: new, or on crates.io unchanged
@@ -197,8 +197,9 @@ channel lacks the version and fix it apart.
    (cd crates/jlens-wasm/pkg && npm pack --dry-run)
    ```
 
-   Run `cargo test --workspace` on a Mac with Apple silicon too: CI runs it on macOS on Intel
-   only, as GitHub often has no ARM64 runner to give. What is released for Apple silicon is still
+   Run `cargo test --workspace` on a Mac with Apple silicon too, and there, over a copy of the package
+   just built, `node --test safari.test.mjs` in `crates/jlens-wasm/tests`: CI runs both on macOS on
+   Intel only, as GitHub often has no ARM64 runner to give. What is released for Apple silicon is still
    built there by CI, and the wheels and the JAR are tested there.
 
 5. Before the tag, check that Maven Central has room for one more release

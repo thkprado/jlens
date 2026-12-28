@@ -118,8 +118,8 @@ loads both has two instances, with classes that do not mix.
 `cargo xtask wasm` writes it from the module that `wasm-bindgen` generates, putting each of its
 JavaScript snippets in a function of its own. It changes only what it recognises in the output
 of the `wasm-bindgen` version in `Cargo.lock`, and the build fails on anything else. The Node.js
-and browser tests run the whole suite against it, and open a page from `file://` that loads it
-with one `<script>`.
+and browser tests run the whole suite against it, in a classic worker too, and open a page from
+`file://` that loads it with one `<script>`.
 
 ## Serving the module
 
@@ -1009,10 +1009,15 @@ page imports the package by its name, `jlens-wasm`, which the same import map re
 
 ## Testing
 
-`cargo xtask wasm-test` builds the package, then runs `crates/jlens-wasm/tests/suite.mjs` twice:
+`cargo xtask wasm-test` builds the package, then runs `crates/jlens-wasm/tests/suite.mjs` against
+the module and against `jlens.global.js`:
 - in Node.js;
-- in a headless Chrome, Chromium or Edge (set `JLENS_BROWSER` to choose the executable).
+- in a headless Chrome, Chromium or Edge, and in a headless Firefox (set `JLENS_BROWSER` and
+  `JLENS_FIREFOX` to choose the executables), in a page and in a Web Worker, whose stack is smaller;
+- on macOS, in the shell of JavaScriptCore, Safari's engine (`JLENS_JSC` names another), with the
+  stack of a page and of a worker.
 
-`--require-browser` fails when no browser is found, instead of skipping. `--example` also
-checks that the web editor loads and evaluates its sample, from the repository and as the site
-serves it.
+`--require-browser` fails when one of the two browsers is not found, instead of leaving it out.
+`--example` also checks that the web editor loads and evaluates its sample, from the repository and as
+the site serves it. CI runs them all, and the Node.js tests on ARM64 too. With the package built,
+`node --test` in `crates/jlens-wasm/tests` runs the tests of Node.js and of Safari's engine alone.

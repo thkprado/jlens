@@ -4,36 +4,21 @@
   <meta charset="utf-8">
   <title>jlens from file://</title>
 </head>
-<body data-status="running">
+<body>
   <!-- Opened from file:// by `cargo xtask wasm-test`, where a page can neither import a module
-       nor fetch: the package loads from one classic script, with the .wasm embedded. -->
-  <pre id="log"></pre>
+       nor fetch a file: the package loads from one classic script, with the .wasm embedded. The
+       result goes to the server named by the page's query. -->
   <script src="../pkg/jlens.global.js"></script>
   <script>
-    const log = document.getElementById("log");
-    let settled = false;
-    jlens.init().then(() => {
+    const post = (path, body) =>
+      fetch(`${location.search.slice(1)}${path}`, { method: "POST", mode: "no-cors", body });
+    (async () => {
+      await jlens.init();
       const expr = new jlens.Expression("$sum(items[type = $kind].(price * qty))");
       const result = expr.evaluate({ items: [{ type: "a", price: 2.5, qty: 4 }] }, { kind: "a" });
-      log.textContent = `${location.protocol} ${jlens.version()} ${result}\n`;
-      document.body.dataset.status = result === 10 ? "pass" : "fail";
-    }).catch((err) => {
-      log.textContent = `FAIL ${err}\n`;
-      document.body.dataset.status = "fail";
-    }).finally(() => { settled = true; });
-    // The headless browser's virtual time does not wait for `init()`, which compiles the module
-    // off the main thread: with nothing else pending, it can dump the page first. A pending load
-    // holds virtual time, and a page from file:// cannot fetch, so it loads this page as an image
-    // until `init()` settles.
-    (async () => {
-      for (let n = 0; !settled && n < 100000; n++) {
-        await new Promise((done) => {
-          const image = new Image();
-          image.onload = image.onerror = done;
-          image.src = `file.html?hold=${n}`;
-        });
-      }
-    })();
+      const passed = location.protocol === "file:" && result === 10;
+      await post(passed ? "/passed" : "/failed", `${location.protocol} ${jlens.version()} ${result}`);
+    })().catch((err) => post("/failed", `FAIL ${err}`));
   </script>
 </body>
 </html>
