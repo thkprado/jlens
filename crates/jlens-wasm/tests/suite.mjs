@@ -1101,6 +1101,7 @@ export const cases = [
       returned: "$g() = $$.a or $error('cut')", bound: "$d = $$.a or $error('cut')",
     };
     const stopped = new Set();
+    const calls = {}; // How many fit around each walk over the deepest value.
     const within = engineStack();
     for (const levels of [990, 100, 40]) {
       const input = { a: value(levels), b: value(levels) };
@@ -1125,10 +1126,12 @@ export const cases = [
         let most = 1;
         for (let step = 2048; step >= 8; step /= 2) if (under(most + step)) most += step;
         for (let n = Math.max(1, most - 24); n < most + 32; n += 3) under(n);
+        // Where the walks of an engine take so little that all fit within those KiB, more calls fit around a
+        // shallower value: those that did not around the deepest were stopped in the walk.
+        if (most > (calls[name] ??= most)) stopped.add(name);
         expr.free();
       }
     }
-    // Those of an engine whose walks take less fit.
     ok(stopped.size > 0, "none stopped for want of stack");
   }],
 

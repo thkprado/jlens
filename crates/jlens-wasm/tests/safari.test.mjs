@@ -3,7 +3,9 @@
 //
 // The cases on the engine's stack run with its baseline compiler alone, whose frames are its largest: up
 // to 11.7 bytes for each of the module's. In a page a function runs in that compiler for a moment only,
-// each at another, so that a page seldom shows what overflows there (0.41 #13).
+// each at another, so that a page seldom shows what overflows there (0.41 #13). In the engine of macOS 15
+// that compiler's frames are small, and the interpreter's the largest: they run in it alone too, with
+// the smaller stack, as it takes minutes to fill a page's.
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -15,6 +17,7 @@ const skip = process.platform !== "darwin" && !process.env.JLENS_JSC && "the she
 const cwd = fileURLToPath(new URL(".", import.meta.url));
 
 const baseline = ["--useOMGJIT=false", "--thresholdForBBQOptimizeAfterWarmUp=0", "--thresholdForBBQOptimizeSoon=0"];
+const interpreter = ["--useBBQJIT=false", "--useOMGJIT=false"];
 const stackOf = (bytes) => `--maxPerThreadStackUsage=${bytes}`;
 
 function run(options, which, atLeast) {
@@ -35,4 +38,5 @@ describe("Safari's engine", { skip, concurrency: true }, () => {
   test("the engine's stack, a page's", run([...baseline, stackOf(5 << 20)], "stack", 6));
   // The shell keeps some of it: 400 KiB are left, as in a worker of Safari's.
   test("the engine's stack, a worker's", run([...baseline, stackOf(522 << 10)], "stack", 6));
+  test("the engine's stack, a worker's, in the interpreter", run([...interpreter, stackOf(522 << 10)], "stack", 6));
 });

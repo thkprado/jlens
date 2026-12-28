@@ -18,7 +18,7 @@ What runs `tests/suite.mjs`, all in CI:
 |---|---|---|
 | Node.js, x86-64 and ARM64 | `node.test.mjs`, `global.test.mjs` | the module; `jlens.global.js` |
 | Chrome or Edge, and Firefox | `browser.js` (`browser.html`), which `xtask/src/browser.rs` opens | the module and `jlens.global.js`, in a page and in a worker |
-| JavaScriptCore's shell, macOS | `safari.test.mjs`, which runs `shell.mjs` in it | the module: the cases on the engine's stack in the compiler of the largest frames, with the stack of a page and of a worker, and the others |
+| JavaScriptCore's shell, macOS | `safari.test.mjs`, which runs `shell.mjs` in it | the module: the cases on the engine's stack in its baseline compiler, with the stack of a page and of a worker, and in its interpreter, with a worker's; and the others |
 
 A page posts to the server that served it (`xtask/src/serve.rs`) the name of each case before it runs,
 and then the result; a browser that says nothing for two minutes is ended, and the case named.
@@ -56,7 +56,9 @@ and then the result; a browser that says nothing for two minutes is ended, and t
 - JavaScriptCore's largest frames are its baseline compiler's, which a page runs in for a moment only,
   each function at another: its own shell on macOS (`jsc`, in the framework's `Helpers`) runs all in it with
   `--useOMGJIT=false --thresholdForBBQOptimizeAfterWarmUp=0 --thresholdForBBQOptimizeSoon=0`, and
-  with `--maxPerThreadStackUsage=534528` has a worker's stack.
+  with `--maxPerThreadStackUsage=534528` has a worker's stack. In the engine of macOS 15, which CI has,
+  the interpreter's are the largest (`--useBBQJIT=false --useOMGJIT=false`), and that compiler's a third
+  of today's. WebKitGTK's builds of `jsc` run either on Linux, as `JLENS_JSC`: 2.48 is of macOS 15's time.
 - In such a case, JavaScript that nests must do something after the call: JavaScriptCore drops the
   frame of a call in tail position. And a native function called with many arguments tells nothing
   of the stack in SpiderMonkey, which keeps them elsewhere.

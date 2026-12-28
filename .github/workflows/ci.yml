@@ -296,8 +296,8 @@ jobs:
 
   # The suite of that package where the frames of the engine's stack are larger than in the job
   # above (0.41 #26): in Node.js on ARM64, whose are a fifth larger, and in the shell of Safari's
-  # engine, which macOS brings, in the compiler with the largest. On Intel, as the other macOS jobs
-  # here: on Apple silicon it runs by hand, before a release (CONTRIBUTING.md).
+  # engine, which macOS brings, in the compiler with the largest and in the interpreter. On Intel, as
+  # the other macOS jobs here: on Apple silicon it runs by hand, before a release (CONTRIBUTING.md).
   wasm-engines:
     name: Wasm (${{ matrix.engine }})
     needs: wasm
