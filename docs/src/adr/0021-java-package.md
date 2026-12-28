@@ -1068,17 +1068,20 @@ JAR's, and `LoaderTest` checks that the loader picked the platform CI names in
 `JLENS_TEST_PLATFORM`. The JAR's directories are Rust's `{OS}-{ARCH}`, with `-musl` after them
 on musl (`linux-aarch64-musl`).
 
-- **glibc 2.28**, as the manylinux wheels: the glibc libraries are built in the
-  `manylinux_2_28` containers, with Rust installed there by rustup, and the job fails when a
-  symbol needs a newer glibc than 2.28.
+- **The containers** are those of `.github/containers/Dockerfile`, each at its digest, and Rust is
+  the newest stable, which the runner's rustup installs and the job mounts in them (0.41 #25: until
+  then, the images of the day, and in manylinux's the script of rustup's site).
+- **glibc 2.28**, as the manylinux wheels: the glibc libraries are built in
+  `manylinux_2_28`, and the job fails when a symbol needs a newer glibc than 2.28.
 - **musl** is built in `rust:alpine`. A library loaded by a JVM linked against musl must link
   musl dynamically (`-crt-static` off), and then Rust links its unwinder from `libgcc_s`, which
   Alpine's JDK packages do not depend on: of the Alpine JDKs, only Temurin's brings it. A
   linker script named `libgcc_s.so`, put first on the search path, links Rust's own
   `libunwind.a`, the one a static build uses, so the library needs musl alone, which the job
   checks. The export tests, built the same way in the same container, check that a panic is
-  still caught (`U2004`). The suite runs in `alpine:3.24` on its `openjdk25-jdk`, which has no
-  `libgcc`.
+  still caught (`U2004`). The suite runs on the `openjdk25-jdk` of the oldest Alpine that has it,
+  which has no `libgcc`: musl gives its symbols no version, so that only an older Alpine than the
+  one of the build tells that the library asks for nothing new.
 - **The loader tells musl from glibc** by the file of it mapped into the process, in
   `/proc/self/maps`: `/ld-musl-`, and `/libc.so` since [0.41
   #14](#amendment-the-native-librarys-file-and-its-version-041-14). Files on disk do not tell: a

@@ -35,7 +35,8 @@ dev = [
     "patchelf; sys_platform == 'linux'",
     "pytest",
 ]
-# The version of uv itself, which the workflows read from uv.lock; nothing installs this group.
+# uv itself: the workflows read its version from uv.lock, and take from there its build for musl,
+# to test the musllinux wheels in Alpine.
 uv = ["uv"]
 
 [tool.uv]

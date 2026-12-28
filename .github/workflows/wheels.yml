@@ -7,7 +7,8 @@ name: Wheels
 # distribution with free-threaded 3.14, which has no wheel. It builds the commit that triggered
 # the caller, never a ref given as input (see binaries.yml).
 # What builds and tests them, maturin and pytest and uv itself, has the version and the hash that
-# crates/jlens-python/uv.lock holds, never the newest of the day.
+# crates/jlens-python/uv.lock holds, and the containers have the digests of
+# .github/containers/Dockerfile: never the newest of the day, but for Rust, the runner's.
 # Called by CI on each push to main, so that a target that stops building is found before a
 # release, and by the Release workflow, which uploads them as the artifacts python-<target> and
 # python-sdist and publishes them to PyPI.
@@ -34,10 +35,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, platform: manylinux_2_28, image: quay.io/pypa/manylinux_2_28_x86_64 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, platform: manylinux_2_28, image: quay.io/pypa/manylinux_2_28_aarch64 }
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, platform: musllinux_1_2, image: "ghcr.io/rust-cross/rust-musl-cross:x86_64-musl" }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, platform: musllinux_1_2, image: "ghcr.io/rust-cross/rust-musl-cross:aarch64-musl" }
+          # `container` is a stage of .github/containers/Dockerfile.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, platform: manylinux_2_28, container: glibc }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, platform: manylinux_2_28, container: glibc }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, platform: musllinux_1_2, container: musl-x86_64 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, platform: musllinux_1_2, container: musl-aarch64 }
           - { target: x86_64-apple-darwin, os: macos-15-intel }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
@@ -60,29 +62,23 @@ jobs:
         run: |
           uv python install 3.10 3.15t
           uv python dir --bin >> "$GITHUB_PATH"
-      - if: runner.os != 'Linux'
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
       - name: Build the wheels
         env:
-          IMAGE: ${{ matrix.image }}
+          CONTAINER: ${{ matrix.container }}
           PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
-          # The container runs the maturin and the patchelf that the runner installed: static
-          # programs, which need neither its Python nor its C library. manylinux has no Rust, and
-          # the musl image an old one, in a layer that rustup cannot rename.
+          # The container downloads the crates alone. The rest is what the runner installed:
+          # maturin and patchelf, static programs, which need neither its Python nor its C library,
+          # and Rust, mounted at /rust, which runs on any glibc from 2.17.
           BUILD: |
             set -eu
             tools="$PWD/.venv/bin"
             [ -d "$tools" ] || tools="$PWD/.venv/Scripts"
-            if [ -n "$PLATFORM" ]; then
-              export PATH="$HOME/.cargo/bin:$PATH:$tools"
-              export RUSTUP_HOME=/tmp/rustup RUSTUP_TOOLCHAIN=stable
-              command -v rustup > /dev/null ||
-                curl -sSf --retry 5 https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-              rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
-            fi
+            [ -z "$PLATFORM" ] || export PATH="/rust/bin:$PATH:$tools"
             # One build per interpreter: given both at once, maturin builds a version-specific
             # wheel for Python 3.10 instead of the abi3 one.
             for python in python3.10 python3.15t; do
@@ -91,9 +87,11 @@ jobs:
             done
         run: |
           uv sync --locked --only-group dev
-          if [ -n "$IMAGE" ]; then
-            docker run --rm -e CARGO_TERM_COLOR -e PLATFORM -e TARGET -v "$GITHUB_WORKSPACE:/w" \
-              -w /w/crates/jlens-python "$IMAGE" sh -c "$BUILD"
+          if [ -n "$CONTAINER" ]; then
+            docker build --tag build --target "$CONTAINER" "$GITHUB_WORKSPACE/.github/containers"
+            docker run --rm -e CARGO_TERM_COLOR -e PLATFORM -e TARGET \
+              -v "$(rustc +stable --print sysroot):/rust:ro" -v "$GITHUB_WORKSPACE:/w" \
+              -w /w/crates/jlens-python build sh -c "$BUILD"
           else
             sh -c "$BUILD"
           fi
@@ -112,10 +110,13 @@ jobs:
             done
         run: |
           if [ "${{ matrix.platform }}" = musllinux_1_2 ]; then
-            # The same uv, in Alpine, and the whole checkout, as the tests read
-            # crates/jlens-core/tests/steps.json.
-            docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w/crates/jlens-python \
-              "ghcr.io/astral-sh/uv:$(uv --version | cut -d ' ' -f 2)-alpine" sh -c "$TEST"
+            # In Alpine, with the uv that uv.lock has for musl, and the whole checkout, as the
+            # tests read crates/jlens-core/tests/steps.json.
+            UV_PROJECT_ENVIRONMENT=uv-musl \
+              uv sync --locked --only-group uv --python-platform ${{ matrix.target }}
+            docker build --tag test --target alpine "$GITHUB_WORKSPACE/.github/containers"
+            docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w/crates/jlens-python test sh -c \
+              "PATH=\$PWD/uv-musl/bin:\$PATH && $TEST"
           else
             sh -c "$TEST"
           fi

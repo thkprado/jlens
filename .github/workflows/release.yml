@@ -279,7 +279,16 @@ jobs:
           pattern: "{x86_64,aarch64}-*-linux-musl"
           path: dist
           merge-multiple: true
+      # BuildKit at its digest. Without it, buildx takes the one that a tag names on the day.
+      - name: The builder's image
+        id: buildkit
+        run: |
+          image=$(sed -n 's/^FROM \(.*\) AS buildkit$/\1/p' .github/containers/Dockerfile)
+          test -n "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.buildkit.outputs.image }}
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io

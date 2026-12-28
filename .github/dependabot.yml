@@ -71,6 +71,24 @@ updates:
       python:
         patterns: ["*"]
 
+  # The images that a release is built with. The wait holds for Docker Hub's alone: Dependabot
+  # finds no date on quay.io and ghcr.io, and proposes their newest at once. Merge such an update
+  # when the image is three days old: manylinux's tag is its date, and rust-musl-cross's page on
+  # GitHub tells its own. CI builds with them after the merge, on main, not in the pull request.
+  - package-ecosystem: docker
+    directory: /.github/containers
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      containers:
+        patterns: ["*"]
+    ignore:
+      # The oldest Alpine with a JDK 25, to test what is for musl.
+      - dependency-name: alpine
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
