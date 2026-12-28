@@ -74,8 +74,8 @@ final class Carriers {
     /** What a conversion of a JSON text takes, by its bytes, as {@link #room} guesses it. */
     private static final int CONVERSION = 8;
     /**
-     * What a carrier takes beside those, by the same guess: 0.1 to 0.2 MB while an evaluation
-     * waits there, and 2 to 4 MB where Linux backs all memory with large pages.
+     * What a carrier takes beside those, by the same guess: 0.1 to 0.3 MB while an evaluation
+     * waits there, and 0.7 to 2.4 MB where Linux backs all memory with large pages.
      */
     private static final long CARRIER = 2 << 20;
     /** The least that it takes there, by which those that others may wait for begin. */
@@ -350,8 +350,8 @@ final class Carriers {
      * of the machine's memory, or the container's, or half of what the heap may when that is less,
      * as the application says how much its JVM is to take; and the documents up to half of their
      * limit ({@link Document#setMemoryLimit(long)}), which would refuse evaluations. The
-     * allocator's count is no measure here: it has up to 32 MiB for each thread, of which few are
-     * written.
+     * allocator's count is no measure here: it holds for some seconds what was freed, such as
+     * the conversions of carriers that ended.
      */
     private static int room(int active, long texts, long carrier) {
         long documents = Math.max(1, Native.documentsHeld());

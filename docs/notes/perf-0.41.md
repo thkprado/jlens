@@ -761,3 +761,214 @@ six rounds:
 | distinct items | 178.2 → 176.4 | −1.0% | 163.4 → 162.2 | −0.8% | 16.8 → 16.3 | −3.4% |
 | max and min | 67.6 → 67.5 | −0.2% | 126.7 → 126.0 | −0.5% | 23.2 → 23.0 | −0.6% |
 | tuples | 157.2 → 156.0 | −0.8% | 215.1 → 212.3 | −1.3% | 97.8 → 96.0 | −1.9% |
+
+## #5: mimalloc 3.7.3
+
+Before is `d4a930aa`, the commit under the item's, with mimalloc 2.3.2 in the Java and Python packages and
+3.3.2 in the command; after, all three have 3.7.3.
+
+### The count of native memory
+
+mimalloc 2 counted what it makes writable, an arena or a segment at a time; 3.7 counts what it hands out, by
+regions of 64 KiB. In MiB, unless it says otherwise:
+
+| | Before | After |
+|---|---:|---:|
+| The package loaded in Python: Windows, Linux, macOS | 32, 64, 64 | 1.5, 2.9, 2.9 |
+| The library loaded in a JVM: Windows, Linux, macOS | 32, 64, 64 | 1.0, 2.4, 2.4 |
+| 200 threads that evaluated once and wait, in Python: Windows, Linux, macOS | 122, 6,658, 6,659 | 80, 82, 94 |
+| What the count grew by, beyond what the documents count: 1 MB of text | | 6.9% |
+| 22.6 MB, held by one thread and by four | 17%, 12% | 5.1%, 5.3% |
+| 183.5 MB | | 5.8% |
+| One reading, in Python and in Java | 0.8 µs, 0.3 to 1.9 | 62 µs, 136 to 158 |
+
+A reading is the text that mimalloc writes of all its statistics, which the package parses; Java takes two.
+The before of the third row is the count's alone, as each thread took a segment of 32 MiB: the kernel backed
+what was written, some 50 MiB in all.
+
+### When freed memory goes back
+
+385 MiB held by documents, dropped, and then nine seconds of one kind of work, on Windows and on the M1:
+
+| The work | Kept of it after 9 s | Half was back after |
+|---|---:|---:|
+| Documents made, or evaluated against | 0 to 1% | 3.7 to 4.0 s (mimalloc 2: 0.2 to 0.9 s) |
+| Evaluations of small JSON texts, a thread for each | 87 to 88% (2: 92 to 96%) | |
+| None | 100% | |
+
+It goes back four times `purge_delay` after it was freed (1,000 ms, `MIMALLOC_PURGE_DELAY`), when a thread that
+allocates looks, once in 10,000 of its slower allocations; a block of 32 MiB or more goes back at once. With
+`MIMALLOC_PURGE_DELAY=25`, half was back in 0.2 s and no evaluation took longer that could be measured; at 0,
+which gives each region back as it empties, evaluations that build results of 1,000 items or more took 22 to 62%
+longer.
+
+### Large pages on Linux
+
+3.7 maps each arena with `MADV_HUGEPAGE` while its option `allow_thp` is not 0, where 2 asked for them past a
+thread's first segments. In WSL 2, whose `transparent_hugepage/enabled` is `madvise`, as Ubuntu's: what the
+process grew by, in anonymous memory, as each thread of a pool made documents and closed them, for three seconds;
+and what it grew by for each of 200 evaluations that wait, each on a carrier of its own (Java, two runs):
+
+| | 2.3.2 | 3.7.3, which asks | 3.7.3, asking for none |
+|---|---:|---:|---:|
+| 20 threads, documents of 20 KB of text | 52 to 57 MB | 86 | 36 |
+| 20 threads, of 200 KB | 97 to 99 MB | 142 | 94 to 99 |
+| 200 threads, of 2 KB | 66 to 71 MB | 225 | 75 to 79 |
+| 200 threads, of 20 KB | 169 to 173 MB | 605 | 133 to 136 |
+| An evaluation that waits, over a text of 20 bytes | 0.22 MB | 0.71 | 0.24 |
+| of 19 KB | 0.42 MB | 2.52 | 0.41 |
+| of 97 KB | 0.88 MB | 2.19 | 0.88 |
+
+The documents a second are the same in the three. Where the system backs all memory with large pages (`always`,
+imitated by a library that asks for them at every `mmap`), 200 threads of 20 KB held 628 MB with 2.3.2 and 609 with
+3.7.3, and an evaluation that waits 2.17, 3.55 and 4.19 MB, and 0.71, 2.52 and 2.19. Under Windows, which has none of
+this, the pool of 200 threads held 596 and 586 MB, and an evaluation 0.20 to 0.97 and 0.22 to 0.93.
+
+What they are worth is time, where memory is new to the process. One use of a text in a new Python process, in
+milliseconds, medians of five (5.9 MB, 30,000 objects) and of three (91 MB), the three built with aligned code:
+
+| | 2.3.2 | 3.7.3, which asks | 3.7.3, asking for none |
+|---|---:|---:|---:|
+| 5.9 MB: `$`, back as text | 84.9 | 61.9 | 99.0 |
+| `$count(items)` | 7.6 | 7.5 | 8.5 |
+| `$sum(items.price)` | 11.3 | 10.2 | 11.6 |
+| `items[…].{…}`, objects built | 28.1 | 28.0 | 36.8 |
+| a document made | 20.4 | 21.1 | 30.4 |
+| 91 MB: `$` | 1,413 | 1,206 | 1,642 |
+| `$count(items)` | 117 | 113 | 129 |
+| `$sum(items.price)` | 173 | 154 | 182 |
+| objects built | 654 | 447 | 556 |
+| a document made | 363 | 323 | 499 |
+
+A text of up to 0.6 MB takes the same in the three, and so does one of any size in memory that the process used
+before. `$sum(items.price)` over the document of 5.9 MB takes 0.37 to 0.40 ms with 2.3.2 and with 3.7.3 that asks, and
+0.42 to 0.49 with 3.7.3 that does not; the other expressions tried over it take the same.
+
+`MIMALLOC_ALLOW_THP=0` and the crate's feature `no_thp` were set aside as they call `prctl` for the whole process,
+and the define `MI_NO_THP` as a build may lose it: a build's C objects that are already compiled keep an old define,
+as those of the first Linux builds of this item did, whose figures were taken again.
+
+### The evaluation's path
+
+`cargo xtask java-compare ab`, five rounds: 28 cases, each over a document, JSON text, Java objects read once and
+Java objects read by each evaluation (112 rows), and threads that evaluate at once; and `python.py ab`, five
+rounds of 18 cases. Changes of the time, geometric means and extremes (under Linux, three rounds of `cases` alone, 72 rows):
+
+| | M1 | Ryzen, Windows | Ryzen, Linux |
+|---|---:|---:|---:|
+| Java, a document | −4.8% (−17.1 to +0.8) | 0.0% (−7.1 to +10.1) | +1.7% (−3.5 to +8.5) |
+| Java, JSON text | −4.1% (−10.0 to +1.4) | −6.2% (−14.2 to +5.2) | +4.2% (−3.4 to +11.7) |
+| Java, objects read once | −5.1% (−11.0 to +1.3) | −0.5% (−5.3 to +6.0) | −0.6% (−4.1 to +6.9) |
+| Java, objects, each time | −0.4% (−4.2 to +2.2) | +1.1% (−1.7 to +5.1) | −1.3% (−7.5 to +7.6) |
+| Python, `evaluate` | −4.7% (−11.4 to +1.9) | −0.2% (−2.9 to +3.7) | −1.8% (−8.0 to +2.6) |
+| Python, a document | −3.7% (−12.7 to +2.4) | −1.3% (−4.3 to +3.3) | +1.6% (−2.0 to +14.0) |
+
+The Ryzen's columns tell where the linker put the code, not what the allocator does:
+[below](#where-the-code-lies-on-zen-2).
+
+On the M1 the two rows marked slower were the evaluations a second of one thread and of two over 9.5 KB of JSON
+text, −7.8% and −5.1%, where four threads, eight and 1,000 virtual ones made 1.3 to 2.0% more. It is a draw that
+a thread keeps for its life, as in the rows of one thread before (it depends on where its memory lies): threads
+that evaluate the same text one after another stay each at its own rate, from 45,300 to 48,200 a second with 2.3.2, and
+near 48,300 or near 44,400 with 3.7.3 (24 new JVMs of two threads: 2.0% fewer in the mean). Over 160 threads the mean
+is 1.5% lower with 3.7.3, and over 60 threads that had evaluated a text of 1 MB before, as those of a server have, 0.6%
+higher; four at once, 0.8% higher.
+
+On the Ryzen under Windows, threads over JSON text made 9.1% more evaluations a second with one, 8.8, 8.7 and 7.6% with
+two, four and eight, and 2.0% with sixteen and with 1,000 virtual ones; over Java objects, the same.
+
+Under Linux, 1.7 to 3.2% fewer over JSON text, and over Java objects the same (−0.7 to +2.1%).
+
+### Where the code lies, on Zen 2
+
+A library with each allocator, as it comes and with every function and block aligned
+(`-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5`), over the 18 cases of
+`benches/cases.json` from Java, two JVMs of each. The geometric means, against 2.3.2 as it comes:
+
+| | 2.3.2, aligned | 3.7.3 | 3.7.3, aligned |
+|---|---:|---:|---:|
+| Linux, JSON text | −3.1% | +4.2% | −2.8% |
+| Linux, a document | −1.1% | +1.6% | −1.2% |
+| Windows, JSON text | −4.8% | −6.2% | −7.2% |
+| Windows, a document | −3.1% | −0.3% | −2.4% |
+
+Aligned, the two are within 1% of one another, but for JSON text under Windows, where 3.7.3 takes 2.5% less. As
+they come, one of them is slow in each system, and not the same one. The rows that move the most, under Linux over
+JSON text, in microseconds:
+
+| | 2.3.2 | 2.3.2, aligned | 3.7.3 | 3.7.3, aligned |
+|---|---:|---:|---:|---:|
+| `customer.name` | 40.7 | 40.9 | 40.9 | 40.5 |
+| `$sum(items.quantity)` | 63.6 | 61.1 | 72.1 | 60.3 |
+| number formatting | 82.9 | 78.9 | 91.7 | 78.5 |
+| max and min | 88.3 | 83.3 | 97.5 | 84.1 |
+| regex over a long text | 200.2 | 219.9 | 230.7 | 207.0 |
+
+`perf stat` says why. An evaluation of `number formatting` runs as many instructions with either as they come, 0.95 to
+1.04 million, and misses the data caches, the TLB and the branch predictor as little; but 55% of its operations come
+from the processor's cache of decoded ones with 2.3.2, and 25% with 3.7.3 (event `0xaa`), where the others are decoded
+again. `MIMALLOC_ALLOW_THP=1` changes none of it. The wheel shows it too: `$count($distinct(items))` over a document
+takes 13.2 µs with 2.3.2 and 15.0 with 3.7.3, and 13.2 and 13.3 with the code aligned. #27 of the plan is about the
+packages' builds.
+
+`$count(items)` and `items[0].name` over a document of 1,000 items, half a microsecond each, take 5 to 10% more with 3.7.3
+aligned too, some 40 ns, from Java and not from Python, where the first takes 565 to 579 ns, and 575 to 589 with 2.3.2.
+An evaluation runs the same 4,600 instructions with both; 30 to 40 more of its branches are not in the predictor's first
+table (`bp_l2_btb_correct`, 154 to 164 and 184 to 204), at some five cycles each, which is what it takes more, among all
+that a JVM runs. On the M1 the same rows take 6 to 17% less.
+
+### The allocator alone
+
+`cargo xtask ab . . --b-allocator mimalloc`, five rounds: the time that a program with mimalloc 3.7.3 takes, against
+the same one with its system's allocator, on the M1 and on the Ryzen.
+
+| `evaluate` | macOS, M1 | Windows | glibc | musl |
+|---|---:|---:|---:|---:|
+| path | −29.5% | −42.3% | −0.7% | −47.7% |
+| names over items | −27.3% | −35.5% | −20.8% | −64.9% |
+| filter + aggregate | −13.8% | −26.3% | −7.3% | −43.5% |
+| group-by | −11.6% | −17.2% | −4.7% | −57.4% |
+| sort + map | −17.0% | −33.0% | −10.5% | −46.5% |
+| strings | −20.6% | −38.5% | −15.8% | −45.5% |
+| regex | −19.6% | −30.5% | −3.9% | −38.6% |
+| number formatting | −19.3% | −25.0% | −9.3% | −31.5% |
+| object constructor | −22.4% | −45.3% | −30.4% | −70.1% |
+| transform | −25.3% | −50.6% | −32.1% | −71.1% |
+| recursion | −0.9% | −1.8% | −0.6% | +0.7% |
+| shipping rule | −12.4% | −22.9% | −9.1% | −37.5% |
+| index into 10,000 items | −33.8% | −44.9% | −7.5% | −57.2% |
+| index in a variable | −32.4% | −40.4% | −5.7% | −51.4% |
+| regex over a long text | +2.1% | −7.8% | −3.3% | −12.2% |
+| distinct items | −23.5% | −36.1% | −27.3% | −65.5% |
+| max and min | −10.9% | −12.4% | −12.2% | −18.7% |
+| tuples | −12.0% | −16.9% | −10.8% | −62.3% |
+| 2,000 rules in a row | −24.5% | −32.9% | −2.9% | −80.8% |
+| 2,000 rules in turn | −20.6% | −31.0% | −10.2% | −80.3% |
+| Geometric mean | −19.3% | −30.7% | −11.8% | −53.6% |
+
+The performance page had this from 0.17, on fewer cases: 17 to 52% less on Windows, 28 to 67 on musl and 3 to 20 on ten
+cases of twelve on glibc; and from 0.40 on the M1, 3 to 26% on four cases.
+
+### Size
+
+| Bytes: Windows, x86-64 | Before | After |
+|---|---:|---:|
+| The JAR with its one library | 2,107,962 | 2,206,836 |
+| The wheel | 1,508,720 | 1,598,001 |
+| The command | 6,960,640 | 7,161,344 |
+| Linux, x86-64: the wheel | 1,618,556 | 1,711,048 |
+
+### What ran where
+
+| | Java suite | Python suite | C API's tests |
+|---|---|---|---|
+| Windows, x86-64 | 12 full runs of 12 | passes | pass |
+| Linux x86-64, glibc and musl | 6 of 6 and 6 of 6 | passes on glibc | pass |
+| Linux ARM64, glibc and musl, in containers of the M1 | 6 of 6 and 3 of 3, but for one test | passes on both | pass on both |
+| macOS, ARM64 | 3 of 3 | passes | pass |
+| macOS, x86-64, by Rosetta | | | pass |
+
+With ten more runs of the Python tests that load the module on a thread that ends, on each system but ARM64's Linux, and
+2,000 children of `fork` that allocate and end. The test left out on ARM64 converts five million objects on two
+threads, and holds 3.1 GB with either mimalloc, more than the containers' machine has. The `manylinux_2_28` image
+builds the library, which needs glibc 2.28 at most, as before.

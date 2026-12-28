@@ -238,7 +238,7 @@ class ThreadsTest {
     }
 
     /**
-     * The library loaded on a thread that ends, then used on new threads. mimalloc 3 crashed
+     * The library loaded on a thread that ends, then used on new threads. mimalloc 3.3.2 crashed
      * there on glibc, at the third thread (roadmap 0.25 #11). In a new JVM, since this one has
      * the library loaded already.
      */
@@ -260,6 +260,16 @@ class ThreadsTest {
     }
 
     /**
+     * Linux's large pages, for which the library asks when the application says so, by
+     * mimalloc's own variable (roadmap 0.41 #5).
+     */
+    @Test
+    void largePagesAreTheApplicationsChoice() throws Exception {
+        stderr(Map.of("MIMALLOC_ALLOW_THP", "1"), List.of(NativeMemoryProbe.class.getName(), "large"),
+                "--enable-native-access=ALL-UNNAMED");
+    }
+
+    /**
      * The documents' texts and conversions count against one limit for the process, in a JVM
      * of its own (roadmap 0.40 #2).
      */
@@ -269,16 +279,23 @@ class ThreadsTest {
     }
 
     private static String stderr(Class<?> probe, String... flags) throws IOException, InterruptedException {
+        return stderr(Map.of(), List.of(probe.getName()), flags);
+    }
+
+    /** Runs a class and its arguments in a new JVM; what it wrote to its standard error. */
+    private static String stderr(Map<String, String> environment, List<String> probe, String... flags)
+            throws IOException, InterruptedException {
         List<String> command = new ArrayList<>();
         command.add(ProcessHandle.current().info().command().orElseThrow());
         command.addAll(List.of(flags));
         command.add("-cp");
         command.add(System.getProperty("jlens.test.classes") + File.pathSeparator
                 + System.getProperty("jlens.test.testClasses"));
-        command.add(probe.getName());
+        command.addAll(probe);
         ProcessBuilder builder = new ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD);
         // mimalloc's options from the environment would change what the probes measure.
         builder.environment().keySet().removeIf(name -> name.startsWith("MIMALLOC_"));
+        builder.environment().putAll(environment);
         Process process = builder.start();
         String stderr = new String(process.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
         assertEquals(0, process.waitFor(), stderr);

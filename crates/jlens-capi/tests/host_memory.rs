@@ -16,10 +16,10 @@ const MIB: u64 = 1024 * 1024;
 const NUMBERS: usize = 4_000_000;
 
 /// The most that [`NUMBERS`] may raise the peak, in MiB, as an argument or a result: 34 as
-/// written, in a vector that doubles, so 96 while its bytes move to their last place, and the
-/// 64 of an arena, which the allocator's count takes whole where the system overcommits. They
-/// raised it by 385, and by 92 now, on Windows.
-const WRITTEN: u64 = 192;
+/// written, in a vector that doubles, so 96 while its bytes move to their last place. They
+/// raised it by 385, and by 18 at most now, as the allocator gives them what making the numbers
+/// freed.
+const WRITTEN: u64 = 128;
 
 /// The errors that `$catch` catches, each with a message of 200,000 bytes.
 const CAUGHT: usize = 500;

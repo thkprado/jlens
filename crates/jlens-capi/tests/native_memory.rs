@@ -1,12 +1,9 @@
-//! The allocator's count of native memory follows what the library holds (0.40 #21): a test
-//! binary of its own, so that no other test's memory is counted with it.
+//! The allocator's count of native memory follows what the library holds (0.40 #21, 0.41 #5): a
+//! test binary of its own, so that no other test's memory is counted with it.
 //!
-//! Where the system overcommits (Linux, macOS), mimalloc commits each arena whole when it
-//! reserves it, so with its arenas of 1 GiB the count read 1 GiB from the first allocation on;
-//! the workspace's `.cargo/config.toml` builds it with arenas of 64 MiB there. On Windows,
-//! where mimalloc 2 commits a segment of 32 MiB at a time (0.40 #39), its count is read by
-//! `mi_stats_get` (0.40 #23), since `mi_process_info` gives the operating system's commit of
-//! the whole process there.
+//! mimalloc 2 counted an arena whole when it reserved it where the system overcommits (Linux,
+//! macOS), 1 GiB from the first allocation on, and a segment of 32 MiB at a time on Windows.
+//! mimalloc 3.7 counts what it hands out, by regions of 64 KiB.
 
 use jlens_capi::buffers;
 use jlens_capi::exports::*;
@@ -22,7 +19,7 @@ fn memory(document: u64) -> u64 {
 }
 
 #[test]
-fn a_small_document_holds_far_less_than_an_arena() {
+fn a_small_document_holds_little() {
     let mut text = String::from("[");
     for i in 0..1_000 {
         text.push_str(&format!(r#"{{"id": {i}, "name": "item {i}"}},"#));
@@ -36,8 +33,9 @@ fn a_small_document_holds_far_less_than_an_arena() {
     let held = memory(document);
     let current = jlens_native_memory();
     assert!(current >= held, "{current} {held}");
-    // mimalloc's own arena was 1 GiB; jlens's is 64 MiB.
-    assert!(current < 256 * MIB, "{} MiB", current / MIB);
-    assert!(jlens_native_memory_peak() < 256 * MIB);
+    // Some 8 MiB: less than any step of mimalloc 2's.
+    let peak = jlens_native_memory_peak();
+    assert!(peak < 32 * MIB, "{} MiB", peak / MIB);
+    assert!(current <= peak);
     assert_eq!(jlens_document_free(document), 1);
 }

@@ -227,23 +227,22 @@ document read whole or [cut](#the-fields-an-expression-reads), as if the text di
 A document keeps its conversion and its JSON text, both in **native memory**: it counts against
 a container's memory limit and the process's resident size, not against the Java heap (`-Xmx`),
 and a heap dump does not show it. The text is kept so that each operating system thread that
-evaluates the document can convert it ([Threads](#threads)). Measured through the C API the
-package calls, on 16 MB of JSON text, an array of 80,000 items of eight fields each (Windows,
-x86-64):
+evaluates the document can convert it ([Threads](#threads)). Measured on 22.6 MB of JSON text, an
+array of 80,000 items of eight fields each (Windows, x86-64; the same on macOS):
 
 | | Native memory, in times the text |
 |---|---|
-| A whole document | 6.8: the conversion 5.8, the text 1 |
-| A document [cut](#the-fields-an-expression-reads) to `items.price` | 2: the conversion 1, the text 1 |
+| A whole document | 5.4: the conversion 4.4, the text 1 |
+| A document [cut](#the-fields-an-expression-reads) to `items.price` | 1.7: the conversion 0.7, the text 1 |
 | Each further thread that evaluates it | one conversion more |
-| An evaluation against it | its working memory, while it runs: 1.1 for `$count(items[price > 50])` on the whole document |
+| An evaluation against it | its working memory, while it runs: 0.3 for `$count(items[price > 50])` on the whole document, 1 for `items[price > 50].{"id": id, "name": $uppercase(name)}` |
 
 So a pool of threads multiplies it, in two ways:
 
 - **Threads that each make their own documents**, as consumers of a queue do, hold one document
-  each: 16 threads, each with a whole document of 16 MB, hold 1.8 GB; cut, 0.57 GB.
+  each: 16 threads, each with that document whole, hold 1.9 GB; cut, 0.62 GB.
 - **One document evaluated by many threads** is converted on each, and keeps its text once: 16
-  threads hold 1.5 GB of the whole document, and 0.3 GB of the cut one.
+  threads hold 1.6 GB of the whole document, and 0.27 GB of the cut one.
 
 A document that keeps only the fields its expressions read costs a fraction of the whole one, and
 its conversion is that much faster. While it is made, the native memory is what it keeps, plus a
@@ -340,10 +339,11 @@ read cut):
   Measure the application's own types: the multiple depends on how many small values the text
   holds.
 - **Each further thread** that evaluates a document adds one conversion.
-- **The allocator** held 10 to 18% beyond what `memorySize()` and the limit count: it rounds
-  each allocation up and keeps memory for reuse. Set the limit that much below the native memory
-  the container leaves, after the heap and the JVM's own, and one text lower for each thread that
-  makes documents.
+- **The allocator** held 5 to 8% beyond what `memorySize()` and the limit count, as it rounds
+  each allocation up, and 10 to 13% just after the conversions, as it gives back [four seconds
+  later](#measuring-it) what they freed; more for documents cut to a field, up to a half. Set the
+  limit that much below the native memory the container leaves, after the heap and the JVM's own,
+  and one text lower for each thread that makes documents.
 
 The count costs a conversion a few instructions per value, whether a limit is set or not, and
 the evaluations nothing.
@@ -363,47 +363,44 @@ heap and everything else. Two counters of jlens's own tell it apart:
   allocation up and keeps memory it was given back for the next ones.
 - **`NativeMemory.read()`**, what jlens holds in all, documents, evaluations and everything else:
   the memory mimalloc has committed from the operating system, now (`current`) and at most since
-  the library was loaded (`peak`). The allocator counts when it asks the operating system for
-  memory, not at each allocation, so reading it costs the evaluations nothing. Memory it keeps
-  for reuse still counts. On Linux and macOS it is mimalloc's count of the memory it made
-  writable, which the kernel backs page by page as it is written, so the resident size may be
-  less. On Windows it is mimalloc's count too, jlens's alone, not the commit of the process,
-  which the JVM's heap fills.
+  the library was loaded (`peak`). It is jlens's alone, on every system. It starts at some 1 MB on
+  Windows and 2.5 on Linux and macOS, as the library loads, and follows what jlens holds by
+  regions of 64 KiB. The allocator counts when it asks the operating system for memory, not at
+  each allocation, so the count costs the evaluations nothing; a reading takes some 0.15 ms.
 
-On Linux and macOS mimalloc makes memory writable a region (an arena) at a time, whole, so
-that the kernel can back it with huge pages. jlens builds it with arenas of 64 MiB, where
-mimalloc's own are 1 GiB: the count starts at 64 MiB with the first allocation and grows in
-steps of 64 MiB, then of 128 MiB past eight arenas, 256 MiB past sixteen, and so on, so it
-reads what jlens holds rounded up to an arena, and closing a document does not lower it, the
-arena staying for the next allocations. The environment can change both, as mimalloc reads it
-when the library loads: `MIMALLOC_ARENA_RESERVE=1GiB` brings back mimalloc's arenas, and
-`MIMALLOC_ARENA_EAGER_COMMIT=0` makes memory writable as it is used, in steps of 32 MiB,
-without the huge pages: converting a large document then took 20 to 40% longer, and
-evaluating against it 7 to 15%.
+What jlens freed still counts while the allocator keeps it for its next allocations. It gives it
+back to the operating system from four seconds after it was freed, as threads convert documents,
+evaluate against them or build results: of 350 MiB that dropped documents had held, half was back
+after 4 seconds of such work, and all of it before 9. A process that does none of these any more,
+or evaluates small JSON texts alone, keeps it for its next documents. The environment sets those
+seconds, as mimalloc reads it when the library loads: `MIMALLOC_PURGE_DELAY`, a quarter of them in
+milliseconds, 1,000 by default. At 25, half was back in 0.2 seconds, and no evaluation took longer
+by our measures; at 0, which gives back each region as it empties, evaluations that build results
+of 1,000 items or more took 22 to 62% longer.
 
-On Windows mimalloc commits memory a region of 32 MiB at a time: the count starts at 32 MiB
-when the library loads and grows in such steps, as each thread fills its regions (a later
-thread's first is committed as it fills). A region freed leaves the count at once,
-while the system gets it back when mimalloc next returns memory: after six threads that had
-converted a document ended, the count read 64 MiB with 190 MiB still committed for jlens, which
-the next conversions used again. To watch the process there, read its own commit beside the
-count.
+On Linux and macOS the kernel backs memory page by page as it is written, so the resident size may
+be less than the count. Each thread that evaluates takes regions of its own, and writes a part of
+them: with 200 evaluations that [wait](#evaluations-that-wait), each on a carrier of its own, the
+count grew by 0.6 to 2.4 MB for each, depending on its text, and the resident size by 0.2 to 0.9.
 
-Each thread that evaluates takes a region of 32 MiB for itself, however little it writes there, so
-on Linux and macOS the count says little of many threads that evaluate small inputs: with 200
-evaluations that [wait](#evaluations-that-wait), each on a carrier of its own, it read 33 MB for
-each on Linux, where the resident size grew by 0.14 MB for each. It grew by 2.1 MB where the
-system backs all memory with large pages (`always` in
-`/sys/kernel/mm/transparent_hugepage/enabled`), as some distributions have it.
+Linux may also back memory with large pages, of 2 MiB and not of 4 KiB. They are quicker to get
+and to reach, but a thread holds each of them whole however little it writes there.
+`/sys/kernel/mm/transparent_hugepage/enabled` says which memory gets them:
 
-On a document like the table's (80,000 items of the same eight fields, 22.6 MB of text, whole),
-`memorySize()` counted 5.1 times the text, and on Windows the count went from 32 to 128 MiB,
-1.17 times what `memorySize()` counted, then to 416 MiB with four threads holding their
-conversions, 1.12 times: the allocator's share, a tenth to a sixth more, is the margin a budget
-adds to the count. On Linux a document like it, counted 5.2 times its 20.8 MB, took the count
-from 64 to 128 MiB: one arena more. A budget
-calibrated once on documents like the application's, checked against `NativeMemory` under the
-application's own load:
+- **`madvise`**, as Ubuntu and Fedora have it: the memory of who asks for them. jlens asks for
+  none. `MIMALLOC_ALLOW_THP=1` in the environment has it ask, which suits an application that
+  converts large documents on few threads: the first conversion of a text of 6 MB, or of 91, took
+  a tenth to a third less time. But 200 threads that each made documents of 20 KB of text then
+  held 600 MB, and hold 135 without.
+- **`always`**, as Debian and Red Hat have it: all memory, jlens's too. Each of the evaluations
+  above that wait then took 0.7 to 2.5 MB. `MIMALLOC_ALLOW_THP=0` takes the large pages from the
+  whole process, the Java heap included.
+
+On the table's document, `memorySize()` counted 114.7 MB, 5.1 times the text, and the count of
+`NativeMemory` grew by 122: the allocator's share, 5 to 8% more, or up to 16% for cut documents,
+is the margin a budget adds to what `memorySize()` counts, with room for what was freed in the
+last four seconds. A budget calibrated once on documents like the application's, checked against
+`NativeMemory` under the application's own load:
 
 ```java
 {{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:document_memory}}
@@ -532,8 +529,8 @@ as long as it does:
   for one of these, which has the lock they need, say: when none ends, a few more begin now and
   then, each counted as 0.25 MiB beside its conversions.
 
-An evaluation that waits so still takes a platform thread, and some 0.2 MB beside what it
-converts, or 2 to 4 MB where [Linux backs all memory with large pages](#measuring-it). Where
+An evaluation that waits so still takes a platform thread, and some 0.3 MB beside what it
+converts, or 0.7 to 2.4 MB where [Linux backs all memory with large pages](#measuring-it). Where
 thousands wait at a time, fetch what the expression [reads](#the-fields-an-expression-reads)
 first, and evaluate it against what was fetched.
 

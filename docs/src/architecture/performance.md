@@ -181,15 +181,14 @@ items pays for converting them, and the allocator sets much of that cost.
 
 Evaluation allocates for most of its work, so the allocator sets much of its speed, and an
 application that calls `evaluate` on whole documents can set a faster global one. The `jlens`
-command uses [mimalloc](https://github.com/microsoft/mimalloc) as its global allocator on every
-release target, and so do the Python and Java packages. `cargo xtask ab . . --b-allocator mimalloc`
-measures the allocator alone, and `--target x86_64-unknown-linux-musl` builds both programs for
-musl, as the Linux release binaries are. Measured for 0.17 on the Ryzen: musl's own allocator is
-the slowest of the three, up to 5.6 times a glibc build, and `mimalloc` makes it 28 to 67% faster;
-on Windows, `mimalloc` saves 17 to 52% (the transform 1.18 ms against 604 µs); glibc's allocator is
-the fastest, and `mimalloc` still saves 3 to 20% on ten cases of twelve. On the M1 under macOS, it
-saves 3 to 26% on four cases (0.40). On musl, `path` takes 339 ns with it, since 0.26 works around
-[stacker#155](https://github.com/rust-lang/stacker/issues/155).
+command and the Python and Java packages use [mimalloc](https://github.com/microsoft/mimalloc) on
+every target, its version 3.7 since 0.41. `cargo xtask ab . . --b-allocator mimalloc` measures it
+alone, and `--target x86_64-unknown-linux-musl` builds for musl, as the Linux release binaries are.
+Against the system's allocator it saves 12 to 81% on musl, 8 to 51% on Windows, 3 to 32% on glibc
+(the Ryzen) and 11 to 34% under macOS (the M1), on all cases of 20 but one or two, such as the
+recursion, which hardly allocates (0.41). On Linux the packages ask for no large pages, as a pool
+of threads then holds up to four times the memory; [some applications had
+better](../guides/java.md#measuring-it).
 
 ### WebAssembly against the other engines (Node.js)
 

@@ -1056,7 +1056,8 @@ smaller.
 - macOS takes mimalloc 2 too, unmeasured here: whether 3.3.2 has the fault there was not
   tested, and mimalloc 2 is the version known to pass.
 - Windows takes mimalloc 2 too since 0.40 #39, where 3.3.2 has a fault of its own
-  ([amendment](#amendment-mimalloc-2-on-windows-too-040-39)).
+  ([amendment](#amendment-mimalloc-2-on-windows-too-040-39)), and every target mimalloc 3.7.3 since
+  0.41 #5 ([amendment](#amendment-mimalloc-37-on-every-target-041-5)).
 
 ### The JAR (0.25 #12)
 
@@ -1431,6 +1432,8 @@ Decided by the maintainer (2026-12-11):
   replaces mimalloc's count with the process's `PagefileUsage` there.
 - Each conversion a thread keeps holds a reference to its document's count of threads, 8 bytes
   more, and adds and subtracts once when it is made and dropped.
+- The exception lasted until mimalloc's crate read the count by a safe function
+  ([0.41 #5](#amendment-mimalloc-37-on-every-target-041-5)).
 
 ## Amendment: mimalloc's arenas of 64 MiB (0.40 #21)
 
@@ -1476,6 +1479,8 @@ and evaluating against the document 7 to 15%.
   items, 20.8 MB of text counted 5.2 times, took it from 64 to 128 MiB on Linux. It does not
   fall when a document is closed: the arena stays for the next allocations.
 - The guides say how the count grows, and what the two variables change.
+- mimalloc 3.7 counts what it hands out and not whole arenas: the flag is gone
+  ([0.41 #5](#amendment-mimalloc-37-on-every-target-041-5)).
 
 ## Amendment: mimalloc's own count on Windows (0.40 #23)
 
@@ -1510,6 +1515,7 @@ block that declares that one function, under `cfg(windows)`.
 - The guide's document, measured again with this count (`docs/notes/perf-0.40.md`): the commit
   grew by 5.9 times the text where #1 read 6.3 from the process's commit, so the allocator's
   share a budget adds is about a tenth, not a fifth.
+- `mi_stats_get` and its declaration lasted until [0.41 #5](#amendment-mimalloc-37-on-every-target-041-5).
 
 ## Amendment: a limit on the documents' memory (0.40 #2)
 
@@ -1718,7 +1724,7 @@ count equal to the commit, but JSON text and conversions take 11 to 43% longer.
   where mimalloc 3's took 1.5.
 - Every target can move back to mimalloc 3 once crates.io has a `libmimalloc-sys` whose
   mimalloc passes the three regression tests: the two that load the library on a thread that
-  ends, and the 300 fresh threads.
+  ends, and the 300 fresh threads. 3.7.3 does ([0.41 #5](#amendment-mimalloc-37-on-every-target-041-5)).
 
 ## Amendment: a host function's call in an area of its own (0.40 #47)
 
@@ -2421,3 +2427,92 @@ Here:
   told of it, in the form of `toString`. The core asks for no level after the one that stops the
   evaluation, so `Reader` keeps what the last one that could not be read threw, or that it threw
   nothing.
+
+## Amendment: mimalloc 3.7 on every target (0.41 #5)
+
+### Context
+
+[#39](#amendment-mimalloc-2-on-windows-too-040-39) left every target on mimalloc 2 until crates.io had
+a mimalloc 3 that passes the tests that load the library on a thread that ends and that start 300 fresh
+threads. mimalloc's author publishes the crates since 2026-12-23: `mimalloc` and `libmimalloc-sys` 3.7.3,
+under the names that jlens already used. They succeed those of another maintainer, whose last versions
+have mimalloc 2.3.2 and the 3.3.2 that the `jlens` command took: a fault found in either would stay.
+
+What `NativeMemory` promised was one thing on each system. Where the system overcommits, mimalloc 2
+counted an arena whole, so the count went by steps of 64 MiB, of an arena made smaller by a flag of its
+build ([#21](#amendment-mimallocs-arenas-of-64-mib-040-21)); on Windows it went by 32, and read below
+what the process had committed. Two calls read it, each an `unsafe` block, one of them through a copy of
+mimalloc's own structure ([#23](#amendment-mimallocs-own-count-on-windows-040-23)).
+
+On Linux, mimalloc 3.7 asks the kernel for large pages (`MADV_HUGEPAGE`) for all its arenas, where 2 asked
+past a thread's first segments. Where the system gives them to those who ask (`madvise`, as Ubuntu's and
+Fedora's kernels are built), a thread that writes a part of 2 MiB then holds them whole. 3.7 hands a thread
+more memory than the thread writes, so a pool of threads held several times what it held with 2. What it
+grew by, on Linux with `madvise`, as each thread made documents and closed them:
+
+| | mimalloc 2.3.2 | 3.7.3 as it comes | 3.7.3 with no large pages |
+|---|---:|---:|---:|
+| 20 threads, documents of 20 KB of text | 52 to 57 MB | 86 MB | 36 MB |
+| 20 threads, of 200 KB | 97 to 99 MB | 142 MB | 94 to 99 MB |
+| 200 threads, of 2 KB | 66 to 71 MB | 225 MB | 75 to 79 MB |
+| 200 threads, of 20 KB | 169 to 173 MB | 605 MB | 133 to 136 MB |
+
+### Decision
+
+1. **mimalloc 3.7.3 on every target**, in the C API, the Python package and the `jlens` command: one
+   version, of the workspace. The two libraries still ask for `local_dynamic_tls`
+   ([ADR 0014](0014-python-package.md#amendment-mimalloc-as-the-allocator-019)).
+2. **Its own arenas, of 1 GiB.** 3.7 counts the memory that it hands out, by regions of 64 KiB, and no
+   longer the arena that they are in, so the flag has nothing left to do and is gone from the build and
+   from the Python package's settings. Arenas of 64 MiB gave the same count, the same page faults and the
+   same times, and kept more after a large document.
+3. **The count is read in the text of mimalloc's statistics**, which the crate gives by a safe function,
+   on every system. It takes some 60 µs, where `mi_stats_get` takes one: an application asks for the
+   count now and then, and an evaluation never does. `mi_stats_get` would still need the exception, and a
+   copy of a structure that changed in each mimalloc taken so far, whose count reads 0 when the copy is
+   not the library's. `mi_process_info` gives the memory of the whole process on macOS too now, as it did
+   on Windows.
+4. **The two libraries ask Linux for no large pages**, unless the environment has
+   `MIMALLOC_ALLOW_THP=1`. An upgrade must not take an application past its container's limit. What
+   the large pages gave is time, where memory is new to the process. The first use of a text of 6 MB,
+   or of 91, took 14% longer than with mimalloc 2 in the median of ten cases, and 49% at most, a
+   document made; with them it would take 10% less. Memory used before costs nothing more, but for the
+   quickest passes over some MB (a sum over 30,000 items, 0.38 ms and 0.42 to 0.49), and a text of up
+   to 0.6 MB takes the same time either way. An application of large documents and few threads can ask
+   for them. #21 kept them, when their price was the count's steps and no memory. The option is set as
+   the library's first act, by the crate's safe function, as mimalloc reads it where it maps an arena.
+   Not by a define of its build (`MI_NO_THP`), which a build that loses it would not have and the
+   environment could not undo; nor by the crate's feature `no_thp` or `MIMALLOC_ALLOW_THP=0`, which
+   take the large pages from the whole process, the JVM's heap included (`PR_SET_THP_DISABLE`). Where
+   the system backs all memory with them (`always`, as Debian's and Red Hat's kernels are built),
+   nothing changes. The command, a process for one text, asks for them as mimalloc does.
+
+So the exception that #1 and #23 made ends, in both crates: `unsafe` is left in the exports' attribute
+alone, and the Python package is under the workspace's `forbid` again.
+
+### Consequences
+
+- **The tests that sent the packages back pass**, as run before CI: the whole Java suite twelve
+  times of twelve on Windows, twelve on Linux x86-64 with the final tree (glibc and musl), nine on ARM64
+  (six and three) and three on the M1, and the Python suite on each, with ten repetitions of what loads the
+  module on a thread that ends. 2,000 children of `fork` allocate and end.
+- **The count is what the package holds**, on every system. It starts at 1 to 2.5 MB, where it started at
+  32 or 64 MiB. 200 threads that evaluated once and wait take it to some 85 MiB, where they took it to
+  6.5 GiB on Linux and macOS. It grows by 5 to 8% more than what the documents of `memorySize()` count, or
+  up to 16% for documents cut to a field.
+- **What is freed goes back four seconds later**, as threads allocate, where mimalloc 2 gave it back in
+  under one: an application that converts a document each second or two finds the memory it used, and the
+  count reads it meanwhile.
+- **Time.** The allocator takes what mimalloc 2 took, or less. On the M1 evaluations over JSON text
+  and over a document take 4 to 5% less, in the geometric mean of the benchmark's cases, and over Java
+  objects up to 5% less. On the Ryzen, with the code of both libraries aligned, they are within 1% of
+  one another, and JSON text under Windows takes 2.5% less; the smallest over a document, of half a
+  microsecond, take some 40 ns more from Java, and no more from Python. As the two are built, they
+  take from 6% less (JSON text, Windows) to 4% more (the same, Linux): the same code at other
+  addresses, which the processor's cache of decoded instructions tells apart (roadmap 0.41 #27).
+- **The first evaluation of a JVM** takes what it took: 146 ms and 147 under Windows, 97 and 97 on the M1.
+- **Size**: the JAR's library, the wheel and the command grow by 3 to 6%, some 100 KB compressed.
+- **An evaluation that waits** on a carrier of its own holds 0.2 to 0.9 MB, as before, and 0.7 to 2.5 MB
+  where Linux backs all memory with large pages, where it held 2.2 to 4.2.
+- A new mimalloc is a new version of its crate now, which Dependabot proposes. The tests above and the
+  count's own tell whether it may be taken. `docs/notes/perf-0.41.md` has the measures.

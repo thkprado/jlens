@@ -25,8 +25,8 @@ const THREADS: usize = 8;
 const BINDINGS: usize = 16;
 
 /// The most that the peak may grow from the first idle thread to the last. Each thread keeping
-/// its own made it grow by 260 MiB; now it grows by 38 on Windows, the room that the allocator
-/// keeps for each thread, and by none elsewhere, where the allocator counts whole arenas of 64.
+/// its own made it grow by 260 MiB; now it grows by some 40 over the first three threads, what
+/// the allocator keeps of what was freed, and by none after them.
 const BOUND: u64 = 128 * MIB;
 
 /// The reply of an export, freed: its bytes after the status, which is `status`.
@@ -71,7 +71,7 @@ fn the_idle_threads_of_a_pool_hold_nothing_that_others_freed() {
     let expression = made(b"$exists($t)".to_vec(), |source| jlens_compile(source));
     let peaks: Vec<u64> = std::thread::scope(|scope| {
         // The pool first, and channels that allocate no more: a block made between the bindings
-        // and kept would keep the allocator from giving back the 32 MiB around it.
+        // and kept would keep the allocator from giving back the region around it.
         let pool: Vec<_> = (0..THREADS)
             .map(|_| {
                 let (work, works) = mpsc::sync_channel::<u64>(1);

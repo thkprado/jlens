@@ -709,10 +709,9 @@ def test_native_memory():
 
 
 def test_native_memory_follows_what_is_held():
-    # In a process of its own, so that no other test's memory is counted. Where the system
-    # overcommits (Linux, macOS), mimalloc commits each arena whole, 1 GiB by default; the
-    # package is built with arenas of 64 MiB there (0.40 #21). On Windows the count is
-    # mimalloc's own, not the process's commit, the interpreter's included (0.40 #23).
+    # In a process of its own, so that no other test's memory is counted. mimalloc 2 counted an
+    # arena whole when it reserved it where the system overcommits (Linux, macOS), 64 MiB or
+    # more, and 32 MiB at a time on Windows; mimalloc 3.7 counts what it hands out (0.41 #5).
     code = (
         "import jlens\n"
         "d = jlens.Document({'items': [{'id': i} for i in range(1000)]})\n"
@@ -723,7 +722,40 @@ def test_native_memory_follows_what_is_held():
     env = {k: v for k, v in os.environ.items() if not k.startswith("MIMALLOC_")}
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     current, peak = map(int, out.stdout.split())
-    assert peak < 256 * 1024 * 1024, (current, peak)
+    assert peak < 32 * 1024 * 1024, (current, peak)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux's large pages")
+def test_large_pages_are_the_applications_choice():
+    # mimalloc 3.7 asks for them for all its memory, which made pools of threads hold several
+    # times what they need; the package asks when the environment says so (0.41 #5).
+    code = (
+        "def asked():\n"
+        "    size = total = 0\n"
+        "    for line in open('/proc/self/smaps', encoding='latin-1'):\n"
+        "        words = line.split()\n"
+        "        if words[0] == 'Size:':\n"
+        "            size = int(words[1])\n"
+        "        elif words[0] == 'VmFlags:' and 'hg' in words:\n"
+        "            total += size\n"
+        "    return total * 1024\n"
+        "before = asked()\n"
+        "import jlens\n"
+        "d = jlens.Document({'items': [{'id': i} for i in range(1000)]})\n"
+        "print(asked() - before)\n"
+    )
+
+    def asked(**options):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MIMALLOC_")} | options
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        return int(out.stdout)
+
+    # The least that mimalloc reserves at a time.
+    arena = 32 * 1024 * 1024
+    assert asked() < arena
+    setting = pathlib.Path("/sys/kernel/mm/transparent_hugepage/enabled")
+    if setting.exists() and "[never]" not in setting.read_text():
+        assert asked(MIMALLOC_ALLOW_THP="1") >= arena
 
 
 def test_documents_are_released():
@@ -775,7 +807,8 @@ assert results == [3] * 8, results
 
 
 def test_loaded_on_a_thread_that_ends():
-    # mimalloc 3 crashed here on glibc, at a later thread's first allocation (roadmap 0.25 #11).
+    # mimalloc 3.3.2 crashed here on glibc, at a later thread's first allocation (roadmap 0.25
+    # #11).
     # In a new interpreter, since this one has the package loaded already.
     run = subprocess.run([sys.executable, "-c", LOADED_ON_A_THREAD_THAT_ENDS], capture_output=True)
     assert run.returncode == 0, run.stderr.decode(errors="replace")
@@ -1681,9 +1714,8 @@ def test_an_argument_of_a_host_function_takes_little_beside_itself():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     alone, argument, result = map(int, out.stdout.split())
-    # 23 MiB, a pointer for each, and an arena of 64 MiB where the system overcommits; they took
-    # 206 more.
-    assert argument - alone <= 128 and result - alone <= 128, (alone, argument, result)
+    # 25 MiB at most, a pointer for each number; they took 206 more.
+    assert argument - alone <= 64 and result - alone <= 64, (alone, argument, result)
 
 
 def test_the_exception_of_a_read_is_the_cause_of_its_error():

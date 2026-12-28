@@ -120,19 +120,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 // Evaluation allocates for most of its work, and Windows' system allocator made the spike's
 // large cases up to 2.7 times slower than on Linux (ADR 0021). `local_dynamic_tls`, since the
-// library is loaded at run time, as the Python package's is (ADR 0014, amendment). mimalloc 2
-// on every target (`Cargo.toml`).
+// library is loaded at run time, as the Python package's is (ADR 0014, amendment).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// The crate's other exception, for the one call that reads mimalloc's counters (0.40 #1).
-#[allow(unsafe_code)]
 pub mod allocator;
 pub mod api;
 pub mod audit;
 pub mod buffers;
 pub mod documents;
-// The crate's first exception to `unsafe_code = "deny"`, for `#[unsafe(no_mangle)]` (ADR 0021).
+// The crate's one exception to `unsafe_code = "deny"`, for `#[unsafe(no_mangle)]` (ADR 0021).
 #[allow(unsafe_code)]
 pub mod exports;
 pub mod handles;
@@ -225,6 +222,8 @@ fn note_own_stack() {
     let here = position();
     let (_, top) = OWN_STACK.get();
     if here > top {
+        // The process's first export comes here too, before the library allocates.
+        allocator::ask_for_no_large_pages();
         let end = jlens_core::stack::remaining().map_or(usize::MAX, |left| here - left);
         OWN_STACK.set((end, here));
     }

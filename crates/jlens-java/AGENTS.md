@@ -73,8 +73,8 @@ version.
   for a lock that an evaluation may have while it waits for a carrier (`Gate.look` only tries it).
   The system property `io.github.thkprado.jlens.carriers` tells the application's changes of the
   parallelism from those of this class in any of a server's class loaders. The memory's bound
-  (`Carriers.room`) counts documents, texts and carriers, and not what the allocator counts, 32 MiB
-  for a thread that wrote 0.1. `CarriersProbe` has a case for each kind of wait, which
+  (`Carriers.room`) counts documents, texts and carriers, and not what the allocator counts, which
+  holds for some seconds what was freed. `CarriersProbe` has a case for each kind of wait, which
   `CarriersTest` runs with few carriers, a low maximum and a small heap.
 - **A buffer is freed in a `finally`**, its copy and the call it feeds inside the `try`.
 - **An evaluation makes no buffer** (0.40 #48): making one, asking its address and freeing it

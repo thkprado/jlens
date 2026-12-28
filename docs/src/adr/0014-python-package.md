@@ -225,7 +225,8 @@ glibc's allocator 8 to 103%. On Windows, mimalloc 2 is up to 18% slower on JSON 
 mimalloc 3 has no such fault there. With Python values in (`python.py speed`, the median of
 three alternated runs), every case takes the same time as with 3.3.2 within 1%, or less:
 `recursion` 682 µs against 734. When `libmimalloc-sys` bundles a mimalloc 3 that passes the
-test, every target can move back to one version.
+test, every target can move back to one version, as they did with 3.7.3
+([0.41 #5](#amendment-mimalloc-37-and-no-exception-to-unsafe_code-041-5)).
 The Java package's library has the same fault and takes the same allocators; the measurements
 are in [ADR 0021](0021-java-package.md#the-allocator-outside-windows-025-11).
 
@@ -238,7 +239,9 @@ reads mimalloc's counters of committed memory, as the C API's does
 maintainer on 2026-12-11). The C API's `tests/no_unsafe.rs` checks this crate's files, which
 `cargo test` does not build. `jlens.native_memory()` returns them, and `Document.memory_size()`
 the bytes a document holds: its source, and its conversion on each thread that keeps one,
-counted once by walking the caller's.
+counted once by walking the caller's. The exception ended with
+[0.41 #5](#amendment-mimalloc-37-and-no-exception-to-unsafe_code-041-5), and so did
+what the next three amendments decide.
 
 ## Amendment: mimalloc's arenas of 64 MiB (0.40 #21)
 
@@ -283,3 +286,15 @@ documents are dropped. `test_many_short_lived_threads` runs 600 threads in a new
 - **An error that a host function lets through gets the place of its call**, as the same object, and
   the evaluation keeps the last eight of them, not all
   ([ADR 0006, amended](0006-host-functions.md#amendment-what-a-calls-arguments-and-errors-keep-041-15)).
+
+## Amendment: mimalloc 3.7, and no exception to `unsafe_code` (0.41 #5)
+
+The package builds mimalloc 3.7.3 on every target, from the crates that mimalloc's author publishes, with
+`local_dynamic_tls` as before
+([ADR 0021](0021-java-package.md#amendment-mimalloc-37-on-every-target-041-5)). The flag that made its
+arenas smaller (0.40 #21) is gone from `pyproject.toml`. `jlens.native_memory()` reads the count in the
+text of mimalloc's statistics, by a safe function of the crate and in one way on every system, so the
+exception of 0.40 #1 ends: the crate takes the workspace's lints, `unsafe_code = "forbid"` among them.
+The count starts at 1.5 MiB on Windows and 2.9 elsewhere, and follows what the package holds. As the Java
+package, it asks Linux for no large pages, unless the environment has `MIMALLOC_ALLOW_THP=1`: that is
+the first thing its module does, before anything in it allocates.

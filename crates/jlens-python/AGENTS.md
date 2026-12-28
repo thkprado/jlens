@@ -14,9 +14,9 @@ Guidance for working in the Python package. The repository-wide rules are in the
   PyO3's `name`, which runs a metaclass's code in the abi3 wheel (`clippy.toml` refuses it), and
   an exception's text from `text_read`, never from `PyErr`'s `to_string`, which does the same and
   panics when that code raises (0.40 #63).
-- `src/allocator.rs` is the crate's one exception to `unsafe_code = "deny"`, a call that reads
-  mimalloc's counters (ADR 0014, amendment of 0.40 #1); `jlens-capi`'s `tests/no_unsafe.rs`
-  checks this crate's files, as `cargo test` does not build it.
+- `src/allocator.rs` reads the count of the memory that mimalloc has committed (ADR 0014,
+  amendment of 0.41 #5). `jlens-capi`'s does the same, with the unit tests of how mimalloc's text
+  is read, since `cargo test` does not run this crate's.
 - `tests/` holds the pytest suite; `tests/guide/` holds the scripts the Python guide
   (`docs/src/guides/python.md`) includes, which `test_guide.py` runs.
 

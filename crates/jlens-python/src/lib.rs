@@ -16,9 +16,6 @@
 //! Errors raise `jlens.JlensError`, whose offsets count code points, the unit of Python's `str`.
 //! The type stubs are in `python/jlens/_jlens.pyi`.
 
-// The crate's one exception to `unsafe_code = "deny"`, for the one call that reads mimalloc's
-// counters (0.40 #1).
-#[allow(unsafe_code)]
 mod allocator;
 mod convert;
 mod host;
@@ -48,7 +45,6 @@ use source::PySource;
 // Evaluation allocates for most of its work, and the system allocators are slower at it: with
 // glibc's, `malloc` and `free` took up to 38% of an evaluation (roadmap 0.19 #8). Only the
 // package's own allocations go through it; Python's objects keep the interpreter's allocator.
-// mimalloc 2 on every target (`Cargo.toml`).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -955,6 +951,7 @@ fn union_read<'py>(reads: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 /// The native module of the `jlens` package.
 #[pymodule(gil_used = false)]
 fn _jlens(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    allocator::ask_for_no_large_pages();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<Expression>()?;
     m.add_class::<Document>()?;

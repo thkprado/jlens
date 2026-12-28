@@ -40,8 +40,8 @@ __all__ = [
 
 
 def native_memory() -> NativeMemory:
-    """The native memory the package holds, now and at most since it was loaded. It costs no
-    evaluation anything: the allocator counts when it asks the operating system for memory, not
-    at each allocation."""
+    """The native memory the package holds, now and at most since it was loaded. The count costs
+    the evaluations nothing, as the allocator counts when it asks the operating system for memory
+    and not at each allocation; a call takes some 60 µs."""
     current, peak = _jlens.native_memory()
     return NativeMemory(current, peak)

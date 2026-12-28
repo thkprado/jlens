@@ -22,12 +22,9 @@ foldhash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 scoped-tls-hkt.workspace = true
-# mimalloc 2 on every target: the mimalloc 3.3.2 the crate bundles crashes on glibc once the
-# thread that loaded the library has ended (ADR 0021, the allocator of 0.25 #11), and on
-# Windows now and then at a new thread's first allocation (its amendment of 0.40 #39).
-mimalloc = { workspace = true, features = ["local_dynamic_tls", "v2"] }
-# mimalloc's counters of its memory (`src/allocator.rs`); its version is the one `mimalloc` builds.
-libmimalloc-sys.workspace = true
+# Its thread-local state through the dynamic model: a library loaded at run time cannot count on
+# room for the initial-exec one.
+mimalloc = { workspace = true, features = ["local_dynamic_tls"] }
 
 [dev-dependencies]
 proptest.workspace = true

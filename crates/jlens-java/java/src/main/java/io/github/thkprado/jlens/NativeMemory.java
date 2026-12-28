@@ -11,17 +11,14 @@ package io.github.thkprado.jlens;
  * long held = memory.current();
  * }
  *
- * <p>Memory that jlens has freed and the allocator keeps for its next allocations still counts.
- * On Linux and macOS it is the allocator's count of the memory it has made writable, which the
- * kernel backs page by page as it is written, so the resident size may be less; it makes
- * memory writable an arena at a time, so the count grows in steps of 64 MiB, larger past eight
- * arenas, and each thread that evaluates takes 32 MiB of them at least, however little it writes
- * there. On Windows the allocator commits memory a region of 32 MiB at a time, so the count
- * starts at 32 MiB and grows in such steps; a region it frees leaves the count at once, while
- * the system gets it back when the allocator next returns memory, so after threads end or
- * documents close the process may hold more than {@code current} for a while. Reading it costs
- * no evaluation anything: the allocator counts when it asks the operating system for memory,
- * not at each allocation.
+ * <p>The count starts at a few MiB as the library loads and follows what jlens holds, by regions
+ * of 64 KiB. Memory that jlens has freed and the allocator keeps for its next allocations still
+ * counts. The allocator gives it back to the operating system from four seconds after it was
+ * freed, as threads convert documents, evaluate against them or build results; a process that
+ * does none of these any more, or evaluates small JSON texts alone, keeps it. On Linux and macOS
+ * the kernel backs the memory page by page as it is written, so the resident size may be less.
+ * The count costs the evaluations nothing, as the allocator counts when it asks the operating
+ * system for memory and not at each allocation; a reading takes some 0.15 ms.
  *
  * @param current the bytes held now
  * @param peak the most bytes held since the library was loaded

@@ -375,7 +375,7 @@ impl Work {
                 .replace(
                     "{extra}",
                     if with.mimalloc {
-                        "mimalloc = \"0.1\""
+                        "mimalloc = \"3\""
                     } else {
                         ""
                     },

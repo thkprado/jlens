@@ -26,13 +26,12 @@ use serde_json::{Map, Value, json};
 const MIB: u64 = 1024 * 1024;
 
 /// The most the process may hold. The schemas below are 34 to 140 KB, and each load takes 20 MiB
-/// or less; with the documents and what mimalloc keeps, which counts 32 MiB at a time on Windows,
-/// the process holds 100.
+/// or less; with the documents and what mimalloc keeps of what was freed, the process holds 126.
 const BOUND: u64 = 256 * MIB;
 
 /// The most it may hold for a schema of 1.4 MB, whose `$ref`s read again half a million values, the
 /// most they may: with as many as its own, 650,000 shapes of 580 bytes each. The process holds
-/// 480 MiB on Windows and 512 on Linux and macOS.
+/// 480 MiB.
 const LARGE_BOUND: u64 = 768 * MIB;
 
 /// An object of `n` members, the name and the value of each given by `member`.

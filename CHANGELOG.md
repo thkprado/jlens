@@ -172,6 +172,26 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- The Java and Python packages and the `jlens` command use mimalloc 3.7.3 on every platform (0.41 #5),
+  from the crates that mimalloc's author now publishes, where the packages had 2.3.2 and the command
+  3.3.2. On an Apple M1 evaluations take 4 to 5% less time, in the mean of the benchmark's cases, and
+  the smallest up to 17% less; those that read Java objects each time take the same. On a Ryzen they
+  take from 6% less (JSON text in Java, under Windows) to 4% more (the same, under Linux), by where the
+  linker put the same code, and not by what the allocator does. The command writes the whole of a text
+  of 91 MB in 18% less time on Linux ([ADR 0021,
+  amendment](docs/src/adr/0021-java-package.md#amendment-mimalloc-37-on-every-target-041-5)).
+- `NativeMemory.read()` in Java and `jlens.native_memory()` in Python follow what the package holds by regions
+  of 64 KiB, on every system, from 1 to 3 MB once it is loaded (0.41 #5). They went by steps of 64 MiB on
+  Linux and macOS, where 200 threads that had each evaluated once read 6.5 GiB, and read 82 to 94 MiB now;
+  and by 32 on Windows. What is freed leaves the count, and goes back to the system, four seconds later, as
+  other evaluations and conversions run; it went back in under one. A reading takes 0.15 ms in Java
+  and 0.06 in Python, where it took some 1 µs.
+- On Linux the packages ask for no large pages (0.41 #5). Where the system gives them to those who ask
+  (`madvise` in `/sys/kernel/mm/transparent_hugepage/enabled`, as Ubuntu and Fedora have it), 200 threads that
+  each make documents of 20 KB of text hold 135 MB, where they held 170, and would hold 600 with them. The
+  first conversion of a text of some MB, in memory new to the process, takes up to 49% more time.
+  `MIMALLOC_ALLOW_THP=1` in the environment has the packages ask, for an application of large documents and
+  few threads: it then takes up to 32% less.
 - The first evaluation of a JVM takes less time (0.41 #14): 96 ms on an Apple M1, where it took 124,
   and on a Ryzen 147 ms under Windows and 187 under Linux, where it took 176 and 240. The first of
   all, which also writes the native library to the temporary directory, takes 222, 185 and 232 ms,

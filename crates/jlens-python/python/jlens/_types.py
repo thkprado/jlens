@@ -9,14 +9,13 @@ __all__ = ["AuditResult", "CaptureLimits", "ErrorInfo", "NativeMemory", "Read", 
 class NativeMemory(NamedTuple):
     """The native memory the package holds, as `jlens.native_memory()` reads it: what its
     allocator, mimalloc, has committed from the operating system. Python's own objects are not
-    in it: they keep the interpreter's allocator. Memory the package freed and the allocator
-    keeps for reuse still counts. On Linux and macOS it is the allocator's count of the memory it
-    made writable, which the kernel backs page by page as it is written, an arena at a time: it
-    grows in steps of 64 MiB, larger past eight arenas. On Windows the allocator commits memory
-    a region of 32 MiB at a time, so the count starts at 32 MiB and grows in such steps; a
-    region it frees leaves the count at once, while the system gets it back when the allocator
-    next returns memory, so after threads end or documents are dropped the process may hold
-    more than `current` for a while."""
+    in it: they keep the interpreter's allocator. The count starts at a few MiB as the package is
+    imported and follows what it holds, by regions of 64 KiB. Memory the package freed and the
+    allocator keeps for reuse still counts. The allocator gives it back to the operating system
+    from four seconds after it was freed, as threads make documents, evaluate against them or
+    build results; a process that does none of these any more, or evaluates small JSON texts
+    alone, keeps it. On Linux and macOS the kernel backs the memory page by page as it is written,
+    so the resident size may be less."""
 
     current: int
     """The bytes held now."""
