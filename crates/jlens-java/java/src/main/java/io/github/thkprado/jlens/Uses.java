@@ -15,6 +15,11 @@ import java.util.TreeMap;
  * path, {@code $} is the value itself, {@code items[].type} the field {@code type} of the
  * items of {@code items}, and a name that is not a plain one is written between backquotes.
  * Every value on the way to a field read has its own path, and so do the items of an array.
+ * What the schema describes without a name has one too: {@code prices.*} for the fields that
+ * {@code prices} does not list and may have, {@code headers./^x-/} for those whose name a
+ * pattern matches, and {@code point[0]} for the item at a position of a tuple.
+ *
+ * <p>A new version of jlens may tell more of one schema: compare the answers of one version.
  *
  * {@snippet :
  * try (LanguageService service = LanguageService.of(schema);

@@ -2554,7 +2554,7 @@ export const cases = [
     equal(new j.LanguageService().resultType("a.b"), unknown);
     equal(new j.LanguageService({ schema }).resultType("a +"), unknown);
     equal(new j.LanguageService({ schema }).resultType("customer").check, undefined);
-    equal(new j.LanguageService({ schema, resultType: null, contextPath: null }).resultType("1").types, ["number"]);
+    equal(new j.LanguageService({ schema, resultType: null, contextPath: null }).resultType("1").types, ["integer"]);
     for (const bad of [{ resultTypes: "boolean" }, { resultType: "text" }, { resultType: [] }, { resultType: ["boolean", 1] }, { contextPath: 1 }, { contextPath: "items..price" }, { result: "boolean" }, { context: "items[]" }]) {
       throws(() => new j.LanguageService({ schema, ...bad }), (e) => ok(e instanceof TypeError, `options ${JSON.stringify(bad)}`));
     }

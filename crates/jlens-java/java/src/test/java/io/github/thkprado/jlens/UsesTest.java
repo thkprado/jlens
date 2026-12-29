@@ -265,7 +265,8 @@ class UsesTest {
             assertFalse(uses.everyBinding());
             assertEquals(Map.of(), uses.bindings());
             assertEquals(
-                    List.of("$", "customer", "customer.country", "customer.name", "nope", "status"),
+                    List.of("$", "customer", "customer.country", "customer.name", "nope", "status",
+                            "status.*"),
                     List.copyOf(uses.input().keySet()));
             Use status = uses.input().get("status");
             assertEquals(
@@ -281,8 +282,11 @@ class UsesTest {
             assertNull(name.enumeration());
             assertFalse(name.required());
             assertEquals("countries", uses.input().get("customer.country").domain());
-            assertEquals(new Use(true, true, List.of(), null, false, null, null, null),
+            assertEquals(new Use(true, true, List.of(), null, false, null, null, null, null),
                     uses.input().get("nope"));
+            // One of its values is an object, whose fields the schema does not name.
+            assertEquals(new Use(true, false, List.of(), null, false, null, null, false, null),
+                    uses.input().get("status.*"));
             assertNull(uses.input().get("$").required());
             // The answer cannot be changed, and its text gives it back.
             assertThrows(UnsupportedOperationException.class, () -> uses.input().clear());
@@ -319,7 +323,8 @@ class UsesTest {
             assertEquals(Map.of(), changes.bindings());
             assertNull(changes.everyBinding());
             UsesChanges.PathChanges input = changes.input();
-            assertTrue(input.added().isEmpty() && input.removed().isEmpty());
+            assertTrue(input.added().isEmpty());
+            assertEquals(List.of("status.*"), List.copyOf(input.removed().keySet()));
             assertEquals(List.of("active", "status"), List.copyOf(input.changed().keySet()));
             UsesChanges.UseChanges active = input.changed().get("active");
             assertEquals(
@@ -424,7 +429,7 @@ class UsesTest {
     /** An answer whose one path has {@code enumeration}. */
     private static Uses uses(List<Object> enumeration) {
         return new Uses(Map.of("a", new Use(false, false, List.of(), enumeration, false, null,
-                null, null)), Map.of(), false);
+                null, null, null)), Map.of(), false);
     }
 
     @Test

@@ -26,6 +26,10 @@ All notable changes are recorded here. The format follows
 - `jlens_core::parse_json` reads a JSON text nested up to 1,000 levels deep, as deep as any value that
   jlens reads, and `parse_json_within` up to as many levels as it is given (0.41 #16). `serde_json`
   stops at 127.
+- `uses` tells what a schema says of what it does not name (0.41 #17): `prices.*` for the fields that
+  `additionalProperties` describes, `headers./^x-/` for those of a pattern of `patternProperties`,
+  `point[0]` for the item at a position of a tuple, and `minItems`, the fewest items an array has
+  (`Use::min_items` in Rust, `minItems()` in Java). `changes` and `jlens schema changes` compare them.
 
 ### Fixed
 
@@ -209,6 +213,51 @@ All notable changes are recorded here. The format follows
   fields of an object that it makes a string stayed in the schema written, which was then read as either.
   And one for a path below a place of strings drops the list of the strings seen, which refused the
   object that the path makes of it.
+- `uses` gives the same answer for two schemas only where they give the expression the same type and the
+  same warnings (0.41 #17), but for four things that the
+  [guide](docs/src/guides/schema.md#what-an-expression-uses-of-its-schema) lists. Where the values of
+  `prices` became strings, `jlens schema changes` told
+  "no change" of `$sum(prices.*)`, which `jlens check` then warned about: the answer said nothing of the
+  fields that `additionalProperties` and `patternProperties` describe, of the positions of a tuple nor of
+  `minItems`. It says too, by `"required": false` beside `unknown`, that an object may have a field of
+  which the schema says nothing else.
+- Where a result has to be an `integer`, one that surely is passes (0.41 #17). `$count(items)`, `qty + 1`
+  and `3` were warned about as never one (`W0212`), as was any number that is not a field declared
+  so. One that may have a fraction, `price` or `qty / 2`, gets `W0213` now: it may be an integer.
+- The fields of a transform are looked up in what it is applied to (0.41 #17). In
+  `order ~> |items|{"total": price * qty}|`, `items` was looked up beside `order`, and warned about as one
+  that the schema lacks (`W0201`), and a name written wrong in the update was not; in
+  `$map(items, |$|{"total": price * qty}|)`, `price` and `qty` were warned about. Completion offers the
+  fields there now, and hover tells of them.
+- `*` gives what the arrays it finds hold, at every level (0.41 #17): over the rows of a matrix, `$sum(*)`
+  was warned about as the sum of arrays (`W0205`), and is that of their numbers.
+- A path through `%` gives the items of an array, one alone where there is one (0.41 #17): `order.%.tags`
+  was typed as an array, so that `jlens check --result-type array` told nothing of it, and is `"x"` for one
+  tag, and undefined for none.
+- `$sift` may leave out any field (0.41 #17): `($sift(customer, $f) ?? customer).name` was typed as a string
+  that is always there, where `customer` requires its `name`.
+- Two warnings that `jlens check` did not give (0.41 #17). `W0205` for an argument of a function applied in
+  part, as in `$round("a", ?)`, whose calls all fail. And `W0204` for a variable that nothing binds where
+  it is read, but a tuple's step, or a callback that runs before, does elsewhere, as in
+  `(items@$a[$b := 1]; $b)`.
+- The hint of `W0215` names a function that takes the values (0.41 #17): for texts, `tags > "a"` was told to
+  compare `$max(tags)`, which fails, and is told `$sort(tags)[-1]`.
+- `%` in the first step of a path, over a document that is an array, is the whole of it for the typing too
+  (0.41 #17), with `with_context_path` as well: `items.(price > %.id)`, which fails with two orders or
+  more, gets `W0215`.
+- Five more false warnings are gone (0.41 #17): about the callback of a function of the expression's that
+  has the name of a built-in, such as `$map`; about what follows the filters or the group-by of a name
+  written as a text, as in `'items'{'k': price}.k`; about an array that a position took, and `[]` keeps, in a
+  path with `%`, `@` or `#`; about what follows `@$v` in a path in parentheses, over a document that is an
+  array, as in `(price@$v[price > 1]).$`, which reads one item and not all; and, where a function takes
+  arrays alone (`<(a):n>`), about those that a path builds, one for each item, before an order-by.
+- Two results were typed as what they may not be (0.41 #17): a variable that the key of an order-by assigns,
+  as always there after it, where one item is not compared and its key not evaluated
+  (`items^($last := price).($last)`); and what `**` finds in an array whose items are not known, as only what
+  is known beside it (`[["a"], sizes].**`, as numbers).
+- `locals`, of what `reads` gives, had a name that an array constructor at the start of a path reads before
+  it assigns it (0.41 #17): `[$last, $last := price].id` reads the application's `$last`, as the constructor
+  is evaluated once.
 
 ### Changed
 
@@ -277,6 +326,16 @@ All notable changes are recorded here. The format follows
   WebAssembly package it takes 10 to 11% less. There a diagnosis, a completion or a hover takes 12 to 13%
   more, 5 to 6 µs, and an inference 10%, as the part that reads schemas is now optimized for its size alone,
   which keeps the module as large as it was.
+- `jlens schema result`, `LanguageService::result_type` and a hover tell `integer` of a number that surely has
+  no fraction, and `number` of one that may have (0.41 #17): `$count(items)` is an `integer`, and so is
+  `qty * 2` where `qty` is.
+- Answers of `uses` kept from an older version have to be made again before they are compared (0.41 #17), as
+  they lack what this one tells: `changes` would find it added. In Rust, `Use` and `UseChanges` have a field
+  more, `min_items`, which code that writes one whole has to give.
+- The warnings about a rule take 1 to 7% more time to find (0.41 #17), 1.9 µs for one of 1.4 KB on an Apple M1,
+  and those about one with a transform a third less. `*` and `**` over an object of many fields take time in
+  proportion to them, and so does the completion after them: with 1,600 fields the warnings about `x.*` took
+  1.45 ms, and take 0.23.
 
 ### Step counts
 

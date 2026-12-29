@@ -499,7 +499,10 @@ Completion works on incomplete expressions too, such as `$count(items[` or
 - `W0201` warnings for field names the schema does not have, with a "did you mean" suggestion
   when a field name is close. Under the parent operator, `items.%.custmer`, the field is looked
   up in the parent; where the typing does not tell the parent, as for a step inside parentheses
-  (`customer.(login).%`), nothing is reported;
+  (`customer.(login).%`), nothing is reported. The fields of a transform, those of its pattern, its
+  update and its delete, are looked up in what it is applied to: in `order` for
+  `order ~> |items|{"total": price * qty}|`, and in each item for
+  `$map(items, |$|{"total": price * qty}|)`;
 - `W0202` warnings for calls of unknown functions, with the same kind of suggestion, and `W0203`
   warnings for calls with too few or too many arguments for the function's signature. These need
   no schema. A function is known when it is built in, declared with
@@ -509,7 +512,8 @@ Completion works on incomplete expressions too, such as `$count(items[` or
 - `W0205` warnings for arguments whose type the function's signature cannot accept, such as
   `$sum(items.name)` when `name` is a string. Only types that are known count: literals, the
   results of operators, and fields of the schema. A field that is absent passes any signature;
-  the warning means that the call fails whenever the field is present;
+  the warning means that the call fails whenever the field is present. So do the calls of a
+  function applied in part, whose arguments are checked too: `$round(name, ?)`;
 - `W0204` warnings for variables that are not declared, with a suggestion, when at least one
   variable is declared with `with_variable` (or in `jlens.json`): the declarations are then
   taken to be complete. Names the expression binds, [where they are known](#where-a-name-is-known),
@@ -539,7 +543,8 @@ Completion works on incomplete expressions too, such as `$count(items[` or
   as `=` compares the array. A field that holds an array is an array even of one item: `tags >
   'a'` fails, and `tags = 'a'` is false. The warning names the step that makes the sequence (the
   step over an array, a filter that may keep several items, `*`, `**`, `$keys`) and says what to
-  write instead: an aggregate, `$max(items.qty) > 1` or `$sum(items.qty) + 1`; a filter that tests
+  write instead: an aggregate, `$max(items.qty) > 1` or `$sum(items.qty) + 1`, or the last of a sort
+  for strings, which those functions refuse, `$sort(items.due)[-1] > '2026-06-30'`; a filter that tests
   each item, `$count(items[qty > 1]) > 0`; `in` to find a value among them, `2 in items.qty`. A
   number filter keeps one item, so `items[0].qty > 1` gets nothing, nor does a filter of an object,
   `order[qty > 1]`. `=` and `!=` are warned about only where the other side is one value.
@@ -598,7 +603,8 @@ let diagnostics = service.diagnostics("price > 10 and %.customer.vip");
 
 `%` is then the value the last step of the path was evaluated against, the order, where alone
 it fails with `S0217`; `%.%` is the one before, for a path of two steps such as
-`orders[].items[]`. `$$` stays the document. The path is written as for `Schema::shape_at`;
+`orders[].items[]`. For the first step it is the document whole, as the evaluation has it, one
+that is an array too. `$$` stays the document. The path is written as for `Schema::shape_at`;
 `items` and `items[]` are the same context, as a step reads the items of an array. It reads them
 one level down, as a step does: the context of `matrix[]` is a row, and that of `matrix[][]` a
 value of one. A path the schema does not have gives an unknown context, where no field is warned
@@ -653,7 +659,11 @@ let diagnostics = service.diagnostics("$contains(notes, 'urgent')");
 There are three answers. The result is always one of the types, and nothing is reported. It
 is never one of them, `W0212`, as `total` is a number. Or it may not be: `W0213` when it may
 have another type, with the types it may have, and `W0214` when it may be undefined, pointing
-at the operand that makes it so. `Number` accepts an integer.
+at the operand that makes it so. `Number` accepts an integer. Where an `Integer` is expected, for
+a quantity, say, a number that may have a fraction gets `W0213`: a field of type `number`, a
+division, `$average`. What surely has none passes: an `integer` of the schema, a literal such as
+`3`, what `+`, `-`, `*` and `%` give of integers, and `$sum`, `$max`, `$min` and `$abs` of them,
+`$count`, `$length`, `$floor`, `$ceil`, `$round` to the unit.
 
 Most conditions are proved without a document: `=`, `!=`, `in`, `and`, `or` and `$exists`
 always give a boolean. An order comparison, arithmetic and most functions are undefined
@@ -691,11 +701,14 @@ number. An array constructor, `[price]`, `[]` after a path, `lines[]`, and funct
 `$sort` always give an array; one that may be empty has no greatest or average value.
 
 Where the typing does not know the type, nothing is reported: a function the expression
-defines, a declared function whose signature gives no result type it knows, an object constructor, a path that binds `@$v` or `#$i`, a variable declared without a
-shape, a field without a schema, the parent of a step inside parentheses. `LanguageService::result_type` gives what it knows as a value,
-with no expected type: the types the result may have (`None` where they are not known) and the
-spans of the operands that may make it undefined or a sequence. `ResultType::check` compares
-it with a list of types, and answers `Always`, `Never`, `Maybe` or `Unknown`.
+defines, a declared function whose signature gives no result type it knows, an object constructor,
+the copy that a transform changes, a path that binds `@$v` or `#$i`, a variable declared without a
+shape, a field without a schema, the parent of a step inside parentheses.
+`LanguageService::result_type` gives what it knows as a value, with no expected type: the types the
+result may have (`None` where they are not known), `Integer` for a number that has no fraction and
+`Number` for one that may have, and the spans of the operands that may make it undefined or a
+sequence. `ResultType::check` compares it with a list of types, and answers `Always`, `Never`,
+`Maybe` or `Unknown`.
 
 In an editor and in `jlens check`, the [`resultType`](editors.md#configuration-jlensjson) of
 `jlens.json` declares the type for the files of a pattern, as `"resultType": "boolean"`, or
@@ -763,8 +776,20 @@ let json = serde_json::to_string(&uses)?;   // kept beside the expression
 `input` is left out when the expression does not read its input. A path is written as the
 overrides write it: `$` is the value itself, `[]` steps into the items of an array, and a name
 that is not a plain one is written between backquotes, as in an expression (``customer.`odd
-name` ``). `Schema::shape_at` reads every path of an answer, but a name that itself holds a
-backquote. Every value on the way to a field has its own path, and so do the items of an array.
+name` ``). Every value on the way to a field has its own path, and so do the items of an array.
+
+Three more forms stand for what the schema describes without a name:
+
+| Path | What it is |
+|---|---|
+| `prices.*` | The fields that `prices` does not list and [may have](#objects-open-to-other-fields): what `additionalProperties` says of them |
+| `headers./^x-/` | The fields whose name a pattern of `patternProperties` matches |
+| `point[0]` | The item at a position of a tuple (`prefixItems`), beside `point[]`, its items at any |
+
+The first two are listed under a value read whole. The positions of a tuple are too, and where the
+expression reads a field of its items (`point[1].name`), as an index may take one of them.
+`Schema::shape_at` reads every path of an answer, but those with a pattern or a position, and a
+name that itself holds a backquote.
 
 What the schema says of a path:
 
@@ -775,9 +800,10 @@ What the schema says of a path:
 | `closed` | `true` when the enumeration is declared and has no open domain, so that a value outside it is warned about (`W0206`); left out for one inferred from samples |
 | `domain` | Its [open domain](#open-domains) |
 | `format` | Its string format |
-| `required` | Whether the object that holds the field requires it. Left out for `$` and for the items of an array. A field is always there only when the fields on its way are required too |
+| `required` | Whether the object that holds the field requires it. Left out for `$` and for the items of an array. A field is always there only when the fields on its way are required too, and the arrays among them have an item |
+| `minItems` | The fewest items an array has; left out where it may be empty |
 | `whole` | `true` when the expression reads the value whole, not only some of its fields |
-| `unknown` | `true` when the schema says nothing there: the value has no schema, or the field is not one it declares |
+| `unknown` | `true` when the schema says nothing there: the value has no schema, or the field is not one it declares. With `"required": false`, the object may have the field all the same; without it, no object of the schema has it (`W0201`), or the object itself is not known |
 
 The paths are those of the analysis of the reads, which is an upper bound. Where it follows a
 value, they are the fields the expression names, those of a predicate included. Where it does
@@ -814,7 +840,15 @@ the document itself gives `$`, its fields, `children` and `children[]`. A change
 definition shows in the paths listed.
 
 The answer depends on nothing else in the schema, and its paths and names are written in order:
-two schemas that give an expression the same text differ in nothing it uses.
+two schemas that give an expression the same text give it the same type and the same warnings, and
+differ in nothing it uses. Four things are not in the answer: the names that `W0201` suggests,
+which definition a place has where a recursive schema repeats, whether the items that a path
+goes over and does not read, those of `rows` in `rows.%.id`, are arrays themselves or may be empty
+ones, and the fields in a part that is never evaluated (`W0216`), which are warned about all the same.
+
+A new version of jlens may tell more of the same schema, as 0.41 does with `minItems` and the paths of
+what has no name. Make the answers again before comparing them, those kept with the older version
+too.
 
 ### What changed between two schemas
 
@@ -951,7 +985,8 @@ Each entry tells what completion and hover tell of its path:
 
 - **`path`**, written as the answers of `uses` write it, and in their order: `$` is the value
   itself, `[]` the items of an array. A recursive schema is listed down to where it repeats, as
-  `uses` lists a value read whole.
+  `uses` lists a value read whole. What the schema describes without a name, which `uses` writes
+  as `prices.*`, `headers./^x-/` or `point[0]`, is not in the list.
 - **`typeSummary`**, the types as completion shows them, and **`types`**, as JSON Schema names
   them; `unknown` and no types where the schema says nothing, as under a `$ref` that was not
   followed.

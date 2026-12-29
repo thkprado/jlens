@@ -53,32 +53,53 @@ computes the type of each node and applies the evaluator's context rules:
   The values of a group-by are evaluated against the items of their group, so where the path may
   give several they are typed against one of them *or* an array of them (`Ty::grouped`), as is
   each variable the path binds for an item; its keys are evaluated against each item.
-- `@$var` binds the step's elements and leaves the context unchanged. `#$i` binds a number.
+- `@$var` binds the step's elements and leaves the context unchanged: what follows is evaluated
+  against the item that the step was. `#$i` binds an integer, and `%` the item that the step it
+  refers to was evaluated against. For a first step that is an item of an array, but the document
+  whole. From the first step that makes such *tuples* on (`tuples_from`), a step runs for each
+  tuple, in a frame that holds what the steps before bound for it: what it assigns, no other step
+  finds. The path gives the item of each, an array among them as it is.
+- `*` gives the values of an object's fields, or the items of an array. Where one of them is an
+  array, it gives an array of what they all hold, at every level, and otherwise a sequence of them
+  (`Ty::wildcard`).
 - `$x := e` binds `x` to the type of `e` until the end of the enclosing block or function: an
   assignment inside a filter, an array, an argument or a branch is one of the block around it.
   Where the assignment may not be evaluated (a branch, a filter, a step, the right side of
   `and`), the names it bound stay known after it, with no type (`perhaps`). `Frames` keeps the
   names a block assigns, collected before it is walked: a function's body sees those assigned
-  after it, as it runs later, and a part that runs for each item sees those it assigns itself,
-  which the item before may have made; both with no type. The tuples of a block around a path
-  that a `%` after it reaches (`(a@$v.b).{'k': %.c}`) bind their variables outside the block, as
-  the evaluator does.
+  after it, as it runs later, but for the callback of a built-in function that calls it at once
+  (`$map`, not `$append`, which keeps it); and a part that runs for each item, such as a step or the
+  keys of a group-by, sees those it assigns itself, which the item before may have made; both with
+  no type. The tuples of a block around a path that a `%` after it reaches (`(a@$v.b).{'k': %.c}`)
+  bind their variables outside the block, as the evaluator does.
 - **Lambdas** are walked with their parameters bound to unknown types. When a lambda is the
   callback of `$map`, `$filter`, `$single`, `$sort` or `$reduce`, its parameters get the element
   type of the array argument.
 - **Calls** to built-ins that return their first argument (`$sort`, `$filter`, `$reverse`,
-  `$distinct`, `$shuffle`, `$single`, `$clone`, `$sift`) keep its type. `$append` returns the
+  `$distinct`, `$shuffle`, `$single`, `$clone`) keep its type, and so does `$sift`, whose objects may
+  lack any field (`Ty::sifted`). `$append` returns the
   union of its arguments' types. Other built-ins return scalars, except those whose structure is
   opaque, such as `$map` and `$lookup`, which return unknown types. A declared host function
   that no variable of the expression or declared variable of its name hides returns the type of
   its signature's result (`n`, `s`, `b`, `l` or a choice of them), never undefined; another
   result, no signature, or a name bound otherwise outside the expression gives unknown types.
+- **Transforms** are walked where they are applied: the pattern of `x ~> |pattern|update, delete|`
+  runs against `x`, or against each item of the array beside it in `$map`, `$filter` and `$single`.
+  The update runs against the objects the pattern gives, with the fields the value had where the
+  pattern gives each once, and before those inside it (`gives_each_once`), and fields not known
+  otherwise, as an update before it may have changed them; the delete, after the update, against
+  fields not known. The copy they give may have any field. A transform held as a value runs
+  against what is not known.
+- **Numbers.** A type tells an `integer` from a `number`, which may have a fraction: a literal
+  without one, what `+`, `-`, `*` and `%` give of integers, a position, and what a few built-ins give
+  (`gives_whole`) are integers.
 
 A type also tells whether its value may be undefined, by the span of the operand that makes it
 so; nothing is warned by this alone. The context a node is walked against is always there, as
 each item of a path is. A field step is undefined where the objects may lack the field (it is
 not `required`), an item may not be an object, or the value it steps over may be an empty
-array; `*` and `**` likewise. A path is undefined where one of its steps is, a filter may keep
+array; `*` where there is no value, or none but empty arrays beside others that are none; `**`
+always, as far as is told. A path is undefined where one of its steps is, a filter may keep
 nothing, or a step before the last gives an array, which may be empty. The array of the last
 step is the result, empty or not, unless an earlier step gave several items, whose arrays are
 flattened into a sequence, undefined when empty. A path that starts with an array constructor
@@ -131,13 +152,15 @@ that make it undefined or a sequence. With an expected type declared
 over the whole expression), `W0213` (another type too: at the sequence's operand when the other
 type is only the array a sequence makes, over the whole expression otherwise) and `W0214`
 (undefined, at its cause). A text with a syntax error gets none. The suite test checks every
-result the typing knows against the result of the case (1,310 of 1,678 expressions are typed,
-974 always defined), and two properties do the same for random expressions: one joins tokens
+result the typing knows against the result of the case (1,311 of 1,679 expressions are typed,
+975 always defined), and two properties do the same for random expressions: one joins tokens
 over a sample, the other (`tests/results.rs`) joins expressions, so that each function reads
 what paths, constructors and other functions give, over documents whose arrays are empty or
-not and whose root is an object or an array. Two more properties there look for false warnings:
-an argument that gets `W0205` is never one that the function took, and a variable that gets
-`W0204` is never one the evaluation finds bound.
+not and whose root is an object or an array. Three more properties there look for warnings that
+are false, and for those that are missing: an argument that gets `W0205` is never one that the
+function took; a variable gets `W0204` where the evaluation does not find it bound, as the reads
+of the expression tell it too; and two schemas of which [`uses`](../guides/schema.md#what-an-expression-uses-of-its-schema)
+gives the same answer give the expression the same warnings and the same type.
 
 While walking, the walker reports *events* to a visitor:
 - a field reference, with the context it is looked up in;
@@ -182,7 +205,8 @@ machinery as `$map(items, function($i){ $i.`.
   (`Ty::literal`), schema fields have theirs, and anything else is unknown. `Ty::symbols` turns
   a fully known type into signature symbols, keeping the items of arrays apart, and the
   signature is matched as jsonata-js matches it (greedy, with backtracking), except that an
-  argument whose type is unknown matches any parameter. A sequence of one value is that value,
+  argument whose type is unknown matches any parameter. The arguments of a partial application
+  are matched each with the parameter in its place, up to one that takes several. A sequence of one value is that value,
   so a sequence matches what its values match, the items of the arrays it flattens included; an
   array is passed whole, even of one item, and matches only what takes an array (as jsonata-js,
   `$uppercase(["a"])` fails with `T0410`). An array whose items the schema does not tell
@@ -230,7 +254,8 @@ machinery as `$map(items, function($i){ $i.`.
   cause otherwise. For `=` and `!=`, the hint is the expression written with `in` from the sides'
   source (each cut to `…` past 40 characters), and for `!=` with `$exists` of each side whose
   type may be undefined; another test evaluates each rewrite against documents and checks that
-  it gives the comparison's answer wherever the operand is not an array.
+  it gives the comparison's answer wherever the operand is not an array. For the others, it names
+  `$max` or `$sum` where the values are all known to be numbers, and a sort for the last of strings.
   In the values of a group-by, `Ty::by_group` marks a value that is several only because the
   context is an array of the group's items, and one for a group of one: a path keeps it unless
   a step of its own gives several, whose span then takes the place of the group's as the cause. The

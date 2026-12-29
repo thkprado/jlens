@@ -501,7 +501,7 @@ jobs:
   jlens:
     runs-on: ubuntu-latest
     env:
-      JLENS_VERSION: 0.40.0
+      JLENS_VERSION: 0.41.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install jlens
@@ -538,7 +538,7 @@ if it is missing:
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/thkprado/jlens
-    rev: v0.40.0
+    rev: v0.41.0
     hooks:
       - id: jlens-check
 ```

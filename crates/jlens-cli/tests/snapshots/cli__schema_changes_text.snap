@@ -46,12 +46,18 @@ input
   added    customer.since: string, format date, optional
   added    items[].weight: number, optional
   removed  customer.country: string, domain countries, optional
+  removed  labels.*: unknown, optional
   changed  active: types boolean -> string
   changed  customer: required true -> false
   changed  customer.`odd.name`: types null | string -> string
   changed  customer.login: format email -> (none); required true -> false
   changed  items[].price: types number -> integer | string
   changed  items[].type: required true -> false
+  changed  labels./^x-/: types string -> null | string
+  changed  point: minItems 2 -> (none)
+  changed  point[0]: types number -> string
+  changed  point[1]: types string -> number
+  changed  prices.*: types number -> string
   changed  status: enum added "held"
 
 $eval("1")
@@ -59,12 +65,18 @@ input
   added    customer.since: string, format date, optional
   added    items[].weight: number, optional
   removed  customer.country: string, domain countries, optional
+  removed  labels.*: unknown, optional
   changed  active: types boolean -> string
   changed  customer: required true -> false
   changed  customer.`odd.name`: types null | string -> string
   changed  customer.login: format email -> (none); required true -> false
   changed  items[].price: types number -> integer | string
   changed  items[].type: required true -> false
+  changed  labels./^x-/: types string -> null | string
+  changed  point: minItems 2 -> (none)
+  changed  point[0]: types number -> string
+  changed  point[1]: types string -> number
+  changed  prices.*: types number -> string
   changed  status: enum added "held"
 $limits
   changed  max: types integer -> number; required false -> true
@@ -89,3 +101,27 @@ input
 
 ($count := $count(items); $count > 3)
 no change
+
+$sum(prices.*)
+input
+  changed  prices.*: types number -> string
+
+labels
+input
+  removed  labels.*: unknown, optional
+  changed  labels./^x-/: types string -> null | string
+
+labels.other & labels.`x-a`
+input
+  changed  labels.`x-a`: types string -> null | string
+  changed  labels.other: required false -> (none)
+
+point[0] + 1
+input
+  changed  point: minItems 2 -> (none)
+  changed  point[0]: types number -> string
+  changed  point[1]: types string -> number
+
+$count(point)
+input
+  changed  point: minItems 2 -> (none)

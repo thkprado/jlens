@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use crate::shape::{
-    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, members_of, same_value, summary,
-    summary_of,
+    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, in_order, members_of, same_value,
+    summary, summary_of,
 };
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins, declared_result};
 
@@ -206,7 +206,7 @@ pub enum ResultCheck {
 
 impl ResultType {
     /// How the result compares with `expected`, a list of JSON types: `Number` accepts an
-    /// integer too.
+    /// integer too, and a number may be one where `Integer` is expected.
     pub fn check(&self, expected: &[JsonType]) -> ResultCheck {
         let Some(types) = &self.types else {
             return match self.undefined {
@@ -214,11 +214,9 @@ impl ResultType {
                 None => ResultCheck::Unknown,
             };
         };
-        let (taken, other): (Vec<JsonType>, Vec<JsonType>) =
-            types.iter().partition(|t| accepts(expected, **t));
-        if taken.is_empty() {
+        if !types.iter().any(|t| may_be(expected, *t)) {
             ResultCheck::Never
-        } else if other.is_empty() && self.undefined.is_none() {
+        } else if types.iter().all(|t| accepts(expected, *t)) && self.undefined.is_none() {
             ResultCheck::Always
         } else {
             ResultCheck::Maybe
@@ -238,6 +236,11 @@ impl ResultType {
 /// Whether a value of type `t` is one of `expected`.
 fn accepts(expected: &[JsonType], t: JsonType) -> bool {
     expected.contains(&t) || (t == JsonType::Integer && expected.contains(&JsonType::Number))
+}
+
+/// Whether a value of type `t` may be one of `expected`: a number may be an integer.
+fn may_be(expected: &[JsonType], t: JsonType) -> bool {
+    accepts(expected, t) || (t == JsonType::Number && expected.contains(&JsonType::Integer))
 }
 
 /// The JSON types a value of `ty` may have, when it is defined, `None` when they are not known.
@@ -271,7 +274,11 @@ fn result_types(ty: &Ty<'_>) -> Option<Vec<JsonType>> {
                 .for_each(|t| add(*t));
         }
     }
-    out.sort();
+    // An integer is a number.
+    if out.contains(&JsonType::Number) {
+        out.retain(|t| *t != JsonType::Integer);
+    }
+    in_order(&mut out);
     Some(out)
 }
 
@@ -292,7 +299,7 @@ fn result_diagnostics(
             .copied()
             .filter(|t| !accepts(expected, *t))
             .collect();
-        if other.len() == types.len() {
+        if !types.iter().any(|t| may_be(expected, *t)) {
             out.push(Diagnostic::new(
                 Severity::Warning,
                 "W0212",
@@ -308,11 +315,18 @@ fn result_diagnostics(
                 Some(span) if other == [JsonType::Array] && ty.form == Form::Value => span,
                 _ => root.span,
             };
+            let given = (other.iter()).map(|t| match t {
+                JsonType::Number if expected.contains(&JsonType::Integer) => {
+                    "a number with a fraction"
+                }
+                t => describe_type(*t),
+            });
+            let given = given.collect::<Vec<_>>().join(" or ");
             out.push(Diagnostic::new(
                 Severity::Warning,
                 "W0213",
                 span,
-                &[("type", &describe_types(&other)), ("expected", &wanted)],
+                &[("type", &given), ("expected", &wanted)],
             ));
         }
     }
@@ -339,19 +353,20 @@ fn quoted(text: &str, span: Span) -> Cow<'_, str> {
 
 /// `a boolean`, `a number or a string`, `null`...
 fn describe_types(types: &[JsonType]) -> String {
-    let parts: Vec<&str> = types
-        .iter()
-        .map(|t| match t {
-            JsonType::Null => "null",
-            JsonType::Boolean => "a boolean",
-            JsonType::Integer => "an integer",
-            JsonType::Number => "a number",
-            JsonType::String => "a string",
-            JsonType::Array => "an array",
-            JsonType::Object => "an object",
-        })
-        .collect();
+    let parts: Vec<&str> = types.iter().map(|t| describe_type(*t)).collect();
     parts.join(" or ")
+}
+
+fn describe_type(ty: JsonType) -> &'static str {
+    match ty {
+        JsonType::Null => "null",
+        JsonType::Boolean => "a boolean",
+        JsonType::Integer => "an integer",
+        JsonType::Number => "a number",
+        JsonType::String => "a string",
+        JsonType::Array => "an array",
+        JsonType::Object => "an object",
+    }
 }
 
 /// Hover information.
@@ -1155,18 +1170,19 @@ impl Unknown {
 }
 
 /// `W0203` for a call, named by `node`, with a number of arguments that the signature of
-/// `function` rejects, and `W0205` for an argument whose known types it rejects. `count` is the
-/// number of arguments, and `types` the span and type of each, `None` for a partial application.
+/// `function` rejects, and `W0205` for an argument whose known types it rejects. `types` has the
+/// span and type of each argument, each in its place in a `partial` application.
 fn call_diagnostics(
     node: &Node,
     function: &FunctionView,
-    count: usize,
-    types: Option<&[(Span, Ty<'_>)]>,
+    types: &[(Span, Ty<'_>)],
+    partial: bool,
     out: &mut Vec<Diagnostic>,
 ) {
     let Some((min, max)) = arity(&function.signature) else {
         return;
     };
+    let count = types.len();
     if count < min || max.is_some_and(|max| count > max) {
         let arguments = |n: usize| match n {
             1 => "1 argument".to_owned(),
@@ -1190,10 +1206,10 @@ fn call_diagnostics(
         ));
         return;
     }
-    let args: Option<Vec<(Span, Option<Symbols>)>> =
-        types.map(|t| t.iter().map(|(s, ty)| (*s, ty.symbols())).collect());
-    if let (Some(args), Ok(signature)) = (args, Signature::parse(&function.signature))
-        && let Some(index) = mismatch(&signature, &args)
+    let args: Vec<(Span, Option<Symbols>)> =
+        types.iter().map(|(s, ty)| (*s, ty.symbols())).collect();
+    if let Ok(signature) = Signature::parse(&function.signature)
+        && let Some(index) = mismatch(&signature, &args, partial)
         && let (arg_span, Some(symbols)) = &args[index]
     {
         out.push(Diagnostic::new(
@@ -1388,6 +1404,25 @@ fn short_source<'t>(text: &'t str, node: &Node) -> &'t str {
     }
 }
 
+/// Whether the values of `ty`, alone or in an array, are all known to be of the type of
+/// `symbol`: `$sum`, `$max` and `$sort` fail on an array of others.
+fn all_are(ty: &Ty<'_>, symbol: char) -> bool {
+    present_types(ty).is_some_and(|(_, set)| !set.is_empty() && set.chars().all(|c| c == symbol))
+}
+
+/// What gives the greatest of the values that `node`, of type `ty`, may be, `$max` or a sort,
+/// where they are all numbers or all strings.
+fn greatest(text: &str, node: &Node, ty: &Ty<'_>) -> Option<String> {
+    let value = short_source(text, node);
+    if all_are(ty, 'n') {
+        Some(format!("`$max({value})`"))
+    } else if all_are(ty, 's') {
+        Some(format!("`$sort({value})[-1]`"))
+    } else {
+        None
+    }
+}
+
 /// Why an operand that is several only for a group of several items ([`Ty::by_group`]) is so.
 const SEVERAL_IN_GROUP: &str = "may be several values, because the group may have several items";
 
@@ -1401,10 +1436,10 @@ fn grouped_diagnostic(
     text: &str,
     node: &Node,
     op: Option<BinaryOp>,
-    operands: &[(&str, &Node)],
+    operands: &[(&str, &Node, &Ty<'_>)],
     scope: &Scope<'_>,
 ) -> (Diagnostic, bool) {
-    let variable = (operands.iter()).find_map(|(_, operand)| grouped_variable(operand, scope));
+    let variable = (operands.iter()).find_map(|(_, operand, _)| grouped_variable(operand, scope));
     let moves = variable.is_none() && reads_one_item(node, scope);
     let source = short_source(text, node);
     let hint = match (variable, op) {
@@ -1416,20 +1451,21 @@ fn grouped_diagnostic(
         (None, Some(BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)) => {
             // One of the values, where the other side is the same for all of them.
             let one = match operands {
-                [(_, operand)] => format!(
-                    ", or compare one of them, such as `$max({})`",
-                    short_source(text, operand)
-                ),
-                _ => String::new(),
+                [(_, operand, ty)] => greatest(text, operand, ty),
+                _ => None,
             };
-            format!("write `$.({source})` for each item{one}")
+            let one = one.map(|one| format!(", or compare one of them, such as {one}"));
+            format!(
+                "write `$.({source})` for each item{}",
+                one.unwrap_or_default()
+            )
         }
         (None, _) => {
             format!("write `$.({source})` for each item, or `$sum($.({source}))` for their total")
         }
     };
     let (side, span) = match operands {
-        [(side, operand)] => (*side, operand.span),
+        [(side, operand, _)] => (*side, operand.span),
         _ => ("operands", node.span),
     };
     let params = [
@@ -1553,9 +1589,12 @@ fn several_diagnostic(
     };
     let among = if array { "its items" } else { "them" };
     let hint = match (token, sides) {
-        ("<" | "<=" | ">" | ">=", _) => {
-            format!("compare one of them, such as `$max({value})`, or test each one in a filter")
-        }
+        ("<" | "<=" | ">" | ">=", _) => match greatest(text, node, ty) {
+            Some(one) => {
+                format!("compare one of them, such as {one}, or test each one in a filter")
+            }
+            None => "test each one in a filter".to_owned(),
+        },
         ("in", _) => "test each one in a filter".to_owned(),
         ("=" | "!=", Some(sides)) => {
             // `in` gives what `=` gives where the operand is one value: the other side is one.
@@ -1578,7 +1617,10 @@ fn several_diagnostic(
                 )
             }
         }
-        _ => format!("compute one of them, such as `$sum({value})`, or each one inside a step"),
+        _ if all_are(ty, 'n') => {
+            format!("compute one of them, such as `$sum({value})`, or each one inside a step")
+        }
+        _ => "compute each one inside a step".to_owned(),
     };
     out.push(Diagnostic::new(
         Severity::Warning,
@@ -1953,11 +1995,9 @@ impl LanguageService {
         let mut parents: Vec<Ty<'_>> = Vec::new();
         for (name, arrays) in steps {
             if let Some(name) = name {
-                // `%` is the item the step is evaluated against, as in a path.
-                parents.push(match parents.is_empty() {
-                    true => cur.elements(),
-                    false => cur.clone(),
-                });
+                // `%` is the item the step is evaluated against, as in a path: the document
+                // whole for the first, an array too.
+                parents.push(cur.clone());
                 cur = cur.field(name, Span::default());
             }
             // A step gives the items of an array, one level down, and each `[]` after the first
@@ -2393,7 +2433,7 @@ impl LanguageService {
         let mut moved: Vec<(Span, Diagnostic)> = Vec::new();
         let mut grouped = |node: &Node,
                            op: Option<BinaryOp>,
-                           operands: &[(&str, &Node)],
+                           operands: &[(&str, &Node, &Ty<'_>)],
                            scope: &Scope<'_>,
                            out: &mut Vec<Diagnostic>| {
             let (diagnostic, moves) = grouped_diagnostic(text, node, op, operands, scope);
@@ -2423,11 +2463,11 @@ impl LanguageService {
             Event::Call {
                 node,
                 name,
-                args,
                 types,
+                partial,
                 bound,
             } if !bound && !self.is_variable(name) => match self.function(name) {
-                Some(function) => call_diagnostics(node, &function, args, types, &mut out),
+                Some(function) => call_diagnostics(node, &function, types, partial, &mut out),
                 None => {
                     let functions = self.functions();
                     let known: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
@@ -2480,7 +2520,8 @@ impl LanguageService {
                     None => {}
                 }
                 if op == BinaryOp::In && lhs.by_group && several_values(left, lhs).is_some() {
-                    grouped(node, Some(op), &[("left side", left)], scope, &mut out);
+                    let operands = [("left side", left, lhs)];
+                    grouped(node, Some(op), &operands, scope, &mut out);
                 } else {
                     several_compared(text, op, (left, lhs), (rhs, right), &mut out);
                 }
@@ -2499,7 +2540,7 @@ impl LanguageService {
                         continue;
                     };
                     if ty.by_group {
-                        of_group.push((side, operand));
+                        of_group.push((side, operand, ty));
                     } else {
                         let op = op.symbol();
                         several_diagnostic(text, side, op, (operand, ty), cause, None, &mut out);
@@ -2517,7 +2558,7 @@ impl LanguageService {
             } => {
                 match several_values(operand, ty) {
                     Some(_) if ty.by_group => {
-                        grouped(node, None, &[("operand", operand)], scope, &mut out);
+                        grouped(node, None, &[("operand", operand, ty)], scope, &mut out);
                     }
                     Some(cause) => {
                         let operand = (operand, ty);
@@ -2760,8 +2801,13 @@ impl Piece<'_> {
 }
 
 /// The index of the first argument whose known types `signature` cannot accept, as jsonata-js
-/// finds it when it reports `T0410` or `T0412`, or `None`.
-fn mismatch(signature: &Signature, args: &[(Span, Option<Symbols>)]) -> Option<usize> {
+/// finds it when it reports `T0410` or `T0412`, or `None`. Those of a `partial` application go
+/// each to the parameter in its place, which those after a parameter that takes several have not.
+fn mismatch(
+    signature: &Signature,
+    args: &[(Span, Option<Symbols>)],
+    partial: bool,
+) -> Option<usize> {
     let pieces: Vec<Piece> = signature
         .params
         .iter()
@@ -2778,6 +2824,10 @@ fn mismatch(signature: &Signature, args: &[(Span, Option<Symbols>)]) -> Option<u
         })
         .collect();
     let args: Vec<Option<&Symbols>> = args.iter().map(|(_, s)| s.as_ref()).collect();
+    if partial {
+        let placed = pieces.iter().take_while(|p| p.repeat.max().is_some());
+        return (args.iter().zip(placed)).position(|(arg, piece)| !piece.accepts(*arg));
+    }
     // The end of the longest run of parameters that match from the start.
     let good_to = match_arguments(
         &pieces,
@@ -2792,7 +2842,10 @@ fn mismatch(signature: &Signature, args: &[(Span, Option<Symbols>)]) -> Option<u
 /// The type of a variable, as hover and completion show it: its one shape, an array of it, or
 /// either; `None` when the type is not fully known or has several shapes.
 fn variable_summary(ty: &Ty<'_>) -> Option<String> {
-    let [shape] = ty.shapes.as_slice() else {
+    // A number is one that may have a fraction, whatever else is known to have none.
+    let number = ty.shapes.iter().any(|s| s.types == [JsonType::Number]);
+    let mut shapes = (ty.shapes.iter()).filter(|s| !(number && s.types == [JsonType::Integer]));
+    let (Some(shape), None) = (shapes.next(), shapes.next()) else {
         return None;
     };
     if ty.partial || ty.function {

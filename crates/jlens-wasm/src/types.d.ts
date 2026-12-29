@@ -634,7 +634,8 @@ export interface FunctionInfo {
 export interface Use {
   /**
    * The schema says nothing of this path: there is no schema for the value, or the field is not
-   * one of those it declares. Nothing else is set then, but `whole`.
+   * one of those it declares. Nothing else is set then, but `whole`, and `required` for a field
+   * that the object may have all the same.
    */
   unknown?: true;
   /**
@@ -656,11 +657,15 @@ export interface Use {
   /** The string format of the value. */
   format?: string;
   /**
-   * Whether the object that holds the field requires it; absent for a path that is not a field:
-   * the value itself, the items of an array. A field is always there only when the fields on
-   * its way, which have their own paths, are required too.
+   * Whether the object that holds the field requires it: `false` for one that the schema does not
+   * name and the object may have. Absent for a field that the object does not have (`W0201`), and
+   * for a path that is not a field: the value itself, the items of an array. A field is always
+   * there only when the fields on its way, which have their own paths, are required too, and the
+   * arrays among them always have an item.
    */
   required?: boolean;
+  /** The fewest items the array has; absent when it may be empty, or is not one. */
+  minItems?: number;
 }
 
 /**
@@ -706,8 +711,12 @@ export interface ListedField {
  * Each value read is an object from paths to what the schema says there. In a path, `$` is the
  * value itself, `items[].type` the field `type` of the items of `items`, and a name that is not
  * a plain one is written between backquotes. Every value on the way to a field read has its own
- * path, and so do the items of an array. Paths and names are in order, so that two equal answers
- * have the same JSON text.
+ * path, and so do the items of an array. What the schema describes without a name has one too:
+ * `prices.*` for the fields that `prices` does not list and may have, `headers./^x-/` for those
+ * whose name a pattern matches, and `point[0]` for the item at a position of a tuple. Paths and
+ * names are in order, so that two equal answers have the same JSON text.
+ *
+ * A new version of jlens may tell more of one schema: compare the answers of one version.
  */
 export interface Uses {
   /** Absent when the expression does not read its input. */
@@ -766,6 +775,7 @@ export interface UseChanges {
   domain?: Change<string>;
   format?: Change<string>;
   required?: Change<boolean>;
+  minItems?: Change<number>;
 }
 
 /** What changed in the paths an expression reads of one value. Empty members are absent. */

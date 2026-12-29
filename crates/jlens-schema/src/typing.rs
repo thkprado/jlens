@@ -10,7 +10,9 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use jlens_core::ast::{BinaryOp, FallbackOp, LambdaDef, Node, NodeKind, Span, Stage, TemplatePart};
+use jlens_core::ast::{
+    BinaryOp, FallbackOp, LambdaDef, Node, NodeKind, Span, Stage, TemplatePart, TransformDef,
+};
 
 use crate::shape::{Definitions, Field, JsonType, NO_DEFINITIONS, Sh, Shape, members, members_of};
 
@@ -67,6 +69,39 @@ pub(crate) struct Ty<'s> {
     /// array: a path that starts with a block or a call runs once over it, where it runs over
     /// the items of an array that is the context inside a path.
     pub document: bool,
+    /// The context of an array constructor that starts a path, which the engine gives it in an
+    /// array: `*` there is the context itself, and `[*].id` is its `id`.
+    pub wrapped: bool,
+    /// The objects may lack any of their fields, one the schema requires too: `$sift` keeps some.
+    pub sifted: bool,
+}
+
+/// The shapes of a type as they are put together, each once: a few are looked for one by one, and
+/// many, as the values of an object of a thousand fields are, in a set.
+#[derive(Default)]
+struct Gathered<'s> {
+    shapes: Vec<Sh<'s>>,
+    /// Those of `shapes`, from the first added to [`Gathered::FEW`] of them.
+    seen: HashSet<*const Shape>,
+}
+
+impl<'s> Gathered<'s> {
+    const FEW: usize = 128;
+
+    fn add(&mut self, shape: Sh<'s>) {
+        let at = |s: &Sh<'s>| std::ptr::from_ref(s.shape);
+        let new = if self.shapes.len() < Self::FEW {
+            !self.shapes.iter().any(|s| at(s) == at(&shape))
+        } else {
+            if self.seen.is_empty() {
+                self.seen.extend(self.shapes.iter().map(at));
+            }
+            self.seen.insert(at(&shape))
+        };
+        if new {
+            self.shapes.push(shape);
+        }
+    }
 }
 
 /// What a filter leaves for the filter after it to read, as the evaluation gives it: the one
@@ -92,6 +127,7 @@ impl Held {
             function: ty.function,
             form: ty.form,
             empty: ty.empty,
+            sifted: ty.sifted,
             ..Ty::default()
         };
         match self {
@@ -168,10 +204,11 @@ impl<'s> Ty<'s> {
     /// A value of one JSON type without fields: a literal, the result of an operator, an array
     /// whose items are not told.
     pub fn literal(ty: JsonType) -> Self {
-        static SHAPES: LazyLock<[Shape; 5]> = LazyLock::new(|| {
+        static SHAPES: LazyLock<[Shape; 6]> = LazyLock::new(|| {
             [
                 JsonType::Null,
                 JsonType::Boolean,
+                JsonType::Integer,
                 JsonType::Number,
                 JsonType::String,
                 JsonType::Array,
@@ -186,6 +223,14 @@ impl<'s> Ty<'s> {
             Some(shape) => Ty::of(shape, &NO_DEFINITIONS),
             None => Ty::data(),
         }
+    }
+
+    /// A number, one with no fraction where `whole` says so.
+    fn number(whole: bool) -> Self {
+        Ty::literal(match whole {
+            true => JsonType::Integer,
+            false => JsonType::Number,
+        })
     }
 
     /// The type of a value of `shape`, a shape of the schema whose definitions are `defs`.
@@ -205,15 +250,17 @@ impl<'s> Ty<'s> {
         self.by_group = (self.by_group || other.by_group)
             && (self.by_group || !self.may_be_several())
             && (other.by_group || !other.may_be_several());
-        for s in other.shapes {
-            if !self.shapes.iter().any(|t| std::ptr::eq(t.shape, s.shape)) {
-                self.shapes.push(s);
-            }
-        }
+        let mut shapes = Gathered {
+            shapes: self.shapes,
+            ..Gathered::default()
+        };
+        other.shapes.into_iter().for_each(|s| shapes.add(s));
+        self.shapes = shapes.shapes;
         self.partial |= other.partial;
         self.function |= other.function;
         self.whole |= other.whole;
         self.kept |= other.kept;
+        self.sifted |= other.sifted;
         self.undefined = self.undefined.or(other.undefined);
         self.sequence = self.sequence.or(other.sequence);
         self.empty |= other.empty;
@@ -270,6 +317,21 @@ impl<'s> Ty<'s> {
             by_group,
             ..self.union(several)
         }
+    }
+
+    /// This value as what a function given it reads: an array of them, where it is a sequence of
+    /// several values, and one alone.
+    fn given(&self) -> Self {
+        let mut ty = match self.sequence {
+            Some(_) => {
+                let items = self.read_items();
+                items.clone().union(items.into_item().into_array(false))
+            }
+            None => self.clone(),
+        };
+        (ty.undefined, ty.by_group) = (None, false);
+        (ty.document, ty.wrapped) = (false, false);
+        ty
     }
 
     /// This value as one item of an array that keeps it as it is: an array built of the shapes
@@ -334,22 +396,13 @@ impl<'s> Ty<'s> {
         let mut out = Ty {
             partial: self.partial,
             function: self.function,
+            sifted: self.sifted,
             ..Ty::default()
         };
-        let push = |shape: Sh<'s>, out: &mut Ty<'s>| {
-            if !out
-                .shapes
-                .iter()
-                .any(|s| std::ptr::eq(s.shape, shape.shape))
-            {
-                out.shapes.push(shape);
-            }
-        };
+        let mut shapes = Gathered::default();
         if self.form != Form::Value {
             // The shapes are those of the items already.
-            for shape in &self.shapes {
-                push(*shape, &mut out);
-            }
+            self.shapes.iter().for_each(|s| shapes.add(*s));
         }
         if self.form != Form::Array {
             for shape in &self.shapes {
@@ -365,17 +418,18 @@ impl<'s> Ty<'s> {
                             out.partial |= unknown;
                             for item in items {
                                 out.partial |= item.types.is_empty();
-                                push(item, &mut out);
+                                shapes.add(item);
                             }
                         }
                         None => out.partial = true,
                     }
                 }
                 if shape.types.iter().any(|t| *t != JsonType::Array) {
-                    push(*shape, &mut out);
+                    shapes.add(*shape);
                 }
             }
         }
+        out.shapes = shapes.shapes;
         out
     }
 
@@ -437,7 +491,7 @@ impl<'s> Ty<'s> {
     /// no `minItems` of at least 1.
     fn may_be_empty(&self) -> bool {
         let shapes =
-            || (self.shapes.iter()).any(|s| s.types.contains(&JsonType::Array) && empty(s));
+            || (self.shapes.iter()).any(|s| s.types.contains(&JsonType::Array) && empty_array(s));
         match self.form {
             Form::Value => shapes(),
             Form::Array => self.empty,
@@ -465,71 +519,75 @@ impl<'s> Ty<'s> {
             arrays.push(shape.shape);
             let (items, _) = members_of(items, shape.defs);
             items.iter().any(|item| {
-                item.types.contains(&JsonType::Array) && (empty(item) || inside(item, arrays))
+                item.types.contains(&JsonType::Array) && (empty_array(item) || inside(item, arrays))
             })
         }
         let mut arrays = Vec::new();
         // An array built of the shapes has them as its items.
         let items = self.form != Form::Value
-            && (self.shapes.iter()).any(|s| s.types.contains(&JsonType::Array) && empty(s));
+            && (self.shapes.iter()).any(|s| s.types.contains(&JsonType::Array) && empty_array(s));
         items || self.shapes.iter().any(|s| inside(s, &mut arrays))
     }
 
-    /// Whether `*` on this value may give nothing: an array may be empty, an item may not be an
-    /// object, or an object may have none of its fields.
-    fn may_have_no_fields(&self) -> bool {
+    /// Whether the numbers this value may be, or hold in its arrays, are known to have no
+    /// fraction: what is computed of them by `+`, `-`, `*` and `%` has none either. Not those of
+    /// a field that the schema does not have, which a document may have all the same.
+    fn whole_numbers(&self) -> bool {
         let elements = self.elements();
-        self.may_be_empty()
-            || elements.function
-            || (elements.shapes.is_empty() && !elements.partial)
-            || elements.shapes.iter().any(|s| {
-                s.types.iter().any(|t| *t != JsonType::Object)
-                    || !s.fields.values().any(|f| f.required)
-            })
+        let fraction = |s: &Sh<'_>| s.types.contains(&JsonType::Number);
+        !self.never_there()
+            && !elements.partial
+            && !elements.function
+            && !elements.shapes.iter().any(fraction)
     }
 
     /// The items a path step iterates over: arrays are replaced by their items, recursively.
     pub fn elements(&self) -> Ty<'s> {
+        let mut shapes = Gathered::default();
+        let unknown = self.gather_elements(&mut shapes);
+        Ty {
+            partial: self.partial || unknown,
+            function: self.function,
+            sifted: self.sifted,
+            shapes: shapes.shapes,
+            ..Ty::default()
+        }
+    }
+
+    /// Adds the shapes of [`Ty::elements`] to `out`, and gives whether an item may be anything.
+    fn gather_elements(&self, out: &mut Gathered<'s>) -> bool {
         // `arrays` holds the arrays already entered: a recursive schema leads back to them.
-        fn push<'s>(shape: Sh<'s>, out: &mut Ty<'s>, arrays: &mut Vec<*const Shape>) {
+        fn push<'s>(shape: Sh<'s>, out: &mut Gathered<'s>, arrays: &mut Vec<*const Shape>) -> bool {
             if shape.types.is_empty() {
-                out.partial = true;
-                return;
+                return true;
             }
+            let mut unknown = false;
             if shape.types.contains(&JsonType::Array)
                 && !arrays.contains(&(shape.shape as *const Shape))
             {
                 match &shape.shape.items {
                     Some(items) if arrays.len() < 32 => {
                         arrays.push(shape.shape);
-                        let (items, unknown) = members_of(items, shape.defs);
-                        out.partial |= unknown;
+                        let (items, lost) = members_of(items, shape.defs);
+                        unknown = lost;
                         for item in items {
-                            push(item, out, arrays);
+                            unknown |= push(item, out, arrays);
                         }
                     }
-                    _ => out.partial = true,
+                    _ => unknown = true,
                 }
             }
-            if shape.types.iter().any(|t| *t != JsonType::Array)
-                && !out
-                    .shapes
-                    .iter()
-                    .any(|s| std::ptr::eq(s.shape, shape.shape))
-            {
-                out.shapes.push(shape);
+            if shape.types.iter().any(|t| *t != JsonType::Array) {
+                out.add(shape);
             }
+            unknown
         }
-        let mut out = Ty {
-            partial: self.partial,
-            function: self.function,
-            ..Ty::default()
-        };
         let mut arrays = Vec::new();
+        let mut unknown = false;
         for shape in &self.shapes {
-            push(*shape, &mut out, &mut arrays);
+            unknown |= push(*shape, out, &mut arrays);
         }
-        out
+        unknown
     }
 
     /// The fields available on the (element) shapes, merged by name in first-seen order, each
@@ -576,7 +634,7 @@ impl<'s> Ty<'s> {
         for shape in &elements.shapes {
             let field = shape.shape.fields.get(name);
             miss |= shape.types.iter().any(|t| *t != JsonType::Object)
-                || !field.is_some_and(|f| f.required);
+                || !field.is_some_and(|f| f.required && !elements.sifted);
             if let Some(f) = field {
                 out = out.union(Ty::of(&f.shape, shape.defs));
             } else if let Some(other) = shape.shape.other_field(name) {
@@ -674,20 +732,76 @@ impl<'s> Ty<'s> {
         Some(out)
     }
 
-    fn all_field_values(&self) -> Ty<'s> {
+    /// What `*`, the step at `at`, gives of this value, one item: the values of the fields of an
+    /// object, or the items of an array. Where one of them is an array, the evaluation gives an
+    /// array of what they all hold, at every level, one of a single value or of none too; where
+    /// none is, it gives a sequence of them.
+    fn wildcard(&self, at: Span) -> Ty<'s> {
         let mut out = Ty {
-            partial: self.elements().partial,
+            partial: self.partial,
             function: self.function,
             ..Ty::default()
         };
-        for (_, f, defs) in self.fields() {
-            out = out.union(Ty::of(&f.shape, defs));
+        // Whether there may be no value to give, several, one that is an array, or none but
+        // empty arrays; and whether one always is an array.
+        let mut none = self.function || (self.shapes.is_empty() && !self.partial);
+        let (mut several, mut some_array, mut empty) = (false, false, false);
+        let mut array = !none && !self.partial;
+        let mut shapes = Gathered::default();
+        // `values` with whether each is always there; `many` where each stands for several.
+        let mut read = |values: Vec<(Ty<'s>, bool)>, many: bool| {
+            let there = |test: &dyn Fn(&Ty<'s>) -> bool| values.iter().any(|(v, t)| *t && test(v));
+            none |= !there(&|_| true);
+            array &= there(&Ty::always_array);
+            empty |= !there(&|v| !v.may_add_nothing() && !v.may_hold_empty_arrays());
+            several |= many || values.len() > 1;
+            for (value, _) in values {
+                some_array |= value.may_be_array();
+                out.partial |= value.gather_elements(&mut shapes) || value.partial;
+                out.function |= value.function;
+                out.sifted |= value.sifted;
+            }
+        };
+        if self.form != Form::Value {
+            let items = Ty {
+                form: Form::Value,
+                ..self.clone()
+            };
+            read(vec![(items, !self.empty)], true);
         }
-        for shape in self.elements().shapes {
-            for other in shape.shape.other_shapes() {
-                out = out.union(Ty::of(other, shape.defs));
+        let objects = match self.form {
+            Form::Array => &[],
+            _ => self.shapes.as_slice(),
+        };
+        for shape in objects {
+            if shape.types.contains(&JsonType::Array) {
+                let items = match &shape.shape.items {
+                    Some(items) => Ty::of(items, shape.defs),
+                    None => Ty::data(),
+                };
+                read(vec![(items, !empty_array(shape))], true);
+            }
+            if shape.is_object() {
+                let others = shape.shape.other_shapes();
+                let many = !others.is_empty();
+                let fields = (shape.shape.fields.values())
+                    .map(|f| (Ty::of(&f.shape, shape.defs), f.required && !self.sifted));
+                let others = (others.into_iter()).map(|s| (Ty::of(s, shape.defs), false));
+                read(fields.chain(others).collect(), many);
+            }
+            if !(shape.types.iter()).all(|t| matches!(t, JsonType::Array | JsonType::Object)) {
+                read(Vec::new(), false);
             }
         }
+        out.shapes = shapes.shapes;
+        out.form = match (array, some_array) {
+            (true, _) => Form::Array,
+            (false, true) => Form::Either,
+            (false, false) => Form::Value,
+        };
+        out.empty = some_array && empty;
+        out.sequence = (several && !array).then_some(at);
+        out.undefined = none.then_some(at);
         out
     }
 
@@ -695,18 +809,24 @@ impl<'s> Ty<'s> {
         let mut out = Ty {
             partial: self.partial,
             function: self.function,
+            sifted: self.sifted,
             ..Ty::default()
         };
         // Iterative, so that a deep schema cannot overflow the stack. `seen` holds the shapes
         // already collected: a recursive schema leads back to them.
         let mut seen: HashSet<*const Shape> = HashSet::new();
-        let mut pending = self.elements().shapes;
+        let elements = self.elements();
+        out.partial |= elements.partial;
+        let mut pending = elements.shapes;
         pending.reverse();
+        let mut found = Vec::new();
         while let Some(shape) = pending.pop() {
             if !seen.insert(shape.shape) {
                 continue;
             }
-            out.partial |= shape.types.is_empty();
+            // Nor is it told what an array holds whose items are not.
+            let array = shape.types.contains(&JsonType::Array);
+            out.partial |= shape.types.is_empty() || (array && shape.shape.items.is_none());
             out.shapes.push(shape);
             let mut below = Vec::new();
             let children = shape.shape.fields.values().map(|f| &f.shape);
@@ -718,7 +838,8 @@ impl<'s> Ty<'s> {
             };
             let items = shape.shape.items.as_deref().into_iter().chain(positions);
             for child in children.chain(others).chain(items) {
-                out.partial |= members(child, shape.defs, &mut below);
+                out.partial |= members(child, shape.defs, &mut found);
+                below.append(&mut found);
             }
             pending.extend(below.into_iter().rev());
         }
@@ -769,10 +890,11 @@ pub(crate) enum Event<'a, 's> {
         /// The `$name` node.
         node: &'a Node,
         name: &'a str,
-        /// The number of arguments, the value applied with `~>` included.
-        args: usize,
-        /// The span and type of each argument; `None` for a partial application.
-        types: Option<&'a [(Span, Ty<'s>)]>,
+        /// The span and type of each argument, the value applied with `~>` included.
+        types: &'a [(Span, Ty<'s>)],
+        /// Whether it is a partial application, `$name(?, …)`, each of whose arguments stands in
+        /// its place, the type of a `?` not known.
+        partial: bool,
         /// Whether a variable of the expression has the name where the call is.
         bound: bool,
     },
@@ -844,11 +966,14 @@ pub(crate) struct Walker<'s, 'v> {
     /// The variables of the tuples that the last path or block walked gives the path around it
     /// (`(items#$i.price).{'price': $, 'of': %.name, 'at': $i}`), whose steps after it see them.
     given: Scope<'s>,
+    /// Whether a filter may have kept an item twice: positions do, `items[[0, 0]]`.
+    twice: bool,
 }
 
 /// The assignments the walk has not come to yet, in the frames around the node it is at. A block
-/// and a call of a function have a frame each, and the expression has one: `:=` binds in the
-/// frame it is evaluated in, until the frame ends.
+/// and a call of a function have a frame each, as do the steps of a path that run over tuples
+/// ([`tuples_from`]), and the expression has one: `:=` binds in the frame it is evaluated in,
+/// until the frame ends.
 ///
 /// A function's body runs when it is called, so it sees what the frames around it assign after
 /// it: itself, and a function defined later. Any other node sees only what was assigned before.
@@ -917,6 +1042,14 @@ impl Frames {
                 NodeKind::Lambda(def) if !def.thunk => {
                     node.for_each_attr_child(|c| pending.push(c));
                 }
+                // So is what a path evaluates for each tuple.
+                NodeKind::Path { steps, .. } if tuples_from(steps) < steps.len() => {
+                    for_each_part(node, steps, |part, tuple| {
+                        if !tuple {
+                            pending.push(part);
+                        }
+                    });
+                }
                 _ => node.for_each_child(|c| pending.push(c)),
             }
         }
@@ -953,16 +1086,27 @@ impl Frames {
         std::mem::replace(&mut self.called, known)
     }
 
-    /// Puts in `scope` the names assigned inside `span`, in the innermost frame: by a node that
-    /// may evaluate its parts several times, or none, such as a path its steps and filters. A
-    /// part then sees what a later one assigned for the item before (`items.[$last, $last :=
-    /// price]`), and what follows the node may find the name with another value, or none.
-    /// Gives what [`Frames::repeated`] was, to put back after the node.
+    /// Puts in `scope` the names assigned inside `span`, in the innermost frame: by a part that
+    /// may be evaluated several times, or not at all, such as a step of a path with its filters.
+    /// It then sees what it assigned for the item before (`items.[$last, $last := price]`), and
+    /// what follows it may find the name with another value, or none. Gives what
+    /// [`Frames::repeated`] was, to put back after the part.
     fn enter_repeated(&mut self, span: Span, scope: &mut Scope<'_>) -> Known {
+        self.enter_repeated_but(span, |_| false, scope)
+    }
+
+    /// [`Frames::enter_repeated`] without the names whose assignment starts where `not` says:
+    /// in parts among those of `span` that are evaluated after them.
+    fn enter_repeated_but(
+        &mut self,
+        span: Span,
+        not: impl Fn(usize) -> bool,
+        scope: &mut Scope<'_>,
+    ) -> Known {
         let names = (self.later[self.frame..].iter().rev())
             .map(|(name, start)| (*start, name))
             .take_while(|(start, _)| *start < span.end)
-            .filter(|(start, _)| *start >= span.start);
+            .filter(|(start, _)| *start >= span.start && !not(*start));
         put(names, self.repeated, scope);
         let known = Known {
             start: span.start,
@@ -970,6 +1114,15 @@ impl Frames {
             scope: scope.len(),
         };
         std::mem::replace(&mut self.repeated, known)
+    }
+
+    /// The names assigned inside `span`, in the innermost frame.
+    fn assigned_in(&self, span: Span) -> Vec<String> {
+        (self.later[self.frame..].iter().rev())
+            .take_while(|(_, start)| *start < span.end)
+            .filter(|(_, start)| *start >= span.start)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 }
 
@@ -987,6 +1140,58 @@ fn put<'n>(names: impl Iterator<Item = (usize, &'n String)>, known: Known, scope
     };
     let new = names.filter(|(at, name)| !known.covers(*at) || again.contains(*name));
     scope.extend(new.map(|(_, name)| (name.clone(), Ty::unknown())));
+}
+
+/// Where the steps of a path start to run over tuples, each in a frame that holds what the steps
+/// before bound for its item (`@$v`, `#$i`, `%`) and what the step assigns: `steps.len()` where
+/// none does. An array constructor that starts the path is evaluated before them.
+fn tuples_from(steps: &[Node]) -> usize {
+    let first = (steps.iter().position(|s| s.attrs().tuple)).unwrap_or(steps.len());
+    let built = first == 0 && steps.first().is_some_and(|s| s.attrs().cons_array);
+    first + usize::from(built)
+}
+
+/// Calls `f` for each part of `path`, whose steps, `steps`, come to run over tuples, with whether
+/// it is evaluated for each tuple, in a frame of its own, or in the frame around the path: the
+/// steps before those, the terms of a sort that makes the tuples, which reads the items there
+/// are before them (`items^(price)#$i`), and the group-by of a path that may give nothing before
+/// it has tuples.
+fn for_each_part<'n>(path: &'n Node, steps: &'n [Node], mut f: impl FnMut(&'n Node, bool)) {
+    let from = tuples_from(steps);
+    for (i, step) in steps.iter().enumerate() {
+        match &step.kind {
+            NodeKind::Sort { terms } if i == from => {
+                terms.iter().for_each(|t| f(&t.expr, false));
+                step.for_each_attr_child(|c| f(c, true));
+            }
+            _ => f(step, i >= from),
+        }
+    }
+    let grouped = steps.first().is_some_and(|s| s.attrs().tuple);
+    path.for_each_attr_child(|c| f(c, grouped));
+}
+
+/// Whether `pattern`, that of a transform, gives each object once, and before those inside it:
+/// the update of an object then reads its fields as the value had them. A path of fields, `*`,
+/// one `**` and filters does; other expressions may give one twice (`[$, $]`, `items.%`).
+fn gives_each_once(pattern: &Node) -> bool {
+    let (mut everywhere, mut sorted) = (0, false);
+    let mut nodes = vec![pattern];
+    while let Some(node) = nodes.pop() {
+        if node.attrs().group.is_some() {
+            return false;
+        }
+        match &node.kind {
+            NodeKind::Path { steps, .. } => nodes.extend(steps),
+            NodeKind::Block { exprs, .. } if exprs.len() == 1 => nodes.extend(exprs),
+            NodeKind::Name { .. } | NodeKind::Wildcard => {}
+            NodeKind::Variable { name, .. } if name.is_empty() => {}
+            NodeKind::Descendant => everywhere += 1,
+            NodeKind::Sort { .. } => sorted = true,
+            _ => return false,
+        }
+    }
+    everywhere == 0 || (everywhere == 1 && !sorted)
 }
 
 /// Makes what was assigned since `mark` unknown: by a part that may not be evaluated, such as a
@@ -1012,6 +1217,7 @@ impl<'s, 'v> Walker<'s, 'v> {
             visit,
             frames: Frames::default(),
             given: Vec::new(),
+            twice: false,
         }
     }
 
@@ -1047,7 +1253,8 @@ impl<'s, 'v> Walker<'s, 'v> {
                 steps,
                 keep_singleton_array,
             } => {
-                let around = self.frames.enter_repeated(node.span, scope);
+                let around = self.frames.repeated;
+                let assigned = self.frames.assigned_in(node.span);
                 let mark = scope.len();
                 // Where the scope holds what the steps bind for each item: `@$v`, `#$i`, and what
                 // `%` refers to.
@@ -1056,17 +1263,18 @@ impl<'s, 'v> Walker<'s, 'v> {
                 let simple = first.is_some_and(Self::is_simple_step);
                 // A first step that looks no field up runs over the items of an array too, but
                 // for a variable, an array constructor, and the document, which is one item.
-                let runs = !simple
+                let by_item = !simple
                     && !ctx.document
-                    && ctx.may_be_array()
                     && first.is_some_and(|s| {
                         !matches!(s.kind, NodeKind::Variable { .. }) && !s.attrs().cons_array
                     });
+                let runs = by_item && ctx.may_be_array();
                 let mut cur = if runs { ctx.items() } else { ctx.clone() };
                 // The steps, and what they hold, are evaluated against the array itself, but for
                 // those after a variable that a focus binds, `$x@$v.(…)`: the document, still.
                 cur.document = ctx.document
                     && first.is_some_and(|s| matches!(s.kind, NodeKind::Variable { .. }));
+                cur.wrapped = false;
                 let mut result = Ty::unknown();
                 // Where the path may give nothing. Each step is walked against one item, and
                 // gives nothing where its result for an item may be undefined, a filter may
@@ -1105,8 +1313,20 @@ impl<'s, 'v> Walker<'s, 'v> {
                 // Whether a filter's test is not known, and may be positions: they may take one
                 // value twice.
                 let mut repeats = false;
-                // A step made tuples, this one or one before it.
-                let mut tuple = false;
+                // A step made tuples, this one or one before it: the steps from there on are
+                // evaluated for each, in a frame of its own, and the path gives the item of each,
+                // an array among them whole. An array constructor that starts the path makes none.
+                let from = tuples_from(steps);
+                let tuple_parts = || {
+                    let mut parts = Vec::new();
+                    for_each_part(node, steps, |part, tuple| {
+                        if tuple {
+                            parts.push(part);
+                        }
+                    });
+                    parts
+                };
+                let mut frame = None;
                 // The last step built an array for each item it ran over, which the path's
                 // sequence keeps whole.
                 let mut whole = false;
@@ -1118,18 +1338,62 @@ impl<'s, 'v> Walker<'s, 'v> {
                 let mut starts_empty = false;
                 let last = steps.len().saturating_sub(1);
                 for (i, step) in steps.iter().enumerate() {
+                    let cons = i == 0 && step.attrs().cons_array;
+                    let tuple = i >= from;
+                    let sorted = matches!(step.kind, NodeKind::Sort { .. });
+                    if i == from && !sorted {
+                        frame = Some(self.frames.enter(tuple_parts()));
+                    } else if i <= from {
+                        // Evaluated in the frame around the path, for each item; an array
+                        // constructor that starts the path, once.
+                        self.frames.repeated = around;
+                        if !cons {
+                            self.frames.enter_repeated(step.span, scope);
+                        }
+                    }
                     // A step that a parent operator (`%`) refers to binds the item it is
-                    // evaluated against, under the operator's label. The item is always there.
+                    // evaluated against, under the operator's label. The item is always there: an
+                    // item of an array, but for a document, which is one.
                     if let Some(label) = &step.attrs().ancestor_label {
-                        let item = if i == 0 { cur.elements() } else { cur.clone() };
+                        let mut item = match i {
+                            0 if !ctx.document => cur.items(),
+                            _ => cur.clone(),
+                        };
+                        item.document = false;
                         own.push(scope.len());
                         scope.push((label.clone(), item));
                     }
-                    let cons = i == 0 && step.attrs().cons_array;
+                    // Whether the step may run over several items.
+                    let over_items = several.is_some() || anything.is_some();
+                    // `*`, `**` and a name written as a text have filters and a group-by of their
+                    // own where they start the path, `*[0].id` and `'items'{type: price}.toy`, as
+                    // a step that is walked whole.
+                    let clauses = Self::is_simple_step(step)
+                        && (!step.attrs().predicate.is_empty() || step.attrs().group.is_some());
                     // An array constructor that starts the path is evaluated as it is alone,
-                    // over a document that is an array too.
-                    let over = if cons { ctx } else { &cur };
-                    let mut res = self.step(step, over, i == 0, scope);
+                    // over a document that is an array too, which `*` reads as one item, and so
+                    // does a name for its clauses, which read what all the items gave.
+                    let one = ctx.document && (clauses || matches!(step.kind, NodeKind::Wildcard));
+                    let assigned = scope.len();
+                    let mut res = if cons {
+                        let over = Ty {
+                            wrapped: true,
+                            ..ctx.clone()
+                        };
+                        self.step(step, &over, true, scope)
+                    } else {
+                        self.step(step, &cur, i == 0 && !one, scope)
+                    };
+                    if clauses {
+                        res = self.filtered(step, res, scope);
+                    }
+                    if tuple {
+                        // What the step assigned for a tuple, no other step finds.
+                        perhaps(scope, assigned);
+                    }
+                    if i == from && sorted {
+                        frame = Some(self.frames.enter(tuple_parts()));
+                    }
                     res.whole |= built && res.may_be_array();
                     built |= res.whole;
                     // A block around a path that a `%` after the block reaches gives its tuples.
@@ -1141,14 +1405,15 @@ impl<'s, 'v> Walker<'s, 'v> {
                     if i < last && res.partial {
                         unknown_before = unknown_before.or(Some(step.span));
                     }
-                    tuple |= step.attrs().tuple;
                     // An array constructor after the first step gives one array for each item,
-                    // which the next step reads whole (`items.[price].$count($)`); its filters
-                    // read the items.
-                    whole = i > 0
-                        && step.attrs().cons_array
-                        && matches!(step.kind, NodeKind::Array { .. })
-                        && step.attrs().stages.is_empty();
+                    // which the next step reads whole (`items.[price].$count($)`), and a sort
+                    // gives as it is; their filters read the items.
+                    whole = step.attrs().stages.is_empty()
+                        && match step.kind {
+                            NodeKind::Sort { .. } => whole,
+                            NodeKind::Array { .. } => i > 0 && step.attrs().cons_array,
+                            _ => false,
+                        };
                     built |= whole;
                     // An array the step may give: a shape of one, or a value built as one, such
                     // as a variable bound to an array constructor (`$p.($)`).
@@ -1161,7 +1426,9 @@ impl<'s, 'v> Walker<'s, 'v> {
                             NodeKind::Name { .. } | NodeKind::Wildcard | NodeKind::Descendant
                         )
                     });
-                    let empty = res.may_be_empty() || (lookup && res.may_hold_empty_arrays());
+                    // A sort gives each item as it is, an empty array too.
+                    let empty = (res.may_be_empty() && (lookup || !sorted))
+                        || (lookup && res.may_hold_empty_arrays());
                     if cons && i < last {
                         starts_empty = res.may_be_empty();
                         // A block that starts so is read as the constructor is, and gives the
@@ -1169,7 +1436,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                         if !res.always_array() {
                             undefined = undefined.or(Some(step.span));
                         }
-                    } else if !cons && !whole && empty && (i < last || several.is_some()) {
+                    } else if !cons && !whole && empty && (i < last || several.is_some() || tuple) {
                         // One the path builds is an item where it is empty too.
                         undefined = undefined.or(Some(step.span));
                     }
@@ -1190,7 +1457,6 @@ impl<'s, 'v> Walker<'s, 'v> {
                     // items one level down, as the path's sequence gives them, so that the
                     // items of `array<array<T>>` are arrays (`m.($count($))`), or tuples whose
                     // positions are known.
-                    let sorted = matches!(step.kind, NodeKind::Sort { .. });
                     let mut elements = if whole {
                         Ty {
                             whole,
@@ -1220,16 +1486,20 @@ impl<'s, 'v> Walker<'s, 'v> {
                     // Whether the value the next filter reads may hold several items, and the
                     // filter that may have kept several: a number takes one item, which holds
                     // several where it is an array (`matrix[0][x > 0]`).
-                    let mut over_several = res.may_hold_several();
+                    let mut over_several = res.may_hold_several() || (tuple && over_items);
                     let mut kept_several = None;
                     let stages = &step.attrs().stages;
                     // The step's position and focus are bound before its filters, which read
                     // them; a filter after a focus (`items@$v[...]`) is evaluated against the
-                    // context of the step, as jsonata-js evaluates it over the tuples.
+                    // context of the step, as jsonata-js evaluates it over the tuples. For the
+                    // first step that is one item of an array, as for `%` above.
+                    if i == 0 && step.attrs().focus.is_some() && (simple || cons) && !ctx.document {
+                        cur = cur.items();
+                    }
                     if let Some(index) = &step.attrs().index {
                         (self.visit)(Event::Bind { name: index });
                         own.push(scope.len());
-                        scope.push((index.clone(), Ty::literal(JsonType::Number)));
+                        scope.push((index.clone(), Ty::literal(JsonType::Integer)));
                     }
                     if let Some(focus) = &step.attrs().focus {
                         (self.visit)(Event::Bind { name: focus });
@@ -1240,7 +1510,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                         if let Stage::Index { var, .. } = stage {
                             (self.visit)(Event::Bind { name: var });
                             own.push(scope.len());
-                            scope.push((var.clone(), Ty::literal(JsonType::Number)));
+                            scope.push((var.clone(), Ty::literal(JsonType::Integer)));
                         }
                         if let Stage::Filter {
                             expr,
@@ -1259,19 +1529,40 @@ impl<'s, 'v> Walker<'s, 'v> {
                             } else {
                                 &reads
                             };
+                            // In the frame of a tuple, the test may find what it assigned
+                            // itself, for all that is told here.
+                            let repeated = self.frames.repeated;
+                            if tuple {
+                                self.frames.enter_repeated(*span, scope);
+                            }
+                            let assigned = scope.len();
                             let test = self.walk(expr, over, scope);
+                            if tuple {
+                                perhaps(scope, assigned);
+                                self.frames.repeated = repeated;
+                            }
                             undefined = undefined.or(Some(*span));
                             let number = Self::number_filter(expr);
                             if number {
                                 kept_several = None;
+                                if tuple {
+                                    // One tuple of all those there are.
+                                    (several, anything, sequence) = (None, None, None);
+                                    otherwise = false;
+                                }
                             } else if over_several || test.may_be_positions() {
                                 kept_several = Some(*span);
                             }
-                            repeats |= !number && test.partial;
+                            let positions = !number && test.partial;
+                            repeats |= positions;
+                            self.twice |= positions || test.may_be_positions();
                             let literal =
                                 Self::literal_index(Some(stage)).filter(|_| literal_so_far);
                             literal_so_far = literal.is_some();
+                            // Of tuples, it is the position among the items of all the arrays
+                            // the step gave.
                             let position = match (&kept, literal) {
+                                (_, Some(_)) if tuple && (over_items || kept.is_some()) => None,
                                 (Some(kept), Some(index)) => kept.item_at(index),
                                 (None, Some(index)) => res.item_at(index).filter(|_| {
                                     *one_array.get_or_insert_with(|| {
@@ -1286,7 +1577,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                             };
                             let item = position.unwrap_or(reads);
                             if number {
-                                over_several = item.may_hold_several();
+                                over_several = !tuple && item.may_hold_several();
                             }
                             kept = Some(item);
                             // A position bound between two filters changes nothing the second reads.
@@ -1294,9 +1585,9 @@ impl<'s, 'v> Walker<'s, 'v> {
                             let chained = rest.any(|s| matches!(s, Stage::Filter { .. }));
                             next = Held::after(expr, &test, *constant, true);
                             // Of tuples, a position takes one, whose item is read whole
-                            // (`rows#$i[1].($count($))`).
-                            if tuple && next == Held::Value {
-                                next = Held::Either;
+                            // (`rows#$i[1].($count($))`), as is that of each one a test kept.
+                            if tuple {
+                                next = Held::Sequence;
                             }
                             held = if chained { next } else { Held::Value };
                         }
@@ -1339,20 +1630,22 @@ impl<'s, 'v> Walker<'s, 'v> {
                     // A filter gives the items it keeps, and a sort all of them: arrays among
                     // them stay whole, but for one alone.
                     if let Some(kept) = &mut kept {
-                        kept.whole = kept_several.is_some() && kept.may_be_array();
+                        let several = if tuple { sequence } else { kept_several };
+                        kept.whole = several.is_some() && kept.may_be_array();
+                    } else if tuple && !whole {
+                        // The items of the arrays the step gave, a tuple each.
+                        if res.may_be_array() {
+                            sequence = sequence.or(Some(step.span));
+                        }
+                        kept = Some(Ty {
+                            whole: sequence.is_some() && elements.may_be_array(),
+                            ..elements.clone()
+                        });
                     }
-                    let mut res = kept.unwrap_or_else(|| Ty {
+                    let res = kept.unwrap_or_else(|| Ty {
                         whole: res.whole || (sorted && sequence.is_some() && res.may_be_array()),
                         ..res
                     });
-                    // Other steps are walked whole, group-by included.
-                    if let Some(group) = &step.attrs().group
-                        && Self::is_simple_step(step)
-                    {
-                        let several = sequence.is_some() || res.may_hold_several();
-                        res = self.object(&group.pairs, &elements, several, &own, scope);
-                        elements = res.clone();
-                    }
                     if step.attrs().focus.is_some() {
                         bound = true;
                     } else {
@@ -1368,11 +1661,18 @@ impl<'s, 'v> Walker<'s, 'v> {
                         || anything.is_some()
                         || repeats
                         || (!simple && ctx.partial);
+                    self.frames.repeated = match frame {
+                        Some(_) => Known::default(),
+                        None => around,
+                    };
                     result = self.object(&group.pairs, &cur, several, &own, scope);
                 } else {
                     if !result.partial {
                         undefined = undefined.or(unknown_before);
                     }
+                    // One value for each item of a context that may be an array, for all that is
+                    // told of it: `$count(a).$string()` in a step over what is not known.
+                    result.partial |= by_item && !runs && ctx.partial;
                     result.undefined = undefined;
                     result.sequence = sequence;
                     result.by_group = several.is_some() && !otherwise;
@@ -1404,8 +1704,10 @@ impl<'s, 'v> Walker<'s, 'v> {
                         result.whole = true;
                     }
                     // `[]` keeps the result an array: the path's own, and that after a sort,
-                    // which is the node's. An array constructor's is then an item.
+                    // which is the node's. An array constructor's is then an item, as is that of
+                    // the one tuple a position took (`id.%.rows[0][]`).
                     if *keep_singleton_array || node.attrs().keep_array {
+                        result.whole |= frame.is_some() && result.may_be_array();
                         result = result.keep_array();
                     }
                 }
@@ -1424,7 +1726,12 @@ impl<'s, 'v> Walker<'s, 'v> {
                     self.given.extend(own.iter().map(|&i| scope[i].clone()));
                 }
                 scope.truncate(mark);
+                if let Some(frame) = frame {
+                    self.frames.leave(frame);
+                }
                 self.frames.repeated = around;
+                // What follows the path may find what it assigned.
+                scope.extend(assigned.into_iter().map(|name| (name, Ty::unknown())));
                 if tuples {
                     // Those may be the context, and any step's value, or the items of an array
                     // that a step gave (`id#$i.[$uppercase]` is a function).
@@ -1440,7 +1747,10 @@ impl<'s, 'v> Walker<'s, 'v> {
             }
             NodeKind::Variable { name, .. } => {
                 let ty = match name.as_str() {
-                    "" => ctx.clone(),
+                    "" => Ty {
+                        wrapped: false,
+                        ..ctx.clone()
+                    },
                     "$" => self.root.clone(),
                     other => self.lookup(other, scope),
                 };
@@ -1495,9 +1805,13 @@ impl<'s, 'v> Walker<'s, 'v> {
                     | BinaryOp::Sub
                     | BinaryOp::Mul
                     | BinaryOp::Div
-                    | BinaryOp::Mod => Ty::literal(JsonType::Number)
-                        .or_undefined(either)
-                        .unknown_if(unknown),
+                    | BinaryOp::Mod => {
+                        // Only a division gives a fraction of whole numbers.
+                        let whole = left.whole_numbers() && right.whole_numbers();
+                        Ty::number(whole && *op != BinaryOp::Div)
+                            .or_undefined(either)
+                            .unknown_if(unknown)
+                    }
                     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                         Ty::literal(JsonType::Boolean)
                             .or_undefined(either)
@@ -1517,7 +1831,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                             (Some(first), Some(last)) => first <= last,
                             _ => false,
                         };
-                        Ty::literal(JsonType::Number)
+                        Ty::literal(JsonType::Integer)
                             .into_array(!some)
                             .or_undefined(either.or(unknown.then_some(node.span)))
                     }
@@ -1532,7 +1846,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     ty: &ty,
                     scope,
                 });
-                Ty::literal(JsonType::Number)
+                Ty::number(ty.whole_numbers())
                     .or_undefined(ty.undefined)
                     .unknown_if(ty.partial)
             }
@@ -1570,14 +1884,8 @@ impl<'s, 'v> Walker<'s, 'v> {
             NodeKind::Object { pairs } => {
                 let several = !ctx.document && ctx.may_be_array();
                 let mut item = if several { ctx.items() } else { ctx.clone() };
-                item.document = false;
-                let around = self.frames.repeated;
-                if several {
-                    self.frames.enter_repeated(node.span, scope);
-                }
-                let object = self.object(pairs, &item, several, &[], scope);
-                self.frames.repeated = around;
-                object
+                (item.document, item.wrapped) = (false, false);
+                self.object(pairs, &item, several, &[], scope)
             }
             NodeKind::Condition {
                 condition,
@@ -1649,17 +1957,22 @@ impl<'s, 'v> Walker<'s, 'v> {
             }
             NodeKind::Partial { procedure, args } => {
                 self.walk(procedure, ctx, scope);
-                if let NodeKind::Variable { name, .. } = &procedure.kind {
+                let name = match &procedure.kind {
+                    NodeKind::Variable { name, .. } => Some(name),
+                    _ => None,
+                };
+                let bound = name.is_some_and(|n| scope.iter().any(|(v, _)| v == n));
+                let types: Vec<_> = (args.iter())
+                    .map(|a| (a.span, self.walk(a, ctx, scope)))
+                    .collect();
+                if let Some(name) = name {
                     (self.visit)(Event::Call {
                         node: procedure,
                         name,
-                        args: args.len(),
-                        types: None,
-                        bound: scope.iter().any(|(v, _)| v == name),
+                        types: &types,
+                        partial: true,
+                        bound,
                     });
-                }
-                for a in args {
-                    self.walk(a, ctx, scope);
                 }
                 Ty::unknown()
             }
@@ -1694,6 +2007,21 @@ impl<'s, 'v> Walker<'s, 'v> {
                         let ty = self.call(rhs.span, rhs, &[], Some((lhs.span, value)), ctx, scope);
                         if composed { Ty::unknown() } else { ty }
                     }
+                    // A copy of `x`, changed: undefined where `x` is.
+                    NodeKind::Transform(def) if bare => {
+                        let composed = value.may_be_function();
+                        let input = if composed {
+                            Ty::unknown()
+                        } else {
+                            value.given()
+                        };
+                        let copy = self.transform(rhs, def, &input, scope);
+                        if composed {
+                            Ty::unknown()
+                        } else {
+                            copy.or_undefined(value.undefined)
+                        }
+                    }
                     _ => {
                         self.walk(rhs, ctx, scope);
                         Ty::unknown()
@@ -1703,32 +2031,15 @@ impl<'s, 'v> Walker<'s, 'v> {
             // The call in tail position of a function, evaluated in the function's frame.
             NodeKind::Lambda(def) if def.thunk => self.walk(&def.body, ctx, scope),
             NodeKind::Lambda(def) => {
-                self.lambda(def, &[], ctx, scope);
+                self.lambda(def, &[], false, ctx, scope);
                 Ty::unknown()
             }
-            // Its parts are evaluated where it is applied, in the frame around it.
+            // What it is applied to is not told here, where nothing applies it.
             NodeKind::Transform(def) => {
-                let repeated = self.frames.enter_repeated(node.span, scope);
-                let mark = scope.len();
-                let called = self.frames.enter_function(scope);
-                // What that put in the scope has no type either.
-                self.frames.repeated.scope = scope.len();
-                let matches = self.walk(&def.pattern, ctx, scope).elements();
-                self.walk(&def.update, &matches, scope);
-                if let Some(d) = &def.delete {
-                    self.walk(d, &matches, scope);
-                }
-                scope.truncate(mark);
-                self.frames.called = called;
-                self.frames.repeated = repeated;
+                self.transform(node, def, &Ty::unknown(), scope);
                 Ty::unknown()
             }
-            NodeKind::Sort { terms } => {
-                for t in terms {
-                    self.walk(&t.expr, ctx, scope);
-                }
-                ctx.clone()
-            }
+            NodeKind::Sort { .. } => self.step(node, ctx, false, scope),
             NodeKind::String { .. } => Ty::literal(JsonType::String),
             NodeKind::Template { parts } => {
                 for part in parts {
@@ -1738,7 +2049,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                 }
                 Ty::literal(JsonType::String)
             }
-            NodeKind::Number { .. } => Ty::literal(JsonType::Number),
+            NodeKind::Number { value } => Ty::number(value.fract() == 0.0),
             NodeKind::Bool { .. } => Ty::literal(JsonType::Boolean),
             NodeKind::Null => Ty::literal(JsonType::Null),
             // A function of a string; an argument of `$match` or `$replace` that is known.
@@ -1752,6 +2063,42 @@ impl<'s, 'v> Walker<'s, 'v> {
             NodeKind::Placeholder | NodeKind::Error { .. } => Ty::unknown(),
         };
         self.filtered(node, ty, scope)
+    }
+
+    /// Walks the parts of the transform `node`, applied to a value of type `input`, and gives the
+    /// type of what it gives: a copy whose fields are not told, as the update may change any.
+    /// The parts are evaluated in the frame around the transform.
+    fn transform(
+        &mut self,
+        node: &Node,
+        def: &TransformDef,
+        input: &Ty<'s>,
+        scope: &mut Scope<'s>,
+    ) -> Ty<'s> {
+        let repeated = self.frames.enter_repeated(node.span, scope);
+        let mark = scope.len();
+        let called = self.frames.enter_function(scope);
+        // What that put in the scope has no type either.
+        self.frames.repeated.scope = scope.len();
+        // The update runs for each value the pattern gives, one that an update before it may have
+        // changed where the pattern gives a value twice.
+        let twice = std::mem::take(&mut self.twice);
+        let mut matches = self.walk(&def.pattern, input, scope).read_items();
+        matches.partial |= self.twice || !gives_each_once(&def.pattern);
+        self.twice |= twice;
+        let update = self.walk(&def.update, &matches, scope);
+        if let Some(delete) = &def.delete {
+            // It reads the value once updated.
+            matches.partial = true;
+            self.walk(delete, &matches, scope);
+        }
+        scope.truncate(mark);
+        self.frames.called = called;
+        self.frames.repeated = repeated;
+        Ty {
+            function: input.function || update.function,
+            ..Ty::data()
+        }
     }
 
     /// The type of `node`, whose value before its filters and its group-by is typed as `ty`.
@@ -1794,6 +2141,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     None => {
                         let number = Self::number_filter(expr);
                         repeats |= !number && test.partial;
+                        self.twice |= !number && (test.partial || test.may_be_positions());
                         let several = ty.may_hold_several() || test.may_be_positions();
                         let sequence = (!number && several).then_some(*span);
                         let mut kept = held.read(&ty);
@@ -1846,8 +2194,25 @@ impl<'s, 'v> Walker<'s, 'v> {
     ) -> Ty<'s> {
         let mut object = Ty::data();
         let mark = scope.len();
+        // The keys are evaluated for every item before any value, which is for each group.
+        let around = self.frames.repeated;
+        let over = |part: fn(&(Node, Node)) -> &Node| {
+            let (first, last) = (pairs.first()?, pairs.last()?);
+            several.then(|| part(first).span.to(part(last).span))
+        };
+        if let Some(keys) = over(|(k, _)| k) {
+            let of_a_value = |at: usize| {
+                let next = pairs.partition_point(|(_, v)| v.span.end <= at);
+                pairs.get(next).is_some_and(|(_, v)| v.span.start <= at)
+            };
+            self.frames.enter_repeated_but(keys, of_a_value, scope);
+        }
         for (k, _) in pairs {
             self.walk(k, item, scope);
+        }
+        self.frames.repeated = around;
+        if let Some(values) = over(|(_, v)| v) {
+            self.frames.enter_repeated(values, scope);
         }
         for &i in tuple {
             let mut ty = std::mem::take(&mut scope[i].1);
@@ -1869,6 +2234,7 @@ impl<'s, 'v> Walker<'s, 'v> {
         for (_, v) in pairs {
             object.function |= self.walk(v, &group, scope).function;
         }
+        self.frames.repeated = around;
         perhaps(scope, mark);
         object
     }
@@ -1899,23 +2265,19 @@ impl<'s, 'v> Walker<'s, 'v> {
                 }
                 ty
             }
-            // The values of the fields: several where an object may have more than one.
-            NodeKind::Wildcard => {
-                let miss = ctx.may_have_no_fields();
-                let mut ty = ctx
-                    .all_field_values()
-                    .or_undefined(miss.then_some(step.span));
-                let others =
-                    (ctx.elements().shapes.iter()).any(|s| !s.shape.other_shapes().is_empty());
-                if others || ctx.fields().len() > 1 {
-                    ty.sequence = Some(step.span);
-                }
-                // An array among the items gives its own, at every level (`rows.*`).
-                if in_arrays(ctx) {
-                    ty = ty.union(ctx.elements()).or_undefined(Some(step.span));
-                    ty.sequence = Some(step.span);
+            NodeKind::Wildcard if ctx.wrapped => {
+                let mut ty = ctx.elements();
+                if ctx.may_be_array() {
+                    (ty.form, ty.empty) = (Form::Either, true);
+                    (ty.undefined, ty.sequence) = (Some(step.span), Some(step.span));
                 }
                 ty
+            }
+            NodeKind::Wildcard => {
+                let over = first && ctx.may_be_array();
+                let item = if over { ctx.items() } else { ctx.clone() };
+                let none = (over && ctx.may_be_empty()).then_some(step.span);
+                item.wildcard(step.span).or_undefined(none)
             }
             // Descendants are not told apart: any may be missing, and there may be several.
             NodeKind::Descendant => {
@@ -1923,9 +2285,12 @@ impl<'s, 'v> Walker<'s, 'v> {
                 ty.sequence = Some(step.span);
                 ty
             }
+            // One item is not compared, and a term is evaluated where those before it are equal.
             NodeKind::Sort { terms } => {
-                for t in terms {
-                    self.walk(&t.expr, ctx, scope);
+                for term in terms {
+                    let mark = scope.len();
+                    self.walk(&term.expr, ctx, scope);
+                    perhaps(scope, mark);
                 }
                 ctx.clone()
             }
@@ -1992,22 +2357,30 @@ impl<'s, 'v> Walker<'s, 'v> {
     }
 
     /// Walks a lambda whose parameters have the types `hints`, unknown past them, and gives the
-    /// type of its body.
+    /// type of its body. One that may be called later, and not at once (`now`), may find what is
+    /// assigned after it.
     fn lambda(
         &mut self,
         def: &LambdaDef,
         hints: &[Ty<'s>],
+        now: bool,
         ctx: &Ty<'s>,
         scope: &mut Scope<'s>,
     ) -> Ty<'s> {
         let mark = scope.len();
-        let called = self.frames.enter_function(scope);
+        let called = match now {
+            true => self.frames.called,
+            false => self.frames.enter_function(scope),
+        };
         for (i, p) in def.params.iter().enumerate() {
             (self.visit)(Event::Bind { name: p });
             scope.push((p.clone(), hints.get(i).cloned().unwrap_or_else(Ty::unknown)));
         }
         let around = self.frames.enter([&def.body]);
-        let function = std::mem::replace(&mut self.frames.function, self.frames.frame);
+        let function = self.frames.function;
+        if !now {
+            self.frames.function = self.frames.frame;
+        }
         let ty = self.walk(&def.body, ctx, scope);
         self.frames.function = function;
         self.frames.leave(around);
@@ -2050,6 +2423,11 @@ impl<'s, 'v> Walker<'s, 'v> {
         };
         // The function is read before its arguments, which may assign its name.
         let bound = name.is_some_and(|n| scope.iter().any(|(v, _)| v == n));
+        let builtin = name.filter(|n| {
+            !bound
+                && built_ins().iter().any(|f| f.name == *n)
+                && !self.externals.iter().any(|(v, _)| v == n)
+        });
         let mut typed: Vec<(Span, Ty<'s>)> = applied.into_iter().collect();
         // Whether the arguments may give the result a function: one is, or holds one, but for a
         // callback that gives none.
@@ -2059,17 +2437,31 @@ impl<'s, 'v> Walker<'s, 'v> {
             match &arg.kind {
                 NodeKind::Lambda(def) if typed.len() == 1 => {
                     // Type the parameters of callbacks from the array they iterate over, one
-                    // level: the items of an array of arrays are arrays.
+                    // level: the items of an array of arrays are arrays. These functions call it
+                    // at once, where another may keep it, `$append([], function(){…})`.
                     let elements = first.read_items();
-                    let hints = match name {
+                    let hints = match builtin {
                         Some("map" | "filter" | "single") => {
-                            vec![elements, Ty::literal(JsonType::Number), first]
+                            Some(vec![elements, Ty::literal(JsonType::Integer), first])
                         }
-                        Some("sort") => vec![elements.clone(), elements],
-                        Some("reduce") => vec![Ty::unknown(), elements],
-                        _ => Vec::new(),
+                        Some("sort") => Some(vec![elements.clone(), elements]),
+                        Some("reduce") => Some(vec![Ty::unknown(), elements]),
+                        Some("each" | "sift") => Some(Vec::new()),
+                        _ => None,
                     };
-                    function |= self.lambda(def, &hints, ctx, scope).function;
+                    let now = hints.is_some();
+                    let hints = hints.unwrap_or_default();
+                    function |= self.lambda(def, &hints, now, ctx, scope).function;
+                    typed.push((arg.span, Ty::unknown()));
+                }
+                // A transform is given each item.
+                NodeKind::Transform(def)
+                    if typed.len() == 1
+                        && matches!(builtin, Some("map" | "filter" | "single"))
+                        && arg.attrs().predicate.is_empty()
+                        && arg.attrs().group.is_none() =>
+                {
+                    function |= (self.transform(arg, def, &first.read_items(), scope)).function;
                     typed.push((arg.span, Ty::unknown()));
                 }
                 _ => {
@@ -2086,8 +2478,8 @@ impl<'s, 'v> Walker<'s, 'v> {
             (self.visit)(Event::Call {
                 node: procedure,
                 name,
-                args: typed.len(),
-                types: Some(&typed),
+                types: &typed,
+                partial: false,
                 bound,
             });
         }
@@ -2098,12 +2490,7 @@ impl<'s, 'v> Walker<'s, 'v> {
             return ty.clone();
         }
         let types: Vec<Ty<'s>> = typed.into_iter().map(|(_, t)| t).collect();
-        let builtin = name.is_some_and(|n| {
-            !bound
-                && built_ins().iter().any(|f| f.name == n)
-                && !self.externals.iter().any(|(v, _)| v == n)
-        });
-        let Some(name) = name.filter(|_| builtin) else {
+        let Some(name) = builtin else {
             return Ty::unknown();
         };
         // An argument left out is the context, where the signature allows it, which is there:
@@ -2198,6 +2585,11 @@ impl<'s, 'v> Walker<'s, 'v> {
                 ty.sequence = Some(span);
                 ty
             }
+            // One object, which has some of its fields.
+            "sift" => Ty {
+                sifted: true,
+                ..first().read_items()
+            },
             _ if PASSTHROUGH.contains(&name) => first(),
             _ if OPAQUE.contains(&name) => Ty {
                 function: function || name == "eval",
@@ -2205,7 +2597,14 @@ impl<'s, 'v> Walker<'s, 'v> {
             },
             // The type its signature gives.
             _ => match result_symbol(name) {
-                Some('n') => Ty::literal(JsonType::Number),
+                Some('n') => {
+                    let first = if context == 1 {
+                        Some(ctx)
+                    } else {
+                        types.first()
+                    };
+                    Ty::number(gives_whole(name, first, types.len()))
+                }
                 Some('s') => Ty::literal(JsonType::String),
                 Some('b') => Ty::literal(JsonType::Boolean),
                 _ => Ty::data(),
@@ -2262,8 +2661,26 @@ fn result_symbol(name: &str) -> Option<char> {
     chars.next().is_none().then_some(c)
 }
 
+/// Whether the number that a call of the built-in function `name` gives surely has no fraction:
+/// `first` is what its first parameter takes, and `args` the number of arguments.
+fn gives_whole(name: &str, first: Option<&Ty<'_>>, args: usize) -> bool {
+    let whole = || first.is_some_and(Ty::whole_numbers);
+    match name {
+        "count" | "length" | "floor" | "ceil" | "millis" | "toMillis" | "parseInteger" => true,
+        "abs" | "sum" | "max" | "min" => whole(),
+        // To the whole number, without a precision.
+        "round" => args < 2 || whole(),
+        // The number a text writes may have one.
+        "number" => {
+            let text = |s: &Sh<'_>| s.types.contains(&JsonType::String);
+            whole() && !first.is_some_and(|t| t.elements().shapes.iter().any(text))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `shape`, an array, may be empty: it has no `minItems` of at least 1.
-fn empty(shape: &Sh<'_>) -> bool {
+fn empty_array(shape: &Sh<'_>) -> bool {
     shape.shape.min_items.is_none_or(|n| n == 0)
 }
 

@@ -166,7 +166,7 @@ fn definitions_that_refer_to_each_other() {
         uses(&unknown, "x.a")["input"],
         json!({
             "$": {"types": ["object"]},
-            "x": {"unknown": true},
+            "x": {"unknown": true, "required": false},
             "x.a": {"unknown": true, "whole": true}
         })
     );

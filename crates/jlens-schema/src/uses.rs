@@ -15,7 +15,9 @@ use serde_json::Value as JsonValue;
 
 use crate::kept;
 use crate::service::{LanguageService, field_insert};
-use crate::shape::{Definitions, JsonType, Schema, Sh, Shape, members, members_of, summary};
+use crate::shape::{
+    Definitions, JsonType, Schema, Sh, Shape, UNKNOWN, in_order, members, members_of, summary,
+};
 
 /// The path of a value itself: the input, or a variable.
 const ROOT: &str = "$";
@@ -23,11 +25,17 @@ const ROOT: &str = "$";
 /// What an expression uses of the schema of its input and of each variable, given by
 /// [`LanguageService::uses`].
 ///
-/// Each value read is a map from paths to what the schema says there ([`Use`]). A path is
-/// written as [`Schema::shape_at`](crate::Schema::shape_at) reads it: `$` is the value itself,
-/// `items[].type` the field `type` of the items of `items`, and a name that is not a plain one
-/// is written between backquotes. Every value on the way to a field read has its own path, and
-/// so do the items of an array.
+/// Each value read is a map from paths to what the schema says there ([`Use`]). In a path, `$` is
+/// the value itself, `items[].type` the field `type` of the items of `items`, and a name that is
+/// not a plain one is written between backquotes. Every value on the way to a field read has its
+/// own path, and so do the items of an array.
+///
+/// What the schema describes without a name has a path too: `prices.*` for the fields that
+/// `prices` does not list and may have ([`Shape::other_fields`]), `headers./^x-/` for those whose
+/// name a pattern matches, both under a value read whole, and `point[0]` for the item at a position
+/// of a tuple ([`Shape::prefix_items`]), beside `point[]`, its items at any.
+/// [`Schema::shape_at`](crate::Schema::shape_at) reads the paths that have no pattern and no
+/// position.
 ///
 /// Its JSON form is `{"input": {path: Use}, "bindings": {name: {path: Use}}, "everyBinding":
 /// true}`, without `input` when the expression does not read it and without `everyBinding`
@@ -90,7 +98,8 @@ impl Uses {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Use {
     /// The schema says nothing of this path: there is no schema for the value, or the field
-    /// is not one of those it declares. Nothing else is set then, but `whole`.
+    /// is not one of those it declares. Nothing else is set then, but `whole`, and `required`
+    /// for a field that the object may have all the same.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unknown: bool,
     /// The expression reads the value whole (`*`, `**`, `$eval`, an operand, the result),
@@ -118,11 +127,17 @@ pub struct Use {
     /// The string format of the value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    /// Whether the object that holds the field requires it; `None` for a path that is not a
-    /// field: the value itself, the items of an array. A field is always there only when the
-    /// fields on its way, which have their own paths, are required too.
+    /// Whether the object that holds the field requires it: `false` for one that the schema
+    /// does not name and the object may have ([`Shape::other_fields`]). `None` for a field that
+    /// the object does not have (`W0201`), and for a path that is not a field: the value itself,
+    /// the items of an array. A field is always there only when the fields on its way, which
+    /// have their own paths, are required too, and the arrays among them always have an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<bool>,
+    /// The fewest items the array has ([`Shape::min_items`]); `None` when it may be empty, or
+    /// is not one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<u64>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -131,8 +146,8 @@ fn is_false(b: &bool) -> bool {
 
 impl Use {
     /// What the schema says of a value that may have any of `shapes`: the types of all, the
-    /// values any lists, and the first domain and format.
-    fn of(shapes: &[Sh], required: Option<bool>) -> Use {
+    /// values any lists, the first domain and format, and the fewest items of the arrays.
+    fn of(shapes: &[Sh]) -> Use {
         let mut types: Vec<JsonType> = Vec::new();
         let mut enumeration: Option<Vec<JsonValue>> = None;
         for shape in shapes {
@@ -155,7 +170,7 @@ impl Use {
         if shapes.iter().any(|shape| shape.types.is_empty()) {
             types.clear();
         } else if shapes.len() > 1 {
-            types.sort();
+            in_order(&mut types);
         }
         Use {
             unknown: false,
@@ -170,7 +185,14 @@ impl Use {
                 }),
             domain: shapes.iter().find_map(|shape| shape.domain.clone()),
             format: shapes.iter().find_map(|shape| shape.format.clone()),
-            required,
+            required: None,
+            min_items: (shapes.iter())
+                .filter(|shape| shape.types.contains(&JsonType::Array))
+                .map(|shape| shape.min_items.unwrap_or(0))
+                .min()
+                .filter(|least| *least > 0)
+                // One that a JavaScript number and a `long` of Java hold: no array has as many.
+                .map(|least| least.min(u32::MAX.into())),
         }
     }
 }
@@ -188,6 +210,43 @@ struct Place<'a> {
     required: Option<bool>,
 }
 
+impl<'a> Place<'a> {
+    fn new(required: Option<bool>) -> Place<'a> {
+        Place {
+            shapes: Some(Vec::new()),
+            written: Vec::new(),
+            required,
+        }
+    }
+
+    /// What the schema says nothing of.
+    fn unknown() -> Place<'a> {
+        Place {
+            shapes: None,
+            ..Place::new(None)
+        }
+    }
+
+    /// Adds `shape`, written at the place: the value may have the shapes it stands for, and is
+    /// not known where they are not.
+    fn add(&mut self, shape: &'a Shape, defs: &'a Definitions) {
+        self.written.push(Sh { shape, defs });
+        let unknown = |all| members(shape, defs, all);
+        if self.shapes.as_mut().is_none_or(unknown) {
+            self.shapes = None;
+        }
+    }
+
+    /// Adds the shape of a field that the schema does not name ([`Shape::other_fields`]): one that
+    /// says nothing leaves the value not known.
+    fn add_other(&mut self, shape: &'a Shape, defs: &'a Definitions) {
+        self.add(shape, defs);
+        if *shape == Shape::default() {
+            self.shapes = None;
+        }
+    }
+}
+
 /// One value to describe.
 struct Pending<'a> {
     place: Place<'a>,
@@ -199,10 +258,15 @@ struct Pending<'a> {
     arrays: Vec<*const Shape>,
 }
 
-/// The values under those read whole, still to describe: the nearest to the value read whole
-/// first, then in the order of their paths, so that where the listing of a recursive schema
-/// stops does not depend on the order the schema is written in.
-type Below<'a> = BTreeMap<(usize, usize, String), Place<'a>>;
+/// The values under those read whole, still to describe: those that the schema names before the
+/// others ([`add_others`]), the nearest to the value read whole first, then in the order of their
+/// paths, so that where the listing of a recursive schema stops does not depend on the order the
+/// schema is written in.
+type Below<'a> = BTreeMap<(Level, String), Place<'a>>;
+
+/// Which of the values read whole one is under, whether the schema names it, and how many steps
+/// lead to it from there.
+type Level = (usize, bool, usize);
 
 /// The shapes a value of `shape` may have; `None` when a reference leaves them unknown.
 fn shapes_of<'a>(shape: &'a Shape, defs: &'a Definitions) -> Option<Vec<Sh<'a>>> {
@@ -221,40 +285,24 @@ fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
     let mut hidden = None;
     let mut lacking = false;
     for shape in shapes {
-        let (field, is_required, unknown) = match shape.shape.fields.get(name) {
-            Some(field) => {
-                hidden.get_or_insert(crate::shape::hidden(&field.shape, shape.defs));
-                (&field.shape, field.required, false)
-            }
-            None => match shape.shape.other_field(name) {
-                Some(other) => (other, false, *other == Shape::default()),
-                None => {
-                    lacking = true;
-                    continue;
-                }
-            },
+        let field = shape.shape.fields.get(name);
+        let other = match field {
+            Some(_) => None,
+            None => shape.shape.other_field(name),
         };
-        let (place, _) = found.get_or_insert_with(|| {
-            let place = Place {
-                shapes: Some(Vec::new()),
-                written: Vec::new(),
-                required: Some(true),
-            };
-            (place, false)
-        });
-        place.required = Some(place.required == Some(true) && is_required);
-        place.written.push(Sh {
-            shape: field,
-            defs: shape.defs,
-        });
-        if unknown
-            || place
-                .shapes
-                .as_mut()
-                .is_none_or(|all| members(field, shape.defs, all))
-        {
-            place.shapes = None;
+        if field.is_none() && other.is_none() {
+            lacking = true;
+            continue;
         }
+        let (place, _) = found.get_or_insert_with(|| (Place::new(Some(true)), false));
+        if let Some(field) = field {
+            hidden.get_or_insert(crate::shape::hidden(&field.shape, shape.defs));
+            place.add(&field.shape, shape.defs);
+        } else if let Some(other) = other {
+            place.add_other(other, shape.defs);
+        }
+        let required = field.is_some_and(|f| f.required);
+        place.required = Some(place.required == Some(true) && required);
     }
     found.map(|(mut place, _)| {
         if lacking {
@@ -274,22 +322,9 @@ fn items_of<'a>(shapes: &[Sh<'a>]) -> Option<Place<'a>> {
             open |= shape.types.contains(&JsonType::Array);
             continue;
         };
-        let place = found.get_or_insert_with(|| Place {
-            shapes: Some(Vec::new()),
-            written: Vec::new(),
-            required: None,
-        });
-        place.written.push(Sh {
-            shape: items,
-            defs: shape.defs,
-        });
-        if place
-            .shapes
-            .as_mut()
-            .is_none_or(|all| members(items, shape.defs, all))
-        {
-            place.shapes = None;
-        }
+        found
+            .get_or_insert_with(|| Place::new(None))
+            .add(items, shape.defs);
     }
     if open && let Some(place) = &mut found {
         place.shapes = None;
@@ -297,27 +332,84 @@ fn items_of<'a>(shapes: &[Sh<'a>]) -> Option<Place<'a>> {
     found
 }
 
+/// Adds to `below` the fields that a value of any of `shapes` may have and that they do not name,
+/// at what `key` gives for what stands for the names in a path: `/…/` for those that a pattern
+/// matches, and `*` for any other ([`Shape::other_fields`]).
+fn add_others<'a>(
+    shapes: &[Sh<'a>],
+    below: &mut Below<'a>,
+    key: impl Fn(String) -> (Level, String),
+) {
+    for shape in shapes.iter().filter(|s| s.is_object()) {
+        let mut add = |name: String, other: &'a Shape| {
+            let place = below.entry(key(name));
+            let place = place.or_insert_with(|| Place::new(Some(false)));
+            place.add_other(other, shape.defs);
+        };
+        match &shape.shape.other_fields {
+            None if shape.fields.is_empty() => add("*".to_owned(), &UNKNOWN),
+            None => {}
+            Some(other) => {
+                for (pattern, inner) in &other.patterns {
+                    add(pattern_insert(pattern), inner);
+                }
+                if let Some(rest) = &other.rest {
+                    add("*".to_owned(), rest);
+                }
+            }
+        }
+    }
+}
+
+/// A pattern as an expression writes it: between `/`, and those inside after a `\`.
+fn pattern_insert(pattern: &str) -> String {
+    let mut out = "/".to_owned();
+    let mut escaped = false;
+    for c in pattern.chars() {
+        if c == '/' && !escaped {
+            out.push('\\');
+        }
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+    }
+    out + "/"
+}
+
+/// The positions of a value that may have any of `shapes`, where one is a tuple
+/// ([`Shape::prefix_items`]): what a literal index reads there of all of them.
+fn positions_of<'a>(shapes: &[Sh<'a>]) -> Vec<Place<'a>> {
+    let longest = shapes.iter().map(|s| s.prefix_items.len()).max();
+    (0..longest.unwrap_or(0))
+        .map(|at| {
+            let mut place = Place::new(None);
+            for shape in shapes.iter().filter(|s| s.types.contains(&JsonType::Array)) {
+                let items = shape.shape.prefix_items.get(at);
+                match items.or(shape.shape.items.as_deref()) {
+                    Some(items) => place.add(items, shape.defs),
+                    None => place.shapes = None,
+                }
+            }
+            place
+        })
+        .collect()
+}
+
 /// The paths `read` reaches in a value described by `schema`, each with what the schema has
 /// there and whether it is read whole. `listing` leaves out the hidden fields
-/// ([`Shape::hidden`]) and what is under them, as completion does.
+/// ([`Shape::hidden`]) and what is under them, as completion does, and what the schema tells of
+/// no field by its name: what [`add_others`] and [`positions_of`] give.
 fn walk<'a>(
     schema: Option<&'a Schema>,
     read: &'a Read,
     listing: bool,
 ) -> BTreeMap<String, (Place<'a>, bool)> {
-    fn join(path: &str, name: &str) -> String {
-        let name = field_insert(name);
+    fn join(path: &str, name: String) -> String {
         if path.is_empty() {
             name
         } else {
             format!("{path}.{name}")
         }
     }
-    let unknown = Place {
-        shapes: None,
-        written: Vec::new(),
-        required: None,
-    };
     let mut out = BTreeMap::new();
     let root = Place {
         shapes: schema.and_then(|s| shapes_of(&s.root, &s.definitions)),
@@ -327,7 +419,7 @@ fn walk<'a>(
                 defs: &s.definitions,
             })
             .collect(),
-        required: None,
+        ..Place::new(None)
     };
     // Iterative, so that a deep schema cannot overflow the stack.
     let mut pending: Vec<Pending> = vec![Pending {
@@ -341,18 +433,21 @@ fn walk<'a>(
     // leads back to them, and what is under a shape is listed once.
     let mut wholes = 0;
     let mut listed: HashSet<(usize, *const Shape)> = HashSet::new();
+    // The shapes that positions had where the same fields were read of them: definitions of
+    // tuples lead to one another by many paths.
+    let mut placed: HashSet<(*const Read, *const Shape)> = HashSet::new();
     loop {
         let (next, level) = match pending.pop() {
             Some(next) => (next, None),
             None => match below.pop_first() {
-                Some(((whole, depth, path), place)) => (
+                Some(((level, path), place)) => (
                     Pending {
                         place,
                         path,
                         read: None,
                         arrays: Vec::new(),
                     },
-                    Some((whole, depth)),
+                    Some(level),
                 ),
                 None => break,
             },
@@ -364,40 +459,52 @@ fn walk<'a>(
             arrays,
         } = next;
         match (read, &place.shapes) {
-            (Some(Read::Fields(fields)), Some(shapes)) => {
+            (Some(read @ Read::Fields(fields)), Some(shapes)) => {
                 // A path step maps over arrays: the same fields are read of the items, unless
                 // the array holds itself, which they were read of already.
                 let mut arrays = arrays;
                 let again = shapes
                     .iter()
                     .any(|s| arrays.contains(&(s.shape as *const Shape)));
-                let items = (!again && !fields.is_empty())
-                    .then(|| items_of(shapes))
-                    .flatten();
-                for (name, read) in fields {
-                    match field_of(shapes, name) {
-                        Some((place, _)) => pending.push(Pending {
-                            place,
-                            path: join(&path, name),
-                            read: Some(read),
-                            arrays: Vec::new(),
-                        }),
+                let (items, positions) = match again || fields.is_empty() {
+                    true => (None, Vec::new()),
+                    false => (items_of(shapes), positions_of(shapes)),
+                };
+                for (name, field) in fields {
+                    let place = match field_of(shapes, name) {
+                        Some((place, _)) => place,
                         // A field of an array's items is looked for there.
-                        None if items.is_some() => {}
-                        None => pending.push(Pending {
-                            place: unknown.clone(),
-                            path: join(&path, name),
+                        None if items.is_some() => continue,
+                        None => Place::unknown(),
+                    };
+                    pending.push(Pending {
+                        place,
+                        path: join(&path, field_insert(name)),
+                        read: Some(field),
+                        arrays: Vec::new(),
+                    });
+                }
+                arrays.extend(shapes.iter().map(|s| s.shape as *const Shape));
+                // An index may take one position of a tuple, and the fields be read of it alone.
+                for (at, place) in positions.into_iter().enumerate() {
+                    let mut new = false;
+                    for shape in place.shapes.iter().flatten() {
+                        new |= placed.insert((std::ptr::from_ref(read), shape.shape));
+                    }
+                    if new || place.shapes.is_none() {
+                        pending.push(Pending {
+                            place,
+                            path: format!("{path}[{at}]"),
                             read: Some(read),
-                            arrays: Vec::new(),
-                        }),
+                            arrays: arrays.clone(),
+                        });
                     }
                 }
                 if let Some(items) = items {
-                    arrays.extend(shapes.iter().map(|s| s.shape as *const Shape));
                     pending.push(Pending {
                         place: items,
                         path: format!("{path}[]"),
-                        read,
+                        read: Some(read),
                         arrays,
                     });
                 }
@@ -405,17 +512,17 @@ fn walk<'a>(
             (Some(Read::Fields(fields)), None) => {
                 for (name, read) in fields {
                     pending.push(Pending {
-                        place: unknown.clone(),
-                        path: join(&path, name),
+                        place: Place::unknown(),
+                        path: join(&path, field_insert(name)),
                         read: Some(read),
                         arrays: Vec::new(),
                     });
                 }
             }
             (Some(Read::Whole) | None, Some(shapes)) => {
-                let (whole, depth) = level.unwrap_or_else(|| {
+                let (whole, unnamed, depth) = level.unwrap_or_else(|| {
                     wholes += 1;
-                    (wholes, 0)
+                    (wholes, false, 0)
                 });
                 // Where the schema repeats, what is under the value is listed already: the
                 // names and items of the shapes not listed yet are, each read in all the
@@ -433,11 +540,12 @@ fn walk<'a>(
                         }
                     }
                 }
+                let level = (whole, unnamed, depth + 1);
                 for name in names {
                     match field_of(shapes, name) {
                         Some((_, true)) if listing => {}
                         Some((place, _)) => {
-                            below.insert((whole, depth + 1, join(&path, name)), place);
+                            below.insert((level, join(&path, field_insert(name))), place);
                         }
                         None => {}
                     }
@@ -445,7 +553,14 @@ fn walk<'a>(
                 if new.iter().any(|s| s.items.is_some())
                     && let Some(items) = items_of(shapes)
                 {
-                    below.insert((whole, depth + 1, format!("{path}[]")), items);
+                    below.insert((level, format!("{path}[]")), items);
+                }
+                if !new.is_empty() && !listing {
+                    let level = (whole, true, depth + 1);
+                    add_others(shapes, &mut below, |name| (level, join(&path, name)));
+                    for (at, place) in positions_of(shapes).into_iter().enumerate() {
+                        below.insert((level, format!("{path}[{at}]")), place);
+                    }
                 }
             }
             (Some(Read::Whole) | None, None) => {}
@@ -518,7 +633,7 @@ impl ListedField {
         let all = || place.written.iter().chain(shapes.into_iter().flatten());
         let mut field = match shapes {
             Some(shapes) => {
-                let described = Use::of(shapes, place.required);
+                let described = Use::of(shapes);
                 ListedField {
                     types: described.types,
                     enumeration: described.enumeration,
@@ -593,8 +708,8 @@ impl Schema {
     /// hidden field ([`Shape::hidden`]) and what is under it are left out.
     ///
     /// The paths are those of [`LanguageService::uses`] for an expression that reads the whole
-    /// value: `$` is the value itself, and a recursive schema is listed down to where it
-    /// repeats.
+    /// value, but those of what the schema describes without a name (`prices.*`, `point[0]`): `$`
+    /// is the value itself, and a recursive schema is listed down to where it repeats.
     ///
     /// ```
     /// use jlens_schema::Schema;
@@ -645,20 +760,22 @@ impl Schema {
     }
 }
 
-/// The paths `read` reaches in a value described by `schema`, each with what it says there.
+/// The paths `read` reaches in a value described by `schema`, each with what it says there. Put in
+/// the map one by one, as the variables are: `collect` sorts a list first, whose code for each
+/// kind of map makes the WebAssembly package more than 1 KiB larger, compressed.
 fn collect(schema: Option<&Schema>, read: &Read) -> BTreeMap<String, Use> {
-    walk(schema, read, false)
-        .into_iter()
-        .map(|(path, (place, whole))| {
-            let mut entry = match &place.shapes {
-                Some(shapes) => Use::of(shapes, place.required),
-                None => Use::default(),
-            };
-            entry.unknown = place.shapes.is_none();
-            entry.whole = whole;
-            (path, entry)
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for (path, (place, whole)) in walk(schema, read, false) {
+        let mut entry = match &place.shapes {
+            Some(shapes) => Use::of(shapes),
+            None => Use::default(),
+        };
+        entry.unknown = place.shapes.is_none();
+        entry.whole = whole;
+        entry.required = place.required;
+        out.insert(path, entry);
+    }
+    out
 }
 
 impl LanguageService {
@@ -676,7 +793,13 @@ impl LanguageService {
     /// expression names, those of a predicate included, and the whole value where the analysis
     /// cannot follow it (`*`, `**`, `$eval`, a value given to a host function), with every
     /// path the schema has under it. It does not depend on the rest of the schema: two schemas
-    /// that give equal answers differ in nothing the expression uses.
+    /// that give equal answers differ in nothing the expression uses, whose result has the same
+    /// type with both, and the same warnings. Not told are the names that `W0201` suggests, which
+    /// definition a place has where a recursive schema repeats, and whether the items that a path
+    /// goes over without reading them (`rows.%.id`) are arrays themselves.
+    ///
+    /// A new version of this crate may tell more of one schema: answers are compared with answers
+    /// of the same version.
     ///
     /// Under a value read whole, a recursive schema is listed down to where it repeats: what
     /// is under a definition is listed once, at the place nearest to the value read whole, and
@@ -730,18 +853,15 @@ impl LanguageService {
                 .find(|(n, _)| n == name)
                 .map(|(_, schema)| schema.as_ref())
         };
-        let mut bindings: BTreeMap<String, BTreeMap<String, Use>> = reads
-            .bindings()
-            .iter()
+        let mut bindings: BTreeMap<String, BTreeMap<String, Use>> = BTreeMap::new();
+        for (name, read) in reads.bindings() {
             // A host function is not a value the schemas describe, nor is a variable of the
             // expression's own, a label of a path that may end before it (0.40 #76).
-            .filter(|(name, _)| {
-                declared(name).is_some()
-                    || !reads.locals().contains(*name)
-                        && self.functions.iter().all(|f| &f.name != *name)
-            })
-            .map(|(name, read)| (name.clone(), collect(declared(name).flatten(), read)))
-            .collect();
+            let host = || self.functions.iter().any(|f| f.name == *name);
+            if declared(name).is_some() || !reads.locals().contains(name) && !host() {
+                bindings.insert(name.clone(), collect(declared(name).flatten(), read));
+            }
+        }
         // `$eval` may read any of them whole, one the expression reads in part too.
         if reads.every_binding() {
             for (name, _) in &self.variables {
@@ -950,6 +1070,44 @@ mod tests {
         uses(&LanguageService::new(Some(schema())), text)["input"].clone()
     }
 
+    /// What the schema describes without a name has a path, that `Schema::shape_at` reads where
+    /// it has no position and no pattern, which it takes for the name of a field.
+    #[test]
+    fn the_paths_without_a_name() {
+        let schema = Schema::from_json_schema(&json!({
+            "type": "object",
+            "properties": {
+                "prices": {"type": "object", "additionalProperties": {"type": "number"}},
+                "headers": {"type": "object", "patternProperties": {"^x-": {"type": "string"}}},
+                "point": {
+                    "type": "array", "prefixItems": [{"type": "integer"}, {"type": "null"}],
+                    "items": false
+                }
+            }
+        }))
+        .unwrap();
+        let service = LanguageService::new(Some(schema.clone()));
+        let all = uses(&service, "[prices, headers, point]")["input"].clone();
+        for (path, types, shape) in [
+            ("prices.*", json!(["number"]), Some("number")),
+            ("headers./^x-/", json!(["string"]), Some("unknown")),
+            (
+                "point[]",
+                json!(["null", "integer"]),
+                Some("integer | null"),
+            ),
+            ("point[0]", json!(["integer"]), None),
+            ("point[1]", json!(["null"]), None),
+        ] {
+            assert_eq!(all[path]["types"], types, "{path}");
+            let found = schema.shape_at(path).map(Shape::type_summary);
+            assert_eq!(found.as_deref(), shape, "{path}");
+        }
+        // They are not among the fields that the schema lists.
+        let listed: Vec<String> = schema.fields().into_iter().map(|f| f.path).collect();
+        assert_eq!(listed, ["$", "headers", "point", "point[]", "prices"]);
+    }
+
     #[test]
     fn the_fields_named_with_those_of_a_predicate() {
         assert_eq!(
@@ -1035,11 +1193,130 @@ mod tests {
             json!({
                 "$": {"types": ["object"]},
                 "meta": {"types": ["object"], "required": false},
-                "meta.a": {"unknown": true, "whole": true},
+                "meta.a": {"unknown": true, "whole": true, "required": false},
                 "totals": {"types": ["object"], "required": false},
                 "totals.usd": {"types": ["number"], "required": false, "whole": true}
             })
         );
+    }
+
+    /// What no name leads to under a value read whole: the fields that the schema does not name,
+    /// those of a pattern, and the positions of a tuple (0.41 #17).
+    #[test]
+    fn a_value_read_whole_lists_what_has_no_name() {
+        let schema = Schema::from_json_schema(&json!({
+            "type": "object",
+            "properties": {
+                "prices": {"type": "object", "additionalProperties": {"type": "number"}},
+                "headers": {
+                    "type": "object",
+                    "properties": {"host": {"type": "string"}},
+                    "patternProperties": {"^x-": {"type": "string"}, "a/b\\/c": {"type": "null"}},
+                    "additionalProperties": true
+                },
+                "closed": {"type": "object", "properties": {"a": {}}, "additionalProperties": false},
+                "point": {
+                    "type": "array", "minItems": 2,
+                    "prefixItems": [{"type": "integer"}, {"type": "object", "properties": {
+                        "*": {"type": "string"}
+                    }}]
+                }
+            }
+        }))
+        .unwrap();
+        let service = LanguageService::new(Some(schema.clone()));
+        let input = |text: &str| uses(&service, text)["input"].clone();
+        assert_eq!(
+            input("$sum(prices.*)"),
+            json!({
+                "$": {"types": ["object"]},
+                "prices": {"whole": true, "types": ["object"], "required": false},
+                "prices.*": {"types": ["number"], "required": false}
+            })
+        );
+        assert_eq!(
+            input("headers.*"),
+            json!({
+                "$": {"types": ["object"]},
+                "headers": {"whole": true, "types": ["object"], "required": false},
+                "headers.host": {"types": ["string"], "required": false},
+                "headers./^x-/": {"types": ["string"], "required": false},
+                "headers./a\\/b\\/c/": {"types": ["null"], "required": false},
+                "headers.*": {"unknown": true, "required": false}
+            })
+        );
+        assert_eq!(
+            input("closed"),
+            json!({
+                "$": {"types": ["object"]},
+                "closed": {"whole": true, "types": ["object"], "required": false},
+                "closed.a": {"required": false}
+            })
+        );
+        // The items after the positions may be anything, as the schema does not close them.
+        assert_eq!(
+            input("point"),
+            json!({
+                "$": {"types": ["object"]},
+                "point": {"whole": true, "types": ["array"], "required": false, "minItems": 2},
+                "point[0]": {"types": ["integer"]},
+                "point[1]": {"types": ["object"]},
+                "point[1].`*`": {"types": ["string"], "required": false}
+            })
+        );
+        // An index may take one position, and the field be read of it alone.
+        assert_eq!(
+            input("point[1].name"),
+            json!({
+                "$": {"types": ["object"]},
+                "point": {"types": ["array"], "required": false, "minItems": 2},
+                "point.name": {"unknown": true, "whole": true},
+                "point[0]": {"types": ["integer"]},
+                "point[0].name": {"unknown": true, "whole": true},
+                "point[1]": {"types": ["object"]},
+                "point[1].name": {"unknown": true, "whole": true}
+            })
+        );
+        // The list of the fields has those alone.
+        let fields: Vec<String> = schema.fields().into_iter().map(|f| f.path).collect();
+        assert_eq!(
+            fields,
+            [
+                "$",
+                "closed",
+                "closed.a",
+                "headers",
+                "headers.host",
+                "point",
+                "prices"
+            ]
+        );
+    }
+
+    /// Tuples of definitions that lead to one another by a number of paths that doubles at each:
+    /// the answer lists each once.
+    #[test]
+    fn tuples_that_lead_to_one_another_are_listed_once() {
+        let levels = 40;
+        let mut defs = serde_json::Map::new();
+        for i in 0..levels {
+            let next = json!({"$ref": format!("#/$defs/d{}", (i + 1) % levels)});
+            defs.insert(
+                format!("d{i}"),
+                json!({"type": "array", "prefixItems": [next, next, {
+                    "type": "object", "properties": {"name": {"type": "string"}}
+                }]}),
+            );
+        }
+        let schema = Schema::from_json_schema(&json!({
+            "$defs": defs, "type": "object", "properties": {"a": {"$ref": "#/$defs/d0"}}
+        }))
+        .unwrap();
+        let service = LanguageService::new(Some(schema));
+        for text in ["a", "a.name", "a[0][1].name"] {
+            let paths = uses(&service, text)["input"].as_object().unwrap().len();
+            assert!((levels..=8 * levels).contains(&paths), "{text}: {paths}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 package io.github.thkprado.jlens;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -14,7 +15,8 @@ import java.util.Map;
  * such values.
  *
  * @param unknown the schema says nothing of this path: there is no schema for the value, or the
- *     field is not one of those it declares; nothing else is set then, but {@code whole}
+ *     field is not one of those it declares; nothing else is set then, but {@code whole}, and
+ *     {@code required} for a field that the object may have all the same
  * @param whole the expression reads the value whole ({@code *}, {@code **}, {@code $eval}, an
  *     operand, the result), not only some of its fields: every path the schema has under this
  *     one is in the answer too
@@ -26,9 +28,13 @@ import java.util.Map;
  *     open domain, so that a value outside it is warned about ({@code W0206})
  * @param domain the open domain of the value ({@code x-jlens-domain}), or {@code null}
  * @param format the string format of the value, or {@code null}
- * @param required whether the object that holds the field requires it; {@code null} for a path
- *     that is not a field: the value itself, the items of an array. A field is always there
- *     only when the fields on its way, which have their own paths, are required too
+ * @param required whether the object that holds the field requires it: {@code false} for one
+ *     that the schema does not name and the object may have. {@code null} for a field that the
+ *     object does not have ({@code W0201}), and for a path that is not a field: the value
+ *     itself, the items of an array. A field is always there only when the fields on its way,
+ *     which have their own paths, are required too, and the arrays among them always have an
+ *     item
+ * @param minItems the fewest items the array has; {@code null} when it may be empty, or is not one
  */
 public record Use(
         boolean unknown,
@@ -38,7 +44,8 @@ public record Use(
         boolean closed,
         String domain,
         String format,
-        Boolean required) {
+        Boolean required,
+        Long minItems) {
     /** Copies {@code types} and {@code enumeration}. */
     public Use {
         types = List.copyOf(types);
@@ -52,7 +59,7 @@ public record Use(
     static Use of(Object value) {
         Map<String, Object> members = Json.object(value, "what the schema says of a path");
         Json.only(members, "what the schema says of a path", "unknown", "whole", "types", "enum",
-                "closed", "domain", "format", "required");
+                "closed", "domain", "format", "required", "minItems");
         List<String> types = new ArrayList<>();
         List<?> listed = Json.member(members, "types", List.class);
         if (listed != null) {
@@ -72,7 +79,18 @@ public record Use(
                 Json.flag(members, "closed"),
                 Json.member(members, "domain", String.class),
                 Json.member(members, "format", String.class),
-                Json.member(members, "required", Boolean.class));
+                Json.member(members, "required", Boolean.class),
+                items(Json.member(members, "minItems", BigDecimal.class)));
+    }
+
+    /** A number of items as {@code minItems} has it, {@code null} when it is absent. */
+    static Long items(BigDecimal least) {
+        if (least == null) return null;
+        try {
+            return least.longValueExact();
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("minItems must be a whole number, not " + least);
+        }
     }
 
     /** The JSON form as a value: the members that are set, in the order every package writes. */
@@ -86,6 +104,7 @@ public record Use(
         if (domain != null) members.put("domain", domain);
         if (format != null) members.put("format", format);
         if (required != null) members.put("required", required);
+        if (minItems != null) members.put("minItems", minItems);
         return members;
     }
 

@@ -956,8 +956,8 @@ each field an expression reads, and `changes` compares two such answers (the
 - **`service.uses(expression)`** returns a `Uses` record: `input()`, a map from each path the
   expression reads of its input to a `Use`, `null` when it does not read it; `bindings()`, the
   same for each variable; and `everyBinding()`. A `Use` has what the schema says of the path:
-  `types()`, `enumeration()` and `closed()`, `domain()`, `format()`, `required()`, and
-  `unknown()` for a field the schema does not declare. The values of an enumeration are JSON
+  `types()`, `enumeration()` and `closed()`, `domain()`, `format()`, `required()`, `minItems()`,
+  and `unknown()` for a field the schema does not declare. The values of an enumeration are JSON
   values: a `String`, a `BigDecimal`, a `Boolean`, `null`, a `List` or a `Map`.
 - **`toJson()` and `Uses.fromJson`** write and read the JSON form, the one every jlens package
   gives: keep it beside the expression. Compare two answers with `changes` or `equals`, not by

@@ -47,7 +47,7 @@ final class Native {
      * The version of these classes, the workspace's, which {@code cargo xtask java} checks: in the
      * class itself, as a resource of the JAR may come from another one, like the library.
      */
-    static final String VERSION = "0.40.0";
+    static final String VERSION = "0.41.0";
 
     private static final ValueLayout.OfLong U64 = ValueLayout.JAVA_LONG;
     private static final ValueLayout.OfLong USIZE = ValueLayout.JAVA_LONG;

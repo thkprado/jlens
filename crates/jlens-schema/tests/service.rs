@@ -1370,7 +1370,7 @@ fn diagnostics_report_operands_that_may_be_several_values() {
                 "left side",
                 ">",
                 "which has no order",
-                &compare("tags"),
+                "compare one of them, such as `$sort(tags)[-1]`, or test each one in a filter",
             )],
         ),
         (
@@ -1897,10 +1897,14 @@ fn result_type_tells_what_the_typing_knows() {
     for text in ["status[]", "lines.price[]", "items[]"] {
         assert_eq!(svc.result_type(text).types, Some(vec![Array]), "{text}");
     }
-    // `$x`, not declared, an object constructor and a tuple stream (`items@$v` gives the order,
-    // once for each item) are not known, nor is a text that does not parse.
-    for text in ["$x > 1", "{'a': total}", "items@$v", "items#$i", "total >"] {
+    // `$x`, not declared, an object constructor and a tuple stream are not known, nor is a text
+    // that does not parse.
+    for text in ["$x > 1", "{'a': total}", "total#$i", "total >"] {
         assert_eq!(svc.result_type(text).check(&[Boolean]), Unknown, "{text}");
+    }
+    // Of `items@$v`, which gives the order once for each item, it is known that there may be none.
+    for text in ["items@$v", "items#$i"] {
+        assert_eq!(svc.result_type(text).check(&[Boolean]), Maybe, "{text}");
     }
     // Without a schema, neither are the fields.
     let none = LanguageService::new(None);
@@ -1919,15 +1923,15 @@ fn result_type_tells_what_the_typing_knows() {
 
 #[test]
 fn a_path_from_an_array_built_by_the_expression_may_give_several_values() {
-    use jlens_schema::JsonType::{Array, Number, String};
+    use jlens_schema::JsonType::{Array, Integer, String};
     // A step over a variable bound to an array constructor, or over `$sort`, runs over each of
     // its items, as over the constructor itself.
     let none = LanguageService::new(None);
     for (text, types) in [
-        ("['a', 'b'].($length($))", vec![Number, Array]),
-        ("($p := ['a', 'b']; $p.($length($)))", vec![Number, Array]),
+        ("['a', 'b'].($length($))", vec![Integer, Array]),
+        ("($p := ['a', 'b']; $p.($length($)))", vec![Integer, Array]),
         ("($p := ['a', 'b']; $p.($))", vec![String, Array]),
-        ("$sort(['b', 'a']).($length($))", vec![Number, Array]),
+        ("$sort(['b', 'a']).($length($))", vec![Integer, Array]),
     ] {
         assert_eq!(none.result_type(text).types, Some(types), "{text}");
     }
@@ -2531,7 +2535,7 @@ fn indexes_and_built_arrays_are_typed_as_they_evaluate() {
 }
 
 #[test]
-fn the_parent_of_a_context_path_is_an_item() {
+fn the_parent_of_a_first_step_is_the_document_whole() {
     let schema = Schema::from_json_schema(&json!({
         "type": "array",
         "items": {
@@ -2549,18 +2553,34 @@ fn the_parent_of_a_context_path_is_an_item() {
     }))
     .unwrap();
     let svc = LanguageService::new(Some(schema));
-    assert!(svc.diagnostics("items.(price > %.id)").is_empty());
-    let svc = svc.with_context_path("items[]");
-    assert!(svc.diagnostics("price > %.id").is_empty());
+    let ids = |svc: &LanguageService, text: &str| {
+        let found = svc.diagnostics(text);
+        let at = |d: &jlens_core::Diagnostic| {
+            (d.code.clone(), text[d.span.start..d.span.end].to_owned())
+        };
+        found.iter().map(at).collect::<Vec<_>>()
+    };
+    // `%` is the document, every order of it: with two, `price > [1, 2]` fails (`T2010`).
+    let several = [("W0215".to_owned(), "%.id".to_owned())];
+    assert_eq!(ids(&svc, "items.(price > %.id)"), several);
+    assert_eq!(
+        ids(&svc, "items.price.($ > %.%.id)"),
+        [("W0215".to_owned(), "%.%.id".to_owned())]
+    );
+    assert_eq!(ids(&svc, "$.items.(price > %.id)"), []);
+    let inside = svc.with_context_path("items[]");
+    assert_eq!(ids(&inside, "price > %.id"), several);
 }
 
 #[test]
 fn hover_and_completion_show_a_variable_that_holds_an_array() {
     let svc = LanguageService::new(None);
     for (text, at, shown) in [
-        ("($x := [1, 2]; $x)", 16, "`$x`: array<number>"),
+        ("($x := [1, 2]; $x)", 16, "`$x`: array<integer>"),
+        ("($x := [1, 2.5]; $x)", 18, "`$x`: array<number>"),
         ("($x := $split('a,b', ','); $x)", 28, "`$x`: array<string>"),
-        ("($x := 1; $x)", 11, "`$x`: number"),
+        ("($x := 1; $x)", 11, "`$x`: integer"),
+        ("($x := 1 / 2; $x)", 15, "`$x`: number"),
     ] {
         assert_eq!(svc.hover(text, at).unwrap().contents, shown, "{text}");
     }
@@ -2571,7 +2591,7 @@ fn hover_and_completion_show_a_variable_that_holds_an_array() {
         .into_iter()
         .find(|i| i.label == "$xs")
         .unwrap();
-    assert_eq!(item.detail.as_deref(), Some("array<number>"));
+    assert_eq!(item.detail.as_deref(), Some("array<integer>"));
 }
 
 #[test]
@@ -2853,6 +2873,32 @@ fn hover_tells_a_type_only_where_it_is_known() {
     assert_eq!(svc.hover("s", 0).unwrap().contents, "`s`: string");
 }
 
+/// Completion and hover in a transform read what it is applied to (0.41 #17). `¦` marks the cursor,
+/// as `|` is the transform's.
+#[test]
+fn completion_and_hover_in_a_transform() {
+    let svc = service();
+    for (marked, expected) in [
+        ("$ ~> |it¦", &["items"][..]),
+        ("customer ~> |$|{'n': lo¦", &["login"]),
+        ("$ ~> |items|{'t': unitPrice * q¦}|", &["quantity"]),
+        ("$ ~> |items|{}, [ta¦", &["tax"]),
+        ("$map(items, |$|{'t': un¦}|)", &["unitPrice"]),
+        ("($t := |$|{'t': un¦}|; $map(items, $t))", &[]),
+    ] {
+        let at = marked.find('¦').expect("cursor marker");
+        let text = marked.replacen('¦', "", 1);
+        let fields: Vec<String> = (svc.complete(&text, at).items.into_iter())
+            .filter(|i| i.kind == CompletionKind::Field)
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(fields, expected, "{marked}");
+    }
+    let text = "$ ~> |items|{'t': quantity}|";
+    let hover = svc.hover(text, text.find("quantity").unwrap()).unwrap();
+    assert!(hover.contents.starts_with("`quantity`: integer\n"));
+}
+
 /// What `~>` applies to a call reads its filters and its group-by too, though neither is ever
 /// evaluated: they bind to the call, which is made without them (0.40 #59).
 #[test]
@@ -2941,6 +2987,12 @@ fn a_name_is_known_where_its_scope_reaches() {
         ("(items@$i.($i.price); $i)", &[("W0204", "$i")]),
         ("(items#$i[$i = 0]; $i)", &[("W0204", "$i")]),
         ("($map(items, function($i){$i}); $i)", &[("W0204", "$i")]),
+        // A callback runs at once, where a function that a built-in keeps runs later (0.41 #17).
+        ("($map(items, function(){$x}); $x := 1)", &[("W0204", "$x")]),
+        (
+            "($f := $append([], function(){$x}); $x := 1; $f[0]())",
+            none,
+        ),
         // Before it is assigned, but for a function's body.
         ("($x; $x := 1)", &[("W0204", "$x")]),
         ("($f(); $f := function(){1})", &[("W0202", "$f")]),
@@ -2984,6 +3036,20 @@ fn a_name_is_known_where_its_scope_reaches() {
         ("(total > 1 ? $x := 1 : $y := 2; [$x, $y])", none),
         ("items.[$last, $last := price]", none),
         ("(items ~> |$|{'a': $x := 1}|; $x)", none),
+        // The keys of an order-by that makes the tuples are evaluated before there are any, in
+        // the frame around the path, one for each item; those of another, in each tuple's.
+        ("(items^([$x, $x := price])#$i.[$x]; $x)", none),
+        (
+            "items^((function(){$x})())#$i.[$x := 1]",
+            &[("W0204", "$x")],
+        ),
+        (
+            "(items#$i^([$x, $x := price]).[$i]; $x)",
+            &[("W0204", "$x"), ("W0204", "$x")],
+        ),
+        // An array constructor that starts a path is evaluated once, in the frame around it.
+        ("([$x := 1]#$i.[$x]; $x)", none),
+        ("([$x, $x := 1].($)#$i.[$x]; $x)", &[("W0204", "$x")]),
         // The function is read before its arguments.
         ("($g := 1; $sum($sum := [1]); $sum('any', 2))", none),
         ("$tax($tax := 'bad')", &[("W0205", "$tax := 'bad'")]),
@@ -3047,7 +3113,7 @@ fn completion_offers_what_a_function_sees_when_it_runs() {
 /// the second parameter of the callback of `$map` (0.40 #60).
 #[test]
 fn empty_arrays_ranges_and_positions_have_types() {
-    use jlens_schema::JsonType::{Array, Number};
+    use jlens_schema::JsonType::{Array, Integer};
     let svc = order_service();
     let found = |text: &str| located(&svc, text);
     let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -3089,15 +3155,15 @@ fn empty_arrays_ranges_and_positions_have_types() {
         ("[1..5]", Some(vec![Array]), None),
         ("[1..$unknown]", Some(vec![Array]), None),
         ("[[]]", Some(vec![Array]), None),
-        ("[1..5][0]", Some(vec![Number]), Some("[0]")),
-        ("$max([1..5])", Some(vec![Number]), None),
-        ("$max([5..1])", Some(vec![Number]), Some("$max([5..1])")),
+        ("[1..5][0]", Some(vec![Integer]), Some("[0]")),
+        ("$max([1..5])", Some(vec![Integer]), None),
+        ("$max([5..1])", Some(vec![Integer]), Some("$max([5..1])")),
         (
             "$max([1..total])",
-            Some(vec![Number]),
+            Some(vec![Integer]),
             Some("$max([1..total])"),
         ),
-        ("$sum([1..total])", Some(vec![Number]), None),
+        ("$sum([1..total])", Some(vec![Integer]), None),
     ] {
         let typed = svc.result_type(text);
         assert_eq!(typed.types, types, "{text}");
@@ -3321,6 +3387,173 @@ fn the_operations_of_a_group_are_told_to_run_for_each_item() {
             found[0].message.ends_with(&step(name)),
             "{}",
             found[0].message
+        );
+    }
+}
+
+/// Where the result must be an integer, what surely has no fraction passes, and a number that may
+/// have one may be an integer all the same (0.41 #17).
+#[test]
+fn a_result_is_compared_with_an_integer() {
+    use jlens_schema::JsonType::{Integer, Number, String};
+    use jlens_schema::ResultCheck::{Always, Maybe, Never};
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "required": ["qty", "price", "code", "size"],
+        "properties": {
+            "qty": {"type": "integer"},
+            "price": {"type": "number"},
+            "code": {"type": "string"},
+            "size": {"type": ["string", "number", "null"]},
+            "items": {"type": "array", "items": {"type": "object"}}
+        }
+    }))
+    .unwrap();
+    let svc = LanguageService::new(Some(schema)).with_result_type([Integer]);
+    for (text, check, expected) in [
+        ("$count(items)", Always, ""),
+        ("3", Always, ""),
+        ("qty * 2 - 1", Always, ""),
+        ("$round(price) + $floor(qty / 2)", Always, ""),
+        ("$length(code)", Always, ""),
+        ("$sum([qty, 1])", Always, ""),
+        ("price", Maybe, "W0213 a number with a fraction"),
+        ("qty / 2", Maybe, "W0213 a number with a fraction"),
+        ("2.5", Maybe, "W0213 a number with a fraction"),
+        ("$round(price, 2)", Maybe, "W0213 a number with a fraction"),
+        (
+            "size",
+            Maybe,
+            "W0213 null or a number with a fraction or a string",
+        ),
+        ("code", Never, "W0212 a string"),
+        ("qty > 1", Never, "W0212 a boolean"),
+    ] {
+        assert_eq!(svc.result_type(text).check(&[Integer]), check, "{text}");
+        let found: Vec<_> = (svc.diagnostics(text).into_iter())
+            .map(|d| format!("{} {}", d.code, d.message))
+            .collect();
+        let expected: Vec<_> = match expected.split_once(' ') {
+            Some(("W0213", given)) => {
+                vec![format!("W0213 The result may be {given}, not an integer")]
+            }
+            Some((_, given)) => {
+                vec![format!("W0212 The result is {given}, never an integer")]
+            }
+            None => Vec::new(),
+        };
+        assert_eq!(found, expected, "{text}");
+    }
+    // Of a field that the schema does not have, nothing is told but that.
+    assert_eq!(svc.result_type("nope + 1").types, Some(vec![Number]));
+    assert_eq!(svc.result_type("$sum(nope)").types, Some(vec![Number]));
+    // With a number, both pass.
+    let svc = svc.with_result_type([Number]);
+    for text in ["$count(items)", "qty / 2", "price"] {
+        assert_eq!(svc.result_type(text).check(&[Number]), Always, "{text}");
+        assert!(svc.diagnostics(text).is_empty(), "{text}");
+    }
+    assert_eq!(svc.result_type("size").check(&[Integer, String]), Maybe);
+}
+
+/// What a function applied in part is given is checked against the parameter in its place: the
+/// call of what it gives fails (`T0410`), as that of the function does (0.41 #17).
+#[test]
+fn the_arguments_of_a_partial_application_are_checked() {
+    let svc = order_service()
+        .with_variable("free", None)
+        .with_function(jlens_schema::FunctionDecl::new("net", "").signature("<n-n:n>"));
+    let own = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter().map(|(c, t)| ((*c).into(), (*t).into())).collect()
+    };
+    for (text, expected) in [
+        ("$round('a', ?)", &[("W0205", "'a'")][..]),
+        ("$round(status, ?)", &[("W0205", "status")]),
+        ("$round(?, 'a')", &[("W0205", "'a'")]),
+        ("$substring(total, ?)", &[("W0205", "total")]),
+        ("$join(?, total)", &[("W0205", "total")]),
+        ("$net('a', ?)", &[("W0205", "'a'")]),
+        ("$net(?, 'a')", &[("W0205", "'a'")]),
+        ("$map([1], $round(status, ?))", &[("W0205", "status")]),
+        ("total ~> $round('a', ?)", &[("W0205", "'a'")]),
+        ("($f := $round('a', ?); $f(2))", &[("W0205", "'a'")]),
+        // What fits, or is not known.
+        ("$round(total, ?)", &[]),
+        ("$round($free, ?)", &[]),
+        ("$substring(?, 0, total)", &[]),
+        ("$net(?, ?)", &[]),
+        // The first argument is not the context of the call, where it is left out.
+        ("status.$round(?, 2)", &[]),
+        // After a parameter that takes several, the place of an argument is not known.
+        ("$zip([1], ?, 'a')", &[]),
+        ("$nope('a', ?)", &[("W0202", "$nope")]),
+        ("$sum('a', ?)", &[("W0203", "$sum")]),
+    ] {
+        assert_eq!(located(&svc, text), own(expected), "{text}");
+    }
+}
+
+/// The hint of a `W0215` names a function that takes the values: `$max` and `$sum` fail on those
+/// that are not numbers (0.41 #17).
+#[test]
+fn a_hint_names_a_function_that_takes_the_values() {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "required": ["days", "prices", "mixed", "flags"],
+        "properties": {
+            "days": {"type": "array", "items": {"type": "string", "format": "date"}},
+            "prices": {"type": "array", "items": {"type": "number"}},
+            "mixed": {"type": "array", "items": {"type": ["string", "number"]}},
+            "flags": {"type": "array", "items": {"type": "boolean"}},
+            "lines": {"type": "array", "items": {"type": "object", "properties": {
+                "day": {"type": "string"}, "price": {"type": "number"}
+            }}}
+        }
+    }))
+    .unwrap();
+    let svc = LanguageService::new(Some(schema));
+    let filter = "test each one in a filter";
+    let step = "compute each one inside a step";
+    for (text, hint) in [
+        (
+            "days > '2026-01-01'",
+            format!("compare one of them, such as `$sort(days)[-1]`, or {filter}"),
+        ),
+        (
+            "lines.day > '2026-01-01'",
+            format!("compare one of them, such as `$sort(lines.day)[-1]`, or {filter}"),
+        ),
+        (
+            "prices > 1",
+            format!("compare one of them, such as `$max(prices)`, or {filter}"),
+        ),
+        ("mixed > 1", filter.to_owned()),
+        ("flags > 1", filter.to_owned()),
+        (
+            "prices + 1",
+            "compute one of them, such as `$sum(prices)`, or each one inside a step".to_owned(),
+        ),
+        ("days + 1", step.to_owned()),
+        ("mixed + 1", step.to_owned()),
+        ("-mixed", step.to_owned()),
+        (
+            "lines{'k': day > '2026-01-01'}",
+            "write `$.(day > '2026-01-01')` for each item, or compare one of them, such as \
+             `$sort(day)[-1]`"
+                .to_owned(),
+        ),
+        (
+            "lines{'k': price > 1}",
+            "write `$.(price > 1)` for each item, or compare one of them, such as `$max(price)`"
+                .to_owned(),
+        ),
+    ] {
+        let found = svc.diagnostics(text);
+        let d = found.iter().find(|d| d.code == "W0215").expect(text);
+        assert!(
+            d.message.ends_with(&format!("; {hint}")),
+            "{text}: {}",
+            d.message
         );
     }
 }

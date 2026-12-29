@@ -18,6 +18,18 @@ const MAX_ENUM: usize = 10;
 /// Maximum number of examples kept per shape.
 const MAX_EXAMPLES: usize = 3;
 
+/// Puts `types`, the few of one value, in the order of [`JsonType`]. Not by `sort`, whose code for
+/// one more kind of items makes the WebAssembly package 1 KiB larger, compressed.
+pub(crate) fn in_order(types: &mut [JsonType]) {
+    for end in 1..types.len() {
+        let mut at = end;
+        while at > 0 && types[at] < types[at - 1] {
+            types.swap(at, at - 1);
+            at -= 1;
+        }
+    }
+}
+
 /// JSON types, as in JSON Schema (`integer` is a number without a fractional part).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -853,7 +865,10 @@ impl Schema {
     /// `$` is the root). A shape that refers to definitions ([`Shape::references`]) is read
     /// through them, as deep as the path goes: each step is taken from any of the shapes the
     /// one before stands for ([`Schema::members`]), and the answer is the first of those the
-    /// last one stands for.
+    /// last one stands for. `*` is any field that an object does not list and may have
+    /// ([`Shape::other_fields`]), as in the paths of [`crate::Uses`]. Those with a pattern or a
+    /// position are not read here: `headers./^x-/` is taken for a field of that name, and
+    /// `point[0]` leads nowhere.
     pub fn shape_at(&self, path: &str) -> Option<&Shape> {
         // The shape a step leads to, as the schema holds it, and the shapes it stands for:
         // the next step is taken from any of them.
@@ -1787,7 +1802,7 @@ impl Shape {
         }
         if !self.types.contains(&ty) {
             self.types.push(ty);
-            self.types.sort();
+            in_order(&mut self.types);
         }
     }
 

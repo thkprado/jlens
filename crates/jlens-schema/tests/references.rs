@@ -119,7 +119,7 @@ fn a_document_given_by_its_uri() {
         uses(&service, "carrier.name")["input"],
         json!({
             "$": {"types": ["object"]},
-            "carrier": {"unknown": true},
+            "carrier": {"unknown": true, "required": false},
             "carrier.name": {"unknown": true, "whole": true}
         })
     );
@@ -1259,7 +1259,10 @@ proptest! {
             service.complete(&format!("{text}."), text.len() + 1);
             let reads = Expression::compile(&text).unwrap().reads();
             for (path, used) in service.uses(&reads).input.iter().flatten() {
-                prop_assert!(used.unknown || schema.shape_at(path).is_some(), "{}", path);
+                // The path of a position is read by no one.
+                let read = path.contains(|c: char| c.is_ascii_digit())
+                    || schema.shape_at(path).is_some();
+                prop_assert!(used.unknown || read, "{}", path);
             }
             // Written back, it reads as the same schema once more.
             let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();

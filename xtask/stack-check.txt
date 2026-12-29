@@ -103,7 +103,7 @@ json: jlens-python::union_read  Converts a `Read` that nests at most `MAX_DEPTH`
 jlens-schema::jsonschema::conditions::doubt  Empties the shape before it adds what it said beside it, and only a shape that tells something is doubted: one level more.
 jlens-schema::service::declared_values::collect  Stops at a depth of 32.
 jlens-schema::shape::summary_of::parts  Stops at a depth of 8.
-jlens-schema::typing::Ty::elements::push  Enters at most 32 arrays.
+jlens-schema::typing::Ty::gather_elements::push  Enters at most 32 arrays.
 jlens-schema::typing::Ty::may_hold_empty_arrays::inside  Enters at most 32 arrays.
 
 jlens-schema::shape::<Shape as Deserialize>::deserialize  jlens deserializes none: an application reads a schema kept as JSON text, of which `serde_json` reads at most 127 levels.

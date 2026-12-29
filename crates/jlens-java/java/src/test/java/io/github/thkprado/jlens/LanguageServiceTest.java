@@ -140,8 +140,10 @@ class LanguageServiceTest {
                     plain.resultType("customer"));
             assertEquals(new ResultType(null, null, null, ResultType.Check.UNKNOWN),
                     conditions.resultType("a +"));
-            assertEquals(List.of("number", "string"), LanguageService.builder()
+            assertEquals(List.of("integer", "string"), LanguageService.builder()
                     .resultType("number", "string").build().resultType("[1, 'a'][0]").types());
+            assertEquals(ResultType.Check.MAYBE, LanguageService.builder()
+                    .resultType("integer").build().resultType("[1, 2.5][0]").check());
         }
         assertThrows(IllegalArgumentException.class, () -> LanguageService.builder().resultType());
         assertThrows(IllegalArgumentException.class,

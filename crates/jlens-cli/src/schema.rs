@@ -365,6 +365,9 @@ fn said(entry: &Use) -> String {
         Some(false) => parts.push("optional".to_owned()),
         None => {}
     }
+    if let Some(least) = entry.min_items {
+        parts.push(format!("minItems {least}"));
+    }
     if parts.is_empty() {
         return "any".to_owned();
     }
@@ -395,6 +398,10 @@ fn members(change: &UseChanges) -> String {
         text("domain", &change.domain),
         text("format", &change.format),
         flag("required", &change.required),
+        change
+            .min_items
+            .as_ref()
+            .map(|change| format!("minItems {}", sides(change, u64::to_string))),
     ]
     .into_iter()
     .flatten()

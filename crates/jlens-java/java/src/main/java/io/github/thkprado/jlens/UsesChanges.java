@@ -1,5 +1,6 @@
 package io.github.thkprado.jlens;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -115,6 +116,7 @@ public record UsesChanges(
      * @param domain {@link Use#domain()}
      * @param format {@link Use#format()}
      * @param required {@link Use#required()}
+     * @param minItems {@link Use#minItems()}
      */
     public record UseChanges(
             Change<Boolean> unknown,
@@ -124,11 +126,12 @@ public record UsesChanges(
             Change<Boolean> closed,
             Change<String> domain,
             Change<String> format,
-            Change<Boolean> required) {
+            Change<Boolean> required,
+            Change<Long> minItems) {
         private static UseChanges of(Object value) {
             Map<String, Object> members = Json.object(value, "the changes of a path");
             Json.only(members, "the changes of a path", "unknown", "whole", "types", "enum",
-                    "closed", "domain", "format", "required");
+                    "closed", "domain", "format", "required", "minItems");
             Function<Object, Boolean> flag = side -> cast(side, Boolean.class);
             Function<Object, String> text = side -> cast(side, String.class);
             return new UseChanges(
@@ -145,7 +148,9 @@ public record UsesChanges(
                     Change.of(members.get("closed"), flag),
                     Change.of(members.get("domain"), text),
                     Change.of(members.get("format"), text),
-                    Change.of(members.get("required"), flag));
+                    Change.of(members.get("required"), flag),
+                    Change.of(members.get("minItems"),
+                            side -> Use.items(cast(side, BigDecimal.class))));
         }
 
         private Map<String, Object> tree() {
@@ -158,6 +163,7 @@ public record UsesChanges(
             if (domain != null) members.put("domain", domain.tree());
             if (format != null) members.put("format", format.tree());
             if (required != null) members.put("required", required.tree());
+            if (minItems != null) members.put("minItems", minItems.tree());
             return members;
         }
     }

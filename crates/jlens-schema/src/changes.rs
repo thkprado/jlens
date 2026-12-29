@@ -5,7 +5,7 @@
 //! written against and that of a new version: the paths added, removed and changed, and what
 //! changed in each.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -123,6 +123,9 @@ pub struct UseChanges {
     /// [`Use::required`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<Change<bool>>,
+    /// [`Use::min_items`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<Change<u64>>,
 }
 
 impl UseChanges {
@@ -130,7 +133,8 @@ impl UseChanges {
         fn flag(old: bool, new: bool) -> Option<Change<bool>> {
             Change::between(Some(old), Some(new))
         }
-        let set = |types: &[JsonType]| types.iter().copied().collect::<BTreeSet<_>>();
+        // The set as the bits of a number.
+        let set = |types: &[JsonType]| types.iter().fold(0_u8, |set, t| set | 1 << *t as u8);
         let listed = |types: &[JsonType]| (!types.is_empty()).then(|| types.to_vec());
         let changes = UseChanges {
             unknown: flag(old.unknown, new.unknown),
@@ -147,6 +151,7 @@ impl UseChanges {
             domain: Change::between(old.domain.clone(), new.domain.clone()),
             format: Change::between(old.format.clone(), new.format.clone()),
             required: Change::between(old.required, new.required),
+            min_items: Change::between(old.min_items, new.min_items),
         };
         (changes != UseChanges::default()).then_some(changes)
     }

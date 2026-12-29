@@ -212,8 +212,8 @@ fn a_kept_array_before_a_filter_outside_a_path_is_an_array() {
     ] {
         assert_eq!(result(&service, text), array, "{text}");
     }
-    assert_eq!(result(&service, "1[]"), Some(vec![JsonType::Number]));
-    assert_eq!(result(&service, "1[0]"), Some(vec![JsonType::Number]));
+    assert_eq!(result(&service, "1[]"), Some(vec![JsonType::Integer]));
+    assert_eq!(result(&service, "1[0]"), Some(vec![JsonType::Integer]));
     assert_eq!(codes(&service, "1[][0] + 1"), codes(&service, "[1] + 1"));
     assert_eq!(codes(&service, "1[][0] + 1"), ["W0215"]);
     assert!(codes(&service, "1[0] + 1").is_empty());

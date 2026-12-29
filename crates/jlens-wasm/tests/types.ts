@@ -149,6 +149,7 @@ export async function check(): Promise<void> {
   const uses: Uses = service.uses(new Expression("a = $limit").reads());
   const use: Use | undefined = uses.input?.["a"];
   const required: boolean | undefined = use?.required;
+  const least: number | undefined = use?.minItems;
   const usesOfLimit: Use | undefined = uses.bindings["limit"]?.["$"];
   const schemaFields: ListedField[] = service.fields();
   const attribute: unknown = schemaFields[0]?.extensions?.["x-attribute-id"];
@@ -172,7 +173,7 @@ export async function check(): Promise<void> {
   const tuplePlace: string | undefined = openTuple?.place;
   const simplified: Simplified | undefined = report.simplified?.[0];
   const simplifiedPlace: string | undefined = simplified?.place;
-  console.log(required, usesOfLimit, typesBefore, valuesAdded, located, missingDocument, keyword, tuplePlace, simplifiedPlace);
+  console.log(required, least, usesOfLimit, typesBefore, valuesAdded, located, missingDocument, keyword, tuplePlace, simplifiedPlace);
   const options: ServiceOptions = { schema, resultType: ["number", "string"], contextPath: "items[]" };
   const expecting = new LanguageService(options);
   // @ts-expect-error: the arguments are not positional, as they were before 0.35

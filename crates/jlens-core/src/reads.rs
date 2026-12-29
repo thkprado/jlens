@@ -1584,7 +1584,10 @@ impl<'n> Analysis<'n> {
         let mut context = context.to_vec();
         for (ii, step) in steps.iter().enumerate() {
             let first = ii == 0;
-            let binds = self.binds(step);
+            // An array constructor that starts the path is evaluated once, in the frame around
+            // it, for no tuple, and binds nothing.
+            let constructed = first && step.attrs().cons_array;
+            let binds = !constructed && self.binds(step);
             if carried.is_none() && step.attrs().tuple {
                 carried = Some(tuples.unwrap_or_else(|| self.new_scope(scope)));
             }
@@ -1597,9 +1600,7 @@ impl<'n> Analysis<'n> {
                 });
                 continue;
             };
-            // An array constructor that starts the path is evaluated in the frame around it, for
-            // no tuple, and binds nothing; a sort that makes the tuples compares in that frame.
-            let constructed = first && step.attrs().cons_array;
+            // A sort that makes the tuples compares in the frame around the path.
             let around = constructed || !made && matches!(step.kind, NodeKind::Sort { .. });
             made |= !constructed;
             let value = if around {
@@ -2729,6 +2730,9 @@ mod tests {
             ("items.[$last, $last := price]", "last", ""),
             ("items@$i.[$last, $last := price]", "", "last"),
             ("(items@$i.[$x := $i]; $x)", "", "x"),
+            // An array constructor that starts a path is evaluated once.
+            ("[$last, $last := price].id", "", "last"),
+            ("([$last, $last := price]#$i.id; $last)", "", "last"),
             // In a transform, once it has run.
             ("(a ~> |b|{'c': $x := 1}|; $x)", "x", ""),
             ("items.[$x, $ ~> |b|{'c': $x := 1}|]", "x", ""),

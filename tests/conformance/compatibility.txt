@@ -162,6 +162,21 @@ jlens => error S0217
 $[(%)]
 both => error S0217
 
+row: A wildcard in an array constructor that starts a path
+input: {"a": 1, "b": 2}
+[*].$
+jsonata-js => [{"a":1,"b":2},true]
+jlens => {"a":1,"b":2}
+
+input: {"a": 1, "b": 2}
+[$count(*)].$
+jsonata-js => 2
+jlens => 1
+
+input: [1, 2]
+[*].$
+both => [1,2]
+
 row: Without an input, a path whose first step is an array constructor with a wildcard
 [*].price
 jsonata-js => undefined

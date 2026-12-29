@@ -58,6 +58,39 @@
             }
           }
         }
+      },
+      "prices": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "number"
+        }
+      },
+      "labels": {
+        "type": "object",
+        "properties": {
+          "main": {
+            "type": "string"
+          }
+        },
+        "patternProperties": {
+          "^x-": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      },
+      "point": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "items": false,
+        "minItems": 2
       }
     }
   },
@@ -116,6 +149,41 @@
             }
           }
         }
+      },
+      "prices": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        }
+      },
+      "labels": {
+        "type": "object",
+        "properties": {
+          "main": {
+            "type": "string"
+          }
+        },
+        "patternProperties": {
+          "^x-": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "point": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "number"
+          }
+        ],
+        "items": false
       }
     }
   },
@@ -677,6 +745,63 @@
             "closed": true,
             "required": true
           },
+          "labels": {
+            "types": [
+              "object"
+            ],
+            "required": false
+          },
+          "labels.*": {
+            "unknown": true,
+            "required": false
+          },
+          "labels./^x-/": {
+            "types": [
+              "string"
+            ],
+            "required": false
+          },
+          "labels.main": {
+            "types": [
+              "string"
+            ],
+            "required": false
+          },
+          "point": {
+            "types": [
+              "array"
+            ],
+            "required": false,
+            "minItems": 2
+          },
+          "point[0]": {
+            "types": [
+              "number"
+            ]
+          },
+          "point[1]": {
+            "types": [
+              "string"
+            ]
+          },
+          "point[]": {
+            "types": [
+              "number",
+              "string"
+            ]
+          },
+          "prices": {
+            "types": [
+              "object"
+            ],
+            "required": false
+          },
+          "prices.*": {
+            "types": [
+              "number"
+            ],
+            "required": false
+          },
           "status": {
             "types": [
               "string"
@@ -721,6 +846,10 @@
                 "string"
               ],
               "domain": "countries",
+              "required": false
+            },
+            "labels.*": {
+              "unknown": true,
               "required": false
             }
           },
@@ -776,6 +905,52 @@
               "required": {
                 "old": true,
                 "new": false
+              }
+            },
+            "labels./^x-/": {
+              "types": {
+                "old": [
+                  "string"
+                ],
+                "new": [
+                  "null",
+                  "string"
+                ]
+              }
+            },
+            "point": {
+              "minItems": {
+                "old": 2
+              }
+            },
+            "point[0]": {
+              "types": {
+                "old": [
+                  "number"
+                ],
+                "new": [
+                  "string"
+                ]
+              }
+            },
+            "point[1]": {
+              "types": {
+                "old": [
+                  "string"
+                ],
+                "new": [
+                  "number"
+                ]
+              }
+            },
+            "prices.*": {
+              "types": {
+                "old": [
+                  "number"
+                ],
+                "new": [
+                  "string"
+                ]
               }
             },
             "status": {
@@ -869,6 +1044,63 @@
             "closed": true,
             "required": true
           },
+          "labels": {
+            "types": [
+              "object"
+            ],
+            "required": false
+          },
+          "labels.*": {
+            "unknown": true,
+            "required": false
+          },
+          "labels./^x-/": {
+            "types": [
+              "string"
+            ],
+            "required": false
+          },
+          "labels.main": {
+            "types": [
+              "string"
+            ],
+            "required": false
+          },
+          "point": {
+            "types": [
+              "array"
+            ],
+            "required": false,
+            "minItems": 2
+          },
+          "point[0]": {
+            "types": [
+              "number"
+            ]
+          },
+          "point[1]": {
+            "types": [
+              "string"
+            ]
+          },
+          "point[]": {
+            "types": [
+              "number",
+              "string"
+            ]
+          },
+          "prices": {
+            "types": [
+              "object"
+            ],
+            "required": false
+          },
+          "prices.*": {
+            "types": [
+              "number"
+            ],
+            "required": false
+          },
           "status": {
             "types": [
               "string"
@@ -922,6 +1154,10 @@
                 "string"
               ],
               "domain": "countries",
+              "required": false
+            },
+            "labels.*": {
+              "unknown": true,
               "required": false
             }
           },
@@ -977,6 +1213,52 @@
               "required": {
                 "old": true,
                 "new": false
+              }
+            },
+            "labels./^x-/": {
+              "types": {
+                "old": [
+                  "string"
+                ],
+                "new": [
+                  "null",
+                  "string"
+                ]
+              }
+            },
+            "point": {
+              "minItems": {
+                "old": 2
+              }
+            },
+            "point[0]": {
+              "types": {
+                "old": [
+                  "number"
+                ],
+                "new": [
+                  "string"
+                ]
+              }
+            },
+            "point[1]": {
+              "types": {
+                "old": [
+                  "string"
+                ],
+                "new": [
+                  "number"
+                ]
+              }
+            },
+            "prices.*": {
+              "types": {
+                "old": [
+                  "number"
+                ],
+                "new": [
+                  "string"
+                ]
               }
             },
             "status": {
@@ -1250,6 +1532,259 @@
         "bindings": {}
       },
       "changes": {}
+    },
+    {
+      "expression": "$sum(prices.*)",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "prices": {
+            "whole": true,
+            "types": [
+              "object"
+            ],
+            "required": false
+          },
+          "prices.*": {
+            "types": [
+              "number"
+            ],
+            "required": false
+          }
+        },
+        "bindings": {}
+      },
+      "changes": {
+        "input": {
+          "changed": {
+            "prices.*": {
+              "types": {
+                "old": [
+                  "number"
+                ],
+                "new": [
+                  "string"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "expression": "labels",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "labels": {
+            "whole": true,
+            "types": [
+              "object"
+            ],
+            "required": false
+          },
+          "labels.*": {
+            "unknown": true,
+            "required": false
+          },
+          "labels./^x-/": {
+            "types": [
+              "string"
+            ],
+            "required": false
+          },
+          "labels.main": {
+            "types": [
+              "string"
+            ],
+            "required": false
+          }
+        },
+        "bindings": {}
+      },
+      "changes": {
+        "input": {
+          "removed": {
+            "labels.*": {
+              "unknown": true,
+              "required": false
+            }
+          },
+          "changed": {
+            "labels./^x-/": {
+              "types": {
+                "old": [
+                  "string"
+                ],
+                "new": [
+                  "null",
+                  "string"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "expression": "labels.other & labels.`x-a`",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "labels": {
+            "types": [
+              "object"
+            ],
+            "required": false
+          },
+          "labels.`x-a`": {
+            "whole": true,
+            "types": [
+              "string"
+            ],
+            "required": false
+          },
+          "labels.other": {
+            "unknown": true,
+            "whole": true,
+            "required": false
+          }
+        },
+        "bindings": {}
+      },
+      "changes": {
+        "input": {
+          "changed": {
+            "labels.`x-a`": {
+              "types": {
+                "old": [
+                  "string"
+                ],
+                "new": [
+                  "null",
+                  "string"
+                ]
+              }
+            },
+            "labels.other": {
+              "required": {
+                "old": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "expression": "point[0] + 1",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "point": {
+            "whole": true,
+            "types": [
+              "array"
+            ],
+            "required": false,
+            "minItems": 2
+          },
+          "point[0]": {
+            "types": [
+              "number"
+            ]
+          },
+          "point[1]": {
+            "types": [
+              "string"
+            ]
+          },
+          "point[]": {
+            "types": [
+              "number",
+              "string"
+            ]
+          }
+        },
+        "bindings": {}
+      },
+      "changes": {
+        "input": {
+          "changed": {
+            "point": {
+              "minItems": {
+                "old": 2
+              }
+            },
+            "point[0]": {
+              "types": {
+                "old": [
+                  "number"
+                ],
+                "new": [
+                  "string"
+                ]
+              }
+            },
+            "point[1]": {
+              "types": {
+                "old": [
+                  "string"
+                ],
+                "new": [
+                  "number"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "expression": "$count(point)",
+      "uses": {
+        "input": {
+          "$": {
+            "types": [
+              "object"
+            ]
+          },
+          "point": {
+            "types": [
+              "array"
+            ],
+            "required": false,
+            "minItems": 2
+          }
+        },
+        "bindings": {}
+      },
+      "changes": {
+        "input": {
+          "changed": {
+            "point": {
+              "minItems": {
+                "old": 2
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "references": {
@@ -1397,9 +1932,6 @@
                   "new": [
                     "object"
                   ]
-                },
-                "required": {
-                  "new": false
                 }
               },
               "customer.name": {
@@ -1430,7 +1962,8 @@
               ]
             },
             "carrier": {
-              "unknown": true
+              "unknown": true,
+              "required": false
             },
             "carrier.code": {
               "unknown": true,
@@ -1443,7 +1976,8 @@
               "required": false
             },
             "customer.address": {
-              "unknown": true
+              "unknown": true,
+              "required": false
             },
             "customer.address.city": {
               "unknown": true,
@@ -1464,7 +1998,9 @@
                   "new": [
                     "object"
                   ]
-                },
+                }
+              },
+              "customer.address": {
                 "required": {
                   "new": false
                 }

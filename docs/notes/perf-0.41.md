@@ -1102,3 +1102,73 @@ to it. So 70 forms of schema were doubled until their load took 0.7 s: condition
 beside one another and one in another, beside references to one definition and to many. Each grows in proportion to
 the schema, or ends at the budget. Four of them are among those that `tests/references.rs` holds to a time
 (`SIDE_BY_SIDE`).
+
+## #17: types and `uses`
+
+"Before" is `fb3a1933`, the commit under the item's. Both are in one program, which asks each in turn for some 4 ms, on
+the M1; the times are the medians of eleven rounds, in microseconds. The load of a schema and the evaluation run none of
+what changed; the analysis of what an expression reads, made once for it, asks one thing more of the first step of a
+path.
+
+### What the service answers
+
+| Warnings about | Before | After | |
+|---|---:|---:|---:|
+| `customer.login`, of the store's order | 1.29 | 1.37 | +6.4% |
+| `$count(items) > 2` | 2.45 | 2.50 | +2.3% |
+| `$sum(items[unitPrice > $minimum].($rate(type) * unitPrice * quantity))` | 5.91 | 6.24 | +5.6% |
+| Three mistakes in one expression | 18.4 | 18.9 | +2.2% |
+| The shipping rule of the documentation | 36.8 | 38.6 | +5.1% |
+| `items ~> \|$\|{'total': unitPrice * quantity}, ['tax']\|` | 5.43 | 3.64 | −32.9% |
+| `items.*` | 1.66 | 1.48 | −11.0% |
+| `jobs.*.steps.*`, of a GitHub workflow | 3.50 | 3.33 | −4.8% |
+| `components.*`, of CycloneDX 1.6 | 3.79 | 3.63 | −4.2% |
+| `metadata.**`, of the same | 320 | 131 | −58.9% |
+| `compilerOptions.*`, of a `tsconfig.json`, some 130 fields | 13.3 | 17.1 | +28.2% |
+
+The transform took more before for two warnings, both false. `*` puts what the arrays among 130 values hold beside the
+values now, which it did not read. A completion takes from 4.4% less to 3.1% more, and an inference from 50 samples as
+long as before.
+
+`uses` takes as long as before where it tells the same (−5.1 to +3.2%), and longer by what it did not tell:
+
+| `uses` of | Before | Paths | After | Paths |
+|---|---:|---:|---:|---:|
+| `jobs.*.steps.*`, of a GitHub workflow | 0.48 | 2 | 67 | 121 |
+| `$`, of the same | 87 | 161 | 213 | 330 |
+| `services.*.ports`, of a Compose file | 0.61 | 2 | 459 | 663 |
+| `$`, of the same | 6.4 | 17 | 777 | 1,077 |
+| `components.*`, of CycloneDX 1.6 | 526 | 813 | 769 | 1,015 |
+| `$`, of an Azure pipeline | 87,788 | 59,409 | 95,959 | 59,618 |
+
+The services of a Compose file are an object whose fields only a pattern describes: before, the answer said that they
+were not known, and nothing of what is in them.
+
+### That it grows with the schema
+
+The first version gave `*` one more walk over the values, and showed that it was quadratic already: each shape was looked
+for among all those found, and so by each union of two values. `Gathered` looks for one among up to 128, and in a set
+past that, and a wildcard gathers all its values at once. With 1,600 fields, patterns or alternatives, in microseconds,
+the fastest of five:
+
+| 1,600 of them | Before | After |
+|---|---:|---:|
+| Warnings about `x.*`, fields | 1,450 | 235 |
+| Warnings about `x.**`, fields | 1,258 | 209 |
+| Warnings about `$map(x.*, …)`, fields | 1,806 | 344 |
+| Warnings about `x.*`, patterns | 904 | 146 |
+| Warnings about `x.*`, alternatives of an `anyOf` | 915 | 155 |
+| A completion after `x.*.`, fields | 2,088 | 352 |
+| A completion after `x.**.`, fields | 2,979 | 874 |
+
+From 400 to 1,600 each takes about four times as long now, and `uses` too: 211 to 872 for patterns, and 299 to 1,298 for
+the positions of a tuple. With 100, `$map(x.*, …)` takes 22 where it took 19, and the others as long as before or less.
+What stays quadratic is `Ty::fields`, which completion and the names that `W0201` suggests read, in the number of
+shapes that a value may have, and `members`, which follows a `$ref` to many of them; both are #19's.
+
+### The WebAssembly package
+
+The item took the module from 790 to 799 KiB of its 800 at first. By the sizes of the functions, nearly all of it was the
+sorts that `collect` into a `BTreeMap` or a `BTreeSet` brings with it, one for each type of what is collected. With the
+maps filled by one `insert` for each entry, a set of types as the bits of a number, and the few types of a value put in
+order by `in_order`, it is at 791.
