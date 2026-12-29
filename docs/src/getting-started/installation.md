@@ -190,5 +190,5 @@ The documentation is an [mdBook](https://rust-lang.github.io/mdBook/):
 ```sh
 cargo install mdbook
 mdbook serve docs        # http://localhost:3000
-cargo xtask doc-check    # runs the examples and checks the links
+cargo xtask doc-check    # runs the examples, and checks the links and the tables
 ```

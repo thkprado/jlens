@@ -26,7 +26,7 @@ cargo clippy --workspace --all-targets         # warnings are errors in CI
 cargo test --workspace                         # includes the conformance baseline
 cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt  # and --doc: its UTF-16 searches
 cargo xtask gen-docs --check                   # generated pages are up to date
-cargo xtask doc-check                          # the book's examples and the differences' run, its links resolve
+cargo xtask doc-check                          # the book's examples and the differences' run, its links resolve, its tables are whole
 cargo xtask wasm-test                          # the browser package, in Node.js and the browsers
 cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp  # the API against the last release on crates.io
 cargo semver-checks -p jlens-regress --only-explicit-features --features std,alloc,backend-pikevm,index-positions,prohibit-unsafe,utf16  # all but `pattern`, which follows the latest nightly's std

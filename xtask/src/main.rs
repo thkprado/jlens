@@ -43,7 +43,7 @@ commands:
   conformance [--update-baseline]   run the whole JSONata suite and write tests/conformance/REPORT.md
   update-suite <jsonata-js checkout> replace tests/jsonata-suite with <checkout>/test/test-suite
   gen-docs [--check]                regenerate the generated pages of the book (errors, functions)
-  doc-check                         run the examples of the book and check its links
+  doc-check                         run the examples of the book, and check its links and tables
   mdbook-dedent                     the book's mdBook preprocessor (docs/book.toml): removes the
                                     indentation every line of a code block shares
   differential [--cases N] [--seed S] [--jsonata-js <checkout>]

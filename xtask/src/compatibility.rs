@@ -10,7 +10,7 @@ use anyhow::Result;
 use jlens_core::format_json;
 use serde_json::Value;
 
-use crate::docs::{Example, evaluate};
+use crate::docs::{Example, evaluate, pipes};
 use crate::root;
 
 const PAGE: &str = "docs/src/language/compatibility.md";
@@ -88,11 +88,8 @@ fn row_of(topics: &[(usize, &str)], start: &str) -> Result<usize, &'static str> 
 fn topics(page: &str) -> impl Iterator<Item = (usize, &str)> {
     let rows = page.lines().enumerate().filter_map(|(n, line)| {
         let cells = line.strip_prefix("| ")?;
-        // The end of a cell is a `|` that no `\` escapes.
-        let end = cells
-            .match_indices('|')
-            .find(|(i, _)| !cells[..*i].ends_with('\\'))?;
-        Some((n + 1, cells[..end.0].trim_end()))
+        let end = pipes(cells).next()?;
+        Some((n + 1, cells[..end].trim_end()))
     });
     rows.filter(|(_, topic)| *topic != "Topic")
 }

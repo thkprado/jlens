@@ -1,4 +1,5 @@
-//! `cargo xtask doc-check`: runs the JSONata examples of the documentation and checks its links.
+//! `cargo xtask doc-check`: runs the JSONata examples of the documentation, and checks its links
+//! and its tables.
 //!
 //! Examples are fenced blocks tagged `jsonata-example`:
 //!
@@ -34,7 +35,7 @@ pub fn check() -> Result<()> {
     let mut pages = Vec::new();
     collect_markdown(&book, &mut pages)?;
     pages.sort();
-    // Markdown outside the book whose links are checked too.
+    // Markdown outside the book whose links and tables are checked too.
     let mut others = vec![
         root().join("README.md"),
         root().join("examples/web-editor/README.md"),
@@ -62,6 +63,7 @@ pub fn check() -> Result<()> {
     for page in pages.iter().chain(&others) {
         let text = fs::read_to_string(page)?;
         check_links(page, &text, &mut anchors, &mut failures)?;
+        check_tables(page, &text, &mut failures);
     }
     check_summary(&book, &pages, &mut failures)?;
 
@@ -72,8 +74,8 @@ pub fn check() -> Result<()> {
         bail!("{} documentation problem(s)", failures.len());
     }
     println!(
-        "{examples} examples, {differences} of compatibility.md's and the links of {} pages are \
-         correct",
+        "{examples} examples, {differences} of compatibility.md's, and the links and tables of {} \
+         pages are correct",
         pages.len() + others.len()
     );
     Ok(())
@@ -97,6 +99,18 @@ fn relative(path: &Path) -> String {
         .display()
         .to_string()
         .replace('\\', "/")
+}
+
+/// The lines of a page that are in no code block, each with its number.
+fn prose(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut in_code = false;
+    text.lines().enumerate().filter_map(move |(n, line)| {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            return None;
+        }
+        (!in_code).then_some((n + 1, line))
+    })
 }
 
 // --- Examples --------------------------------------------------------------------------------
@@ -286,15 +300,7 @@ impl AnchorCache {
 fn heading_ids(text: &str) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut in_code = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            continue;
-        }
+    for (_, line) in prose(text) {
         let trimmed = line.trim_start_matches('#');
         if trimmed.len() == line.len() || !trimmed.starts_with(' ') {
             continue;
@@ -357,15 +363,7 @@ fn check_links(
     anchors: &mut AnchorCache,
     failures: &mut Vec<String>,
 ) -> Result<()> {
-    let mut in_code = false;
-    for (n, line) in text.lines().enumerate() {
-        if line.trim_start().starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            continue;
-        }
+    for (n, line) in prose(text) {
         for target in link_targets(line) {
             // A link to this repository on GitHub is checked against the working tree.
             let in_repo = REPO_URLS
@@ -399,7 +397,7 @@ fn check_links(
                 None
             };
             if let Some(problem) = problem {
-                failures.push(format!("{}:{}: {problem}", relative(page), n + 1));
+                failures.push(format!("{}:{n}: {problem}", relative(page)));
             }
         }
     }
@@ -453,4 +451,84 @@ fn check_summary(book: &Path, pages: &[PathBuf], failures: &mut Vec<String>) -> 
 
 fn link_targets_all(text: &str) -> Vec<String> {
     text.lines().flat_map(link_targets).collect()
+}
+
+// --- Tables ---------------------------------------------------------------------------------
+
+/// Every row of a table must have as many cells as its header. A page shows no more of a row
+/// than that, so one that a `|` splits loses its last cells.
+fn check_tables(page: &Path, text: &str, failures: &mut Vec<String>) {
+    // The line of the last row, and the cells of its table's header.
+    let mut last: Option<(usize, usize)> = None;
+    for (n, line) in prose(text) {
+        // A table may be in a list or in a quote.
+        let row = line.trim_start_matches([' ', '>']).trim_end();
+        if !row.starts_with('|') {
+            continue;
+        }
+        // A cell follows each `|`, but one that ends the row.
+        let cells = pipes(row).filter(|i| i + 1 < row.len()).count();
+        let header = match last {
+            Some((line, header)) if line + 1 == n => header,
+            _ => cells,
+        };
+        if cells != header {
+            failures.push(format!(
+                "{}:{n}: the row has {cells} cells, and the table's header {header} (a `|` in a \
+                 cell needs a `\\` before it, in code too)",
+                relative(page)
+            ));
+        }
+        last = Some((n, header));
+    }
+}
+
+/// Where a row of a table has a `|` that no `\` escapes, which ends a cell, in code too.
+pub(crate) fn pipes(row: &str) -> impl Iterator<Item = usize> {
+    row.match_indices('|')
+        .map(|(i, _)| i)
+        .filter(|&i| !row[..i].ends_with('\\'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_that_a_pipe_splits_fails() {
+        let page = "| Topic | Code |\n|---|---|\n| `a \\| b` | `S0101` |\n| `a | b` | `S0101` |\n\
+                    | one |\n| no pipe | at the end\n\n| another | table | here |\n|---|---|---|\n\
+                    ```text\n| in | code |\n| | | |\n```\n> | quoted |\n> |---|\n> | `|x|` |\n";
+        let mut failures = Vec::new();
+        check_tables(Path::new("page.md"), page, &mut failures);
+        let found: Vec<_> = failures
+            .iter()
+            .map(|failure| failure.split_once(" cells").unwrap().0)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "page.md:4: the row has 3",
+                "page.md:5: the row has 1",
+                "page.md:16: the row has 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn links_are_read_outside_code() {
+        let page = root().join("docs/src/SUMMARY.md");
+        let text =
+            "# A title\n[a](#a-title)\n```\n[b](none.md)\n```\n[c](none.md) `[d](none.md)`\n";
+        let mut failures = Vec::new();
+        let mut anchors = AnchorCache::default();
+        anchors
+            .0
+            .insert(page.canonicalize().unwrap(), heading_ids(text));
+        check_links(&page, text, &mut anchors, &mut failures).unwrap();
+        assert_eq!(
+            failures,
+            ["docs/src/SUMMARY.md:6: broken link `none.md`: no such file"]
+        );
+    }
 }
