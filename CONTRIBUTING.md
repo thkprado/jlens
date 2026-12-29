@@ -212,10 +212,11 @@ channel lacks the version and fix it apart.
    each tested on its platform (CI builds all three on each push to `main` too), and waits for
    the CI run of the tagged commit on `main`: nothing is published unless it passed, and a tag
    on a commit not pushed to `main` publishes nothing. When jobs of that CI run got no runner,
-   the `Retry CI` workflow runs them again, up to 10 attempts, while the commit is the latest of
-   `main`, and the `Release` run waits for it. When the CI run failed for another reason outside
-   the code and passes when run again, or a job of the `Release` run itself got no runner,
-   "Re-run failed jobs" on the `Release` run resumes it. The jobs that run Java hold a release
+   or failed only because a download or an upload did, the `Retry CI` workflow runs them again, up
+   to 10 attempts, while the commit is the latest of `main`, and the `Release` run waits for it.
+   When the CI run failed for another reason outside the code and passes when run again, or a job
+   of the `Release` run itself got no runner or no network, "Re-run failed jobs" on the `Release`
+   run resumes it. The jobs that run Java hold a release
    too, those on the newest Java among them, but Adoptium's API being down does not: that Java
    is asked for as a range (`>25`), whose version `setup-java` looks up once a week and keeps in
    the repository's cache, taking the last one it found while the API does not answer. Only

@@ -591,8 +591,8 @@ jobs:
           name: scoop
           path: C:\jlens-dist
       # Scoop is not installed on the runners; its installer refuses an administrator unless told.
-      # GitHub, which serves it, answers 503 when busy: it is asked again, as a job that fails
-      # also keeps Retry CI from asking for the macOS runners.
+      # GitHub, which serves it, answers 503 when busy: it is asked again here, in seconds, as
+      # Retry CI runs a whole job again, and only for main.
       - name: Install Scoop, then the manifest, and run jlens
         shell: pwsh
         # PowerShell fails a step only by its last command's exit code. `scoop` is a script, whose

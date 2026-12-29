@@ -1,11 +1,13 @@
 name: Retry CI
 
-# Runs again the jobs of CI that got no runner. When GitHub has no macOS ARM64 runner to give, a
-# job waits for 15 to 25 minutes and is then cancelled without having started, which fails the run
-# and skips the jobs that need it, those of the other systems too. This workflow asks for the
-# failed jobs again, up to 10 attempts in all, for the latest commit of main only: older runs would
-# take the runners from it (an account has 5 macOS jobs at a time). A run where a job started and
-# failed, or that somebody cancelled, is left as it is.
+# Runs again the jobs of CI that got no runner, or that the network failed. When GitHub has no macOS
+# ARM64 runner to give, a job waits for 15 to 25 minutes and is then cancelled without having
+# started. Now and then another one cannot resolve a name, or asks a server that is busy. Either
+# fails the run and skips the jobs that need that one, those of the other systems too. This workflow
+# asks for the failed jobs again, up to 10 attempts in all, for the latest commit of main only:
+# older runs would take the runners from it (an account has 5 macOS jobs at a time). A run where a
+# job failed for another reason, or that somebody cancelled, is left as it is: a test that fails and
+# then passes has found something too (the property tests draw other cases each time).
 #
 # One job follows the run through its attempts, instead of one run of this workflow per attempt:
 # an event caused by the GITHUB_TOKEN may start no workflow, and the attempts asked for here are.
@@ -29,7 +31,7 @@ concurrency:
 
 jobs:
   retry:
-    name: Run again the jobs that got no runner
+    name: Run again the jobs that got no runner or no network
     # `branches` also matches a pull request from a fork's branch called main.
     if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
@@ -59,6 +61,31 @@ jobs:
             return 1
           }
 
+          # What the tools that download in CI say when a name is not resolved, an address does not
+          # answer or a server is busy. Whole phrases: a test that fails may well print "timeout".
+          words='ENOTFOUND|EAI_AGAIN'                                     # Node.js, as the actions
+          words+='|error sending request for url'                         # rustup, uv
+          words+='|Temporary failure resolving'                           # apt
+          words+='|Could not resolve host|returned error: (429|50[0234])' # curl, git
+          words+='|HTTP Status: (429|50[0234])'                           # Maven
+          words+='|429 Too Many Requests'                                 # wget, Docker
+          words+='|50[234] [(]?(Bad|Service|Gateway|Backend)'             # PowerShell
+
+          # Those words, when the network failed a job: every error in its log has some, in its line
+          # or in the 20 before it. Nothing when the log cannot be read, or when an error has none:
+          # one that has some may not be what failed the job, as rust-cache logs the error of a
+          # cache that it cannot reach, and goes on.
+          network() {
+            api --allow-escape-sequences "repos/$GH_REPO/actions/jobs/$1/logs" |
+              WORDS=$words awk '
+                match($0, ENVIRON["WORDS"]) { said = substr($0, RSTART, RLENGTH); line = NR }
+                /##\[error\]/ {
+                  if (said != "" && NR - line <= 20) why = said; else other = 1
+                  said = ""
+                }
+                END { if (!other) print why }'
+          }
+
           asked=0   # the last attempt this job asked for
           refused=0 # how many times GitHub refused one
           while true; do
@@ -78,18 +105,29 @@ jobs:
             # A job that got no runner is cancelled with no runner and no step.
             jobs=$(api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '
               .jobs[] | select(.conclusion | IN("success", "skipped", "neutral") | not)
-              | {name, started: (.conclusion != "cancelled" or (.steps | length) > 0
-                                 or (.runner_id // 0) != 0)}')
-            started=$(jq -r 'select(.started) | .name' <<< "$jobs")
-            if [[ -z "$jobs" || -n "$started" ]]; then
-              echo "Attempt $attempt failed in jobs that started, nothing to retry:"
-              echo "$started"
+              | [.id, (.conclusion != "cancelled" or (.steps | length) > 0
+                       or (.runner_id // 0) != 0), .name] | @tsv')
+            again=  # the jobs to run again, and why
+            failed= # those that failed for another reason
+            while IFS=$'\t' read -r id started name; do
+              [[ -n "$id" ]] || continue
+              if [[ "$started" == false ]]; then
+                again+="  $name: no runner"$'\n'
+              elif why=$(network "$id"); [[ -n "$why" ]]; then
+                again+="  $name: $why"$'\n'
+              else
+                failed+="  $name"$'\n'
+              fi
+            done <<< "$jobs"
+            if [[ -z "$again" || -n "$failed" ]]; then
+              echo "Attempt $attempt failed for another reason, nothing to retry:"
+              printf '%s' "$failed"
               exit 0
             fi
-            echo "Attempt $attempt: no runner for"
-            jq -r '"  " + .name' <<< "$jobs"
+            echo "Attempt $attempt got no runner or no network for"
+            printf '%s' "$again"
             if (( attempt >= MAX_ATTEMPTS )); then
-              echo "::warning::No runner after $attempt attempts: gh run rerun $RUN_ID --failed"
+              echo "::warning::Still so after $attempt attempts: gh run rerun $RUN_ID --failed"
               exit 0
             fi
             head=$(api "repos/$GH_REPO/commits/main" --jq .sha)

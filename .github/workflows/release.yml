@@ -71,8 +71,9 @@ jobs:
   # such as the lints and the docs. The tag is usually pushed with main, so the job waits for the CI run
   # of the commit to finish, while the binaries and the wheels build. A tag on a commit never
   # pushed to main has no CI run and fails here. A CI run that failed gets 10 minutes to start
-  # again: retry-ci.yml asks again for the jobs that got no runner, for hours if need be. After a
-  # CI run that failed and passed when run again later, "Re-run failed jobs" resumes the release.
+  # again: retry-ci.yml asks again for the jobs that got no runner or no network, for hours if need
+  # be. After a CI run that failed and passed when run again later, "Re-run failed jobs" resumes the
+  # release.
   ci:
     name: CI passed on the tagged commit
     needs: tag
