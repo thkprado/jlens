@@ -67,7 +67,8 @@
 //! (`?`) among others, which the tests on threads of 128 and 256 KiB keep; calls through closures
 //! stored and called later, trait objects and function pointers held in values, code inside
 //! macros whose arguments are not expressions, derived `Debug` (for tests and diagnostics), and
-//! test code (items under `#[cfg(test)]` are left out of every reading). Nor a manual `Serialize`
+//! test code (items under `#[cfg(test)]` are left out of every reading, and so is the file of a
+//! module declared under one). Nor a manual `Serialize`
 //! that hands a field to the serializer by reference (`serialize_field("x", &self.children)`),
 //! nor a manual `Deserialize` that asks for a `Value` by its type (`next_value::<Value>()`).
 
@@ -393,7 +394,7 @@ pub fn run(explain: bool) -> Result<()> {
                 file: file.strip_prefix(&root).unwrap_or(&file).to_path_buf(),
             });
         }
-        let mut krate = read_crate(&sources)?;
+        let mut krate = read_crate(sources)?;
         krate.look(&name, &exceptions);
         crates.push((name, krate));
     }
@@ -1144,15 +1145,39 @@ struct Imports {
     json: BTreeSet<String>,
 }
 
-/// Reads the functions of a crate.
-fn read_crate(sources: &[Source]) -> Result<Crate> {
-    let mut files = Vec::new();
-    for source in sources {
-        files.push(
-            syn::parse_file(&source.text)
-                .with_context(|| format!("reading {}", source.file.display()))?,
-        );
+/// The modules in files of their own that `items`, of the module `scope`, declare as test code.
+fn test_modules(items: &[Item], scope: &str, out: &mut Vec<String>) {
+    for item in items {
+        let Item::Mod(m) = item else { continue };
+        let module = join(scope, &m.ident.to_string());
+        match &m.content {
+            None if is_test(&m.attrs) => out.push(module),
+            Some((_, items)) if !is_test(&m.attrs) => test_modules(items, &module, out),
+            _ => {}
+        }
     }
+}
+
+/// Reads the functions of a crate.
+fn read_crate(sources: Vec<Source>) -> Result<Crate> {
+    let mut read = Vec::new();
+    for source in sources {
+        let file = syn::parse_file(&source.text)
+            .with_context(|| format!("reading {}", source.file.display()))?;
+        read.push((source, file));
+    }
+    let mut tests = Vec::new();
+    for (source, file) in &read {
+        test_modules(&file.items, &source.module, &mut tests);
+    }
+    // The files of those modules, and of the modules inside them.
+    read.retain(|(source, _)| {
+        let mut inside = tests
+            .iter()
+            .filter_map(|t| source.module.strip_prefix(&**t));
+        !inside.any(|rest| rest.is_empty() || rest.starts_with("::"))
+    });
+    let (sources, files): (Vec<Source>, Vec<syn::File>) = read.into_iter().unzip();
     let mut declared = Declarations::default();
     declared.modules.insert(String::new());
     for (source, file) in sources.iter().zip(&files) {
@@ -1214,7 +1239,7 @@ fn read_crate(sources: &[Source]) -> Result<Crate> {
             }
         }
     }
-    derived_impls(sources, &files, &declared, &imports, &mut krate.functions);
+    derived_impls(&sources, &files, &declared, &imports, &mut krate.functions);
     krate.traits = declared.traits;
     // Helpers of the guards count as guards: first a check without arguments, such as
     // `stack_short()`, then a function that runs a closure under a guard, such as
@@ -3248,7 +3273,7 @@ mod tests {
                 text: (*text).to_owned(),
             })
             .collect();
-        let mut krate = read_crate(&sources).unwrap();
+        let mut krate = read_crate(sources).unwrap();
         let exceptions = exceptions
             .iter()
             .map(|k| ((*k).to_owned(), "reason".to_owned()))
@@ -3324,6 +3349,28 @@ mod tests {
             "{report}"
         );
         assert!(!report.contains("tests"), "{report}");
+    }
+
+    /// The attribute of a module in a file of its own is on the `mod` that declares it (0.41 #16).
+    #[test]
+    fn the_file_of_a_test_module_is_left_out() {
+        let report = report_of(
+            &[
+                (
+                    "",
+                    "#[cfg(test)] mod said; mod saids; mod inner { #[cfg(test)] mod said; }",
+                ),
+                ("said", "fn walk() { walk() }"),
+                ("said::deeper", "fn walk() { walk() }"),
+                ("inner::said", "fn walk() { walk() }"),
+                ("saids", "fn walk() { walk() }"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            report,
+            "fixture: a cycle of calls without a guard:\n  saids::walk (saids)\n"
+        );
     }
 
     #[test]

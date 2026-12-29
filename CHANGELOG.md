@@ -23,6 +23,9 @@ All notable changes are recorded here. The format follows
   (0.41 #4): 2,000 definitions that lead back to one another, 300 branches of 30 fields each, and a
   schema in 100 documents. The other modes also time host functions written in Rust, given a number, a
   text, an object, a long list and a function to call back. No measure of a release did either.
+- `jlens_core::parse_json` reads a JSON text nested up to 1,000 levels deep, as deep as any value that
+  jlens reads, and `parse_json_within` up to as many levels as it is given (0.41 #16). `serde_json`
+  stops at 127.
 
 ### Fixed
 
@@ -172,6 +175,40 @@ All notable changes are recorded here. The format follows
   holds a function or a symbol at any level (0.41 #13), named by its place (`overrides.a.enum[1]`), where one
   below the first was left out without a word. A function or a class with a `toJSON` in the input is what
   that returns, as `JSON.stringify` reads it.
+- What a JSON Schema says of some of the values only no longer narrows the others (0.41 #16): a branch of
+  `anyOf` or `oneOf`, `then`, `else`, a schema of `dependentSchemas`. A field had the type that one of them
+  gives it, whatever the rest of the schema says of it: where `value` is a string or a number, and a number
+  in the branch of `"kind": "number"`, `value = "abc"` was warned as never true (`W0210`). A value, a field
+  or an item that one of them leaves to be anything is not known now, and nothing is warned about it. Where
+  no more is told of a value, the fields inside it are not offered by completion either: in six of
+  SchemaStore's 1,084 schemas, such as one that is all an `if` with its `then`.
+- A name that only some of a schema's parts require is a field that the object may have (0.41 #16): with
+  `"anyOf": [{"required": ["email"]}, {"required": ["phone"]}]`, `email` was warned as one that the schema
+  lacks (`W0201`). So are the names that `then`, `else`, `dependentSchemas` and `dependentRequired` give, and
+  those that an `if` tests.
+- `properties` and `items` in a part of a schema with no `type`, a branch or what a `$ref` leads to, take no
+  type from the value (0.41 #16). With `"type": ["object", "null"]` beside branches that list fields,
+  `discount = null` was warned as never true. They tell that the value is an object, or an array, only
+  where nothing gives a `type`.
+- `unevaluatedProperties` and `unevaluatedItems` speak of the fields and the items that no schema of the value
+  gives (0.41 #16). They were read as `additionalProperties` and `items` are, of what the schema itself does
+  not list: `false` beside a `$ref` to an object with other fields of any name closed it to them
+  (`W0201`).
+- A load past its budget leads to no warning about what it did not read (0.41 #16), as the guide says. A
+  place that it leaves out is unknown whatever another schema says of it, and the names required beside a
+  `$ref` whose target is read once are fields that the object may have, where each was warned as one that the
+  schema lacks (`W0201`).
+- The schema that `jlens schema infer` writes loads however deep its samples are (0.41 #16). From 63 objects
+  one inside another on, `jlens check`, the language server, `jlens.json` and the Java package refused it,
+  with `recursion limit exceeded`: its text nests twice as deep as they do. They read any schema of up to 64
+  levels of fields and items now, as the WebAssembly package did.
+- An inferred schema takes each of its samples (0.41 #16). A list of the values seen left out the `null` among
+  them, so that a validator refused it, and a range that ends in an integer that no double holds, past 2⁵³,
+  could leave that integer out: it ends at the next double now.
+- An override that gives the `type` of a path drops what the samples said of other types (0.41 #16): the
+  fields of an object that it makes a string stayed in the schema written, which was then read as either.
+  And one for a path below a place of strings drops the list of the strings seen, which refused the
+  object that the path makes of it.
 
 ### Changed
 
@@ -235,6 +272,11 @@ All notable changes are recorded here. The format follows
   less when it indents them (0.41 #13). `clone_json` takes 7 to 36% less for records, and 16% more for a value
   nested 1,000 levels deep; `$string` takes 1 to 12% less for records, and a third of the time for long texts.
 - The VS Code extension bundles `minimatch` 11.0.22, instead of 11.0.12 (0.41 #1).
+- Loading a JSON Schema takes 14 to 31% less time on an Apple M1 (0.41 #16): 2,000 definitions that lead back to
+  one another 23.0 ms, where they took 32.3, and a schema in 100 documents 9.6 ms, where it took 13.8. In the
+  WebAssembly package it takes 10 to 11% less. There a diagnosis, a completion or a hover takes 12 to 13%
+  more, 5 to 6 µs, and an inference 10%, as the part that reads schemas is now optimized for its size alone,
+  which keeps the module as large as it was.
 
 ### Step counts
 

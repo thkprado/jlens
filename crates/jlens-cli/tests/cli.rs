@@ -731,6 +731,34 @@ fn errors_json_matches_catalog() {
     }
 }
 
+/// What `schema infer` writes is read again. The schema of a sample of 63 nested objects, each two
+/// levels of its text, was refused as nested too deep (0.41 #16).
+#[test]
+fn the_schema_of_a_deep_sample_is_read() {
+    let file = |name: &str| {
+        let name = format!("jlens-cli-deep-{name}-{}.json", std::process::id());
+        std::env::temp_dir()
+            .join(name)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+    let (sample, schema) = (file("sample"), file("schema"));
+    let text = format!("{}1{}", r#"{"a": "#.repeat(80), "}".repeat(80));
+    std::fs::write(&sample, text).unwrap();
+    let inferred = jlens(&["schema", "infer", &sample, "-o", &schema], None);
+    assert!(inferred.starts_with("exit: 0\n"), "{inferred}");
+    let check = |field: &str| {
+        let read = "a.".repeat(62) + field;
+        jlens(&["check", "--schema", &schema, &read], None)
+    };
+    assert!(check("a").ends_with("<expr>: ok\n"), "{}", check("a"));
+    assert!(check("b").contains("W0201"), "{}", check("b"));
+    for file in [sample, schema] {
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
 #[test]
 fn schema() {
     snapshot!(

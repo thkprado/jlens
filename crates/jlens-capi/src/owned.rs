@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Error, Value};
 
 /// What reading or making a value takes of the stack: `serde_json` does it by recursion, 127
-/// levels at most of JSON text, each less than 1 KiB in a release build and 2.5 in a debug one.
+/// levels at most of JSON text ([`Owned::read`]), each less than 1 KiB in a release build and 2.5
+/// in a debug one.
 const ROOM: usize = 512 << 10;
 
 /// A JSON value, dropped by [`jlens_core::drop_json`]: `serde_json` drops one by recursion, a few
@@ -25,6 +26,14 @@ impl Owned {
     /// thread of its own, as small as it made it.
     pub fn read(bytes: &[u8]) -> Result<Owned, Error> {
         with_headroom(ROOM, || serde_json::from_slice(bytes).map(Owned)).unwrap_or_else(short)
+    }
+
+    /// The value of the JSON text `bytes` of a schema's document, nested up to 1,000 levels: a
+    /// schema written from samples nests two for each level of their fields, past what
+    /// [`Owned::read`] takes. [`Owned::to`] has no room for one so deep.
+    pub fn document(bytes: &[u8]) -> Result<Owned, Error> {
+        let text = std::str::from_utf8(bytes).map_err(Error::custom)?;
+        jlens_core::parse_json(text).map(Owned)
     }
 
     /// The JSON form of `value`, a few levels deep or as deep as the values a schema keeps (64

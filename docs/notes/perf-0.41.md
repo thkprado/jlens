@@ -1045,3 +1045,60 @@ before the correction and at 151 to 159 with it, alone or after other cases; sta
 a call back allocates five blocks in each, and what differs is the size of two: one has 64 bytes since 0.41, where it
 had 80, and the other 24, but 96 before the correction. With `mimalloc` in the three they take 78, 81 and 79 µs. A
 row that jumps on Windows is to be compared with `mimalloc` on both sides before it is followed.
+
+## #16: how a schema is read
+
+"Before" is `f2574c8e`, the commit under the item's. The loads are those of `cargo xtask ab --mode schema` (#4), and
+the times the medians of ten rounds on the M1.
+
+### What reading it right cost, and what paid for it
+
+| Time, against before | 2,000 definitions | 300 branches | 100 documents |
+|---|---:|---:|---:|
+| The first version that gave no false warning | +11.7% | +6.0% | +14.2% |
+| The item | −28.8% | −14.4% | −30.9% |
+| The item, ms | 32.3 → 23.0 | 26.1 → 22.3 | 13.8 → 9.56 |
+
+The first version asked each schema for more keywords, those that tell whether it has conditions or tests, and `perf`
+showed what every load had always paid for that. On the Ryzen under Linux, before the item, the hash of a keyword's name
+and the look into the map took 37% of the time with 2,000 definitions and 44% with 100 documents (`hash_one`,
+`Hasher::write` and `IndexMap::get_index_of`): a load asks each schema for some forty keywords, and it has two or three.
+`keyword_of` compares the name with each keyword where there are up to 12, in 3 to 5% of the time, and hashes it only
+where there are more.
+
+| On the Ryzen, Linux | Instructions of a load | Time | The peak of memory |
+|---|---:|---:|---:|
+| 2,000 definitions | 461 → 270 M, −41.5% | 55.6 → 42.2 ms, −24.1% | +0.8% |
+| 300 branches | 377 → 271 M, −28.1% | 45.4 → 45.6 ms, +0.3% | +2.5% |
+| 100 documents | 232 → 137 M, −41.0% | 22.5 → 15.9 ms, −29.3% | +0.7% |
+
+The branches take as long there with a quarter fewer instructions: that load waits for memory, 70 MB of it.
+
+### The WebAssembly package
+
+The reader grew, and the module with it: 833,032 bytes gzipped, over the 819,200 that the package allows itself, where it
+had 811,728. `jlens-schema` alone at `opt-level = "z"`, in place of the package's `"s"`, gives 808,976. In Node.js on the
+M1, the medians of five rounds, each module in a process of its own:
+
+| | Before, `"s"` | `"s"` | `"z"`, as it is |
+|---|---:|---:|---:|
+| Loading 2,000 definitions | 69.6 ms | −23.0% | −10.7% |
+| Loading 300 branches | 54.7 ms | −21.6% | −10.3% |
+| Loading 60 definitions | 2.03 ms | −23.2% | −10.6% |
+| A diagnosis | 45 µs | 0.0% | +13.0% |
+| A completion | 56 µs | +0.6% | +11.7% |
+| A hover | 50 µs | −0.0% | +11.7% |
+| The fields that an expression reads | 844 µs | −0.1% | +10.8% |
+| Inferring from 300 samples | 1.11 ms | +0.6% | +10.5% |
+
+On the Ryzen `"z"` takes 18 to 21% longer than `"s"` for a load, and 7 to 14% for the rest. An evaluation runs none of it:
+the 84 rows of the workload, eight rounds, read −1.7 to +1.9% by their medians, +0.1 to +0.3% in the geometric mean of
+each of the three ways to give the input, and −0.1 to +0.1% by the fastest rounds.
+
+### That it grows with the schema
+
+What waits beside a place is copied where a condition speaks of every field, or a definition of every place that refers
+to it. So 70 forms of schema were doubled until their load took 0.7 s: conditions beside fields, beside patterns,
+beside one another and one in another, beside references to one definition and to many. Each grows in proportion to
+the schema, or ends at the budget. Four of them are among those that `tests/references.rs` holds to a time
+(`SIDE_BY_SIDE`).

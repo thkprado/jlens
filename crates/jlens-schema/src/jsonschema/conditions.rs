@@ -1,0 +1,1014 @@
+//! What schemas say of some of the values of a place only, kept until all that is said of the place
+//! is read.
+//!
+//! A shape says what every value of its place is, so what a schema says is read into it only where
+//! that schema holds for them all. Others hold for some: `then`, `dependentSchemas`, a branch of
+//! `anyOf` beside one that says nothing of the value or of the field. They narrow nothing of what
+//! holds for all the values, and where nothing does, the values are not known: those they do not
+//! hold for may be anything. But they do tell of fields that the object may have, which no warning
+//! may then say it has not. The same is true of a schema that only names a field, `required` or
+//! `dependentRequired` ([`named`]).
+//!
+//! So each is kept, whole, beside the shape of its place ([`Shape::conditions`]), and added to it
+//! when nothing more is to be read ([`settle`]). A shape inside another, a field or an item, may
+//! itself be what some of the schemas say ([`of_some`]): what is said beside it from then on is
+//! said of the other values too ([`Conditions::own`]).
+
+use std::cell::Cell;
+use std::collections::HashSet;
+
+use indexmap::{IndexMap, IndexSet};
+
+use super::{
+    Copies, Holds, add_types, annotate, any_length, either, is_closed, knows_items, merge_all,
+    one_number, other_shapes, union_others,
+};
+use crate::shape::{
+    Definitions, Field, JsonType, LOST, MAX_LEVELS, OtherFields, Pattern, Shape, UNKNOWN,
+};
+
+/// Whether something tells what the values of `shape` are: their types, the definitions they have
+/// the shape of, or a list of them.
+pub(super) fn is_told(shape: &Shape) -> bool {
+    !shape.types.is_empty() || !shape.references.is_empty() || shape.enumeration.is_some()
+}
+
+/// Whether the values of `shape` may be of other types than those that it tells: no `type` gives
+/// these ([`Shape::implied`]), nor does a definition besides, as far as is known here.
+pub(super) fn is_open(shape: &Shape) -> bool {
+    shape.implied && !shape.bounded
+}
+
+/// Whether nothing is said of the values of `shape`, a field, but that it is there.
+pub(super) fn is_named(shape: &Shape) -> bool {
+    !is_told(shape) && !shape.lost && shape.conditions.is_none()
+}
+
+/// Whether what `shape` says is said of some of the values only.
+pub(super) fn of_some(shape: &Shape) -> bool {
+    shape.partial || shape.elsewhere
+}
+
+/// Marks what `shape` says as said of some of the values only, those of the schemas read so far:
+/// others say nothing of theirs ([`Shape::partial`]).
+pub(super) fn limit(shape: &mut Shape) {
+    close(shape);
+    shape.partial = true;
+}
+
+/// [`limit`], where the other values have the shape of a definition ([`Shape::elsewhere`]).
+pub(super) fn limit_beside(shape: &mut Shape) {
+    close(shape);
+    shape.elsewhere = true;
+}
+
+/// Makes what was said beside `shape` so far said of its values alone.
+fn close(shape: &mut Shape) {
+    if !of_some(shape) {
+        own_all(shape);
+    }
+}
+
+/// Makes all that was said beside `shape` said of its values alone.
+pub(super) fn own_all(shape: &mut Shape) {
+    if let Some(conditions) = &mut shape.conditions {
+        conditions.own = conditions.said.len();
+    }
+}
+
+/// Takes from `shape`, which is said of some of the values only, what was said beside it of the
+/// others too.
+pub(super) fn take_others(shape: &mut Shape) -> Vec<Shape> {
+    match &mut shape.conditions {
+        Some(conditions) if shape.partial || shape.elsewhere => {
+            conditions.said.split_off(conditions.own)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Leaves nothing known of the values of `shape` but its annotations, whatever else is said of
+/// them: what a schema says of them was left out.
+pub(super) fn lose(shape: &mut Shape) {
+    let mut before = std::mem::replace(shape, Shape::lost());
+    annotate(shape, &mut before);
+    shape.hidden = before.hidden;
+    shape.partial = before.partial;
+    shape.elsewhere = before.elsewhere;
+}
+
+/// Leaves nothing known of the fields of `shape` but the names of those it lists, whatever else is
+/// said of them ([`lose`]).
+pub(super) fn lose_fields(shape: &mut Shape) {
+    (shape.fields.values_mut()).for_each(|field| lose(&mut field.shape));
+    shape.other_fields = Some(Box::new(lost_fields()));
+}
+
+/// The other fields of an object that may have any, of which nothing is known. The pattern matches
+/// every name: a schema that closes the object, which holds beside this one, does not take those
+/// names from it.
+pub(super) fn lost_fields() -> OtherFields {
+    OtherFields {
+        patterns: vec![(String::new(), Shape::lost())],
+        rest: Some(Box::new(Shape::lost())),
+    }
+}
+
+/// Whether `other` is [`lost_fields`]: whatever another schema says of the fields, nothing is known
+/// of them.
+pub(super) fn are_lost(other: &OtherFields) -> bool {
+    matches!(&other.patterns[..], [(pattern, shape)] if pattern.is_empty() && shape.lost)
+}
+
+/// Leaves nothing known of the items of `shape`, whatever else is said of them ([`lose`]).
+pub(super) fn lose_items(shape: &mut Shape) {
+    shape.prefix_items = Vec::new();
+    shape.items = Some(Box::new(Shape::lost()));
+}
+
+/// Leaves `shape` unknown, what it says being said of some of the values only.
+pub(super) fn doubt(shape: &mut Shape, copies: &mut Copies) {
+    let mut said = std::mem::take(shape);
+    annotate(shape, &mut said);
+    shape.hidden = said.hidden;
+    limit(&mut said);
+    add_condition(shape, said, copies);
+}
+
+/// What a schema that only names some fields says of its values, those of them that are objects:
+/// they may have these fields. It gives no type.
+pub(super) fn named(names: Vec<String>) -> Shape {
+    let mut shape = Shape::default();
+    shape.fields = names
+        .into_iter()
+        .map(|name| (name, Field::default()))
+        .collect();
+    shape
+}
+
+/// Keeps `said`, what a schema says of the values of `shape` that narrows nothing, until all that
+/// is said of them is read ([`settle`]). It holds for some of them only where it is [`of_some`],
+/// and then what is said beside it of the others too is said of `shape` as well.
+pub(super) fn add_condition(shape: &mut Shape, mut said: Shape, copies: &mut Copies) {
+    copies.unsettled = true;
+    let mut others = take_others(&mut said);
+    drop_names(&mut said);
+    add_one(shape, said, copies);
+    while let Some(mut other) = others.pop() {
+        others.append(&mut take_others(&mut other));
+        drop_names(&mut other);
+        limit(&mut other);
+        add_one(shape, other, copies);
+    }
+}
+
+/// [`add_condition`], for what is said of the values of `said` alone.
+fn add_one(shape: &mut Shape, mut said: Shape, copies: &mut Copies) {
+    if said.lost {
+        lose(shape);
+    }
+    if shape.lost {
+        return;
+    }
+    // The values it lists narrow, as its bounds do.
+    said.enumeration = None;
+    if is_told(&said) {
+        return shape.conditions.get_or_insert_default().said.push(said);
+    }
+    if of_some(shape) && is_told(shape) {
+        // Nothing holds for all the values, and one that says nothing holds for some.
+        doubt(shape, copies);
+    }
+    let partial = of_some(&said);
+    if let Some(inside) = said.conditions.take() {
+        add_all(shape, inside.said, partial);
+    }
+    if !said.fields.is_empty() {
+        shape.conditions.get_or_insert_default().said.push(said);
+    }
+}
+
+/// Adds `conditions`, those of another schema of the values of `shape`, to its own. Where that
+/// schema holds for some of the values only (`partial`), so do they.
+pub(super) fn add_all(shape: &mut Shape, mut conditions: Vec<Shape>, partial: bool) {
+    if partial {
+        conditions.iter_mut().for_each(limit);
+    }
+    let mine = &mut shape.conditions.get_or_insert_default().said;
+    match mine.is_empty() {
+        true => *mine = conditions,
+        false => mine.append(&mut conditions),
+    }
+}
+
+/// Leaves out of what waits beside `shape`, of which no more is to be read, the names of the fields
+/// that its objects have anyway, or that it is closed to.
+fn drop_names(shape: &mut Shape) {
+    let Some(mut conditions) = shape.conditions.take() else {
+        return;
+    };
+    let given = shape.other_fields.as_deref().is_some_and(gives_all);
+    let has = |name: &String| match shape.fields.get(name) {
+        Some(field) => !of_some(&field.shape),
+        None => given,
+    };
+    let mut pending: Vec<&mut Shape> = conditions.said.iter_mut().collect();
+    while let Some(said) = pending.pop() {
+        said.fields
+            .retain(|name, field| !(is_named(&field.shape) && has(name)));
+        pending.extend(said.conditions.iter_mut().flat_map(|c| &mut c.said));
+    }
+    shape.conditions = Some(conditions);
+}
+
+/// Leaves of what waits beside `branch`, of which no more is to be read before it is one shape of
+/// a value among others, what it does not say itself: nothing tells, once it is, which of the
+/// others are its own.
+pub(super) fn settle_branch(branch: &mut Shape) {
+    drop_names(branch);
+    let Some(mut conditions) = branch.conditions.take() else {
+        return;
+    };
+    let said = conditions.said.into_iter();
+    let said = said.filter_map(|said| of_types(said, branch));
+    conditions.said = said
+        .filter(|said| is_told(said) || said.holds_shapes())
+        .collect();
+    if branch.implied {
+        let mut types = Vec::new();
+        let mut pending: Vec<&Shape> = conditions.said.iter().collect();
+        while let Some(said) = pending.pop() {
+            types.extend(&said.types);
+            if said.implied {
+                pending.extend(said.conditions.iter().flat_map(|c| &c.said));
+            }
+        }
+        add_types(branch, &types);
+    }
+    close_own(branch, &mut conditions.said);
+    if !conditions.said.is_empty() {
+        conditions.own = conditions.own.min(conditions.said.len());
+        branch.conditions = Some(conditions);
+    }
+}
+
+/// Whether `said`, a condition of a shape, is what closes the objects of the shape itself to other
+/// fields, or to all but those of its patterns, where the others are those of definitions
+/// (`beside_definitions`): it waits for what else is said of the fields of these.
+fn closes_own(said: &Shape) -> bool {
+    said.elsewhere && !said.partial && said.other_fields.is_some()
+}
+
+/// Closes the objects of `shape` itself as one of `said`, which waited beside it, does
+/// ([`closes_own`]): no more is to be read of them.
+fn close_own(shape: &mut Shape, said: &mut Vec<Shape>) {
+    if shape.other_fields.is_none()
+        && let Some(at) = said.iter().position(closes_own)
+    {
+        shape.other_fields = said.remove(at).other_fields.take();
+    }
+}
+
+/// Whether what waits beside `shape` may give it fields that it does not list.
+pub(super) fn waits_for_fields(shape: &Shape) -> bool {
+    let gives = |said: &Shape| {
+        !said.fields.is_empty()
+            || said
+                .other_fields
+                .as_deref()
+                .is_some_and(|other| !is_closed(other))
+            || !said.references.is_empty()
+            || said.conditions.is_some()
+    };
+    shape
+        .conditions
+        .iter()
+        .flat_map(|conditions| &conditions.said)
+        .any(gives)
+}
+
+/// What `said`, a condition of `shape`, says of the values that this has: those of the types that
+/// it declares, where they are all known. `None` where it says nothing of them.
+fn of_types(mut said: Shape, shape: &Shape) -> Option<Shape> {
+    if shape.implied || shape.types.is_empty() || !shape.references.is_empty() {
+        return Some(said);
+    }
+    let has = |t: JsonType| shape.types.iter().any(|u| one_number(*u) == one_number(t));
+    let told = is_told(&said);
+    said.types.retain(|t| has(*t));
+    let speaks = if told {
+        is_told(&said)
+    } else {
+        has(JsonType::Object)
+    };
+    speaks.then_some(said)
+}
+
+/// What the definitions say, as far as the places that refer to them ask once all are read
+/// ([`settle`]).
+pub(super) struct Defined {
+    /// The names of the definitions, in the order of `definitions`.
+    names: IndexSet<String>,
+    definitions: Vec<Definition>,
+    /// How many times what some references lead to was looked for ([`Defined::reached`]).
+    walks: Cell<usize>,
+    /// How many places around the one being settled took what a definition that does not tell what
+    /// its values are says of some of them, and whether this one did ([`Defined::add_beside`]).
+    around: Cell<usize>,
+    took: Cell<bool>,
+}
+
+/// What one of [`Defined`] says of a value.
+struct Definition {
+    /// Its types ([`Shape::types`]), and whether it may have others ([`is_open`]).
+    types: Vec<JsonType>,
+    open: bool,
+    /// The definitions it refers to, by their places; `None` for one that is nowhere.
+    references: Vec<Option<usize>>,
+    /// The names of the fields it lists, not of those that some of its values have only; `None`
+    /// where the object may have any.
+    fields: Option<IndexSet<String>>,
+    /// Where nothing tells what its values are, what is said of some of them, or that it is lost.
+    said: Vec<Shape>,
+    /// Whether something waits beside its shape, which is not among what is known here.
+    waits: bool,
+    /// Whether it says what the items of some of the arrays are only: those of a schema that no
+    /// `type` tells of.
+    some_items: bool,
+    /// The last of the walks that met it.
+    met: Cell<usize>,
+}
+
+impl Definition {
+    /// What is known here of the values of the definition: their types, and the names of the
+    /// fields.
+    fn aside(&self) -> Shape {
+        let mut shape = named(self.fields.iter().flatten().cloned().collect());
+        shape.types = self.types.clone();
+        shape.implied = self.open;
+        if self.fields.is_none() && shape.is_object() {
+            shape.other_fields = Some(Box::new(any_fields()));
+        }
+        shape
+    }
+}
+
+/// The other fields of an object that may have any, of which its schema says nothing.
+pub(super) fn any_fields() -> OtherFields {
+    OtherFields {
+        patterns: Vec::new(),
+        rest: Some(Box::default()),
+    }
+}
+
+/// The definitions that some references lead to ([`Defined::reached`]), but for those that only
+/// refer to others.
+#[derive(Default)]
+struct Reached<'d> {
+    /// Those that tell what the value is.
+    members: Vec<&'d Definition>,
+    /// Those that do not.
+    unknown: Vec<&'d Definition>,
+    /// Whether a reference leads to nothing.
+    nowhere: bool,
+}
+
+impl Reached<'_> {
+    /// Whether they tell what the value is, whichever it has the shape of.
+    fn tell(&self) -> bool {
+        self.unknown.is_empty() && !self.nowhere
+    }
+}
+
+impl Defined {
+    pub(super) fn new(definitions: &Definitions, copies: &mut Copies) -> Defined {
+        let names: IndexSet<String> = definitions.keys().cloned().collect();
+        let definition = |shape: &Shape| {
+            let any = match &shape.other_fields {
+                Some(other) => other.rest.is_some() && gives_all(other),
+                None => shape.fields.is_empty(),
+            };
+            let listed = shape.fields.iter().filter(|(_, f)| !f.shape.partial);
+            let lost = shape.lost.then_some(&*LOST);
+            let said = shape.conditions.iter().filter(|_| !is_told(shape));
+            let said = said.flat_map(|conditions| &conditions.said).chain(lost);
+            let references = shape.references.iter().map(|name| names.get_index_of(name));
+            let mut items = shape.prefix_items.iter().chain(shape.items.as_deref());
+            Definition {
+                types: shape.types.clone(),
+                open: is_open(shape),
+                references: references.collect(),
+                fields: (!any).then(|| listed.map(|(name, _)| name.clone()).collect()),
+                said: said.map(|said| copies.copy_beside(said)).collect(),
+                waits: shape.conditions.is_some(),
+                some_items: is_open(shape) && items.any(|items| items.partial),
+                met: Cell::new(0),
+            }
+        };
+        let definitions = definitions.values().map(definition).collect();
+        Defined {
+            names,
+            definitions,
+            walks: Cell::new(0),
+            around: Cell::new(0),
+            took: Cell::new(false),
+        }
+    }
+
+    /// The definitions that `references` lead to for the same value; `None` past the budget.
+    fn reached(&self, references: &[String], copies: &mut Copies) -> Option<Reached<'_>> {
+        let walk = self.walks.get() + 1;
+        self.walks.set(walk);
+        let mut reached = Reached::default();
+        let mut pending: Vec<Option<usize>> = (references.iter())
+            .map(|name| self.names.get_index_of(name))
+            .collect();
+        while let Some(at) = pending.pop() {
+            if !copies.spend(STEPS_PER_DEFINITION) {
+                return None;
+            }
+            let Some(at) = at else {
+                reached.nowhere = true;
+                continue;
+            };
+            let definition = &self.definitions[at];
+            if definition.met.replace(walk) == walk {
+                continue;
+            }
+            pending.extend(&definition.references);
+            if !definition.types.is_empty() {
+                reached.members.push(definition);
+            } else if definition.references.is_empty() {
+                reached.unknown.push(definition);
+            }
+        }
+        Some(reached)
+    }
+
+    /// Adds to `said`, what is said of a place besides, what is said beside each of them, of the
+    /// same values, of the types that it declares. And what the definitions that one refers to say
+    /// of some of the values, where they do not tell what they are: it tells what some of the
+    /// values are alone. Such a definition may say of what is inside its values that it is one of
+    /// them: after [`MOST_AROUND`] such places, one in another, nothing is known of the next.
+    fn add_beside(&self, said: &mut Vec<Shape>, copies: &mut Copies) {
+        let mut seen: HashSet<*const Definition> = HashSet::new();
+        let mut at = 0;
+        while let Some(shape) = said.get_mut(at) {
+            at += 1;
+            let beside = shape.conditions.take().unwrap_or_default().said.into_iter();
+            let mut beside: Vec<Shape> = beside.filter_map(|said| of_types(said, shape)).collect();
+            if !shape.references.is_empty() {
+                let Some(reached) = self.reached(&shape.references, copies) else {
+                    *said = vec![Shape::lost()];
+                    return;
+                };
+                if !reached.tell() {
+                    if reached.members.iter().any(|m| m.waits) {
+                        // They may say more of the values than is known here.
+                        *said = vec![Shape::lost()];
+                        return;
+                    }
+                    // The reference is not one that the values take, but the types are.
+                    limit(shape);
+                    for definition in reached.members {
+                        if seen.insert(definition) {
+                            let said = definition.aside();
+                            let room = copies.room_for(&said, 2);
+                            beside.push(if room { said } else { Shape::lost() });
+                        }
+                    }
+                }
+                for definition in reached.unknown {
+                    if definition.said.is_empty() || !seen.insert(definition) {
+                        continue;
+                    }
+                    if self.around.get() == MOST_AROUND {
+                        *said = vec![Shape::lost()];
+                        return;
+                    }
+                    self.took.set(true);
+                    for said in &definition.said {
+                        let mut said = copies.copy_beside(said);
+                        limit_beside(&mut said);
+                        beside.push(said);
+                    }
+                }
+            }
+            if of_some(shape) {
+                beside.iter_mut().for_each(limit);
+            }
+            said.append(&mut beside);
+        }
+    }
+}
+
+/// The places, one in another, that take what a definition says of some of its values
+/// ([`Defined::add_beside`]): one inside another tells of the fields of a value and of theirs.
+const MOST_AROUND: usize = 2;
+
+/// The steps of looking at one of the definitions that a value may have the shape of.
+const STEPS_PER_DEFINITION: u64 = 2;
+
+/// Whether every object that is one of `members` may have the field `name`; `false` past the
+/// budget.
+fn all_have(members: &[&Definition], name: &str, copies: &mut Copies) -> bool {
+    let mut objects = members
+        .iter()
+        .filter(|m| m.types.contains(&JsonType::Object));
+    copies.walk(members.len())
+        && objects.all(|m| m.fields.as_ref().is_none_or(|fields| fields.contains(name)))
+}
+
+/// Adds to each place of `root`, a document or a definition, what was said of it that narrows
+/// nothing ([`add_condition`]): the fields declared, each optional, at any depth, the other fields
+/// that the object is open to, and the definitions referred to. What else is said only narrows the
+/// values, as any schema beside `root` does, and is left out.
+///
+/// Until all is read, nothing tells what else is said of a place: whether its values are objects at
+/// all, and which fields they may have, those of the definitions it refers to (`defined`) too. The
+/// walk keeps its own stack of shapes, and what is said of a place goes down with it.
+pub(super) fn settle(root: &mut Shape, defined: &Defined, copies: &mut Copies) {
+    // With each, the levels of values around it, and the places that `Defined::around` counts.
+    let mut pending = vec![(root, 0, 0)];
+    while let Some((shape, levels, around)) = pending.pop() {
+        defined.around.set(around);
+        settle_place(shape, defined, copies);
+        let around = around + usize::from(defined.took.take());
+        // Items of which nothing was known before some of them were said to be something.
+        shape
+            .items
+            .take_if(|items| items.partial && **items == *UNKNOWN);
+        let Shape {
+            fields,
+            items,
+            prefix_items,
+            other_fields,
+            ..
+        } = shape;
+        let (patterns, rest) = match other_fields.as_deref_mut() {
+            Some(other) => (&mut other.patterns[..], other.rest.as_deref_mut()),
+            None => (&mut [][..], None),
+        };
+        let inside = (fields.values_mut().map(|field| &mut field.shape))
+            .chain(items.as_deref_mut())
+            .chain(prefix_items)
+            .chain(patterns.iter_mut().map(|(_, shape)| shape))
+            .chain(rest);
+        if levels == MAX_LEVELS {
+            // What a definition says of its values is deeper here than a schema is read.
+            inside.for_each(|shape| *shape = Shape::lost());
+            continue;
+        }
+        let inside = inside.filter(|shape| shape.holds_shapes());
+        pending.extend(inside.map(|shape| (shape, levels + 1, around)));
+    }
+}
+
+/// [`settle`], for the values of `shape` themselves: what is said of what is inside them is left
+/// to the shapes there. What is said of other values than those of `shape` is settled apart, as
+/// deep as schemas that say something of one value are written one in another.
+fn settle_place(shape: &mut Shape, defined: &Defined, copies: &mut Copies) {
+    if jlens_core::stack::exhausted() {
+        return lose(shape);
+    }
+    jlens_core::stack::grow(|| settle_place_inner(shape, defined, copies));
+}
+
+fn settle_place_inner(shape: &mut Shape, defined: &Defined, copies: &mut Copies) {
+    let mut others = take_others(shape);
+    add_said(shape, defined, copies);
+    if !others.is_empty() {
+        // Nothing holds for all the values: they are as one says or as another does.
+        for other in &mut others {
+            settle_place(other, defined, copies);
+        }
+        others.insert(0, std::mem::take(shape));
+        *shape = either(others, copies);
+        add_said(shape, defined, copies);
+    }
+}
+
+/// Adds to `shape` what was said beside it of its values.
+fn add_said(shape: &mut Shape, defined: &Defined, copies: &mut Copies) {
+    let mut said = shape.conditions.take().unwrap_or_default().said;
+    // Values that nothing tells of may be anything, whatever some of them are.
+    if !is_told(shape) {
+        return;
+    }
+    defined.add_beside(&mut said, copies);
+    // Items that a definition may say nothing of.
+    let items = shape
+        .items
+        .as_deref()
+        .into_iter()
+        .chain(&shape.prefix_items);
+    let beside = items.clone().any(|items| items.elsewhere);
+    let bounded = shape.min_items.is_some() || shape.max_items.is_some();
+    let bounded = bounded && !shape.references.is_empty();
+    let members = match said.is_empty() && !beside && !bounded {
+        true => Vec::new(),
+        false => match defined.reached(&shape.references, copies) {
+            None => return lose(shape),
+            Some(Reached { members, .. }) if members.is_empty() && shape.types.is_empty() => return,
+            Some(reached) if reached.tell() => reached.members,
+            // Whatever its values are, what it says of its own objects stays.
+            Some(_) => return close_own(shape, &mut said),
+        },
+    };
+    if said.iter().any(|said| said.lost) {
+        return lose(shape);
+    }
+    let has = |s: &Shape, t: JsonType| s.types.contains(&t);
+    if is_open(shape) || members.iter().any(|m| m.open) {
+        // One of a schema that only speaks of values of other types may be any value of the type.
+        let own = shape.types.clone();
+        let speaking = (members.iter().filter(|m| m.open).map(|m| &m.types))
+            .chain(is_open(shape).then_some(&own));
+        let types = said.iter().flat_map(|said| &said.types);
+        let types: Vec<JsonType> = types
+            .filter(|t| speaking.clone().any(|types| !types.contains(t)))
+            .copied()
+            .collect();
+        add_types(shape, &types);
+        if !shape.references.is_empty() && said.iter().any(|said| !said.types.is_empty()) {
+            // A value of a definition is none of those listed.
+            shape.enumeration = None;
+            shape.enumeration_inferred = false;
+        }
+    }
+    let objects = |m: &&Definition| m.types.contains(&JsonType::Object);
+    if shape.is_object() || members.iter().any(objects) {
+        settle_fields(shape, &mut said, &members, copies);
+    }
+    // Whether some of the arrays are those of a schema that says nothing of their items.
+    let silent = (said.iter()).any(|s| has(s, JsonType::Array) && !knows_items(s));
+    if silent && members.iter().any(|m| m.some_items) {
+        // Neither does the definition: they are arrays besides those that it tells of.
+        add_types(shape, &[JsonType::Array]);
+    }
+    let arrays = |m: &&Definition| m.types.contains(&JsonType::Array);
+    if has(shape, JsonType::Array) {
+        (said.iter_mut()).for_each(|said| settle_items(shape, said, copies));
+        if silent || !shape.implied {
+            doubt_items(shape, copies);
+        }
+    } else if members.iter().any(arrays) {
+        (said.iter_mut()).for_each(|said| settle_items(shape, said, copies));
+        if shape.items.is_some() {
+            add_types(shape, &[JsonType::Array]);
+        }
+    }
+    // An array may be a value of a definition that only tells what an object is, where another
+    // schema says that the values are arrays.
+    if members
+        .iter()
+        .any(|m| m.open && !m.types.contains(&JsonType::Array))
+    {
+        if beside && silent {
+            for items in (shape.prefix_items.iter_mut()).chain(shape.items.as_deref_mut()) {
+                doubt(items, copies);
+            }
+        }
+        any_length(shape);
+    }
+    // The definitions that some of the values have the shape of, where they may tell what is inside
+    // these values, or their types.
+    let open = is_open(shape) || members.iter().any(|m| m.open);
+    let types: Vec<JsonType> = (shape.types.iter())
+        .chain(members.iter().flat_map(|m| &m.types))
+        .filter(|t| matches!(t, JsonType::Object | JsonType::Array))
+        .copied()
+        .collect();
+    let common = |m: &&Definition| m.types.iter().any(|t| types.contains(t));
+    let mut added: IndexSet<String> = IndexSet::new();
+    for name in said
+        .iter_mut()
+        .flat_map(|said| std::mem::take(&mut said.references))
+    {
+        let name = [name];
+        if added.contains(&name[0]) || shape.references.contains(&name[0]) {
+            continue;
+        }
+        let Some(reached) = defined.reached(&name, copies) else {
+            return lose(shape);
+        };
+        if reached.tell() && reached.members.iter().any(|m| open || common(m)) {
+            added.extend(name);
+        }
+    }
+    shape.references.extend(added);
+}
+
+/// [`add_said`], for the fields of an object. What is said besides of a shape that refers to
+/// definitions, `members`, whose fields are known, makes an object of its own beside them, which
+/// the value may be too (see `shape::members`).
+fn settle_fields(
+    shape: &mut Shape,
+    said: &mut [Shape],
+    members: &[&Definition],
+    copies: &mut Copies,
+) {
+    use std::mem::take;
+    // An object whose fields were not known stays one whose fields are not known, and so are
+    // those said of some of the objects only, unless one schema or another tells of them all, as
+    // `then` and `else` do.
+    let own = shape.is_object();
+    // Its own objects are closed to other fields where only those of definitions are not.
+    let closed = own && said.iter().any(closes_own);
+    let open = own && !closed && shape.fields.is_empty() && shape.other_fields.is_none();
+    let lists =
+        |said: &Shape| said.is_object() && (!said.fields.is_empty() || said.other_fields.is_some());
+    let unknown = open && !said.iter().any(|said| !of_some(said) && lists(said));
+    // What the other fields are for every value, or that there are none.
+    let whole = shape.other_fields.is_some();
+    let mut within = true;
+    for said in said {
+        let partial = of_some(said);
+        if partial {
+            // Some of the objects closed to other fields leave the others as they are.
+            said.other_fields = said.other_fields.take().filter(|other| !is_closed(other));
+            other_shapes(said).for_each(limit);
+        }
+        // The fields listed and the patterns are looked at again for each of what is said.
+        let patterns = shape
+            .other_fields
+            .as_ref()
+            .map_or(0, |other| other.patterns.len());
+        within = copies.walk(patterns);
+        if let Some(other) = within.then_some(said.other_fields.as_ref()).flatten() {
+            within = copies.walk(shape.fields.len());
+            if within {
+                let speaks = |name: &str| !said.fields.contains_key(name);
+                say_others(&mut shape.fields, 0, &speaks, other, partial, copies);
+            }
+        }
+        if !within {
+            lose_fields(shape);
+            break;
+        }
+        // A field that the object may have anyway, with the shape that its other fields have, or
+        // that it is closed to: but one that a definition lists, which may be there though
+        // `unevaluatedProperties` closes the object to the others.
+        let given = (shape.other_fields.as_deref())
+            .is_some_and(|other| gives_all(other) && !(said.elsewhere && is_closed(other)));
+        let before = shape.fields.len();
+        for (name, mut field) in take(&mut said.fields) {
+            if partial {
+                limit(&mut field.shape);
+            }
+            let named = is_named(&field.shape);
+            // A field that the values have anyway, as every definition says and what is beside
+            // them.
+            let mine = shape.fields.get(&name);
+            let has = mine.map_or(!own, |mine| !mine.shape.partial);
+            if named && has && all_have(members, &name, copies) {
+                continue;
+            }
+            if let Some(mine) = shape.fields.get_mut(&name) {
+                add_condition(&mut mine.shape, field.shape, copies);
+            } else if !(named && given) {
+                if unknown && field.shape.partial {
+                    doubt(&mut field.shape, copies);
+                }
+                field.required = false;
+                field.presence = 0.0;
+                shape.fields.insert(name, field);
+            }
+        }
+        if let Some(other) = &shape.other_fields {
+            say_others(&mut shape.fields, before, &|_| true, other, false, copies);
+        }
+        match (&mut shape.other_fields, said.other_fields.take()) {
+            (_, None) => {}
+            (Some(mine), Some(other)) if whole => say_beside(mine, &other, copies),
+            (Some(mine), Some(other)) => union_others(mine, *other, Holds::Either, copies),
+            (none, other) => *none = other,
+        }
+    }
+    if open && within {
+        shape.other_fields = (!shape.fields.is_empty()).then(|| Box::new(any_fields()));
+    }
+    if closed {
+        shape.other_fields.get_or_insert_default();
+    }
+    if !own && (!shape.fields.is_empty() || shape.other_fields.is_some()) {
+        add_types(shape, &[JsonType::Object]);
+    }
+}
+
+/// Whether an object whose other fields are `other` may have any field with the shape that they
+/// say, or none that it does not list.
+pub(super) fn gives_all(other: &OtherFields) -> bool {
+    is_closed(other) || (other.rest.is_some() && !given(other).any(of_some))
+}
+
+/// The shapes that `other` gives.
+fn given(other: &OtherFields) -> impl Iterator<Item = &Shape> {
+    let patterns = other.patterns.iter().map(|(_, shape)| shape);
+    patterns.chain(other.rest.as_deref())
+}
+
+/// Whether `given` says of the values something that a shape which holds for them all does not
+/// leave out: the names of fields inside them, at any depth.
+fn adds(given: &Shape) -> bool {
+    given.lost || given.holds_shapes() || !given.references.is_empty()
+}
+
+/// Whether the types that `shape` has are not all that is known of what its values are: no `type`
+/// gives them here.
+fn takes_types(shape: &Shape) -> bool {
+    shape.implied || shape.types.is_empty() || !shape.references.is_empty()
+}
+
+/// Says of each of `fields`, those from the place `first` on, what `other` does: the patterns and
+/// the other fields of a schema that holds beside the one that lists them. It speaks of those that
+/// `speaks` tells by their names, and of some of the values only where it is `partial`.
+///
+/// Where only some of the schemas list the field ([`of_some`]), it has the shape said here in the
+/// values of the others, or is not known. Of a field that is given for all the values, this adds
+/// the fields inside alone, and the types where no `type` is known to give them: what else it says
+/// only narrows.
+pub(super) fn say_others(
+    fields: &mut IndexMap<String, Field>,
+    first: usize,
+    speaks: &dyn Fn(&str) -> bool,
+    other: &OtherFields,
+    partial: bool,
+    copies: &mut Copies,
+) {
+    let (any, all) = (
+        given(other).any(adds),
+        given(other).all(Shape::says_nothing),
+    );
+    // Compiled once for all the fields, and only for those it says something of.
+    let mut patterns: Option<Option<Vec<Pattern>>> = None;
+    for (name, field) in fields.iter_mut().skip(first) {
+        let shape = &mut field.shape;
+        let some = of_some(shape);
+        let types = takes_types(shape);
+        if !(any || some || (types && !all)) || !speaks(name) {
+            continue;
+        }
+        let mut say = |given: &Shape, partial: bool, copies: &mut Copies| {
+            let nothing = given.says_nothing();
+            if !(some || (types && !nothing) || adds(given)) {
+                return;
+            }
+            let whole = !partial && !of_some(given);
+            if whole && nothing {
+                return doubt(shape, copies);
+            }
+            if whole && (of_some(shape) || !is_told(shape) || shape.implied) {
+                // Nothing else tells what all the values are.
+                let given = copies.copy(given).unwrap_or_else(Shape::lost);
+                return merge_all(shape, given, copies);
+            }
+            let mut given = match nothing {
+                true => Shape::default(),
+                false => copies.copy_beside(given),
+            };
+            if partial {
+                limit(&mut given);
+            }
+            add_condition(shape, given, copies);
+        };
+        let compile = |(pattern, _): &(String, Shape)| copies.compile(pattern);
+        let Some(patterns) =
+            patterns.get_or_insert_with(|| other.patterns.iter().map(compile).collect())
+        else {
+            say(&LOST, partial, copies);
+            continue;
+        };
+        // Those that match the name, or may, and whether what they say is said of all the values:
+        // of several, one schema gives one and another the other, or a schema both.
+        let mut matching: Vec<(&Shape, bool)> = Vec::new();
+        for (pattern, (_, given)) in patterns.iter().zip(&other.patterns) {
+            match copies.test(pattern, name) {
+                Some(Some(false)) => {}
+                Some(told) => matching.push((given, told.is_some())),
+                None => {
+                    matching = vec![(&LOST, true)];
+                    break;
+                }
+            }
+        }
+        if matching.is_empty() {
+            matching.extend(other.rest.as_deref().map(|rest| (rest, true)));
+        }
+        let one = matching.len() == 1;
+        for (given, told) in matching {
+            say(given, partial || !told || !one, copies);
+        }
+    }
+}
+
+/// Says of the other fields of an object, which `mine` gives for all its values, what `other` does,
+/// those of a schema that holds beside it: which of the names that one of them gives another does
+/// is not told, so that each may be said of any.
+fn say_beside(mine: &mut OtherFields, other: &OtherFields, copies: &mut Copies) {
+    if !copies.walk(mine.patterns.len()) {
+        *mine = lost_fields();
+        return;
+    }
+    let said: Vec<&Shape> = given(other).filter(|given| !given.says_nothing()).collect();
+    let adding: Vec<&Shape> = said.iter().copied().filter(|given| adds(given)).collect();
+    let silent = said.len() < other.patterns.len() + usize::from(other.rest.is_some());
+    let patterns = mine.patterns.iter_mut().map(|(_, shape)| shape);
+    for shape in patterns.chain(mine.rest.as_deref_mut()) {
+        let some = of_some(shape);
+        if some && silent {
+            add_condition(shape, Shape::default(), copies);
+        }
+        let said = match some || takes_types(shape) {
+            true => &said,
+            false => &adding,
+        };
+        for given in said {
+            if shape.lost {
+                break;
+            }
+            let mut given = copies.copy_beside(given);
+            limit(&mut given);
+            add_condition(shape, given, copies);
+        }
+    }
+}
+
+/// [`add_said`], for the items of an array: the fields of a position are fields of the items, and
+/// of the position they are at. Of a shape that is no array, but refers to definitions that are,
+/// they make an array of its own beside them ([`settle_fields`]).
+fn settle_items(shape: &mut Shape, said: &mut Shape, copies: &mut Copies) {
+    let own = shape.types.contains(&JsonType::Array);
+    let partial = of_some(said);
+    let mut within = copies.walk(shape.prefix_items.len());
+    for (index, position) in shape.prefix_items.iter_mut().enumerate() {
+        let at = said.prefix_items.get(index).or(said.items.as_deref());
+        let Some(at) = at.filter(|_| within) else {
+            break;
+        };
+        // One that may be anything says so of a position that only some of the arrays give.
+        if at.says_nothing() && !of_some(position) {
+            continue;
+        }
+        let mut at = copies.copy_beside(at);
+        within = !at.lost;
+        if partial {
+            limit(&mut at);
+        }
+        add_condition(position, at, copies);
+    }
+    if !within {
+        return lose_items(shape);
+    }
+    let after = said.items.as_deref().filter(|items| !items.says_nothing());
+    if shape.items.is_none() && after.is_none() && said.prefix_items.is_empty() {
+        return;
+    }
+    // The items after a tuple that says nothing of them are not known.
+    let after = said.items.take().map(|items| *items);
+    let positions = match after.as_ref().is_some_and(is_told) {
+        true => Vec::new(),
+        false => std::mem::take(&mut said.prefix_items),
+    };
+    let positions = positions.into_iter().map(|mut position| {
+        limit(&mut position);
+        position
+    });
+    let after = after.map(|mut items| {
+        if partial {
+            limit(&mut items);
+        }
+        items
+    });
+    for mut given in positions.chain(after) {
+        if own || shape.items.is_some() {
+            // Items that nothing told of before are not known, whatever some of them are.
+            let mine = shape.items.get_or_insert_with(|| {
+                let mut unknown = Shape::default();
+                limit(&mut unknown);
+                Box::new(unknown)
+            });
+            add_condition(mine, given, copies);
+        } else if !given.says_nothing() {
+            limit(&mut given);
+            shape.items = Some(Box::new(given));
+        }
+    }
+}
+
+/// Leaves unknown what `shape` says of the items of some of the arrays only: it says nothing of
+/// those of the others.
+pub(super) fn doubt_items(shape: &mut Shape, copies: &mut Copies) {
+    if !copies.walk(shape.prefix_items.len()) {
+        return lose_items(shape);
+    }
+    for items in (shape.prefix_items.iter_mut()).chain(shape.items.as_deref_mut()) {
+        if items.partial {
+            if is_told(items) {
+                doubt(items, copies);
+            }
+            limit(items);
+            own_all(items);
+        }
+    }
+}

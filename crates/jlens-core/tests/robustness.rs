@@ -1134,6 +1134,28 @@ proptest! {
         prop_assert_eq!(budget.held(), 0);
     }
 
+    /// JSON text is read as `serde_json` reads it, a key that repeats too, and fails as it does
+    /// where a character of it is another (0.41 #16).
+    #[test]
+    fn text_is_read_as_serde_json_reads_it(
+        written in written(),
+        at in any::<prop::sample::Index>(),
+        other in prop::sample::select(
+            &["", "[", "]", "{", "}", ",", ":", "\"", "\\", "1", " "][..],
+        ),
+        whole in any::<bool>(),
+    ) {
+        let mut text = written.text(false);
+        if !whole {
+            let characters: Vec<(usize, char)> = text.char_indices().collect();
+            let (start, character) = characters[at.index(characters.len())];
+            text.replace_range(start..start + character.len_utf8(), other);
+        }
+        let expected: serde_json::Result<serde_json::Value> = serde_json::from_str(&text);
+        let read = jlens_core::parse_json(&text).map_err(|e| e.to_string());
+        prop_assert_eq!(read, expected.map_err(|e| e.to_string()));
+    }
+
     /// A document read without its `null` members (0.40 #42) is the one read from the text
     /// without them, whole or cut, in what it holds, in the order of its fields and in what it
     /// counts against a budget, which refuses it as it would that text.
@@ -4316,6 +4338,38 @@ fn bindings_and_host_values_drop_on_a_small_stack() {
             .unwrap();
         assert_eq!(result, Some(json!(1)));
         drop(bindings);
+    };
+    on_small_stacks(run);
+}
+
+/// JSON text is read 1,000 levels deep, past the 127 of `serde_json`, which the JSON Schema of a
+/// sample of 63 nested objects passes (0.41 #16); and what was read before an error, or a value
+/// whose key comes again, is dropped without recursion.
+#[test]
+fn deep_text_is_read_on_a_small_stack() {
+    use jlens_core::{drop_json, parse_json, parse_json_within};
+    let run = || {
+        for (open, close) in [("[", "]"), (r#"{"a":"#, "}"), (r#"[{"a":"#, "}]")] {
+            // The levels that one of them adds.
+            let each = open.matches(['[', '{']).count();
+            let (open, close) = (open.repeat(1_000 / each), close.repeat(1_000 / each));
+            let deep = format!("{open}1{close}");
+            let value = parse_json(&deep).unwrap();
+            assert_eq!(jlens_core::format_json(&value, false), deep);
+            drop_json(value);
+            assert!(parse_json(&format!("[{deep}]")).is_err());
+            drop_json(parse_json_within(&format!("[{deep}]"), 1_001).unwrap());
+            // Stopped at the last level, after the first item, and after the whole value.
+            assert!(parse_json(&format!("{open}x")).is_err());
+            assert!(parse_json(&format!("{deep} 1")).is_err());
+            let inside =
+                &deep[open.len() / (1_000 / each)..deep.len() - close.len() / (1_000 / each)];
+            assert!(parse_json(&format!("[{inside},x]")).is_err());
+            assert!(parse_json(&format!(r#"{{"a":{inside},"b":x}}"#)).is_err());
+            let last = parse_json(&format!(r#"{{"a":{inside},"a":2}}"#)).unwrap();
+            assert_eq!(last, json!({"a": 2}));
+        }
+        assert!(parse_json(&"[".repeat(100_000)).is_err());
     };
     on_small_stacks(run);
 }

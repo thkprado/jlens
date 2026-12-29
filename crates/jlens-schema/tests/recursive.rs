@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jlens_core::Expression;
-use jlens_schema::{LanguageService, Override, Schema, Shape};
+use jlens_schema::{LanguageService, Override, Schema, SchemaLoader, Shape};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -427,7 +427,10 @@ proptest! {
         let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
         let twice = Schema::from_json_schema(&again.to_json_schema()).unwrap();
         if twice.definitions.keys().eq(again.definitions.keys()) {
-            prop_assert_eq!(&twice, &again);
+            // A `$ref` that leads nowhere is written under `$defs` once what is written has the
+            // place that it names, which the next reading then names so.
+            let same = twice == again || twice.to_json_schema() == again.to_json_schema();
+            prop_assert!(same, "{:?}\n{:?}", twice, again);
         } else {
             prop_assert!(same_meaning(&twice, &again), "{}", again.to_json_schema());
         }
@@ -776,6 +779,33 @@ fn hover_reads_a_field_as_the_typing_does() {
     assert_eq!(hover(&again), hover(&twice));
 }
 
+/// An object of its own beside a definition stays closed to other fields, or to all but those of
+/// its patterns, when the schema is read back, whether anything is known of the definition or not.
+/// The fuzz target `json_schema` found it open while 0.41 #16 was written.
+#[test]
+fn an_object_closed_beside_a_definition_read_back() {
+    for name in ["list", "nowhere"] {
+        for patterns in [None, Some(json!({"^a": {"type": "null"}}))] {
+            let mut closed = json!({"type": "object", "additionalProperties": false});
+            if let Some(patterns) = patterns {
+                closed["patternProperties"] = patterns;
+            }
+            let either = json!([{"$ref": format!("#/$defs/{name}")}, closed]);
+            let schema = Schema::from_json_schema(&json!({
+                "type": "object",
+                "properties": {"value": {"anyOf": either}, "list": {"$ref": "#/$defs/list"}},
+                "$defs": {
+                    "list": {"type": "object", "properties": {"next": {"$ref": "#/$defs/list"}}}
+                }
+            }));
+            let written = schema.unwrap().to_json_schema();
+            assert_eq!(written["properties"]["value"]["anyOf"], either);
+            let again = Schema::from_json_schema(&written).unwrap();
+            assert_eq!(again.to_json_schema(), written);
+        }
+    }
+}
+
 /// A `$ref` that leads to nothing is written back as its text, unless the text leads somewhere
 /// in the document written: `#/properties/p/items` does once `p`'s target is copied in its
 /// place, so it is written under `$defs`, where nothing is. Roadmap 0.40 #17.
@@ -975,6 +1005,131 @@ fn branches_keywords_and_cycles_beside_a_definition_kept() {
             .is_empty()
     );
     assert_eq!(labels(&service(&nullable), ""), ["shown"]);
+}
+
+/// What stands beside a definition kept is read as closely as beside another schema (0.41 #16): an
+/// object of a branch stays closed to the fields that it does not list, as the export tells other
+/// validators; and a schema with no `type` beside a definition that gives one has no values of
+/// other types.
+#[test]
+fn what_stands_beside_a_definition_is_read_as_closely() {
+    let node = json!({"type": "object", "properties": {
+        "name": {"type": "string"},
+        "next": {"$ref": "#/$defs/node"}
+    }});
+    let with_node = |mut schema: Value| {
+        schema["$defs"] = json!({"node": node});
+        schema
+    };
+    let reference = json!({"$ref": "#/$defs/node"});
+    let closed = |field: &str| {
+        json!({
+            "type": "object",
+            "properties": {field: {"type": "string"}},
+            "additionalProperties": false
+        })
+    };
+    let open = json!({"type": "object", "properties": {"c": {"type": "string"}}});
+    let inner = json!({"anyOf": [reference, closed("a")]});
+    for (branches, stays) in [
+        (json!([reference, closed("a"), {"type": "string"}]), true),
+        (json!([inner, closed("b"), {"type": "string"}]), true),
+        (json!([reference, closed("a"), open]), false),
+        (json!([inner, open]), false),
+    ] {
+        let document = with_node(json!({"anyOf": branches}));
+        let written = Schema::from_json_schema(&document)
+            .unwrap()
+            .to_json_schema();
+        let beside = written["anyOf"].as_array().unwrap().last().unwrap();
+        let told = beside.get("additionalProperties");
+        assert_eq!(told, stays.then_some(&json!(false)), "{written}");
+    }
+    // Not closed to a field said of them all, which the definition may have.
+    let document = with_node(json!({
+        "anyOf": [reference, closed("a")],
+        "properties": {"label": {"type": "string"}}
+    }));
+    assert_eq!(
+        codes(&service(&document), "label & name & a"),
+        [] as [&str; 0]
+    );
+    assert_eq!(codes(&service(&document), "label + 1"), ["W0209"]);
+    assert_eq!(codes(&service(&document), "typo"), ["W0201"]);
+
+    // An item, or an array of them, where an item gives no type itself: with `allOf`, it is an
+    // object as a node is; with `anyOf`, it may be an array of anything where the schema says that
+    // the value may be one.
+    let labelled = json!({"properties": {
+        "label": {"type": "string"},
+        "item": {"$ref": "#/$defs/item"}
+    }});
+    let one_or_more = json!([
+        {"$ref": "#/$defs/item"},
+        {"type": "array", "items": {"$ref": "#/$defs/item"}}
+    ]);
+    let known = ["W0209", "W0215"];
+    for (keyword, beside, expected) in [
+        ("allOf", json!({}), &known[..]),
+        ("allOf", json!({"type": ["array", "object"]}), &known),
+        ("anyOf", json!({}), &known),
+        ("anyOf", json!({"type": ["array", "object"]}), &["W0215"]),
+        ("anyOf", json!({"unevaluatedItems": false}), &["W0215"]),
+    ] {
+        let mut document = beside;
+        document["anyOf"] = one_or_more.clone();
+        document["$defs"] = json!({"node": node, "item": {keyword: [reference, labelled]}});
+        let mut told = codes(&service(&document), "label + 1");
+        told.sort();
+        assert_eq!(told, expected, "{document}");
+    }
+}
+
+/// What a definition says of some of its values, where it does not tell what they are, is read into
+/// each place that refers to it: twice, one inside the other, where it says that what is inside
+/// them is one of its values again, and no deeper than a schema is read. What is past that is not
+/// known (0.41 #16).
+#[test]
+fn what_a_definition_says_of_some_values_is_read_so_far() {
+    let of_a_kind = |then: Value| json!({"if": {"required": ["kind"]}, "then": then});
+    let object = |own: Value, then: Value| {
+        let mut object = of_a_kind(then);
+        object["type"] = json!("object");
+        object["properties"] = own;
+        object
+    };
+    let part = object(json!({"kind": {}}), json!({"$ref": "#/$defs/parts"}));
+    let mut document = part.clone();
+    document["$defs"] = json!({"parts": of_a_kind(json!({"properties": {"a": part, "b": part}}))});
+    // All of it would be 2⁶⁴ objects: the load would say less of every place.
+    let (schema, report) = SchemaLoader::new().load(&document).unwrap();
+    assert!(report.simplified.is_empty(), "{report:?}");
+    let service = LanguageService::new(Some(schema));
+    for (expression, expected) in [
+        ("a + 1", &["W0209"][..]),
+        ("a.typo", &["W0201"]),
+        ("a.b.typo + 1", &[]),
+    ] {
+        assert_eq!(codes(&service, expression), expected, "{expression}");
+    }
+
+    let under = |levels: usize, schema: Value| {
+        (0..levels).fold(schema, |s, _| object(json!({"a": s}), json!({})))
+    };
+    let mut document = under(
+        50,
+        object(json!({"kind": {}}), json!({"$ref": "#/$defs/deep"})),
+    );
+    document["$defs"] =
+        json!({"deep": of_a_kind(json!({"properties": {"a": under(30, json!({}))}}))});
+    let schema = Schema::from_json_schema(&document).unwrap();
+    let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+    assert_eq!(again.to_json_schema(), schema.to_json_schema());
+    let service = LanguageService::new(Some(schema));
+    for (levels, expected) in [(60, &["W0201"][..]), (70, &[])] {
+        let path = format!("{}.typo", vec!["a"; levels].join("."));
+        assert_eq!(codes(&service, &path), expected, "{levels}");
+    }
 }
 
 /// The cases of the review of `7dde824` in the reader (roadmap 0.38 #34).

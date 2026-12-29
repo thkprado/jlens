@@ -5,10 +5,10 @@ use std::io;
 use std::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Number, Value as JsonValue};
 
-use crate::value::{js_number, nest, write_json_string};
+use crate::value::{MAX_NESTING, js_number, nest, write_json_string};
 
 /// Serializes a result as JSON text the way JavaScript's `JSON.stringify` would. Numbers use
 /// JavaScript's formatting, so `2432902008176640000` stays an integer and `1e21` prints as
@@ -24,6 +24,148 @@ pub fn format_json(value: &JsonValue, pretty: bool) -> String {
     let mut out = String::new();
     let Ok(()) = write(&mut out, value, pretty, 0);
     out
+}
+
+/// Parses JSON text into a `serde_json::Value`, as `serde_json::from_str` does, but with arrays
+/// and objects nested up to 1,000 levels, as [`Document::parse`](crate::Document::parse) reads
+/// them, on a stack of any size. `serde_json` stops at 127, which the JSON Schema written from a
+/// sample passes where the sample nests 63 objects: each is two levels of the schema's text.
+/// [`drop_json`] drops a value so deep.
+///
+/// ```
+/// let text = format!("{}1{}", "[".repeat(1_000), "]".repeat(1_000));
+/// assert!(serde_json::from_str::<serde_json::Value>(&text).is_err());
+/// let value = jlens_core::parse_json(&text).unwrap();
+/// assert_eq!(jlens_core::format_json(&value, false), text);
+/// jlens_core::drop_json(value);
+/// ```
+pub fn parse_json(text: &str) -> Result<JsonValue, serde_json::Error> {
+    parse_json_within(text, MAX_NESTING)
+}
+
+/// Parses JSON text as [`parse_json`] does, with arrays and objects nested up to `levels` levels:
+/// one more than [`parse_json`] reads for an array of values that each nest as deep as it allows.
+pub fn parse_json_within(text: &str, levels: usize) -> Result<JsonValue, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    // The seed counts the levels.
+    deserializer.disable_recursion_limit();
+    let value = Nested { depth: 0, levels }.deserialize(&mut deserializer)?;
+    match deserializer.end() {
+        Ok(()) => Ok(value),
+        Err(e) => {
+            drop_json(value);
+            Err(e)
+        }
+    }
+}
+
+/// Deserializes a value nested in `depth` arrays and objects, of the `levels` it may nest.
+#[derive(Clone, Copy)]
+struct Nested {
+    depth: usize,
+    levels: usize,
+}
+
+impl Nested {
+    /// The seed of what an array or object at this level holds, or the error of one nested too
+    /// deep. On WebAssembly, whose stack cannot grow, a stack too small is an error too, and the
+    /// memory is grown ahead of what the value holds.
+    fn inside<E: Error>(self) -> Result<Nested, E> {
+        crate::memory::grow_ahead();
+        if self.depth >= self.levels {
+            let levels = self.levels;
+            return Err(E::custom(format!(
+                "a value is nested more than {levels} levels deep"
+            )));
+        }
+        if crate::stack::exhausted() {
+            return Err(E::custom(
+                "the stack is too small for a value nested so deeply",
+            ));
+        }
+        let depth = self.depth + 1;
+        Ok(Nested { depth, ..self })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Nested {
+    type Value = JsonValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<JsonValue, D::Error> {
+        nest(self.depth, move || deserializer.deserialize_any(self))
+    }
+}
+
+impl<'de> Visitor<'de> for Nested {
+    type Value = JsonValue;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<JsonValue, E> {
+        Ok(JsonValue::Bool(b))
+    }
+
+    fn visit_i64<E>(self, n: i64) -> Result<JsonValue, E> {
+        Ok(JsonValue::from(n))
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<JsonValue, E> {
+        Ok(JsonValue::from(n))
+    }
+
+    fn visit_f64<E>(self, n: f64) -> Result<JsonValue, E> {
+        Ok(JsonValue::from(n))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<JsonValue, E> {
+        crate::memory::grow_ahead();
+        Ok(JsonValue::from(s))
+    }
+
+    fn visit_unit<E>(self) -> Result<JsonValue, E> {
+        Ok(JsonValue::Null)
+    }
+
+    // What was read before an error is dropped without recursion.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JsonValue, A::Error> {
+        let inside = self.inside()?;
+        let mut items = Vec::new();
+        loop {
+            match seq.next_element_seed(inside) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => return Ok(JsonValue::Array(items)),
+                Err(e) => {
+                    drop_json(JsonValue::Array(items));
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JsonValue, A::Error> {
+        let inside = self.inside()?;
+        let mut fields = serde_json::Map::new();
+        loop {
+            let field = map.next_key::<String>().and_then(|key| match key {
+                Some(key) => Ok(Some((key, map.next_value_seed(inside)?))),
+                None => Ok(None),
+            });
+            match field {
+                Ok(Some((key, value))) => {
+                    if let Some(replaced) = fields.insert(key, value) {
+                        drop_json(replaced);
+                    }
+                }
+                Ok(None) => return Ok(JsonValue::Object(fields)),
+                Err(e) => {
+                    drop_json(JsonValue::Object(fields));
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 /// Drops a JSON value without recursion. `serde_json` drops an array or an object by recursion,
@@ -579,6 +721,60 @@ mod tests {
             let mut out = Vec::new();
             write_json_text(&mut out, &value).unwrap();
             assert_eq!(out, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_text_is_read_as_serde_json_reads_it() {
+        let read = |text: &str| parse_json(text).map_err(|e| e.to_string());
+        let expected = |text: &str| {
+            let read: serde_json::Result<JsonValue> = serde_json::from_str(text);
+            read.map_err(|e| e.to_string())
+        };
+        for levels in 0..=60 {
+            let text = format_json(&nested(levels), false);
+            assert_eq!(read(&text), expected(&text));
+        }
+        for text in [
+            "null",
+            " [true , false]\n",
+            "-0",
+            "1.0",
+            "1e5",
+            "1e400",
+            "0.1",
+            "5e-324",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "18446744073709551615",
+            "18446744073709551616",
+            "01",
+            "+1",
+            ".5",
+            r#""\u00e9\ud83d\ude00\n""#,
+            r#""\ud800""#,
+            r#""\x""#,
+            "\"\t\"",
+            "\"",
+            r#"{"a":1,"b":2,"a":[3]}"#,
+            r#"{"a":[[1]],"a":2}"#,
+            "",
+            " ",
+            "nul",
+            "[1,]",
+            "[1 2]",
+            "[",
+            "[1",
+            "[1}",
+            r#"{"a"}"#,
+            r#"{"a":}"#,
+            r#"{"a":1,}"#,
+            "{1:2}",
+            "[[1]] 2",
+            "{} {}",
+            "[1]\u{0}",
+        ] {
+            assert_eq!(read(text), expected(text), "{text}");
         }
     }
 

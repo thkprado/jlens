@@ -150,6 +150,56 @@ fn required_in_branches_of_any_of() {
     assert_eq!(codes(&schema, "c"), ["W0201"]);
 }
 
+/// A name that a branch or a condition only requires, or that a condition depends on, is one that
+/// the object may have, whatever it is (0.41 #16).
+#[test]
+fn a_field_that_some_of_the_schemas_require_may_be_there() {
+    let customer = |keyword: &str, said: Value| {
+        let mut document = json!({"type": "object", "properties": {"a": {"type": "number"}}});
+        document[keyword] = said;
+        document
+    };
+    let mut test = customer("then", json!({"required": ["phone"]}));
+    test["if"] = json!({"properties": {"kind": {"const": "home"}}, "required": ["email"]});
+    for document in [
+        customer(
+            "anyOf",
+            json!([{"required": ["email"]}, {"required": ["phone"]}]),
+        ),
+        customer("oneOf", json!([{"required": ["email", "phone"]}, {}])),
+        customer("dependentRequired", json!({"email": ["phone"]})),
+        customer("dependencies", json!({"email": ["phone"]})),
+        customer(
+            "dependentSchemas",
+            json!({"email": {"required": ["phone"]}}),
+        ),
+        test,
+    ] {
+        let schema = load(document.clone());
+        for name in ["email", "phone"] {
+            assert_eq!(codes(&schema, name), [] as [&str; 0], "{name}: {document}");
+            assert_eq!(required(&schema, name), Some(false), "{name}: {document}");
+            assert_eq!(
+                schema.shape_at(name).unwrap().types,
+                [],
+                "{name}: {document}"
+            );
+        }
+        assert_eq!(codes(&schema, "fax"), ["W0201"], "{document}");
+        let back = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+        assert_eq!(back, schema, "{document}");
+    }
+    // Not where the object is closed to it, and with the shape that the object gives it.
+    let any = json!([{"required": ["email"]}, {"required": ["phone"]}]);
+    let mut document = customer("anyOf", any);
+    document["additionalProperties"] = json!(false);
+    assert_eq!(codes(&load(document.clone()), "email"), ["W0201"]);
+    document["additionalProperties"] = json!({"type": "string"});
+    let schema = load(document);
+    assert_eq!(codes(&schema, "email = 'x'"), [] as [&str; 0]);
+    assert_eq!(codes(&schema, "email = 1"), ["W0210"]);
+}
+
 #[test]
 fn required_fields_survive_a_round_trip() {
     for document in [

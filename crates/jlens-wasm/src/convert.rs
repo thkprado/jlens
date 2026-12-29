@@ -173,14 +173,8 @@ pub fn document(value: &JsValue, what: &str) -> Result<Option<jlens_core::Docume
 /// Parses the JSON text of a JavaScript value as the input is read: arrays and objects nested
 /// up to `levels` levels (`serde_json` alone stops at 128), and a lone surrogate U+FFFD.
 fn parse_json(text: &str, what: &str, levels: usize) -> Result<Value, JsValue> {
-    well_formed(text, |text| {
-        let mut deserializer = serde_json::Deserializer::from_str(text);
-        deserializer.disable_recursion_limit();
-        let value = serde::de::DeserializeSeed::deserialize(Deep(levels), &mut deserializer)?;
-        deserializer.end()?;
-        Ok(value)
-    })
-    .map_err(|e| type_error(&format!("{what} is not valid JSON: {e}")))
+    well_formed(text, |text| jlens_core::parse_json_within(text, levels))
+        .map_err(|e| type_error(&format!("{what} is not valid JSON: {e}")))
 }
 
 /// `parse(text)`, or, when that fails and `text` escapes a lone surrogate (as `JSON.stringify`
@@ -245,112 +239,6 @@ fn replace_lone_surrogates(text: &str) -> Option<String> {
         i += 1;
     }
     (copied > 0).then(|| out + &text[copied..])
-}
-
-/// Deserializes a `serde_json::Value` that nests at most `.0` levels: an array or object nested
-/// deeper fails, as in `Document::parse`, and so does one for which the stack is too small
-/// (WebAssembly's cannot grow).
-struct Deep(usize);
-
-impl Deep {
-    /// The levels left inside an array or object at this one. The memory is grown ahead of what
-    /// it holds, as `Document::parse` grows it.
-    fn deeper<E: serde::de::Error>(&self) -> Result<usize, E> {
-        jlens_core::memory::grow_ahead();
-        let Some(left) = self.0.checked_sub(1) else {
-            return Err(E::custom("a value is nested more than 1000 levels deep"));
-        };
-        if jlens_core::stack::exhausted() {
-            return Err(E::custom(
-                "the stack is too small for a value nested so deeply",
-            ));
-        }
-        Ok(left)
-    }
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for Deep {
-    type Value = Value;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for Deep {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
-        Ok(Value::Bool(b))
-    }
-
-    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-        Ok(Value::from(n))
-    }
-
-    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(Value::from(n))
-    }
-
-    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
-        Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
-    }
-
-    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
-        jlens_core::memory::grow_ahead();
-        Ok(Value::String(s.to_owned()))
-    }
-
-    fn visit_string<E>(self, s: String) -> Result<Value, E> {
-        Ok(Value::String(s))
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    // What was read before an error is dropped without recursion (0.39 #40).
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let left = self.deeper()?;
-        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        loop {
-            match seq.next_element_seed(Deep(left)) {
-                Ok(Some(item)) => items.push(item),
-                Ok(None) => return Ok(Value::Array(items)),
-                Err(e) => {
-                    drop_json(Value::Array(items));
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let left = self.deeper()?;
-        let mut fields = serde_json::Map::new();
-        loop {
-            let field = map.next_key::<String>().and_then(|key| match key {
-                Some(key) => Ok(Some((key, map.next_value_seed(Deep(left))?))),
-                None => Ok(None),
-            });
-            match field {
-                Ok(Some((key, value))) => {
-                    if let Some(replaced) = fields.insert(key, value) {
-                        drop_json(replaced);
-                    }
-                }
-                Ok(None) => return Ok(Value::Object(fields)),
-                Err(e) => {
-                    drop_json(Value::Object(fields));
-                    return Err(e);
-                }
-            }
-        }
-    }
 }
 
 /// A JSON value, dropped without recursion: it nests up to 1,000 levels, more in a schema

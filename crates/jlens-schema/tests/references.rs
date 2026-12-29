@@ -558,13 +558,28 @@ fn patterns(key: &str, n: usize) -> Value {
     json!({key: (0..n).map(branch).collect::<Vec<_>>()})
 }
 
+/// `n` schemas by name, `d0` and on, as `schema` gives each.
+fn named(n: usize, schema: impl Fn(usize) -> Value) -> Value {
+    Value::Object((0..n).map(|i| (format!("d{i}"), schema(i))).collect())
+}
+
+/// `n` definitions of an object that refers to itself, each read once.
+fn recursive(n: usize) -> Value {
+    let to = |i| json!({"$ref": format!("#/$defs/d{i}")});
+    named(
+        n,
+        |i| json!({"type": "object", "properties": {"next": to(i)}}),
+    )
+}
+
 /// A name, how many things the schema says side by side, whether it is read whole, and the
 /// schema.
 type SideBySide = (&'static str, usize, bool, fn(usize) -> Value);
 
-/// Schemas that say many things side by side, none nested: branches that list fields, positions
-/// or patterns of their own, and the fields an object requires. Each has as many as took over
-/// 10 s in a debug build before 0.40 #72, or was read whole where it is not now, or the reverse.
+/// Schemas that say many things side by side: branches that list fields, positions or patterns of
+/// their own, the fields an object requires, and what holds for some of the values alone. Each has
+/// as many as took over 10 s in a debug build before 0.40 #72, or was read whole where it is not
+/// now, or the reverse. Those of conditions are of 0.41 #16, which reads them all.
 const SIDE_BY_SIDE: &[SideBySide] = &[
     ("closed objects", 1500, true, |n| objects(n, |_| json!({}))),
     ("open objects", 600, true, |n| {
@@ -617,10 +632,36 @@ const SIDE_BY_SIDE: &[SideBySide] = &[
         beside("allOf", tuple(n), n, json!({"items": {"minLength": 1}}))
     }),
     ("conditions on a tuple", 2800, false, |n| {
-        let condition = |i| (format!("d{i}"), json!({"items": {"properties": {"a": {}}}}));
         let mut document = tuple(n);
-        document["dependentSchemas"] = Value::Object((0..n).map(condition).collect());
+        document["dependentSchemas"] = named(n, |_| json!({"items": {"properties": {"a": {}}}}));
         document
+    }),
+    ("conditions on every field", 5000, false, |n| {
+        let strings = |_| json!({"additionalProperties": {"type": "string"}});
+        json!({
+            "type": "object", "properties": listed(0, n), "dependentSchemas": named(n, strings)
+        })
+    }),
+    ("conditions on what is left", 1500, false, |n| {
+        let of_a_pattern =
+            |i| json!({"patternProperties": {format!("^x{i}-"): {"type": "string"}}});
+        json!({
+            "type": "object", "properties": listed(0, n),
+            "dependentSchemas": named(n, of_a_pattern), "unevaluatedProperties": false
+        })
+    }),
+    ("conditions beside references", 2000, true, |n| {
+        let to = |i| json!({"$ref": format!("#/$defs/d{i}")});
+        json!({
+            "$defs": recursive(n), "anyOf": (0..n).map(to).collect::<Vec<_>>(),
+            "dependentSchemas": named(n, to)
+        })
+    }),
+    ("conditions one in another", 100, true, |n| {
+        let fields = |i: usize| listed(i, 20);
+        (0..n).fold(json!({"properties": fields(n)}), |inside, i| {
+            json!({"properties": fields(i), "if": {"required": ["kind"]}, "then": inside})
+        })
     }),
 ];
 

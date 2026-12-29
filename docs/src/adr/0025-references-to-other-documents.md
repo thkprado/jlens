@@ -117,7 +117,9 @@ each refer twice to the next double at each level: 20 levels, a document of 1.9 
   place what it kept, and answers the same. (Since 0.40 #79 the place where a target is written
   inside another may be one of them: a branch of `allOf` is then read as a `$ref` to it is. The
   definition and what is beside it are two shapes, where a copy is merged with it, so an expression
-  may be warned of a field that the whole schema leaves unknown.)
+  may be warned of a field that the whole schema leaves unknown. Since 0.41 #16 it is not: what a load
+  past its budget says of a place holds for every value of it, as what a whole load says does, and a
+  place that it left out is unknown whatever another schema says of it.)
 - The budget's worst case, a schema just under it, loads in about 40 ms (a doubling of 14
   levels; Ryzen, release build); the same schema with 20, 30 or 400 levels loads in 3 to 4 ms.
   (That is the least budget, of a small schema. At the ceiling, since 0.40 #75, the schemas made to

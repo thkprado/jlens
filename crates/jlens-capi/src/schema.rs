@@ -78,15 +78,15 @@ pub fn schema_new(text: u64, sources: u64) -> u64 {
 }
 
 fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
-    let json = |buffer: u64| {
-        buffers::with(buffer, |bytes| Owned::read(bytes)).ok_or_else(|| unknown("buffer", buffer))
+    let json = |buffer: u64, read: fn(&[u8]) -> Result<Owned, serde_json::Error>| {
+        buffers::with(buffer, |bytes| read(bytes)).ok_or_else(|| unknown("buffer", buffer))
     };
     // The handles are checked before what they hold, so that an unknown one is always `U2002`:
     // the sources are read first, for those they list.
     known(text)?;
     let sources = match sources {
         0 => None,
-        sources => Some(json(sources)?.map_err(|e| not_json(e.to_string()))?),
+        sources => Some(json(sources, Owned::read)?.map_err(|e| not_json(e.to_string()))?),
     };
     let sources = match &sources {
         // A derived `Deserialize` would take an array for its fields in order.
@@ -110,10 +110,11 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
     for &(_, buffer) in &listed {
         known(buffer)?;
     }
-    let document = json(text)?.map_err(|e| not_json(e.to_string()))?;
+    let document = json(text, Owned::document)?.map_err(|e| not_json(e.to_string()))?;
     let mut documents = Vec::with_capacity(listed.len());
     for (uri, buffer) in listed {
-        let document = json(buffer)?.map_err(|e| not_json(format!("document {uri}: {e}")))?;
+        let document =
+            json(buffer, Owned::document)?.map_err(|e| not_json(format!("document {uri}: {e}")))?;
         documents.push((uri, document));
     }
     let loader = documents

@@ -855,7 +855,7 @@ fn readings_the_review_found() {
 
     // An inferred enumeration does not depend on where the `null`s are, nor counts them.
     let infer = |values: &[Value]| Schema::infer(values).root.enumeration.clone();
-    let listed = Some(vec![json!("a"), json!("b")]);
+    let listed = Some(vec![json!("a"), json!("b"), json!(null)]);
     assert_eq!(
         infer(&[json!(null), json!("a"), json!("b"), json!("a")]),
         listed
@@ -869,4 +869,265 @@ fn readings_the_review_found() {
         infer(&[json!({}), json!("a"), json!("a"), json!("b")]),
         None
     );
+}
+
+/// The codes of `text` for `document`, whose load reports nothing.
+fn told(document: &Value, text: &str) -> Vec<String> {
+    let (service, report) = load(document);
+    assert!(report.is_empty(), "{document}: {report:?}");
+    codes(&service, text)
+}
+
+const NOTHING: [&str; 0] = [];
+
+/// A branch or a condition that does not list a field says nothing of it: the field is what the
+/// rest of the schema says, or is not known (0.41 #16).
+#[test]
+fn a_branch_says_nothing_of_the_fields_it_does_not_list() {
+    // A branch narrows `value` to a number in its own objects, not in those of the other.
+    let document = json!({
+        "type": "object",
+        "properties": {"kind": {"type": "string"}, "value": {"type": ["string", "number"]}},
+        "oneOf": [
+            {"properties": {"kind": {"const": "number"}, "value": {"type": "number"}}},
+            {"properties": {"kind": {"const": "text"}}}
+        ]
+    });
+    for text in ["value = 'abc'", "$contains(value, 'b')", "value < 'b'"] {
+        assert_eq!(told(&document, text), NOTHING, "{text}");
+    }
+    assert_eq!(told(&document, "value = true"), ["W0210"]);
+    // Nor does `then` narrow what the rest of the schema only requires.
+    let document = json!({
+        "type": "object",
+        "properties": {"kind": {"enum": ["percent", "free"]}},
+        "required": ["kind", "value"],
+        "if": {"properties": {"kind": {"const": "percent"}}},
+        "then": {"properties": {"value": {"type": "number"}}}
+    });
+    assert_eq!(told(&document, "value = 'free of charge'"), NOTHING);
+    let document = json!({
+        "type": "object",
+        "required": ["c"],
+        "dependentSchemas": {"n": {"properties": {"c": {"type": "null"}}}}
+    });
+    assert_eq!(told(&document, "c + 1"), NOTHING);
+
+    // Where the object may have any other field, one that a branch lists may be there without it.
+    let branches = json!([
+        {"properties": {"kind": {"const": "a"}, "n": {"type": "number"}}},
+        {"properties": {"kind": {"const": "b"}}}
+    ]);
+    let mut document = json!({
+        "type": "object",
+        "properties": {"kind": {"type": "string"}},
+        "additionalProperties": true,
+        "oneOf": branches
+    });
+    assert_eq!(told(&document, "n = 'x'"), NOTHING);
+    // Where nothing says that it may, only the objects of the branch have the field; and one that
+    // the object gives a shape to has it in the others.
+    document
+        .as_object_mut()
+        .unwrap()
+        .remove("additionalProperties");
+    assert_eq!(told(&document, "n = 'x'"), ["W0210"]);
+    document["additionalProperties"] = json!({"type": "string"});
+    assert_eq!(told(&document, "n = 'x'"), NOTHING);
+    assert_eq!(told(&document, "n = true"), ["W0210"]);
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "additionalProperties": true,
+        "if": {"required": ["k"]},
+        "then": {"properties": {"n": {"type": "boolean"}}}
+    }));
+    assert_eq!(types(&schema.unwrap(), "n"), Some(vec![]));
+
+    // What each branch says holds together: a field that all of them list, or that `then` and
+    // `else` do, is as one or another says.
+    let document = json!({
+        "type": "object",
+        "additionalProperties": true,
+        "if": {"required": ["k"]},
+        "then": {"properties": {"n": {"type": "boolean"}}},
+        "else": {"properties": {"n": {"type": "string"}}}
+    });
+    assert_eq!(told(&document, "n = 1"), ["W0210"]);
+    assert_eq!(told(&document, "n = 'x'"), NOTHING);
+
+    // The same of items: a tuple of one branch does not narrow the arrays of another.
+    let document = json!({
+        "type": "array",
+        "items": {"type": ["string", "number"]},
+        "anyOf": [{"prefixItems": [{"type": "number"}], "items": {}}, {"minItems": 2}]
+    });
+    assert_eq!(told(&document, "$[0] = 'x'"), NOTHING);
+    assert_eq!(told(&document, "$[0] = true"), ["W0210"]);
+}
+
+/// `properties` says nothing of a value that is no object, nor `items` of one that is no array:
+/// a part of a schema that has them without a `type` narrows none that the rest gives (0.41 #16).
+#[test]
+fn keywords_of_objects_and_arrays_leave_the_other_types() {
+    let percent = json!({"required": ["percent"], "properties": {"percent": {"type": "number"}}});
+    let amount = json!({"required": ["amount"], "properties": {"amount": {"type": "number"}}});
+    let tags = json!({"items": {"type": "string"}});
+    let object = |discount: &Value| {
+        json!({
+            "type": "object",
+            "required": ["discount"],
+            "properties": {"discount": discount},
+            "$defs": {"percent": percent, "tags": tags}
+        })
+    };
+    // As when the keywords are written beside the `type`.
+    let types = [["object", "null"], ["object", "string"], ["array", "null"]];
+    for (types, name) in types.iter().zip(["percent", "percent", "tags"]) {
+        let own = if name == "tags" { &tags } else { &percent };
+        let reference = json!({"$ref": format!("#/$defs/{name}")});
+        let mut direct = own.clone();
+        direct["type"] = json!(types);
+        let direct = Schema::from_json_schema(&object(&direct)).unwrap();
+        for discount in [
+            json!({"type": types, "allOf": [own]}),
+            json!({"type": types, "allOf": [reference]}),
+            json!({"type": types, "$ref": reference["$ref"]}),
+            json!({"allOf": [{"type": types}, own]}),
+            json!({"allOf": [own, {"type": types}]}),
+        ] {
+            let schema = Schema::from_json_schema(&object(&discount)).unwrap();
+            assert_eq!(schema, direct, "{discount}");
+        }
+    }
+    // The branches of `anyOf`, which are both of objects.
+    let document = object(&json!({"type": ["object", "null"], "anyOf": [percent, amount]}));
+    assert_eq!(told(&document, "discount = null"), NOTHING);
+    assert_eq!(told(&document, "discount = 1"), ["W0210"]);
+    assert_eq!(
+        told(&document, "discount.percent + discount.amount"),
+        NOTHING
+    );
+    assert_eq!(told(&document, "discount.rate"), ["W0201"]);
+    let schema = Schema::from_json_schema(&document).unwrap();
+    let service = LanguageService::new(Some(schema)).with_result_type([JsonType::Null]);
+    assert_eq!(codes(&service, "discount"), ["W0213"]);
+
+    // Where no `type` is given, these keywords tell what the value is, as before.
+    let document = object(&json!({"allOf": [percent]}));
+    assert_eq!(told(&document, "discount = null"), ["W0210"]);
+    // And a type that leaves out the values they speak of leaves out what they say of them.
+    let schema = Schema::from_json_schema(&json!({"type": "string", "allOf": [percent]})).unwrap();
+    assert_eq!(schema.root.types, [JsonType::String]);
+    assert!(schema.root.fields.is_empty());
+}
+
+/// `unevaluatedProperties` and `unevaluatedItems` speak of what no schema that holds for the value
+/// gives: what a branch or a condition does is of its own values, and of the others' it is one of
+/// the rest (0.41 #16).
+#[test]
+fn unevaluated_speaks_of_what_no_schema_of_the_value_gives() {
+    let flag = json!({"properties": {"b": {"type": "boolean"}}});
+    let object = |keyword: &str, said: &Value, rest: Value| {
+        let mut document = json!({"type": "object", "properties": {"a": {"type": "number"}}});
+        document[keyword] = said.clone();
+        document["unevaluatedProperties"] = rest;
+        document
+    };
+    let either = json!([flag, {"required": ["a"]}]);
+    for (keyword, said) in [
+        ("anyOf", &either),
+        ("oneOf", &either),
+        ("dependentSchemas", &json!({"a": flag})),
+    ] {
+        let document = object(keyword, said, json!({"type": "string"}));
+        for (text, expected) in [
+            ("a = 'x'", &["W0210"][..]),
+            ("b = true", &[]),
+            ("b = 'x'", &[]),
+            ("b = 1", &["W0210"]),
+            ("c = 'x'", &[]),
+            ("c = true", &["W0210"]),
+        ] {
+            assert_eq!(told(&document, text), expected, "{text}: {document}");
+        }
+        // Closed to the rest, the object has the field of the branch still.
+        let document = object(keyword, said, json!(false));
+        assert_eq!(told(&document, "b = true"), NOTHING, "{document}");
+        assert_eq!(told(&document, "b = 'x'"), ["W0210"], "{document}");
+        assert_eq!(told(&document, "c"), ["W0201"], "{document}");
+    }
+    // A schema that gives every field, or every item, leaves nothing to them.
+    let document = object(
+        "allOf",
+        &json!([{"additionalProperties": {"type": "boolean"}}]),
+        json!({"type": "string"}),
+    );
+    assert_eq!(told(&document, "b = true"), NOTHING);
+    let document = json!({
+        "type": "array",
+        "anyOf": [{"items": {"type": "number"}}, {"minItems": 1}],
+        "unevaluatedItems": false
+    });
+    assert_eq!(told(&document, "$[2] = 1"), NOTHING);
+    // The first item is a number for one branch, and one of the rest for the other.
+    let document = json!({
+        "type": "array",
+        "anyOf": [{"prefixItems": [{"type": "number"}]}, {"minItems": 1}],
+        "unevaluatedItems": {"type": "string"}
+    });
+    let (service, _) = load(&document);
+    assert_eq!(codes(&service, "$[0] = 1"), NOTHING);
+    assert_eq!(codes(&service, "$[0] = 'x'"), NOTHING);
+}
+
+/// What is said of a field in two places holds together, though one of them is a pattern that
+/// matches its name; and what an `if` tests may be there (0.41 #16).
+#[test]
+fn what_patterns_and_tests_say_of_the_fields() {
+    let document = json!({
+        "type": "object",
+        "properties": {
+            "ab": {"type": "object", "properties": {"x": {"type": "string"}}},
+            "b": {"type": "number"}
+        },
+        "patternProperties": {
+            "^a": {"properties": {"y": {"type": "number"}}},
+            "^b": {"type": ["number", "string"]}
+        }
+    });
+    assert_eq!(told(&document, "ab.x & ab.y"), NOTHING);
+    assert_eq!(told(&document, "ab.z"), ["W0201"]);
+    assert_eq!(told(&document, "b = 'x'"), ["W0210"]);
+
+    let document = json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "if": {
+            "properties": {"vip": {"const": true}},
+            "anyOf": [{"required": ["since"]}, {"not": {"required": ["until"]}}]
+        },
+        "then": {"properties": {"gift": {"type": "string"}}}
+    });
+    for name in ["vip", "since", "until", "gift"] {
+        assert_eq!(told(&document, name), NOTHING, "{name}");
+    }
+    assert_eq!(told(&document, "gifts"), ["W0201"]);
+    // It says nothing of what they are: the test may fail.
+    assert_eq!(told(&document, "vip = 'no'"), NOTHING);
+
+    // But where the schema of the test, or of the branch, says what the field is, it is so.
+    let document = json!({
+        "type": "object",
+        "properties": {"in": {"type": "string"}},
+        "dependentSchemas": {"in": {
+            "properties": {"style": {"type": "string"}, "deep": {"type": "boolean"}},
+            "if": {"properties": {"style": {"const": "form"}}},
+            "then": {"properties": {"explode": {"type": "boolean"}}},
+            "anyOf": [{"required": ["deep"]}, {"required": ["name"]}]
+        }}
+    });
+    for name in ["style", "deep", "explode"] {
+        assert_eq!(told(&document, &format!("{name} + 1")), ["W0209"], "{name}");
+    }
+    assert_eq!(told(&document, "name + 1"), NOTHING);
 }

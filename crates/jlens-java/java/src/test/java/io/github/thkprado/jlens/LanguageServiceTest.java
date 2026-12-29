@@ -51,6 +51,21 @@ class LanguageServiceTest {
         }
     }
 
+    /**
+     * A schema written from samples nests two levels of text for each level of their fields: one
+     * of 63 nested objects was refused as nested too deep (0.41 #16).
+     */
+    @Test
+    void aSchemaAsDeepAsItsSamplesIsRead() {
+        String deep = "{\"type\": \"object\", \"properties\": {\"a\": ".repeat(64) + "{}" + "}}".repeat(64);
+        try (Schema schema = Schema.fromJson(deep);
+                LanguageService service = LanguageService.of(schema)) {
+            String last = "a.".repeat(63);
+            assertEquals(List.of(), codes(service.diagnostics(last + "a")));
+            assertEquals(List.of("W0201"), codes(service.diagnostics(last + "b")));
+        }
+    }
+
     @Test
     void aSyntaxErrorIsADiagnostic() {
         try (LanguageService service = LanguageService.of(null)) {

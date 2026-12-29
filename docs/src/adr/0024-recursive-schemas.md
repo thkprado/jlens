@@ -70,7 +70,10 @@ Three ways to hold a recursive schema were weighed:
   place that refers to it: `children[].label` in a tree describes the `label` of every node.
 - Annotations beside a recursive `$ref` (`description`, `title`) describe that field in
   completion and hover. Other keywords beside it count only with a `type`: a shape without
-  types that refers to a definition stands for the definition alone.
+  types that refers to a definition stands for the definition alone. (Since 0.41 #16 the fields
+  that they name count without one: they make an object beside the definition, which the value
+  may be too. What the definition says of them is not known until every definition is read, so
+  they wait for that: [ADR 0026](0026-own-json-schema-reader.md).)
 - `Shape` and `Schema` gained a public field each, and a `Schema` built by hand must give
   `definitions`; `..Schema::default()` does. Code that walks `Shape::fields` and `Shape::items`
   by itself does not see through a reference: `Schema::members` gives the shapes one stands for.

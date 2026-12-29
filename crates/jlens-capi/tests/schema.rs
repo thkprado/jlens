@@ -831,10 +831,33 @@ fn kept_levels(kib: usize) -> usize {
     }
 }
 
+/// A schema written from samples nests two levels of JSON text for each level of their fields:
+/// one of 63 nested objects was refused as nested too deep, and so was a document a `$ref`
+/// leads to (0.41 #16).
+#[test]
+fn a_schema_as_deep_as_its_samples_is_read() {
+    let sample = (0..80).fold(json!("x"), |inside, _| json!({ "a": inside }));
+    let deep = jlens_schema::Schema::infer(&[sample]).to_json_schema();
+    let last = "a.".repeat(62);
+    let checked = |schema: u64, value: &str| {
+        let service = handle(service(schema, None));
+        assert!(diagnostics(service, &format!("{value}{last}a")).is_empty());
+        let wrong = diagnostics(service, &format!("{value}{last}b"));
+        assert_eq!(codes(&wrong), ["W0201"]);
+        assert_eq!(jlens_service_free(service), 1);
+        assert_eq!(jlens_schema_free(schema), 1);
+    };
+    checked(schema(&deep), "");
+    let order = json!({"properties": {"deep": {"$ref": "deep.json"}}});
+    let loaded = schema_with(&order, None, &json!({"deep.json": deep}));
+    checked(handle(loaded), "deep.");
+}
+
 /// JSON text as deep as `serde_json` reads it, 127 levels, where each member of what the C API
 /// reads as JSON text takes something else, and in the values a schema keeps, on the threads of
 /// a host with small stacks: what is refused was dropped by recursion, and the text itself was
-/// read by one that a debug build of 128 KiB had no room for (0.40 #57).
+/// read by one that a debug build of 128 KiB had no room for (0.40 #57). The text of a schema
+/// nests up to 1,000.
 #[test]
 fn deep_text_is_read_and_refused_on_a_small_stack() {
     fn run(kept: usize) {
@@ -895,9 +918,9 @@ fn deep_text_is_read_and_refused_on_a_small_stack() {
                 jlens_uses_changes(old, old)
             }));
             // The values a schema keeps nest at most 64 levels (`jlens-schema`'s `kept`), and the
-            // text of a schema up to 127, in a keyword that is not read.
+            // text of a schema up to 1,000, in a keyword that is not read.
             for keyword in ["const", "x-acme"] {
-                let document = format!("{{\"{keyword}\": {}}}", deep(126));
+                let document = format!("{{\"{keyword}\": {}}}", deep(999));
                 refused(with_buffer(document.as_bytes(), |buffer| {
                     jlens_schema_new(buffer, 0)
                 }));
@@ -912,9 +935,13 @@ fn deep_text_is_read_and_refused_on_a_small_stack() {
                 assert_eq!(jlens_service_free(service), 1);
                 assert_eq!(jlens_schema_free(kept), 1);
             }
-            let document = format!("{{\"default\": {}}}", deep(126));
+            let document = format!("{{\"default\": {}}}", deep(999));
             let kept = with_buffer(document.as_bytes(), |buffer| jlens_schema_new(buffer, 0));
             assert_eq!(jlens_schema_free(handle(kept)), 1);
+            for refused in [format!("{{\"default\": {}}}", deep(1_000)), document + "]"] {
+                let reply = with_buffer(refused.as_bytes(), |buffer| jlens_schema_new(buffer, 0));
+                assert_eq!(error(reply).0, "U2001");
+            }
             assert_eq!(jlens_service_free(nothing), 1);
             assert_eq!(jlens_schema_free(empty), 1);
             assert_eq!(jlens_expression_free(expression), 1);

@@ -2247,7 +2247,7 @@ export const cases = [
     }
     // As deep as the input of an evaluation, and no deeper.
     for (const document of [array(1001), object(1001)]) {
-      throws(() => j.inferSchema([document]), (e) => ok(e instanceof TypeError && /1000 levels/.test(e.message), e.message));
+      throws(() => j.inferSchema([document]), (e) => ok(e instanceof TypeError && /1001 levels/.test(e.message), e.message));
     }
   }],
 

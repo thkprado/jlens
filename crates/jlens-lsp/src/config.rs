@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
-use jlens_core::FromObject;
+use jlens_core::stack::with_headroom;
+use jlens_core::{FromObject, drop_json, parse_json};
 use jlens_schema::{FunctionDecl, JsonType, LanguageService, LoadReport, Schema, SchemaLoader};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -162,11 +163,11 @@ fn load_schema_within(path: &Path, within: Option<&Path>) -> Result<(Schema, Loa
     let document = reader.read(path)?;
     let uri = uri_of(path).unwrap_or_default();
     let folder = path.parent().unwrap_or(Path::new(""));
-    SchemaLoader::new()
-        .load_asking(&uri, &document, |_, relative| {
-            reader.beside(folder, relative)
-        })
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let loaded = SchemaLoader::new().load_asking(&uri, &document, |_, relative| {
+        reader.beside(folder, relative)
+    });
+    drop_json(document);
+    loaded.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Reads the JSON Schema `document`, written in a file of `folder`, as [`load_schema`] reads
@@ -261,7 +262,7 @@ impl Reader {
             )));
         }
         self.left -= size;
-        serde_json::from_str(&text).map_err(|e| failed(&e))
+        parse_json(&text).map_err(|e| failed(&e))
     }
 }
 
@@ -606,6 +607,11 @@ impl Settings {
     }
 }
 
+/// What the settings of a file take of the stack to be read by `serde`, a recursion over the
+/// schemas of their variables, as deep as the file may nest (1,000 levels): 0.7 MiB in a release
+/// build, and 2 in a debug one.
+const ROOM: usize = 4 << 20;
+
 /// Reads a configuration object (`{"<pattern>": {settings}}`) whose paths are relative to `root`.
 pub fn parse(value: &Value, root: &Path) -> Result<Vec<Entry>, String> {
     let Value::Object(map) = value else {
@@ -620,13 +626,13 @@ pub fn parse(value: &Value, root: &Path) -> Result<Vec<Entry>, String> {
                     ));
                 }
             }
+            // A derived `Deserialize` would take an array for its fields in order.
+            let read = || FromObject::<Settings>::deserialize(settings);
+            let read = with_headroom(ROOM, read).ok_or("the stack has no room for the settings")?;
             Ok(Entry {
                 root: root.to_owned(),
                 pattern: Pattern::new(pattern).map_err(|e| format!("pattern {pattern:?}: {e}"))?,
-                // A derived `Deserialize` would take an array for its fields in order.
-                settings: FromObject::<Settings>::deserialize(settings)
-                    .map_err(|e| format!("pattern {pattern:?}: {e}"))?
-                    .0,
+                settings: read.map_err(|e| format!("pattern {pattern:?}: {e}"))?.0,
             })
         })
         .collect()
@@ -666,8 +672,10 @@ pub fn load_file(path: &Path, root: &Path) -> Result<Vec<Entry>, String> {
 fn read_configuration(path: &Path, file: &Path, root: &Path) -> Result<Vec<Entry>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let text = read_text(file).map_err(|e| failed(&e))?;
-    let value: Value = serde_json::from_str(&text).map_err(|e| failed(&e))?;
-    parse(&value, root).map_err(|e| failed(&e))
+    let value = parse_json(&text).map_err(|e| failed(&e))?;
+    let entries = parse(&value, root).map_err(|e| failed(&e));
+    drop_json(value);
+    entries
 }
 
 /// The first entry whose pattern matches `path`, with its index.
@@ -798,6 +806,65 @@ mod tests {
             let err = parse(&json!({"*.jsonata": settings}), root).unwrap_err();
             assert!(err.contains("*.jsonata"), "{err}");
         }
+    }
+
+    /// A schema written from samples nests two levels of JSON text for each level of their
+    /// fields. One of 63 nested objects was refused as nested too deep: in a file, in a document
+    /// a `$ref` leads to, and in `jlens.json` (0.41 #16).
+    #[test]
+    fn a_schema_as_deep_as_its_samples_is_read() {
+        fn run() {
+            let root = std::env::temp_dir().join(format!("jlens-lsp-deep-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+            let sample = (0..80).fold(json!("x"), |inside, _| json!({ "a": inside }));
+            let written = Schema::infer(&[sample]).to_json_schema();
+            let deep = jlens_core::format_json(&written, false);
+            write("deep.json", &deep);
+            write(
+                "order.json",
+                r#"{"properties": {"deep": {"$ref": "deep.json"}}}"#,
+            );
+            write(
+                FILE_NAME,
+                &format!(
+                    r#"{{"*.jsonata": {{"schema": "order.json", "variables": {{"v": {deep}}}}}}}"#
+                ),
+            );
+            let last = "a.".repeat(62);
+            let (schema, _) = load_schema(&root.join("deep.json")).unwrap();
+            assert!(schema.shape_at(&format!("{last}a")).is_some());
+            let made = load(&root).unwrap()[0].service();
+            assert_eq!((made.problems, made.notes), (Vec::new(), Vec::new()));
+            for value in ["deep", "$v"] {
+                let codes = |field: &str| -> Vec<String> {
+                    let read = format!("{value}.{last}{field}");
+                    let diagnostics = made.service.diagnostics(&read);
+                    diagnostics.into_iter().map(|d| d.code).collect()
+                };
+                assert_eq!((codes("a"), codes("b")), (vec![], vec!["W0201".to_owned()]));
+            }
+
+            // As deep as the text may be, in keywords that are not read.
+            let most = format!(r#"{{"default": {}1{}}}"#, "[".repeat(996), "]".repeat(996));
+            write("order.json", &most);
+            write(
+                FILE_NAME,
+                &format!(
+                    r#"{{"*.jsonata": {{"schema": "order.json", "variables": {{"v": {most}}}}}}}"#
+                ),
+            );
+            let entries = load(&root).unwrap();
+            assert!(entries[0].service().problems.is_empty());
+            drop(entries);
+            write(FILE_NAME, &format!("[{most},{}", "[".repeat(1_000)));
+            assert!(load(&root).unwrap_err().contains("more than 1000 levels"));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // The stack of a process's first thread on Windows.
+        let thread = std::thread::Builder::new().stack_size(1 << 20);
+        thread.spawn(run).unwrap().join().unwrap();
     }
 
     /// Only regular files of at most `MAX_FILE_BYTES` are read (roadmap 0.39 #27): a device

@@ -28,13 +28,17 @@ Inference records, for every place in the documents:
 | Fields | In first-seen order, with `required` when every object had the field, and the fraction of objects that had it otherwise |
 | Array items | The merged shape of all items of all arrays seen at that place |
 | Arrays never empty | `minItems: 1` when no array seen at that place was empty |
-| Numbers | Minimum and maximum |
+| Numbers | Minimum and maximum. For an integer that no double holds, past 2⁵³, the nearest double beyond it |
 | String formats | `date-time`, `date`, `time`, `email`, `uuid` or `uri`, when every string seen has that format |
-| Enumerations | When the values come from a small set (at most 10) and repeat |
+| Enumerations | When the values come from a small set (at most 10) and repeat; `null` is listed last where some are `null` |
 | Examples | Up to three distinct values |
 
 It describes 64 levels of fields and items, as many as jlens reads of a schema: what is deeper in a
 sample is left unknown, so that nothing is completed or warned about there.
+
+Every sample is valid for the schema that comes from them all. Only a validator told to check
+`format`, which by default says what a string is and refuses none, may refuse one: a string is a
+`date-time` here without an offset too.
 
 The result is a standard **JSON Schema 2020-12** document. [JSON Schema](https://json-schema.org/)
 is a specification for describing the shape of JSON documents; new to it, start with its
@@ -101,7 +105,9 @@ the schema keeps (one of `enum` or `examples`, `const`, or a keyword of the appl
 nested more than 64 levels deep, in an override too. Each definition and each document has levels
 of its own, so `$ref`s may lead through any number of them.
 
-`Schema::from_json_schema` is that load with no other document and without the report.
+`Schema::from_json_schema` is that load with no other document and without the report. The text of a
+schema nests about twice as deep as its values, and that of 64 levels past the 127 that `serde_json`
+reads: `jlens_core::parse_json` reads it.
 
 The texts of the report repeat what the schema writes once: every place under a field has the
 field's name in its own. One of up to 256 bytes is always whole. The longer ones count in a budget
@@ -173,10 +179,17 @@ read, left out because it only narrows, or reported. What each keyword means is 
 
 | | Keywords |
 |---|---|
-| Read | `type`, `properties`, `required`, `patternProperties`, `additionalProperties`, `unevaluatedProperties` (as `additionalProperties`, where that is absent), `items`, `prefixItems`, `additionalItems`, `unevaluatedItems`, `minItems`, `maxItems`, `enum`, `const`, `format`, `minimum`, `maximum`, `$ref`, `$id`, `$anchor`, `$defs`, `definitions`, `allOf`, `anyOf`, `oneOf`, `if` with `then` and `else`, `dependentSchemas`, `dependencies`, `nullable`, `title`, `description`, `examples`, `x-jlens-*` |
-| Left out: they only narrow | `not`, `minLength`, `maxLength`, `pattern`, `multipleOf`, `exclusiveMinimum`, `exclusiveMaximum`, `uniqueItems`, `contains`, `minContains`, `maxContains`, `minProperties`, `maxProperties`, `propertyNames`, `dependentRequired`, `contentEncoding`, `contentMediaType`, `contentSchema` |
+| Read | `type`, `properties`, `required`, `patternProperties`, `additionalProperties`, `unevaluatedProperties` (where `additionalProperties` is absent), `items`, `prefixItems`, `additionalItems`, `unevaluatedItems`, `minItems`, `maxItems`, `enum`, `const`, `format`, `minimum`, `maximum`, `$ref`, `$id`, `$anchor`, `$defs`, `definitions`, `allOf`, `anyOf`, `oneOf`, `if` with `then` and `else`, `dependentSchemas`, `dependentRequired`, `dependencies`, `nullable`, `title`, `description`, `examples`, `x-jlens-*` |
+| Left out: they only narrow | `not`, `minLength`, `maxLength`, `pattern`, `multipleOf`, `exclusiveMinimum`, `exclusiveMaximum`, `uniqueItems`, `contains`, `minContains`, `maxContains`, `minProperties`, `maxProperties`, `propertyNames`, `contentEncoding`, `contentMediaType`, `contentSchema` |
 | Left out: they describe | `default`, `deprecated`, `readOnly`, `writeOnly`, `$comment`, `$schema`, `$vocabulary`, `$dynamicAnchor`, `$recursiveAnchor`, `discriminator`, `xml`, `externalDocs`, `example` |
 | Reported | `$dynamicRef` and `$recursiveRef`, which the scope of a validation resolves; a `type` that names no JSON type, such as `"int"` |
+
+Some keywords hold schemas that speak of some of the values only: the branches of `anyOf` and
+`oneOf`, `then`, `else`, `dependentSchemas`. What one of these says narrows nothing that holds for
+all the values: where another leaves a value, a field or an item to be anything, it is not known,
+and nothing is warned about it. Where the value is known to be an object, the fields that one of
+them lists or requires are fields that it may have, which completion offers and no diagnostic
+takes for unknown.
 
 How some are read:
 
@@ -195,30 +208,40 @@ How some are read:
   names that nothing lists has the shape that `patternProperties` or `additionalProperties`
   give it, or else a shape that is not known, so `"required": ["id"]` makes `id` a field that is
   always there; an object that lists no field otherwise still has any other.
-  In the branches of `anyOf` and `oneOf`, a field is required only where every branch requires it.
+  In the branches of `anyOf` and `oneOf`, a field is required only where every branch requires it;
+  one that some of them require is a field that the object may have. So are those that
+  `dependentRequired` names, and those that an `if` lists or requires.
 - **`anyOf` and `oneOf`**: a value has the shape of one branch or another. It may have the
   types of any branch, and a field is required only where every branch requires it: with
   `anyOf` of a person with a `name` and a company with a `tax`, `name` may be absent, and a
   result that needs it gets `W0214`. A field that several branches declare has the types of
   any of them, and an `enum` or a `const` lists the values of every branch, where each lists
   them (a branch of `null` alone lists `null`). A branch that gives no type, such as `{}` or
-  `{"minLength": 1}`, leaves the value unknown, its type and the fields and items the other
-  branches declare, as any value may match it, even beside a branch
+  `{"minLength": 1}`, leaves the value unknown, as any value may match it, even beside a branch
   that refers to a definition, but for one with `const` or `enum`, whose type is that of its
-  values; a `type` beside the `anyOf` still holds. The other fields of the branches
+  values. A `type` beside the `anyOf` still holds, and the fields that the other branches declare
+  are then fields that the object may have. The other fields of the branches
   (`additionalProperties`, `patternProperties`) are read the same way: a branch that says
   nothing of them leaves them unknown. A field that one branch declares may be another's other
   field: with `anyOf` of an object whose `a` is a number and one whose
   `additionalProperties` are strings, `a` is either.
+  A field that only some of the branches declare has the type that they give it, as a branch that
+  lists its fields is read as listing them all; but where the others have it too, it is not known
+  what it is in them. With `"required": ["name"]` beside that `anyOf` of a person and a company, a
+  company has a `name` of any type, and `name + 1` is not warned about.
   `oneOf` is read as `anyOf`: that only one branch matches only narrows.
 - **`then` and `else`**, read only beside `if`, and the schemas of **`dependentSchemas`** and
   of draft-07's **`dependencies`** hold for some of the values only. The fields they declare,
   at any depth, are fields the object may have, none required, read as the branches of `anyOf`
   are: a field that `then` makes a string and `else` a number is either, one that each gives a
   `const` has both values, and a field under it that only one of them requires is not
-  required. Beside a reference kept as a definition (`allOf: [{"$ref": …}]` with `then`), they
-  make an object of their own that the value may be too; beside a schema that may be any value,
-  their references leave it so. What else they say only narrows, and is left out.
+  required. A field that the rest of the schema lists stays as it is there, unknown where nothing
+  tells what it is. Beside a reference kept as a definition (`allOf: [{"$ref": …}]` with `then`),
+  they make an object of their own that the value may be too; beside a schema that may be any
+  value, their references leave it so. What else they say only narrows, and is left out.
+- **`unevaluatedProperties`** speaks of the fields that no schema of the value gives: those that a
+  `$ref`, a branch, `then` or `dependentSchemas` lists, or gives by a pattern or by its
+  `additionalProperties`, are what these say, and `false` closes the object to the others.
 - **A tuple**, `prefixItems` or draft-07's `items` as an array, has items of one position or
   another, or of the rest (`items` after `prefixItems`, `additionalItems`,
   `unevaluatedItems`), as a step over the array takes them all, read as the branches of
@@ -241,6 +264,9 @@ How some are read:
   both give, an integer being a number: `allOf` of `["string", "null"]` and `"string"` is a
   string. Types with none in common are read as either, as a schema no value matches says
   nothing a warning could use.
+- **`properties`** with no `type` anywhere tells that the value is an object, and **`items`** that it
+  is an array. Beside a `type`, wherever it is written, they speak of the objects and of the arrays
+  alone: a value of `["string", "object"]` with `properties` is still a string or an object.
 - **`patternProperties: {}`** says nothing: the object is read as it is without it.
 - **`nullable: true`** adds `null` to the types a schema gives, or to those of the definition
   its `$ref` leads to, and to its `enum`.
@@ -261,13 +287,13 @@ in place of `false` says that it is open on purpose, and it is no longer listed.
 whose schema knows its items by a `$ref` or a branch of `allOf`.
 
 A few shapes repeat a part of their own: a closed tuple has its positions again as its items, a
-pattern beside a branch of `allOf` takes that branch's other fields too, a tuple that is a
-branch of `anyOf` takes the items of another at each position, and a field that one branch of
-`anyOf` lists takes what another says of the fields it does not list. Nested, each repeats the
-copies inside it, so a schema of a few hundred bytes would copy millions of shapes. A load copies
-no more than its budget allows, one as large as that of the
-[copies of `$ref`s](#1-infer-a-schema-from-samples), and counts the text each copy keeps (a long
-`description`, a large `enum`) and the time that testing names against the patterns of
+pattern beside a branch of `allOf` takes that branch's other fields too, a tuple that is a branch of
+`anyOf` takes the items of another at each position, a field that one branch of `anyOf` lists takes
+what another says of the fields it does not list, and each field of an object what `then` says of
+those that it does not list. Nested, each repeats the copies inside it, so a schema of a few hundred
+bytes would copy millions of shapes. A load copies no more than its budget allows, one as large as
+that of the [copies of `$ref`s](#1-infer-a-schema-from-samples), and counts the text each copy keeps
+(a long `description`, a large `enum`) and the time that testing names against the patterns of
 `patternProperties` takes; past it, the copies are left out, and the places they stood for are
 unknown, so that nothing is warned there. The report lists the schemas read this way under
 `simplified`, each with its `place`, and the CLI and the language server name them in one warning.
@@ -303,11 +329,11 @@ and the schema written from it say the same:
 |---|---|
 | `description` | Shown in completion and hover |
 | `title` | A display name, shown in bold |
-| `enum` | The allowed values |
+| `enum` | The allowed values, `null` among them where the place may be `null` |
 | `x-jlens-domain` | An open domain: values the application provides (see [Open domains](#open-domains)) |
 | `examples` | Example values |
 | `format` | A format name |
-| `type` | Replaces the inferred types: one name such as `"integer"`, or a list such as `["string", "null"]`, as in JSON Schema. The names are JSON Schema's: `null`, `boolean`, `integer` (a number without a fraction), `number`, `string`, `array` and `object`. A list is kept as the schema keeps its types, each once and in that order, `integer` within `number`; an empty one is refused |
+| `type` | Replaces the inferred types, and with them what the samples say of values of other types, such as the fields of an object that is now a string: one name such as `"integer"`, or a list such as `["string", "null"]`, as in JSON Schema. The names are JSON Schema's: `null`, `boolean`, `integer` (a number without a fraction), `number`, `string`, `array` and `object`. A list is kept as the schema keeps its types, each once and in that order, `integer` within `number`; an empty one is refused |
 | `x-jlens-hidden` | Never suggested by completion |
 | `x-` keywords outside `x-jlens-` | An application's own, such as a stable key for a field (`x-acme-id`): written into the schema as given, replacing the keyword of the same name, and read by nothing else |
 
@@ -359,7 +385,7 @@ items.
 ```rust
 use jlens_schema::{FunctionDecl, LanguageService, Schema};
 
-let schema = Schema::from_json_schema(&serde_json::from_str(&schema_text)?)?;
+let schema = Schema::from_json_schema(&jlens_core::parse_json(&schema_text)?)?;
 let service = LanguageService::new(Some(schema))
     .with_variable("approved", None)         // variables the rule is evaluated with
     .with_function(                          // and its host functions

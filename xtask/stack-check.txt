@@ -100,6 +100,7 @@ json: jlens-python::union_reads  Converts a `Reads`, whose `Read`s nest at most 
 json: jlens-python::union_read  Converts a `Read` that nests at most `MAX_DEPTH` (100) levels, as the union of such `Read`s does.
 
 # jlens-schema
+jlens-schema::jsonschema::conditions::doubt  Empties the shape before it adds what it said beside it, and only a shape that tells something is doubted: one level more.
 jlens-schema::service::declared_values::collect  Stops at a depth of 32.
 jlens-schema::shape::summary_of::parts  Stops at a depth of 8.
 jlens-schema::typing::Ty::elements::push  Enters at most 32 arrays.

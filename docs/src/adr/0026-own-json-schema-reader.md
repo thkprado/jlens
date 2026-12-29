@@ -31,7 +31,9 @@ What the language service needs from a schema is not what a validator gives:
 - **Combinators read as sets of values.** `allOf` is merged into one shape. Roadmap 0.34 #11
   reads `anyOf` and `oneOf` as one branch or another: a field is required only where every
   branch requires it, and a branch that gives no type leaves the type unknown. A validator
-  needs neither: it checks each branch against the document.
+  needs neither: it checks each branch against the document. (0.41 #16 does the same for each
+  field, item and type that a branch or a condition leaves open: see
+  [the amendment](#amendment-what-holds-for-some-of-the-values-only-041-16).)
 - **A load that does not fail.** A `$ref` that cannot be followed leaves its place unknown and
   is reported with its place ([ADR 0025](0025-references-to-other-documents.md)), and the load
   is bounded by the size of its documents, whoever wrote them.
@@ -133,3 +135,52 @@ validator crate beside jlens, which neither competes with it nor wraps it.
   the evaluator.
 - When `referencing` gains what jlens would otherwise write (above), this ADR is to be
   revisited, not extended in place: a later ADR supersedes it.
+
+## Amendment: what holds for some of the values only (0.41 #16)
+
+A review found warnings that no document bears out, and they had one cause. The load read each
+part of a schema into the shape of the place at once, whether the part holds for all its values or
+for some. A field that one branch of `oneOf` lists had the type of that branch, though the object
+itself allowed another. `then` made a field a number for the values that its `if` leaves out.
+`properties` in a branch made an object of a value that the schema lets be `null`. What a part does
+not say was lost as well: a name that one branch requires was a field that the schema lacks.
+
+What the load now does:
+
+1. **What a schema says of some of the values narrows nothing.** `then`, `else`, a schema of
+   `dependentSchemas`, a branch of `anyOf` beside one that leaves the value, a field or an item to be
+   anything: each is kept whole beside the shape of its place until all the schema is read. Then it
+   adds what it tells that no warning may deny: the fields that it names, at any depth, and the types
+   and the definitions that the value may have too, where the rest leaves them open.
+   What nothing says of all the values is unknown. So is a field that the values of another branch
+   have by `required`, by a pattern or by their other fields, but not one that nothing else speaks of:
+   a schema that lists its fields is still read as listing them all.
+2. **It waits because nothing earlier tells enough.** Merging each part with an alternative of which
+   nothing is known, as 0.40 #72 did for the branches of `anyOf`, made the answer depend on the order
+   in which the keywords are read; and what a definition says of a field is not known until the
+   definitions are read, which may refer to one another.
+3. **A type that `properties` or `items` implies gives way to one that is given**, wherever that is
+   written: these keywords say nothing of a value that is no object, or no array.
+4. **What the budget leaves out is unknown, whatever another schema says.** A shape says that it was
+   left out, where it was as a schema that says nothing, which a type written beside it then filled.
+
+The state that this takes is private to the load, and shapes that differ in it alone are equal. The
+guide lists what each keyword gives. `if` is still not evaluated, and two parts that contradict each
+other are still read as one or the other.
+
+**The reading is held to what JSON Schema calls valid.** A property draws schemas of the keywords
+that speak of what is in a value or of when a schema holds, with two definitions that they may refer
+to, and documents for them. Whether a document is valid, and whether the schemas that hold for it tell
+of all that is in it, is worked out in the tests apart from the reader (`jsonschema/said.rs`), in some
+300 lines that keep to the wording of the specification. No load may then say of a place what such a
+document is not: read whole, cut short by a budget of a few values, or written back and read again.
+It is a validator, for the tests alone and of the keywords drawn alone; a crate of
+[the table above](#the-crates-checked) would tell the first of the two questions, and not the second.
+A second property holds the inference to the same: every sample is valid for the schema inferred from
+them all.
+
+What it costs. Of 1,084 schemas of SchemaStore, 1,078 complete at least the fields that they did, and
+six fewer, where a value is told by a condition or by one branch alone: Zarf's is an `if` with its
+`then`, and a document of another version may hold anything. To offer there what some of the values
+have, and warn about none of it, takes a shape that says so to those who read it, and is
+[planned](../architecture/roadmap.md).

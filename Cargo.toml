@@ -73,3 +73,9 @@ codegen-units = 1
 [profile.wasm-release]
 inherits = "release"
 opt-level = "s"
+
+# What reads a schema and types an expression by it runs once for a schema or as someone types, not
+# for each evaluation: `"z"` takes 23 KiB off the gzipped module, and makes that 7 to 21% slower
+# than `"s"` does (docs/notes/perf-0.41.md).
+[profile.wasm-release.package.jlens-schema]
+opt-level = "z"

@@ -1,6 +1,7 @@
 //! The structural metadata model and its inference from sample documents.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -226,6 +227,40 @@ pub struct Shape {
     /// The common string format so far: `None` before any string, `Some(None)` when they differ.
     #[serde(skip)]
     pub(crate) common_format: Option<Option<&'static str>>,
+
+    // State of the load of a JSON Schema, which reads what several schemas say of one value: what
+    // the shape of one tells the merge with the next (`jsonschema.rs`). Nothing else reads it, and
+    // shapes that differ in it alone are equal.
+    /// No `type` gives the types: `properties` or `items` tell of them, for want of one.
+    #[serde(skip)]
+    pub(crate) implied: bool,
+    /// Of implied types: the value has the shape of a definition besides
+    /// ([`Shape::references`]), whose types are all that it may have.
+    #[serde(skip)]
+    pub(crate) bounded: bool,
+    /// Of a field, or of items: some of the values are those of schemas that say nothing of it.
+    #[serde(skip)]
+    pub(crate) partial: bool,
+    /// Of a field, or of items: some of the values have the shape of definitions instead, which may
+    /// say something of it.
+    #[serde(skip)]
+    pub(crate) elsewhere: bool,
+    /// What a schema says of the value was left out: nothing is known of it, whatever another says.
+    #[serde(skip)]
+    pub(crate) lost: bool,
+    /// What schemas that hold for some of the values only say of them, where no other tells what
+    /// the values are, or what their items are.
+    #[serde(skip)]
+    pub(crate) conditions: Option<Box<Conditions>>,
+}
+
+/// The shapes of [`Shape::conditions`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Conditions {
+    pub(crate) said: Vec<Shape>,
+    /// Of a shape that is said of some of the values only: how many of these, the first, are said
+    /// of the same values. The rest are said of the others too.
+    pub(crate) own: usize,
 }
 
 /// The compiler's drop would drop the shapes inside by recursion, a few frames per level: a
@@ -254,12 +289,20 @@ impl Shape {
         shape
     }
 
-    /// Whether the shape holds other shapes: fields, items, positions or other fields.
-    fn holds_shapes(&self) -> bool {
+    /// The shape of a value of which nothing is known, whatever else is said of it.
+    pub(crate) fn lost() -> Shape {
+        let mut shape = Shape::default();
+        shape.lost = true;
+        shape
+    }
+
+    /// Whether the shape holds other shapes: fields, items, positions, other fields or conditions.
+    pub(crate) fn holds_shapes(&self) -> bool {
         !self.fields.is_empty()
             || self.items.is_some()
             || !self.prefix_items.is_empty()
             || self.other_fields.is_some()
+            || self.conditions.is_some()
     }
 
     /// Moves the shapes inside to `pending`, those that hold shapes of their own; the others
@@ -286,6 +329,11 @@ impl Shape {
             }
             if let Some(rest) = rest {
                 keep(*rest);
+            }
+        }
+        if let Some(conditions) = self.conditions.take() {
+            for shape in conditions.said {
+                keep(shape);
             }
         }
     }
@@ -330,6 +378,12 @@ impl Clone for Shape {
             scalars: self.scalars,
             distinct: self.distinct.clone(),
             common_format: self.common_format,
+            implied: self.implied,
+            bounded: self.bounded,
+            partial: self.partial,
+            elsewhere: self.elsewhere,
+            lost: self.lost,
+            conditions: self.conditions.clone(),
         })
     }
 }
@@ -375,6 +429,12 @@ impl PartialEq for Shape {
             scalars,
             distinct,
             common_format,
+            implied: _,
+            bounded: _,
+            partial: _,
+            elsewhere: _,
+            lost: _,
+            conditions: _,
         } = self;
         if jlens_core::stack::exhausted() {
             return false;
@@ -453,7 +513,7 @@ impl OtherFields {
             match matches(at) {
                 Some(false) => {}
                 Some(true) if found.is_none() => found = Some(shape),
-                _ => return Some(&UNKNOWN),
+                _ => return Some(&LOST),
             }
         }
         found.or(self.rest.as_deref())
@@ -462,6 +522,9 @@ impl OtherFields {
 
 /// The shape of a value the schema says nothing of.
 pub(crate) static UNKNOWN: LazyLock<Shape> = LazyLock::new(Shape::default);
+
+/// The shape of a value of which the load could not tell what the schema says ([`Shape::lost`]).
+pub(crate) static LOST: LazyLock<Shape> = LazyLock::new(Shape::lost);
 
 /// Steps a pattern of `patternProperties` may take on a field name before it is taken to
 /// match: four times [`regress::INTERRUPT_INTERVAL`], well under a millisecond.
@@ -721,9 +784,8 @@ impl Step {
     fn or_created<'a>(&self, shape: &'a mut Shape) -> &'a mut Shape {
         match self {
             Step::Field(name) => {
-                if !shape.types.contains(&JsonType::Object) {
-                    shape.types.push(JsonType::Object);
-                }
+                shape.add_type(JsonType::Object);
+                shape.fit_enumeration();
                 let field = shape.fields.entry(name.clone()).or_insert_with(|| Field {
                     presence: 0.0,
                     ..Field::default()
@@ -731,9 +793,8 @@ impl Step {
                 &mut field.shape
             }
             Step::Items => {
-                if !shape.types.contains(&JsonType::Array) {
-                    shape.types.push(JsonType::Array);
-                }
+                shape.add_type(JsonType::Array);
+                shape.fit_enumeration();
                 shape.items.get_or_insert_with(Default::default)
             }
         }
@@ -1235,8 +1296,10 @@ pub struct Override {
     pub domain: Option<String>,
     /// The string format: `format`.
     pub format: Option<String>,
-    /// The types, replacing the inferred ones. As in JSON Schema, `type` is one type name or a
-    /// list of them; it is written as one name when there is only one, as the export does.
+    /// The types, replacing the inferred ones, with what the shape says of values of a type that
+    /// is not one of them: the fields of an object, the items of an array, the range of a number,
+    /// the values listed. As in JSON Schema, `type` is one type name or a list of them; it is
+    /// written as one name when there is only one, as the export does.
     #[serde(rename = "type", serialize_with = "types_as_json_schema")]
     pub types: Option<Vec<JsonType>>,
     /// Example values: `examples`.
@@ -1332,6 +1395,11 @@ impl<'de> serde::de::Visitor<'de> for Members {
 impl Override {
     /// Sets on `shape` what this override gives.
     fn apply(&self, shape: &mut Shape) {
+        // First, as they drop what is of other types, and not what the override gives.
+        if let Some(types) = &self.types {
+            shape.types = kept_types(types);
+            shape.keep_of_types();
+        }
         if let Some(d) = &self.description {
             shape.description = Some(d.clone());
         }
@@ -1354,12 +1422,36 @@ impl Override {
         if let Some(f) = &self.format {
             shape.format = Some(f.clone());
         }
-        if let Some(types) = &self.types {
-            shape.types = kept_types(types);
-        }
         if let Some(examples) = &self.examples {
             shape.examples = kept::value_copies(examples);
         }
+    }
+}
+
+/// Whether `value` is of one of `types`, as JSON Schema tells: `1.0` is an integer.
+fn is_one_of(value: &JsonValue, types: &[JsonType]) -> bool {
+    let whole = |n: &serde_json::Number| n.as_f64().is_some_and(|n| n.fract() == 0.0);
+    types.iter().any(|ty| match (value, ty) {
+        (JsonValue::Null, JsonType::Null)
+        | (JsonValue::Bool(_), JsonType::Boolean)
+        | (JsonValue::Number(_), JsonType::Number)
+        | (JsonValue::String(_), JsonType::String)
+        | (JsonValue::Array(_), JsonType::Array)
+        | (JsonValue::Object(_), JsonType::Object) => true,
+        (JsonValue::Number(n), JsonType::Integer) => whole(n),
+        _ => false,
+    })
+}
+
+/// The doubles that hold `n` between them: `n` twice, but for an integer that no double is
+/// (some past 2^53 are not), which a range that ends at the nearest would leave out.
+fn around(n: &serde_json::Number) -> (f64, f64) {
+    let near = n.as_f64().unwrap_or(0.0);
+    let exact = (n.as_i64().map(i128::from)).or(n.as_u64().map(i128::from));
+    match exact.map(|exact| (near as i128).cmp(&exact)) {
+        Some(Ordering::Greater) => (near.next_down(), near),
+        Some(Ordering::Less) => (near, near.next_up()),
+        _ => (near, near),
     }
 }
 
@@ -1543,11 +1635,11 @@ impl Shape {
             JsonValue::Null => JsonType::Null,
             JsonValue::Bool(_) => JsonType::Boolean,
             JsonValue::Number(n) => {
-                let v = n.as_f64().unwrap_or(0.0);
-                self.minimum = Some(self.minimum.map_or(v, |m| m.min(v)));
-                self.maximum = Some(self.maximum.map_or(v, |m| m.max(v)));
+                let (least, most) = around(n);
+                self.minimum = Some(self.minimum.map_or(least, |m| m.min(least)));
+                self.maximum = Some(self.maximum.map_or(most, |m| m.max(most)));
                 // Respect how the number was written: `1500.0` is a number, `1500` an integer.
-                if (n.is_i64() || n.is_u64()) && v.fract() == 0.0 {
+                if n.is_i64() || n.is_u64() {
                     JsonType::Integer
                 } else {
                     JsonType::Number
@@ -1628,6 +1720,60 @@ impl Shape {
             .filter(|d| d.len() >= 2 && (d.len() as u64) < self.scalars)
             .cloned();
         self.enumeration_inferred = self.enumeration.is_some();
+        self.fit_enumeration();
+    }
+
+    /// Fits an enumeration inferred from samples to the types: the values listed are of one of
+    /// them, `null` too where that is one, which a list without it would refuse, and there is
+    /// no list where fewer than two values besides `null` are left, or where the value may be an
+    /// object or an array, which are not listed.
+    fn fit_enumeration(&mut self) {
+        let types = &self.types;
+        let Some(values) = (self.enumeration.as_mut()).filter(|_| self.enumeration_inferred) else {
+            return;
+        };
+        values.retain(|value| !value.is_null() && is_one_of(value, types));
+        if values.len() < 2 || types.contains(&JsonType::Object) || types.contains(&JsonType::Array)
+        {
+            self.enumeration = None;
+            self.enumeration_inferred = false;
+        } else if types.contains(&JsonType::Null) {
+            values.push(JsonValue::Null);
+        }
+    }
+
+    /// Drops what the shape says of values of a type that is not one of its own, which an
+    /// override replaced: the fields of an object, the items of an array, the range of a number,
+    /// the format of a string, and of the values listed and the examples those of that type.
+    fn keep_of_types(&mut self) {
+        let types = std::mem::take(&mut self.types);
+        let has = |some: &[JsonType]| some.iter().any(|ty| types.contains(ty));
+        if !has(&[JsonType::Object]) {
+            self.fields.clear();
+            self.other_fields = None;
+        }
+        if !has(&[JsonType::Array]) {
+            self.items = None;
+            self.prefix_items.clear();
+            (self.min_items, self.max_items) = (None, None);
+            self.min_items_inferred = false;
+        }
+        if !has(&[JsonType::Integer, JsonType::Number]) {
+            (self.minimum, self.maximum) = (None, None);
+        }
+        if !has(&[JsonType::String]) {
+            self.format = None;
+        }
+        self.examples.retain(|value| is_one_of(value, &types));
+        if let Some(values) = &mut self.enumeration {
+            values.retain(|value| is_one_of(value, &types));
+            if values.is_empty() {
+                self.enumeration = None;
+                self.enumeration_inferred = false;
+            }
+        }
+        self.types = types;
+        self.fit_enumeration();
     }
 
     fn add_type(&mut self, ty: JsonType) {
@@ -1683,9 +1829,11 @@ impl Shape {
         other.given(|at| Pattern::new(&other.patterns[at].0).matches(name).0)
     }
 
-    /// Whether the shape says nothing of its values, not even a description.
+    /// Whether the shape says nothing of its values, not even a description, to the merge with
+    /// another shape either.
     pub(crate) fn says_nothing(&self) -> bool {
-        std::ptr::eq(self, &*UNKNOWN) || *self == *UNKNOWN
+        std::ptr::eq(self, &*UNKNOWN)
+            || (!self.lost && self.conditions.is_none() && *self == *UNKNOWN)
     }
 
     /// The shape of field `name`: listed in [`Shape::fields`], or one of its
@@ -1865,6 +2013,113 @@ mod tests {
         assert!(field("kind").enumeration_inferred);
         assert_eq!(field("mail").enumeration, None);
         assert!(!field("mail").enumeration_inferred);
+    }
+
+    /// A list of the values seen left out the `null` beside them, and a range the integer it ended
+    /// at where no double is that integer: a validator refused the samples (0.41 #16).
+    #[test]
+    fn what_is_inferred_takes_null_and_every_integer() {
+        let infer = |samples: &[JsonValue]| Schema::infer(samples).root;
+        let shape = infer(&[json!(null), json!("a"), json!("b"), json!("a")]);
+        assert_eq!(
+            shape.enumeration,
+            Some(vec![json!("a"), json!("b"), json!(null)])
+        );
+        assert!(shape.enumeration_inferred);
+        // The doubles next to 2^53 are two apart, and those next to 2^64 are 2,048 and 4,096.
+        let (near, last) = ((1_i64 << 53) + 1, u64::MAX);
+        let shape = infer(&[json!(near), json!(last)]);
+        let range = (shape.minimum.unwrap(), shape.maximum.unwrap());
+        assert_eq!(range, (2_f64.powi(53), 2_f64.powi(64)));
+        let shape = infer(&[json!(-near)]);
+        let range = (shape.minimum.unwrap(), shape.maximum.unwrap());
+        assert_eq!(range, (-2_f64.powi(53) - 2.0, -2_f64.powi(53)));
+        let shape = infer(&[json!(1), json!(2.5)]);
+        assert_eq!((shape.minimum, shape.maximum), (Some(1.0), Some(2.5)));
+    }
+
+    /// An override of the types left beside them what the samples said of others: the fields of
+    /// an object where a string is, which the schema read back had, and lists of values of which
+    /// none was of the type (0.41 #16).
+    #[test]
+    fn an_override_of_the_types_leaves_nothing_of_others() {
+        let written = |values: JsonValue, overrides: JsonValue| {
+            let samples = values.as_array().unwrap().iter();
+            let samples: Vec<JsonValue> = samples.map(|value| json!({ "a": value })).collect();
+            let mut schema = Schema::infer(&samples);
+            let overrides = serde_json::from_value(overrides).unwrap();
+            assert!(schema.apply_overrides(&overrides).is_empty());
+            schema.to_json_schema()["properties"]["a"].clone()
+        };
+        for (values, overrides, expected) in [
+            (
+                json!([{"x": 1}]),
+                json!({"a": {"type": "string"}}),
+                json!({"type": "string"}),
+            ),
+            (
+                json!([[1, 2]]),
+                json!({"a": {"type": "object"}}),
+                json!({"type": "object"}),
+            ),
+            (
+                json!([1, 2, 1]),
+                json!({"a": {"type": "string"}}),
+                json!({"type": "string"}),
+            ),
+            (
+                json!(["2024-01-02", "2024-01-03"]),
+                json!({"a": {"type": ["integer", "array"]}}),
+                json!({"type": ["integer", "array"]}),
+            ),
+            // The values seen that are of the types stay, with `null` where it is one of them.
+            (
+                json!(["x", "y", "x", null]),
+                json!({"a": {"type": "string"}}),
+                json!({
+                    "type": "string", "enum": ["x", "y"], "x-jlens-enum-inferred": true,
+                    "examples": ["x", "y"]
+                }),
+            ),
+            (
+                json!(["x", "y", "x"]),
+                json!({"a": {"type": ["string", "null"]}}),
+                json!({
+                    "type": ["null", "string"], "enum": ["x", "y", null],
+                    "x-jlens-enum-inferred": true, "examples": ["x", "y"]
+                }),
+            ),
+            (
+                json!([1, 2.5, 3, 1]),
+                json!({"a": {"type": "integer"}}),
+                json!({
+                    "type": "integer", "enum": [1, 3], "x-jlens-enum-inferred": true,
+                    "minimum": 1, "maximum": 3, "examples": [1, 3]
+                }),
+            ),
+            (
+                json!([1, "x", 1]),
+                json!({"a": {"type": "string"}}),
+                json!({"type": "string", "examples": ["x"]}),
+            ),
+            // What the override gives is as it gives it.
+            (
+                json!([1, 2, 1]),
+                json!({"a": {"type": "string", "enum": ["1", null], "examples": [2]}}),
+                json!({"type": "string", "enum": ["1", null], "examples": [2]}),
+            ),
+            // A path below declares an object, which a list of the strings seen would refuse.
+            (
+                json!(["x", "y", "x"]),
+                json!({"a.b": {"type": "string"}}),
+                json!({
+                    "type": ["string", "object"], "examples": ["x", "y"],
+                    "properties": {"b": {"type": "string"}}
+                }),
+            ),
+        ] {
+            assert_eq!(written(values, overrides.clone()), expected, "{overrides}");
+        }
     }
 
     #[test]

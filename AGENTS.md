@@ -77,8 +77,9 @@ cargo xtask java                                  # after touching jlens-java, j
     too, whose call then fails by `Entry::ran_short`. None is bounded by what was walked before it.
   - In the libraries (not the CLI and the language server), a `serde_json::Value` may be 1,000
     levels deep: use `jlens_core::{clone_json, drop_json, format_json, deserialize_json}`, also to
-    drop one that a `match` arm or a `let … else` refuses. The values a schema keeps are read by
-    `jlens-schema`'s `kept` module alone, which refuses more than 64 levels.
+    drop one that a `match` arm or a `let … else` refuses, and `parse_json` to read one from text,
+    where `serde_json` stops at 127. The values a schema keeps are read by `jlens-schema`'s `kept`
+    module alone, which refuses more than 64 levels.
   - `cargo xtask stack-check` (CI) checks both. An exception goes in `xtask/stack-check.txt`, with
     why it is bounded or false. The head of `xtask/src/stack_check.rs` says what the check cannot
     see: review that, and run what takes a deep value on threads of 128 and 256 KiB
