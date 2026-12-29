@@ -70,6 +70,7 @@ jobs:
           words+='|HTTP Status: (429|50[0234])'                           # Maven
           words+='|429 Too Many Requests'                                 # wget, Docker
           words+='|50[234] [(]?(Bad|Service|Gateway|Backend)'             # PowerShell
+          words+='|VS Code was not downloaded'                            # run-extension.mjs
 
           # Those words, when the network failed a job: every error in its log has some, in its line
           # or in the 20 before it. Nothing when the log cannot be read, or when an error has none:

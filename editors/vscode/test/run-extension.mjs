@@ -7,6 +7,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   downloadAndUnzipVSCode,
@@ -21,8 +22,28 @@ const launchArgs = [path.join(repository, "fixtures", "workspace"), "--disable-w
 let extensionDevelopmentPath = path.resolve(here, "..");
 let extensionTestsEnv;
 
+// Downloads VS Code, the latest version that the extension supports, unless .vscode-test has it.
+//
+// The library asks for the list of versions once, and for the archive three times with no wait in
+// between: a network that fails for some seconds fails it. So it is called up to five times, with a
+// longer wait each time. When none succeeds, Retry CI (.github/workflows/retry-ci.yml) knows it by
+// the words of the last error, which the other attempts must not print.
+async function downloadVSCode(extension) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await downloadAndUnzipVSCode({ extensionDevelopmentPath: extension });
+    } catch (error) {
+      if (attempt === 5) throw new Error(`VS Code was not downloaded: ${error}`);
+      const seconds = attempt * 10;
+      console.warn(`${error}; downloading VS Code again in ${seconds} s`);
+      await sleep(seconds * 1000);
+    }
+  }
+}
+
+const vscodeExecutablePath = await downloadVSCode(extensionDevelopmentPath);
+
 if (vsix) {
-  const vscodeExecutablePath = await downloadAndUnzipVSCode();
   const extensions = path.resolve(here, "..", ".vscode-test", "extensions-vsix");
   fs.rmSync(extensions, { recursive: true, force: true });
   const [cli, ...args] = resolveCliArgsFromVSCodeExecutablePath(vscodeExecutablePath);
@@ -51,6 +72,7 @@ if (vsix) {
 }
 
 await runTests({
+  vscodeExecutablePath,
   extensionDevelopmentPath,
   extensionTestsPath: path.join(here, "extension", "index.cjs"),
   launchArgs,
