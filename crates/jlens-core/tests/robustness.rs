@@ -919,7 +919,8 @@ proptest! {
     }
 
     /// `evaluate` reads its input and bindings lazily, `evaluate_document` converts them first
-    /// (ADR 0010): the results are the same.
+    /// (ADR 0010): the results are the same, but for what the `value` of a `T0411` shows of a
+    /// variable (ADR 0016).
     #[test]
     fn lazy_input_agrees_with_a_document(source in expression()) {
         if let Ok(expr) = Expression::compile(&source) {
@@ -940,16 +941,19 @@ proptest! {
                 r.as_ref().is_err_and(|e| e.code() == "D1012")
             };
             if !timed_out(&lazy) && !timed_out(&document) {
-                prop_assert_eq!(format!("{lazy:?}"), format!("{document:?}"));
+                prop_assert!(
+                    agrees_but_for_a_context(&document, &lazy),
+                    "{document:?} != {lazy:?}"
+                );
             }
-            if !timed_out(&source) && !timed_out(&document) {
-                prop_assert!(agrees(&source, &document), "{source:?} != {document:?}");
+            if !timed_out(&source) && !timed_out(&lazy) {
+                prop_assert!(agrees(&source, &lazy), "{source:?} != {lazy:?}");
             }
-            if !timed_out(&fields) && !timed_out(&document) {
-                prop_assert!(agrees(&fields, &document), "{fields:?} != {document:?}");
+            if !timed_out(&fields) && !timed_out(&lazy) {
+                prop_assert!(agrees(&fields, &lazy), "{fields:?} != {lazy:?}");
             }
-            if !timed_out(&members) && !timed_out(&document) {
-                prop_assert!(agrees(&members, &document), "{members:?} != {document:?}");
+            if !timed_out(&members) && !timed_out(&lazy) {
+                prop_assert!(agrees(&members, &lazy), "{members:?} != {lazy:?}");
             }
         }
     }
