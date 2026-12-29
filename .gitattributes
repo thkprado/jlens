@@ -1,5 +1,7 @@
 * text=auto eol=lf
 *.wasm binary
 *.png binary
-# Batch files need CRLF: cmd.exe misreads labels in LF files.
-*.cmd text eol=crlf
+# Batch files need CRLF: cmd.exe misreads labels in LF files. They are stored with it, as they come:
+# Dependabot commits the Maven Wrapper's mvnw.cmd in CRLF, as Apache publishes it, and a rule that
+# stores LF (`text eol=crlf`) would show the file as modified in every checkout.
+*.cmd -text
