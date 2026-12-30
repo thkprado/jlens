@@ -507,6 +507,12 @@ fn audit() -> Result<()> {
     let stored = serde_json::to_string(&audit)?;
     assert!(stored.contains(r#""label":"Big order""#));
     // ANCHOR_END: audit
+    // ANCHOR: stored_audit
+    use jlens_core::audit::AuditTree;
+
+    let audit = AuditTree::from_json(&stored)?;
+    assert_eq!(explain(&audit).lines[0].passed, Some(false));
+    // ANCHOR_END: stored_audit
     Ok(())
 }
 

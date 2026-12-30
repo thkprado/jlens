@@ -29,6 +29,7 @@ mod collector;
 mod explain;
 mod jsonl;
 mod source;
+mod stored;
 #[cfg(feature = "tracing")]
 mod tracing_tracer;
 
@@ -44,7 +45,8 @@ use serde_json::Value as JsonValue;
 use crate::ast::{Node, NodeId, Span};
 use crate::error::Error;
 use crate::json::clone_json;
-use crate::value::{Inspect, MAX_NESTING, Value, nest};
+use crate::lexer::Mark;
+use crate::value::{Inspect, MAX_NESTING, Value, json_number, nest};
 
 /// Receives evaluation events. Every method has an empty default implementation.
 ///
@@ -110,8 +112,8 @@ pub struct EvalInfo<'a> {
     pub source: &'a str,
     /// The evaluation's timestamp (`$millis()`), in milliseconds since the epoch.
     pub timestamp: f64,
-    /// Where the comments are in `source`, in order.
-    pub(crate) comments: &'a [Span],
+    /// The comments of `source`, and its literals whose white space is their own, in order.
+    pub(crate) marks: &'a [Mark],
 }
 
 /// A read-only view of a run-time value.
@@ -125,9 +127,15 @@ impl ValueRef<'_> {
         self.0.to_json()
     }
 
-    /// The value as JSON, truncated according to `limits`.
+    /// The value as JSON, truncated according to `limits`: the one value, for which it has all of
+    /// [`CaptureLimits::max_captured`].
     pub fn capture(&self, limits: &CaptureLimits) -> Option<JsonValue> {
-        self.0.capture(limits)
+        self.capture_in(limits, &mut Room::new(limits))
+    }
+
+    /// The value as JSON, truncated according to `limits` and to the `room` left of an audit's.
+    fn capture_in(&self, limits: &CaptureLimits, room: &mut Room) -> Option<JsonValue> {
+        self.0.capture(limits, room)
     }
 
     /// Whether the value is undefined.
@@ -203,9 +211,10 @@ pub enum AuditLevel {
 /// `truncated` is set. Each level of the tree is two of its JSON form.
 pub const MAX_TREE_DEPTH: usize = 250;
 
-/// Bounds on what an audit captures, so that large inputs produce bounded audits.
+/// Bounds on what an audit captures, so that large inputs produce bounded audits. Read from JSON,
+/// a limit that is not there has its default.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CaptureLimits {
     /// Items kept from an array (and fields from an object) in captured values.
     pub max_items: usize,
@@ -223,6 +232,15 @@ pub struct CaptureLimits {
     pub max_nodes: usize,
     /// Characters of source text kept per node.
     pub max_source: usize,
+    /// Bytes captured by the whole audit, where the limits above bound each value: those of the
+    /// values its nodes and its filters keep, and of the names, labels, messages and errors beside
+    /// them. They are those of its compact JSON text, counted as
+    /// [`max_result_size`](crate::Options::max_result_size) counts them, an escaped character as
+    /// one, with 8 at the least for a value. Past it, `truncated` is set, and each keeps what begins
+    /// in its first 256 bytes: of an array or an object, those items and fields, and the count of
+    /// the others. The result and the error in the [header](AuditHeader) are whole, and not
+    /// counted.
+    pub max_captured: usize,
 }
 
 impl Default for CaptureLimits {
@@ -234,6 +252,7 @@ impl Default for CaptureLimits {
             max_rejected: 5,
             max_nodes: 10_000,
             max_source: 200,
+            max_captured: 8 << 20,
         }
     }
 }
@@ -273,8 +292,8 @@ pub struct AuditTree {
     pub root: Option<AuditNode>,
     /// Number of recorded nodes.
     pub node_count: usize,
-    /// Whether nodes were dropped because of [`CaptureLimits::max_nodes`] or
-    /// [`MAX_TREE_DEPTH`].
+    /// Whether nodes were dropped because of [`CaptureLimits::max_nodes`] or [`MAX_TREE_DEPTH`],
+    /// or values cut short because of [`CaptureLimits::max_captured`].
     pub truncated: bool,
 }
 
@@ -302,7 +321,9 @@ pub struct AuditHeader {
     /// The result of the evaluation (absent when undefined or on error).
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "deep::option"
+        serialize_with = "deep::option",
+        deserialize_with = "stored::present",
+        default
     )]
     pub result: Option<JsonValue>,
     /// The error, if the evaluation failed.
@@ -374,7 +395,7 @@ pub enum OutcomeKind {
 }
 
 /// One evaluation of one node.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditNode {
     /// The syntax-tree node (`Node::id`).
@@ -386,8 +407,10 @@ pub struct AuditNode {
     pub op: Option<String>,
     /// Byte range of the node in the expression source.
     pub span: Span,
-    /// The node's source text without its comments, its white space collapsed and shortened
-    /// to [`CaptureLimits::max_source`] characters (an ellipsis marks the cut).
+    /// The node's source text without its comments, its white space collapsed but for that of
+    /// its strings, templates, quoted names and regular expressions, whose line breaks and tabs
+    /// are written as escapes in the first two. It is shortened to [`CaptureLimits::max_source`]
+    /// characters (an ellipsis marks the cut).
     pub source: String,
     /// `@label` of the node's annotation.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -415,14 +438,16 @@ pub struct AuditNode {
     /// The error, when `outcome` is `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<AuditError>,
-    /// The compared values, for comparisons.
+    /// The compared values, for comparisons; `None` for one that is undefined. In JSON, both are
+    /// written `null`, and where one is, `undefinedOperands` tells which are undefined.
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "deep::operands"
+        serialize_with = "deep::operands",
+        flatten
     )]
     pub operands: Option<[Option<JsonValue>; 2]>,
     /// For `and`/`or`: the right side was not evaluated.
-    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub short_circuited: bool,
     /// For conditionals: the branch taken.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,14 +456,10 @@ pub struct AuditNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<String>,
     /// Predicate filters applied while evaluating this node.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<FilterAudit>,
     /// Recorded evaluations nested inside this one.
-    #[serde(
-        skip_serializing_if = "Vec::is_empty",
-        default,
-        serialize_with = "deep::nodes"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "deep::nodes")]
     pub children: Vec<AuditNode>,
 }
 
@@ -511,8 +532,7 @@ impl AuditNode {
 pub struct FilterAudit {
     /// The predicate node.
     pub node: NodeId,
-    /// The predicate's source text without its comments, its white space collapsed and
-    /// shortened to [`CaptureLimits::max_source`] characters (an ellipsis marks the cut).
+    /// The predicate's source text, as [`AuditNode::source`] is the node's.
     pub source: String,
     /// `@label` of the predicate's annotation.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -520,7 +540,8 @@ pub struct FilterAudit {
     /// `@id` of the predicate's annotation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_id: Option<String>,
-    /// Items tested.
+    /// Items tested: none where what the filter applies to is undefined, such as a field that is
+    /// not there.
     pub tested: usize,
     /// Items that passed.
     pub passed: usize,
@@ -589,7 +610,7 @@ fn drop_nodes(mut pending: Vec<AuditNode>) {
 /// is serialized on a stack grown as [`crate::stack::grow`] grows it, so that the derived
 /// serialization does not recurse past what the stack has left.
 mod deep {
-    use serde::ser::{Serialize, Serializer};
+    use serde::ser::{Serialize, SerializeMap, Serializer};
     use serde_json::Value as JsonValue;
 
     use super::AuditNode;
@@ -636,19 +657,32 @@ mod deep {
             .serialize(serializer)
     }
 
+    /// Two fields: the operands, and which of them are undefined where one is written `null`, as
+    /// an undefined one is (0.41 #18).
     pub(super) fn operands<S: Serializer>(
         operands: &Option<[Option<JsonValue>; 2]>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_map(None)?;
+        if let Some(operands) = operands {
+            let [lhs, rhs] = operands.each_ref().map(Option::as_ref);
+            let written = [lhs, rhs].map(|value| value.map(|value| Json(value, 0)));
+            fields.serialize_entry("operands", &written)?;
+            if let Some(undefined) = undefined_operands([lhs, rhs]) {
+                fields.serialize_entry("undefinedOperands", &undefined)?;
+            }
+        }
+        fields.end()
+    }
+
+    /// Which of two operands are undefined, where one is written `null`: only then does the JSON
+    /// say it.
+    pub(super) fn undefined_operands(operands: [Option<&JsonValue>; 2]) -> Option<[bool; 2]> {
+        let null = |value: &Option<&JsonValue>| value.is_none_or(JsonValue::is_null);
         operands
-            .as_ref()
-            .map(|[a, b]| {
-                [
-                    a.as_ref().map(|a| Json(a, 0)),
-                    b.as_ref().map(|b| Json(b, 0)),
-                ]
-            })
-            .serialize(serializer)
+            .iter()
+            .any(null)
+            .then(|| operands.map(|value| value.is_none()))
     }
 
     pub(super) fn values<S: Serializer>(
@@ -666,65 +700,228 @@ mod deep {
     }
 }
 
-/// Captures a value as JSON within `limits`. Truncated arrays end with a `"… N more"` string,
-/// truncated objects with a `"…": "N more"` field unless a field kept has the key `…`, and
-/// strings and keys with `…`.
-pub(crate) fn capture(v: &Value<'_>, limits: &CaptureLimits, depth: usize) -> Option<JsonValue> {
+/// The room left for what an audit captures, of [`CaptureLimits::max_captured`]: the limits of
+/// each value alone let an audit of 284 KB take 2 GB, and one of 60 KB, 489 MB (0.41 #18).
+#[derive(Debug)]
+pub(crate) struct Room {
+    /// In bytes.
+    left: usize,
+    /// Whether something was left out for want of room.
+    cut: bool,
+}
+
+impl Room {
+    /// The bytes that a value or a text keeps, however much was captured before it. The values of
+    /// the outermost nodes, the last ones left, are those that most explain a result.
+    const KEPT: usize = 256;
+
+    /// The bytes that a value counts at the least: one takes 72 of memory, however short its text.
+    const LEAST: usize = 8;
+
+    fn new(limits: &CaptureLimits) -> Room {
+        Room {
+            left: limits.max_captured,
+            cut: false,
+        }
+    }
+
+    /// Captures one value, in what is left or in [`Self::KEPT`] bytes.
+    pub(crate) fn of_one<T>(&mut self, capture: impl FnOnce(&mut Room) -> T) -> T {
+        let given = self.left.max(Self::KEPT);
+        let mut room = Room {
+            left: given,
+            cut: false,
+        };
+        let captured = capture(&mut room);
+        self.take(given - room.left);
+        self.cut |= room.cut;
+        captured
+    }
+
+    fn take(&mut self, bytes: usize) {
+        self.left = self.left.saturating_sub(bytes);
+    }
+
+    /// Whether there is room for one more item, or field, of a value.
+    fn for_more(&mut self) -> bool {
+        self.cut |= self.left == 0;
+        self.left > 0
+    }
+
+    /// The capacity to give a list or an object of `len` members, of which `most` are captured, with
+    /// the count of the others: no more than there is room for, and none where that is little.
+    fn capacity(&self, len: usize, most: usize) -> usize {
+        match self.left > Self::KEPT {
+            true => len.min(most.saturating_add(1)).min(self.left / Self::LEAST),
+            false => 0,
+        }
+    }
+
+    /// A value that is a text, kept as it is: one that there is room for, or that stands for what
+    /// is left out.
+    fn mark(&mut self, text: String) -> JsonValue {
+        self.take(Self::LEAST.max(text.len() + 2));
+        JsonValue::String(text)
+    }
+
+    /// The bytes a text may take.
+    fn for_text(&self) -> usize {
+        self.left.max(Self::KEPT)
+    }
+
+    /// A text, shortened where it takes more than there is room for.
+    fn text(&mut self, text: &str) -> String {
+        let mut end = text.len().min(self.for_text());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.take(end + 2);
+        if end == text.len() {
+            return text.to_owned();
+        }
+        self.cut = true;
+        format!("{}…", &text[..end])
+    }
+
+    /// [`Self::text`] of one that is given, kept as it is when there is room for it.
+    fn owned(&mut self, text: String) -> String {
+        if text.len() > self.for_text() {
+            return self.text(&text);
+        }
+        self.take(text.len() + 2);
+        text
+    }
+
+    /// A value that is a text, shortened as [`Self::text`] shortens one.
+    fn value(&mut self, text: String) -> JsonValue {
+        match text.len() > self.for_text() {
+            true => JsonValue::String(self.text(&text)),
+            false => self.mark(text),
+        }
+    }
+
+    /// An error, whose message is not made past what is kept of it.
+    fn error(&mut self, error: &Error) -> AuditError {
+        let (mut message, whole) = error.message_within(self.for_text());
+        self.take(message.len() + 2);
+        if !whole {
+            self.cut = true;
+            message.push('…');
+        }
+        AuditError {
+            code: self.text(error.code()),
+            message,
+        }
+    }
+}
+
+/// Captures a value as JSON within `limits` and the `room` it has. Truncated arrays end with a
+/// `"… N more"` string, truncated objects with a `"…": "N more"` field unless a field kept has the
+/// key `…`, and strings and keys with `…`.
+pub(crate) fn capture(
+    v: &Value<'_>,
+    limits: &CaptureLimits,
+    room: &mut Room,
+    depth: usize,
+) -> Option<JsonValue> {
     Some(match v {
         Value::Undefined => return None,
-        Value::Function(_) => JsonValue::String("<function>".into()),
+        Value::Function(_) => room.mark("<function>".into()),
         Value::String(s) => {
+            // Always as many characters, which a rope keeps for the next time.
             let (mut t, more) = s.prefix(limits.max_string);
             if more {
                 t.push('…');
             }
-            JsonValue::String(t)
+            room.value(t)
         }
         Value::Array(_) | Value::Object(_)
             if depth >= limits.max_depth.min(MAX_NESTING) || crate::stack::short_at(depth) =>
         {
-            JsonValue::String("…".into())
+            room.mark("…".into())
         }
         Value::Array(a) => {
-            let mut items: Vec<JsonValue> = a
-                .items()
-                .iter()
-                .take(limits.max_items)
-                .map(|i| {
-                    nest(depth + 1, || capture(i, limits, depth + 1)).unwrap_or(JsonValue::Null)
-                })
-                .collect();
-            if a.items().len() > limits.max_items {
-                items.push(JsonValue::String(format!(
-                    "… {} more",
-                    a.items().len() - limits.max_items
-                )));
+            let of = a.items();
+            room.take(Room::LEAST);
+            let mut items = Vec::with_capacity(room.capacity(of.len(), limits.max_items));
+            for item in of.iter().take(limits.max_items) {
+                if !room.for_more() {
+                    break;
+                }
+                let item = nest(depth + 1, || capture(item, limits, room, depth + 1));
+                items.push(item.unwrap_or(JsonValue::Null));
+                room.take(1);
+            }
+            if of.len() > items.len() {
+                let more = of.len() - items.len();
+                items.push(room.mark(format!("… {more} more")));
             }
             JsonValue::Array(items)
         }
         Value::Object(o) => {
             let o = o.borrow();
-            let mut map = serde_json::Map::new();
+            room.take(Room::LEAST);
+            let mut map = serde_json::Map::with_capacity(room.capacity(o.len(), limits.max_items));
+            let mut more = o.len();
             for (k, v) in o.iter().take(limits.max_items) {
-                if let Some(j) = nest(depth + 1, || capture(v, limits, depth + 1)) {
+                if !room.for_more() {
+                    break;
+                }
+                more -= 1;
+                if let Some(j) = nest(depth + 1, || capture(v, limits, room, depth + 1)) {
                     // A key is cut as a string is (0.39 #43); of two cut alike, the first stays.
-                    map.entry(cut(k, limits.max_string)).or_insert(j);
+                    let key = room.owned(cut(k, limits.max_string));
+                    room.take(2);
+                    map.entry(key).or_insert(j);
                 }
             }
-            if o.len() > limits.max_items {
+            if more > 0 {
                 // After the fields, never in place of one: a key `…`, or every key cut at a
                 // `max_string` of 0, took the place of the count and lost its value (0.39 #43).
                 map.entry("…")
-                    .or_insert_with(|| format!("{} more", o.len() - limits.max_items).into());
+                    .or_insert_with(|| room.mark(format!("{more} more")));
             }
             JsonValue::Object(map)
         }
-        other => other.to_json()?,
+        Value::Number(n) => {
+            let number = json_number(*n);
+            room.take(Room::LEAST.max(number_len(&number)));
+            number
+        }
+        other => {
+            room.take(Room::LEAST);
+            other.to_json()?
+        }
     })
+}
+
+/// The bytes of a number in the audit's JSON text, counted by what will write it: counted as a
+/// result's size is, by formatting it as JavaScript does, an audit of many decimals took 5% more
+/// time.
+fn number_len(number: &JsonValue) -> usize {
+    struct Bytes(usize);
+    impl std::io::Write for Bytes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = Bytes(0);
+    if let JsonValue::Number(number) = number {
+        let _ = serde_json::to_writer(&mut bytes, number);
+    }
+    bytes.0
 }
 
 /// The first `max` characters of `s`, followed by `…` when more follow.
 fn cut(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
     match s.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &s[..at]),
         None => s.to_owned(),

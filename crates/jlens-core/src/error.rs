@@ -180,18 +180,7 @@ impl Error {
     /// hold of it, and `false`. No more of it is written: a message that quotes another's as
     /// JSON text can take twice its bytes, and six times (0.40 #71).
     pub(crate) fn message_within(&self, limit: usize) -> (String, bool) {
-        let mut out = Within {
-            text: Vec::new(),
-            limit,
-        };
-        let whole = self.write_message(&mut out).is_ok();
-        // The limit may fall inside a character.
-        let end = match std::str::from_utf8(&out.text) {
-            Ok(text) => text.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        out.text.truncate(end);
-        (String::from_utf8(out.text).unwrap_or_default(), whole)
+        written_within(limit, |out| self.write_message(out))
     }
 
     fn write_message(&self, out: &mut impl Write) -> io::Result<()> {
@@ -279,8 +268,28 @@ fn written(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// The text `write` writes when it takes at most `limit` bytes; past them, what they hold of it,
+/// and `false`.
+pub(crate) fn written_within(
+    limit: usize,
+    write: impl FnOnce(&mut Within) -> io::Result<()>,
+) -> (String, bool) {
+    let mut out = Within {
+        text: Vec::new(),
+        limit,
+    };
+    let whole = write(&mut out).is_ok();
+    // The limit may fall inside a character.
+    let end = match std::str::from_utf8(&out.text) {
+        Ok(text) => text.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    out.text.truncate(end);
+    (String::from_utf8(out.text).unwrap_or_default(), whole)
+}
+
 /// Text that takes at most `limit` bytes: a write of more takes what fits, and `write_all` fails.
-struct Within {
+pub(crate) struct Within {
     text: Vec<u8>,
     limit: usize,
 }

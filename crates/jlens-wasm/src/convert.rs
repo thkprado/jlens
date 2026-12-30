@@ -1,5 +1,6 @@
 //! Conversions at the JavaScript boundary: values, offsets and errors.
 
+use jlens_core::audit::AuditTree;
 use jlens_core::{Bindings, Offsets, Options, drop_json, format_json};
 use serde::Serialize;
 use serde_json::Value;
@@ -9,23 +10,23 @@ use wasm_bindgen::prelude::*;
 use crate::engine::Entry;
 use crate::host::Scope;
 
-/// Rewrites every `span` and `range` object (`{start, end}`) of `value`, however deep, from byte
-/// offsets to UTF-16 offsets.
-pub fn convert_spans(offsets: &Offsets, value: &mut Value) {
-    convert_spans_in(offsets, value, |_| true);
-}
-
-/// Rewrites the spans of the nodes of `tree`, an audit tree, from byte offsets to UTF-16
-/// offsets. Only the nodes are walked: a captured value may have a field named `span` too.
-pub fn convert_audit_spans(offsets: &Offsets, tree: &mut Value) {
-    if let Some(root) = tree.get_mut("root") {
-        convert_spans_in(offsets, root, |member| member == "children");
+/// Rewrites the spans of the nodes of `tree` from byte offsets to UTF-16 offsets.
+pub fn convert_audit_spans(offsets: &Offsets, tree: &mut AuditTree) {
+    if offsets.is_ascii() {
+        return;
+    }
+    let mut pending: Vec<_> = tree.root.iter_mut().collect();
+    while let Some(node) = pending.pop() {
+        node.span.start = offsets.to_utf16(node.span.start);
+        node.span.end = offsets.to_utf16(node.span.end);
+        pending.extend(&mut node.children);
     }
 }
 
-/// Rewrites the spans of `value` and of what it holds in its members `within`, without recursion: a
-/// tree nests more levels than the engine's stack may hold (0.41 #13).
-fn convert_spans_in(offsets: &Offsets, value: &mut Value, within: fn(&str) -> bool) {
+/// Rewrites every `span` and `range` object (`{start, end}`) of `value` from byte offsets to UTF-16
+/// offsets, without recursion: a tree nests more levels than the engine's stack may hold (0.41
+/// #13).
+pub fn convert_spans(offsets: &Offsets, value: &mut Value) {
     if offsets.is_ascii() {
         return;
     }
@@ -41,8 +42,7 @@ fn convert_spans_in(offsets: &Offsets, value: &mut Value, within: fn(&str) -> bo
                         {
                             convert_bounds(offsets, span);
                         }
-                        member if within(key) => pending.push(member),
-                        _ => {}
+                        member => pending.push(member),
                     }
                 }
             }
@@ -261,6 +261,43 @@ impl Drop for Owned {
 /// host functions.
 pub fn to_js(value: &Value) -> Result<JsValue, JsValue> {
     js_sys::JSON::parse(&format_json(value, false))
+}
+
+/// The most bytes of text that [`written_to_js`] writes: the characters of the longest string that
+/// V8 holds, the least of the engines'.
+const LONGEST: usize = (1 << 29) - 24;
+
+/// JSON text of at most [`LONGEST`] bytes.
+struct JsonText(Vec<u8>);
+
+impl std::io::Write for JsonText {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > LONGEST - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Converts what serializes to a JS value, through JSON text: `U1001` for one longer than
+/// [`LONGEST`], before the module has no memory left, which ends it, and `D1011` for one too deep
+/// for the stack.
+pub fn written_to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
+    let mut text = JsonText(Vec::new());
+    match serde_json::to_writer(&mut text, value) {
+        Ok(()) => js_sys::JSON::parse(std::str::from_utf8(&text.0).unwrap_or_default()),
+        Err(e) if e.is_io() => {
+            let message = format!("What is returned takes more than {LONGEST} bytes of JSON text");
+            let error = jlens_core::Error::new("U1001").with("message", message);
+            Err(js_error(&error, &Offsets::new("")))
+        }
+        Err(_) => Err(too_deep()),
+    }
 }
 
 /// Runs `call`, which does not evaluate: `D1011` where the engine's stack has no room for all of it,

@@ -131,6 +131,12 @@ export interface CaptureLimits {
   maxNodes: number;
   /** Characters of source text kept per node. Default 200. */
   maxSource: number;
+  /**
+   * Bytes captured in all, about those of the audit's JSON text: the values, and the names, labels,
+   * messages and errors of its nodes. Past them each keeps what begins in its first 256 bytes, and
+   * `truncated` is set. Default 8388608, 8 MiB.
+   */
+  maxCaptured: number;
 }
 
 /** Options of `evaluateWithAudit`. */
@@ -159,7 +165,10 @@ export interface AuditTree {
   /** Absent with level `"off"`. */
   root?: AuditNode;
   nodeCount: number;
-  /** Whether nodes were dropped because of `maxNodes`, or to keep the tree within 250 levels. */
+  /**
+   * Whether nodes were dropped because of `maxNodes`, or to keep the tree within 250 levels, or
+   * values and texts were cut short because of `maxCaptured`.
+   */
   truncated: boolean;
 }
 
@@ -176,6 +185,7 @@ export interface AuditHeader {
   /** The steps the evaluation took, which an evaluation without an audit takes too. */
   steps: number;
   level: AuditLevel;
+  /** The result, whole; absent when undefined or when the evaluation failed. */
   result?: unknown;
   error?: { code: string; message: string };
 }
@@ -192,8 +202,9 @@ export interface AuditNode {
   op?: string;
   span: Span;
   /**
-   * The node's source text without its comments, its white space collapsed and shortened to
-   * `maxSource` characters (an ellipsis marks the cut).
+   * The node's source text without its comments, the white space between its words collapsed and
+   * its line breaks written as escapes, shortened to `maxSource` characters (an ellipsis marks the
+   * cut).
    */
   source: string;
   /** Annotation `@label`, `@message` and `@id`. */
@@ -205,8 +216,10 @@ export interface AuditNode {
   output?: unknown;
   outcome: OutcomeKind;
   error?: { code: string; message: string };
-  /** The compared values, for comparisons (`null` stands for undefined). */
+  /** The compared values, for comparisons, one that was undefined as `null`. */
   operands?: [unknown, unknown];
+  /** Which of the compared values were undefined; there when one of `operands` is `null`. */
+  undefinedOperands?: [boolean, boolean];
   /** For `and`/`or`: the right side was not evaluated. */
   shortCircuited?: boolean;
   /** For conditionals: the branch taken. */
@@ -232,7 +245,7 @@ export interface FilterAudit {
 }
 
 export interface Explanation {
-  /** The result, or the error, as text. */
+  /** The result, or the error, as text; past its first 8 MiB, `…` stands for the rest. */
   result: string;
   lines: ExplanationLine[];
 }

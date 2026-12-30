@@ -14,6 +14,8 @@
 //! * Every case also runs as `steps:<id>`, which checks that the evaluation takes the same
 //!   number of steps with and without a tracer (ADR 0018), whatever its outcome, as it is and
 //!   inside a function of so many parameters that each lookup of a variable takes a step.
+//! * Every case also runs as `audit:<id>`, which checks that its audit is read back from its JSON
+//!   as it was, and that the text it shows of the expression compiles as the expression does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -22,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use jlens_core::audit::AuditOptions;
+use jlens_core::audit::{AuditLevel, AuditOptions, AuditTree, CaptureLimits, explain};
 use jlens_core::{Bindings, Document, Error, Expression, Options};
 use libtest_mimic::{Arguments, Failed, Trial};
 use serde_json::{Map, Value};
@@ -418,6 +420,57 @@ fn same_steps(case: &Case, source: &str) -> Result<(), Failed> {
     Ok(())
 }
 
+/// Checks what an application that keeps audits as JSON has (0.41 #18): read back, an audit is what
+/// it was, and so is its explanation; and the text of its root, whole, compiles as the expression.
+fn check_audit(case: &Case) -> Result<(), Failed> {
+    let Ok(expr) = Expression::compile(&case.expr) else {
+        return Ok(());
+    };
+    let limits = CaptureLimits {
+        max_source: usize::MAX,
+        ..CaptureLimits::default()
+    };
+    for level in [AuditLevel::Decisions, AuditLevel::Full] {
+        let options = AuditOptions { level, limits };
+        let input = case.input.as_ref();
+        let (_, audit) = expr.evaluate_audited(input, &case.bindings, &case.options, &options);
+        let text = serde_json::to_string(&audit)?;
+        let read = AuditTree::from_json(&text)?;
+        if serde_json::to_string(&read)? != text {
+            return Err(format!("read back, {text} is another").into());
+        }
+        let shown = explain(&audit).to_string();
+        if explain(&read).to_string() != shown {
+            return Err(format!("read back, {shown} is another").into());
+        }
+        let source = audit.root.map(|root| root.source).unwrap_or_default();
+        let again = Expression::compile(&source)
+            .map_err(|e| Failed::from(format!("{source} does not compile: {e}")))?;
+        if without_places(again.ast()) != without_places(expr.ast()) {
+            return Err(format!("{source} is another expression").into());
+        }
+    }
+    Ok(())
+}
+
+/// The JSON of a syntax tree without where its nodes are, nor what their comments say.
+fn without_places(ast: &jlens_core::ast::Ast) -> Value {
+    fn remove(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(remove),
+            Value::Object(fields) => {
+                fields.shift_remove("span");
+                fields.shift_remove("annotation");
+                fields.values_mut().for_each(remove);
+            }
+            _ => {}
+        }
+    }
+    let mut json = serde_json::to_value(ast).unwrap_or_default();
+    remove(&mut json);
+    json
+}
+
 /// Checks that a case with variables gives against a document what it gives elsewhere, as a
 /// document's variables are converted differently.
 fn check_document(case: &Case) -> Result<(), Failed> {
@@ -523,6 +576,16 @@ fn main() {
                     let case = case.clone();
                     Trial::test(format!("steps:{}", case.id), move || check_steps(&case))
                         .with_kind("steps")
+                }),
+        );
+        trials.extend(
+            cases
+                .iter()
+                .filter(|case| !matches!(case.expect, Expect::Unloadable(_)))
+                .map(|case| {
+                    let case = case.clone();
+                    Trial::test(format!("audit:{}", case.id), move || check_audit(&case))
+                        .with_kind("audit")
                 }),
         );
         trials.extend(

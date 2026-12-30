@@ -12,7 +12,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -172,10 +174,47 @@ class AuditTest {
             assertEquals("prdd:1", filter.checkId());
             assertEquals("(unitPrice > 11000)", filter.source());
         }
-        // An undefined operand is null.
-        try (Expression expression = Expression.compile("missing = 1")) {
-            AuditNode root = expression.evaluateWithAudit(Map.of()).audit().root();
-            assertEquals(new AuditNode.Comparison(null, 1L), root.decision());
+        // An undefined operand is null, and one that is null is told from it (0.41 #18).
+        Map<String, Object> input = new HashMap<>();
+        input.put("there", null);
+        assertEquals(new AuditNode.Comparison(null, 1L), decided("missing = 1", input));
+        assertEquals(new AuditNode.Comparison(null, 1L, true, false), decided("missing = 1", input));
+        assertEquals(new AuditNode.Comparison(null, null, false, false), decided("there = null", input));
+        assertEquals(new AuditNode.Comparison(null, null, true, false), decided("missing = null", input));
+        assertEquals(new AuditNode.Comparison(null, null, false, true), decided("there = missing", input));
+        assertEquals(new AuditNode.Comparison(2L, 1L, false, false), decided("2 = 1", input));
+    }
+
+    private static AuditNode.Decision decided(String source, Object input) {
+        return audited(source, input, Bindings.NONE, AuditOptions.DEFAULTS).audit().root().decision();
+    }
+
+    /** Each value was bounded, and not all of them together (0.41 #18). */
+    @Test
+    void anAuditIsBoundedAsAWhole() {
+        CaptureLimits six = new CaptureLimits(1, 2, 3, 4, 5, 6);
+        assertEquals(CaptureLimits.DEFAULTS.maxCaptured(), six.maxCaptured());
+        assertEquals(8 << 20, six.maxCaptured());
+        assertEquals(new CaptureLimits(1, 2, 3, 4, 5, 6, 7), six.withMaxCaptured(7));
+        assertEquals(7, six.withMaxCaptured(7).withMaxItems(9).withMaxString(9).withMaxDepth(9)
+                .withMaxRejected(9).withMaxNodes(9).withMaxSource(9).maxCaptured());
+        assertThrows(IllegalArgumentException.class, () -> six.withMaxCaptured(-1));
+
+        List<String> texts = Collections.nCopies(10, "x".repeat(200));
+        Map<String, Object> input = Map.of("rows", Collections.nCopies(10, Map.of("texts", texts)));
+        String source = "$count($map([1..1000], function($i) { $$.rows = $i }))";
+        for (int most : new int[] {CaptureLimits.DEFAULTS.maxCaptured(), 100_000}) {
+            AuditOptions options =
+                    AuditOptions.DEFAULTS.withLimits(CaptureLimits.DEFAULTS.withMaxCaptured(most));
+            AuditResult audit = audited(source, input, Bindings.NONE, options);
+            assertEquals(1000L, audit.result());
+            assertTrue(audit.audit().truncated());
+            long captured = nodes(audit.audit().root()).stream()
+                    .map(AuditNode::decision)
+                    .filter(AuditNode.Comparison.class::isInstance)
+                    .mapToLong(decision -> String.valueOf(((AuditNode.Comparison) decision).left()).length())
+                    .sum();
+            assertTrue(captured > most / 2 && captured < most + 1000 * 1000, captured + " of " + most);
         }
     }
 

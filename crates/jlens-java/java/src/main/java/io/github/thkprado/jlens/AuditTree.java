@@ -11,7 +11,8 @@ import java.time.Instant;
  * @param root the root of the recorded tree, {@code null} at {@link AuditLevel#OFF}
  * @param nodeCount the number of nodes recorded
  * @param truncated whether nodes were dropped because of {@link CaptureLimits#maxNodes()}, or to
- *     keep the tree within 250 levels
+ *     keep the tree within 250 levels, or values and texts were cut short because of {@link
+ *     CaptureLimits#maxCaptured()}
  */
 public record AuditTree(Header header, AuditNode root, int nodeCount, boolean truncated) {
 

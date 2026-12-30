@@ -56,7 +56,12 @@ function renderNode(node, select, depth = 0) {
   if (node.message) row(facts, "message", node.message);
   if (node.checkId) row(facts, "id", node.checkId);
   row(facts, "kind", node.op ? `${node.kind} ${node.op}` : node.kind);
-  if (node.operands) row(facts, "operands", `${json(node.operands[0])}  vs  ${json(node.operands[1])}`);
+  if (node.operands) {
+    // In JSON an undefined operand is `null`, as one that is `null` is.
+    const [left, right] = node.operands.map((value, at) =>
+      node.undefinedOperands?.[at] ? "undefined" : json(value));
+    row(facts, "operands", `${left}  vs  ${right}`);
+  }
   if (node.shortCircuited) row(facts, "short-circuited", "the right side was not evaluated");
   if (node.branch) row(facts, "branch", node.branch);
   if (node.error) row(facts, "error", `${node.error.code}: ${node.error.message}`);

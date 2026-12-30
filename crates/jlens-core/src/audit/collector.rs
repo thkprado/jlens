@@ -6,7 +6,8 @@ use web_time::Instant;
 use super::source::SourceText;
 use super::{
     AuditError, AuditHeader, AuditLevel, AuditNode, AuditOptions, AuditTree, Branch, EvalInfo,
-    FilterAudit, Fnv1a, MAX_TREE_DEPTH, Outcome, OutcomeKind, Tracer, ValueRef, describe, fnv1a,
+    FilterAudit, Fnv1a, MAX_TREE_DEPTH, Outcome, OutcomeKind, Room, Tracer, ValueRef, describe,
+    fnv1a,
 };
 use crate::ast::{BinaryOp, Node, NodeKind};
 
@@ -16,6 +17,8 @@ use crate::ast::{BinaryOp, Node, NodeKind};
 /// auditing with your own tracer.
 pub struct AuditCollector {
     options: AuditOptions,
+    /// What the nodes and the filters may still capture.
+    room: Room,
     /// The expression's text, which each node recorded takes its own from.
     source: SourceText,
     expression_hash: String,
@@ -103,6 +106,7 @@ impl AuditCollector {
         }
         AuditCollector {
             options,
+            room: Room::new(&options.limits),
             source: SourceText::default(),
             expression_hash: fnv1a(""),
             input_hash: input_hash.finish(),
@@ -139,7 +143,7 @@ impl AuditCollector {
             },
             root: self.root.take(),
             node_count: self.node_count,
-            truncated: self.truncated,
+            truncated: self.truncated || self.room.cut,
         }
     }
 
@@ -175,29 +179,37 @@ impl AuditCollector {
     }
 
     /// The record of a node left: its description, read from the node now that it is known to
-    /// be recorded, what its events told, its value and its recorded descendants.
-    fn record(
-        &mut self,
-        node: &Node,
-        mut frame: Frame,
-        outcome: OutcomeKind,
-        output: Option<JsonValue>,
-        error: Option<AuditError>,
-    ) -> AuditNode {
+    /// be recorded, what its events told, how it ended and its recorded descendants.
+    fn record(&mut self, node: &Node, mut frame: Frame, outcome: Outcome<'_>) -> AuditNode {
+        let limits = &self.options.limits;
+        // Its value is captured here, where the node is recorded: a recursion that builds a
+        // string grew quadratic under audit, each node it left reading the string's first
+        // characters for nothing (0.39 #19).
+        let (output, error) = match outcome {
+            Outcome::Value(v) => (v.capture_in(limits, &mut self.room), None),
+            Outcome::Error(e) => (None, Some(self.room.error(e))),
+        };
         let (kind, op) = describe(node);
-        let annotation = node.annotation.as_deref();
+        let room = &mut self.room;
+        let (label, message, check_id) = match node.annotation.as_deref() {
+            None => (None, None, None),
+            Some(a) => {
+                let mut text = |text: &Option<String>| text.as_deref().map(|text| room.text(text));
+                (text(&a.label), text(&a.message), text(&a.id))
+            }
+        };
         AuditNode {
             node: node.id,
             kind: kind.to_owned(),
-            op,
+            op: op.map(|op| room.owned(op)),
             span: node.span,
-            source: self.source.at(node.span, self.options.limits.max_source),
-            label: annotation.and_then(|a| a.label.clone()),
-            message: annotation.and_then(|a| a.message.clone()),
-            check_id: annotation.and_then(|a| a.id.clone()),
+            source: self.source.at(node.span, limits.max_source),
+            label,
+            message,
+            check_id,
             input: frame.input.take(),
             output,
-            outcome,
+            outcome: outcome_kind(&outcome),
             error,
             operands: frame.operands.take(),
             short_circuited: frame.short_circuited,
@@ -206,6 +218,18 @@ impl AuditCollector {
             filters: std::mem::take(&mut frame.filters),
             children: self.pending.split_off(frame.start),
         }
+    }
+}
+
+fn outcome_kind(outcome: &Outcome<'_>) -> OutcomeKind {
+    match outcome {
+        Outcome::Value(v) => match v.as_bool() {
+            Some(true) => OutcomeKind::True,
+            Some(false) => OutcomeKind::False,
+            None if v.is_undefined() => OutcomeKind::Undefined,
+            None => OutcomeKind::Value,
+        },
+        Outcome::Error(_) => OutcomeKind::Error,
     }
 }
 
@@ -248,7 +272,7 @@ impl Tracer for AuditCollector {
     fn begin(&mut self, info: &EvalInfo) {
         self.expression_hash = fnv1a(info.source);
         if self.level() != AuditLevel::Off {
-            self.source = SourceText::new(info.source, info.comments);
+            self.source = SourceText::new(info.source, info.marks);
         }
         self.timestamp = info.timestamp;
         self.started = Some(Instant::now());
@@ -269,9 +293,10 @@ impl Tracer for AuditCollector {
         // A tree already full records no node but the root, so its input is not read.
         let full = !self.stack.is_empty() && self.node_count + 1 >= self.options.limits.max_nodes;
         self.stack.push(Frame {
-            input: (self.level() == AuditLevel::Full && !full)
-                .then(|| input.capture(&self.options.limits))
-                .flatten(),
+            input: match self.level() == AuditLevel::Full && !full {
+                true => input.capture_in(&self.options.limits, &mut self.room),
+                false => None,
+            },
             operands: None,
             short_circuited: false,
             branch: None,
@@ -318,18 +343,6 @@ impl Tracer for AuditCollector {
             return;
         }
         let limits = self.options.limits;
-        let (kind, value, error) = match outcome {
-            Outcome::Value(v) => {
-                let kind = match v.as_bool() {
-                    Some(true) => OutcomeKind::True,
-                    Some(false) => OutcomeKind::False,
-                    None if v.is_undefined() => OutcomeKind::Undefined,
-                    None => OutcomeKind::Value,
-                };
-                (kind, Some(v), None)
-            }
-            Outcome::Error(e) => (OutcomeKind::Error, None, Some(e.into())),
-        };
         let is_root = self.stack.is_empty();
         let record = match self.level() {
             AuditLevel::Off => false,
@@ -338,7 +351,7 @@ impl Tracer for AuditCollector {
                 is_root
                     || frame.decision
                     || matches!(
-                        kind,
+                        outcome_kind(&outcome),
                         OutcomeKind::True | OutcomeKind::False | OutcomeKind::Error
                     )
                     || !frame.filters.is_empty()
@@ -356,12 +369,8 @@ impl Tracer for AuditCollector {
             self.truncated = true;
         }
         if record && !dropped {
-            // The value is captured once the node is known to be recorded: a recursion that
-            // builds a string grew quadratic under audit, each node it left reading the
-            // string's first characters for nothing (0.39 #19).
-            let output = value.and_then(|v| v.capture(&limits));
             let below = frame.below;
-            let recorded = self.record(node, frame, kind, output, error);
+            let recorded = self.record(node, frame, outcome);
             self.node_count += 1;
             match self.stack.last_mut() {
                 Some(parent) => {
@@ -395,11 +404,12 @@ impl Tracer for AuditCollector {
     fn operands(&mut self, _node: &Node, lhs: ValueRef<'_>, rhs: ValueRef<'_>) {
         // Captured for a node that can be recorded alone: those of a comparison in a predicate
         // at `DECISIONS`, or past the tree's room, were captured to be dropped (0.40 #30).
-        let limits = self.options.limits;
-        if let Some(top) = self.top()
-            && top.capture
-        {
-            top.operands = Some([lhs.capture(&limits), rhs.capture(&limits)]);
+        if self.top().is_some_and(|top| top.capture) {
+            let limits = &self.options.limits;
+            let operands = [lhs, rhs].map(|value| value.capture_in(limits, &mut self.room));
+            if let Some(top) = self.top() {
+                top.operands = Some(operands);
+            }
         }
     }
 
@@ -416,8 +426,10 @@ impl Tracer for AuditCollector {
     }
 
     fn bind(&mut self, _node: &Node, name: &str, _value: ValueRef<'_>) {
-        if let Some(top) = self.top() {
-            top.binding = Some(format!("${name}"));
+        if self.overflow == 0
+            && let Some(top) = self.stack.last_mut()
+        {
+            top.binding = Some(self.room.owned(format!("${name}")));
         }
     }
 
@@ -426,22 +438,19 @@ impl Tracer for AuditCollector {
         if !self.counts_filters() {
             return;
         }
-        let source = self
-            .source
-            .at(predicate.span, self.options.limits.max_source);
-        let annotation = predicate_annotation(predicate);
-        let label = annotation.and_then(|a| a.label.clone());
-        let check_id = annotation.and_then(|a| a.id.clone());
         // The filter of a node that has no frame goes to the last frame, as the filter of a
         // node not recorded goes to its parent.
         if let Some(top) = self.stack.last_mut()
             && !top.filters.iter().any(|f| f.node == predicate.id)
         {
+            let annotation = predicate_annotation(predicate);
+            let label = annotation.and_then(|a| a.label.as_deref());
+            let check_id = annotation.and_then(|a| a.id.as_deref());
             top.filters.push(FilterAudit {
                 node: predicate.id,
-                source,
-                label,
-                check_id,
+                source: (self.source).at(predicate.span, self.options.limits.max_source),
+                label: label.map(|label| self.room.text(label)),
+                check_id: check_id.map(|id| self.room.text(id)),
                 tested: 0,
                 passed: 0,
                 rejected: Vec::new(),
@@ -450,10 +459,12 @@ impl Tracer for AuditCollector {
     }
 
     fn filter_item(&mut self, predicate: &Node, _index: usize, item: ValueRef<'_>, passed: bool) {
-        if self.filter_depth == 0 || !self.counts_filters() {
+        // A filter tests an undefined value, which filters to nothing, but it is no item: of a
+        // field that is not there, `0 of 1 items passed` read as one that failed (0.41 #18).
+        if self.filter_depth == 0 || !self.counts_filters() || item.is_undefined() {
             return;
         }
-        let limits = self.options.limits;
+        let limits = &self.options.limits;
         if let Some(top) = self.stack.last_mut()
             && let Some(f) = top.filters.iter_mut().find(|f| f.node == predicate.id)
         {
@@ -461,7 +472,7 @@ impl Tracer for AuditCollector {
             if passed {
                 f.passed += 1;
             } else if f.rejected.len() < limits.max_rejected
-                && let Some(v) = item.capture(&limits)
+                && let Some(v) = item.capture_in(limits, &mut self.room)
             {
                 f.rejected.push(v);
             }

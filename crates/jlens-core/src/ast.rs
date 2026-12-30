@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::annotation::Annotation;
 use crate::error::{Diagnostic, Error, Result, Severity};
+use crate::lexer::Mark;
 use crate::offsets::Offsets;
 use crate::signature::Signature;
 
@@ -108,9 +109,9 @@ pub struct Ast {
     /// The source text.
     #[serde(skip)]
     pub source: String,
-    /// Where the comments are in the source, in order.
+    /// The source's comments, and its literals whose white space is their own, in order.
     #[serde(skip)]
-    pub(crate) comments: Vec<Span>,
+    pub(crate) marks: Vec<Mark>,
 }
 
 impl Ast {

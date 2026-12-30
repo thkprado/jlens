@@ -41,12 +41,9 @@ jlens-core::eval::<Vars as Drop>::drop  As `Vars::get`; the values it holds drop
 jlens-core::value::<Finished as Inspect>::*  Forwards to the value it holds: one level.
 jlens-core::value::<Only as Sources>::*  Forwards to the source it wraps: one level.
 jlens-core::audit::<AuditNode as Drop>::drop  Nodes nest at most `MAX_TREE_DEPTH` (250) levels, which a thread of 1 MiB drops; on a smaller stack, `drop_tree` drops a tree without recursion, as the bindings do. A `Drop` of its own would keep callers from moving a node's fields out.
-jlens-core::audit::<AuditNode as Deserialize>::deserialize  jlens deserializes none: an application reads an audit kept as JSON text, of which `serde_json` reads at most 127 levels.
-json: jlens-core::audit::<AuditHeader as Deserialize>::deserialize  As `AuditNode`'s.
 json: jlens-core::audit::<AuditHeader as Drop>::drop  The result is as deep as the evaluation gave it: `drop_tree` drops it without recursion, as the bindings do, and a `Drop` would keep callers from moving it out.
-json: jlens-core::audit::<AuditNode as Deserialize>::deserialize  As above.
 json: jlens-core::audit::<AuditNode as Drop>::drop  The values it captures nest at most `CaptureLimits::max_depth` levels, 4 by default: `drop_tree` drops deeper ones without recursion.
-json: jlens-core::audit::<FilterAudit as Deserialize>::deserialize  As `AuditNode`'s.
+json: jlens-core::audit::<FilterAudit as Deserialize>::deserialize  jlens reads those of an audit by `audit::stored`, without recursion: this is for an application that reads one alone, from JSON text, of which `serde_json` reads at most 127 levels.
 json: jlens-core::audit::<FilterAudit as Drop>::drop  As `AuditNode`'s.
 json: jlens-core::audit::jsonl::<JsonlTracer as Tracer>::branch  Converts a `Branch`, whose variants hold nothing: a string.
 json: jlens-core::debug::<TokenInfo as *>  A token's value is a literal: a string, a number or a name.

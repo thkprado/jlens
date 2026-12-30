@@ -77,13 +77,14 @@ export async function check(): Promise<void> {
   const r3: string | undefined = expr.evaluateJson('{"items": []}');
   const audit: AuditResult = expr.evaluateWithAudit({}, null, {
     level: "full",
-    limits: { maxNodes: 100 },
+    limits: { maxNodes: 100, maxCaptured: 1 << 20 },
   });
   const text: string = audit.explanationText;
   const failed = audit.explanation.lines.filter((l) => l.passed === false).map((l) => l.text);
   const root = audit.audit.root;
   const start: number | undefined = root?.span.start;
   const filterId: string | undefined = root?.filters?.[0]?.checkId;
+  const missing: boolean = root?.undefinedOperands?.[0] ?? false;
   const doc = Document.fromJson("{}");
   const cut = Document.fromJson('{"a": 1}', expr.reads().input);
   cut.free();
@@ -189,7 +190,7 @@ export async function check(): Promise<void> {
   console.log(resultTypes, cause, result.sequence, check, none);
   const help = plain.signatureHelp("$sum(", 5)?.activeParam;
   const catalog: FunctionInfo[] = functions();
-  console.log(v, source, r1, r2, r3, r4, r5, contents, r6, r7, withFunctions, every, fields, text, failed, start, filterId, type, ast.id, d, kinds, value, request, literal, conditions, several, listed, domain, hover, help, catalog);
+  console.log(v, source, r1, r2, r3, r4, r5, contents, r6, r7, withFunctions, every, fields, text, failed, start, filterId, missing, type, ast.id, d, kinds, value, request, literal, conditions, several, listed, domain, hover, help, catalog);
 }
 
 // The global set by jlens.global.js: the module's exports, with `init` for its default export.

@@ -1276,7 +1276,7 @@ proptest! {
             let bindings = bindings();
             let input = input();
             let plain = expr.evaluate_with(Some(&input), &bindings, &options);
-            let (audited, _) = expr.evaluate_audited(
+            let (audited, tree) = expr.evaluate_audited(
                 Some(&input),
                 &bindings,
                 &options,
@@ -1288,6 +1288,12 @@ proptest! {
             if !timed_out(&plain) && !timed_out(&audited) {
                 prop_assert_eq!(format!("{plain:?}"), format!("{audited:?}"));
             }
+            // Read back from its JSON, an audit is what it was (0.41 #18).
+            let text = serde_json::to_string(&tree).unwrap();
+            let read = jlens_core::audit::AuditTree::from_json(&text).unwrap();
+            prop_assert_eq!(serde_json::to_string(&read).unwrap(), text);
+            let shown = |tree| jlens_core::audit::explain(tree).to_string();
+            prop_assert_eq!(shown(&read), shown(&tree));
         }
     }
 
@@ -4450,6 +4456,98 @@ fn deep_audit_trees_clone_on_a_small_stack() {
     let shared = tree.clone();
     on_small_stacks(move || jlens_core::audit::drop_tree((*shared).clone()));
     jlens_core::audit::drop_tree(std::sync::Arc::into_inner(tree).unwrap());
+}
+
+/// An audit whose tree and values are as deep as they nest is read back from its JSON on a small
+/// stack, and so is refused one that is no audit where it is deep (0.41 #18).
+#[test]
+fn deep_audits_are_read_back_on_a_small_stack() {
+    use jlens_core::audit::{AuditLevel, AuditTree, CaptureLimits, MAX_TREE_DEPTH, drop_tree};
+    let options = AuditOptions {
+        level: AuditLevel::Full,
+        limits: CaptureLimits {
+            max_depth: 1_000,
+            max_captured: 1 << 20,
+            ..CaptureLimits::default()
+        },
+    };
+    let mut texts = Vec::new();
+    for object in [false, true] {
+        let source = "($f := function($n) { $n ? $f($n - 1) + 1 : $count($$[$ = 0]) }; $f(200))";
+        let input = serde_json::Value::Array(vec![nested(989, object)]);
+        let expr = Expression::compile(source).unwrap();
+        let (result, tree) =
+            expr.evaluate_audited(Some(&input), &Bindings::new(), &Options::new(), &options);
+        assert_eq!(result.unwrap(), Some(json!(200)));
+        assert!(tree.truncated);
+        texts.push(serde_json::to_string(&tree).unwrap());
+        drop_tree(tree);
+        jlens_core::drop_json(input);
+    }
+    // One that holds the sample of its last node's filter is as deep as an audit is.
+    let node = |inside: &str| {
+        format!(
+            r#"{{"node":1,"kind":"block","span":{{"start":0,"end":1}},"source":"","outcome":"value"{inside}}}"#
+        )
+    };
+    let header = r#""header":{"engine":"","expressionHash":"","inputHash":"","timestamp":"","durationMs":0.0,"steps":0,"level":"full""#;
+    let value = format!("{}1{}", "[".repeat(1_000), "]".repeat(1_000));
+    let filter = format!(
+        r#","filters":[{{"node":1,"source":"","tested":1,"passed":0,"rejected":[{value}]}}]"#
+    );
+    let deepest = |levels: usize| {
+        let around = node(r#","children":["#);
+        let around = around.trim_end_matches('}');
+        let tree = format!(
+            "{}{}{}",
+            around.repeat(levels),
+            node(&filter),
+            "]}".repeat(levels)
+        );
+        format!(r#"{{{header},"result":{value}}},"root":{tree},"nodeCount":1,"truncated":true}}"#)
+    };
+    texts.push(deepest(MAX_TREE_DEPTH - 1));
+    // Refused: a level more, a value a level deeper, and what is deep in the place of each field.
+    let mut refused = vec![deepest(MAX_TREE_DEPTH), deepest(100_000)];
+    let deep = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+    for levels in [1_100, 100_000] {
+        let deep = deep(levels);
+        let member = |name: &str| format!(r#","{name}":{deep}"#);
+        for name in [
+            "op",
+            "operands",
+            "undefinedOperands",
+            "filters",
+            "children",
+            "error",
+        ] {
+            let (header, root) = (format!("{header}}}"), node(&member(name)));
+            refused.push(format!(
+                r#"{{{header},"root":{root},"nodeCount":1,"truncated":true}}"#
+            ));
+        }
+        refused.push(format!(
+            r#"{{{header}{}}},"nodeCount":1,"truncated":true}}"#,
+            member("error")
+        ));
+        refused.push(format!(
+            r#"{{{header}}},"root":{deep},"nodeCount":1,"truncated":true}}"#
+        ));
+        refused.push(format!(
+            r#"{{{header}}},"nodeCount":{deep},"truncated":true}}"#
+        ));
+        refused.push(deep);
+    }
+    on_small_stacks(move || {
+        for text in &texts {
+            let read = AuditTree::from_json(text).unwrap();
+            assert_eq!(&serde_json::to_string(&read).unwrap(), text);
+            drop_tree(read);
+        }
+        for text in &refused {
+            assert!(AuditTree::from_json(text).is_err(), "{:.300}", text);
+        }
+    });
 }
 
 /// An array of a hundred items whose level fails to read.

@@ -670,6 +670,7 @@ pub fn audit_options(
             "max_rejected" => &mut limits.max_rejected,
             "max_nodes" => &mut limits.max_nodes,
             "max_source" => &mut limits.max_source,
+            "max_captured" => &mut limits.max_captured,
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "unknown capture limit '{name}'"

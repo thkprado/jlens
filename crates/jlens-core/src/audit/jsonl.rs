@@ -4,6 +4,7 @@ use std::io::Write;
 
 use serde_json::{Value as JsonValue, json};
 
+use super::deep::undefined_operands;
 use super::{Branch, CaptureLimits, EvalInfo, Outcome, Tracer, ValueRef};
 use crate::ast::Node;
 
@@ -11,7 +12,10 @@ use crate::ast::Node;
 ///
 /// Each line has an `event` field (`begin`, `enter`, `exit`, `operands`, `shortCircuit`,
 /// `branch`, `bind`, `filter`, `end`) and the node id and span where relevant. Values are
-/// captured within [`CaptureLimits`]. Write errors stop the log; check [`JsonlTracer::error`].
+/// captured within [`CaptureLimits`], each by itself: the log keeps none. One that is undefined is
+/// written `null`, with `undefined` beside it, or `undefinedOperands`, as in an
+/// [`AuditNode`](super::AuditNode)'s JSON. Write errors stop the log; check
+/// [`JsonlTracer::error`].
 pub struct JsonlTracer<W: Write> {
     out: W,
     limits: CaptureLimits,
@@ -54,13 +58,25 @@ impl<W: Write> JsonlTracer<W> {
 }
 
 fn outcome_json(outcome: Outcome<'_>, limits: &CaptureLimits) -> JsonValue {
+    let mut out = json!({});
+    match outcome {
+        Outcome::Value(v) => set_value(&mut out, v, limits),
+        Outcome::Error(e) => {
+            out["error"] = json!({"code": e.code(), "message": e.message()});
+        }
+    }
+    out
+}
+
+/// Writes a value in the field `value` of `out`: `null` when it is undefined, as the field
+/// `undefined` then tells (0.41 #18).
+fn set_value(out: &mut JsonValue, value: ValueRef<'_>, limits: &CaptureLimits) {
     // The value is moved into the object: `json!` would copy it by serializing it, a recursion
     // as deep as `max_depth` lets the value be (0.40 #57).
-    let (kind, given) = match outcome {
-        Outcome::Value(v) => ("value", v.capture(limits).unwrap_or_default()),
-        Outcome::Error(e) => ("error", json!({"code": e.code(), "message": e.message()})),
-    };
-    [(kind.to_owned(), given)].into_iter().collect()
+    out["value"] = value.capture(limits).into();
+    if value.is_undefined() {
+        out["undefined"] = true.into();
+    }
 }
 
 impl<W: Write> Tracer for JsonlTracer<W> {
@@ -84,8 +100,13 @@ impl<W: Write> Tracer for JsonlTracer<W> {
     fn operands(&mut self, node: &Node, lhs: ValueRef<'_>, rhs: ValueRef<'_>) {
         let mut line = Self::node(node);
         line["event"] = "operands".into();
-        line["lhs"] = lhs.capture(&self.limits).into();
-        line["rhs"] = rhs.capture(&self.limits).into();
+        let [lhs, rhs] = [lhs, rhs].map(|value| value.capture(&self.limits));
+        let undefined = undefined_operands([lhs.as_ref(), rhs.as_ref()]);
+        line["lhs"] = lhs.into();
+        line["rhs"] = rhs.into();
+        if let Some(undefined) = undefined {
+            line["undefinedOperands"] = json!(undefined);
+        }
         self.write(line);
     }
 
@@ -106,15 +127,18 @@ impl<W: Write> Tracer for JsonlTracer<W> {
         let mut line = Self::node(node);
         line["event"] = "bind".into();
         line["name"] = name.into();
-        line["value"] = value.capture(&self.limits).into();
+        set_value(&mut line, value, &self.limits);
         self.write(line);
     }
 
-    fn filter_item(&mut self, predicate: &Node, index: usize, _item: ValueRef<'_>, passed: bool) {
+    fn filter_item(&mut self, predicate: &Node, index: usize, item: ValueRef<'_>, passed: bool) {
         let mut line = Self::node(predicate);
         line["event"] = "filter".into();
         line["index"] = index.into();
         line["passed"] = passed.into();
+        if item.is_undefined() {
+            line["undefined"] = true.into();
+        }
         self.write(line);
     }
 

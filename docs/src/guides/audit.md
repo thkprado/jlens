@@ -69,6 +69,20 @@ let json = serde_json::to_string(&audit)?;    // the full tree, e.g. to store wi
 `evaluate_audited` returns the audit even when the evaluation fails. The error is in
 `audit.header.error`, and on the node that raised it.
 
+### An audit kept as JSON
+
+An application that keeps the audit beside the decision reads it back later, and `explain` gives of
+it the explanation that it gave then:
+
+```rust
+{{#include ../../../crates/jlens-core/tests/guide.rs:stored_audit}}
+```
+
+It reads what `serde_json::to_string`, `jlens eval --audit json` and the packages write, in this version
+or in an earlier one. `serde_json::from_str` stops at 127 levels, and each level of the tree is two of its
+JSON: 64 conditions joined by `and` pass them. The spans are those that were written: the Python package
+counts code points in them, and the WebAssembly and Java packages UTF-16 units.
+
 ## What is recorded
 
 The audit tree mirrors the evaluation, not the syntax: a node evaluated three times (once per
@@ -76,14 +90,15 @@ item, or once per function call) appears three times. Each `AuditNode` has these
 
 | Field | Meaning |
 |---|---|
-| `node`, `kind`, `op`, `span`, `source` | The syntax-tree node, its type, its operator or function, its location and text: the text at its span without comments, its white space collapsed, shortened to `max_source` characters (an ellipsis marks the cut) |
+| `node`, `kind`, `op`, `span`, `source` | The syntax-tree node, its type, its operator or function, its location and text: the text at its span without comments, the white space between its words collapsed, shortened to `max_source` characters (an ellipsis marks the cut). A string, a quoted name and a regular expression keep their white space, a string's line breaks and tabs written as escapes (`\n`, `\t`) |
 | `label`, `message`, `checkId` | From the node's annotation |
 | `output`, `outcome` | The value produced, and whether it was `true`, `false`, another value, `undefined`, or an `error` |
-| `operands` | For comparisons: the two values compared |
+| `operands` | For comparisons: the two values compared. In JSON, one that was undefined is `null`, as one that was `null` is |
+| `undefinedOperands` | In JSON, where one of the operands is `null`: which of the two were undefined, such as `[true, false]`. An audit written before 0.41 does not say it, and its `null` operands are read as undefined |
 | `shortCircuited` | For `and`/`or`: the right side was not evaluated |
 | `branch` | For conditionals: `then`, `else` or `none` |
 | `binding` | For `$x := …`: the variable bound |
-| `filters` | Predicate filters applied: the predicate's node, `source`, and `label` and `checkId` from its annotation; items tested, items passed, and a sample of rejected items, each the item the predicate tested (in a tuple stream, `items#$i[…]` or `items@$o[…]`, the item, not the tuple that carries its variables) |
+| `filters` | Predicate filters applied: the predicate's node, `source`, and `label` and `checkId` from its annotation; items tested, items passed, and a sample of rejected items, each the item the predicate tested (in a tuple stream, `items#$i[…]` or `items@$o[…]`, the item, not the tuple that carries its variables). A field that is not there has no items to test: 0 of 0 pass |
 | `input` | The context value (level `full` only) |
 | `children` | Recorded evaluations nested inside this one |
 
@@ -95,7 +110,7 @@ The header records:
 - the steps the evaluation took (`steps`), the number to compare with a
   [step limit](crate.md#guardrails);
 - the level it was recorded at (`level`);
-- the result, or the error.
+- the result, or the error, whole.
 
 ### Levels
 
@@ -127,6 +142,13 @@ Audits of large documents stay bounded. `CaptureLimits` sets:
 | `max_rejected` | 5 | Rejected items kept per filter |
 | `max_nodes` | 10,000 | Recorded nodes, the root included; past it, a node is dropped, its recorded descendants and filters going to its parent, and `truncated` is set. A cut tree holds `node_count` nodes, all reached from the root |
 | `max_source` | 200 | Characters of source text kept per node |
+| `max_captured` | 8 MiB | Bytes captured by the whole audit, about those of its JSON: the values of its nodes and filters, and the names, labels, messages and errors beside them. Past it, each keeps what begins in its first 256 bytes, the rest of an array or an object becoming `"… N more"`, and `truncated` is set |
+
+The limits before the last bound each value, and many nodes may capture the same one. `max_captured` is
+taken in the order of the evaluation: what was captured first stays whole, and the values of the outermost
+nodes, which end last, are cut short. With these defaults, the largest audit takes some 170 MB of memory, and
+20 MB of JSON, or more where its texts are full of quotes and line breaks, which JSON escapes. The header has
+the result whole, which is not counted, and an explanation shows its first 8 MiB.
 
 Whatever the limits, a tree nests at most `MAX_TREE_DEPTH` (250) levels, the root included, so
 that code walking it by recursion, its serialization and the packages' conversions among it,
@@ -154,7 +176,7 @@ You can implement your own tracer, for example to collect metrics, and pass it t
 | Tracer | Output |
 |---|---|
 | `AuditCollector` | The `AuditTree` described above |
-| `JsonlTracer` | One JSON object per event (`jlens eval --trace-log events.jsonl`) |
+| `JsonlTracer` | One JSON object per event (`jlens eval --trace-log events.jsonl`). Each value is bounded by itself, as the log keeps none, whatever `max_captured` is. An undefined one is `null`, with `"undefined": true` beside it, or `undefinedOperands` as in the tree |
 | `TracingTracer` (feature `tracing`) | Events on the `tracing` target `jlens::eval`: entries and exits at `TRACE`, decisions at `DEBUG` |
 
 ## Performance
@@ -174,4 +196,4 @@ measures.
   `$eval` call is recorded with its value, and the expression's own functions they call are
   recorded where they run.
 - The audit captures values as JSON. Functions appear as `"<function>"`, and undefined values
-  are omitted.
+  are omitted, but for an operand, which `undefinedOperands` tells from one that is `null`.

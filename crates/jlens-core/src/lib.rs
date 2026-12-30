@@ -94,7 +94,7 @@ pub fn parse(source: &str) -> Result<Ast> {
         slots: processor.slots,
         diagnostics: parsed.warnings,
         source: source.to_owned(),
-        comments: parsed.comments,
+        marks: parsed.marks,
     })
 }
 
@@ -158,7 +158,7 @@ pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
         slots: processor.slots,
         diagnostics: sorted(diagnostics, |d| (d.span.start as u64, 0)),
         source: source.to_owned(),
-        comments: parsed.comments,
+        marks: parsed.marks,
     }
 }
 

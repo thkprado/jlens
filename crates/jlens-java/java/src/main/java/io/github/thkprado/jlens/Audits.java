@@ -117,7 +117,13 @@ final class Audits {
     private static AuditNode.Decision decision(Map<String, Object> fields) {
         if (fields.containsKey("operands")) {
             List<Object> operands = list(fields.get("operands"));
-            return new AuditNode.Comparison(operands.get(0), operands.get(1));
+            // Given where an operand is null alone, which says whether it was undefined.
+            List<Object> undefined = list(fields.get("undefinedOperands"));
+            if (undefined.isEmpty()) {
+                return new AuditNode.Comparison(operands.get(0), operands.get(1), false, false);
+            }
+            return new AuditNode.Comparison(operands.get(0), operands.get(1),
+                    (Boolean) undefined.get(0), (Boolean) undefined.get(1));
         }
         if (Boolean.TRUE.equals(fields.get("shortCircuited"))) return new AuditNode.ShortCircuit();
         if (fields.get("branch") instanceof String branch) {

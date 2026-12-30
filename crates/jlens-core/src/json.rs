@@ -49,7 +49,7 @@ pub fn parse_json_within(text: &str, levels: usize) -> Result<JsonValue, serde_j
     let mut deserializer = serde_json::Deserializer::from_str(text);
     // The seed counts the levels.
     deserializer.disable_recursion_limit();
-    let value = Nested { depth: 0, levels }.deserialize(&mut deserializer)?;
+    let value = read_within(&mut deserializer, levels)?;
     match deserializer.end() {
         Ok(()) => Ok(value),
         Err(e) => {
@@ -57,6 +57,14 @@ pub fn parse_json_within(text: &str, levels: usize) -> Result<JsonValue, serde_j
             Err(e)
         }
     }
+}
+
+/// Reads a value nested up to `levels` levels, on a stack of any size.
+pub(crate) fn read_within<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    levels: usize,
+) -> Result<JsonValue, D::Error> {
+    Nested { depth: 0, levels }.deserialize(deserializer)
 }
 
 /// Deserializes a value nested in `depth` arrays and objects, of the `levels` it may nest.

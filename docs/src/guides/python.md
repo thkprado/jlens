@@ -414,7 +414,7 @@ the string's does. Leave `$clone` alone, as every transform copies with it. The
 The options are those of `evaluate`, plus two more:
 - `level` is `"off"`, `"decisions"` (the default) or `"full"`.
 - `limits` sets the capture limits: `max_items`, `max_string`, `max_depth`, `max_rejected`,
-  `max_nodes` and `max_source`.
+  `max_nodes`, `max_source` and `max_captured`.
 
 The result is a `dict` (typed as `jlens.AuditResult`) with `result`, `error`, `audit`,
 `explanation` and `explanation_text`. `audit` is the audit tree in the JSON format of

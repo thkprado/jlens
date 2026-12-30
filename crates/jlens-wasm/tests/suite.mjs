@@ -2080,6 +2080,42 @@ export const cases = [
     equal(failing.result, undefined, "no result");
   }],
 
+  ["an audit tells null from undefined, and is bounded as a whole (0.41 #18)", (j) => {
+    const audited = (source, input, options) => new j.Expression(source).evaluateWithAudit(input, null, options);
+    for (const [source, undefinedOperands, shown] of [
+      ["a = null", [false, false], "null = null"],
+      ["b = null", [true, false], "undefined = null"],
+      ["b = c", [true, true], "undefined = undefined"],
+      ["1 = 2", undefined, "1 = 2"],
+    ]) {
+      const { audit, explanationText } = audited(source, { a: null });
+      equal(audit.root.undefinedOperands, undefinedOperands, source);
+      if (undefinedOperands) equal(audit.root.operands, [null, null], source);
+      ok(explanationText.includes(`(${shown})`), explanationText);
+    }
+    const parts = ["audit", "explanationText", "explanation"];
+    equal(Object.keys(audited("a", { a: null })), ["result", ...parts], "a result of null");
+    equal(Object.keys(audited("b", { a: null })), parts, "an undefined result");
+    equal(Object.keys(audited("a + 1", { a: "x" })), ["error", ...parts], "an error");
+    // A filter of a field that is not there tests nothing: it told of one item, rejected.
+    equal(audited("b[c > 1]", {}).audit.root.filters.map((f) => [f.tested, f.passed, f.rejected]), [[0, 0, undefined]], "a filter");
+
+    // 20 KB compared 1,000 times are 20 MB of the tree's values, of which it keeps 8 MiB.
+    const rows = Array.from({ length: 10 }, (_, id) => ({ id, texts: Array(10).fill("x".repeat(200)) }));
+    const compared = "$count($map([1..1000], function($i) { $$.rows = $i }))";
+    for (const [limits, most] of [[undefined, 9e6], [{ maxCaptured: 1e5 }, 2e6]]) {
+      const { result, audit } = audited(compared, { rows }, { limits });
+      const written = JSON.stringify(audit).length;
+      equal([result, audit.truncated], [1000, true], "bounded");
+      ok(written < most, `${written} characters under ${JSON.stringify(limits)}`);
+    }
+    // The header has a long result whole, and the explanation its first 8 MiB.
+    const long = audited("$pad('', 5000000, 'é')");
+    equal([long.result.length, long.audit.header.result === long.result], [5e6, true], "the result");
+    equal([long.explanation.result.length, long.explanation.result.at(-1)], [(8 << 20) / 2 + 1, "…"], "its text");
+    ok(long.explanationText.length < 4.3e6, `${long.explanationText.length} characters`);
+  }],
+
   ["audit spans are UTF-16 offsets", (j) => {
     const audit = new j.Expression("'𝄞' = 'x' or /** @label \"B\" */ $b").evaluateWithAudit(undefined, { b: true });
     const spans = [];

@@ -127,6 +127,34 @@ fn an_audit_has_the_result_the_tree_and_the_explanation() {
     assert_eq!(none["result"], json!(false));
 }
 
+/// The operands that are undefined are told from those that are `null`, and `maxCaptured` bounds
+/// the values of the tree together (0.41 #18).
+#[test]
+fn an_audit_tells_undefined_from_null_and_is_bounded_as_a_whole() {
+    let input = json!({"a": null});
+    for (source, undefined) in [
+        ("a = null", json!([false, false])),
+        ("b = null", json!([true, false])),
+        ("1 = 2", Value::Null),
+    ] {
+        let reply = audited(source, Some(&input), None, None).unwrap();
+        assert_eq!(
+            reply["audit"]["root"]["undefinedOperands"], undefined,
+            "{source}"
+        );
+    }
+    let rows = json!({"rows": vec![vec!["x".repeat(200); 10]; 10]});
+    let source = "$count($map([1..1000], function($i) { $$.rows = $i }))";
+    let limited = r#"{"limits": {"maxCaptured": 100000}}"#;
+    for (audit, most) in [(None, 9_000_000), (Some(limited), 2_000_000)] {
+        let reply = audited(source, Some(&rows), None, audit).unwrap();
+        assert_eq!(reply["result"], 1000);
+        assert_eq!(reply["audit"]["truncated"], true);
+        let written = reply["audit"].to_string().len();
+        assert!(written < most, "{written} bytes");
+    }
+}
+
 /// 0.40 #24: a filter's statistics carry its predicate's `@id`, its `source` no comments.
 #[test]
 fn a_filter_carries_its_annotation_id() {

@@ -8,7 +8,8 @@ import java.util.Objects;
  * One evaluation of one node of the expression, in an {@link AuditTree}. Captured values ({@link
  * #input()}, {@link #output()}, the operands of a comparison) are Java objects, as {@link
  * Expression#evaluate(Object)} returns results, cut to the {@link CaptureLimits}; {@code null}
- * stands for both {@code null} and undefined.
+ * stands for both {@code null} and undefined, which {@link #outcome()} tells apart for the
+ * output and a {@link Comparison} for its operands.
  *
  * <p>What the node decided, when it decided something, is a {@link Decision}:
  *
@@ -27,8 +28,9 @@ import java.util.Objects;
  *     condition}...
  * @param op the operator, function or variable name, {@code null} when there is none
  * @param span where the node is in the expression's source, in UTF-16 code units
- * @param source the node's source text without its comments, its white space collapsed and
- *     shortened to {@link CaptureLimits#maxSource()} characters (an ellipsis marks the cut)
+ * @param source the node's source text without its comments, the white space between its words
+ *     collapsed and its line breaks written as escapes, shortened to {@link
+ *     CaptureLimits#maxSource()} characters (an ellipsis marks the cut)
  * @param label the {@code @label} of the node's annotation, or {@code null}
  * @param message the {@code @message} of the node's annotation, or {@code null}
  * @param checkId the {@code @id} of the node's annotation, or {@code null}
@@ -171,12 +173,27 @@ public record AuditNode(
 
     /**
      * A comparison ({@code =}, {@code !=}, {@code <}, {@code <=}, {@code >}, {@code >=}, {@code
-     * in}) and the values it compared, {@code null} standing for undefined too.
+     * in}) and the values it compared. An operand that is {@code null} was {@code null} or
+     * undefined, as a field that is not there is: {@code leftUndefined} and {@code
+     * rightUndefined} tell which.
      *
      * @param left the left operand
      * @param right the right operand
+     * @param leftUndefined whether the left operand was undefined
+     * @param rightUndefined whether the right operand was undefined
      */
-    public record Comparison(Object left, Object right) implements Decision {}
+    public record Comparison(Object left, Object right, boolean leftUndefined, boolean rightUndefined)
+            implements Decision {
+        /**
+         * A comparison whose operands that are {@code null} were undefined.
+         *
+         * @param left the left operand, {@code null} for undefined
+         * @param right the right operand, {@code null} for undefined
+         */
+        public Comparison(Object left, Object right) {
+            this(left, right, left == null, right == null);
+        }
+    }
 
     /** An {@code and} or {@code or} whose right side was not evaluated. */
     public record ShortCircuit() implements Decision {}

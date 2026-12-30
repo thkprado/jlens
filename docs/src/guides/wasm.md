@@ -509,7 +509,10 @@ audit.root;       // { kind: "binary", op: ">", label: "Big order", operands: [1
 The options are those of `evaluate`, plus two more:
 - `level` is `"off"`, `"decisions"` (the default) or `"full"`.
 - `limits` sets the capture limits: `maxItems`, `maxString`, `maxDepth`, `maxRejected`,
-  `maxNodes` and `maxSource`.
+  `maxNodes`, `maxSource` and `maxCaptured`.
+
+An audit is given whole: where its JSON text would take more than 512 MiB, the longest string of V8, it
+throws a `JlensError` with `U1001`. That takes a `maxResultSize` larger than the default.
 
 `explanation.lines` holds structured lines (`depth`, `passed`, `text`, `message`, `node`) for
 rendering in a user interface. Audit node spans are UTF-16 offsets, so a viewer can highlight

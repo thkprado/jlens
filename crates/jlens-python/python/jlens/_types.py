@@ -39,6 +39,10 @@ class CaptureLimits(TypedDict, total=False):
     parent adopting its recorded descendants and filters. Default 10000."""
     max_source: int
     """Characters of source text kept per node. Default 200."""
+    max_captured: int
+    """Bytes captured in all, about those of the audit's JSON text: the values, and the names,
+    labels, messages and errors of its nodes. Past them each keeps what begins in its first 256
+    bytes, and `truncated` is set. Default 8388608, 8 MiB."""
 
 
 class ErrorInfo(TypedDict):

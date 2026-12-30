@@ -57,6 +57,25 @@ pub(crate) struct Token {
     pub docs: Vec<DocComment>,
 }
 
+/// A stretch of the source that an audit does not show as it shows the rest, whose white space it
+/// collapses (`audit::source`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Mark {
+    pub span: Span,
+    pub kind: MarkKind,
+}
+
+/// What a [`Mark`] is on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MarkKind {
+    /// A comment.
+    Comment,
+    /// A string, or a piece of a template's literal text, whose white space is its own.
+    Text,
+    /// A backquoted name or a regular expression, whose white space is its own.
+    Verbatim,
+}
+
 /// Operators known to the tokenizer. `!` and `~` are not operators on their own, but they
 /// terminate names (the parser reports them as unknown operators).
 const SINGLE_CHAR_OPS: &[&str] = &[
@@ -77,7 +96,7 @@ struct OpenTemplate {
     depth: usize,
 }
 
-fn is_whitespace(b: u8) -> bool {
+pub(crate) fn is_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b)
 }
 
@@ -85,17 +104,42 @@ fn is_operator_char(b: u8) -> bool {
     SINGLE_CHAR_OPS.iter().any(|op| op.as_bytes()[0] == b)
 }
 
+/// Whether the text of a literal has white space that would not be the same collapsed: anything but
+/// single spaces.
+fn has_own_space(text: &[u8]) -> bool {
+    let mut last = false;
+    text.iter().any(|&b| {
+        let space = is_whitespace(b);
+        let own = space && (last || b != b' ');
+        last = space;
+        own
+    })
+}
+
+/// Whether two characters that a comment alone separates would read as something else without it:
+/// as one word, as the flags of a regular expression, as an operator, or as the start of a comment
+/// or of a template.
+pub(crate) fn join(last: u8, first: u8) -> bool {
+    let word = |b| !is_whitespace(b) && !is_operator_char(b);
+    let pair = [last, first];
+    (word(last) || last == b'/') && word(first)
+        || pair == *b"/*"
+        || pair == *b"<<"
+        || DOUBLE_CHAR_OPS.iter().any(|op| op.as_bytes() == pair)
+}
+
 pub(crate) struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     /// Where the bytes counted so far end ([`Lexer::count`]).
     counted: usize,
-    /// Whether the comments are kept, in `docs` and `comments`.
+    /// Whether the comments are kept, in `docs` and `marks`.
     keep_comments: bool,
     docs: Vec<DocComment>,
-    /// Where the comments read so far are, in order: only the lexer, told by the parser where a
-    /// `/` starts a regular expression, knows a comment from a `/*` in a string or a pattern.
-    pub comments: Vec<Span>,
+    /// The comments read so far, and the literals whose white space is their own, in order: only
+    /// the lexer, told by the parser where a `/` starts a regular expression, knows a comment from
+    /// a `/*` in a string or a pattern.
+    pub marks: Vec<Mark>,
     /// The template strings open at this point, innermost last.
     templates: Vec<OpenTemplate>,
 }
@@ -111,7 +155,7 @@ impl<'a> Lexer<'a> {
             counted: 0,
             keep_comments,
             docs: Vec::new(),
-            comments: Vec::new(),
+            marks: Vec::new(),
             templates: Vec::new(),
         }
     }
@@ -142,6 +186,19 @@ impl<'a> Lexer<'a> {
             span: Span::new(start, self.pos),
             docs: std::mem::take(&mut self.docs),
         })
+    }
+
+    /// The [`token`](Lexer::token) of a literal, noted in `marks` when its white space is its own.
+    fn literal(&mut self, kind: TokKind, start: usize) -> Option<Token> {
+        if self.keep_comments && has_own_space(&self.src.as_bytes()[start..self.pos]) {
+            let span = Span::new(start, self.pos);
+            let kind = match kind {
+                TokKind::Str(_) | TokKind::TemplateText(_) => MarkKind::Text,
+                _ => MarkKind::Verbatim,
+            };
+            self.marks.push(Mark { span, kind });
+        }
+        self.token(kind, start)
     }
 
     /// Counts the bytes read since the last count, a visit each.
@@ -194,7 +251,10 @@ impl<'a> Lexer<'a> {
                 };
                 let end = start + 2 + close + 2;
                 if self.keep_comments {
-                    self.comments.push(Span::new(start, end));
+                    self.marks.push(Mark {
+                        span: Span::new(start, end),
+                        kind: MarkKind::Comment,
+                    });
                     let text = &self.src[start..end];
                     if text.starts_with("/**") && text != "/**/" {
                         self.docs.push(DocComment {
@@ -219,7 +279,7 @@ impl<'a> Lexer<'a> {
         if !infix && c == b'/' {
             self.pos += 1;
             let (pattern, flags) = self.scan_regex(start, visits)?;
-            return Ok(self.token(TokKind::Regex { pattern, flags }, start));
+            return Ok(self.literal(TokKind::Regex { pattern, flags }, start));
         }
 
         let rest = &self.src[start..];
@@ -256,7 +316,7 @@ impl<'a> Lexer<'a> {
 
         if c == b'"' || c == b'\'' {
             let value = self.scan_string(c, visits)?;
-            return Ok(self.token(TokKind::Str(value), start));
+            return Ok(self.literal(TokKind::Str(value), start));
         }
 
         if c.is_ascii_digit() {
@@ -276,7 +336,7 @@ impl<'a> Lexer<'a> {
                 Some(close) => {
                     let name = self.src[start + 1..start + 1 + close].to_owned();
                     self.pos = start + 1 + close + 1;
-                    Ok(self.token(TokKind::Name(name), start))
+                    Ok(self.literal(TokKind::Name(name), start))
                 }
                 None => {
                     self.pos = len;
@@ -470,7 +530,7 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        Ok(self.token(TokKind::TemplateText(text), start))
+        Ok(self.literal(TokKind::TemplateText(text), start))
     }
 }
 
@@ -633,12 +693,12 @@ mod tests {
         assert_eq!(a.docs[0].body, " @label \"x\" ");
         let b = lexer.next(true, visits).unwrap().unwrap();
         assert!(b.docs.is_empty());
-        assert_eq!(lexer.comments.len(), 3);
+        assert_eq!(lexer.marks.len(), 3);
         // The text of `$eval` keeps none.
         let mut lexer = Lexer::new(source, false);
         let alone = lexer.next(false, visits).unwrap().unwrap();
         assert_eq!((alone.kind, alone.span), (a.kind, a.span));
-        assert!(alone.docs.is_empty() && lexer.comments.is_empty());
+        assert!(alone.docs.is_empty() && lexer.marks.is_empty());
     }
 
     #[test]

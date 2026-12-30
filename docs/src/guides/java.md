@@ -792,7 +792,7 @@ the string's does. Leave `$clone` alone, as every transform copies with it. The
 
 It takes Java objects, with `Bindings`, `Options` and `AuditOptions`: a level (`OFF`,
 `DECISIONS`, the default, or `FULL`) and the `CaptureLimits` (`maxItems`, `maxString`,
-`maxDepth`, `maxRejected`, `maxNodes` and `maxSource`). The input is converted whole first, so a
+`maxDepth`, `maxRejected`, `maxNodes`, `maxSource` and `maxCaptured`). The input is converted whole first, so a
 `Document` is refused, and an input nested more than 1,000 levels deep throws a
 `JlensException` with `U1001` before the evaluation, which no audit records. The result is an `AuditResult` record:
 
@@ -801,13 +801,15 @@ It takes Java objects, with `Bindings`, `Options` and `AuditOptions`: a level (`
   long, the steps taken), its `root()` node, `nodeCount()` and `truncated()`. An `AuditNode` is a record: what it
   evaluated (`kind`, `source`, `span` in UTF-16 offsets, `label`), its `input`, `output` and
   `outcome`, the filters it ran, its children, and what it decided as an `AuditNode.Decision`, a
-  sealed interface: a `Comparison` and its operands, a `ShortCircuit`, a `Conditional`'s branch or
+  sealed interface: a `Comparison` and its operands, `null` for one that was undefined too, which
+  `leftUndefined()` and `rightUndefined()` tell; a `ShortCircuit`, a `Conditional`'s branch or
   a `Binding`;
 - `explanation()`, whose `text()` is the text of `jlens eval --explain`, and whose `lines()` are
   structured lines (`depth`, `passed`, `text`, `message`, `node`) for a user interface.
 
 A tree nests at most 250 levels, as in every package: the nodes that would make it deeper are
-dropped, their recorded descendants going to their parent, and `truncated()` is set.
+dropped, their recorded descendants going to their parent, and `truncated()` is set, as it is where
+the audit captured more than `maxCaptured` bytes and cut the values after them short.
 
 ## Limits
 

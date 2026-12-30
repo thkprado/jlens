@@ -1849,6 +1849,27 @@ def test_an_ordered_dict_is_read_in_its_order():
             call(value)
 
 
+def test_an_audit_is_bounded_and_tells_null_from_undefined():
+    # An operand that is undefined was `None`, as one that is null is (0.41 #18).
+    for source, undefined, shown in [
+        ("a = null", [False, False], "null = null"),
+        ("b = null", [True, False], "undefined = null"),
+        ("1 = 2", None, "1 = 2"),
+    ]:
+        audited = Expression(source).evaluate_with_audit({"a": None})
+        root = audited["audit"]["root"]
+        assert root.get("undefinedOperands") == undefined, source
+        assert undefined is None or root["operands"] == [None, None], source
+        assert f"({shown})" in audited["explanation_text"]
+    # Each value was bounded, and not all of them together.
+    rows = [{"id": n, "texts": ["x" * 200] * 10} for n in range(10)]
+    compared = Expression("$count($map([1..1000], function($i) { $$.rows = $i }))")
+    for limits, most in [(None, 9_000_000), ({"max_captured": 100_000}, 2_000_000)]:
+        audited = compared.evaluate_with_audit({"rows": rows}, limits=limits)
+        assert (audited["result"], audited["audit"]["truncated"]) == (1000, True)
+        assert len(json.dumps(audited["audit"], separators=(",", ":"))) < most
+
+
 def test_evaluate_with_audit():
     expr = Expression(RULE)
     audit = expr.evaluate_with_audit(SALES_ORDER, {"minimum": 60000})

@@ -1340,3 +1340,105 @@ A failing case takes minutes to be made smaller, which looks like a hang: `PROPT
 SchemaStore has documents that are valid for its schemas, 2,740 that could be read. In 2,335 the tests' own reading of
 the schema finds nothing that it does not tell of. What a load says holds in all of these but one, which has a field
 that its schema does not list, and all that they have is offered, by the schema and by the same written back.
+
+## #18: audits
+
+"Before" is `a19256be`, the commit under the item's. Both are in one program, on the M1, which asks each in turn; the times
+are the medians of 60 rounds, and the memory is what its allocator gave at the most.
+
+### What an audit takes
+
+| | Memory, before | After | Its JSON, before | After |
+|---|---:|---:|---:|---:|
+| The shipping rule, at `decisions` | 0.1 MB | 0.1 MB | 6.6 KB | 6.6 KB |
+| The same, at `full` | 0.4 MB | 0.4 MB | 52 KB | 52 KB |
+| 40 rules over 100 lines, at `decisions` | 1.7 MB | 1.4 MB | 158 KB | 158 KB |
+| 4 rules over 100 lines, at `full` | 14.2 MB | 11.7 MB | 1.55 MB | 1.55 MB |
+| A filter by a function, 480 lines of four fields, at `full` | 118 MB | 68 MB | 6.28 MB | 6.28 MB |
+| The same, lines of ten fields | 113 MB | 80 MB | 9.36 MB | 7.40 MB, cut |
+| 200 comparisons with an input of 290 KB, at `decisions` | 213 MB | 31 MB | 58.5 MB | 8.25 MB, cut |
+| 1,000 of them | 1,062 MB | 34 MB | 292 MB | 8.59 MB, cut |
+| 10,000 nodes over the same input, at `decisions` | over 3 GB | 50 MB | | 11.1 MB, cut |
+| The same, at `full` | over 3 GB | 89 MB | | 12.7 MB, cut |
+
+The program stops at 3 GiB. By the command line, `--explain` of the 1,000 comparisons took 1,829 MB and wrote 292 MB of
+text, and takes 63 MB and writes 8.5. What the limit does not reach takes less memory too, as a list and an object are
+made with room for what they will hold.
+
+The largest audits found, of 10,000 nodes that each capture as much as they may, take 165 MB of memory, over lists of short
+texts, and 20 MB of JSON, over lists of texts of 200 characters; 37 MB when these are all quotes, as an escaped character
+counts as one byte, as it does in the size of a result. The first version let more through, by two counts: a text of one
+character, or the `"…"` in the place of a value too deep, takes 72 bytes of memory and counted a few or none, so that the
+last line of the table took 308 MB, and each value counts 8 at the least since; and a number counted 8 whatever its digits,
+which let 31 MB of JSON through.
+
+### The time it takes
+
+In microseconds, with the time to drop it:
+
+| | Not audited | Before | After | | Its JSON, after | The text, after |
+|---|---:|---:|---:|---:|---:|---:|
+| The shipping rule, at `decisions` | 4.2 | 30.5 | 28.1 | −8.1% | 6.4 | 5.9 |
+| The same, at `full` | 4.2 | 275 | 205 | −25.4% | 64.2 | 9.2 |
+| 40 rules over 100 lines, at `decisions` | 525 | 3,788 | 3,487 | −8.0% | 198 | 152 |
+| 4 rules over 100 lines, at `full` | 66.0 | 8,723 | 6,545 | −25.0% | 2,113 | 211 |
+| A filter by a function, 100 lines, at `decisions` | 33.8 | 297 | 286 | −3.6% | 52.3 | 42.3 |
+| The same, at `full` | 34.0 | 11,924 | 10,392 | −12.8% | 2,991 | 53.2 |
+| 200 comparisons with an input of 290 KB | 14.9 | 143,624 | 12,519 | −91.3% | 5,572 | 8,320 |
+
+Of what is not cut, the JSON takes from 1.1% less to 0.9% more time than before, but for the 480 lines of four fields at
+`full`, 12% less, as their tree takes less memory; and the text of the explanation from 1.5% less to 1.9% more. Counting
+cost 1 to 3% at `full`; a short text taken as it is, without the walk that finds its first 200 characters, and the lists and
+the objects made with their room, gave the rest back and more.
+
+A number's bytes are counted by the writer that writes it later. Counted by `number_len`, which formats it as JavaScript
+does for the size of a result, an audit of many decimals took 5% more time, and the text of its explanation, whose source
+had not changed, 6 to 13% more, with every function aligned too: one more use of that code changed what the compiler made
+of the others.
+
+### The evaluation's path, and compiling
+
+`cargo xtask ab a19256be .`, six rounds: of the 25 cases of an evaluation that is not audited, 24 take from 2.3% less to
+2.2% more, and one that spread more in its rounds 10.8% less (2.0% by its fastest), which is their noise: what runs with no
+tracer did not change.
+
+The lexer now looks for white space inside each literal. Compiling, in microseconds:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| The shipping rule, 1.4 KB | 18.5 | 18.5 | −0.2% |
+| 40 conditions with texts, 2.9 KB | 85.0 | 85.8 | +0.9% |
+| 2,000 texts with white space, 50 KB | 390 | 414 | +6.2% |
+| A text of 1 MB | 2,054 | 2,523 | +22.9% |
+
+### The WebAssembly package
+
+`evaluateWithAudit`, in microseconds, in Node.js 24.23, the medians of ten processes of each:
+
+| | Before | After | |
+|---|---:|---:|---:|
+| The shipping rule, at `decisions` | 181 | 141 | −22.1% |
+| The same, at `full` | 1,254 | 911 | −27.3% |
+| One comparison, an input of 100 lines | 170 | 168 | −1.6% |
+| A filter over 100 lines, at `decisions` | 403 | 396 | −1.5% |
+| The same, at `full` | 7,073 | 5,451 | −22.9% |
+
+The tree is written as JSON text from where it is, and no longer copied into a `serde_json::Value` first. What a large result
+takes, one that is all quotes and backslashes (`$string` of its own result, again and again), with the module's memory at its peak:
+
+| The result | Before | After |
+|---|---:|---:|
+| 8.4 MB | 383 ms, 368 MiB | 319 ms, 95 MiB |
+| 34 MB | 1,522 ms, 1,456 MiB | 843 ms, 303 MiB |
+| 134 MB | `RuntimeError`, 3,760 MiB | 3,154 ms, 1,200 MiB |
+| 268 MB, with `maxStringLength` and `maxResultSize` raised | `RuntimeError`, 3,248 MiB | `U1001`, 1,712 MiB |
+
+The module is 802 KiB gzipped, where it was 799.
+
+### Audits written before, read now
+
+The 3,944 audits of the official suite's cases at the two levels, written as JSON by 0.40.0. All
+are read, 14 of which that version could not read: they nest 139 to 501 levels, past the 127 where `serde_json` stops. 3,912
+are explained as it explains them once read, and 18 as they were when evaluated, which it did not: their result was `null`,
+and it read them as undefined. Written again, all are what they were, but for `undefinedOperands` in 34. Read back by the
+version that wrote it, an audit is the same in the cases of the suite and in 3.6 million random expressions.

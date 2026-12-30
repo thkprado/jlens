@@ -18,6 +18,7 @@ use web_time::{Duration, Instant};
 
 use crate::CancelToken;
 use crate::ast::{LambdaDef, Span, TransformDef};
+use crate::audit::{CaptureLimits, Room};
 use crate::document::Counting;
 use crate::error::{Error, Result};
 use crate::eval::Env;
@@ -2703,7 +2704,7 @@ pub(crate) trait Inspect: std::fmt::Debug {
         limit: usize,
         poll: &dyn Poll,
     ) -> std::result::Result<Option<JsonValue>, TooLarge>;
-    fn capture(&self, limits: &crate::audit::CaptureLimits) -> Option<JsonValue>;
+    fn capture(&self, limits: &CaptureLimits, room: &mut Room) -> Option<JsonValue>;
     fn as_bool(&self) -> Option<bool>;
     fn signature_symbol(&self) -> char;
 }
@@ -2723,10 +2724,12 @@ impl Inspect for Value<'_> {
         Value::to_json_polled(self, limit, poll)
     }
 
-    fn capture(&self, limits: &crate::audit::CaptureLimits) -> Option<JsonValue> {
+    fn capture(&self, limits: &CaptureLimits, room: &mut Room) -> Option<JsonValue> {
         // The capture grows the stack every 16 levels from the 16th; the first ones need the
         // red zone too, which a tracer called near the end of a small thread lacks (0.39 #39).
-        nest(0, || crate::audit::capture(self, limits, 0))
+        nest(0, || {
+            room.of_one(|room| crate::audit::capture(self, limits, room, 0))
+        })
     }
 
     fn as_bool(&self) -> Option<bool> {
@@ -2763,8 +2766,8 @@ impl Inspect for Finished<'_, '_> {
         self.value.to_json_polled(limit.min(self.limit), poll)
     }
 
-    fn capture(&self, limits: &crate::audit::CaptureLimits) -> Option<JsonValue> {
-        Inspect::capture(self.value, limits)
+    fn capture(&self, limits: &CaptureLimits, room: &mut Room) -> Option<JsonValue> {
+        Inspect::capture(self.value, limits, room)
     }
 
     fn as_bool(&self) -> Option<bool> {

@@ -136,6 +136,11 @@ impl Text {
     /// (0.39 #43). A prefix costs what it keeps and the nodes on the way to it, those down to
     /// the first characters only the first time.
     pub(crate) fn prefix(&self, max: usize) -> (String, bool) {
+        if let Text::Flat(s) = self
+            && s.len() <= max
+        {
+            return (s.to_string(), false);
+        }
         let mut out = String::new();
         let mut taken = 0;
         let mut stack = vec![self.clone()];

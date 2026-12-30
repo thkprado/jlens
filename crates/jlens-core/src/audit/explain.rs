@@ -7,6 +7,7 @@ use serde_json::Value as JsonValue;
 
 use super::{AuditNode, AuditTree, Branch, OutcomeKind};
 use crate::ast::NodeId;
+use crate::error::written_within;
 
 /// Why an evaluation produced its result, derived from an [`AuditTree`].
 ///
@@ -19,7 +20,8 @@ use crate::ast::NodeId;
 /// - for filters, how many items passed and a sample of those rejected.
 #[derive(Debug, Clone, Serialize)]
 pub struct Explanation {
-    /// The result of the evaluation, or the error.
+    /// The result of the evaluation as JSON text, or the error; its first 8 MiB, and an ellipsis,
+    /// when it is longer. The [header](super::AuditHeader) of the audit holds it whole.
     pub result: String,
     /// The lines of the explanation, in order, with their nesting depth.
     pub lines: Vec<ExplanationLine>,
@@ -44,13 +46,24 @@ pub struct ExplanationLine {
     pub node: NodeId,
 }
 
+/// The bytes of a result that an explanation shows: what its nodes show is as much, by default
+/// ([`super::CaptureLimits::max_captured`]), and a longer one, written whole here and again in the
+/// text, took a WebAssembly module all the memory it can have (0.41 #18).
+const MAX_RESULT: usize = 8 << 20;
+
 /// Explains an audit.
 pub fn explain(tree: &AuditTree) -> Explanation {
-    let result = match (&tree.header.error, &tree.header.result) {
-        (Some(e), _) => format!("error {}: {}", e.code, e.message),
-        (None, Some(v)) => crate::json::json_text(v),
-        (None, None) => "undefined".into(),
-    };
+    use std::io::Write;
+    let (mut result, whole) = written_within(MAX_RESULT, |out| {
+        match (&tree.header.error, &tree.header.result) {
+            (Some(e), _) => write!(out, "error {}: {}", e.code, e.message),
+            (None, Some(v)) => crate::json::write_json_text(out, v),
+            (None, None) => out.write_all(b"undefined"),
+        }
+    });
+    if !whole {
+        result.push('…');
+    }
     let mut lines = Vec::new();
     if let Some(root) = &tree.root {
         explain_node(root, 0, None, &mut lines);

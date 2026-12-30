@@ -774,3 +774,474 @@ fn a_nested_filter_is_audited_in_full() {
     let tree = audit(src, &input, AuditOptions::decisions());
     assert_eq!(filters(&tree).len(), 1);
 }
+
+/// 0.41 #18: an operand that is undefined is written `null`, as one that is `null` is, and
+/// `undefinedOperands` tells them apart; read back, every `null` was undefined, so that the
+/// explanation of a decision kept as JSON said of a field that was `null` that it was not there.
+#[test]
+fn null_and_undefined_stay_apart() {
+    let input = json!({"a": null});
+    for (src, operands, undefined, shown) in [
+        (
+            "a = null",
+            json!([null, null]),
+            Some([false, false]),
+            "null = null",
+        ),
+        (
+            "b = null",
+            json!([null, null]),
+            Some([true, false]),
+            "undefined = null",
+        ),
+        (
+            "a = b",
+            json!([null, null]),
+            Some([false, true]),
+            "null = undefined",
+        ),
+        (
+            "b = c",
+            json!([null, null]),
+            Some([true, true]),
+            "undefined = undefined",
+        ),
+        ("1 = a", json!([1, null]), Some([false, false]), "1 = null"),
+        (
+            "b > 1",
+            json!([null, 1]),
+            Some([true, false]),
+            "undefined > 1",
+        ),
+        ("1 = 2", json!([1, 2]), None, "1 = 2"),
+    ] {
+        for options in [AuditOptions::decisions(), AuditOptions::full()] {
+            let tree = audit(src, &input, options);
+            let text = serde_json::to_string(&tree).unwrap();
+            let json: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["root"]["operands"], operands, "{src}");
+            let expected = undefined.map_or(Value::Null, |undefined| json!(undefined));
+            assert_eq!(json["root"]["undefinedOperands"], expected, "{src}");
+            let explanation = explain(&tree).to_string();
+            assert!(explanation.contains(&format!("({shown})")), "{explanation}");
+            // Read back both ways, it is what was written.
+            let read = serde_json::from_str::<AuditTree>(&text).unwrap();
+            for read in [read, AuditTree::from_json(&text).unwrap()] {
+                assert_eq!(serde_json::to_string(&read).unwrap(), text, "{src}");
+                assert_eq!(explain(&read).to_string(), explanation, "{src}");
+            }
+        }
+    }
+    // A value that is `null` is itself, where one that is undefined is not written.
+    for (src, null) in [("a", true), ("b", false)] {
+        let text = serde_json::to_string(&audit(src, &Value::Null, AuditOptions::full())).unwrap();
+        let undefined = AuditTree::from_json(&text).unwrap();
+        assert_eq!(undefined.header.result, None, "{src} of null");
+        assert_eq!(
+            undefined.root.unwrap().input,
+            Some(Value::Null),
+            "{src} of null"
+        );
+        let text = serde_json::to_string(&audit(src, &input, AuditOptions::full())).unwrap();
+        let read = AuditTree::from_json(&text).unwrap();
+        assert_eq!(read.header.result, null.then_some(Value::Null), "{src}");
+        assert_eq!(
+            read.root.unwrap().output,
+            null.then_some(Value::Null),
+            "{src}"
+        );
+    }
+}
+
+/// An audit written before `undefinedOperands` reads as it did: its `null` operands undefined.
+#[test]
+fn an_audit_of_an_earlier_version_is_read() {
+    // `b = null` over `{"a": null}` with an `@id`, as jlens 0.38 wrote it, before the header's steps.
+    let text = r#"{"header":{"engine":"jlens-core 0.38.0","expressionHash":"1b69ee9a2d9a8d4f",
+        "inputHash":"8e9b7fd6e6ea5b0c","timestamp":"2026-12-26T12:00:00.000Z","durationMs":0.02,
+        "level":"decisions","result":false},"root":{"node":2,"kind":"binary","op":"=",
+        "span":{"start":18,"end":26},"source":"b = null","checkId":"r:1","output":false,
+        "outcome":"false","operands":[null,null],"filters":[{"node":5,"source":"x > 1","tested":2,
+        "passed":1,"rejected":[{"x":0}]}],"children":[{"node":0,"kind":"path",
+        "span":{"start":18,"end":19},"source":"b","outcome":"undefined"}]},"nodeCount":2,
+        "truncated":false}"#;
+    for tree in [AuditTree::from_json(text), serde_json::from_str(text)] {
+        let tree = tree.unwrap();
+        assert_eq!((tree.header.steps, tree.node_count), (0, 2));
+        let root = tree.root.unwrap();
+        assert_eq!(root.operands, Some([None, None]));
+        assert_eq!(root.check_id.as_deref(), Some("r:1"));
+        assert_eq!(root.filters[0].rejected, [json!({"x": 0})]);
+        assert_eq!(root.children[0].outcome, OutcomeKind::Undefined);
+    }
+}
+
+/// 0.41 #18: `serde_json::from_str` stops at 127 levels, which the audit of 64 conditions joined
+/// by `and` passes; `AuditTree::from_json` reads whatever an audit holds.
+#[test]
+fn an_audit_of_many_conditions_is_read_back() {
+    let joined = |term: &str, by: &str, n: usize| vec![term; n].join(by);
+    let chain = |n: usize| format!("{} 0", "a = 0 ? 1 : ".repeat(n));
+    let sources = [
+        joined("a = 1", " and ", 200),
+        joined("a = 0", " or ", 200),
+        chain(100),
+        "($f := function($n) { $n = 0 ? [] : [$f($n - 1)] }; $f(400))".to_owned(),
+    ];
+    for src in &sources {
+        for level in [AuditLevel::Decisions, AuditLevel::Full] {
+            let limits = CaptureLimits {
+                max_depth: 1_000,
+                ..CaptureLimits::default()
+            };
+            let tree = audit(src, &json!({"a": 1}), AuditOptions { level, limits });
+            let text = serde_json::to_string(&tree).unwrap();
+            assert!(serde_json::from_str::<AuditTree>(&text).is_err(), "{src}");
+            let read = AuditTree::from_json(&text).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), text, "{src}");
+            assert_eq!(explain(&read).to_string(), explain(&tree).to_string());
+        }
+    }
+    // What is no audit is refused, and so is a tree deeper than jlens writes one.
+    let text = serde_json::to_string(&audit("a = 1", &json!({}), AuditOptions::full())).unwrap();
+    let whole: Value = serde_json::from_str(&text).unwrap();
+    let refused = |path: &str, value: Value| {
+        let mut json = whole.clone();
+        *json.pointer_mut(path).unwrap() = value;
+        let text = json.to_string();
+        for read in [AuditTree::from_json(&text), serde_json::from_str(&text)] {
+            assert!(read.is_err(), "{path} in {text}");
+        }
+    };
+    refused("/header", json!([]));
+    refused("/header/level", json!("some"));
+    refused("/root", json!([1, "binary"]));
+    refused("/root/kind", json!(null));
+    refused("/root/operands", json!([1, 2, 3]));
+    refused("/root/children", json!({}));
+    refused("/root/children/0", json!({"node": 1}));
+    refused("", json!([]));
+    assert!(AuditTree::from_json(&format!("{text} 1")).is_err());
+    let mut nested = whole.clone();
+    for _ in 0..250 {
+        let root = nested["root"].take();
+        nested["root"] = json!({"node": 1, "kind": "block", "span": {"start": 0, "end": 1},
+            "source": "", "outcome": "value", "children": [root]});
+    }
+    let error = AuditTree::from_json(&nested.to_string()).unwrap_err();
+    assert!(error.to_string().contains("250 levels"), "{error}");
+}
+
+/// 0.41 #18: the text of a node says what the expression says: the white space in its literals is
+/// kept, and a comment that alone separates two words leaves a space.
+#[test]
+fn the_text_of_a_node_says_what_the_expression_says() {
+    let input = json!({"a  b": 2, "x": 1});
+    for (src, line) in [
+        (
+            r#""a  b"  = "a b""#,
+            r#"✘ "a  b" = "a b" → false ("a  b" = "a b")"#,
+        ),
+        ("`a  b`  = 2", "✔ `a  b` = 2 → true (2 = 2)"),
+        ("x/* the total */in [1]", "✔ x in [1] → true (1 in [1])"),
+        (
+            "'a\n\tb' /* two\nlines */ = 1",
+            r#"✘ 'a\n\tb' = 1 → false ("a\n\tb" = 1)"#,
+        ),
+    ] {
+        let text = explain(&audit(src, &input, AuditOptions::decisions())).to_string();
+        assert_eq!(text.lines().nth(1), Some(line), "{src}");
+    }
+}
+
+/// 0.41 #18: a filter over a field that is not there tests no item, as one over an empty array:
+/// `0 of 1 items passed` read as an item that failed.
+#[test]
+fn a_filter_of_a_missing_field_tests_nothing() {
+    let input =
+        json!({"orders": [{"b": 1}, {"lines": [{"total": 5}]}], "none": [], "one": {"total": 11}});
+    for (src, tested, passed) in [
+        ("order[total > 10]", 0, 0),
+        ("none[total > 10]", 0, 0),
+        ("orders.lines[total > 10]", 1, 0),
+        ("one[total > 10]", 1, 1),
+        ("order[$not(total > 10)]", 0, 0),
+    ] {
+        for options in [AuditOptions::decisions(), AuditOptions::full()] {
+            let tree = audit(src, &input, options);
+            let [filter] = filters(&tree)[..] else {
+                panic!("{src}: one filter: {:?}", filters(&tree))
+            };
+            assert_eq!((filter.tested, filter.passed), (tested, passed), "{src}");
+            assert_eq!(filter.rejected.len(), tested - passed, "{src}");
+            let text = explain(&tree).to_string();
+            let line = format!("{passed} of {tested} items passed");
+            assert!(text.contains(&line), "{text}");
+        }
+    }
+}
+
+/// The events of an evaluation, as the log writes them.
+fn events(src: &str, input: &Value) -> Vec<Value> {
+    let expr = Expression::compile(src).unwrap();
+    let mut log = JsonlTracer::new(Vec::new(), CaptureLimits::default());
+    let _ = expr.evaluate_traced(Some(input), &Bindings::new(), &Options::default(), &mut log);
+    let text = String::from_utf8(log.into_inner()).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// 0.41 #18: the log writes an undefined value `null`, and tells it from one that is `null`, as
+/// the item that a filter over a field that is not there tests.
+#[test]
+fn the_log_tells_undefined_from_null() {
+    let events_of = |src: &str, event: &str| -> Vec<Value> {
+        let mut events = events(src, &json!({"a": null}));
+        events.retain(|e| e["event"] == event);
+        events
+    };
+    for (src, undefined) in [
+        ("a = null", json!([false, false])),
+        ("b = 1", json!([true, false])),
+        ("1 = 2", Value::Null),
+    ] {
+        let [event] = &events_of(src, "operands")[..] else {
+            panic!("{src}: one comparison")
+        };
+        assert_eq!(event["undefinedOperands"], undefined, "{src}: {event}");
+        assert_eq!(event.get("lhs").is_some(), event.get("rhs").is_some());
+    }
+    for (src, undefined) in [("a", None), ("b", Some(true))] {
+        let [end] = &events_of(src, "end")[..] else {
+            panic!("{src}: one end")
+        };
+        let mark = end["outcome"].get("undefined").and_then(Value::as_bool);
+        assert_eq!(
+            (&end["outcome"]["value"], mark),
+            (&Value::Null, undefined),
+            "{src}"
+        );
+        let [bind] = &events_of(&format!("$x := {src}"), "bind")[..] else {
+            panic!("{src}: one binding")
+        };
+        let mark = bind.get("undefined").and_then(Value::as_bool);
+        assert_eq!((&bind["value"], mark), (&Value::Null, undefined), "{src}");
+    }
+    let filtered = events_of("b[c = 1]", "filter");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["undefined"], true);
+    assert_eq!(events_of("a[$ = 1]", "filter")[0].get("undefined"), None);
+}
+
+/// An object of ten orders of ten lines of ten fields, one of them `long` characters long: a value
+/// that the limits of each value cut by little or by nothing.
+fn large(long: usize) -> Value {
+    let field = "x".repeat(long);
+    let line = |n: usize| {
+        let mut line = json!({"product": field, "total": n});
+        let fields = line.as_object_mut().unwrap();
+        fields.extend((0..8).map(|f| (format!("field{f}"), json!(f))));
+        line
+    };
+    let order = |n: usize| json!({"id": n, "lines": (0..10).map(line).collect::<Vec<_>>()});
+    json!({"rate": 3, "orders": (0..10).map(order).collect::<Vec<_>>()})
+}
+
+/// The bytes of what a tree captured, as compact JSON text, and how many values and texts it is.
+fn captured(tree: &AuditTree) -> (usize, usize) {
+    let (mut bytes, mut count) = (0, 0);
+    let mut add = |text: String| {
+        bytes += text.len();
+        count += 1;
+    };
+    for n in nodes(tree) {
+        let operands = n.operands.iter().flatten().flatten();
+        let rejected = n.filters.iter().flat_map(|f| &f.rejected);
+        let values = n
+            .input
+            .iter()
+            .chain(&n.output)
+            .chain(operands)
+            .chain(rejected);
+        values.for_each(|value| add(jlens_core::format_json(value, false)));
+        let error = n.error.as_ref().map(|e| &e.message);
+        let texts = [&n.op, &n.label, &n.message, &n.check_id, &n.binding];
+        let texts = texts.into_iter().flatten().chain(error);
+        texts.cloned().for_each(&mut add);
+        let filters = n.filters.iter().flat_map(|f| [&f.label, &f.check_id]);
+        filters.flatten().cloned().for_each(&mut add);
+    }
+    (bytes, count)
+}
+
+/// 0.41 #18: what an audit captures is bounded as a whole. Each value was bounded alone, so that
+/// an input of 284 KB compared 1,000 times took 2 GB and one of 60 KB, at `full`, 489 MB; and a
+/// name, a label, a message or an error is copied for each node too.
+#[test]
+fn what_an_audit_captures_is_bounded_as_a_whole() {
+    let input = large(200);
+    let message = "m".repeat(100_000);
+    let labelled = format!(r#"[1..500].(/** @message "{message}" @id "{message}" */ $ > 0)"#);
+    let named = format!("[1..500].`{message}`");
+    let failing = format!(
+        "{}$error($pad('', 100000, 'e')){}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    for (src, level, max_captured) in [
+        (
+            "$count($map([1..400], function($i) { $$.orders = $i }))",
+            AuditLevel::Decisions,
+            None,
+        ),
+        (
+            "$count($map([1..400], function($i) { $$.orders = $i }))",
+            AuditLevel::Full,
+            Some(100_000),
+        ),
+        (
+            "orders.lines[total > $$.rate].product",
+            AuditLevel::Full,
+            Some(100_000),
+        ),
+        ("orders.lines.[total, product]", AuditLevel::Full, Some(0)),
+        // A number of 24 characters counts them: 8 for each let 31 MB of JSON go past 8 MiB.
+        (
+            "($n := [1..10].[[1..10].[[1..10].(-1.2345678901234567e-300)]]; [1..200].($n = $))",
+            AuditLevel::Decisions,
+            Some(1_000_000),
+        ),
+        (labelled.as_str(), AuditLevel::Decisions, None),
+        (named.as_str(), AuditLevel::Full, Some(1_000_000)),
+        (failing.as_str(), AuditLevel::Decisions, Some(1_000_000)),
+    ] {
+        let mut limits = CaptureLimits::default();
+        limits.max_captured = max_captured.unwrap_or(limits.max_captured);
+        let tree = audit(src, &input, AuditOptions { level, limits });
+        let (bytes, count) = captured(&tree);
+        let start: String = src.chars().take(60).collect();
+        assert!(tree.truncated, "{start}");
+        // Past the limit, 256 bytes for each value and text, with the last one that began in them
+        // and the counts of what is left out.
+        let most = limits.max_captured + count * (2 * 256 + 100);
+        assert!(
+            bytes <= most,
+            "{start}: {bytes} of {most} bytes, {count} values"
+        );
+        assert!(bytes > limits.max_captured / 2, "{start}: {bytes}");
+        // The root, left last, still says what it gave.
+        let root = tree.root.as_ref().unwrap();
+        let gave = root.output.is_some() || root.error.is_some();
+        assert!(gave || root.outcome == OutcomeKind::Undefined, "{start}");
+        if let Some(error) = &tree.header.error {
+            assert_eq!(error.message.len(), 100_000);
+        }
+        // Read back, it is the same, and its explanation is bounded with it.
+        let text = serde_json::to_string(&tree).unwrap();
+        let read = AuditTree::from_json(&text).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), text, "{start}");
+    }
+}
+
+/// What is left of a value past the limit of the audit: its first items and fields, those that
+/// begin in its first 256 bytes, and the count of the others, as `max_items` leaves them.
+#[test]
+fn a_value_past_the_limit_keeps_its_first_bytes() {
+    let limits = |max_captured| CaptureLimits {
+        max_captured,
+        ..CaptureLimits::default()
+    };
+    let options = |max_captured| AuditOptions {
+        level: AuditLevel::Decisions,
+        limits: limits(max_captured),
+    };
+    let input = large(200);
+    let output = audit("orders", &input, options(0)).root.unwrap().output;
+    let product = "x".repeat(200);
+    let line = json!({"product": product, "…": "9 more"});
+    let order = json!({"id": 0, "lines": [line, "… 9 more"]});
+    assert_eq!(output, Some(json!([order, "… 9 more"])));
+    // Numbers, short texts and small records are whole, however little is left.
+    for value in [
+        json!(1.5),
+        json!("x".repeat(200)),
+        json!({"a": [1, null, true], "b": {}}),
+    ] {
+        let tree = audit("$", &value, options(0));
+        assert_eq!(tree.root.unwrap().output, Some(value));
+        assert!(!tree.truncated);
+    }
+    // A text is cut between two characters.
+    let long = CaptureLimits {
+        max_string: usize::MAX,
+        ..limits(0)
+    };
+    let long = AuditOptions {
+        limits: long,
+        ..options(0)
+    };
+    let output = audit("$", &json!("é".repeat(1_000)), long)
+        .root
+        .unwrap()
+        .output;
+    assert_eq!(output, Some(json!(format!("{}…", "é".repeat(128)))));
+    // The limit is the audit's: the first of these is whole.
+    let tree = audit(
+        "[orders = 1, orders = 1, orders = 1]",
+        &input,
+        options(40_000),
+    );
+    let sizes: Vec<usize> = nodes(&tree)
+        .into_iter()
+        .filter_map(|n| n.operands.as_ref()?[0].as_ref())
+        .map(|value| jlens_core::format_json(value, false).len())
+        .collect();
+    assert_eq!(
+        sizes[0],
+        jlens_core::format_json(&input["orders"], false).len()
+    );
+    assert!(sizes[1] < 5_000 && sizes[2] < 1_000, "{sizes:?}");
+    assert!(tree.truncated);
+}
+
+/// A limit that is not there has its default, as in options kept before `max_captured` was.
+#[test]
+fn capture_limits_are_read_with_their_defaults() {
+    let read = |json: Value| serde_json::from_value::<CaptureLimits>(json).unwrap();
+    let kept = json!({"maxItems": 1, "maxString": 2, "maxDepth": 3, "maxRejected": 4, "maxNodes": 5, "maxSource": 6});
+    let limits = read(kept);
+    assert_eq!((limits.max_items, limits.max_source), (1, 6));
+    assert_eq!(limits.max_captured, 8 << 20);
+    assert_eq!(read(json!({"maxCaptured": 5})).max_captured, 5);
+    assert_eq!(read(json!({})).max_nodes, 10_000);
+}
+
+/// 0.41 #18: an explanation shows the first 8 MiB of a result, which the header of the audit has
+/// whole: written whole in the explanation and again in its text, a result of 128 MB took a
+/// WebAssembly module all the memory it can have.
+#[test]
+fn an_explanation_shows_the_start_of_a_long_result() {
+    const SHOWN: usize = 8 << 20;
+    let of = |length: usize| {
+        audit(
+            &format!("$pad('', {length}, 'é')"),
+            &json!({}),
+            AuditOptions::decisions(),
+        )
+    };
+    let tree = of(SHOWN / 2 + 10);
+    let explanation = explain(&tree);
+    assert!(
+        explanation.result.len() < SHOWN + 5,
+        "{}",
+        explanation.result.len()
+    );
+    assert!(explanation.result.ends_with("é…"));
+    assert_eq!(
+        tree.header.result.unwrap().as_str().unwrap().len(),
+        SHOWN + 20
+    );
+    let whole = explain(&of(SHOWN / 2 - 1)).result;
+    assert_eq!((whole.len(), whole.ends_with("é\"")), (SHOWN, true));
+}

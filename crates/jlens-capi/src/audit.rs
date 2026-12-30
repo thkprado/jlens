@@ -35,7 +35,7 @@ use crate::{REPLY_VALUES, buffers, host};
 ///
 /// The audit options are JSON text, an object with `level` (`"off"`, `"decisions"` or `"full"`)
 /// and `limits`, an object with any of `maxItems`, `maxString`, `maxDepth`, `maxRejected`,
-/// `maxNodes` and `maxSource`, each optional.
+/// `maxNodes`, `maxSource` and `maxCaptured`, each optional.
 pub fn evaluate_audited(
     expression: u64,
     input: u64,

@@ -42,7 +42,7 @@ use wasm_bindgen::prelude::*;
 
 use convert::{
     Owned, Registered, convert_audit_spans, convert_spans, error_fields, from_js, js_error,
-    ser_to_js, set_error_value, to_js, type_error,
+    ser_to_js, set_error_value, to_js, type_error, written_to_js,
 };
 use engine::Entry;
 use host::Scope;
@@ -249,7 +249,7 @@ impl Expression {
         let bindings = self.bindings(&scope, bindings)?;
         let eval_options = convert::options(options.as_ref())?;
         let audit_options = audit_options(options.as_ref())?;
-        let (result, tree) =
+        let (result, mut tree) =
             self.inner
                 .evaluate_audited(input.0.as_ref(), &bindings, &eval_options, &audit_options);
         // The audit keeps a result of its own, `None` where the stack was too short to write it.
@@ -261,43 +261,38 @@ impl Expression {
         // The result, the input and the values the audit captures nest up to 1,000 levels,
         // which their recursive drops overflow the stack with (0.39 #20).
         drop(input);
-        let mut out = serde_json::Map::new();
-        let mut failed = None;
-        match result {
-            Ok(Some(value)) => {
-                out.insert("result".into(), value);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                let fields = error_fields(&err, &self.offsets);
-                out.insert("error".into(), Value::Object(fields));
-                failed = Some(err);
-            }
-        }
-        // It fails where the stack is short alone, as the explanation then stops.
-        let mut json = serde_json::to_value(&tree).unwrap_or_default();
+        convert_audit_spans(&self.offsets, &mut tree);
+        // Each part of the answer by itself, and dropped once it is given: a result of 128 MB that
+        // is mostly escapes, there in each, took all the memory a module can have (0.41 #18). The
+        // audit holds the result too, so that one it has room for has the room.
+        let audit = written_to_js(&tree);
         audit::drop_tree(tree);
-        convert_audit_spans(&self.offsets, &mut json);
-        out.insert("audit".into(), json);
-        out.insert("explanationText".into(), explanation.to_string().into());
-        out.insert(
-            "explanation".into(),
-            serde_json::to_value(&explanation).expect("serializable"),
-        );
-        let out = Value::Object(out);
-        let js = match cut || writing.ran_short() {
-            true => Err(js_error(&Error::new("D1011"), &self.offsets)),
-            false => to_js(&out),
+        let (result, failed) = match result {
+            Ok(value) => (Owned(value), None),
+            Err(err) => (Owned(None), Some(err)),
         };
-        jlens_core::drop_json(out);
-        let js = js?;
-        if let Some(err) = failed {
-            set_error_value(
-                &js_sys::Reflect::get(&js, &JsValue::from_str("error"))?,
-                &err,
-            );
+        let audit = audit?;
+        if cut || writing.ran_short() {
+            return Err(js_error(&Error::new("D1011"), &self.offsets));
         }
-        Ok(js)
+        let out = js_sys::Object::new();
+        let set = |key: &str, value: &JsValue| {
+            js_sys::Reflect::set(&out, &JsValue::from_str(key), value).map(|_| ())
+        };
+        if let Some(value) = &result.0 {
+            set("result", &to_js(value)?)?;
+        }
+        if let Some(err) = &failed {
+            let fields = Value::Object(error_fields(err, &self.offsets));
+            let error = to_js(&fields)?;
+            set_error_value(&error, err);
+            set("error", &error)?;
+        }
+        set("audit", &audit)?;
+        let text = JsValue::from_str(&explanation.to_string());
+        set("explanationText", &text)?;
+        set("explanation", &written_to_js(&explanation)?)?;
+        Ok(out.into())
     }
 
     /// The fields of the input and of the bindings the expression reads (ADR 0016). The

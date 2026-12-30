@@ -39,6 +39,12 @@ All notable changes are recorded here. The format follows
   1,084 schemas, completion offers more than 0.40.0 at 2,421 places. In Rust these are the shapes of
   `Shape::some_values`, which `to_json_schema` writes as branches of `anyOf` beside `{}`; in the list of
   fields, `ListedField::some_values`, `someValues` in JSON and in TypeScript, `someValues()` in Java.
+- `AuditTree::from_json` reads an audit from the JSON that it was written as, by any of the packages or by
+  `jlens eval --audit json`, in this version or in an earlier one (0.41 #18). `serde_json::from_str` stops at
+  127 levels, which the audit of 64 conditions joined by `and` passes: an application could not read back
+  what it had stored.
+- An audit has a limit on what it captures in all, 8 MiB by default (0.41 #18): `CaptureLimits::max_captured`
+  in Rust, `maxCaptured` in WebAssembly, in Java and in the C API, `max_captured` in Python.
 
 ### Fixed
 
@@ -272,6 +278,26 @@ All notable changes are recorded here. The format follows
 - `locals`, of what `reads` gives, had a name that an array constructor at the start of a path reads before
   it assigns it (0.41 #17): `[$last, $last := price].id` reads the application's `$last`, as the constructor
   is evaluated once.
+- An audit takes no more memory than its limits say, whatever the input (0.41 #18). They bounded each value,
+  and each of 10,000 nodes may capture several: 1,000 comparisons with an input of 290 KB took 1.06 GB and gave
+  292 MB of JSON, and take 34 MB and give 8.6. The labels, the messages and the errors that each node copies count
+  too. Past the new limit, each value keeps what begins in its first 256 bytes, and `truncated` is set.
+- An audit kept as JSON, and the log of `--trace-log`, tell a value that was undefined from one that was `null`
+  (0.41 #18). An operand of either is written `null`, and read back, both were undefined, so that the
+  explanation of a stored decision told `undefined = null` of a field that was `null`. `undefinedOperands`, beside
+  `operands`, says which were, and Java's `Comparison` has it as `leftUndefined()` and `rightUndefined()`. A
+  result, an output or an input that was `null` is read back as `null`, where it was read as undefined. An
+  audit that an earlier version wrote is read as it was.
+- Explanations and audits show the expression as it is written (0.41 #18): `"a  b" = "a b"` was shown as
+  `"a b" = "a b"`, and `x/* the total */in y` as `xin y`. Strings, quoted names and regular expressions keep
+  their white space, a line break in a string written `\n`, and a comment leaves a space where the words
+  around it would join.
+- A filter of a field that is not there tells that it tested no item (0.41 #18), where an explanation said
+  `0 of 1 items passed`.
+- An audited evaluation with a large result no longer ends the WebAssembly module (0.41 #18): one of 128 MB
+  of quotes and backslashes took the 4 GiB that a module can have, and takes 1.2. The parts of the answer are
+  given one after the other, and an explanation shows the first 8 MiB of a result, which the audit's header has
+  whole. An audit whose JSON is longer than V8's longest string, 512 MiB, throws `U1001`.
 
 ### Changed
 
@@ -356,6 +382,13 @@ All notable changes are recorded here. The format follows
 - A completion takes up to 8% more time (0.41 #28), and longer where a schema tells more than it did: 13 µs on an
   Apple M1 for the 23 fields of a component of Zarf's schema, of which it offered none. The list of the fields of an
   object with thousands of them takes time in proportion to them: 48 ms for 20,000, where it took 443.
+- `CaptureLimits` has a field more in Rust, `max_captured`, and Java's record a component more, `maxCaptured`,
+  after `maxSource` (0.41 #18); its constructor of six stays. Read from JSON, a limit that is not there has its
+  default. Java's record `AuditNode.Comparison` has two components more: a record pattern names four,
+  `Comparison(var left, var right, var leftUndefined, var rightUndefined)`, and `new Comparison(left, right)`
+  stays, a `null` in it standing for undefined.
+- An audit takes 4 to 25% less time on an Apple M1 (0.41 #18): 28.1 µs at level `decisions` and 205 at `full` for
+  the shipping rule, where it took 30.5 and 275, and in WebAssembly 141 and 911, where it took 181 and 1,254.
 
 ### Step counts
 

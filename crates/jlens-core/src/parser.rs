@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::annotation::{self, Annotation, DocComment};
 use crate::ast::Span;
 use crate::error::{Diagnostic, Error, Result, utf16_offset};
-use crate::lexer::{Lexer, Lit, TokKind};
+use crate::lexer::{Lexer, Lit, Mark, TokKind};
 use crate::signature::Signature;
 use crate::value::Visits;
 
@@ -327,8 +327,8 @@ pub(crate) struct Parsed {
     /// The errors recovered from.
     pub errors: Vec<Error>,
     pub warnings: Vec<Diagnostic>,
-    /// Where the comments are, in order.
-    pub comments: Vec<Span>,
+    /// The comments, and the literals whose white space is their own, in order.
+    pub marks: Vec<Mark>,
 }
 
 /// Parses `src` into a raw tree, counting `visits`: one for each byte it reads, and
@@ -359,7 +359,7 @@ pub(crate) fn parse<'a>(src: &'a str, purpose: Purpose, visits: &'a mut Visits<'
         raw,
         errors: parser.errors,
         warnings: parser.warnings,
-        comments: parser.lexer.comments,
+        marks: parser.lexer.marks,
     }
 }
 
