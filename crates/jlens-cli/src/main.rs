@@ -407,14 +407,15 @@ fn check(args: CheckArgs) -> Result<ExitCode> {
         errors += file_errors;
         warnings += file_warnings;
         let name = file.as_deref().unwrap_or("<expr>");
+        let lines = report::Lines::of(source);
         if args.json {
             for diagnostic in &diagnostics {
-                json.push(diagnostic_json(source, file.as_deref(), diagnostic)?);
+                json.push(diagnostic_json(&lines, file.as_deref(), diagnostic)?);
             }
             continue;
         }
         for diagnostic in &diagnostics {
-            eprint!("{}", report::render(source, name, diagnostic));
+            eprint!("{}", lines.render(name, diagnostic));
         }
         if diagnostics.is_empty() {
             eprintln!("{name}: ok");
@@ -455,12 +456,16 @@ fn absolute(cwd: &Path, path: &Path) -> PathBuf {
 
 /// A diagnostic as `check --json` prints it: `file` (absent for an inline expression), `line`
 /// and `column` (1-based, the column in characters), then the diagnostic's own fields.
-fn diagnostic_json(source: &str, file: Option<&str>, diagnostic: &Diagnostic) -> Result<Value> {
+fn diagnostic_json(
+    lines: &report::Lines,
+    file: Option<&str>,
+    diagnostic: &Diagnostic,
+) -> Result<Value> {
     let mut object = serde_json::Map::new();
     if let Some(file) = file {
         object.insert("file".into(), file.into());
     }
-    let (line, column) = report::location(source, diagnostic.span.start);
+    let (line, column) = lines.location(diagnostic.span.start);
     object.insert("line".into(), line.into());
     object.insert("column".into(), column.into());
     if let Value::Object(fields) = serde_json::to_value(diagnostic)? {
@@ -485,8 +490,9 @@ fn ast(args: AstArgs) -> Result<ExitCode> {
         return match jlens_core::debug::raw_tree(&source, args.recover) {
             Ok((tree, errors)) => {
                 print_json(&tree)?;
+                let lines = report::Lines::of(&source);
                 for err in &errors {
-                    eprint!("{}", report::render(&source, &name, &Diagnostic::from(err)));
+                    eprint!("{}", lines.render(&name, &Diagnostic::from(err)));
                 }
                 Ok(if errors.is_empty() {
                     ExitCode::SUCCESS
@@ -506,8 +512,9 @@ fn ast(args: AstArgs) -> Result<ExitCode> {
         }
     };
     print_json(&ast)?;
+    let lines = report::Lines::of(&source);
     for diagnostic in &ast.diagnostics {
-        eprint!("{}", report::render(&source, &name, diagnostic));
+        eprint!("{}", lines.render(&name, diagnostic));
     }
     Ok(if ast.has_errors() {
         ExitCode::from(1)

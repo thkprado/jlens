@@ -45,6 +45,11 @@ All notable changes are recorded here. The format follows
   what it had stored.
 - An audit has a limit on what it captures in all, 8 MiB by default (0.41 #18): `CaptureLimits::max_captured`
   in Rust, `maxCaptured` in WebAssembly, in Java and in the C API, `max_captured` in Python.
+- `Schema::observe_all` adds many samples to a schema at once (0.41 #19). `observe` counts again, for each, how many
+  of the objects have each field.
+- `cargo xtask growth --schema <revision>` times what a load, an inference and the language service take as their
+  input doubles (0.41 #19), in the 62 forms under `schemas` in `benches/growth.json`. A unit test counts what each looks
+  at, the same on any machine, and fails where twice the input takes more than 2.25 times the looks.
 
 ### Fixed
 
@@ -298,6 +303,38 @@ All notable changes are recorded here. The format follows
   of quotes and backslashes took the 4 GiB that a module can have, and takes 1.2. The parts of the answer are
   given one after the other, and an explanation shows the first 8 MiB of a result, which the audit's header has
   whole. An audit whose JSON is longer than V8's longest string, 512 MiB, throws `U1001`.
+- A schema with thousands of values, branches or definitions takes time in proportion to them, where it took the
+  square (0.41 #19): to load, to infer, and in the warnings, completion, hover, `uses`, `changes` and the list of
+  fields. On an Apple M1, `jlens check` of ten comparisons with an `enum` of 20,000 values took 7.4 s, and takes 7 ms;
+  two branches that list 16,000 values each took 1.9 s to load, and take 3 ms; and the warnings about calls of 16,000
+  functions that the expression defines took 3.1 s, and take 46 ms.
+- So does one whose definitions may each be any of the others, as a syntax tree's or FHIR's (0.41 #19): with 2,000
+  definitions, a hover took 9.5 s on an Apple M1, the warnings about `x.next.kind` 3.3 and its `uses` 6.1, and each
+  takes 2 to 3 ms.
+- The type of an array of definitions, in completion, hover and the list of fields, is told in a thousand characters or
+  so (0.41 #19), and what does not fit as `array` alone. Each level of arrays told all the definitions again: the list
+  of the fields of four, arrays of one another in 747 bytes of schema, had 4.8 MB of types, and each more has several
+  times as many.
+- `uses` ends over a recursive schema whose values may be arrays of one another (0.41 #19): each name of the expression
+  doubles the paths, and 16 names gave 327,678. Past tens of thousands of them, what is under a definition is listed
+  once, at the path nearest to the input.
+- Completion after `**` offers what some of the values have at any depth (0.41 #19), as it does after the path that names
+  them: with a field that only an `if` with its `then` tells of, `order.**.` lacked those inside it.
+- The language server goes on after a message that it cannot read (0.41 #19): it answers with an error, where it ended,
+  and an editor that restarts it a few times gives up. Half of a surrogate pair, which is left of an emoji when an
+  editor deletes the other half, is read as U+FFFD, as elsewhere.
+- A `\r` alone ends a line for the language server, as its protocol says (0.41 #19). The positions after one were wrong,
+  and an edit there left the server with a text that was not the editor's.
+- Completion in a text, or a quoted name, that is not closed yet keeps what comes after it (0.41 #19). It took the
+  quote that opens the next text for the one that closes this, on another line too: `"open"`, accepted in
+  `status = "o and items[kind = "book"]`, left `status = "open"book"]`.
+- A pattern of `jlens.json` with many `*` is tested in time in proportion to it (0.41 #19): each `*a` more took 3.5 times as
+  long, 11.6 s for ten of them and one file, in `jlens check` and in the language server, which answered nothing meanwhile.
+- `jlens check`, and `jlens_core::parse_recover` under it, take time in proportion to the errors, and to the
+  warnings, that a file has (0.41 #19): 40,000 errors in 160 KB took 2.5 s on an Apple M1, and take 0.08. So do the
+  diagnostics of the language server, and an edit at many places at once, as of 16,000 cursors: 1.9 s, and 0.06.
+- In Python, an audit of an expression that is not ASCII takes as long as of one that is (0.41 #19): 8,000 conditions with
+  one accented letter took 579 ms, and take 24.
 
 ### Changed
 
@@ -389,6 +426,16 @@ All notable changes are recorded here. The format follows
   stays, a `null` in it standing for undefined.
 - An audit takes 4 to 25% less time on an Apple M1 (0.41 #18): 28.1 µs at level `decisions` and 205 at `full` for
   the shipping rule, where it took 30.5 and 275, and in WebAssembly 141 and 911, where it took 181 and 1,254.
+- What the branches of a schema say of one pattern, or of any other field, is joined as what they say of a field that they
+  name (0.41 #19): `enum` has the values in the order of the branches. Numbers are told apart by their value wherever lists
+  of values are joined, so that `1` and `1.0` are there once. In a type written in words, `null` comes last.
+- A "did you mean" hint compares at most some two million names in one expression (0.41 #19): past them, a name that the
+  schema lacks is warned about without one.
+- No path that `uses` and `Schema::fields` list has more than a thousand steps under a value read whole, as no value nests
+  more (0.41 #19).
+- Over a small schema and eight real ones (0.41 #19), a completion takes 6% less time in the geometric mean, and the list
+  of fields 10 to 22% less; warnings and a load take as long as they did. `uses` takes 1 to 8% more where it lists
+  hundreds of paths, and up to 0.6 µs more where it lists a few.
 
 ### Step counts
 

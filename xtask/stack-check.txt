@@ -99,7 +99,7 @@ json: jlens-python::union_read  Converts a `Read` that nests at most `MAX_DEPTH`
 # jlens-schema
 jlens-schema::jsonschema::conditions::doubt  Empties the shape before it adds what it said beside it, and only a shape that tells something is doubted: one level more.
 jlens-schema::service::declared_values::collect  Stops at a depth of 32.
-jlens-schema::shape::summary_of::parts  Stops at a depth of 8.
+jlens-schema::shape::Summaries::words  Stops at a depth of 8.
 jlens-schema::typing::Found::push  Enters at most 32 arrays.
 jlens-schema::typing::Ty::may_hold_empty_arrays::inside  Enters at most 32 arrays.
 
@@ -112,8 +112,6 @@ jlens-schema::shape::<Shape as Drop>::drop  Moves the shapes inside to a list an
 # of 128 KiB holds what `serde_json` does with them, 1 KiB a level at most.
 json: jlens-schema::changes::<EnumChange as *>  Values of two schemas.
 json: jlens-schema::changes::EnumChange::between  Values of two schemas.
-json: jlens-schema::changes::Values::contains  A value of a schema.
-json: jlens-schema::changes::Values::insert  A value of a schema.
 json: jlens-schema::jsonschema::Importer::import_items  Compares with `true` or `false`.
 json: jlens-schema::jsonschema::Importer::import_part_inner  Compares with `true` or `null`, or values already kept.
 json: jlens-schema::jsonschema::export_inner  Values of a shape.
@@ -124,7 +122,7 @@ json: jlens-schema::service::<ValueCondition as *>  Literals of an expression.
 json: jlens-schema::service::<ValueRequest as *>  Literals of an expression.
 json: jlens-schema::service::LanguageService::value_request  Literals of an expression.
 refuses: jlens-schema::service::equality_diagnostics  Leaves a literal of an expression, which is a scalar.
-json: jlens-schema::service::shape_docs  Values of a shape.
+json: jlens-schema::service::docs_of  Values of a shape.
 json: jlens-schema::service::value_items  Values of a shape.
 json: jlens-schema::service::value_literal  Writes a scalar: an array or an object goes through `format_json`.
 json: jlens-schema::shape::<Override as *>  Values read through `Kept`.

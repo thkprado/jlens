@@ -48,7 +48,10 @@ implementations:
   does not touch the other items, which 200 items would hide.
 - `benches/growth.json` lists the cases of `cargo xtask growth`, which times each built-in
   function and operator at 1,000 to 64,000 items and prints the exponent of its growth, 1 for
-  linear and 2 for quadratic ([where the time goes](#where-the-time-goes)).
+  linear and 2 for quadratic ([where the time goes](#where-the-time-goes)). Its `schemas` are those
+  of `cargo xtask growth --schema`: how the load of a schema and what the language service answers
+  grow with the schema and the expression, which a test also holds to
+  ([how the work grows](language-service.md#how-the-work-grows)).
 - `crates/jlens-core/benches/host_state.rs` builds a document from Rust values again and again,
   as an application that keeps its state in Rust types does
   ([below](#documents-built-from-rust-values)). It is native only.
@@ -64,6 +67,7 @@ cargo xtask java-compare                      # against the JVM implementations 
 cargo xtask java-compare ab <A.jar> <B.jar>   # two builds of the Java package
 cargo bench -p jlens-regress --bench engine   # the regular expression engine alone (below)
 cargo xtask growth                            # how each built-in's time grows with its input
+cargo xtask growth --schema .                 # the same of loading schemas and of the language service
 ```
 
 The numbers below were measured for jlens 0.40.0 on a MacBook Air M1 (4+4 cores, 16 GB, no fan)

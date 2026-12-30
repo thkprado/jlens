@@ -132,7 +132,8 @@ impl Error {
         self
     }
 
-    /// Sets the location from a node: its byte span and UTF-16 position.
+    /// Sets the location of the error, whose UTF-16 position is known: that of a node, or one that
+    /// [`Positions`](crate::offsets::Positions) gives.
     pub(crate) fn at(mut self, span: Span, position: usize) -> Self {
         self.0.position = Some(position);
         self.0.span = Some(span);
@@ -250,14 +251,28 @@ impl fmt::Display for Error {
     }
 }
 
-/// Converts a byte offset into a UTF-16 code unit offset.
+/// Converts a byte offset into a UTF-16 code unit offset, by reading the text up to it: for more
+/// than one offset into a text, [`Positions`](crate::offsets::Positions).
 pub(crate) fn utf16_offset(source: &str, byte: usize) -> usize {
     let byte = byte.min(source.len());
     let mut end = byte;
     while !source.is_char_boundary(end) {
         end -= 1;
     }
+    #[cfg(test)]
+    COUNTED.with(|counted| counted.set(counted.get() + end));
     source[..end].encode_utf16().count()
+}
+
+#[cfg(test)]
+thread_local! {
+    static COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes that [`utf16_offset`] has read in this thread.
+#[cfg(test)]
+pub(crate) fn counted_bytes() -> usize {
+    COUNTED.with(std::cell::Cell::get)
 }
 
 /// The text `write` writes. A vector takes all it is given, so only the text can fail to be

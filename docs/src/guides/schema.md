@@ -556,7 +556,9 @@ Completion works on incomplete expressions too, such as `$count(items[` or
   (`/a{2,1}/`), at the literal;
 - [annotation](../language/annotations.md) warnings;
 - `W0201` warnings for field names the schema does not have, with a "did you mean" suggestion
-  when a field name is close. Under the parent operator, `items.%.custmer`, the field is looked
+  when a field name is close. For all its suggestions, an expression has names compared up to two
+  million times, as those of a thousand wrong names over an object of two thousand fields are; past
+  that, warnings come without one. Under the parent operator, `items.%.custmer`, the field is looked
   up in the parent; where the typing does not tell the parent, as for a step inside parentheses
   (`customer.(login).%`), nothing is reported. The fields of a transform, those of its pattern, its
   update and its delete, are looked up in what it is applied to: in `order` for

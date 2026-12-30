@@ -12,6 +12,8 @@ The `jlens-schema` crate has these modules:
 | `uses.rs` | What an expression uses of its schema |
 | `changes.rs` | What changed for an expression between two schemas |
 | `rename.rs` | Fields renamed in an expression |
+| `values.rs` | JSON values compared as JSON Schema compares them, and sets of them |
+| `counted.rs` | What the tests count of the work ([below](#how-the-work-grows)) |
 
 ## Inference
 
@@ -33,7 +35,9 @@ one more value into it:
     enumerations.
 
 Inference never looks back at earlier samples, so `Schema::observe` can process a stream of
-documents in constant memory per distinct field.
+documents in constant memory per distinct field. What `required` and `presence` tell of every field
+of an object is counted after each call: `Schema::observe_all` takes many documents and counts it
+once.
 
 ## Static typing
 
@@ -183,7 +187,9 @@ Completion has to work on text that does not parse yet, so it proceeds in four s
    or `<<` after an operand is division or less-than, elsewhere it opens a regular expression
    or a template. Inside a comment, a regular expression or a template's text, nothing is
    suggested; inside a string, the values it may be compared with. Inside a backquoted name, a
-   quoted field name is completed, and the whole name is replaced.
+   quoted field name is completed, and the whole name is replaced. A text or a name that is not
+   closed yet is replaced up to the cursor alone: the next quote opens another, where it is on
+   another line, or where the line reads so (`replaced_to`).
 2. **The word at the cursor** becomes the replacement range. If the previous token ends an
    operand (a name, a literal, or a closing bracket) and is not `and`, `or` or `in`, and there is
    whitespace before the cursor, operators are suggested instead.
@@ -202,7 +208,8 @@ machinery as `$map(items, function($i){ $i.`.
 
 - **Diagnostics** combine the recovering parser's errors and annotation warnings with `W0201`
   for every field reference whose context is fully known (`Ty::is_known_objects`) but lacks the
-  field. A Levenshtein distance of at most 2 picks the "did you mean" suggestion. The walk also
+  field. A Levenshtein distance of at most 2 picks the "did you mean" suggestion, of 2²¹ names
+  compared at most in an expression (`Met`). The walk also
   reports every call of a `$name`, with whether the name is bound where it is called, and every
   name it binds (`:=`, parameters, `@`, `#`). A name bound in the scope hides the built-in or the
   declared function of its name there, and nowhere else.
@@ -288,3 +295,36 @@ machinery as `$map(items, function($i){ $i.`.
   counts. The innermost one must be the `(` of a call; its commas give the active parameter, one
   more after `~>`, which passes the first argument. The function is looked up among the
   declared host functions, then in the built-in catalog.
+
+## How the work grows
+
+A schema may list thousands of values, branches or definitions, and an expression name thousands
+of fields, so loading, inference and each service take about twice the time for twice the input.
+What makes it so:
+
+- Each of many is looked for in a set, not among all those found before it: values
+  (`values::Values`), the shapes of a type (`Gathered`), the names in scope (`Places`), the shapes
+  that list a field (`Having`). The set is made only past a few of them, from 16 to 128: most
+  schemas have a value or two in a place, and a set of these takes longer to make than to search.
+- What many say of one thing is gathered and joined once. The load joins the branches of an
+  `anyOf` at once, and what they say of one field, of one pattern or of any other field, as joined
+  one by one, each would be compared with all that those before it said. A long list of a
+  definition's references or examples takes what is added without a look, and loses what it has
+  twice once the definition is read (`FEW_LISTED`).
+- A definition is read once for an answer, however many places refer to it (`shape::Once`, and
+  `Joined`, `Given` and `Below` in `typing.rs`): in a syntax tree each field may be any of hundreds
+  of definitions, whose fields may each be any of them again. `Summaries` keeps the types in words
+  likewise, as each may be an array of any of them, eight levels deep.
+- What is a product by nature is bounded: names tested against patterns, and the copies that a load
+  makes of what one part of a schema says for another, by [the load's
+  budget](../guides/schema.md#1-infer-a-schema-from-samples); names compared for a "did you mean";
+  the length of a type in words (`Words::ROOM`); and the paths that `uses` lists. Each name that an
+  expression reads doubles those of a recursive schema whose values may be arrays of one another
+  (`a.b`, `a[].b`, `[].a.b`, `[].a[].b`), so past a weight (`Found::MOST`) what is under a
+  definition is listed once, at the nearest path.
+
+The forms that grew faster, or could, are under `schemas` in `benches/growth.json`. A unit test runs
+each at one size and at twice it, and counts what is looked at (`counted::looked`), which is the same
+on any machine: twice the input may take at most 2.25 times the looks. A form whose work is a product
+says why, and is left out. `cargo xtask growth --schema .` gives the times. How long the answers of
+`uses` and of the list of fields may be is item #29 of [roadmap 0.41](roadmap.md).

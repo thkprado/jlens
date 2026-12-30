@@ -55,9 +55,11 @@ const PROBE: &str = include_str!("ab_probe.rs");
 /// The probe of `--mode schema`.
 const SCHEMA_PROBE: &str = include_str!("ab_schemas.rs");
 
-/// The probe crate, depending on the crate `{crate}` of the checkout at `{checkout}`. Its own
-/// `[workspace]` keeps it out of the repository's workspace; the profile is the repository's
-/// release profile.
+/// The program of `cargo xtask growth --schema`.
+const GROWTH_PROBE: &str = include_str!("growth_schemas.rs");
+
+/// The probe crate, depending on the crates of the checkout at `{checkout}`. Its own `[workspace]`
+/// keeps it out of the repository's workspace; the profile is the repository's release profile.
 const MANIFEST: &str = r#"[package]
 name = "jlens-ab-probe"
 version = "0.0.0"
@@ -71,7 +73,7 @@ name = "{bin}"
 path = "main.rs"
 
 [dependencies]
-{crate} = { path = "{checkout}/crates/{crate}" }
+{crates}
 serde_json = "1"
 {extra}
 
@@ -94,11 +96,22 @@ const OPTIONS: &str = "let options = Options::default();";
 /// `Sources::read_item` (0.24); left out for a revision whose `jlens-core` has no `read_item`.
 const ITEMS_ALONE: (&str, &str) = ("    // ab: items alone {\n", "    // ab: }\n");
 
+/// What a program does.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Program {
+    /// It evaluates the cases of `benches/cases.json`.
+    #[default]
+    Evaluate,
+    /// It loads schemas ([`SCHEMA_PROBE`]).
+    Load,
+    /// It loads schemas and asks the language service, of more and more ([`GROWTH_PROBE`]).
+    Growth,
+}
+
 /// What a program is besides its revision. The allocator and the step limit are B's alone.
 #[derive(Clone, Copy, Default)]
 struct Variant {
-    /// Whether it loads schemas ([`SCHEMA_PROBE`]), and evaluates nothing.
-    schema: bool,
+    program: Program,
     mimalloc: bool,
     max_steps: Option<u64>,
     /// In milliseconds.
@@ -164,6 +177,10 @@ pub fn run(args: &[String]) -> Result<()> {
         bail!("--mode is `evaluate`, `document`, `source` or `schema`, not {mode:?}");
     }
     let schema = mode == "schema";
+    let program = match schema {
+        true => Program::Load,
+        false => Program::Evaluate,
+    };
     if schema && (b_max_steps.is_some() || timeout.is_some()) {
         bail!("--b-max-steps and --timeout limit an evaluation, and --mode schema has none");
     }
@@ -178,7 +195,7 @@ pub fn run(args: &[String]) -> Result<()> {
         work.build(
             a,
             Variant {
-                schema,
+                program,
                 timeout,
                 ..Variant::default()
             },
@@ -186,7 +203,7 @@ pub fn run(args: &[String]) -> Result<()> {
         work.build(
             b,
             Variant {
-                schema,
+                program,
                 mimalloc: b_allocator == "mimalloc",
                 max_steps: b_max_steps,
                 timeout,
@@ -274,6 +291,24 @@ A is {a}, B is {b}{with}{both}"
     Ok(())
 }
 
+/// Runs the program of `cargo xtask growth --schema` against the crates of `rev`, with `args`.
+pub fn growth(rev: &str, args: &[String]) -> Result<()> {
+    let work = Work::new(None)?;
+    let variant = Variant {
+        program: Program::Growth,
+        ..Variant::default()
+    };
+    let program = work.build(rev, variant)?;
+    let status = Command::new(&program)
+        .args(args)
+        .status()
+        .with_context(|| format!("running {}", program.display()))?;
+    if !status.success() {
+        bail!("the program of {rev} failed");
+    }
+    Ok(())
+}
+
 /// The directory of one run, `target/ab/run-<process id>`, removed when the run ends.
 struct Work {
     dir: PathBuf,
@@ -322,9 +357,11 @@ impl Work {
     fn build(&self, rev: &str, with: Variant) -> Result<PathBuf> {
         // Programs that differ in probe, allocator, step limit or target are kept apart.
         let mut variant = String::new();
-        if with.schema {
-            variant.push_str("-schema");
-        }
+        variant.push_str(match with.program {
+            Program::Evaluate => "",
+            Program::Load => "-schema",
+            Program::Growth => "-growth",
+        });
         if with.mimalloc {
             variant.push_str("-mimalloc");
         }
@@ -384,12 +421,15 @@ impl Work {
         // The program's name is the run's own, so that runs building at once do not overwrite
         // each other's in the shared target directory.
         let bin = format!("probe-{}", std::process::id());
-        let (probe, library) = with.probe();
+        let (probe, crates) = with.probe();
+        let crates = crates.iter().map(|name| {
+            let checkout = path(checkout);
+            format!("{name} = {{ path = \"{checkout}/crates/{name}\" }}")
+        });
         fs::write(
             crate_dir.join("Cargo.toml"),
             MANIFEST
-                .replace("{crate}", library)
-                .replace("{checkout}", &path(checkout))
+                .replace("{crates}", &crates.collect::<Vec<_>>().join("\n"))
                 .replace("{bin}", &bin)
                 .replace(
                     "{extra}",
@@ -422,19 +462,24 @@ impl Work {
         let has = |file: &str, function: &str| -> Result<bool> {
             Ok(fs::read_to_string(checkout.join(file))?.contains(function))
         };
-        if with.schema {
-            if !has("crates/jlens-schema/src/jsonschema.rs", "fn load_asking(")? {
+        match with.program {
+            Program::Evaluate if !has("crates/jlens-core/src/value.rs", "fn read_item(")? => {
+                let (begin, end) = ITEMS_ALONE;
+                let (Some(start), Some(stop)) = (source.find(begin), source.find(end)) else {
+                    bail!(
+                        "the probe has no lines {begin:?} and {end:?} around its items read alone"
+                    );
+                };
+                source.replace_range(start..stop + end.len(), "");
+            }
+            Program::Load if !has("crates/jlens-schema/src/jsonschema.rs", "fn load_asking(")? => {
                 bail!(
                     "--mode schema loads by `SchemaLoader::load_asking`, which {rev} does not \
                      have (0.33.0 was the first)"
-                );
+                )
             }
-        } else if !has("crates/jlens-core/src/value.rs", "fn read_item(")? {
-            let (begin, end) = ITEMS_ALONE;
-            let (Some(start), Some(stop)) = (source.find(begin), source.find(end)) else {
-                bail!("the probe has no lines {begin:?} and {end:?} around its items read alone");
-            };
-            source.replace_range(start..stop + end.len(), "");
+            // Of an older revision, the build tells what it does not have.
+            _ => {}
         }
         if with.mimalloc {
             source.push_str(MIMALLOC);
@@ -465,11 +510,12 @@ impl Work {
 }
 
 impl Variant {
-    /// The program's source, and the crate of its revision that it measures.
-    fn probe(self) -> (&'static str, &'static str) {
-        match self.schema {
-            true => (SCHEMA_PROBE, "jlens-schema"),
-            false => (PROBE, "jlens-core"),
+    /// The program's source, and the crates of its revision that it uses.
+    fn probe(self) -> (&'static str, &'static [&'static str]) {
+        match self.program {
+            Program::Evaluate => (PROBE, &["jlens-core"]),
+            Program::Load => (SCHEMA_PROBE, &["jlens-schema"]),
+            Program::Growth => (GROWTH_PROBE, &["jlens-core", "jlens-schema"]),
         }
     }
 }

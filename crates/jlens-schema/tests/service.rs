@@ -202,6 +202,123 @@ fn value_completion_offers_the_left_hand_sides_enumeration() {
     );
 }
 
+/// A text or a quoted name not closed yet is replaced up to the cursor: the next quote, which opens
+/// another, closes it only as the lexer reads the expression until the user writes the end.
+#[test]
+fn completion_of_a_text_not_closed_keeps_what_follows() {
+    let schema = Schema::from_json_schema(&json!({
+        "type": "object",
+        "properties": {
+            "status": {"enum": ["open", "on hold"]},
+            "op": {"enum": ["+=", "="]},
+            "items": {"type": "array", "items": {"type": "object", "properties": {
+                "kind": {"enum": ["book", "toy"]},
+                "odd name": {"type": "number"},
+                "first one": {"type": "number"}
+            }}}
+        }
+    }))
+    .unwrap();
+    let svc = LanguageService::new(Some(schema));
+    let cases = [
+        // The next quote is on another line.
+        (
+            "$s := status = \"op|\n$k := items[kind = \"book\"];",
+            "$s := status = \"open\"\n$k := items[kind = \"book\"];",
+        ),
+        (
+            "status = 'op|\r\nor items.kind = 'toy'",
+            "status = 'open'\r\nor items.kind = 'toy'",
+        ),
+        (
+            "items[`odd|\nand `first one` > 1]",
+            "items[`odd name`\nand `first one` > 1]",
+        ),
+        // It is on the same line, and opens the next text.
+        (
+            r#"status = "op| and items[kind = "book"]"#,
+            r#"status = "open" and items[kind = "book"]"#,
+        ),
+        (
+            r#"status = "op| and items.kind = """#,
+            r#"status = "open" and items.kind = """#,
+        ),
+        (
+            r#"status = "op| and items.kind = "-5""#,
+            r#"status = "open" and items.kind = "-5""#,
+        ),
+        (
+            r#"status = "op| and items.kind = "book"#,
+            r#"status = "open" and items.kind = "book"#,
+        ),
+        (
+            r#"(status = "op|) and items.kind in ["book", "toy"]"#,
+            r#"(status = "open") and items.kind in ["book", "toy"]"#,
+        ),
+        (
+            r#"status in ["op|, "on hold"]"#,
+            r#"status in ["open", "on hold"]"#,
+        ),
+        (
+            r#"status = "op| and op = '=' and items.kind = "toy""#,
+            r#"status = "open" and op = '=' and items.kind = "toy""#,
+        ),
+        (
+            "«{status = \"op|} is what \"it\" is»",
+            "«{status = \"open\"} is what \"it\" is»",
+        ),
+        (
+            "items[`odd| > 1 and `first one` > 1]",
+            "items[`odd name` > 1 and `first one` > 1]",
+        ),
+        // The quote closes the text, as the one that an editor writes with the first does, though
+        // the rest is not written to its end, or lacks an operator.
+        (r#"status = "op|""#, r#"status = "open""#),
+        (
+            r#"status = "op|" and items[kind = "#,
+            r#"status = "open" and items[kind = "#,
+        ),
+        (
+            r#"status = "op|" and items.kind = ""#,
+            r#"status = "open" and items.kind = ""#,
+        ),
+        (
+            r#"status = "op|" items.kind = "toy""#,
+            r#"status = "open" items.kind = "toy""#,
+        ),
+        (
+            r#"status = "op|xyz" and items.kind = "toy""#,
+            r#"status = "open" and items.kind = "toy""#,
+        ),
+        (
+            r#"status = "o|n hold" /* it's */"#,
+            r#"status = "open" /* it's */"#,
+        ),
+        (
+            "«{status = \"op|\"} is what it's»",
+            "«{status = \"open\"} is what it's»",
+        ),
+        (
+            "items[`odd|` > 1 and `first one` > 1]",
+            "items[`odd name` > 1 and `first one` > 1]",
+        ),
+        // A value that an operator is in.
+        (
+            r#"op = "|+=" and items.kind = "toy""#,
+            r#"op = "+=" and items.kind = "toy""#,
+        ),
+        (r#"op = "+|=""#, r#"op = "+=""#),
+    ];
+    for (marked, expected) in cases {
+        let (text, offset) = cursor(marked);
+        let completions = svc.complete(&text, offset);
+        let (range, item) = (completions.range, &completions.items[0]);
+        let (before, after) = (&text[..range.start], &text[range.end..]);
+        let completed = format!("{before}{}{after}", item.insert_text);
+        assert_eq!(completed, expected, "{marked}");
+    }
+}
+
 #[test]
 fn completion_items_carry_types_docs_and_ranges() {
     let svc = service();
@@ -3797,6 +3914,49 @@ fn a_context_path_reads_the_items_a_step_reads() {
     }
 }
 
+/// The variables are offered from the nearest to the cursor outwards, each once: those that a
+/// function sees though they are assigned after it are outside of it, and the ones that a
+/// transform around it sees are outside of that one.
+#[test]
+fn variables_are_offered_from_the_nearest_outwards() {
+    let svc = LanguageService::new(None);
+    // The cursor is marked with `^`, as `|` writes a transform.
+    let names = |marked: &str| {
+        let items = svc.complete(&marked.replace('^', ""), marked.find('^').unwrap());
+        let variables = items.items.iter();
+        let variables = variables.filter(|i| i.kind == CompletionKind::Variable);
+        let names: Vec<&str> = variables.map(|i| i.label.as_str()).collect();
+        names.join(" ").replace(" $ $$", "")
+    };
+    for (marked, expected) in [
+        ("($a := 1; $b := 2; $^)", "$b $a"),
+        // Each name once, where it was bound last.
+        ("($a := 1; $b := 2; $a := 3; $^)", "$a $b"),
+        (
+            "($a := 1; $f := function($v) { $^ }; $b := 2)",
+            "$v $f $b $a",
+        ),
+        (
+            "($a := 1; $f := function($v) { $map(a, function($w) { $^ }) }; $b := 2)",
+            "$w $v $f $b $a",
+        ),
+        // One that `$map` calls at once does not see what is assigned after it.
+        ("($map(a, function($v) { $^ }); $b := 2)", "$v"),
+        // What the transform sees, a function in it does not see again.
+        (
+            "($t := |$|{'z': ($m := 1; $f := function($v) { $^ }; $n := 2)}|; $b := 1)",
+            "$v $f $n $m $t $b",
+        ),
+        // But for a name bound again since.
+        (
+            "($t := |$|{'z': ($b := 1; $f := function($v) { $^ })}|; $b := 1)",
+            "$v $f $b $t",
+        ),
+    ] {
+        assert_eq!(names(marked), expected, "{marked}");
+    }
+}
+
 /// A callback over an array of arrays is given arrays, which its items were taken for; and what
 /// may be a function has no type to show (0.40 #59).
 #[test]
@@ -3850,4 +4010,130 @@ fn a_variable_declared_again_replaces_the_first() {
     // A variable with no schema replaces one that has one.
     let service = service.with_variable("x", None);
     assert_eq!(service.diagnostics("$x.a").len(), 0);
+}
+
+/// Each of a few definitions may be an array of any of them, so that each level told all of them
+/// again (five took seconds, and ten the memory): each is told once at each level, and an array
+/// that would make the type long is `array` alone.
+#[test]
+fn arrays_of_any_definition_are_told_in_a_short_text() {
+    let over =
+        |schema: &Value| LanguageService::new(Some(Schema::from_json_schema(schema).unwrap()));
+    let scalars = ["string", "number", "boolean", "null", "object"];
+    for count in [2, 4, 40] {
+        let any: Vec<Value> = (0..count)
+            .map(|i| json!({"$ref": format!("#/$defs/d{i}")}))
+            .collect();
+        let array = |i: usize| {
+            let own: Vec<&str> = (0..5)
+                .filter(|bit| (i % 31 + 1) >> bit & 1 == 1)
+                .map(|bit| scalars[bit])
+                .collect();
+            let of: Vec<Value> = any.iter().cloned().chain([json!({"type": own})]).collect();
+            json!({"type": "array", "items": {"anyOf": of}})
+        };
+        let defs: serde_json::Map<String, Value> =
+            (0..count).map(|i| (format!("d{i}"), array(i))).collect();
+        let service = over(&json!({
+            "type": "object", "properties": {"v": {"$ref": "#/$defs/d0"}}, "$defs": defs
+        }));
+        let listed = service.fields();
+        let field = listed.iter().find(|f| f.path == "v").unwrap();
+        let hover = service.hover("v", 1).unwrap().contents;
+        let offered = service.complete("", 0).items;
+        let offered = offered.iter().find(|item| item.label == "v").unwrap();
+        for told in [
+            &field.type_summary,
+            &hover,
+            offered.detail.as_ref().unwrap(),
+        ] {
+            assert!(
+                told.contains("array<") && told.len() < 1_200,
+                "{count}: {} bytes",
+                told.len()
+            );
+        }
+    }
+    // One that holds itself is told as before, eight levels deep.
+    let tree = over(&json!({
+        "type": "object", "properties": {"v": {"$ref": "#/$defs/tree"}},
+        "$defs": {"tree": {"type": ["array", "string"], "items": {"$ref": "#/$defs/tree"}}}
+    }));
+    let levels = (0..8).fold("string | array".to_owned(), |inner, _| {
+        format!("string | array<{inner}>")
+    });
+    assert_eq!(tree.fields()[1].type_summary, levels);
+    // An array that is told already is told once, though another of its length has no room.
+    let array = |items: Value| json!({"types": ["array"], "items": items});
+    let of = |names: &[&str]| json!({"types": [], "references": names});
+    let field = |shape: Value| json!({"shape": shape, "required": false, "presence": 0.0});
+    let schema = json!({
+        "samples": 0,
+        "root": {"types": ["object"], "fields": {
+            "one": field(of(&["tree"])), "either": field(of(&["tree", "twin"]))
+        }},
+        "definitions": {
+            "flags": array(json!({"types": ["boolean"]})),
+            "names": array(json!({"types": ["string"]})),
+            "tree": {
+                "types": ["boolean", "number", "string", "array", "object"],
+                "items": of(&["tree"]), "references": ["flags", "names"]
+            },
+            "twin": array(of(&["tree"]))
+        }
+    });
+    let schema: Schema = serde_json::from_value(schema).unwrap();
+    let told: Vec<String> = (schema.fields().into_iter())
+        .filter(|field| ["one", "either"].contains(&field.path.as_str()))
+        .map(|field| field.type_summary)
+        .collect();
+    assert!(told.len() == 2 && told[0].len() > 600);
+    assert_eq!(told[0], told[1]);
+}
+
+/// What some of the values of a definition are is told of a field that may be `null` besides, where
+/// the object that has it is itself one of some of the values.
+#[test]
+fn a_field_of_some_objects_tells_what_some_of_its_values_are() {
+    let node = json!({ "$ref": "#/$defs/node" });
+    let schema = json!({
+        "type": "object",
+        "properties": { "node": node },
+        "$defs": { "node": { "anyOf": [
+            { "type": "object", "properties": {
+                "next": { "anyOf": [{ "type": "null" }, node] },
+                "same": node,
+            } },
+            { "if": { "minLength": 1 }, "then": { "enum": ["A", "B"] } },
+        ] } },
+    });
+    let service = LanguageService::new(Some(Schema::from_json_schema(&schema).unwrap()));
+    for text in [
+        "node = |",
+        "node.same = |",
+        "node.next = |",
+        "node.next.next = |",
+    ] {
+        let values = labels(&service, text, Some(CompletionKind::Value));
+        assert_eq!(values, [r#""A""#, r#""B""#], "{text}");
+    }
+}
+
+/// `**` leads to what some of the values are of a value that only some of the objects are known to
+/// have, as the path that names it does.
+#[test]
+fn every_value_below_has_what_some_of_the_values_are_at_any_depth() {
+    let some = |then: Value| json!({ "if": { "minProperties": 1 }, "then": then });
+    let object =
+        |name: &str, value: Value| json!({ "type": "object", "properties": { name: value } });
+    let inside = some(object("inside", json!({ "enum": ["A", "B"] })));
+    let schema = object("outside", some(object("between", inside)));
+    let service = LanguageService::new(Some(Schema::from_json_schema(&schema).unwrap()));
+    for path in ["outside.between", "outside.*", "outside.**", "**"] {
+        let fields = labels(&service, &format!("{path}.|"), Some(CompletionKind::Field));
+        assert!(fields.contains(&"inside".to_owned()), "{path}: {fields:?}");
+        let values = format!("{path}.inside = |");
+        let values = labels(&service, &values, Some(CompletionKind::Value));
+        assert_eq!(values, [r#""A""#, r#""B""#], "{path}");
+    }
 }

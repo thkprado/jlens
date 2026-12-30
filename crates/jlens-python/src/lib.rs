@@ -392,7 +392,7 @@ impl Expression {
         let source = &*self.source;
         // The evaluation, the audit's explanation and its JSON form run detached.
         let (result, audit) = detached(py, || {
-            let (result, tree) =
+            let (result, mut tree) =
                 self.inner
                     .evaluate_audited(input.0.as_ref(), &bindings, &options, &audit_options);
             // The result, the input and the values the audit captures nest up to 1,000 levels,
@@ -412,12 +412,9 @@ impl Expression {
                 );
             }
             let explanation = audit::explain(&tree);
-            let json = serde_json::to_value(&tree);
+            convert::audit_spans_to_chars(source, &mut tree);
+            let json = serde_json::to_value(&tree).map(|tree| convert::Owned(Some(tree)));
             audit::drop_tree(tree);
-            let json = json.map(|mut tree| {
-                convert::audit_spans_to_chars(source, &mut tree);
-                convert::Owned(Some(tree))
-            });
             let lines = serde_json::to_value(&explanation).map(|lines| convert::Owned(Some(lines)));
             (result, Some((json, lines, explanation.to_string())))
         });

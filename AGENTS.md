@@ -96,6 +96,13 @@ cargo xtask java                                  # after touching jlens-java, j
   - The Wasm package converts every offset to UTF-16, in both directions (`convert.rs`).
 - **No tracer, no cost.** Keep tracing hooks off the untraced hot path in `eval.rs`; see
   ADR 0004.
+- **Twice the input, about twice the work**, in evaluations, loads and the language service. Do not
+  look for each of many among all those found before it: in `jlens-schema` use `values.rs`,
+  `Gathered`, `Places` or a set of its own, made only where there are many. Join what many branches
+  say at once, and read a definition once however many places refer to it (`Once`). A form that
+  could grow faster goes into `benches/growth.json`: those under `schemas` are counted by a unit
+  test of `jlens-schema`, by calls of `counted::looked` where a list is searched, and `cargo xtask
+  growth [--schema .]` gives the times.
 - **`unsafe` is forbidden** (workspace lint `unsafe_code = "forbid"`), but for one exception the
   maintainer decided, which `jlens-capi`'s `tests/no_unsafe.rs` checks: the C API's
   `#[unsafe(no_mangle)]` (ADR 0021). The lint does not apply to `jlens-regress`,

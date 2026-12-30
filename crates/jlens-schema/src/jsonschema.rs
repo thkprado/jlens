@@ -23,14 +23,15 @@ use jlens_core::clone_json;
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue, json};
 
+use crate::counted::looked;
 use crate::kept::{keep, keyword_copies, value_copies};
 use crate::shape::{
     Definitions, Field, JsonType, LOST, MAX_LEVELS, OtherFields, Pattern, Schema, Shape, UNKNOWN,
-    same_value,
 };
 use crate::uri::{
     is_absolute, is_file, is_relative_path, percent_decode, relative, resolve, split_fragment,
 };
+use crate::values::{Values, keep_first, unite};
 use conditions::{
     Defined, add_all, add_condition, any_fields, are_lost, doubt, doubt_items, gives_all, is_named,
     is_open, is_told, items_at, keep_rest, limit, limit_beside, lose, lose_fields, lose_items,
@@ -1326,6 +1327,9 @@ struct Copies {
     cut: bool,
     /// Whether a shape waits for all that is said of its place to be read ([`settle`]).
     unsettled: bool,
+    /// Whether a long list of the document or the definition being read may have the same twice
+    /// ([`FEW_LISTED`]).
+    repeated: bool,
 }
 
 impl Copies {
@@ -1335,6 +1339,7 @@ impl Copies {
             left: values.saturating_mul(STEPS_PER_VALUE),
             cut: false,
             unsettled: false,
+            repeated: false,
         }
     }
 
@@ -1367,7 +1372,9 @@ impl Copies {
         }
         let most = self.left / STEPS_PER_VALUE / count as u64;
         let weight = (most > 0).then(|| shapes_within(shape, most)).flatten();
-        self.left -= weight.map_or(most, |weight| weight * count as u64) * STEPS_PER_VALUE;
+        let weight_of_all = weight.map_or(most, |weight| weight * count as u64);
+        looked(weight_of_all as usize);
+        self.left -= weight_of_all * STEPS_PER_VALUE;
         self.cut |= weight.is_none();
         weight.is_some()
     }
@@ -1375,6 +1382,7 @@ impl Copies {
     /// Counts `steps` in the budget, and tells whether it had room for them.
     fn spend(&mut self, steps: u64) -> bool {
         let within = steps <= self.left;
+        looked(steps as usize);
         self.left = self.left.saturating_sub(steps);
         self.cut |= !within;
         within
@@ -2121,25 +2129,30 @@ impl<'d> Importer<'d> {
             Some(root) if self.plan.kept[root] => Shape::referring(self.define(root, ROOT)),
             _ => self.import(document, Depth::default())?,
         };
-        let root_waits = std::mem::take(&mut self.shape_copies.unsettled);
+        let root_waits = self.leave_once(&mut root);
         // The definitions found on the way, and those their own shapes refer to; and those of them
         // where a shape waits for all to be read, by their places.
         let mut waiting = Vec::new();
         while let Some((name, target)) = self.pending.pop() {
-            let shape = self.import(target, Depth::default())?;
+            let mut shape = self.import(target, Depth::default())?;
+            let waits = self.leave_once(&mut shape);
             let (at, _) = self.definitions.insert_full(name, shape);
-            if std::mem::take(&mut self.shape_copies.unsettled) {
-                waiting.push((at, target));
+            if let Some(repeated) = waits {
+                waiting.push((at, target, repeated));
             }
         }
-        if root_waits || !waiting.is_empty() {
+        if root_waits.is_some() || !waiting.is_empty() {
             let defined = Defined::new(&self.definitions, &mut self.shape_copies);
-            if root_waits {
+            if let Some(repeated) = root_waits {
+                self.shape_copies.repeated = repeated;
                 settle(&mut root, &defined, &mut self.shape_copies);
                 self.note_cut(document, false);
             }
-            for (at, target) in waiting {
-                settle(&mut self.definitions[at], &defined, &mut self.shape_copies);
+            for (at, target, repeated) in waiting {
+                let mut shape = std::mem::take(&mut self.definitions[at]);
+                self.shape_copies.repeated = repeated;
+                settle(&mut shape, &defined, &mut self.shape_copies);
+                self.definitions[at] = shape;
                 self.note_cut(target, false);
             }
         }
@@ -2155,6 +2168,17 @@ impl<'d> Importer<'d> {
             definitions: std::mem::take(&mut self.definitions),
         };
         Ok((schema, report))
+    }
+
+    /// Leaves each once in the long lists of `shape`, the document or a definition, once it is
+    /// read ([`FEW_LISTED`]). Where something in it waits to be settled ([`settle`]), gives whether
+    /// what waits may have the same twice: that is in none of these lists yet.
+    fn leave_once(&mut self, shape: &mut Shape) -> Option<bool> {
+        let repeated = std::mem::take(&mut self.shape_copies.repeated);
+        if repeated {
+            drop_repeats(shape);
+        }
+        std::mem::take(&mut self.shape_copies.unsettled).then_some(repeated)
     }
 
     /// The name of the definition that target `target` is, which is read later. `reference`
@@ -2480,6 +2504,7 @@ impl<'d> Importer<'d> {
         {
             self.readings += 1;
         }
+        looked(1);
         // Whether the schema is copied beside the keywords of another, which hold for it too.
         let inherited = self.inherit.take() == Some(address(node));
         let map = match node {
@@ -2692,6 +2717,7 @@ impl<'d> Importer<'d> {
         if let Some(JsonValue::Array(examples)) = keyword_of(map, "examples") {
             let examples = examples.iter().map(|value| keep("examples", value));
             shape.examples = examples.collect::<Result<_, _>>()?;
+            self.shape_copies.repeated |= shape.examples.len() > FEW_LISTED;
         }
         if let Some(d) = keyword_of(map, "x-jlens-domain").and_then(JsonValue::as_str) {
             shape.domain = Some(d.to_owned());
@@ -3569,6 +3595,7 @@ fn either_inner(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     // What is said beside a branch of values that are not all its own is another branch.
     let others: Vec<Shape> = branches.iter_mut().flat_map(other_branches).collect();
     branches.extend(others);
+    looked(branches.len());
     // A field that the objects of a branch do not have is what the others say, where one has it.
     if branches.iter().any(|branch| branch.absent) {
         branches.retain(|branch| !branch.absent);
@@ -3585,7 +3612,7 @@ fn either_inner(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
         let mut out = Shape::default();
         for mut branch in branches {
             if !shape_only_refers(&branch) {
-                annotate(&mut out, &mut branch);
+                copies.repeated |= annotate(&mut out, &mut branch);
             }
             out.partial |= branch.partial;
             out.elsewhere |= branch.elsewhere;
@@ -3702,7 +3729,8 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     if branches.len() == 1 {
         return branches.pop().unwrap_or_default();
     }
-    // The values listed, where every branch lists them, a branch of `null` alone listing one.
+    // The values listed, where every branch lists them, a branch of `null` alone listing one: of
+    // all the branches, which may be many of one value each, and then each once.
     let mut values: Option<Vec<JsonValue>> = Some(Vec::new());
     let mut listed = false;
     let mut values_inferred = false;
@@ -3715,23 +3743,16 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     let refers = branches.iter().any(|b| !b.references.is_empty());
     let mut positions = positions_of_either(&mut branches, copies);
     let fields = fields_of_either(&mut branches, copies);
+    let others = others_of_either(&mut branches, copies);
     let mut out = Shape::default();
     for mut branch in branches {
         match (&mut values, branch.enumeration.take()) {
-            (Some(all), Some(values)) => {
+            (Some(all), Some(mut values)) => {
                 listed = true;
                 values_inferred |= branch.enumeration_inferred;
-                for value in values {
-                    if !all.contains(&value) {
-                        all.push(value);
-                    }
-                }
+                all.append(&mut values);
             }
-            (Some(all), None) if branch.types == [JsonType::Null] => {
-                if !all.contains(&JsonValue::Null) {
-                    all.push(JsonValue::Null);
-                }
-            }
+            (Some(all), None) if branch.types == [JsonType::Null] => all.push(JsonValue::Null),
             _ => values = None,
         }
         // The fields and the items are read as alternatives, so their shapes are taken: `merge`
@@ -3750,6 +3771,7 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
         }
         merge(&mut out, branch, copies);
     }
+    out.other_fields = others;
     for (name, (shape, required)) in fields {
         if let Some(field) = out.fields.get_mut(&name) {
             field.shape = shape;
@@ -3782,7 +3804,8 @@ fn either_of(mut branches: Vec<Shape>, copies: &mut Copies) -> Shape {
     }
     out.prefix_items = positions;
     copies.unsettled |= some_others | no_arrays;
-    if let Some(values) = values.filter(|_| listed) {
+    if let Some(mut values) = values.filter(|_| listed) {
+        keep_first(&mut values);
         out.enumeration = Some(values);
         out.enumeration_inferred = values_inferred;
     }
@@ -3830,6 +3853,114 @@ fn fields_of_either(
             (name, (shape, required))
         })
         .collect()
+}
+
+/// The fields that `branches` do not list, for an object that has the shape of one of them or
+/// another ([`either_others`]); `None` where they say nothing of their fields. They are taken from
+/// the branches.
+fn others_of_either(branches: &mut [Shape], copies: &mut Copies) -> Option<Box<OtherFields>> {
+    let silent = |s: &Shape| s.fields.is_empty() && s.other_fields.is_none();
+    if branches.iter().all(silent) {
+        return None;
+    }
+    // An object of which nothing is told may have any field, beside one that tells of its own.
+    let others = branches.iter_mut().filter_map(|branch| {
+        let others = branch.other_fields.take();
+        let any = others.is_none() && branch.is_object() && branch.fields.is_empty();
+        others
+            .map(|others| *others)
+            .or_else(|| any.then(any_fields))
+    });
+    let others: Vec<OtherFields> = others.collect();
+    (!others.is_empty()).then(|| Box::new(either_others(others, copies)))
+}
+
+/// The other fields of an object that has those of one of `all` or another: it may have a field
+/// that any of them may have, with the shape that one gives or another ([`either`]), and one that
+/// says nothing of it leaves it unknown. A pattern takes the rest of those that do not have it
+/// too, copied within the load's budget: past it, the object may have any field, of which nothing
+/// is known.
+///
+/// What many say of one pattern, or of the rest, is joined at once: joined one by one, each would
+/// be joined with what all those before it say.
+fn either_others(mut all: Vec<OtherFields>, copies: &mut Copies) -> OtherFields {
+    if all.len() < 2 {
+        return all.pop().unwrap_or_default();
+    }
+    if all.iter().any(are_lost) {
+        return lost_fields();
+    }
+    let join = |mut shapes: Vec<Shape>, copies: &mut Copies| match shapes.len() {
+        0 | 1 => shapes.pop(),
+        _ => Some(either(shapes, copies)),
+    };
+    // The shapes of each pattern, each with which of `all` gives it.
+    let mut patterns: IndexMap<String, Vec<(usize, Shape)>> = IndexMap::new();
+    for (at, other) in all.iter_mut().enumerate() {
+        for (pattern, shape) in other.patterns.drain(..) {
+            patterns.entry(pattern).or_default().push((at, shape));
+        }
+    }
+    // Those whose rest says something, and those whose rest says nothing, by what it is said of
+    // ([`Shape::partial`], [`Shape::elsewhere`]): what is told of the value later goes by that.
+    let mut rests: Vec<Option<Box<Shape>>> = all.into_iter().map(|other| other.rest).collect();
+    let (mut telling, mut open) = (Vec::new(), <[Vec<usize>; 4]>::default());
+    for (at, rest) in rests.iter().enumerate() {
+        match rest {
+            Some(rest) if rest.says_nothing() => {
+                open[usize::from(rest.partial) + 2 * usize::from(rest.elsewhere)].push(at);
+            }
+            Some(_) => telling.push(at),
+            None => {}
+        }
+    }
+    let after = |list: &[usize], at: usize| list.partition_point(|other| *other <= at);
+    // The rest of those before the first that has the pattern, which no other pattern asks for
+    // apart: they come in the order of the first that has each.
+    let (mut before, mut joined) = (None::<Shape>, 0);
+    let mut out = OtherFields::default();
+    for (pattern, shapes) in patterns {
+        let first = shapes[0].0;
+        let new = rests[joined..first].iter_mut().filter_map(Option::take);
+        before = join(
+            before.into_iter().chain(new.map(|rest| *rest)).collect(),
+            copies,
+        );
+        joined = first;
+        let own: Vec<usize> = shapes.iter().map(|(at, _)| *at).collect();
+        let is_own = |at: &usize| own.binary_search(at).is_ok();
+        let telling = telling[after(&telling, first)..].iter();
+        let telling = telling.filter(|at| !is_own(at)).filter_map(|at| {
+            let rest = rests[*at].as_deref()?;
+            Some((*at, rest))
+        });
+        // In the order of `all`, which both lists are in.
+        let mut shapes = shapes.into_iter().map(|(_, shape)| shape);
+        let mut of_all = Vec::with_capacity(own.len());
+        for (at, rest) in before.iter().map(|rest| (0, rest)).chain(telling) {
+            let taken = own.len() - shapes.len();
+            let sooner = own.partition_point(|own| *own < at) - taken;
+            of_all.extend(shapes.by_ref().take(sooner));
+            let Some(rest) = copies.copy(rest) else {
+                return lost_fields();
+            };
+            of_all.push(rest);
+        }
+        of_all.extend(shapes);
+        // One that says nothing says what many of them do.
+        for (of, open) in open.iter().enumerate() {
+            if open[after(open, first)..].iter().any(|at| !is_own(at)) {
+                let mut nothing = Shape::default();
+                (nothing.partial, nothing.elsewhere) = (of & 1 != 0, of & 2 != 0);
+                of_all.push(nothing);
+            }
+        }
+        let shape = join(of_all, copies).unwrap_or_default();
+        out.patterns.push((pattern, shape));
+    }
+    let new = rests.into_iter().flatten().map(|rest| *rest);
+    out.rest = join(before.into_iter().chain(new).collect(), copies).map(Box::new);
+    out
 }
 
 /// The shapes that `branches` give to each of the fields `names`, all those that any of them
@@ -4119,7 +4250,8 @@ fn items_from(first: usize, positions: &mut [Shape], items: &Shape, copies: &mut
 fn narrow_enumeration(shape: &mut Shape, values: Vec<JsonValue>, inferred: bool) {
     match &mut shape.enumeration {
         Some(mine) => {
-            mine.retain(|v| values.iter().any(|w| same_value(v, w)));
+            let theirs = Values::of(&values);
+            mine.retain(|value| theirs.contains(value));
             shape.enumeration_inferred &= inferred;
         }
         None => {
@@ -4214,7 +4346,7 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
             std::mem::swap(shape, &mut other);
             swap_annotations(shape, &mut other);
         }
-        annotate(shape, &mut other);
+        copies.repeated |= annotate(shape, &mut other);
         shape.hidden |= other.hidden;
         limit(&mut other);
         return add_condition(shape, other, copies);
@@ -4225,7 +4357,8 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
         lose(shape);
     }
     if shape.lost {
-        return annotate(shape, &mut other);
+        copies.repeated |= annotate(shape, &mut other);
+        return;
     }
     if let Some(conditions) = other.conditions.take() {
         add_all(shape, conditions.said, holds == Holds::Either);
@@ -4250,7 +4383,8 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
             if holds == Holds::Both {
                 keep_rest(shape, !other.references.is_empty(), &a, &b, copies);
                 if shape.lost {
-                    return annotate(shape, &mut other);
+                    copies.repeated |= annotate(shape, &mut other);
+                    return;
                 }
             }
             union_others(&mut a, *b, holds, copies);
@@ -4289,8 +4423,14 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
             shape.bounded = shape.implied && bounded;
         }
     }
+    let own = shape.references.len();
+    copies.repeated |= own > FEW_LISTED;
+    let has = |shape: &Shape, name: &String| {
+        looked(own);
+        shape.references[..own].contains(name)
+    };
     for name in take(&mut other.references) {
-        if !shape.references.contains(&name) {
+        if own > FEW_LISTED || !has(shape, &name) {
             shape.references.push(name);
         }
     }
@@ -4384,11 +4524,7 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
         }
         (Holds::Both, _, None) | (Holds::Either, None, None) => {}
         (Holds::Either, Some(mine), Some(values)) => {
-            for value in values {
-                if !mine.contains(&value) {
-                    mine.push(value);
-                }
-            }
+            unite(mine, values);
             shape.enumeration_inferred |= other.enumeration_inferred;
         }
         (Holds::Either, Some(_), None) if they_refer => {}
@@ -4409,7 +4545,7 @@ fn merge_as_inner(shape: &mut Shape, mut other: Shape, holds: Holds, copies: &mu
             shape.enumeration_inferred = false;
         }
     }
-    annotate(shape, &mut other);
+    copies.repeated |= annotate(shape, &mut other);
     drop_left_out(shape);
 }
 
@@ -4432,13 +4568,37 @@ fn others_in_both(shape: &mut Shape, other: &Shape, copies: &mut Copies) {
     }
 }
 
-/// Gives to `shape` the annotations of `other`, which another schema of its values has, where it
-/// has none of its own: what says what the values are for, not what they may be.
-fn annotate(shape: &mut Shape, other: &mut Shape) {
-    for example in other.examples.drain(..) {
-        if !shape.examples.contains(&example) {
-            shape.examples.push(example);
+/// How many a list of a shape has, the definitions that it refers to or its examples, from which
+/// on what another schema adds to it is not looked for among them: each of thousands of branches
+/// would be looked for among those of all the others. The load drops what is there twice once it
+/// has read the schema ([`drop_repeats`]).
+const FEW_LISTED: usize = 64;
+
+/// Leaves each once in the long lists of `root` and of the shapes inside it.
+fn drop_repeats(root: &mut Shape) {
+    let mut pending = vec![root];
+    while let Some(shape) = pending.pop() {
+        if shape.references.len() > FEW_LISTED {
+            let names: IndexSet<String> = shape.references.drain(..).collect();
+            shape.references = names.into_iter().collect();
         }
+        if shape.examples.len() > FEW_LISTED {
+            keep_first(&mut shape.examples);
+        }
+        let (inside, of_some) = shape.inside_mut();
+        pending.extend(inside.chain(of_some));
+    }
+}
+
+/// Gives to `shape` the annotations of `other`, which another schema of its values has, where it
+/// has none of its own: what says what the values are for, not what they may be. Tells whether an
+/// example may be there twice ([`Copies::repeated`]).
+fn annotate(shape: &mut Shape, other: &mut Shape) -> bool {
+    let mut examples = std::mem::take(&mut other.examples);
+    let repeated = shape.examples.len() > FEW_LISTED && !examples.is_empty();
+    match repeated {
+        true => shape.examples.append(&mut examples),
+        false => unite(&mut shape.examples, examples),
     }
     for (keyword, value) in other.extensions.drain(..) {
         shape.extensions.entry(keyword).or_insert(value);
@@ -4453,6 +4613,7 @@ fn annotate(shape: &mut Shape, other: &mut Shape) {
     shape.format = format.or(their_format);
     shape.description = description.or(their_description);
     shape.label = label.or(their_label);
+    repeated
 }
 
 /// Swaps the annotations of the two ([`annotate`]).
@@ -4466,21 +4627,20 @@ fn swap_annotations(shape: &mut Shape, other: &mut Shape) {
     swap(&mut shape.label, &mut other.label);
 }
 
-/// Adds the other fields of `other` to those of `shape`: an object may have a field either
-/// may have. A pattern of one takes the other's rest too, where that has one. Where one or the
-/// other holds (`holds`), a field has the shape that one gives or the other ([`either`]): one
-/// that says nothing of it leaves it unknown; where both hold, a field has both shapes, and an
-/// object that one closes to other fields is closed. The rest a pattern takes is copied, within
-/// the load's budget: past it, the object may have any field, of which nothing is known.
+/// Adds the other fields of `other` to those of `shape`: an object may have a field either may
+/// have. Where one or the other holds (`holds`), [`either_others`]; where both hold, a field has
+/// both shapes, a pattern of one takes the other's rest too, where that has one, and an object
+/// that one closes to other fields is closed. The rest a pattern takes is copied, within the
+/// load's budget: past it, the object may have any field, of which nothing is known.
 fn union_others(shape: &mut OtherFields, other: OtherFields, holds: Holds, copies: &mut Copies) {
+    if holds == Holds::Either {
+        *shape = either_others(vec![std::mem::take(shape), other], copies);
+        return;
+    }
     if are_lost(shape) || are_lost(&other) {
         *shape = lost_fields();
         return;
     }
-    let join = |a: &mut Shape, b: Shape, copies: &mut Copies| match holds {
-        Holds::Both => merge_all(a, b, copies),
-        Holds::Either => *a = either(vec![std::mem::take(a), b], copies),
-    };
     // Joins the rest of one to each pattern of the other that is not one of its own too (`both`);
     // `false` past the budget.
     type Patterns = [(String, Shape)];
@@ -4489,40 +4649,39 @@ fn union_others(shape: &mut OtherFields, other: OtherFields, holds: Holds, copie
             rest.is_none_or(|rest| {
                 let alone = patterns.iter_mut().zip(both).filter(|(_, both)| !**both);
                 alone.map(|((_, p), _)| p).all(|p| {
-                    let rest = copies.copy(rest).map(|rest| join(p, rest, copies));
+                    let rest = copies.copy(rest).map(|rest| merge_all(p, rest, copies));
                     rest.is_some()
                 })
             })
         };
     let (mut patterns, mut theirs) = (std::mem::take(&mut shape.patterns), other.patterns);
-    let in_both = |patterns: &Patterns, others: &Patterns| -> Vec<bool> {
-        let others: HashSet<&str> = others.iter().map(|(pattern, _)| pattern.as_str()).collect();
-        (patterns.iter())
-            .map(|(pattern, _)| others.contains(pattern.as_str()))
-            .collect()
+    // Where each of theirs is among mine.
+    let mut mine_in_both = vec![false; patterns.len()];
+    let places: Vec<Option<usize>> = {
+        let mine = patterns.iter().enumerate();
+        let mine: HashMap<&str, usize> = mine.map(|(at, (p, _))| (p.as_str(), at)).collect();
+        let places = theirs.iter().map(|(p, _)| mine.get(p.as_str()).copied());
+        places.collect()
     };
-    let (mine_in_both, theirs_in_both) = (in_both(&patterns, &theirs), in_both(&theirs, &patterns));
+    (places.iter().flatten()).for_each(|at| mine_in_both[*at] = true);
+    let theirs_in_both: Vec<bool> = places.iter().map(Option::is_some).collect();
     let within = join_rest(&mut patterns, other.rest.as_deref(), &mine_in_both, copies)
         && join_rest(&mut theirs, shape.rest.as_deref(), &theirs_in_both, copies);
     if !within {
         *shape = lost_fields();
         return;
     }
-    for (pattern, p) in theirs {
-        match patterns.iter_mut().find(|(q, _)| *q == pattern) {
-            Some((_, q)) => join(q, p, copies),
+    for ((pattern, p), at) in theirs.into_iter().zip(places) {
+        match at {
+            Some(at) => merge_all(&mut patterns[at].1, p, copies),
             None => patterns.push((pattern, p)),
         }
     }
     shape.patterns = patterns;
-    shape.rest = match (shape.rest.take(), other.rest, holds) {
-        (Some(mut a), Some(b), _) => {
-            join(&mut a, *b, copies);
-            Some(a)
-        }
-        (a, b, Holds::Either) => a.or(b),
-        (_, _, Holds::Both) => None,
-    };
+    shape.rest = shape.rest.take().zip(other.rest).map(|(mut a, b)| {
+        merge_all(&mut a, *b, copies);
+        a
+    });
 }
 
 impl Shape {
@@ -4564,6 +4723,7 @@ impl Shape {
             count: 0,
             objects: 0,
             strings: 0,
+            seen: false,
             scalars: 0,
             distinct: None,
             common_format: None,

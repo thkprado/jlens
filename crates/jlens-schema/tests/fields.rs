@@ -214,6 +214,53 @@ fn an_override_refuses_the_old_names_and_jlens_marks() {
     assert_eq!(o, Override::default());
 }
 
+/// Where a value may have one of many shapes, a field is told as where it may have one of a few: of
+/// no known type, and not required, where one of them is an object of which no field is told.
+#[test]
+fn a_field_of_one_of_many_shapes_is_as_of_one_of_a_few() {
+    let field = |count: usize, open: bool| {
+        // A definition that leads back to itself is a shape apart, wherever a `$ref` gives it.
+        let of = |name: &str, more: Value| {
+            let (mut shape, again) = (json!({"type": "object"}), format!("#/$defs/{name}"));
+            shape["properties"] = more;
+            shape["properties"]["next"] = json!({"$ref": again});
+            (name.to_owned(), shape)
+        };
+        let text = json!({"f": {"type": "string"}});
+        let mut definitions: Vec<_> = (0..count)
+            .map(|n| of(&format!("d{n}"), text.clone()))
+            .collect();
+        definitions.push(of("other", json!({"f": {"type": "number"}, "g": {}})));
+        if open {
+            let again = json!({"$ref": "#/$defs/open"});
+            definitions.push((
+                "open".to_owned(),
+                json!({"type": ["object", "array"], "items": again}),
+            ));
+        }
+        let names = definitions.iter().map(|(name, _)| name);
+        let branches: Vec<Value> = names
+            .map(|name| json!({"$ref": format!("#/$defs/{name}")}))
+            .collect();
+        let definitions: serde_json::Map<_, _> = definitions.into_iter().collect();
+        let written = json!({"anyOf": branches, "$defs": definitions});
+        let fields = listed(&SchemaLoader::new().load(&written).unwrap().0);
+        ["f", "g"].map(|name| fields.get(name).map(|f| (f.types.clone(), f.required)))
+    };
+    let (text, number) = (JsonType::String, JsonType::Number);
+    for count in [2, 100] {
+        let told = field(count, false);
+        let expected = [vec![number, text], vec![]].map(|types| Some((types, Some(false))));
+        assert_eq!(told, expected, "{count}");
+        let unknown = Some((vec![], Some(false)));
+        assert_eq!(
+            field(count, true),
+            [unknown.clone(), unknown],
+            "{count}, with one of any fields"
+        );
+    }
+}
+
 #[test]
 fn a_recursive_schema_down_to_where_it_repeats() {
     let schema = Schema::from_json_schema(&json!({
@@ -299,4 +346,116 @@ fn the_example_of_the_guides() {
              "extensions": {"x-attribute-id": "A17"}}
         ])
     );
+}
+
+/// What each of many branches says of the fields that it does not list is joined at once: the
+/// answer is that of the branches joined two by two, one in another.
+#[test]
+fn branches_joined_at_once_as_two_by_two() {
+    let text = json!({"type": "string"});
+    let objects = [
+        json!({"patternProperties": {"^a": text}, "additionalProperties": false}),
+        json!({"patternProperties": {"^a": {"type": "number"}}, "additionalProperties": false}),
+        json!({"patternProperties": {"^a": text}}),
+        json!({"patternProperties": {"^b": {"type": "boolean"}}, "additionalProperties": {"type": "number"}}),
+        json!({"additionalProperties": text}),
+        json!({"additionalProperties": false}),
+        json!({}),
+        json!({"patternProperties": {"^a": {}}, "additionalProperties": false}),
+        json!({"patternProperties": {"^b": {"type": "null"}, "^a": text}, "additionalProperties": {"type": "array"}}),
+        json!({"properties": {"ab": text}, "additionalProperties": false}),
+    ];
+    let told = |document: &Value| {
+        let schema = Schema::from_json_schema(document).unwrap();
+        let fields = schema.fields().into_iter();
+        let fields = fields.map(|f| (f.path, (f.types, f.required, f.some_values)));
+        fields.collect::<BTreeMap<_, _>>()
+    };
+    let object = |at: usize| {
+        let mut object = objects[at].clone();
+        object["type"] = json!("object");
+        object
+    };
+    for all in 0..objects.len().pow(3) {
+        let [a, b, c] = [0, 1, 2].map(|n| object(all / objects.len().pow(n) % objects.len()));
+        let once = told(&json!({"anyOf": [a, b, c]}));
+        let apart = told(&json!({"anyOf": [{"anyOf": [a, b]}, c]}));
+        assert_eq!(once, apart, "{a} {b} {c}");
+    }
+}
+
+/// The branches say of the fields that a pattern matches, or of any other field, what they would
+/// say of a field that they list.
+#[test]
+fn a_pattern_of_the_branches_is_read_as_a_field_of_theirs() {
+    let values = [
+        json!({}),
+        json!({"type": "string"}),
+        json!({"enum": ["a", 1, {}]}),
+        json!({"properties": {"b": {"type": "number"}}}),
+        json!({"type": ["object", "null"], "properties": {"c": {}}}),
+        json!({"items": {"type": "boolean"}, "dependentRequired": {"d": ["e"]}}),
+        json!({"examples": [1]}),
+        json!({"$ref": "#/$defs/node", "description": "One of a list."}),
+        json!({"if": {"required": ["b"]}, "then": {"type": "object"}}),
+    ];
+    let node = json!({"type": "object", "properties": {"next": {"$ref": "#/$defs/node"}}});
+    let count = values.len();
+    for all in 0..count.pow(3) {
+        let each = [0, 1, 2].map(|n| &values[all / count.pow(n) % count]);
+        let load = |branches: Value| {
+            let document = json!({"anyOf": branches, "$defs": {"node": node}});
+            Schema::from_json_schema(&document).unwrap().root
+        };
+        let object = |keyword: &str, value: Value| json!({"type": "object", keyword: value});
+        let listing = |value: &Value| object("properties", json!({"a": value}));
+        let matching = |value: &Value| object("patternProperties", json!({"^a$": value}));
+        let others = |value: &Value| object("additionalProperties", value.clone());
+        let [a, b, c] = each;
+        // What the branches before the first with the pattern say of any field is joined once.
+        for (branches, listed) in [
+            (
+                [matching(a), matching(b), matching(c)],
+                each.map(listing).into(),
+            ),
+            (
+                [matching(a), others(b), others(c)],
+                each.map(listing).into(),
+            ),
+            (
+                [others(a), matching(b), others(c)],
+                each.map(listing).into(),
+            ),
+            (
+                [others(a), others(b), matching(c)],
+                json!([{"anyOf": [listing(a), listing(b)]}, listing(c)]),
+            ),
+        ] {
+            let (read, listed) = (load(branches.clone().into()), load(listed));
+            let (_, shape) = &read.other_fields.as_deref().unwrap().patterns[0];
+            assert_eq!(shape, &listed.fields["a"].shape, "{branches:?}");
+        }
+    }
+}
+
+/// What a schema says beside its branches of the fields that they do not give
+/// (`unevaluatedProperties`) is said of one that a pattern of a branch gives too: some of the
+/// objects are of another branch, which says nothing of it.
+#[test]
+fn what_is_said_beside_the_branches_reaches_the_patterns_of_one() {
+    let either = json!({"oneOf": [{"type": "object"}, {"properties": {"ab": {}}}]});
+    let pattern = |name: &str| json!({"patternProperties": {(name): {}}});
+    for branches in [
+        json!([pattern("^x-"), either]),
+        json!([either, pattern("^x-")]),
+        json!([pattern("^x-"), either, pattern("^y-"), either]),
+    ] {
+        let document = json!({"anyOf": branches, "unevaluatedProperties": {"examples": [1]}});
+        let schema = Schema::from_json_schema(&document).unwrap();
+        let others = schema.root.other_fields.as_deref().unwrap();
+        for (pattern, shape) in &others.patterns {
+            assert_eq!(shape.examples, [1], "{pattern} of {branches}");
+        }
+        assert_eq!(others.rest.as_ref().unwrap().examples, [1], "{branches}");
+    }
 }

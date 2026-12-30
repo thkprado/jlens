@@ -17,7 +17,7 @@ use crate::ast::{BinaryOp, FallbackOp, LambdaDef, Param, Slot, TransformDef};
 use crate::ast::{Group, Node, NodeKind, SlotId, SortTerm, Span, Stage, TemplatePart, walk_on};
 use crate::error::{Error, Result};
 use crate::lexer::Lit;
-use crate::offsets::Offsets;
+use crate::offsets::Positions;
 use crate::parser::{NODE, Purpose, Raw, RawKind, RawPart};
 use crate::signature::Signature;
 use crate::value::Visits;
@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) struct Processor<'a, 'p> {
-    src: &'a str,
+    positions: Positions<'a>,
     purpose: Purpose,
     /// What the work counts: the nodes it makes and those each pass visits.
     visits: &'a mut Visits<'p>,
@@ -38,7 +38,7 @@ pub(crate) struct Processor<'a, 'p> {
 impl<'a, 'p> Processor<'a, 'p> {
     pub fn new(src: &'a str, purpose: Purpose, visits: &'a mut Visits<'p>) -> Self {
         Processor {
-            src,
+            positions: Positions::new(src),
             purpose,
             visits,
             names_eval: false,
@@ -75,7 +75,7 @@ impl<'a, 'p> Processor<'a, 'p> {
             }
         }
         // Final pass: ids, labels of ancestor slots, UTF-16 positions and block frames.
-        let offsets = Offsets::new(self.src);
+        let offsets = self.positions.offsets();
         // The nodes of `$eval`'s text are not the expression's, which an audit describes (0.39
         // #19), and the text may call `$eval` under a name bound outside it.
         let untraced = self.purpose == Purpose::Eval;
@@ -103,7 +103,7 @@ impl<'a, 'p> Processor<'a, 'p> {
             if let Some(attrs) = node.held_attrs_mut() {
                 attrs.ancestor_label = attrs.ancestor.map(|s| slots[s].label.clone());
             }
-            node.place_group(&offsets);
+            node.place_group(offsets);
             node.trim_attrs();
             mark_frame(node, eval, visits)
         });
@@ -117,7 +117,7 @@ impl<'a, 'p> Processor<'a, 'p> {
     }
 
     fn error(&self, code: &str, span: Span, pos: usize) -> Error {
-        Error::new(code).located(self.src, span, pos)
+        Error::new(code).at(span, self.positions.at(pos))
     }
 
     /// The room for `nodes` more nodes, no more than the steps left can pay for.
@@ -180,7 +180,7 @@ impl<'a, 'p> Processor<'a, 'p> {
         }
         Error::new("U1001")
             .with("message", "The expression is nested too deeply")
-            .located(self.src, span, pos)
+            .at(span, self.positions.at(pos))
     }
 
     /// Every level of the tree passes this function's frame and that of the function its kind

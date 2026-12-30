@@ -5,13 +5,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use glob::{MatchOptions, Pattern};
+use glob::Pattern;
 use jlens_core::stack::with_headroom;
 use jlens_core::{FromObject, drop_json, parse_json};
 use jlens_schema::{FunctionDecl, JsonType, LanguageService, LoadReport, Schema, SchemaLoader};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::pattern;
 use crate::uri::uri_of;
 
 /// The name of the configuration file, at the root of a workspace folder.
@@ -85,12 +86,7 @@ impl Entry {
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
-        let options = MatchOptions {
-            case_sensitive: !cfg!(windows),
-            require_literal_separator: true,
-            require_literal_leading_dot: false,
-        };
-        self.pattern.matches_with(&relative.join("/"), options)
+        pattern::matches(self.pattern.as_str(), &relative.join("/"), !cfg!(windows))
     }
 
     /// The language service of these settings. Problems (a missing schema, an invalid variable

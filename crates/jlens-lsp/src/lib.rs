@@ -23,13 +23,19 @@
 //! another [`lsp_server::Connection`], such as an in-memory one.
 
 pub mod config;
+mod pattern;
 mod server;
+mod stdio;
 mod text;
 mod uri;
 
 pub use server::{Error, ExitBeforeShutdown, run, run_with};
 
 /// Runs the server over standard input and output, until the client asks it to exit.
+///
+/// A message that cannot be read, as one that is no JSON or nests more than 127 levels deep, is
+/// answered with an error, and the server goes on. Half a UTF-16 surrogate pair, which a text of the
+/// editor's may hold and no Rust string does, is read as U+FFFD.
 pub fn run_stdio() -> Result<(), Error> {
     run_stdio_with(config::Trust::Trusted)
 }
@@ -37,9 +43,5 @@ pub fn run_stdio() -> Result<(), Error> {
 /// Runs the server over standard input and output as [`run_stdio`] does, reading the schemas
 /// as `trust` allows ([`run_with`]).
 pub fn run_stdio_with(trust: config::Trust) -> Result<(), Error> {
-    let (connection, io_threads) = lsp_server::Connection::stdio();
-    run_with(&connection, trust)?;
-    drop(connection);
-    io_threads.join()?;
-    Ok(())
+    stdio::run(std::io::stdin(), std::io::stdout(), trust)
 }

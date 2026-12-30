@@ -857,7 +857,8 @@ fn reads() {
 }
 
 /// `jlens lsp` speaks the protocol on standard input and output, and exits when asked to; also
-/// with `--untrusted` (0.39 #50).
+/// with `--untrusted` (0.39 #50). Neither half a surrogate pair in a text nor a message that is not
+/// JSON ends it (0.41 #19).
 #[test]
 fn lsp_runs_a_language_server_session() {
     for args in [&["lsp"][..], &["lsp", "--untrusted"]] {
@@ -870,7 +871,8 @@ fn lsp_session(args: &[&str]) {
     let session = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
         r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
-        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"jsonata","version":1,"text":"$sum(1"}}}"#,
+        "{",
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"jsonata","version":1,"text":"'\ud83d' & $sum(1"}}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#,
         r#"{"jsonrpc":"2.0","method":"exit"}"#,
     ]
@@ -896,6 +898,7 @@ fn lsp_session(args: &[&str]) {
         stdout.contains(r#""code":"S0203""#),
         "diagnostics: {stdout}"
     );
+    assert!(stdout.contains(r#""code":-32700"#), "{stdout}");
 }
 
 /// `exit` before `shutdown` ends `jlens lsp` with exit code 1, as the protocol asks (0.39 #50).

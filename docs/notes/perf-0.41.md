@@ -1442,3 +1442,192 @@ are read, 14 of which that version could not read: they nest 139 to 501 levels, 
 are explained as it explains them once read, and 18 as they were when evaluated, which it did not: their result was `null`,
 and it read them as undefined. Written again, all are what they were, but for `undefinedOperands` in 34. Read back by the
 version that wrote it, an audit is the same in the cases of the suite and in 3.6 million random expressions.
+
+## #19: the language server, and quadratic time
+
+"Before" is `f8c17472`, the commit under the item's. On the M1 unless it says the Ryzen.
+
+### How it is counted
+
+A list searched for each of many items doubles its work twice where the input doubles once. `crate::counted::looked(n)`,
+which is nothing outside the unit tests, counts what a search looks at: the values, the shapes or the names compared, each
+once, or one for a look in a set. `twice_the_input_takes_about_twice_the_looks` loads, infers or asks each form of
+`benches/growth.json` (`schemas`) at one size and at twice it, and fails past 2.25 times the looks. It is the same on every
+machine, takes 3 s in four threads, and gives up at 100 million looks, as a form that grows again would take minutes. It only
+sees what counts itself: `cargo xtask growth --schema <revision>` times the same forms, and its exponent, 1 for
+proportional and 2 for the square, tells of the rest.
+
+### What grew with the square
+
+In milliseconds, by `cargo xtask growth --schema`. Those marked are products, bounded by the budget of a load or by the
+names that hints compare:
+
+| | 1,000, before | 4,000 | 16,000 | 1,000, after | 4,000 | 16,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| Load: two enums, either | 13.6 | 123 | 1,914 | 0.19 | 0.81 | 3.38 |
+| Load: two enums, both | 2.22 | 32.7 | 498 | 0.15 | 0.63 | 2.64 |
+| Load: two enums of objects, both | 17.4 | 273 | 4,382 | 0.65 | 2.64 | 12.9 |
+| Load: a const in each branch | 2.21 | 29.6 | 451 | 0.57 | 2.31 | 9.72 |
+| Load: two lists of examples | 8.00 | 123 | 1,914 | 0.25 | 1.08 | 4.46 |
+| Load: examples in each branch | 4.18 | 58.3 | 896 | 0.98 | 3.61 | 14.9 |
+| Load: values of one field in each branch | 3.15 | 33.6 | 472 | 1.52 | 6.14 | 30.3 |
+| Load: values of the items in each branch | 2.97 | 32.8 | 464 | 1.34 | 5.47 | 24.3 |
+| Load: values of a position in each branch | 3.20 | 33.8 | 472 | 1.58 | 6.49 | 31.0 |
+| Load: values of any other field in each branch | 576 | 36,772 |  | 1.19 | 4.87 | 23.1 |
+| Load: values of one pattern in each branch | 576 | 36,794 |  | 1.31 | 5.34 | 24.3 |
+| Load: a pattern in each branch | 37.1 | 143 | 237 | 2.10 | 9.52 | 43.8 |
+| Load: fields that each branch closes to a pattern (bounded) | 40.3 | 438 | 5,952 | 20.3 | 81.5 | 145 |
+| Load: a definition in each branch | 4.41 | 34.8 | 364 | 2.56 | 10.7 | 52.7 |
+| Load: a definition in each schema of all | 3.35 | 22.1 | 207 | 2.43 | 10.0 | 48.9 |
+| Load: a definition of many in each field (bounded) | 209 | 1,697 | 6,182 | 50.4 | 158 | 286 |
+| Inference: a field in each sample | 0.60 | 13.9 | 218 | 0.19 | 0.92 | 4.49 |
+| Inference: a field in each item of an array | 0.62 | 14.1 | 218 | 0.20 | 1.06 | 4.46 |
+| Warnings: a comparison with each value | 2,103 | 128,625 |  | 1.07 | 4.38 | 17.4 |
+| Warnings: a list of all the values | 4.46 | 65.4 | 996 | 0.36 | 1.45 | 5.90 |
+| Warnings: a field of many definitions | 8.26 | 142 | 2,747 | 0.53 | 2.57 | 13.0 |
+| Warnings: a field that none of many definitions has | 0.54 | 4.48 | 52.3 | 0.46 | 2.10 | 10.1 |
+| Warnings: an array of each field | 6.37 | 96.1 | 1,990 | 0.85 | 3.44 | 14.8 |
+| Warnings: variables bound and read | 1.80 | 16.5 | 192 | 1.17 | 4.76 | 19.8 |
+| Warnings: declared variables | 2.18 | 27.0 | 357 | 0.41 | 1.76 | 7.30 |
+| Warnings: declared functions | 4.13 | 44.3 | 558 | 1.54 | 6.15 | 25.7 |
+| Warnings: functions defined and called | 14.0 | 204 | 3,149 | 2.69 | 11.0 | 45.6 |
+| Warnings: unknown fields among as many (bounded) | 47.4 | 837 | 14,784 | 31.6 | 68.8 | 63.4 |
+| Completion: the values left of a list | 10.4 | 156 | 2,413 | 0.63 | 2.60 | 10.7 |
+| Completion: the fields of many definitions | 0.44 | 4.00 | 50.4 | 0.33 | 1.55 | 7.78 |
+| Completion: the values of a field of many definitions | 15.6 | 253 | 3,805 | 0.89 | 3.99 | 21.5 |
+| Completion: variables bound | 1.88 | 15.6 | 171 | 1.21 | 4.87 | 20.2 |
+| Hover: a field of many definitions | 6.91 | 130 | 2,363 | 0.55 | 2.48 | 13.2 |
+| `uses`: a field of many definitions | 2.71 | 39.8 | 614 | 0.35 | 1.68 | 9.31 |
+| The list of fields: those of many definitions | 3.79 | 48.4 | 720 | 1.03 | 4.89 | 28.8 |
+| `changes`: the values of a field | 0.52 | 2.28 | 9.21 | 0.37 | 1.59 | 6.53 |
+
+Ten other forms were in proportion already, or bounded, and take from 3% less to 2% more. One takes longer: a variable
+bound again and again, 0.66 ms for 1,000 times where it took 0.56, and 11.3 for 16,000 where it took 8.98, as each
+binding is now in a map of its name.
+
+### Definitions that may each be any of the others
+
+A syntax tree, or FHIR's resources: `any` is an `anyOf` of references to all the definitions, whose fields are of `any` in
+turn. Each place asked for what all of them say, for each of them. In milliseconds:
+
+| | 250, before | 500 | 1,000 | 2,000 | 250, after | 500 | 1,000 | 2,000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warnings about a field, `x.next.kind` | 16.0 | 88.5 | 511 | 3,307 | 0.37 | 0.75 | 1.54 | 3.18 |
+| About one of arrays | 15.1 | 83.3 | 490 | 3,228 | 0.33 | 0.69 | 1.46 | 3.07 |
+| Completion of the fields | 16.0 | 86.5 | 502 | 3,269 | 0.34 | 0.69 | 1.42 | 2.96 |
+| Of the values | 8.6 | 45.7 | 266 | 1,703 | 0.32 | 0.63 | 1.27 | 2.65 |
+| Of twenty fields | 22.8 | 122 | 722 | 4,780 | 0.12 | 0.21 | 0.42 | 0.88 |
+| A hover | 44.4 | 241 | 1,438 | 9,513 | 0.36 | 0.71 | 1.48 | 3.07 |
+| `uses` | 25.3 | 144 | 894 | 6,095 | 0.21 | 0.43 | 0.87 | 1.87 |
+| `uses`, of a value read whole | 31.7 | 181 | 1,118 | 7,622 | 0.33 | 0.68 | 1.37 | 2.97 |
+| The load | 1.24 | 2.73 | 6.53 | 14.3 | 1.14 | 2.28 | 4.55 | 9.26 |
+
+A definition is read once for an answer now, however many places refer to it. A probe asked the same of thirteen kinds of
+such schemas (arrays, tuples, `nullable`, other fields, patterns, conditions) with 110 expressions, which found three more
+places where each was read again: tuples told in words, and `*` and `**` over what only some of the values are.
+
+### Arrays of one another
+
+Told in words, the type of an array has that of its items, eight levels deep, and each level told all the definitions again.
+A few definitions, each an array of any of them:
+
+| | The list of fields, before | The types in it | After | |
+|---|---:|---:|---:|---:|
+| Two definitions, 310 bytes | 0.63 ms | 26 KB | 0.012 ms | 2.2 KB |
+| Three, 509 bytes | 20.7 ms | 559 KB | 0.021 ms | 2.5 KB |
+| Four, 747 bytes | 254 ms | 4,817 KB | 0.034 ms | 2.1 KB |
+
+A hover over one took 0.26, 1.7 and 12.6 ms, of 5, 80 and 535 KB, and takes 0.010 to 0.026 for 0.7 KB; over one of forty
+definitions, 1.65 ms. An array is told once at each level, and as `array` alone past 120 characters for each level around it.
+
+Each name that an expression reads of a recursive schema whose values may be arrays of one another doubles the paths of its
+`uses`: `a.b` may be `a[].b`, `[].a.b` or `[].a[].b`. With `a.a.a…`:
+
+| Names | Before | Paths | After | Paths |
+|---:|---:|---:|---:|---:|
+| 8 | 0.67 ms | 1,278 | 0.59 ms | 1,278 |
+| 12 | 11.9 ms | 20,478 | 10.7 ms | 20,478 |
+| 16 | 239 ms | 327,678 | 52.8 ms | 61,689 |
+| 100 | | | 62.6 ms | 61,856 |
+
+Past a weight, the paths are listed again from the start by the nearest first, and what is under a definition once. The first
+version changed the order as it passed the weight, and lost the plain path, `a.a.a`, whose definition it had listed under an
+array; a unit test has it.
+
+### The server, and `check`
+
+| | Before | After |
+|---|---:|---:|
+| `check --schema` of ten comparisons with an `enum` of 20,000 values | 7,380 ms | 6.9 ms |
+| `check --json` of a file with 2,500 errors | 20.7 ms | 15.1 ms |
+| With 10,000 | 169 ms | 22.4 ms |
+| With 40,000, 160 KB | 2,477 ms | 82.7 ms |
+| An edit at 1,000 places at once, through the server | 10.5 ms | 3.6 ms |
+| At 4,000 | 126 ms | 14.1 ms |
+| At 16,000 | 1,903 ms | 60.1 ms |
+| 1,000 warnings in one line, through the server | 11.8 ms | 4.2 ms |
+| 4,000 | 139 ms | 16.1 ms |
+| 16,000 | 2,091 ms | 63.8 ms |
+| `check -f` of a file whose folder is tested against a pattern of six `*a` | 150 ms | 5.9 ms |
+| Of eight | 2,250 ms | 5.9 ms |
+| Of nine | 7,591 ms | 6.3 ms |
+
+On the Ryzen, `check -f` of 40,000 warnings in as many lines takes 309 ms, where it took 5,078: the line and the column of
+each were counted from the start of the file, by the engine and again by the command.
+
+The audit of an expression in Python, by the wheel of each, of conditions with a text of one letter:
+
+| Conditions | `e`, before | After | `é`, before | After |
+|---:|---:|---:|---:|---:|
+| 1,000 | 4.7 ms | 4.6 ms | 10.9 ms | 3.1 ms |
+| 2,000 | 5.5 ms | 5.5 ms | 39.6 ms | 5.7 ms |
+| 4,000 | 11.3 ms | 11.4 ms | 149 ms | 11.8 ms |
+| 8,000 | 23.3 ms | 23.5 ms | 579 ms | 24.4 ms |
+
+### Where there are few
+
+Most schemas list a few values, and most values have one shape. A set costs more there than it saves, so each is made past
+a number of them (16 to 128) and boxed. Both versions in one program, medians of fifteen rounds, 99 answers over the store's
+order and eight real schemas: 3.0% less time in the geometric mean. By what is asked: completions −6.1%, lists of fields
+−13.3%, warnings −1.3%, loads −1.2%, schemas written 0.0%, and `uses` +10.9%, 1 to 8% where it lists hundreds of paths. Where
+it lists a few it takes 0.1 to 0.6 µs more, whatever they are.
+
+| | Before | After | |
+|---|---:|---:|---:|
+| Warnings about `$count(items) > 2` | 2.51 µs | 2.58 µs | +2.9% |
+| About the shipping rule | 38.0 µs | 40.1 µs | +5.5% |
+| About a rule with three wrong names | 18.7 µs | 11.6 µs | −38.3% |
+| A completion after `env.*.`, of tox | 119 µs | 73.0 µs | −38.4% |
+| After `compilerOptions.`, of a `tsconfig.json` | 56.8 µs | 52.6 µs | −7.5% |
+| A hover over `items.unitPrice` | 2.32 µs | 1.81 µs | −21.9% |
+| The list of the fields of a GitHub workflow | 134 µs | 116 µs | −13.0% |
+| Of tox | 4,501 µs | 3,525 µs | −21.7% |
+| `uses` of `customer.name` | 0.68 µs | 0.80 µs | +17.6% |
+| `uses` of `$`, of a GitHub workflow | 224 µs | 232 µs | +3.5% |
+| Of `$`, of `cargo-make`'s | 204 µs | 219 µs | +7.4% |
+| `parse_recover` of an expression with 60 errors | 6.10 µs | 3.77 µs | −38.2% |
+
+The load, by `cargo xtask ab f8c17472 . --mode schema`: 2,000 definitions 24.1 and 24.3 ms (+0.6%), 300 branches 25.8 and
+25.9 (+0.4%), 100 documents 9.73 and 9.70 (−0.3%). An evaluation, by `cargo xtask ab f8c17472 .`: 25 cases from 2.2% less to
+1.1% more, their noise, as its path did not change.
+
+The module is 820 KiB gzipped, where it was 802. Compared function by function, by the names that `cargo rustc` leaves in it, it
+has 53 KB more of code: 33 in `jlens-schema` itself, and 14 in hash tables, which are generated for each type of key and value.
+It had come to 825: a sort of the shapes of the branches, which came in order already, was 3.5 KB of code, and the lexer's scan,
+generated for each function that called it with empty closures, 2.
+
+### How the two versions were compared
+
+- Random schemas and expressions, both versions in one program, every answer: some 15,000 a minute in one process, and two
+  million while the item was made. The same with every bound of "a few" at 1 (`FEW`, `FEW_LISTED`), so that small schemas take
+  the paths of long lists. What differs is explained: what branches say of a pattern or of any other field, read as what they
+  say of a listed one; a value that an `enum` itself has twice; examples there twice; and types cut.
+- The 1,084 schemas of SchemaStore at `abb9eed8`: reports, the schemas as they are read and written, 1.27 million fields,
+  and the services at 6,700 places, with eight expressions at each. Seven completions after `**.` offer more, or in another
+  order, as meant.
+- That second comparison found what the first had not: in `buf`'s schema, whose rule lists 73 examples, a `then` and an
+  `else` that both refer to it gave each example twice. A long list lost what it had twice before what the conditions say
+  was joined to it, and not after. The random schemas list a handful of values: **real ones have the lengths that a
+  generator does not.**
+- An answer may grow by its length, as the types of arrays in words and the paths of `uses` did. A count of looks says
+  nothing of that, and the time does.

@@ -22,9 +22,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use indexmap::{IndexMap, IndexSet};
 
 use super::{
-    Copies, Holds, add_types, annotate, any_length, either, is_closed, knows_items, merge_all,
-    one_number, other_shapes, union_others,
+    Copies, FEW_LISTED, Holds, add_types, annotate, any_length, drop_repeats, either, is_closed,
+    knows_items, merge_all, one_number, other_shapes, union_others,
 };
+use crate::counted::looked;
 use crate::shape::{
     Conditions, Definitions, Field, JsonType, LOST, MAX_LEVELS, OtherFields, Pattern, Shape,
     UNKNOWN,
@@ -230,6 +231,7 @@ pub(super) fn add_condition(shape: &mut Shape, mut said: Shape, copies: &mut Cop
 
 /// [`add_condition`], for what is said of the values of `said` alone.
 fn add_one(shape: &mut Shape, mut said: Shape, copies: &mut Copies) {
+    looked(1);
     // Nothing adds a field to the objects that do not have it.
     if shape.absent {
         return;
@@ -275,7 +277,10 @@ pub(super) fn add_all(shape: &mut Shape, mut conditions: Vec<Shape>, partial: bo
     let mine = &mut shape.conditions.get_or_insert_default().said;
     match mine.is_empty() {
         true => *mine = conditions,
-        false => mine.append(&mut conditions),
+        false => {
+            looked(conditions.len());
+            mine.append(&mut conditions);
+        }
     }
 }
 
@@ -744,6 +749,10 @@ pub(super) fn settle(root: &mut Shape, defined: &Defined, copies: &mut Copies) {
         let of_some = of_some.filter(|shape| shape.holds_shapes() || bounds(shape));
         pending.extend(of_some.map(|shape| (shape, levels, MOST_AROUND)));
     }
+    // Before shapes are compared: what waited had its lists as they were joined.
+    if std::mem::take(&mut copies.repeated) {
+        drop_repeats(root);
+    }
     if told {
         say_once(root, copies);
     }
@@ -1009,14 +1018,27 @@ fn settle_place_inner(shape: &mut Shape, defined: &Defined, copies: &mut Copies)
     }
 }
 
-/// Whether all that `said`, a condition of `shape`, says is that the values have the shape of
-/// definitions that they have the shape of anyway.
-fn refers_alike(said: &Shape, shape: &Shape) -> bool {
+/// Whether all that `said`, a condition of a shape, says is that the values have the shape of
+/// definitions that they have the shape of anyway, as `refers` tells of each.
+fn refers_alike(said: &Shape, refers: &dyn Fn(&str) -> bool) -> bool {
     let mut references = said.references.iter();
     said.types.is_empty()
         && !said.lost
         && !said.holds_shapes()
-        && references.all(|name| shape.references.contains(name))
+        && references.all(|name| refers(name))
+}
+
+/// Whether a name is one of `names`, looked for in a set where there are many.
+fn among(names: &[String]) -> impl Fn(&str) -> bool {
+    let many = names.len() > FEW_LISTED;
+    let set: Option<HashSet<&str>> = many.then(|| names.iter().map(String::as_str).collect());
+    move |name| match &set {
+        Some(set) => set.contains(name),
+        None => {
+            looked(names.len());
+            names.iter().any(|one| one == name)
+        }
+    }
 }
 
 /// Adds to `shape` what was said beside it of its values. It is left there where nothing tells what
@@ -1026,7 +1048,10 @@ fn add_said(shape: &mut Shape, defined: &Defined, copies: &mut Copies) {
         return;
     }
     let mut said = shape.conditions.take().unwrap_or_default().said;
-    said.retain(|said| !refers_alike(said, shape));
+    if !said.is_empty() {
+        let refers = among(&shape.references);
+        said.retain(|said| !refers_alike(said, &refers));
+    }
     if shape.types.is_empty() && !said.is_empty() {
         match defined.reached(&shape.references, copies) {
             None => return lose(shape),
@@ -1129,13 +1154,16 @@ fn add_said(shape: &mut Shape, defined: &Defined, copies: &mut Copies) {
         .copied()
         .collect();
     let common = |m: &&Definition| m.types.iter().any(|t| types.contains(t));
+    let others = (said.iter_mut()).flat_map(|said| std::mem::take(&mut said.references));
+    let mut others: Vec<String> = others.collect();
+    if !others.is_empty() {
+        let refers = among(&shape.references);
+        others.retain(|name| !refers(name));
+    }
     let mut added: IndexSet<String> = IndexSet::new();
-    for name in said
-        .iter_mut()
-        .flat_map(|said| std::mem::take(&mut said.references))
-    {
+    for name in others {
         let name = [name];
-        if added.contains(&name[0]) || shape.references.contains(&name[0]) {
+        if added.contains(&name[0]) {
             continue;
         }
         let Some(reached) = defined.reached(&name, copies) else {

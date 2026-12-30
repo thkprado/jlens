@@ -1624,6 +1624,9 @@ proptest! {
     #[test]
     fn what_is_inferred_takes_its_samples(samples in samples(), overrides in types_given()) {
         let mut schema = Schema::infer(&samples);
+        let mut one_by_one = Schema::new();
+        samples.iter().for_each(|sample| one_by_one.observe(sample));
+        prop_assert_eq!(&one_by_one, &schema);
         let read_back = |schema: &Schema| {
             let written = schema.to_json_schema();
             let (read, report) = SchemaLoader::new().load(&written).unwrap();

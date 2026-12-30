@@ -163,8 +163,9 @@ Monaco.
 ## Positions
 
 The server counts positions in UTF-16 code units, the protocol's default, or in bytes when the
-client offers UTF-8 (`general.positionEncodings`). Documents are synchronized incrementally.
-Positions past the end of a line or of the document are clamped to it, as the protocol requires.
+client offers UTF-8 (`general.positionEncodings`). A line ends with `\n`, `\r\n` or a `\r` alone.
+Documents are synchronized incrementally. Positions past the end of a line or of the document are
+clamped to it, as the protocol requires.
 
 ## Errors
 
@@ -173,3 +174,7 @@ request is answered with an `InternalError`, and a panic while it handles a noti
 as checking a document after a change) is logged with `window/logMessage`. The panic itself is
 printed on the standard error, which editors keep in the server's log. Please report it, with
 the text of the document.
+
+A message that the server cannot read, as one that is no JSON or nests more than 127 levels deep,
+is answered with an error, and the server goes on to the next. Half a UTF-16 surrogate pair in a
+text, as an editor may send where an edit cut an emoji in two, is read as U+FFFD.

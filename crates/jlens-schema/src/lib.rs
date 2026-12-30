@@ -45,7 +45,12 @@
 //! assert!(warnings[0].message.contains("did you mean `login`"));
 //! ```
 
+// The program of `cargo xtask growth --schema`, a module of the tests, names the crate.
+#[cfg(test)]
+extern crate self as jlens_schema;
+
 mod changes;
+mod counted;
 mod jsonschema;
 mod kept;
 mod rename;
@@ -54,6 +59,7 @@ mod shape;
 mod typing;
 mod uri;
 mod uses;
+mod values;
 
 pub use changes::{Change, EnumChange, PathChanges, UseChanges, UsesChanges};
 pub use rename::{RenameEdit, Renamed, Unsure, UnsureReason};

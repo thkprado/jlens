@@ -1961,6 +1961,28 @@ def test_audit_spans_count_code_points():
     assert span in list(outputs(captured["audit"]["root"]))
 
 
+def test_audit_spans_of_a_long_expression_take_no_longer_outside_ascii():
+    # Each was counted from the start of the text: those of 8,000 conditions with an accent took
+    # ten times what the whole audit takes. Both audits run here, so that their ratio tells.
+    def audited(letter):
+        source = "[" + ", ".join(f"a{n} = '{letter}'" for n in range(3_000)) + "]"
+        expr = Expression(source)
+        times = []
+        for _ in range(3):
+            started = time.perf_counter()
+            audit = expr.evaluate_with_audit({"a0": 1})
+            times.append(time.perf_counter() - started)
+        return source, audit["audit"]["root"]["children"], min(times)
+
+    _, _, plain = audited("e")
+    source, nodes, accented = audited("\u00e9")
+    assert len(nodes) == 3_000
+    for node in nodes:
+        span = node["span"]
+        assert source[span["start"] : span["end"]] == node["source"]
+    assert accented < 4 * plain
+
+
 def test_builtins():
     assert Expression("($f := $max; $map(items, $string) ~> $f())").builtins() == [
         "map",

@@ -12,6 +12,11 @@
 //!
 //! The times of `node benches/compare/growth.mjs`, the same cases in jsonata-js, come out in the
 //! same format, on the inputs that `--write-inputs` leaves in `target/growth`.
+//!
+//! `--schema REV` times the forms under `schemas` instead, with the `jlens-schema` of a revision
+//! (`.` is the working tree): what a schema's load takes, and what the language service does
+//! (`growth_schemas.rs`, whose head says how a form is written). The unit tests of `jlens-schema`
+//! count what each of them looks at.
 
 use std::fs;
 use std::hint::black_box;
@@ -22,6 +27,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use jlens_core::{Bindings, Document, Expression, Options};
 use serde_json::{Map, Value, json};
+
+use crate::ab;
 
 /// The sizes of a run, unless `--sizes` gives others.
 const SIZES: [usize; 4] = [1_000, 4_000, 16_000, 64_000];
@@ -37,10 +44,11 @@ const BUDGET: Duration = Duration::from_secs(4);
 /// that leave a cache, and a sort about 1.1.
 const MARK: f64 = 1.3;
 
-/// The arguments: `[--case TEXT]... [--sizes N,N] [--write-inputs]`. A debug build is no measure
-/// of anything, so that this one builds the release and runs it.
+/// The arguments: `[--case TEXT]... [--sizes N,N] [--write-inputs | --schema REV]`. A debug build
+/// is no measure of anything, so that this one builds the release and runs it.
 pub fn run(args: &[String]) -> Result<()> {
-    if cfg!(debug_assertions) {
+    let schemas = args.iter().any(|arg| arg == "--schema");
+    if cfg!(debug_assertions) && !schemas {
         let status = Command::new(env!("CARGO"))
             .args(["run", "--quiet", "--release", "-p", "xtask", "--", "growth"])
             .args(args)
@@ -54,6 +62,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut sizes = SIZES.to_vec();
     let mut wanted = Vec::new();
     let mut write_inputs = false;
+    let mut revision = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -66,12 +75,20 @@ pub fn run(args: &[String]) -> Result<()> {
                     .collect::<Result<_>>()?;
             }
             "--write-inputs" => write_inputs = true,
+            "--schema" => revision = Some(args.next().context("--schema needs a revision")?),
             other => bail!("unknown argument {other:?}"),
         }
     }
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let spec: Value = serde_json::from_str(&fs::read_to_string(root.join("benches/growth.json"))?)?;
+    let spec = root.join("benches/growth.json");
+    if let Some(revision) = revision {
+        let sizes: Vec<String> = sizes.iter().map(usize::to_string).collect();
+        let mut args = vec![spec.to_string_lossy().into_owned(), sizes.join(",")];
+        args.extend(wanted);
+        return ab::growth(revision, &args);
+    }
+    let spec: Value = serde_json::from_str(&fs::read_to_string(spec)?)?;
     let inputs: Vec<(Value, Document)> = sizes
         .iter()
         .map(|&n| {

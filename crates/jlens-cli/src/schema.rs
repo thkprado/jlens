@@ -182,7 +182,7 @@ fn infer(args: InferArgs) -> Result<ExitCode> {
     let mut schema = Schema::new();
     for file in expand(&args.samples)? {
         match read_json(&file)? {
-            Value::Array(docs) if args.each => docs.iter().for_each(|d| schema.observe(d)),
+            Value::Array(docs) if args.each => schema.observe_all(&docs),
             doc => schema.observe(&doc),
         }
     }

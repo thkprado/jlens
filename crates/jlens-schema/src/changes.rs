@@ -5,14 +5,15 @@
 //! written against and that of a new version: the paths added, removed and changed, and what
 //! changed in each.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::kept;
-use crate::shape::{JsonType, same_value};
+use crate::shape::JsonType;
 use crate::uses::{Use, Uses};
+use crate::values::{Values, distinct};
 
 /// What changed in what an expression uses between two schemas, given by [`Uses::changes`].
 ///
@@ -234,59 +235,12 @@ impl EnumChange {
     }
 }
 
-/// A set of JSON values, the same as [`same_value`] tells. Numbers are found by their value and
-/// other scalars by their text, so that two long enumerations are compared in linear time;
-/// arrays and objects, which an enumeration seldom has, one by one.
-#[derive(Default)]
-struct Values<'a> {
-    numbers: HashSet<u64>,
-    scalars: HashSet<String>,
-    others: Vec<&'a JsonValue>,
-}
-
-impl<'a> Values<'a> {
-    /// Adds a value; false when the set had it.
-    fn insert(&mut self, value: &'a JsonValue) -> bool {
-        match value {
-            JsonValue::Array(_) | JsonValue::Object(_) => {
-                let new = !self.contains(value);
-                if new {
-                    self.others.push(value);
-                }
-                new
-            }
-            JsonValue::Number(n) => self.numbers.insert(number_key(n)),
-            scalar => self.scalars.insert(scalar.to_string()),
-        }
-    }
-
-    fn contains(&self, value: &JsonValue) -> bool {
-        match value {
-            JsonValue::Array(_) | JsonValue::Object(_) => {
-                self.others.iter().any(|other| same_value(other, value))
-            }
-            JsonValue::Number(n) => self.numbers.contains(&number_key(n)),
-            scalar => self.scalars.contains(&scalar.to_string()),
-        }
-    }
-}
-
-/// The same for two numbers of the same value, however they are written: `1` and `1.0`, `0` and
-/// `-0.0`.
-fn number_key(n: &serde_json::Number) -> u64 {
-    // Adding zero makes `-0.0` a `0.0`.
-    (n.as_f64().unwrap_or(f64::NAN) + 0.0).to_bits()
-}
-
 /// The values of `list` that `other` does not have, each once, in the order of `list`.
 fn missing(list: &[JsonValue], other: &[JsonValue]) -> Vec<JsonValue> {
-    let mut theirs = Values::default();
-    for value in other {
-        theirs.insert(value);
-    }
-    let mut seen = Values::default();
-    list.iter()
-        .filter(|value| !theirs.contains(value) && seen.insert(value))
+    let theirs = Values::of(other);
+    let new = list.iter().filter(|value| !theirs.contains(value));
+    distinct(new)
+        .into_iter()
         .map(jlens_core::clone_json)
         .collect()
 }

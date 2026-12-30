@@ -17,8 +17,9 @@ use serde::Serialize;
 
 use crate::annotation::{self, Annotation, DocComment};
 use crate::ast::Span;
-use crate::error::{Diagnostic, Error, Result, utf16_offset};
+use crate::error::{Diagnostic, Error, Result};
 use crate::lexer::{Lexer, Lit, Mark, TokKind};
+use crate::offsets::Positions;
 use crate::signature::Signature;
 use crate::value::Visits;
 
@@ -308,6 +309,7 @@ pub(crate) const MAX_NESTING: usize = 1000;
 
 pub(crate) struct Parser<'a, 'p> {
     src: &'a str,
+    positions: Positions<'a>,
     lexer: Lexer<'a>,
     node: Sym,
     prev_end: usize,
@@ -336,6 +338,7 @@ pub(crate) struct Parsed {
 pub(crate) fn parse<'a>(src: &'a str, purpose: Purpose, visits: &'a mut Visits<'_>) -> Parsed {
     let mut parser = Parser {
         src,
+        positions: Positions::new(src),
         lexer: Lexer::new(src, purpose != Purpose::Eval),
         node: Sym {
             kind: SymKind::End,
@@ -379,7 +382,12 @@ impl Parser<'_, '_> {
         if let Some(value) = self.node.value() {
             err = err.with("token", value);
         }
-        err.located(self.src, self.node.span, self.node.span.end)
+        self.located(err, self.node.span, self.node.span.end)
+    }
+
+    /// `err` at `span`, with the position of a byte offset into the text.
+    fn located(&self, err: Error, span: Span, position_byte: usize) -> Error {
+        err.at(span, self.positions.at(position_byte))
     }
 
     fn end_span(&self) -> Span {
@@ -448,11 +456,8 @@ impl Parser<'_, '_> {
                 if let TokKind::Op(op) = tok.kind
                     && is_unknown_operator(op)
                 {
-                    let err = Error::new("S0204").with("token", op).located(
-                        self.src,
-                        tok.span,
-                        tok.span.end,
-                    );
+                    let err = Error::new("S0204").with("token", op);
+                    let err = self.located(err, tok.span, tok.span.end);
                     self.handle_error(err)?;
                     return Ok(());
                 }
@@ -519,12 +524,11 @@ impl Parser<'_, '_> {
         if self.purpose == Purpose::Eval && self.depth < MAX_NESTING {
             return Error::new("D1011");
         }
-        Error::new("U1001")
-            .with(
-                "message",
-                format!("The expression is nested too deeply (the limit is {MAX_NESTING} levels)"),
-            )
-            .located(self.src, self.node.span, self.node.span.end)
+        let err = Error::new("U1001").with(
+            "message",
+            format!("The expression is nested too deeply (the limit is {MAX_NESTING} levels)"),
+        );
+        self.located(err, self.node.span, self.node.span.end)
     }
 
     fn expression_inner(&mut self, rbp: u8) -> PResult<Raw> {
@@ -729,11 +733,8 @@ impl Parser<'_, '_> {
                 SymKind::End if self.errors.len() == errors => {
                     // The input ended inside the text.
                     let close = if open == "«" { "»" } else { ">>" };
-                    let err = Error::new("S0107").with("value", close).located(
-                        self.src,
-                        self.node.span,
-                        self.node.span.end,
-                    );
+                    let err = Error::new("S0107").with("value", close);
+                    let err = self.located(err, self.node.span, self.node.span.end);
                     self.handle_error(err)?;
                     return Ok(parts);
                 }
@@ -750,7 +751,7 @@ impl Parser<'_, '_> {
         if let Some(value) = t.value() {
             err = err.with("token", value);
         }
-        let err = err.located(self.src, t.span, t.span.end);
+        let err = self.located(err, t.span, t.span.end);
         if self.purpose != Purpose::Recover {
             return Err(err);
         }
@@ -860,9 +861,8 @@ impl Parser<'_, '_> {
             },
             ":=" => {
                 if !matches!(left.kind, RawKind::Variable { .. }) {
-                    let err = Error::new("S0212")
-                        .with("token", left.token_value(self.src))
-                        .located(self.src, left.span, left.pos);
+                    let err = Error::new("S0212").with("token", left.token_value(self.src));
+                    let err = self.located(err, left.span, left.pos);
                     return self.handle_error(err);
                 }
                 let rhs = self.expression_boxed(t.lbp() - 1)?;
@@ -875,9 +875,8 @@ impl Parser<'_, '_> {
             "@" | "#" => {
                 let rhs = self.expression_boxed(80)?;
                 if !matches!(rhs.kind, RawKind::Variable { .. }) {
-                    let err = Error::new("S0214")
-                        .with("token", op)
-                        .located(self.src, rhs.span, rhs.pos);
+                    let err = Error::new("S0214").with("token", op);
+                    let err = self.located(err, rhs.span, rhs.pos);
                     return self.handle_error(err);
                 }
                 RawKind::Binary {
@@ -958,8 +957,8 @@ impl Parser<'_, '_> {
             if !matches!(arg.kind, RawKind::Variable { .. }) {
                 let err = Error::new("S0208")
                     .with("token", arg.token_value(self.src))
-                    .with("value", index + 1)
-                    .located(self.src, arg.span, arg.pos);
+                    .with("value", index + 1);
+                let err = self.located(err, arg.span, arg.pos);
                 self.handle_error(err)?;
             }
         }
@@ -990,7 +989,7 @@ impl Parser<'_, '_> {
                     // As jsonata-js: the end of `<` plus the UTF-16 offset in the signature's
                     // tokens, put together without the white space between them.
                     let into: usize = text.chars().take(offset).map(char::len_utf16).sum();
-                    let at = utf16_offset(self.src, sig_start + 1) + into;
+                    let at = self.positions.at(sig_start + 1) + into;
                     let err = err.at(Span::new(sig_start, self.prev_end), at);
                     return self.handle_error(err);
                 }

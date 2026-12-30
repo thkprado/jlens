@@ -705,6 +705,116 @@ fn branches_of_all_of_hold_both() {
     assert_eq!(codes(&service, "s = 'c'"), ["W0206"]);
 }
 
+/// The values that several schemas list are told apart by what they are, as JSON Schema compares
+/// them: a number is the same however it is written, and so is an object whose members come in
+/// another order. Two long integers are not, though JSONata reads both as one number.
+#[test]
+fn a_value_that_several_schemas_list_is_listed_once() {
+    let listed = |document: Value| {
+        let schema = Schema::from_json_schema(&document).unwrap();
+        Value::from(schema.root.enumeration.clone().unwrap())
+    };
+    let either = |a: Value, b: Value| listed(json!({"anyOf": [{"enum": a}, {"enum": b}]}));
+    let both = |a: Value, b: Value| listed(json!({"allOf": [{"enum": a}, {"enum": b}]}));
+    assert_eq!(
+        either(json!([1, "a", 0]), json!([1.0, "b", -0.0, "a"])),
+        json!([1, "a", 0, "b"])
+    );
+    assert_eq!(
+        both(json!([1, "a", 2]), json!([2.0, "b", 1])),
+        json!([1, 2])
+    );
+    let (one, other) = (json!({"a": 1, "b": [2]}), json!({"b": [2.0], "a": 1}));
+    assert_eq!(
+        either(json!([one]), json!([other, {"a": 1}])),
+        json!([one, {"a": 1}])
+    );
+    assert_eq!(both(json!([one, 1]), json!([other])), json!([one]));
+    let (long, next) = (9_007_199_254_740_992_u64, 9_007_199_254_740_993_u64);
+    assert_eq!(
+        either(json!([long]), json!([next, long])),
+        json!([long, next])
+    );
+    assert_eq!(both(json!([long, next]), json!([next])), json!([next]));
+}
+
+/// The same in lists of any length: of many values or examples, or of many definitions, each is
+/// once, where the first is.
+#[test]
+fn long_lists_have_each_once() {
+    let load = |document: &Value| Schema::from_json_schema(document).unwrap();
+    for count in [10, 1_000] {
+        // Each twice, the second time written in another way.
+        let numbers: Vec<Value> = (0..2 * count)
+            .map(|i| match i < count {
+                true => json!(i),
+                false => json!(f64::from(i - count)),
+            })
+            .collect();
+        let once = &numbers[..count as usize];
+        let branches = |keyword: &str| -> Value {
+            let branch = |value: &Value| json!({"type": "number", keyword: [value]});
+            json!({"anyOf": numbers.iter().map(branch).collect::<Vec<_>>()})
+        };
+        assert_eq!(
+            load(&branches("enum")).root.enumeration.as_deref(),
+            Some(once)
+        );
+        assert_eq!(load(&branches("examples")).root.examples, once);
+        let both = json!({"allOf": [{"examples": numbers}, {"type": "number", "examples": once}]});
+        assert_eq!(load(&both).root.examples, once);
+        // A few written in the schema itself are left as they are written.
+        let written = load(&json!({"type": "number", "examples": numbers}));
+        let expected = if count == 10 { &numbers[..] } else { once };
+        assert_eq!(written.root.examples, expected);
+        let name = |i: i32| format!("d{}", i % count);
+        let refers = |i| json!({"$ref": format!("#/$defs/{}", name(i))});
+        let definitions = (0..count).map(|i| {
+            let next = json!({"next": refers(i)});
+            (name(i), json!({"type": "object", "properties": next}))
+        });
+        let definitions: serde_json::Map<_, _> = definitions.collect();
+        let refers: Vec<Value> = (0..2 * count).map(refers).collect();
+        let any = json!({"anyOf": refers, "$defs": definitions});
+        let schema = load(&any);
+        let names: Vec<String> = (0..count).map(name).collect();
+        assert_eq!(schema.root.references, names);
+        // What a condition says waits for the rest to be read, in the document and in a definition.
+        let said = json!({"properties": {
+            "x": {"type": "number", "examples": once},
+            "y": {"anyOf": &refers[..count as usize]}
+        }});
+        let told = json!({
+            "type": "object",
+            "properties": {"next": {"$ref": "#/$defs/told"}},
+            "if": {"required": ["z"]},
+            "then": said,
+            "else": said
+        });
+        let mut document = told.clone();
+        document["$defs"] = any["$defs"].clone();
+        document["$defs"]["told"] = told;
+        let schema = load(&document);
+        for shape in [&schema.root, &schema.definitions["told"]] {
+            assert_eq!(shape.fields["x"].shape.examples, once);
+            assert_eq!(shape.fields["y"].shape.references, names);
+        }
+        // In the definitions too, each read after the document, which has such a list itself.
+        let holds = |a: &str, b: &str| {
+            let to = |name: &str| json!({"$ref": format!("#/$defs/{name}")});
+            let fields = json!({"a": to(a), "b": to(b), "x": branches("examples")});
+            json!({"type": "object", "properties": fields})
+        };
+        let mut document = holds("one", "two");
+        document["$defs"] = json!({"one": holds("one", "two"), "two": holds("two", "one")});
+        let schema = load(&document);
+        assert_eq!(schema.definitions.len(), 2);
+        for shape in schema.definitions.values().chain([&schema.root]) {
+            assert_eq!(shape.fields["x"].shape.examples, once);
+        }
+    }
+}
+
 #[test]
 fn items_false_without_a_tuple_beside() {
     // The positions of a branch, closed by `unevaluatedItems`, read as a closed tuple.

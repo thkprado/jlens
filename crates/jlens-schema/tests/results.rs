@@ -662,6 +662,11 @@ fn each_argument_is_refused_as_it_is_given() {
         ("rows#$i[0].($arr($))", "", false),
         ("(rows)[true]#$i[1]{'k': $arr($)}", "", false),
         ("($i := full; note#$i{'k': $arr($i)})", "", false),
+        (
+            "($f := function(){note#$i{'k': $arr($i)}}; $i := full; $f())",
+            "",
+            false,
+        ),
         ("($i := full; id#$j{'k': $arr($j)})", "", true),
         ("((id.[$]).($))^($).($arr($))", "", false),
         ("[1, ($arr($)).$].($)", "", true),

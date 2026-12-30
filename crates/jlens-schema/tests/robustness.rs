@@ -125,6 +125,10 @@ proptest! {
             prop_assert!(completions.range.end <= text.len());
             prop_assert!(text.is_char_boundary(completions.range.start));
             prop_assert!(text.is_char_boundary(completions.range.end));
+            // What is replaced ends on the cursor's line, whatever closes a text further on.
+            if let Some(after) = text.get(offset..completions.range.end) {
+                prop_assert!(!after.contains(['\n', '\r']), "{offset}: {:?}", completions.range);
+            }
             for item in completions.items.iter().filter(|i| i.kind == CompletionKind::Value) {
                 // A value is inserted as a literal that parses.
                 prop_assert!(jlens_core::parse(&item.insert_text).is_ok(), "{item:?}");

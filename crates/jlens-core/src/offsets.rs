@@ -2,7 +2,11 @@
 //!
 //! The Rust crates count offsets and spans in bytes of the UTF-8 text. JavaScript strings, browser
 //! editors and the `position` of an [`Error`](crate::Error) count UTF-16 code units. [`Offsets`]
-//! converts between the two for one text.
+//! converts between the two for one text, and [`Positions`] gives the few of a text being parsed.
+
+use std::cell::{Cell, OnceCell};
+
+use crate::error::utf16_offset;
 
 /// Converts offsets into one text between UTF-8 bytes, the unit of the Rust crates, and UTF-16
 /// code units, the unit of JavaScript strings and browser editors.
@@ -117,9 +121,45 @@ impl Offsets {
     }
 }
 
+/// The UTF-16 offsets into a text that is asked for few of them as a rule: those of its errors.
+///
+/// Compiling asks for one at most, that of the error that ends it, which is counted from the start
+/// of the text. Tooling recovers from as many errors as the text has, so [`Offsets`] serve from the
+/// second on: counted each from the start, those of 40,000 errors took 1.7 s.
+pub(crate) struct Positions<'a> {
+    text: &'a str,
+    /// Whether one was asked for.
+    asked: Cell<bool>,
+    offsets: OnceCell<Offsets>,
+}
+
+impl<'a> Positions<'a> {
+    pub fn new(text: &'a str) -> Self {
+        Positions {
+            text,
+            asked: Cell::new(false),
+            offsets: OnceCell::new(),
+        }
+    }
+
+    /// The UTF-16 offset of a byte offset, as [`Offsets::to_utf16`] gives it.
+    pub fn at(&self, byte: usize) -> usize {
+        if !self.asked.replace(true) && self.offsets.get().is_none() {
+            return utf16_offset(self.text, byte);
+        }
+        self.offsets().to_utf16(byte)
+    }
+
+    /// The offsets of the whole text, for who asks for that of every node.
+    pub fn offsets(&self) -> &Offsets {
+        self.offsets.get_or_init(|| Offsets::new(self.text))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Offsets, Table};
+    use super::{Offsets, Positions, Table};
+    use crate::error::counted_bytes;
 
     /// Bytes: a=0, é=1..3, 𝄞=3..7, b=7, end=8. UTF-16: a=0, é=1, 𝄞=2..4, b=4, end=5.
     const TEXT: &str = "aé𝄞b";
@@ -158,6 +198,37 @@ mod tests {
         assert_eq!((o.to_utf16(99), o.to_byte(99)), (5, 8));
         let ascii = Offsets::new("abc");
         assert_eq!((ascii.to_utf16(9), ascii.to_byte(9)), (3, 3));
+    }
+
+    #[test]
+    fn positions_are_those_of_the_offsets() {
+        let offsets = Offsets::new(TEXT);
+        for first in 0..=10 {
+            let positions = Positions::new(TEXT);
+            for n in (first..=10).chain(0..first) {
+                assert_eq!(positions.at(n), offsets.to_utf16(n), "byte {n}");
+            }
+            let positions = Positions::new(TEXT);
+            positions.offsets();
+            assert_eq!(positions.at(first), offsets.to_utf16(first));
+        }
+    }
+
+    #[test]
+    fn a_text_is_walked_once_for_the_positions_of_all_its_errors() {
+        // The errors of the parser, and of what processes its tree; ASCII or not.
+        for (piece, code) in [("1.a", "S0213"), ("%", "S0217"), ("\"é\".a.%.%.%", "S0217")] {
+            let text = format!("[{}]", vec![piece; 500].join(","));
+            let before = counted_bytes();
+            let ast = crate::parse_recover(&text);
+            let errors = ast.diagnostics.iter().filter(|d| d.code == code).count();
+            assert!(errors >= 1, "{piece}: {:?}", ast.diagnostics.first());
+            assert!(counted_bytes() - before <= 2 * text.len(), "{piece}");
+        }
+        let text = format!("function({}){{1}}", vec!["1"; 500].join(","));
+        let before = counted_bytes();
+        assert!(crate::parse_recover(&text).diagnostics.len() >= 500);
+        assert!(counted_bytes() - before <= 2 * text.len());
     }
 
     #[test]

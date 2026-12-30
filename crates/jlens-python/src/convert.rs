@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jlens_core::audit::{AuditLevel, AuditOptions};
+use jlens_core::audit::{AuditLevel, AuditOptions, AuditTree};
 use jlens_core::{Bindings, Options};
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -699,26 +699,24 @@ pub fn error_dict<'py>(
     Ok(dict)
 }
 
-/// Converts the byte offsets of the nodes' spans in `tree`, an audit tree, to code points. Only
-/// the nodes are walked: a captured value may have a field named `span` too.
-pub fn audit_spans_to_chars(source: &str, tree: &mut Json) {
-    fn walk(source: &str, node: &mut Json) {
-        jlens_core::stack::grow(|| {
-            if let Some(Json::Object(span)) = node.get_mut("span") {
-                for bound in ["start", "end"] {
-                    if let Some(n) = span.get(bound).and_then(Json::as_u64) {
-                        span.insert(bound.into(), bytes_to_chars(source, n as usize).into());
-                    }
-                }
-            }
-            if let Some(Json::Array(children)) = node.get_mut("children") {
-                children.iter_mut().for_each(|child| walk(source, child));
-            }
-        })
+/// Converts the spans of the nodes of `tree`, an audit of the expression `source`, from bytes to
+/// code points.
+pub fn audit_spans_to_chars(source: &str, tree: &mut AuditTree) {
+    if source.is_ascii() {
+        return;
     }
-    if !source.is_ascii()
-        && let Some(root) = tree.get_mut("root")
-    {
-        walk(source, root);
+    // The offset of each byte in code points, counted once: an audit has the spans of each node, and
+    // counted each from the start, those of 8,000 conditions took ten times what the audit takes.
+    let mut chars = Vec::with_capacity(source.len() + 1);
+    for (at, c) in source.chars().enumerate() {
+        chars.extend(std::iter::repeat_n(at, c.len_utf8()));
+    }
+    chars.push(chars.last().map_or(0, |at| at + 1));
+    let at = |byte: usize| chars[byte.min(source.len())];
+    let mut pending: Vec<_> = tree.root.iter_mut().collect();
+    while let Some(node) = pending.pop() {
+        node.span.start = at(node.span.start);
+        node.span.end = at(node.span.end);
+        pending.extend(&mut node.children);
     }
 }

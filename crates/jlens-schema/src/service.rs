@@ -12,13 +12,18 @@ use serde_json::Value as JsonValue;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
+use indexmap::IndexMap;
+
+use crate::counted::looked;
 use crate::shape::{
-    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, in_order, members_of, offered,
-    same_value, some_of, summary, summary_of, summary_of_some,
+    Definitions, Field, Gathered, JsonType, Schema, Sh, Shape, Summaries, first_referred, hidden,
+    in_order, members_of, offered, single, some_of,
 };
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins, declared_result};
+use crate::values::{Values, distinct};
 
 /// The identifier substituted for the word under the cursor before parsing.
 const PLACEHOLDER: &str = "__jlens_cursor__";
@@ -522,8 +527,9 @@ struct Unknown {
 #[derive(Debug, Clone, Default)]
 pub struct LanguageService {
     pub(crate) schema: Option<Schema>,
-    pub(crate) variables: Vec<(String, Option<Schema>)>,
-    pub(crate) functions: Vec<FunctionDecl>,
+    pub(crate) variables: IndexMap<String, Option<Schema>>,
+    /// The declared functions, by name.
+    pub(crate) functions: IndexMap<String, FunctionDecl>,
     /// The types the result of an expression is expected to have.
     pub(crate) result: Option<Vec<JsonType>>,
     /// What an expression is evaluated against: the document, or an item of a path.
@@ -645,16 +651,18 @@ enum Lexical {
 }
 
 fn lexical_state(text: &str, offset: usize) -> Lexical {
-    scan(text, offset, |_, _| {}, |_, _| {}).0
+    situation(text, offset).0
 }
 
 /// Whether an operand ends at `offset` in the code of `text`, as [`scan`] tells it: an
 /// operator is expected there.
 fn ends_operand(text: &str, offset: usize) -> bool {
-    matches!(
-        scan(text, offset, |_, _| {}, |_, _| {}),
-        (Lexical::Code, true)
-    )
+    situation(text, offset) == (Lexical::Code, true)
+}
+
+/// What [`scan`] answers at `offset`.
+fn situation(text: &str, offset: usize) -> (Lexical, bool) {
+    scan(text, offset, |_, _| {}, |_, _| {})
 }
 
 /// Reads `text` up to `offset` as the lexer reads it, and gives the lexical situation at
@@ -837,6 +845,46 @@ fn scan(
     }
 }
 
+/// Where what completion replaces ends, of the literal or the quoted name that `offset` is inside
+/// of and whose next quote ends at `closed`: there, or at `offset` where it is not closed yet, as
+/// that quote opens the next one (`status = "o and kind = "book"`).
+///
+/// The quote opens another on another line; and on the same one where the line is not written as if
+/// the quote closed this one, an operand coming right after it, or a text left open at the end of
+/// the line. One of the two alone may be an expression that is not finished, `status = "o" and kind
+/// = "`: the code from `offset` to the quote then tells, which leads to an operand where the quote
+/// opens it.
+fn replaced_to(text: &str, offset: usize, closed: Option<usize>) -> usize {
+    let Some(end) = closed else {
+        return offset;
+    };
+    let line = text[offset..].find(['\n', '\r']);
+    let line = line.map_or(text.len(), |i| offset + i);
+    if line < end {
+        return offset;
+    }
+    let rest = text[end..line].trim_start();
+    let word = rest.find(|c| !is_word_char(c)).unwrap_or(rest.len());
+    let operand = match &rest[..word] {
+        "" => rest.starts_with(['"', '\'', '`']),
+        word => !matches!(word, "and" | "or" | "in"),
+    };
+    let left_open = matches!(
+        lexical_state(text, line),
+        Lexical::String(..) | Lexical::Backquote(..)
+    );
+    let opens = match (operand, left_open) {
+        (true, true) => true,
+        (false, false) => false,
+        _ => {
+            let (quote, between) = (&text[end - 1..end], &text[offset..end - 1]);
+            let read = format!("{}{quote}{between}", &text[..offset]);
+            situation(&read, read.len()) == (Lexical::Code, false)
+        }
+    };
+    if opens { offset } else { end }
+}
+
 pub(crate) fn is_word_char(c: char) -> bool {
     !c.is_whitespace() && !OPERATOR_CHARS.contains(c)
 }
@@ -892,26 +940,61 @@ fn given_by<'s>(shapes: &[Sh<'s>], name: &str) -> impl Iterator<Item = Given<'s>
 }
 
 fn shape_docs(shape: &Shape, defs: &Definitions, field: Option<&Field>) -> Option<String> {
-    let mut parts = Vec::new();
-    // A shape that refers to a definition is described by its own label and description, or
-    // by the definition's; the rest is the definition's.
-    let definition = (members_of(shape, defs).0.iter())
-        .find(|m| !std::ptr::eq(m.shape, shape))
-        .map_or(shape, |m| m.shape);
-    // Where nothing tells what the values are, by what some of them are: by the first of these.
-    let mut some = Vec::new();
-    if definition.types.is_empty() {
-        some_of(shape, defs, &mut some);
+    Described::of(shape, defs).documentation(shape, field)
+}
+
+/// The shapes that describe a value, besides its own.
+struct Described<'s> {
+    /// The first definition that its shape refers to, which describes it where the shape does not.
+    definition: Option<&'s Shape>,
+    /// Where nothing tells what the values are, the first of what some of them are.
+    some: Option<&'s Shape>,
+    /// The values that what some of them are lists, where one after the first does.
+    values: Option<Vec<&'s JsonValue>>,
+}
+
+impl<'s> Described<'s> {
+    fn of(shape: &'s Shape, defs: &'s Definitions) -> Self {
+        let definition = first_referred(shape, defs);
+        let mut some = Gathered::default();
+        if definition.unwrap_or(shape).types.is_empty() {
+            some_of(shape, defs, &mut some);
+        }
+        let some = some.shapes;
+        let several = some.iter().skip(1).any(|s| s.enumeration.is_some());
+        Described {
+            definition,
+            some: some.first().map(|s| s.shape),
+            values: several.then(|| enumeration(some.iter().copied())),
+        }
     }
-    let first = some.first().map_or(definition, |s| s.shape);
-    let described = [shape, definition, first];
+
+    /// The documentation of a value of `shape`, which these describe.
+    fn documentation(&self, shape: &Shape, field: Option<&Field>) -> Option<String> {
+        let definition = self.definition.unwrap_or(shape);
+        docs_of(
+            [shape, definition, self.some.unwrap_or(definition)],
+            &self.values,
+            field,
+        )
+    }
+}
+
+/// The documentation of a value: of the shapes that describe it, the first that has a label or a
+/// description gives it, and the last the rest, but for `values`, where these are given.
+fn docs_of(
+    described: [&Shape; 3],
+    values: &Option<Vec<&JsonValue>>,
+    field: Option<&Field>,
+) -> Option<String> {
+    let mut parts = Vec::new();
     if let Some(label) = described.iter().find_map(|s| s.label.as_ref()) {
         parts.push(format!("**{label}**"));
     }
     if let Some(d) = described.iter().find_map(|s| s.description.as_ref()) {
         parts.push(d.clone());
     }
-    let shape = first;
+    let shape = described[2];
     if let Some(f) = field
         && !f.required
         && f.presence > 0.0
@@ -927,15 +1010,9 @@ fn shape_docs(shape: &Shape, defs: &Definitions, field: Option<&Field>) -> Optio
     if let Some(domain) = &shape.domain {
         parts.push(format!("Domain: `{domain}`"));
     }
-    let mut values = shape.enumeration.as_ref().map(|v| v.iter().collect());
-    if some.iter().skip(1).any(|s| s.enumeration.is_some()) {
-        values = Some(enumeration(some.iter().copied()));
-    }
-    if let Some(values) = values {
-        let v: Vec<String> = values
-            .iter()
-            .map(|v: &&JsonValue| format!("`{v}`"))
-            .collect();
+    let own = || shape.enumeration.as_ref().map(|v| v.iter().collect());
+    if let Some(values) = values.clone().or_else(own) {
+        let v: Vec<String> = values.iter().map(|v| format!("`{v}`")).collect();
         parts.push(format!("Values: {}", v.join(", ")));
     } else if !shape.examples.is_empty() {
         let v: Vec<String> = shape.examples.iter().map(|v| format!("`{v}`")).collect();
@@ -1062,13 +1139,14 @@ fn sibling_comparisons(root: &Node) -> Vec<*const Node> {
     out
 }
 
-/// The value of a literal node; a number that is an integer is written as one.
+/// The value of a literal node; a number that is an integer is written as one, but for one that
+/// other integers are read as too.
 fn literal_value(node: &Node) -> Option<JsonValue> {
     match &node.kind {
         NodeKind::String { value } => Some(JsonValue::String(value.clone())),
         // Within ±2^53 an integer-valued double is exact, and `as` cannot saturate.
         NodeKind::Number { value }
-            if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 =>
+            if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 =>
         {
             Some(JsonValue::from(*value as i64))
         }
@@ -1083,17 +1161,6 @@ fn literal_value(node: &Node) -> Option<JsonValue> {
 /// A shape that declares no type (a bare `const`) counts too.
 fn enumeration<'s>(shapes: impl Iterator<Item = Sh<'s>>) -> Vec<&'s JsonValue> {
     distinct(shapes.flat_map(|shape| shape.shape.enumeration.iter().flatten()))
-}
-
-/// `values` in order, each once.
-fn distinct<'s>(values: impl Iterator<Item = &'s JsonValue>) -> Vec<&'s JsonValue> {
-    let mut out: Vec<&'s JsonValue> = Vec::new();
-    for value in values {
-        if !out.contains(&value) {
-            out.push(value);
-        }
-    }
-    out
 }
 
 /// The shapes of a type and those of its arrays' items, then those of some of its values and of
@@ -1113,12 +1180,21 @@ fn shape_path(schema: &Schema, target: &Shape) -> Option<String> {
     // Iterative, so that a deep schema cannot overflow the stack; a recursive one leads back
     // to shapes already seen.
     let mut seen: HashSet<*const Shape> = HashSet::new();
+    let mut referred: HashSet<*const Shape> = HashSet::new();
     let mut pending = vec![(&schema.root, String::new())];
+    let defs = &schema.definitions;
     while let Some((shape, path)) = pending.pop() {
         if std::ptr::eq(shape, target) {
             return Some(path);
         }
-        for member in offered(shape, &schema.definitions).into_iter().rev() {
+        // What a definition stands for is gone through once, however many places refer to it.
+        let definition = single(shape, defs).filter(|_| shape.some_values.is_empty());
+        let shapes = match definition.is_some_and(|definition| !referred.insert(definition)) {
+            true if shape.types.is_empty() => Vec::new(),
+            true => vec![Sh { shape, defs }],
+            false => offered(shape, defs),
+        };
+        for member in shapes.into_iter().rev() {
             if std::ptr::eq(member.shape, target) {
                 return Some(path);
             }
@@ -1142,12 +1218,20 @@ fn shape_path(schema: &Schema, target: &Shape) -> Option<String> {
     None
 }
 
+/// The values that a type is declared to take ([`declared_values`]).
+#[derive(Default)]
+struct Declared<'s> {
+    values: Values<'s>,
+    /// The texts among them, in their order: what a text that is none of them may be meant for.
+    texts: Vec<&'s str>,
+}
+
 /// The values a type is declared to take: every shape it may have declares an enumeration
 /// (directly, or through the items of its arrays), none of them inferred from samples. `None`
 /// when any value is possible, or when an enumeration holds an array or an object, which a
 /// literal is not compared with here. An open domain takes values no list holds: `None` too.
-fn declared_values<'s>(ty: &Ty<'s>) -> Option<Vec<&'s JsonValue>> {
-    fn collect<'s>(shape: Sh<'s>, out: &mut Vec<&'s JsonValue>, depth: usize) -> Option<()> {
+fn declared_values<'s>(ty: &Ty<'s>) -> Option<Declared<'s>> {
+    fn collect<'s>(shape: Sh<'s>, out: &mut Declared<'s>, depth: usize) -> Option<()> {
         if shape.domain.is_some() {
             return None;
         }
@@ -1157,8 +1241,8 @@ fn declared_values<'s>(ty: &Ty<'s>) -> Option<Vec<&'s JsonValue>> {
                     if value.is_array() || value.is_object() {
                         return None;
                     }
-                    if !out.iter().any(|v| same_value(v, value)) {
-                        out.push(value);
+                    if out.values.insert(value) {
+                        out.texts.extend(value.as_str());
                     }
                 }
                 Some(())
@@ -1179,11 +1263,75 @@ fn declared_values<'s>(ty: &Ty<'s>) -> Option<Vec<&'s JsonValue>> {
     if ty.shapes.is_empty() || (ty.partial && ty.shapes.iter().any(|s| !s.types.is_empty())) {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = Declared::default();
     for shape in &ty.shapes {
         collect(*shape, &mut out, 0)?;
     }
     Some(out)
+}
+
+/// What the checks of an expression read in the schema of the types they meet, kept for the other
+/// parts of the expression with the same type: a rule compares a field with many values, and one
+/// written for another schema reads many names that this one does not have.
+struct Met<'s> {
+    /// The values that each type is declared to take.
+    declared: HashMap<Shapes, Option<Rc<Declared<'s>>>>,
+    /// The names of the fields of each.
+    fields: HashMap<Shapes, Rc<Vec<&'s str>>>,
+    /// How many names may still be compared with those not known.
+    left: usize,
+}
+
+/// The shapes of a type, by which what they say is kept.
+type Shapes = Vec<*const Shape>;
+
+impl<'s> Met<'s> {
+    /// How many names an expression compares, at most, with those that it does not know, for what
+    /// each may be meant for; the warnings past them have no hint. A thousand wrong names over an
+    /// object of a thousand fields have theirs, and ten thousand over one of ten thousand would
+    /// take seconds.
+    const COMPARED: usize = 1 << 21;
+
+    fn new() -> Self {
+        Met {
+            declared: HashMap::new(),
+            fields: HashMap::new(),
+            left: Self::COMPARED,
+        }
+    }
+
+    /// The values that `ty` is declared to take ([`declared_values`]).
+    fn declared(&mut self, ty: &Ty<'s>) -> Option<Rc<Declared<'s>>> {
+        let shapes = ty.shapes.iter().map(|s| std::ptr::from_ref(s.shape));
+        // One that may be anything too takes any value, whatever its shapes list.
+        let partial = ty.partial.then_some(std::ptr::null());
+        let values = self.declared.entry(shapes.chain(partial).collect());
+        let read = || declared_values(ty).map(Rc::new);
+        values.or_insert_with(read).clone()
+    }
+
+    /// The field that `name`, which the objects of `ty` do not have, may be meant for.
+    fn near_field(&mut self, name: &str, ty: &Ty<'s>) -> Option<&'s str> {
+        let at = |s: &Sh<'s>| std::ptr::from_ref(s.shape);
+        let known = ty.shapes.iter().map(at).chain([std::ptr::null()]);
+        let names = self
+            .fields
+            .entry(known.chain(ty.some.iter().map(at)).collect());
+        let read = || Rc::new(ty.fields().iter().map(|(name, ..)| *name).collect());
+        let names = names.or_insert_with(read).clone();
+        self.near(name, names.len(), &mut names.iter().copied())
+    }
+
+    /// The one of `known`, which are `count` names, that `name` may be meant for.
+    fn near<'a>(
+        &mut self,
+        name: &str,
+        count: usize,
+        known: &mut dyn Iterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        self.left = self.left.checked_sub(count)?;
+        closest(name, known)
+    }
 }
 
 impl Unknown {
@@ -1289,30 +1437,31 @@ fn unreached_diagnostic(text: &str, node: &Node, clauses: Span) -> Diagnostic {
     )
 }
 
-/// `W0206` for each literal on the right of `op` that `values` does not hold: the right-hand
+/// `W0206` for each literal on the right of `op` that `declared` does not hold: the right-hand
 /// side itself, or the items of the array on the right of `in`. A string gets the nearest string
 /// value as a suggestion, written with the literal's quotes.
 fn value_diagnostics(
     text: &str,
     op: BinaryOp,
-    values: &[&JsonValue],
+    declared: &Declared<'_>,
     rhs: &Node,
+    met: &mut Met<'_>,
     out: &mut Vec<Diagnostic>,
 ) {
     for node in compared_literals(op, rhs) {
         let Some(value) = literal_value(node) else {
             continue;
         };
-        if values.iter().any(|v| same_value(v, &value)) {
+        if declared.values.contains(&value) {
             continue;
         }
         let source = text.get(node.span.start..node.span.end).unwrap_or_default();
         let quote = if source.starts_with('\'') { '\'' } else { '"' };
         // Only a string has a nearest value: a misspelling; numbers are not near by their digits.
-        let strings: Vec<&str> = values.iter().filter_map(|v| v.as_str()).collect();
+        let texts = &declared.texts;
         let hint = value
             .as_str()
-            .and_then(|s| closest(s, &strings))
+            .and_then(|s| met.near(s, texts.len(), &mut texts.iter().copied()))
             .map(|c| {
                 let literal = value_literal(&JsonValue::String(c.to_owned()), quote);
                 format!("; did you mean `{literal}`?")
@@ -1524,8 +1673,8 @@ fn grouped_diagnostic(
 
 /// Whether a group makes the variable `name` of `scope` several values.
 fn is_grouped(name: &str, scope: &Scope<'_>) -> bool {
-    let bound = scope.iter().rev().find(|(n, _)| n == name);
-    bound.is_some_and(|(_, ty)| ty.by_group)
+    let bound = scope.find(name).flatten();
+    bound.is_some_and(|ty| ty.by_group)
 }
 
 /// The variable that `operand` is, or starts with, where a group makes it several values: one that
@@ -1809,8 +1958,9 @@ fn value_items(
     quote: char,
 ) -> Vec<CompletionItem> {
     let lower = prefix.to_lowercase();
+    let listed = Values::of(&probe.listed);
     (probe.values.iter().enumerate())
-        .filter(|(_, v)| kept(v) && !probe.listed.iter().any(|l| same_value(l, v)))
+        .filter(|(_, v)| kept(v) && !listed.contains(v))
         .filter(|(_, v)| {
             let text = match v {
                 JsonValue::String(s) => s.clone(),
@@ -1837,8 +1987,8 @@ impl LanguageService {
     pub fn new(schema: Option<Schema>) -> Self {
         LanguageService {
             schema,
-            variables: Vec::new(),
-            functions: Vec::new(),
+            variables: IndexMap::new(),
+            functions: IndexMap::new(),
             result: None,
             context: Context::default(),
             regexes: RegexVerdicts::default(),
@@ -1967,8 +2117,8 @@ impl LanguageService {
 
     /// One variable for each name, the last declared, as an evaluation keeps the last bound.
     fn declare_variable(mut self, name: String, schema: Option<Schema>) -> Self {
-        self.variables.retain(|(n, _)| *n != name);
-        self.variables.push((name, schema));
+        self.variables.shift_remove(&name);
+        self.variables.insert(name, schema);
         self
     }
 
@@ -1976,23 +2126,23 @@ impl LanguageService {
     /// hover and signature help, like a built-in function, and replaces a built-in function of
     /// the same name.
     pub fn with_function(mut self, function: FunctionDecl) -> Self {
-        self.functions.retain(|f| f.name != function.name);
-        self.functions.push(function);
+        self.functions.shift_remove(&function.name);
+        self.functions.insert(function.name.clone(), function);
         self
     }
 
     /// The declared functions, then the built-in functions they do not replace.
     fn functions(&self) -> Vec<FunctionView> {
-        let declared = self.functions.iter().map(FunctionView::declared);
+        let declared = self.functions.values().map(FunctionView::declared);
         let built_in = built_ins()
             .iter()
-            .filter(|b| self.functions.iter().all(|f| f.name != b.name))
+            .filter(|b| !self.functions.contains_key(b.name))
             .map(FunctionView::built_in);
         declared.chain(built_in).collect()
     }
 
     fn function(&self, name: &str) -> Option<FunctionView> {
-        match self.functions.iter().find(|f| f.name == name) {
+        match self.functions.get(name) {
             Some(f) => Some(FunctionView::declared(f)),
             None => built_ins()
                 .iter()
@@ -2003,12 +2153,12 @@ impl LanguageService {
 
     /// Whether `name` is a declared variable, the context or the document.
     pub(crate) fn is_variable(&self, name: &str) -> bool {
-        name.is_empty() || name == "$" || self.variables.iter().any(|(v, _)| v == name)
+        name.is_empty() || name == "$" || self.variables.contains_key(name)
     }
 
     /// Whether `name` is a declared or built-in function.
     fn is_function(&self, name: &str) -> bool {
-        self.functions.iter().any(|f| f.name == name) || built_ins().iter().any(|b| b.name == name)
+        self.functions.contains_key(name) || built_ins().iter().any(|b| b.name == name)
     }
 
     fn root_ty(&self) -> Ty<'_> {
@@ -2059,7 +2209,7 @@ impl LanguageService {
         (cur, parents)
     }
 
-    fn externals(&self) -> Vec<(String, Ty<'_>)> {
+    fn externals(&self) -> Scope<'_> {
         self.variables
             .iter()
             .map(|(n, s)| {
@@ -2075,22 +2225,19 @@ impl LanguageService {
     /// its result.
     fn walk<'s>(&'s self, ast: &Ast, visit: &mut dyn FnMut(Event<'_, 's>)) -> Ty<'s> {
         // Declared functions are external names too: a call to one is not typed as a built-in.
-        let mut externals = self.externals();
-        externals.extend(
-            self.functions
-                .iter()
-                .map(|f| (f.name.clone(), Ty::unknown())),
-        );
         // A call to one is typed from its signature, unless a variable of its name hides it.
-        let functions: Vec<(String, Ty<'s>)> = (self.functions.iter())
-            .filter(|f| !self.variables.iter().any(|(n, _)| *n == f.name))
-            .map(|f| (f.name.clone(), declared_result(f.signature.as_deref())))
-            .collect();
+        let (mut externals, mut functions) = (self.externals(), Scope::default());
+        for (name, function) in &self.functions {
+            if !self.variables.contains_key(name) {
+                externals.push(name.clone(), Ty::unknown());
+                functions.push(name.clone(), declared_result(function.signature.as_deref()));
+            }
+        }
         let mut walker = Walker::new(self.root_ty(), &externals, &functions, visit);
         let (mut ctx, parents) = self.context_tys();
         ctx.document = matches!(&self.context, Context::Path(steps) if steps.is_empty());
         // A parent operator that refers past the expression reads a value of the context's path.
-        let mut scope: Vec<(String, Ty<'s>)> = ast
+        let mut scope: Scope<'s> = ast
             .slots
             .iter()
             .filter(|slot| (1..=parents.len()).contains(&slot.enclosing()))
@@ -2121,7 +2268,7 @@ impl LanguageService {
             Lexical::String(start, closed) => {
                 // Complete a value of the comparison the literal is the right-hand side of; the
                 // whole literal is replaced. The rest of an unclosed literal stays as it is.
-                let end = closed.unwrap_or(offset);
+                let end = replaced_to(text, offset, closed);
                 let modified = format!("{} {PLACEHOLDER} {}", &text[..start], &text[end..]);
                 let probe = self.probe(&modified, false);
                 let quote = if text[start..].starts_with('\'') {
@@ -2141,7 +2288,7 @@ impl LanguageService {
             Lexical::Backquote(start, closed) => {
                 // Complete a quoted field name; the whole name is replaced, its closing quote
                 // too.
-                let end = closed.unwrap_or(offset);
+                let end = replaced_to(text, offset, closed);
                 let prefix = &text[start + 1..offset];
                 let modified = format!("{} {PLACEHOLDER} {}", &text[..start], &text[end..]);
                 let probe = self.probe(&modified, false);
@@ -2378,8 +2525,10 @@ impl LanguageService {
             return Vec::new();
         };
         let lower = prefix.to_lowercase();
-        let fields = ctx.fields().into_iter().filter(|(name, f, defs, _)| {
-            name.to_lowercase().starts_with(&lower) && !hidden(&f.shape, defs)
+        let mut asked = Asked::default();
+        let mut fields = ctx.fields();
+        fields.retain(|(name, f, defs, _)| {
+            name.to_lowercase().starts_with(&lower) && !asked.hidden(&f.shape, defs)
         });
         // Those of some of the values only last; required fields first, then by how often they
         // occur, whose bits are in the order of the numbers from zero on; ties keep schema order.
@@ -2387,45 +2536,34 @@ impl LanguageService {
             let group = 2 * u64::from(*some) + u64::from(!f.required);
             (group, !f.presence.max(0.0).to_bits())
         };
-        sorted(fields.collect(), order)
+        sorted(fields, order)
             .into_iter()
             .map(|(name, f, defs, some)| CompletionItem {
                 label: name.to_owned(),
                 kind: CompletionKind::Field,
-                detail: Some(match &f.shape {
-                    shape if some || shape.types.is_empty() || !shape.references.is_empty() => {
-                        field_summary(&Ty::of(shape, defs), some)
-                    }
-                    shape => summary(shape, defs),
-                }),
-                documentation: shape_docs(&f.shape, defs, Some(f)),
+                detail: Some(asked.detail(&f.shape, defs, some)),
+                documentation: asked.docs(&f.shape, defs, f),
                 insert_text: field_insert(name),
             })
             .collect()
     }
 
     fn variable_items(&self, scope: &Scope<'_>, prefix: &str) -> Vec<CompletionItem> {
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut items = Vec::new();
+        let mut summaries = Summaries::default();
         let externals = self.externals();
-        let candidates = scope
-            .iter()
-            .rev()
-            .chain(externals.iter())
-            .map(|(n, t)| (n.clone(), t.clone()));
-        for (name, ty) in candidates {
+        for (name, ty) in scope.names().into_iter().rev().chain(externals.names()) {
             // The items `%` refers to are bound under labels no variable can have (`!0`).
             let slot = name.starts_with('!');
-            if name.starts_with(prefix) && !seen.contains(&name) && !name.is_empty() && !slot {
-                let detail = variable_summary(&ty);
+            if name.starts_with(prefix) && !name.is_empty() && !slot && seen.insert(name) {
                 items.push(CompletionItem {
                     label: format!("${name}"),
                     kind: CompletionKind::Variable,
-                    detail,
+                    detail: ty.and_then(|ty| variable_summary(ty, &mut summaries)),
                     documentation: None,
                     insert_text: format!("${name}"),
                 });
-                seen.push(name);
             }
         }
         for (name, doc) in [("$", "The context value"), ("$$", "The input document")] {
@@ -2463,12 +2601,20 @@ impl LanguageService {
     /// regular expression literals whose pattern or flags are invalid (`S0302`, which an
     /// evaluation raises only when it reaches the literal).
     pub fn diagnostics(&self, text: &str) -> Vec<Diagnostic> {
+        self.checked(text)
+    }
+
+    /// [`LanguageService::diagnostics`], which keeps what it reads of the schema.
+    fn checked<'s>(&'s self, text: &str) -> Vec<Diagnostic> {
         let ast = self.parse(text);
         let mut out = ast.diagnostics.clone();
+        let mut met: Met<'s> = Met::new();
         // The names nothing binds where they are, and those bound somewhere in the expression,
-        // which tell a name that is not known from one used outside its scope.
+        // which tell a name that is not known from one used outside its scope. Where the functions
+        // not known are called: the walk tells each as a variable too, before it.
         let mut unknown: Vec<Unknown> = Vec::new();
         let mut assigned: HashSet<String> = HashSet::new();
+        let mut called: HashSet<usize> = HashSet::new();
         // The operations of a group's values whose hint evaluates them for each item. An operation
         // around them, walked after them, whose hint does so too says it for them.
         let mut moved: Vec<(Span, Diagnostic)> = Vec::new();
@@ -2488,17 +2634,17 @@ impl LanguageService {
             }
             moved.push((node.span, diagnostic));
         };
-        let mut visit = |event: Event<'_, '_>| match event {
+        let mut visit = |event: Event<'_, 's>| match event {
             Event::Field {
                 node, name, ctx, ..
             } if ctx.is_known_objects() && !ctx.has_field(name) => {
-                let known: Vec<&str> = ctx.fields().iter().map(|(n, ..)| *n).collect();
                 let span = name_span(node);
+                let hint = did_you_mean(met.near_field(name, ctx), "");
                 out.push(Diagnostic::new(
                     Severity::Warning,
                     "W0201",
                     span,
-                    &[("token", name), ("hint", &did_you_mean(name, &known, ""))],
+                    &[("token", name), ("hint", &hint)],
                 ));
             }
             Event::Call {
@@ -2510,14 +2656,13 @@ impl LanguageService {
             } if !bound && !self.is_variable(name) => match self.function(name) {
                 Some(function) => call_diagnostics(node, &function, types, partial, &mut out),
                 None => {
-                    let functions = self.functions();
-                    let known: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
-                    let hint = did_you_mean(name, &known, "$");
-                    // The walk reported the name as a variable before the arguments.
-                    if let Some(i) = unknown.iter().rposition(|u| u.span == node.span) {
-                        unknown.remove(i);
+                    let declared = self.functions.keys().map(String::as_str);
+                    let mut known = declared.chain(built_ins().iter().map(|f| f.name));
+                    let count = self.functions.len() + built_ins().len();
+                    let hint = did_you_mean(met.near(name, count, &mut known), "$");
+                    if called.insert(node.span.start) {
+                        unknown.push(Unknown::new(node.span, name, "W0202", hint));
                     }
-                    unknown.push(Unknown::new(node.span, name, "W0202", hint));
                 }
             },
             // The declarations are taken to be complete where there are some.
@@ -2526,15 +2671,14 @@ impl LanguageService {
             } if !self.variables.is_empty()
                 && !self.is_variable(name)
                 && !self.is_function(name)
-                && !scope.iter().any(|(n, _)| n == name) =>
+                && !scope.has(name) =>
             {
-                let declared = self.variables.iter().map(|(n, _)| n.as_str());
+                let declared = self.variables.keys().map(String::as_str);
                 // The items `%` refers to are bound under labels no variable can have (`!0`).
-                let bound = scope.iter().map(|(n, _)| n.as_str());
-                let known: Vec<&str> = declared
-                    .chain(bound.filter(|n| !n.starts_with('!')))
-                    .collect();
-                let hint = did_you_mean(name, &known, "$");
+                let count = self.variables.len() + scope.count();
+                let bound = std::iter::once_with(|| scope.names()).flatten();
+                let bound = bound.map(|(n, _)| n).filter(|n| !n.starts_with('!'));
+                let hint = did_you_mean(met.near(name, count, &mut declared.chain(bound)), "$");
                 unknown.push(Unknown::new(node.span, name, "W0204", hint));
             }
             Event::Bind { name } => {
@@ -2552,8 +2696,8 @@ impl LanguageService {
                 right,
                 scope,
             } => {
-                match declared_values(lhs) {
-                    Some(values) => value_diagnostics(text, op, &values, rhs, &mut out),
+                match met.declared(lhs) {
+                    Some(values) => value_diagnostics(text, op, &values, rhs, &mut met, &mut out),
                     // Two literals compared are left alone: the reader sees both.
                     None if literal_value(left).is_none() => {
                         equality_diagnostics(text, op, lhs, rhs, &mut out);
@@ -2630,7 +2774,9 @@ impl LanguageService {
             result_diagnostics(text, &ast.root, &result, expected, &mut out);
         }
         out.extend(moved.into_iter().map(|(_, d)| d));
-        out.extend(unknown.into_iter().map(|u| u.diagnostic(&assigned)));
+        let unknown =
+            (unknown.into_iter()).filter(|u| u.code == "W0202" || !called.contains(&u.span.start));
+        out.extend(unknown.map(|u| u.diagnostic(&assigned)));
         out.extend(self.regexes.diagnostics(&ast));
         sorted(out, |d| (d.span.start as u64, 0))
     }
@@ -2638,12 +2784,13 @@ impl LanguageService {
     /// Information about the field, variable or function at `offset`.
     pub fn hover(&self, text: &str, offset: usize) -> Option<Hover> {
         let ast = self.parse(text);
+        let mut summaries = Summaries::default();
         let mut best: Option<(Span, String)> = None;
+        // The narrowest of those that `offset` is in.
         let mut consider = |span: Span, contents: String| {
-            if span.contains(offset)
-                && best
-                    .as_ref()
-                    .is_none_or(|(b, _)| span.end - span.start <= b.end - b.start)
+            if best
+                .as_ref()
+                .is_none_or(|(b, _)| span.end - span.start <= b.end - b.start)
             {
                 best = Some((span, contents));
             }
@@ -2651,7 +2798,7 @@ impl LanguageService {
         let mut visit = |event: Event<'_, '_>| match event {
             Event::Field {
                 node, name, ctx, ..
-            } => {
+            } if name_span(node).contains(offset) => {
                 let span = name_span(node);
                 let elements = ctx.elements();
                 let mut given: Vec<Given<'_>> = given_by(&elements.shapes, name).collect();
@@ -2673,19 +2820,19 @@ impl LanguageService {
                         format!("`{name}`")
                     }
                     Some(&(shape, defs, field)) => {
-                        let shapes: Vec<(&Shape, &Definitions)> =
-                            given.iter().map(|&(s, d, _)| (s, d)).collect();
+                        let shapes: Vec<Sh<'_>> = (given.iter())
+                            .map(|&(shape, defs, _)| Sh { shape, defs })
+                            .collect();
                         // What the field is of some of the values is asked only where one says so.
-                        let some = given.len() > known
-                            || (given.iter()).any(|&(s, d, _)| !Ty::of(s, d).some.is_empty());
+                        let some = given.len() > known || !Ty::of_any(&shapes).some.is_empty();
                         let summary = if some {
                             let value = ctx.field(name, Span::default());
-                            field_summary(&value, given.len() > known)
+                            field_summary(&value, given.len() > known, &mut summaries)
                         } else if elements.partial {
                             // A context that may be anything may give the field any value too.
                             "unknown".to_owned()
                         } else {
-                            summary_of(&shapes)
+                            summaries.of(&shapes)
                         };
                         let mut s = format!("`{name}`: {summary}");
                         if let Some(docs) = shape_docs(shape, defs, field) {
@@ -2702,26 +2849,20 @@ impl LanguageService {
                 name,
                 ty,
                 scope,
-            } => {
+            } if node.span.contains(offset) => {
                 // A variable bound in the expression, or the host's, hides a function of its
                 // name, built in or declared, as the typing and the checks of calls read it.
-                let bound = scope.iter().any(|(n, _)| n == name)
-                    || self.variables.iter().any(|(n, _)| n == name);
+                let bound = scope.has(name) || self.variables.contains_key(name);
                 let contents = match self.function(name).filter(|_| !bound) {
                     Some(f) => format!("`${}{}`\n\n{}", f.name, f.signature, f.summary),
-                    None => match variable_summary(ty) {
+                    None => match variable_summary(ty, &mut summaries) {
                         Some(summary) => format!("`${name}`: {summary}"),
                         None => format!("`${name}`"),
                     },
                 };
                 consider(node.span, contents);
             }
-            Event::Call { .. }
-            | Event::Bind { .. }
-            | Event::Unreached { .. }
-            | Event::Compare { .. }
-            | Event::Operands { .. }
-            | Event::Negate { .. } => {}
+            _ => {}
         };
         self.walk(&ast, &mut visit);
         best.map(|(range, contents)| Hover { range, contents })
@@ -2885,13 +3026,78 @@ fn mismatch(
 /// What says that a type is that of some of the values only.
 const SOME_VALUES: &str = " (some values)";
 
+/// What completion asks of the shapes of many fields. Several may refer to the same definition, which
+/// may stand for many shapes: it is asked once.
+#[derive(Default)]
+struct Asked<'s> {
+    summaries: Summaries,
+    /// By the definition referred to, and whether the values may be `null` besides.
+    referred: HashMap<(*const Shape, bool), Referred<'s>>,
+}
+
+#[derive(Default)]
+struct Referred<'s> {
+    hidden: Option<bool>,
+    /// The type in words, and that of a field that only some of the objects are known to have.
+    details: [Option<String>; 2],
+    described: Option<Described<'s>>,
+}
+
+impl<'s> Asked<'s> {
+    /// What was asked of the definition that `shape` refers to, where it says nothing else of its
+    /// values but that they may be `null`.
+    fn referred(&mut self, shape: &Shape, defs: &'s Definitions) -> Option<&mut Referred<'s>> {
+        let definition = single(shape, defs)?;
+        let null = shape.types == [JsonType::Null];
+        let alone = (null || shape.types.is_empty()) && shape.some_values.is_empty();
+        alone.then(|| self.referred.entry((definition, null)).or_default())
+    }
+
+    /// Whether completion leaves out a field of `shape`.
+    fn hidden(&mut self, shape: &'s Shape, defs: &'s Definitions) -> bool {
+        match self.referred(shape, defs).filter(|_| !shape.hidden) {
+            Some(asked) => *asked.hidden.get_or_insert_with(|| hidden(shape, defs)),
+            None => hidden(shape, defs),
+        }
+    }
+
+    /// The type of a field of `shape` in words ([`field_summary`]).
+    fn detail(&mut self, shape: &'s Shape, defs: &'s Definitions, some: bool) -> String {
+        if !some && !shape.types.is_empty() && shape.references.is_empty() {
+            return self.summaries.of(&[Sh { shape, defs }]);
+        }
+        let known = self.referred(shape, defs);
+        if let Some(told) = known.and_then(|asked| asked.details[usize::from(some)].clone()) {
+            return told;
+        }
+        let told = field_summary(&Ty::of(shape, defs), some, &mut self.summaries);
+        if let Some(asked) = self.referred(shape, defs) {
+            asked.details[usize::from(some)] = Some(told.clone());
+        }
+        told
+    }
+
+    /// The documentation of `field`, of `shape` ([`shape_docs`]).
+    fn docs(&mut self, shape: &'s Shape, defs: &'s Definitions, field: &Field) -> Option<String> {
+        match self.referred(shape, defs) {
+            Some(asked) => {
+                let described = asked
+                    .described
+                    .get_or_insert_with(|| Described::of(shape, defs));
+                described.documentation(shape, Some(field))
+            }
+            None => shape_docs(shape, defs, Some(field)),
+        }
+    }
+}
+
 /// The type of a field, as hover and completion show it, one that only `some` of the objects are
 /// known to have where that says so: where nothing tells what all its values are, what some of
 /// them are ([`Ty::some`]), and that it is so.
-fn field_summary(ty: &Ty<'_>, some: bool) -> String {
+fn field_summary(ty: &Ty<'_>, some: bool, summaries: &mut Summaries) -> String {
     let mut summary = match ty.some.is_empty() {
         true if ty.partial => "unknown".to_owned(),
-        _ => summary_of_some(&ty.shapes, &ty.some),
+        _ => summaries.of_some(&ty.shapes, &ty.some),
     };
     if some || !ty.some.is_empty() {
         summary.push_str(SOME_VALUES);
@@ -2902,7 +3108,7 @@ fn field_summary(ty: &Ty<'_>, some: bool) -> String {
 /// The type of a variable, as hover and completion show it: its one shape, an array of it, or
 /// either; `None` when the type is not fully known or has several shapes. Where one shape is all
 /// that is known of some of its values ([`Ty::some`]), that one, and that it is so.
-fn variable_summary(ty: &Ty<'_>) -> Option<String> {
+fn variable_summary(ty: &Ty<'_>, summaries: &mut Summaries) -> Option<String> {
     let of_some = !ty.some.is_empty();
     let told = |s: &&Sh<'_>| !(of_some && s.types.is_empty());
     let shapes = || ty.shapes.iter().filter(told).chain(&ty.some);
@@ -2915,7 +3121,7 @@ fn variable_summary(ty: &Ty<'_>) -> Option<String> {
     if ty.partial && !of_some || ty.function {
         return None;
     }
-    let one = summary(shape.shape, shape.defs);
+    let one = summaries.of(&[*shape]);
     let mut out = match ty.form {
         Form::Value => one,
         Form::Array => format!("array<{one}>"),
@@ -2957,23 +3163,30 @@ fn describe(symbols: &Symbols) -> String {
     parts.join(" or ")
 }
 
-/// `; did you mean `{prefix}{candidate}`?` for the closest candidate, or nothing.
-fn did_you_mean(name: &str, candidates: &[&str], prefix: &str) -> String {
-    match closest(name, candidates) {
-        Some(s) => format!("; did you mean `{prefix}{s}`?"),
+/// `; did you mean `{prefix}{near}`?`, or nothing where no name is near.
+fn did_you_mean(near: Option<&str>, prefix: &str) -> String {
+    match near {
+        Some(near) => format!("; did you mean `{prefix}{near}`?"),
         None => String::new(),
     }
 }
 
-/// The candidate within edit distance 2 of `name`, if any.
-pub(crate) fn closest<'a>(name: &str, candidates: &[&'a str]) -> Option<&'a str> {
+/// The candidate within edit distance 2 of `name`, if any: the nearest, and the first of those.
+pub(crate) fn closest<'a>(
+    name: &str,
+    candidates: &mut dyn Iterator<Item = &'a str>,
+) -> Option<&'a str> {
     const MAX: usize = 2;
+    /// The cells of a row that are read, those at most [`MAX`] from the diagonal: past them, the
+    /// distance is more.
+    const BAND: usize = 2 * MAX + 1;
     let a: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
-    // The buffers are reused across the candidates: an object may have thousands of fields,
-    // each read at every keystroke while an unknown one is typed.
-    let (mut b, mut prev, mut cur) = (Vec::new(), Vec::new(), Vec::new());
+    // Reused across the candidates: an object may have thousands of fields, each read at every
+    // keystroke while an unknown one is typed.
+    let mut b: Vec<char> = Vec::new();
     // The edit distance of `a` and `b` when it is at most `MAX`.
     let mut distance = |candidate: &str| -> Option<usize> {
+        looked(1);
         b.clear();
         if candidate.is_ascii() {
             // Most names: their length is known before they are lowercased.
@@ -2991,34 +3204,47 @@ pub(crate) fn closest<'a>(name: &str, candidates: &[&'a str]) -> Option<&'a str>
                 return None;
             }
         }
-        prev.clear();
-        prev.extend(0..=b.len());
+        // The cell `k` of the row `i` is the distance of the first `i` characters of `a` to the
+        // first `i + k - MAX` of `b`.
+        let column = |i: usize, k: usize| (i + k).checked_sub(MAX).filter(|j| *j <= b.len());
+        let mut above: [usize; BAND] = std::array::from_fn(|k| column(0, k).unwrap_or(BAND));
         for (i, ca) in a.iter().enumerate() {
-            cur.clear();
-            cur.push(i + 1);
-            for (j, cb) in b.iter().enumerate() {
-                let d = (prev[j] + usize::from(ca != cb))
-                    .min(prev[j + 1] + 1)
-                    .min(cur[j] + 1);
-                cur.push(d);
+            let mut row = [BAND; BAND];
+            for k in 0..BAND {
+                row[k] = match column(i + 1, k) {
+                    None => continue,
+                    Some(0) => i + 1,
+                    Some(j) => {
+                        let other = above[k] + usize::from(*ca != b[j - 1]);
+                        let less = above.get(k + 1).map_or(BAND, |d| d + 1);
+                        let more = k.checked_sub(1).map_or(BAND, |k| row[k] + 1);
+                        other.min(less).min(more)
+                    }
+                };
             }
             // No cell of a row is below the smallest of the row above it.
-            if cur.iter().all(|d| *d > MAX) {
+            if row.iter().all(|d| *d > MAX) {
                 return None;
             }
-            std::mem::swap(&mut prev, &mut cur);
+            above = row;
         }
-        Some(prev[b.len()]).filter(|d| *d <= MAX)
+        Some(above[b.len() + MAX - a.len()]).filter(|d| *d <= MAX)
     };
-    candidates
-        .iter()
-        .filter_map(|c| distance(c).map(|d| (d, *c)))
-        .min_by_key(|(d, _)| *d)
-        .map(|(_, c)| c)
+    let mut best: Option<(usize, &'a str)> = None;
+    for candidate in candidates {
+        if let Some(d) = distance(candidate)
+            && best.is_none_or(|(b, _)| d < b)
+        {
+            best = Some((d, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::closest;
 
     /// `closest` as it was before it skipped candidates by their length (0.34 #14).
@@ -3093,12 +3319,28 @@ mod tests {
         ];
         for name in names {
             assert_eq!(
-                closest(name, &candidates),
+                closest(name, &mut candidates.into_iter()),
                 reference(name, &candidates),
                 "{name}"
             );
         }
-        assert_eq!(closest("unitprice", &candidates), Some("unitPrice"));
-        assert_eq!(closest("zzzzzz", &candidates), None);
+        let near = |name| closest(name, &mut candidates.into_iter());
+        assert_eq!(near("unitprice"), Some("unitPrice"));
+        assert_eq!(near("zzzzzz"), None);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// The distance read near the diagonal alone is the one of the whole table.
+        #[test]
+        fn closest_is_that_of_the_whole_table(
+            name in "[abAé]{0,7}",
+            candidates in prop::collection::vec("[abAé]{0,7}", 0..6),
+        ) {
+            let candidates: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let near = closest(&name, &mut candidates.iter().copied());
+            prop_assert_eq!(near, reference(&name, &candidates));
+        }
     }
 }

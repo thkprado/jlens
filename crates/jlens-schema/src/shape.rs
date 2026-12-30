@@ -1,5 +1,6 @@
 //! The structural metadata model and its inference from sample documents.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -11,6 +12,7 @@ use jlens_core::clone_json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::counted::looked;
 use crate::kept::{self, Kept};
 
 /// Maximum number of distinct values tracked as enumeration candidates.
@@ -244,6 +246,10 @@ pub struct Shape {
     pub(crate) objects: u64,
     #[serde(skip)]
     pub(crate) strings: u64,
+    /// Whether an array or an object was seen since the presence of the fields was last told
+    /// ([`Shape::tell_presence`]).
+    #[serde(skip)]
+    pub(crate) seen: bool,
     /// Scalar values seen other than `null`, which an inferred enumeration is read from.
     #[serde(skip)]
     pub(crate) scalars: u64,
@@ -442,6 +448,7 @@ impl Clone for Shape {
             count: self.count,
             objects: self.objects,
             strings: self.strings,
+            seen: self.seen,
             scalars: self.scalars,
             distinct: self.distinct.clone(),
             common_format: self.common_format,
@@ -506,6 +513,7 @@ impl Shape {
             count,
             objects,
             strings,
+            seen: _,
             scalars,
             distinct,
             common_format,
@@ -718,64 +726,255 @@ impl std::ops::Deref for Sh<'_> {
     }
 }
 
+/// Shapes as they are put together, each once: a few are looked for one by one, and many, as the
+/// values of an object of a thousand fields are, or the definitions that a reference stands for,
+/// in a set.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Gathered<'s> {
+    pub shapes: Vec<Sh<'s>>,
+    many: Option<Box<Many>>,
+    /// The definitions that [`members`] and [`some_of`] read for these.
+    members: Once,
+    some: Once,
+}
+
+/// The shapes of a [`Gathered`], from the first looked for among [`Gathered::FEW`] of them. Made
+/// then alone, and boxed: most values have a shape or two, and are moved from place to place.
+#[derive(Debug, Clone)]
+struct Many(HashSet<*const Shape>);
+
+impl<'s> Gathered<'s> {
+    const FEW: usize = 128;
+
+    pub fn of(shapes: Vec<Sh<'s>>) -> Self {
+        Gathered {
+            shapes,
+            ..Gathered::default()
+        }
+    }
+
+    /// Whether `shape` is one of these.
+    pub fn has(&mut self, shape: &Shape) -> bool {
+        if self.shapes.len() < Self::FEW {
+            looked(self.shapes.len());
+            return self.shapes.iter().any(|s| std::ptr::eq(s.shape, shape));
+        }
+        looked(1);
+        let many = self.many.get_or_insert_with(|| {
+            looked(self.shapes.len());
+            let shapes = self.shapes.iter().map(|s| std::ptr::from_ref(s.shape));
+            Box::new(Many(shapes.collect()))
+        });
+        many.0.contains(&std::ptr::from_ref(shape))
+    }
+
+    pub fn add(&mut self, shape: Sh<'s>) {
+        if !self.has(shape.shape) {
+            if let Some(many) = &mut self.many {
+                many.0.insert(shape.shape);
+            }
+            self.shapes.push(shape);
+        }
+    }
+}
+
+/// What was told of the definitions that many shapes refer to, each read once however many do: one
+/// may stand for all the others, as the definition of any node of a syntax tree does, to which the
+/// fields of each node refer. Kept from the second shape on, as most values have one alone.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Once {
+    asked: bool,
+    kept: Option<Box<ReadOnce>>,
+}
+
+/// The definitions of a [`Once`]: past a few, those after them are looked for in a map.
+#[derive(Debug, Clone, Default)]
+struct ReadOnce {
+    few: Vec<(*const Shape, Stands)>,
+    many: HashMap<*const Shape, Stands>,
+}
+
+impl Once {
+    const FEW: usize = 16;
+
+    /// What `read` tells of `definition`, unless it was read before.
+    pub fn read(&mut self, definition: &Shape, read: impl FnOnce() -> Stands) -> Stands {
+        if !std::mem::replace(&mut self.asked, true) {
+            return read();
+        }
+        let ReadOnce { few, many } = &mut **self.kept.get_or_insert_default();
+        let definition = std::ptr::from_ref(definition);
+        looked(few.len() + 1);
+        let told = few.iter().find(|(d, _)| *d == definition).map(|(_, t)| *t);
+        if let Some(told) = told.or_else(|| many.get(&definition).copied()) {
+            return told;
+        }
+        let told = read();
+        if few.len() < Self::FEW {
+            few.push((definition, told));
+        } else {
+            many.insert(definition, told);
+        }
+        told
+    }
+}
+
+/// What the shapes that one stands for leave untold ([`members`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Stands {
+    /// It stands for a shape.
+    pub found: bool,
+    /// Something is unknown: a reference to a definition that does not exist, or references that
+    /// lead to no shape.
+    pub unknown: bool,
+    /// One of them has no type: the value may be anything.
+    pub untyped: bool,
+}
+
+impl Stands {
+    /// What `shape` leaves untold, where the definitions it refers to leave this.
+    pub fn through(self, shape: &Shape) -> Stands {
+        let own = shape.references.is_empty() || !shape.types.is_empty();
+        Stands {
+            found: own || self.found,
+            unknown: self.unknown || !(own || self.found),
+            untyped: self.untyped || own && shape.types.is_empty(),
+        }
+    }
+
+    /// Whether the value may be anything.
+    pub fn is_open(self) -> bool {
+        self.unknown || self.untyped
+    }
+}
+
+/// The definition that `shape` refers to, where it refers to one alone: it stands for all that
+/// this one stands for, and for itself where it has types of its own (`null`, for one that may be).
+pub(crate) fn single<'s>(shape: &Shape, defs: &'s Definitions) -> Option<&'s Shape> {
+    match shape.references.as_slice() {
+        [name] => defs.get(name),
+        _ => None,
+    }
+}
+
 /// Adds to `out` the shapes `shape` stands for: itself, unless it only refers to definitions,
-/// and those definitions, with the ones they refer to. Returns whether something is unknown: a
-/// reference to a definition that does not exist, or references that lead to no shape.
-pub(crate) fn members<'s>(shape: &'s Shape, defs: &'s Definitions, out: &mut Vec<Sh<'s>>) -> bool {
-    if shape.references.is_empty() {
-        if !out.iter().any(|m| std::ptr::eq(m.shape, shape)) {
-            out.push(Sh { shape, defs });
-        }
-        return false;
+/// and those definitions, with the ones they refer to. Tells what they leave unknown.
+pub(crate) fn members<'s>(
+    shape: &'s Shape,
+    defs: &'s Definitions,
+    out: &mut Gathered<'s>,
+) -> Stands {
+    if shape.references.is_empty() || !shape.types.is_empty() {
+        out.add(Sh { shape, defs });
     }
-    let mut found = false;
-    let mut unknown = false;
-    // Iterative, so that a long chain of definitions cannot overflow the stack.
+    let told = match single(shape, defs) {
+        Some(definition) => {
+            let mut once = std::mem::take(&mut out.members);
+            let told = once.read(definition, || referred(shape, defs, out));
+            out.members = once;
+            told
+        }
+        None if shape.references.is_empty() => Stands::default(),
+        None => referred(shape, defs, out),
+    };
+    told.through(shape)
+}
+
+/// Adds to `out` what the definitions that `shape` refers to stand for ([`members`]).
+pub(crate) fn referred<'s>(
+    shape: &'s Shape,
+    defs: &'s Definitions,
+    out: &mut Gathered<'s>,
+) -> Stands {
+    find_referred(shape, defs, &mut |found| {
+        out.add(found);
+        false
+    })
+}
+
+/// Goes through what the definitions that `shape` refers to stand for, up to the first of which
+/// `test` holds, and tells what those leave unknown.
+fn find_referred<'s>(
+    shape: &'s Shape,
+    defs: &'s Definitions,
+    test: &mut dyn FnMut(Sh<'s>) -> bool,
+) -> Stands {
+    let mut told = Stands::default();
+    let mut find = |shape: &'s Shape, told: &mut Stands| {
+        if !shape.references.is_empty() && shape.types.is_empty() {
+            return false;
+        }
+        told.found = true;
+        told.untyped |= shape.types.is_empty();
+        test(Sh { shape, defs })
+    };
+    // Most refer to one definition, which refers to none.
+    if let Some(shape) = single(shape, defs).filter(|d| d.references.is_empty()) {
+        find(shape, &mut told);
+        return told;
+    }
+    // Iterative, so that a long chain of definitions cannot overflow the stack. A name is looked up
+    // when its turn comes: the first may be all that is asked for.
     let mut seen: HashSet<*const Shape> = HashSet::new();
-    let mut pending = vec![shape];
-    while let Some(shape) = pending.pop() {
-        if !seen.insert(shape as *const Shape) {
+    let mut pending = vec![shape.references.iter()];
+    while let Some(names) = pending.last_mut() {
+        let Some(name) = names.next() else {
+            pending.pop();
             continue;
-        }
-        if shape.references.is_empty() || !shape.types.is_empty() {
-            found = true;
-            if !out.iter().any(|m| std::ptr::eq(m.shape, shape)) {
-                out.push(Sh { shape, defs });
+        };
+        let Some(shape) = defs.get(name) else {
+            told.unknown = true;
+            continue;
+        };
+        if seen.insert(shape) {
+            if find(shape, &mut told) {
+                break;
             }
-        }
-        for name in shape.references.iter().rev() {
-            match defs.get(name) {
-                Some(definition) => pending.push(definition),
-                None => unknown = true,
-            }
+            pending.push(shape.references.iter());
         }
     }
-    unknown || !found
+    told
 }
 
 /// Adds to `out` what some of the values of `shape` are, where nothing tells what they all are
 /// ([`Shape::some_values`]): the shapes that those there and in the definitions it refers to stand
 /// for, each of which tells what its values are.
-pub(crate) fn some_of<'s>(shape: &'s Shape, defs: &'s Definitions, out: &mut Vec<Sh<'s>>) {
+pub(crate) fn some_of<'s>(shape: &'s Shape, defs: &'s Definitions, out: &mut Gathered<'s>) {
     if shape.references.is_empty() && shape.some_values.is_empty() {
         return;
     }
+    match single(shape, defs).filter(|_| shape.some_values.is_empty()) {
+        Some(definition) => {
+            let mut once = std::mem::take(&mut out.some);
+            once.read(definition, || {
+                some_below(shape, defs, out);
+                Stands::default()
+            });
+            out.some = once;
+        }
+        None => some_below(shape, defs, out),
+    }
+}
+
+/// Adds to `out` what [`some_of`] does, of a shape that refers to definitions or tells of some
+/// values.
+fn some_below<'s>(shape: &'s Shape, defs: &'s Definitions, out: &mut Gathered<'s>) {
     // Iterative, as a definition may say of some of its values that they are those of another. The
     // definitions of each come before what some of its values are, as in `Schema::stood_for`.
-    let mut seen: HashSet<*const Shape> = out.iter().map(|s| std::ptr::from_ref(s.shape)).collect();
+    let mut seen: HashSet<*const Shape> = HashSet::new();
     let mut starts = vec![(shape, false)];
     let mut at = 0;
     while let Some(&(start, some)) = starts.get(at) {
         at += 1;
         let mut pending = vec![start];
         while let Some(shape) = pending.pop() {
-            if !seen.insert(shape) {
+            if !seen.insert(shape) || out.has(shape) {
                 continue;
             }
             if shape.types.is_empty() {
                 starts.extend(shape.some_values.iter().map(|shape| (shape, true)));
             } else if some {
-                out.push(Sh { shape, defs });
+                out.add(Sh { shape, defs });
             }
             let definitions = shape.references.iter().rev();
             pending.extend(definitions.filter_map(|name| defs.get(name)));
@@ -790,122 +989,179 @@ pub(crate) fn hidden(shape: &Shape, defs: &Definitions) -> bool {
         return true;
     }
     if shape.types.is_empty() && !shape.some_values.is_empty() {
-        let mut some = Vec::new();
+        let mut some = Gathered::default();
         some_of(shape, defs, &mut some);
-        return !some.is_empty() && some.iter().all(|s| s.hidden);
+        return !some.shapes.is_empty() && some.shapes.iter().all(|s| s.hidden);
     }
     if shape.references.is_empty() {
         return false;
     }
-    // Of a reference that may be `null` too (OpenAPI's `nullable`), the definitions.
-    let (members, _) = members_of(shape, defs);
-    let mut members = (members.iter())
-        .filter(|m| !(std::ptr::eq(m.shape, shape) && m.types == [JsonType::Null]))
-        .peekable();
-    members.peek().is_some() && members.all(|member| member.hidden)
+    // Of a reference that may be `null` too (OpenAPI's `nullable`), the definitions. The shape
+    // itself is not hidden.
+    if !shape.types.is_empty() && shape.types != [JsonType::Null] {
+        return false;
+    }
+    let (mut any, mut shown) = (false, false);
+    find_referred(shape, defs, &mut |member| {
+        if !std::ptr::eq(member.shape, shape) {
+            (any, shown) = (true, !member.hidden);
+        }
+        shown
+    });
+    any && !shown
+}
+
+/// The first shape that `shape` stands for besides itself.
+pub(crate) fn first_referred<'s>(shape: &'s Shape, defs: &'s Definitions) -> Option<&'s Shape> {
+    let mut first = None;
+    find_referred(shape, defs, &mut |found| {
+        first = Some(found.shape).filter(|found| !std::ptr::eq(*found, shape));
+        first.is_some()
+    });
+    first
 }
 
 /// The shapes `shape` stands for, and whether something is unknown (see [`members`]).
 pub(crate) fn members_of<'s>(shape: &'s Shape, defs: &'s Definitions) -> (Vec<Sh<'s>>, bool) {
-    let mut out = Vec::new();
-    let unknown = members(shape, defs, &mut out);
-    (out, unknown)
+    let mut out = Gathered::default();
+    let told = members(shape, defs, &mut out);
+    (out.shapes, told.unknown)
 }
 
 /// The shapes `shape` stands for, then what some of its values are ([`some_of`]): all that
 /// completion offers what is inside of.
 pub(crate) fn offered<'s>(shape: &'s Shape, defs: &'s Definitions) -> Vec<Sh<'s>> {
     let (mut out, _) = members_of(shape, defs);
-    let mut some = Vec::new();
+    let mut some = Gathered::default();
     some_of(shape, defs, &mut some);
-    out.append(&mut some);
+    out.append(&mut some.shapes);
     out
 }
 
-/// A short type description of `shape` read through its references, as
-/// [`Shape::type_summary`] gives for a shape without them.
-pub(crate) fn summary(shape: &Shape, defs: &Definitions) -> String {
-    summary_of(&[(shape, defs)])
+/// Types told in words, as [`Shape::type_summary`] tells those of a shape without references:
+/// `string`, `array<object> | null`. Many are told by one of these, which keeps what it told of the
+/// definitions that arrays have for items: each may be an array of any of them, and each level
+/// would tell them all again.
+#[derive(Default)]
+pub(crate) struct Summaries {
+    /// Arrays in words, by the definition of their items, the types that these have besides, and how
+    /// deep in others they are.
+    arrays: HashMap<(*const Shape, usize, usize), Word>,
 }
 
-/// The [`summary_of`] what is told of a value of which only what some of the values are is
-/// known: of those of `known` that tell it, then of `some`.
-pub(crate) fn summary_of_some(known: &[Sh<'_>], some: &[Sh<'_>]) -> String {
-    let told = known.iter().filter(|s| !s.types.is_empty());
-    let shapes: Vec<_> = told.chain(some).map(|s| (s.shape, s.defs)).collect();
-    summary_of(&shapes)
+type Word = Cow<'static, str>;
+
+/// The types of a value in words, each once: `null` last.
+#[derive(Default)]
+struct Words {
+    types: Vec<Word>,
+    null: bool,
+    /// How long they are together.
+    length: usize,
 }
 
-/// The [`summary`] of a value that has one of `shapes`: `unknown` when one of them says
-/// nothing of its type, or may be anything (a member of no type, a reference not resolved).
-pub(crate) fn summary_of(shapes: &[(&Shape, &Definitions)]) -> String {
-    /// Pushes the types of `shape` to `out`, and gives whether it may be null; `None` where it
-    /// may be anything.
-    fn parts(
-        shape: &Shape,
-        defs: &Definitions,
-        depth: usize,
-        out: &mut Vec<String>,
-    ) -> Option<bool> {
-        let (members, unknown) = members_of(shape, defs);
-        if unknown || members.iter().any(|m| m.types.is_empty()) {
-            return None;
+impl Words {
+    /// How much longer than the types of the items of an array those of the value around it may be:
+    /// an array that would take more is told as `array` alone. Each may be of any of many, each of
+    /// which is one of any of them; the first at each level has room for its items.
+    const ROOM: usize = 120;
+
+    fn add(&mut self, word: Word) {
+        looked(self.types.len());
+        if !self.types.contains(&word) {
+            self.length += word.len() + " | ".len();
+            self.types.push(word);
         }
-        let mut null = false;
-        for member in members {
+    }
+
+    /// The types in a text; `None` where there are none.
+    fn told(mut self) -> Option<String> {
+        if self.null {
+            self.types.push(Cow::Borrowed("null"));
+        }
+        (!self.types.is_empty()).then(|| self.types.join(" | "))
+    }
+}
+
+/// An array of which the items are not told.
+const ARRAY: Word = Cow::Borrowed("array");
+
+impl Summaries {
+    /// How many arrays inside one another are told with their items.
+    const DEEPEST: usize = 8;
+
+    /// The type of a value that has one of `shapes`: `unknown` when one of them says nothing of
+    /// its type, or may be anything (a member of no type, a reference not resolved).
+    pub fn of(&mut self, shapes: &[Sh<'_>]) -> String {
+        let told = self.words(shapes, 0).told();
+        told.unwrap_or_else(|| "unknown".to_owned())
+    }
+
+    /// The type of a value of which only what some of the values are is known: of those of `known`
+    /// that tell it, then of `some`.
+    pub fn of_some(&mut self, known: &[Sh<'_>], some: &[Sh<'_>]) -> String {
+        let told = known.iter().filter(|s| !s.types.is_empty());
+        let shapes: Vec<_> = told.chain(some).copied().collect();
+        self.of(&shapes)
+    }
+
+    /// The types of what `shapes` stand for, `depth` arrays deep; none where they may be anything.
+    fn words(&mut self, shapes: &[Sh<'_>], depth: usize) -> Words {
+        let mut words = Words::default();
+        let mut all = Gathered::default();
+        for shape in shapes {
+            if members(shape.shape, shape.defs, &mut all).is_open() {
+                return words;
+            }
+        }
+        let room = Words::ROOM * (Self::DEEPEST + 1 - depth);
+        for member in all.shapes {
             for t in &member.types {
-                let part = match t {
-                    JsonType::Null => {
-                        null = true;
-                        continue;
+                match (t, member.shape.items.as_deref()) {
+                    (JsonType::Null, _) => words.null = true,
+                    (JsonType::Array, Some(items)) if depth < Self::DEEPEST => {
+                        let defs = member.defs;
+                        let word = self.array(Sh { shape: items, defs }, depth);
+                        let fits = words.length + word.len() <= room;
+                        words.add(if fits || words.types.contains(&word) {
+                            word
+                        } else {
+                            ARRAY
+                        });
                     }
-                    JsonType::Array => match member.shape.items.as_deref() {
-                        Some(items) if depth < 8 => {
-                            // Items that may be anything push nothing: `array` alone.
-                            let mut inner = Vec::new();
-                            if parts(items, member.defs, depth + 1, &mut inner) == Some(true) {
-                                inner.push("null".to_owned());
-                            }
-                            if inner.is_empty() {
-                                "array".to_owned()
-                            } else {
-                                format!("array<{}>", inner.join(" | "))
-                            }
-                        }
-                        _ => "array".to_owned(),
-                    },
-                    other => other.name().to_owned(),
-                };
-                if !out.contains(&part) {
-                    out.push(part);
+                    (t, _) => words.add(Cow::Borrowed(t.name())),
                 }
             }
         }
-        Some(null)
+        words
     }
-    // The shapes' types in order, `null` last; unknown if one of them gives none.
-    let mut out = Vec::new();
-    let mut null = false;
-    for &(shape, defs) in shapes {
-        let mut one = Vec::new();
-        let one_null = match parts(shape, defs, 0, &mut one) {
-            Some(null) if null || !one.is_empty() => null,
-            _ => return "unknown".to_owned(),
-        };
-        null |= one_null;
-        for part in one {
-            if !out.contains(&part) {
-                out.push(part);
+
+    /// An array of `items` in words: `array` alone where they may be anything.
+    fn array(&mut self, items: Sh<'_>, depth: usize) -> Word {
+        // Many arrays may have items of one definition, which is told once with each types besides.
+        let array = items.types.contains(&JsonType::Array);
+        let key = match single(items.shape, items.defs).filter(|_| !array) {
+            Some(definition) => {
+                let types = items
+                    .types
+                    .iter()
+                    .fold(0, |all, t| 8 * all + 1 + *t as usize);
+                (std::ptr::from_ref(definition), types, depth)
             }
+            None => (std::ptr::from_ref(items.shape), 0, depth),
+        };
+        let kept = !items.references.is_empty();
+        if kept && let Some(word) = self.arrays.get(&key) {
+            return word.clone();
         }
-    }
-    if null {
-        out.push("null".to_owned());
-    }
-    if out.is_empty() {
-        "unknown".to_owned()
-    } else {
-        out.join(" | ")
+        let word = match self.words(&[items], depth + 1).told() {
+            Some(told) => Cow::Owned(format!("array<{told}>")),
+            None => ARRAY,
+        };
+        if kept {
+            self.arrays.insert(key, word.clone());
+        }
+        word
     }
 }
 
@@ -989,16 +1245,23 @@ impl Schema {
     /// ```
     pub fn infer(samples: &[JsonValue]) -> Self {
         let mut schema = Schema::new();
-        for sample in samples {
-            schema.observe(sample);
-        }
+        schema.observe_all(samples);
         schema
     }
 
-    /// Adds one more sample document.
+    /// Adds one more sample document. For many, [`Schema::observe_all`] is faster.
     pub fn observe(&mut self, sample: &JsonValue) {
-        self.samples += 1;
-        self.root.observe(sample);
+        self.observe_all([sample]);
+    }
+
+    /// Adds more sample documents. What tells of every field how many of the objects have it is
+    /// counted once for them all, and [`Schema::observe`] counts it for each.
+    pub fn observe_all<'a>(&mut self, samples: impl IntoIterator<Item = &'a JsonValue>) {
+        for sample in samples {
+            self.samples += 1;
+            self.root.observe_within(sample, MAX_LEVELS);
+        }
+        self.root.tell_presence();
     }
 
     /// The shape at a path such as `items[].type` (`[]` steps into array items; an empty path or
@@ -1019,7 +1282,7 @@ impl Schema {
         for (name, arrays) in parse_path(path)? {
             let steps = name.as_deref().into_iter().map(Some);
             for step in steps.chain((0..arrays).map(|_| None)) {
-                let (mut next, mut some) = (Vec::new(), Vec::new());
+                let (mut next, mut some) = (Gathered::default(), Gathered::default());
                 let mut first = None;
                 for shape in &shapes {
                     let child = match step {
@@ -1033,8 +1296,8 @@ impl Schema {
                     }
                 }
                 raw = first?;
-                next.append(&mut some);
-                shapes = next;
+                shapes = next.shapes;
+                shapes.append(&mut some.shapes);
             }
         }
         Some(shapes.first().map_or(raw, |m| m.shape))
@@ -1098,6 +1361,7 @@ impl Schema {
         for at in 0..pending.len() {
             let step = &pending[at];
             let (mut next, mut some): (Vec<(&Shape, Location)>, Vec<_>) = (Vec::new(), Vec::new());
+            let mut seen: HashSet<*const Shape> = HashSet::new();
             for (shape, location) in &places {
                 for member in self.stood_for(shape, location) {
                     let child = match step {
@@ -1106,7 +1370,7 @@ impl Schema {
                         Step::Some(_) => None,
                     };
                     let Some(child) = child else { continue };
-                    if (next.iter().chain(&some)).any(|(s, _)| std::ptr::eq(*s, child)) {
+                    if !seen.insert(child) {
                         continue;
                     }
                     let mut location = member.location;
@@ -1427,7 +1691,7 @@ impl Schema {
                         .flat_map(|m| m.shape.fields.keys())
                         .map(String::as_str)
                         .collect();
-                    if let Some(near) = crate::service::closest(name, &names) {
+                    if let Some(near) = crate::service::closest(name, &mut names.iter().copied()) {
                         let quoted = segments[i].starts_with('`');
                         let near = if quoted {
                             format!("`{near}`")
@@ -1727,45 +1991,6 @@ pub(crate) const MAX_PATH_STEPS: usize = 1_000;
 /// what they write to load (0.40 #62).
 pub(crate) const MAX_LEVELS: usize = 64;
 
-/// Whether two JSON values are equal as JSONata and JSON Schema compare them: numbers by value,
-/// at any depth, so that `2` and `2.0` are the same, and `0` and `-0.0`. It keeps a stack of its
-/// own, as a literal may nest as deep as the parser allows.
-pub(crate) fn same_value(a: &JsonValue, b: &JsonValue) -> bool {
-    // Whether the two are the same, but for what they hold.
-    let alike = |a: &JsonValue, b: &JsonValue| match (a, b) {
-        (JsonValue::Number(x), JsonValue::Number(y)) => x.as_f64() == y.as_f64(),
-        (JsonValue::String(x), JsonValue::String(y)) => x == y,
-        (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
-        (JsonValue::Null, JsonValue::Null) => true,
-        (JsonValue::Array(x), JsonValue::Array(y)) => x.len() == y.len(),
-        (JsonValue::Object(x), JsonValue::Object(y)) => {
-            x.len() == y.len() && x.keys().all(|name| y.contains_key(name))
-        }
-        _ => false,
-    };
-    if !alike(a, b) {
-        return false;
-    }
-    if !matches!(a, JsonValue::Array(_) | JsonValue::Object(_)) {
-        return true;
-    }
-    let mut pending = vec![(a, b)];
-    while let Some(pair) = pending.pop() {
-        let from = pending.len();
-        match pair {
-            (JsonValue::Array(x), JsonValue::Array(y)) => pending.extend(x.iter().zip(y)),
-            (JsonValue::Object(x), JsonValue::Object(y)) => {
-                pending.extend(x.iter().filter_map(|(name, v)| Some((v, y.get(name)?))));
-            }
-            _ => {}
-        }
-        if !pending[from..].iter().all(|(a, b)| alike(a, b)) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Parses `a.b[].c` into `[(Some("a"), 0), (Some("b"), 1), (Some("c"), 0)]`; `None` for a
 /// backquote that does not open or close a name, or a dot with no name before it
 /// (`..a`, `a..b`, `a.`).
@@ -1831,15 +2056,40 @@ impl Shape {
     /// Records one value, down to 64 levels of fields and items inside it ([`Schema::infer`]).
     pub fn observe(&mut self, value: &JsonValue) {
         self.observe_within(value, MAX_LEVELS);
+        self.tell_presence();
+    }
+
+    /// Tells of the fields of the objects seen since the last time how many of the objects have
+    /// each, here and in the shapes inside: once for all these objects, as an array may hold
+    /// thousands, each of which would change what is told of thousands of fields.
+    fn tell_presence(&mut self) {
+        let mut pending = vec![self];
+        while let Some(shape) = pending.pop() {
+            if !std::mem::take(&mut shape.seen) {
+                continue;
+            }
+            looked(shape.fields.len());
+            for field in shape.fields.values_mut() {
+                // Of a schema that was loaded, no object may have been seen.
+                if shape.objects > 0 {
+                    field.required = field.shape.count == shape.objects;
+                    field.presence = field.shape.count as f64 / shape.objects as f64;
+                }
+                pending.push(&mut field.shape);
+            }
+            pending.extend(shape.items.as_deref_mut());
+        }
     }
 
     /// Records one value, with `levels` levels of what it holds: with none left, an object is
-    /// one whose fields are not known, and an array one whose items are not.
+    /// one whose fields are not known, and an array one whose items are not. What it changes of
+    /// the presence of the fields is left to [`Shape::tell_presence`].
     fn observe_within(&mut self, value: &JsonValue, levels: usize) {
         if jlens_core::stack::exhausted() {
             return;
         }
         self.count += 1;
+        self.seen |= matches!(value, JsonValue::Array(_) | JsonValue::Object(_));
         let ty = match value {
             JsonValue::Null => JsonType::Null,
             JsonValue::Bool(_) => JsonType::Boolean,
@@ -1887,10 +2137,6 @@ impl Shape {
                         let shape = &mut self.fields.entry(k.clone()).or_default().shape;
                         jlens_core::stack::grow(|| shape.observe_within(v, inside));
                     }
-                }
-                for field in self.fields.values_mut() {
-                    field.required = field.shape.count == self.objects;
-                    field.presence = field.shape.count as f64 / self.objects as f64;
                 }
                 JsonType::Object
             }

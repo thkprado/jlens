@@ -7,15 +7,18 @@
 //! which case no "missing field" warnings are produced. A type also tells whether its value may
 //! be undefined, and which operand makes it so.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use jlens_core::ast::{
     BinaryOp, FallbackOp, LambdaDef, Node, NodeKind, Span, Stage, TemplatePart, TransformDef,
 };
 
+use crate::counted::looked;
 use crate::shape::{
-    Definitions, Field, JsonType, NO_DEFINITIONS, Sh, Shape, members, members_of, some_of,
+    Definitions, Field, Gathered, JsonType, NO_DEFINITIONS, Once, Sh, Shape, Stands, members,
+    members_of, referred, single, some_of,
 };
 
 /// The catalog of built-in functions, built once: [`jlens_core::function_catalog`] copies every
@@ -83,44 +86,121 @@ pub(crate) struct Ty<'s> {
     pub sifted: bool,
 }
 
-/// The shapes of a type as they are put together, each once: a few are looked for one by one, and
-/// many, as the values of an object of a thousand fields are, in a set.
-#[derive(Default)]
-struct Gathered<'s> {
-    shapes: Vec<Sh<'s>>,
-    /// Those of `shapes`, from the first added to [`Gathered::FEW`] of them.
-    seen: HashSet<*const Shape>,
+/// Adds to `out` what `value` tells, as what some of the values are ([`Ty::some`]).
+fn add_told<'s>(out: &mut Gathered<'s>, value: Ty<'s>) {
+    let told = value.shapes.into_iter().filter(|s| !s.types.is_empty());
+    told.chain(value.some).for_each(|s| out.add(s));
 }
 
-impl<'s> Gathered<'s> {
-    const FEW: usize = 128;
+/// The type of a value of any of several types, each added to those before it: of the items of an
+/// array constructor, which may be thousands of one shape each.
+struct United<'s> {
+    /// The type, but for its shapes.
+    ty: Ty<'s>,
+    shapes: Gathered<'s>,
+    some: Gathered<'s>,
+    /// Whether one of them may be several ([`Ty::may_be_several`]).
+    several: bool,
+}
 
-    fn add(&mut self, shape: Sh<'s>) {
-        let at = |s: &Sh<'s>| std::ptr::from_ref(s.shape);
-        let new = if self.shapes.len() < Self::FEW {
-            !self.shapes.iter().any(|s| at(s) == at(&shape))
-        } else {
-            if self.seen.is_empty() {
-                self.seen.extend(self.shapes.iter().map(at));
+impl<'s> United<'s> {
+    fn of(mut ty: Ty<'s>) -> Self {
+        United {
+            several: ty.may_be_several(),
+            shapes: Gathered::of(std::mem::take(&mut ty.shapes)),
+            some: Gathered::of(std::mem::take(&mut ty.some)),
+            ty,
+        }
+    }
+
+    fn add(&mut self, other: Ty<'s>) {
+        let ty = &mut self.ty;
+        if ty.by_group && !other.by_group {
+            ty.sequence = other.sequence.or(ty.sequence);
+        }
+        let several = other.may_be_several();
+        ty.by_group = (ty.by_group || other.by_group)
+            && (ty.by_group || !self.several)
+            && (other.by_group || !several);
+        self.several |= several;
+        other.shapes.into_iter().for_each(|s| self.shapes.add(s));
+        other.some.into_iter().for_each(|s| self.some.add(s));
+        ty.partial |= other.partial;
+        ty.function |= other.function;
+        ty.whole |= other.whole;
+        ty.kept |= other.kept;
+        ty.sifted |= other.sifted;
+        ty.undefined = ty.undefined.or(other.undefined);
+        ty.sequence = ty.sequence.or(other.sequence);
+        ty.empty |= other.empty;
+        if ty.form != other.form {
+            ty.form = Form::Either;
+        }
+    }
+
+    fn done(self) -> Ty<'s> {
+        Ty {
+            shapes: self.shapes.shapes,
+            some: self.some.shapes,
+            ..self.ty
+        }
+    }
+}
+
+/// What several shapes stand for, put together as [`Ty::of`] tells each: the values of a field of an
+/// object that may have many shapes, or the items of such an array.
+#[derive(Default)]
+struct Joined<'s> {
+    shapes: Gathered<'s>,
+    some: Gathered<'s>,
+    partial: bool,
+    /// Those that [`Joined::add_open`] added to `some`, kept apart: [`some_of`] passes over what its
+    /// list has, as told with all that is under it.
+    open: Gathered<'s>,
+    /// The definitions that [`Joined::add_some`] read.
+    told: Once,
+}
+
+impl<'s> Joined<'s> {
+    fn add(&mut self, shape: &'s Shape, defs: &'s Definitions) {
+        let told = members(shape, defs, &mut self.shapes);
+        self.add_open(told, shape, defs);
+    }
+
+    /// Adds what some of the values of `shape` are, where they may be anything.
+    fn add_open(&mut self, told: Stands, shape: &'s Shape, defs: &'s Definitions) {
+        if told.is_open() {
+            self.partial = true;
+            let known = self.open.shapes.len();
+            some_of(shape, defs, &mut self.open);
+            let new = self.open.shapes[known..].iter();
+            new.for_each(|s| self.some.add(*s));
+        }
+    }
+
+    /// Adds what `shape` tells, as what some of the values are ([`add_told`]).
+    fn add_some(&mut self, shape: &'s Shape, defs: &'s Definitions) {
+        let some = &mut self.some;
+        if let Some(definition) = single(shape, defs).filter(|_| shape.some_values.is_empty()) {
+            if !shape.types.is_empty() {
+                some.add(Sh { shape, defs });
             }
-            self.seen.insert(at(&shape))
-        };
-        if new {
-            self.shapes.push(shape);
+            let told = self.told.read(definition, || {
+                let value = Ty::of(definition, defs);
+                let found = !value.shapes.is_empty();
+                if found {
+                    add_told(some, value);
+                }
+                Stands {
+                    found,
+                    ..Stands::default()
+                }
+            });
+            if told.found {
+                return;
+            }
         }
-    }
-
-    fn of(shapes: Vec<Sh<'s>>) -> Self {
-        Gathered {
-            shapes,
-            ..Gathered::default()
-        }
-    }
-
-    /// Adds what `value` tells, as what some of the values are ([`Ty::some`]).
-    fn add_told(&mut self, value: Ty<'s>) {
-        let told = value.shapes.into_iter().filter(|s| !s.types.is_empty());
-        told.chain(value.some).for_each(|s| self.add(s));
+        add_told(some, Ty::of(shape, defs));
     }
 }
 
@@ -132,7 +212,7 @@ struct Found<'s> {
     some: Gathered<'s>,
     /// What some of the items of the arrays known are, read once all that is known is: an array
     /// among them may be one of those known too.
-    waiting: Vec<Sh<'s>>,
+    waiting: Gathered<'s>,
 }
 
 impl<'s> Found<'s> {
@@ -158,9 +238,9 @@ impl<'s> Found<'s> {
                     if unknown && !some {
                         some_of(items, shape.defs, &mut self.waiting);
                     } else if unknown {
-                        let mut of_some = Vec::new();
+                        let mut of_some = Gathered::default();
                         some_of(items, shape.defs, &mut of_some);
-                        for item in of_some {
+                        for item in of_some.shapes {
                             self.push(item, true, arrays);
                         }
                     }
@@ -176,6 +256,149 @@ impl<'s> Found<'s> {
         }
         unknown
     }
+}
+
+/// The values that `*` gives of one of many shapes, and what it asks of each ([`Ty::wildcard`]).
+#[derive(Default)]
+struct Given<'s> {
+    found: Found<'s>,
+    /// What was asked of the definitions that the values refer to, each asked once; `None` of one
+    /// that leads to no shape.
+    asked: HashMap<*const Shape, Option<Asked>>,
+    /// What was asked of arrays of these definitions.
+    arrays: HashMap<*const Shape, Asked>,
+    /// Those that [`Given::tell`] told, with whether they lead to a shape.
+    told: HashMap<*const Shape, bool>,
+    /// Those that it told arrays of.
+    told_arrays: HashSet<*const Shape>,
+}
+
+/// What `*` asks of a value.
+#[derive(Debug, Clone, Copy, Default)]
+struct Asked {
+    /// [`Ty::always_array`].
+    always_array: bool,
+    /// [`Ty::may_be_array`].
+    may_be_array: bool,
+    /// [`Ty::may_add_nothing`].
+    may_add_nothing: bool,
+    /// [`Ty::may_hold_empty_arrays`].
+    may_hold_empty_arrays: bool,
+    /// Whether it may be anything, or have items that may.
+    partial: bool,
+}
+
+impl<'s> Given<'s> {
+    /// Adds what `value` has.
+    fn ask(&mut self, value: &Ty<'s>) -> Asked {
+        Asked {
+            always_array: value.always_array(),
+            may_be_array: value.may_be_array(),
+            may_add_nothing: value.may_add_nothing(),
+            may_hold_empty_arrays: value.may_hold_empty_arrays(),
+            partial: value.gather_elements(&mut self.found) || value.partial,
+        }
+    }
+
+    /// Adds what a value of `shape` has.
+    fn ask_shape(&mut self, shape: &'s Shape, defs: &'s Definitions) -> Asked {
+        if let Some(definition) = alone(shape, defs) {
+            let own = !shape.types.is_empty();
+            if own {
+                self.found.known.add(Sh { shape, defs });
+            }
+            let asked = match self.asked.get(&std::ptr::from_ref(definition)) {
+                Some(asked) => *asked,
+                None => {
+                    let value = Ty::of(definition, defs);
+                    let asked = (!value.shapes.is_empty()).then(|| self.ask(&value));
+                    self.asked.insert(definition, asked);
+                    asked
+                }
+            };
+            if let Some(asked) = asked {
+                let always_array = asked.always_array && !own;
+                return Asked {
+                    always_array,
+                    ..asked
+                };
+            }
+        }
+        if let Some((items, definition)) = array_of(shape, defs) {
+            if !items.types.is_empty() {
+                self.found.known.add(Sh { shape: items, defs });
+            }
+            let shape = Sh { shape, defs };
+            let ask = || {
+                let value = Ty::of(shape.shape, defs);
+                Asked {
+                    partial: value.gather_elements(&mut self.found) || value.partial,
+                    may_hold_empty_arrays: value.may_hold_empty_arrays(),
+                    ..Asked::default()
+                }
+            };
+            let asked = *self.arrays.entry(definition).or_insert_with(ask);
+            let array = |t: &JsonType| *t == JsonType::Array;
+            let always_array = shape.types.iter().all(array);
+            if !always_array {
+                self.found.known.add(shape);
+            }
+            return Asked {
+                always_array,
+                may_be_array: true,
+                may_add_nothing: empty_array(&shape),
+                ..asked
+            };
+        }
+        self.ask(&Ty::of(shape, defs))
+    }
+
+    /// Adds what a value of `shape` has, as what some of the values are ([`add_told`]).
+    fn tell(&mut self, shape: &'s Shape, defs: &'s Definitions) {
+        let some = &mut self.found.some;
+        if let Some(definition) = alone(shape, defs) {
+            if !shape.types.is_empty() {
+                some.add(Sh { shape, defs });
+            }
+            let tell = || {
+                let value = Ty::of(definition, defs);
+                let found = !value.shapes.is_empty();
+                if found {
+                    add_told(some, value.elements());
+                }
+                found
+            };
+            if *self.told.entry(definition).or_insert_with(tell) {
+                return;
+            }
+        }
+        if let Some((items, definition)) = array_of(shape, defs)
+            && !self.told_arrays.insert(definition)
+        {
+            for shape in [items, shape] {
+                if shape.types.iter().any(|t| *t != JsonType::Array) {
+                    self.found.some.add(Sh { shape, defs });
+                }
+            }
+            return;
+        }
+        add_told(&mut self.found.some, Ty::of(shape, defs).elements());
+    }
+}
+
+/// The definition that `shape` refers to where it says nothing else of its values, but for types of
+/// its own, none of which is an array.
+fn alone<'s>(shape: &Shape, defs: &'s Definitions) -> Option<&'s Shape> {
+    let array = shape.types.contains(&JsonType::Array);
+    single(shape, defs).filter(|_| shape.some_values.is_empty() && !array)
+}
+
+/// The items of `shape`, where its values may be arrays, and the definition that these refer to alone
+/// ([`alone`]).
+fn array_of<'s>(shape: &'s Shape, defs: &'s Definitions) -> Option<(&'s Shape, &'s Shape)> {
+    let array = shape.types.contains(&JsonType::Array) && shape.references.is_empty();
+    let items = shape.items.as_deref().filter(|_| array)?;
+    Some((items, alone(items, defs)?))
 }
 
 /// What a filter leaves for the filter after it to read, as the evaluation gives it: the one
@@ -310,47 +533,38 @@ impl<'s> Ty<'s> {
 
     /// The type of a value of `shape`, a shape of the schema whose definitions are `defs`.
     pub fn of(shape: &'s Shape, defs: &'s Definitions) -> Self {
-        let (shapes, unknown) = members_of(shape, defs);
-        let partial = unknown || shapes.iter().any(|s| s.types.is_empty());
-        let mut some = Vec::new();
+        let mut shapes = Gathered::default();
+        let partial = members(shape, defs, &mut shapes).is_open();
+        let mut some = Gathered::default();
         if partial {
             some_of(shape, defs, &mut some);
         }
         Ty {
-            shapes,
-            some,
+            shapes: shapes.shapes,
+            some: some.shapes,
             partial,
             ..Ty::default()
         }
     }
 
-    pub fn union(mut self, other: Ty<'s>) -> Self {
-        if self.by_group && !other.by_group {
-            self.sequence = other.sequence.or(self.sequence);
+    /// The type of a value that has one of `shapes`.
+    pub fn of_any(shapes: &[Sh<'s>]) -> Self {
+        let mut all = Joined::default();
+        for shape in shapes {
+            all.add(shape.shape, shape.defs);
         }
-        self.by_group = (self.by_group || other.by_group)
-            && (self.by_group || !self.may_be_several())
-            && (other.by_group || !other.may_be_several());
-        let mut shapes = Gathered::of(self.shapes);
-        other.shapes.into_iter().for_each(|s| shapes.add(s));
-        self.shapes = shapes.shapes;
-        if !other.some.is_empty() {
-            let mut some = Gathered::of(self.some);
-            other.some.into_iter().for_each(|s| some.add(s));
-            self.some = some.shapes;
+        Ty {
+            shapes: all.shapes.shapes,
+            some: all.some.shapes,
+            partial: all.partial,
+            ..Ty::default()
         }
-        self.partial |= other.partial;
-        self.function |= other.function;
-        self.whole |= other.whole;
-        self.kept |= other.kept;
-        self.sifted |= other.sifted;
-        self.undefined = self.undefined.or(other.undefined);
-        self.sequence = self.sequence.or(other.sequence);
-        self.empty |= other.empty;
-        if self.form != other.form {
-            self.form = Form::Either;
-        }
-        self
+    }
+
+    pub fn union(self, other: Ty<'s>) -> Self {
+        let mut united = United::of(self);
+        united.add(other);
+        united.done()
     }
 
     /// This type, undefined where `cause` is (when it is `Some`).
@@ -488,54 +702,52 @@ impl<'s> Ty<'s> {
             sifted: self.sifted,
             ..Ty::default()
         };
-        let mut shapes = Gathered::default();
-        let mut some = Gathered::default();
+        let mut all = Joined::default();
+        // What only some of the items of an array are, which those after them may not be.
+        let mut unlisted = Gathered::default();
         if self.form != Form::Value {
             // The shapes are those of the items already.
-            self.shapes.iter().for_each(|s| shapes.add(*s));
-            self.some.iter().for_each(|s| some.add(*s));
+            self.shapes.iter().for_each(|s| all.shapes.add(*s));
+            self.some.iter().for_each(|s| all.some.add(*s));
         }
         if self.form != Form::Array {
             for shape in &self.shapes {
                 if shape.types.is_empty() {
-                    out.partial = true;
+                    all.partial = true;
                     continue;
                 }
                 if shape.types.contains(&JsonType::Array) {
                     let at = position.and_then(|p| shape.shape.prefix_items.get(p));
                     match at.or(shape.shape.items.as_deref()) {
-                        Some(items) => {
-                            let known = at.or(shape.shape.known_items()).is_some();
-                            let items = Ty::of(items, shape.defs);
-                            out.partial |= items.partial;
-                            if known {
-                                items.shapes.into_iter().for_each(|s| shapes.add(s));
-                            }
-                            items.some.into_iter().for_each(|s| some.add(s));
+                        Some(items) if at.or(shape.shape.known_items()).is_some() => {
+                            all.add(items, shape.defs);
                         }
-                        None => out.partial = true,
+                        Some(items) => {
+                            let told = members(items, shape.defs, &mut unlisted);
+                            all.add_open(told, items, shape.defs);
+                        }
+                        None => all.partial = true,
                     }
                 }
                 if shape.types.iter().any(|t| *t != JsonType::Array) {
-                    shapes.add(*shape);
+                    all.shapes.add(*shape);
                 }
             }
-        }
-        if self.form != Form::Array {
             for shape in &self.some {
                 if shape.types.contains(&JsonType::Array) {
                     let at = position.and_then(|p| shape.shape.prefix_items.get(p));
                     if let Some(items) = at.or(shape.shape.items.as_deref()) {
-                        some.add_told(Ty::of(items, shape.defs));
+                        all.add_some(items, shape.defs);
                     }
                 }
                 if shape.types.iter().any(|t| *t != JsonType::Array) {
-                    some.add(*shape);
+                    all.some.add(*shape);
                 }
             }
         }
-        out.shapes = shapes.shapes;
-        out.some = some.shapes;
+        out.partial |= all.partial;
+        out.shapes = all.shapes.shapes;
+        out.some = all.some.shapes;
         out
     }
 
@@ -670,7 +882,7 @@ impl<'s> Ty<'s> {
         }
         arrays.clear();
         let waiting = std::mem::take(&mut out.waiting);
-        for shape in self.some.iter().chain(&waiting) {
+        for shape in self.some.iter().chain(&waiting.shapes) {
             out.push(*shape, true, &mut arrays);
         }
         unknown
@@ -682,22 +894,14 @@ impl<'s> Ty<'s> {
     pub fn fields(&self) -> Vec<(&'s str, &'s Field, &'s Definitions, bool)> {
         let Ty { shapes, some, .. } = self.elements();
         let mut out: Vec<(&'s str, &'s Field, &'s Definitions, bool)> = Vec::new();
-        for (index, shape) in shapes.iter().enumerate() {
+        // A shape has each name once: only another can have given it already.
+        let alone = shapes.len() + some.len() == 1;
+        let mut names: HashSet<&'s str> = HashSet::new();
+        let known = shapes.iter().map(|shape| (shape, false));
+        for (shape, of_some) in known.chain(some.iter().map(|shape| (shape, true))) {
             for (name, field) in &shape.shape.fields {
-                // A shape has each name once: only an earlier shape can have given it already.
-                if !shapes[..index].iter().any(|s| s.fields.contains_key(name)) {
-                    out.push((name, field, shape.defs, false));
-                }
-            }
-        }
-        if some.is_empty() {
-            return out;
-        }
-        let mut names: HashSet<&'s str> = out.iter().map(|(name, ..)| *name).collect();
-        for shape in some {
-            for (name, field) in &shape.shape.fields {
-                if names.insert(name) {
-                    out.push((name, field, shape.defs, true));
+                if alone || names.insert(name) {
+                    out.push((name, field, shape.defs, of_some));
                 }
             }
         }
@@ -729,23 +933,26 @@ impl<'s> Ty<'s> {
             || self.may_hold_empty_arrays()
             || elements.function
             || (elements.shapes.is_empty() && !elements.partial);
+        let mut all = Joined::default();
         for shape in &elements.shapes {
             let field = shape.shape.fields.get(name);
             miss |= shape.types.iter().any(|t| *t != JsonType::Object)
                 || !field.is_some_and(|f| f.required && !elements.sifted);
-            if let Some(f) = field {
-                out = out.union(Ty::of(&f.shape, shape.defs));
-            } else if let Some(other) = shape.shape.other_field(name) {
-                out = out.union(Ty::of(other, shape.defs));
+            let given = match field {
+                Some(field) => Some(&field.shape),
+                None => shape.shape.other_field(name),
+            };
+            if let Some(given) = given {
+                all.add(given, shape.defs);
             }
         }
-        let mut some = Gathered::of(out.some);
         for shape in &elements.some {
             if let Some(field) = shape.shape.field_shape(name) {
-                some.add_told(Ty::of(field, shape.defs));
+                all.add_some(field, shape.defs);
             }
         }
-        out.some = some.shapes;
+        out.partial |= all.partial;
+        (out.shapes, out.some) = (all.shapes.shapes, all.some.shapes);
         out.undefined = miss.then_some(at);
         out
     }
@@ -778,6 +985,8 @@ impl<'s> Ty<'s> {
             return None;
         }
         let mut shapes = Symbols::default();
+        // Those of the definitions that the items of these arrays refer to, each read once.
+        let mut read: HashMap<*const Shape, (Stands, String)> = HashMap::new();
         for shape in &self.shapes {
             for &t in &shape.types {
                 add(&mut shapes.values, symbol(t));
@@ -786,13 +995,31 @@ impl<'s> Ty<'s> {
                         shapes.open = true;
                         continue;
                     };
-                    let (items, unknown) = members_of(items, shape.defs);
-                    if unknown || items.iter().any(|i| i.types.is_empty()) {
+                    let below = || {
+                        let (mut below, mut symbols) = (Gathered::default(), String::new());
+                        let told = referred(items, shape.defs, &mut below);
+                        for &t in below.shapes.iter().flat_map(|s| &s.types) {
+                            add(&mut symbols, symbol(t));
+                        }
+                        (told, symbols)
+                    };
+                    let one;
+                    let (told, below) = match single(items, shape.defs) {
+                        Some(definition) if self.shapes.len() > 1 => {
+                            read.entry(definition).or_insert_with(below)
+                        }
+                        _ => {
+                            one = below();
+                            &one
+                        }
+                    };
+                    if told.through(items).is_open() {
                         shapes.open = true;
                         continue;
                     }
-                    for &i in items.iter().flat_map(|i| &i.types) {
-                        add(&mut shapes.items, symbol(i));
+                    let own = items.types.iter().map(|t| symbol(*t));
+                    for symbol in own.chain(below.chars()) {
+                        add(&mut shapes.items, symbol);
                     }
                 }
             }
@@ -852,19 +1079,17 @@ impl<'s> Ty<'s> {
         let mut none = self.function || (self.shapes.is_empty() && !self.partial);
         let (mut several, mut some_array, mut empty) = (false, false, false);
         let mut array = !none && !self.partial;
-        let mut found = Found::default();
+        let mut given = Given::default();
         // `values` with whether each is always there; `many` where each stands for several.
-        let mut read = |values: Vec<(Ty<'s>, bool)>, many: bool| {
-            let there = |test: &dyn Fn(&Ty<'s>) -> bool| values.iter().any(|(v, t)| *t && test(v));
+        let mut read = |values: Vec<(Asked, bool)>, many: bool| {
+            let there = |test: &dyn Fn(&Asked) -> bool| values.iter().any(|(v, t)| *t && test(v));
             none |= !there(&|_| true);
-            array &= there(&Ty::always_array);
-            empty |= !there(&|v| !v.may_add_nothing() && !v.may_hold_empty_arrays());
+            array &= there(&|v| v.always_array);
+            empty |= !there(&|v| !v.may_add_nothing && !v.may_hold_empty_arrays);
             several |= many || values.len() > 1;
             for (value, _) in values {
-                some_array |= value.may_be_array();
-                out.partial |= value.gather_elements(&mut found) || value.partial;
-                out.function |= value.function;
-                out.sifted |= value.sifted;
+                some_array |= value.may_be_array;
+                out.partial |= value.partial;
             }
         };
         if self.form != Form::Value {
@@ -872,7 +1097,8 @@ impl<'s> Ty<'s> {
                 form: Form::Value,
                 ..self.clone()
             };
-            read(vec![(items, !self.empty)], true);
+            read(vec![(given.ask(&items), !self.empty)], true);
+            out.sifted |= self.sifted;
         }
         let objects = match self.form {
             Form::Array => &[],
@@ -881,24 +1107,24 @@ impl<'s> Ty<'s> {
         for shape in objects {
             if shape.types.contains(&JsonType::Array) {
                 let items = match &shape.shape.items {
-                    Some(items) => Ty::of(items, shape.defs),
-                    None => Ty::data(),
+                    Some(items) => given.ask_shape(items, shape.defs),
+                    None => given.ask(&Ty::data()),
                 };
                 read(vec![(items, !empty_array(shape))], true);
             }
             if shape.is_object() {
                 let others = shape.shape.other_shapes();
                 let many = !others.is_empty();
-                let fields = (shape.shape.fields.values())
-                    .map(|f| (Ty::of(&f.shape, shape.defs), f.required && !self.sifted));
-                let others = (others.into_iter()).map(|s| (Ty::of(s, shape.defs), false));
-                read(fields.chain(others).collect(), many);
+                let fields =
+                    (shape.shape.fields.values()).map(|f| (&f.shape, f.required && !self.sifted));
+                let values = fields.chain(others.into_iter().map(|s| (s, false)));
+                let asked = values.map(|(s, there)| (given.ask_shape(s, shape.defs), there));
+                read(asked.collect(), many);
             }
             if !(shape.types.iter()).all(|t| matches!(t, JsonType::Array | JsonType::Object)) {
                 read(Vec::new(), false);
             }
         }
-        out.shapes = found.known.shapes;
         let some = match self.form {
             Form::Array => &[],
             _ => self.some.as_slice(),
@@ -907,10 +1133,11 @@ impl<'s> Ty<'s> {
             let fields = shape.shape.fields.values().map(|f| &f.shape);
             let values = fields.chain(shape.shape.other_shapes());
             for value in values.chain(shape.shape.items.as_deref()) {
-                found.some.add_told(Ty::of(value, shape.defs).elements());
+                given.tell(value, shape.defs);
             }
         }
-        out.some = found.some.shapes;
+        out.shapes = given.found.known.shapes;
+        out.some = given.found.some.shapes;
         out.form = match (array, some_array) {
             (true, _) => Form::Array,
             (false, true) => Form::Either,
@@ -929,49 +1156,122 @@ impl<'s> Ty<'s> {
             sifted: self.sifted,
             ..Ty::default()
         };
-        // Iterative, so that a deep schema cannot overflow the stack. `seen` holds the shapes
-        // already collected: a recursive schema leads back to them.
-        let mut seen: HashSet<*const Shape> = HashSet::new();
         let elements = self.elements();
         out.partial |= elements.partial;
-        let mut pending = elements.shapes;
-        pending.reverse();
-        let mut found = Vec::new();
+        let mut below = Below::of(elements.shapes, HashSet::new());
         // What some of the values below are, read once all that is known is.
-        let mut some = elements.some;
-        while let Some(shape) = pending.pop() {
-            if !seen.insert(shape.shape) {
-                continue;
-            }
+        let mut some = Gathered::of(elements.some);
+        while let Some(shape) = below.next() {
             // Nor is it told what an array holds whose items are not.
             let array = shape.types.contains(&JsonType::Array);
             out.partial |= shape.types.is_empty() || (array && shape.shape.known_items().is_none());
             out.shapes.push(shape);
-            let mut below = Vec::new();
-            for child in inside(shape.shape) {
-                let unknown = members(child, shape.defs, &mut found);
-                out.partial |= unknown;
-                if unknown || found.iter().any(|s| s.types.is_empty()) {
+            for (child, told) in below.enter(shape, referred) {
+                let told = told.through(child);
+                out.partial |= told.unknown;
+                if told.is_open() {
                     some_of(child, shape.defs, &mut some);
                 }
-                below.append(&mut found);
             }
-            pending.extend(below.into_iter().rev());
         }
-        some.reverse();
-        while let Some(shape) = some.pop() {
-            if shape.types.is_empty() || !seen.insert(shape.shape) {
+        let mut below = Below::of(some.shapes, below.seen);
+        while let Some(shape) = below.next() {
+            if shape.types.is_empty() {
                 continue;
             }
             out.some.push(shape);
-            let mut below = Vec::new();
-            for child in inside(shape.shape) {
-                members(child, shape.defs, &mut below);
-                some_of(child, shape.defs, &mut below);
-            }
-            some.extend(below.into_iter().rev());
+            below.enter(shape, |child, defs, all| {
+                add_told(all, Ty::of(child, defs));
+                Stands::default()
+            });
         }
         out
+    }
+}
+
+/// What `**` has still to go through, each shape once: the first value and all that is below it,
+/// then the one after it.
+struct Below<'s> {
+    /// The shapes gone through: a recursive schema leads back to them.
+    seen: HashSet<*const Shape>,
+    pending: Vec<Next<'s>>,
+    /// The shapes that each definition stands for, from the first that no other place led to, and
+    /// what they leave untold.
+    read: HashMap<*const Shape, (std::vec::IntoIter<Sh<'s>>, Stands)>,
+}
+
+#[derive(Clone, Copy)]
+enum Next<'s> {
+    Shape(Sh<'s>),
+    /// Those that a definition stands for.
+    Definition(*const Shape),
+}
+
+impl<'s> Below<'s> {
+    fn of(shapes: Vec<Sh<'s>>, seen: HashSet<*const Shape>) -> Self {
+        Below {
+            seen,
+            pending: shapes.into_iter().rev().map(Next::Shape).collect(),
+            read: HashMap::new(),
+        }
+    }
+
+    // Iterative, so that a deep schema cannot overflow the stack.
+    fn next(&mut self) -> Option<Sh<'s>> {
+        while let Some(next) = self.pending.pop() {
+            let new = |shape: &Sh<'s>| !self.seen.contains(&std::ptr::from_ref(shape.shape));
+            let shape = match next {
+                Next::Shape(shape) => Some(shape).filter(new),
+                Next::Definition(definition) => {
+                    let left = self.read.get_mut(&definition).map(|(left, _)| left);
+                    let shape = left.and_then(|left| left.find(new));
+                    self.pending.extend(shape.map(|_| next));
+                    shape
+                }
+            };
+            if let Some(shape) = shape {
+                self.seen.insert(shape.shape);
+                return Some(shape);
+            }
+        }
+        None
+    }
+
+    /// Goes next through the values one level below those of `shape`: gives the shape of each, with
+    /// what the definitions that it refers to leave untold, as `read` does, which adds what they
+    /// stand for.
+    fn enter(
+        &mut self,
+        shape: Sh<'s>,
+        read: impl Fn(&'s Shape, &'s Definitions, &mut Gathered<'s>) -> Stands,
+    ) -> Vec<(&'s Shape, Stands)> {
+        let (from, defs) = (self.pending.len(), shape.defs);
+        let read = |shape| {
+            let mut all = Gathered::default();
+            let told = read(shape, defs, &mut all);
+            (all.shapes.into_iter(), told)
+        };
+        let mut entered = Vec::new();
+        for shape in inside(shape.shape) {
+            if shape.references.is_empty() || !shape.types.is_empty() {
+                self.pending.push(Next::Shape(Sh { shape, defs }));
+            }
+            let told = match single(shape, defs).filter(|_| shape.some_values.is_empty()) {
+                Some(definition) => {
+                    self.pending.push(Next::Definition(definition));
+                    let read = self.read.entry(definition).or_insert_with(|| read(shape));
+                    read.1
+                }
+                None => {
+                    let (shapes, told) = read(shape);
+                    self.pending.extend(shapes.map(Next::Shape));
+                    told
+                }
+            };
+            entered.push((shape, told));
+        }
+        self.pending[from..].reverse();
+        entered
     }
 }
 
@@ -1010,8 +1310,178 @@ impl Symbols {
     }
 }
 
+/// Where the names of a list are in it, those of each in order, once the list has more than
+/// [`Places::FEW`]: a few are looked for one by one.
+#[derive(Debug, Clone, Default)]
+struct Places(Option<HashMap<String, Vec<usize>>>);
+
+impl Places {
+    const FEW: usize = 32;
+
+    /// Adds `name` to `list`.
+    fn push<T>(&mut self, list: &mut Vec<(String, T)>, name: String, value: T) {
+        list.push((name, value));
+        if list.len() > Self::FEW {
+            let new = if self.0.is_none() { 0 } else { list.len() - 1 };
+            let places = self.0.get_or_insert_default();
+            for (at, (name, _)) in list.iter().enumerate().skip(new) {
+                match places.get_mut(name) {
+                    Some(places) => places.push(at),
+                    None => _ = places.insert(name.clone(), vec![at]),
+                }
+            }
+        }
+    }
+
+    /// Leaves the first `len` of `list`.
+    fn truncate<T>(&mut self, list: &mut Vec<(String, T)>, len: usize) {
+        if len <= Self::FEW {
+            self.0 = None;
+        }
+        let dropped = list.drain(len.min(list.len())..);
+        let Some(kept) = &mut self.0 else {
+            return;
+        };
+        for (name, _) in dropped {
+            if let Some(places) = kept.get_mut(&name) {
+                places.truncate(places.partition_point(|at| *at < len));
+            }
+        }
+    }
+
+    /// Where the last `name` of `list` in `range` is, of those that `is` holds for.
+    fn last<T>(
+        &self,
+        list: &[(String, T)],
+        range: Range<usize>,
+        name: &str,
+        is: impl Fn(&T) -> bool,
+    ) -> Option<usize> {
+        let Some(places) = &self.0 else {
+            looked(range.len());
+            let mut some = list[range.clone()].iter();
+            let found = some.rposition(|(n, value)| n == name && is(value));
+            return found.map(|at| range.start + at);
+        };
+        looked(1);
+        let places = places.get(name)?;
+        let before = places.partition_point(|at| *at < range.end);
+        let places = places[..before].iter().rev().copied();
+        let mut places = places.take_while(|at| *at >= range.start);
+        places.find(|at| is(&list[*at].1))
+    }
+}
+
 /// Variables in scope, innermost last.
-pub(crate) type Scope<'s> = Vec<(String, Ty<'s>)>;
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Scope<'s> {
+    variables: Vec<(String, Ty<'s>)>,
+    places: Places,
+    /// The assignments that the walk has not come to yet, in the frames around the node it is at
+    /// ([`Frames`]), each with where its `:=` starts, or [`COME`]: the next one to come last,
+    /// those of the outermost frame first.
+    later: Vec<(String, usize)>,
+    later_places: Places,
+    /// The functions around the node that may be called later, the innermost last, which see some
+    /// of those too.
+    functions: Vec<Function>,
+}
+
+/// In place of where a `:=` of [`Scope::later`] starts, once the walk has come to it.
+const COME: usize = usize::MAX;
+
+/// A function that may be called later, and so sees what the frames around it assign after it,
+/// each with no type: a name assigned again may have either value.
+#[derive(Debug, Clone)]
+struct Function {
+    /// How many variables were in the scope before it.
+    scope: usize,
+    /// Those of [`Scope::later`] that it sees.
+    later: Range<usize>,
+}
+
+impl<'s> Scope<'s> {
+    pub fn len(&self) -> usize {
+        self.variables.len()
+    }
+
+    pub fn push(&mut self, name: String, ty: Ty<'s>) {
+        self.places.push(&mut self.variables, name, ty);
+    }
+
+    /// Leaves the first `len` variables.
+    fn truncate(&mut self, len: usize) {
+        self.places.truncate(&mut self.variables, len);
+    }
+
+    /// The type of the innermost variable called `name`; `Some(None)` where nothing is known of it,
+    /// as a function sees one that is assigned after it.
+    pub fn find(&self, name: &str) -> Option<Option<&Ty<'s>>> {
+        self.find_before(name, self.len())
+    }
+
+    /// [`Scope::find`] of what was in the scope before the variable at the place `end`.
+    fn find_before(&self, name: &str, end: usize) -> Option<Option<&Ty<'s>>> {
+        let place = self.places.last(&self.variables, 0..end, name, |_| true);
+        let functions = self.functions.iter().rev().skip_while(|f| f.scope > end);
+        let mut inside = functions.take_while(|f| place.is_none_or(|place| place < f.scope));
+        let sees = |f: &Function| {
+            let places = &self.later_places;
+            let later = places.last(&self.later, f.later.clone(), name, |start| *start != COME);
+            later.is_some()
+        };
+        match inside.any(sees) {
+            true => Some(None),
+            false => place.map(|place| Some(&self.variables[place].1)),
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.find(name).is_some()
+    }
+
+    /// The names of [`Scope::names`], at most: one may be there more than once.
+    pub fn count(&self) -> usize {
+        let later = self.functions.iter().map(|f| f.later.len());
+        self.len() + later.sum::<usize>()
+    }
+
+    /// The names that the node may read, the innermost last, each with its type, where it is
+    /// known.
+    pub fn names(&self) -> Vec<(&str, Option<&Ty<'s>>)> {
+        let mut names = Vec::new();
+        let (mut from, mut seen) = (0, 0..0);
+        for Function { scope, later } in &self.functions {
+            let bound = &self.variables[from..*scope];
+            names.extend(bound.iter().map(|(name, ty)| (name.as_str(), Some(ty))));
+            // A transform sees those that a function in it does, which then are there already,
+            // but for those bound again since.
+            let again: HashSet<&str> = match seen.end > later.start {
+                true => bound.iter().map(|(name, _)| name.as_str()).collect(),
+                false => HashSet::new(),
+            };
+            let coming = later.clone().zip(&self.later[later.clone()]);
+            let coming = coming.filter(|(_, (_, start))| *start != COME);
+            let new = coming
+                .filter(|(at, (name, _))| !seen.contains(at) || again.contains(name.as_str()));
+            names.extend(new.map(|(_, (name, _))| (name.as_str(), None)));
+            (from, seen) = (*scope, later.clone());
+        }
+        let bound = self.variables[from..].iter();
+        names.extend(bound.map(|(name, ty)| (name.as_str(), Some(ty))));
+        names
+    }
+}
+
+impl<'s> FromIterator<(String, Ty<'s>)> for Scope<'s> {
+    fn from_iter<I: IntoIterator<Item = (String, Ty<'s>)>>(variables: I) -> Self {
+        let mut scope = Scope::default();
+        for (name, ty) in variables {
+            scope.push(name, ty);
+        }
+        scope
+    }
+}
 
 /// What the walk reports to its visitor.
 pub(crate) enum Event<'a, 's> {
@@ -1101,15 +1571,15 @@ const OPAQUE: &[&str] = &[
 
 pub(crate) struct Walker<'s, 'v> {
     pub root: Ty<'s>,
-    pub externals: &'v [(String, Ty<'s>)],
+    pub externals: &'v Scope<'s>,
     /// The declared functions that no variable of the same name hides, each with the type of
     /// its result: what its signature declares, never undefined (`declared_result`).
-    pub functions: &'v [(String, Ty<'s>)],
+    pub functions: &'v Scope<'s>,
     pub visit: &'v mut dyn FnMut(Event<'_, 's>),
     frames: Frames,
     /// The variables of the tuples that the last path or block walked gives the path around it
     /// (`(items#$i.price).{'price': $, 'of': %.name, 'at': $i}`), whose steps after it see them.
-    given: Scope<'s>,
+    given: Vec<(String, Ty<'s>)>,
     /// Whether a filter may have kept an item twice: positions do, `items[[0, 0]]`.
     twice: bool,
 }
@@ -1121,29 +1591,26 @@ pub(crate) struct Walker<'s, 'v> {
 ///
 /// A function's body runs when it is called, so it sees what the frames around it assign after
 /// it: itself, and a function defined later. Any other node sees only what was assigned before.
+///
+/// The names are in [`Scope::later`], which a node inside a function reads.
 #[derive(Default)]
 struct Frames {
-    /// The names, each with where its `:=` starts, the next one to come last: those of the
-    /// outermost frame first.
-    later: Vec<(String, usize)>,
     /// Where those of the innermost frame start.
     frame: usize,
-    /// Where those of the frames inside the innermost function start: the names before them are
-    /// in the scope already, since the walk entered the function.
+    /// Where those of the frames inside the innermost function start: it sees those before them
+    /// since the walk entered it.
     function: usize,
     /// The part of the innermost frame, by its place in the text, whose names
     /// [`Frames::enter_repeated`] put in the scope last.
     repeated: Known,
-    /// The names of `later`, by index, that [`Frames::enter_function`] put in the scope last.
-    called: Known,
 }
 
-/// Names of [`Frames::later`] that are in the scope already, with no type, but for those bound
-/// again since: the parts nested in one that put them there have no need to put them again,
-/// which would take a place in the scope for each name at each level.
+/// Where the names of [`Scope::later`] are that are in the scope already, with no type, but for
+/// those bound again since: the parts nested in one that put them there have no need to put them
+/// again, which would take a place in the scope for each name at each level.
 #[derive(Clone, Copy, Default)]
 struct Known {
-    /// Which names, from the first to before the last.
+    /// The part of the text that assigns them.
     start: usize,
     end: usize,
     /// How long the scope was once it held them.
@@ -1160,25 +1627,26 @@ impl Known {
 struct Around {
     frame: usize,
     repeated: Known,
-    called: Known,
 }
 
 impl Frames {
     /// Starts a frame whose expressions are `body`, and gives the one around it.
-    fn enter<'a>(&mut self, body: impl IntoIterator<Item = &'a Node>) -> Around {
+    fn enter<'a>(
+        &mut self,
+        body: impl IntoIterator<Item = &'a Node>,
+        scope: &mut Scope<'_>,
+    ) -> Around {
         let around = Around {
-            frame: std::mem::replace(&mut self.frame, self.later.len()),
+            frame: std::mem::replace(&mut self.frame, scope.later.len()),
             repeated: std::mem::take(&mut self.repeated),
-            called: self.called,
         };
-        // The names that follow are the new frame's.
-        self.called.end = self.called.end.min(self.later.len());
         let mut pending: Vec<&Node> = body.into_iter().collect();
         while let Some(node) = pending.pop() {
             if let NodeKind::Bind { lhs, .. } = &node.kind
                 && let NodeKind::Variable { name, .. } = &lhs.kind
             {
-                self.later.push((name.clone(), node.span.start));
+                let places = &mut scope.later_places;
+                places.push(&mut scope.later, name.clone(), node.span.start);
             }
             // The filters and the group-by of a block or a function are outside its frame.
             match &node.kind {
@@ -1201,33 +1669,50 @@ impl Frames {
     }
 
     /// Ends the innermost frame; `around` is what [`Frames::enter`] gave.
-    fn leave(&mut self, around: Around) {
-        self.later.truncate(self.frame);
+    fn leave(&mut self, around: Around, scope: &mut Scope<'_>) {
+        scope.later_places.truncate(&mut scope.later, self.frame);
         self.frame = around.frame;
         self.repeated = around.repeated;
-        self.called = around.called;
     }
 
-    /// Takes an assignment of `name` the walk has come to.
-    fn assigned(&mut self, name: &str) {
-        let frame = &self.later[self.frame..];
-        if let Some(i) = frame.iter().rposition(|(n, _)| n == name) {
-            self.later.remove(self.frame + i);
+    /// Takes the assignment of `name` that starts at `start`, which the walk has come to.
+    fn assigned(&mut self, name: &str, start: usize, scope: &mut Scope<'_>) {
+        let (later, places) = (&mut scope.later, &scope.later_places);
+        let frame = self.frame..later.len();
+        let Some(at) = places.last(later, frame, name, |from| *from == start) else {
+            return;
+        };
+        // The next one to come is the last, but for what is evaluated in another order than it is
+        // written, as the keys of an object are before its values.
+        later[at].1 = COME;
+        let come = later[self.frame..].iter().rev();
+        let left = later.len() - come.take_while(|(_, start)| *start == COME).count();
+        scope.later_places.truncate(later, left);
+        // The parts of a transform are in the frame around it, and see those of that frame.
+        let functions = scope.functions.iter_mut().rev();
+        for function in functions.take_while(|f| f.later.end > left) {
+            function.later.end = left;
         }
     }
 
-    /// Puts in `scope` the names that the frames around a function assign after it is defined,
-    /// for its body to see. Their values are not known: a name assigned again may have either.
-    /// Gives what [`Frames::called`] was, to put back after the body.
-    fn enter_function(&mut self, scope: &mut Scope<'_>) -> Known {
-        let names = self.later.iter().enumerate().skip(self.function);
-        put(names.map(|(i, (name, _))| (i, name)), self.called, scope);
-        let known = Known {
-            start: self.function,
-            end: self.later.len(),
-            scope: scope.len(),
-        };
-        std::mem::replace(&mut self.called, known)
+    /// Lets the function that the walk enters see in `scope` the names that the frames around it
+    /// assign after it is defined. Gives how many functions were around it, for
+    /// [`Frames::leave_function`].
+    fn enter_function(&mut self, scope: &mut Scope<'_>) -> usize {
+        let around = scope.functions.len();
+        let later = self.function..scope.later.len();
+        if !later.is_empty() {
+            scope.functions.push(Function {
+                scope: scope.len(),
+                later,
+            });
+        }
+        around
+    }
+
+    /// Ends the function that [`Frames::enter_function`] entered with `around` around it.
+    fn leave_function(&mut self, around: usize, scope: &mut Scope<'_>) {
+        scope.functions.truncate(around);
     }
 
     /// Puts in `scope` the names assigned inside `span`, in the innermost frame: by a part that
@@ -1247,10 +1732,8 @@ impl Frames {
         not: impl Fn(usize) -> bool,
         scope: &mut Scope<'_>,
     ) -> Known {
-        let names = (self.later[self.frame..].iter().rev())
-            .map(|(name, start)| (*start, name))
-            .take_while(|(start, _)| *start < span.end)
-            .filter(|(start, _)| *start >= span.start && !not(*start));
+        let names = Self::coming(&scope.later[self.frame..], span);
+        let names = names.filter(|(_, start)| !not(*start)).cloned().collect();
         put(names, self.repeated, scope);
         let known = Known {
             start: span.start,
@@ -1261,29 +1744,37 @@ impl Frames {
     }
 
     /// The names assigned inside `span`, in the innermost frame.
-    fn assigned_in(&self, span: Span) -> Vec<String> {
-        (self.later[self.frame..].iter().rev())
-            .take_while(|(_, start)| *start < span.end)
-            .filter(|(_, start)| *start >= span.start)
-            .map(|(name, _)| name.clone())
-            .collect()
+    fn assigned_in(&self, span: Span, scope: &Scope<'_>) -> Vec<String> {
+        let names = Self::coming(&scope.later[self.frame..], span);
+        names.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Those of `later`, the assignments of a frame, that are inside `span`, the first to come
+    /// first.
+    fn coming(later: &[(String, usize)], span: Span) -> impl Iterator<Item = &(String, usize)> {
+        (later.iter().rev())
+            .filter(|(_, start)| *start != COME)
+            .take_while(move |(_, start)| *start < span.end)
+            .filter(move |(_, start)| *start >= span.start)
     }
 }
 
 /// Puts in `scope`, with no type, the `names` that are not `known` there already: each comes
-/// with what `known` tells it by.
-fn put<'n>(names: impl Iterator<Item = (usize, &'n String)>, known: Known, scope: &mut Scope<'_>) {
-    let mut names = names.peekable();
+/// with where it is assigned.
+fn put(names: Vec<(String, usize)>, known: Known, scope: &mut Scope<'_>) {
     // Those bound again since, the last names of the scope.
-    let again: HashSet<String> = match names.peek() {
-        Some(_) if known.start < known.end => {
-            let last = scope.iter().skip(known.scope);
+    let again: HashSet<String> = match !names.is_empty() && known.start < known.end {
+        true => {
+            let last = scope.variables.iter().skip(known.scope);
             last.map(|(name, _)| name.clone()).collect()
         }
-        _ => HashSet::new(),
+        false => HashSet::new(),
     };
-    let new = names.filter(|(at, name)| !known.covers(*at) || again.contains(*name));
-    scope.extend(new.map(|(_, name)| (name.clone(), Ty::unknown())));
+    for (name, at) in names {
+        if !known.covers(at) || again.contains(&name) {
+            scope.push(name, Ty::unknown());
+        }
+    }
 }
 
 /// Where the steps of a path start to run over tuples, each in a frame that holds what the steps
@@ -1341,7 +1832,7 @@ fn gives_each_once(pattern: &Node) -> bool {
 /// Makes what was assigned since `mark` unknown: by a part that may not be evaluated, such as a
 /// branch of a condition.
 fn perhaps(scope: &mut Scope<'_>, mark: usize) {
-    for (_, ty) in scope.iter_mut().skip(mark) {
+    for (_, ty) in scope.variables.iter_mut().skip(mark) {
         *ty = Ty::unknown();
     }
 }
@@ -1350,8 +1841,8 @@ impl<'s, 'v> Walker<'s, 'v> {
     /// A walker of an expression over a document of type `root`; see the fields.
     pub fn new(
         root: Ty<'s>,
-        externals: &'v [(String, Ty<'s>)],
-        functions: &'v [(String, Ty<'s>)],
+        externals: &'v Scope<'s>,
+        functions: &'v Scope<'s>,
         visit: &'v mut dyn FnMut(Event<'_, 's>),
     ) -> Self {
         Walker {
@@ -1368,18 +1859,13 @@ impl<'s, 'v> Walker<'s, 'v> {
     /// Walks `root`, the whole expression, evaluated against `ctx`, and gives the type of its
     /// result.
     pub fn run(&mut self, root: &Node, ctx: &Ty<'s>, scope: &mut Scope<'s>) -> Ty<'s> {
-        self.frames.enter([root]);
+        self.frames.enter([root], scope);
         self.walk(root, ctx, scope)
     }
 
     fn lookup(&self, name: &str, scope: &Scope<'s>) -> Ty<'s> {
-        if let Some((_, t)) = scope.iter().rev().find(|(n, _)| n == name) {
-            return t.clone();
-        }
-        if let Some((_, t)) = self.externals.iter().find(|(n, _)| n == name) {
-            return t.clone();
-        }
-        Ty::unknown()
+        let found = scope.find(name).or_else(|| self.externals.find(name));
+        found.flatten().cloned().unwrap_or_else(Ty::unknown)
     }
 
     /// Walks `node` evaluated against context `ctx`, returning the type of its result.
@@ -1398,7 +1884,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                 keep_singleton_array,
             } => {
                 let around = self.frames.repeated;
-                let assigned = self.frames.assigned_in(node.span);
+                let assigned = self.frames.assigned_in(node.span, scope);
                 let mark = scope.len();
                 // Where the scope holds what the steps bind for each item: `@$v`, `#$i`, and what
                 // `%` refers to.
@@ -1486,7 +1972,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     let tuple = i >= from;
                     let sorted = matches!(step.kind, NodeKind::Sort { .. });
                     if i == from && !sorted {
-                        frame = Some(self.frames.enter(tuple_parts()));
+                        frame = Some(self.frames.enter(tuple_parts(), scope));
                     } else if i <= from {
                         // Evaluated in the frame around the path, for each item; an array
                         // constructor that starts the path, once.
@@ -1505,7 +1991,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                         };
                         item.document = false;
                         own.push(scope.len());
-                        scope.push((label.clone(), item));
+                        scope.push(label.clone(), item);
                     }
                     // Whether the step may run over several items.
                     let over_items = several.is_some() || anything.is_some();
@@ -1536,14 +2022,15 @@ impl<'s, 'v> Walker<'s, 'v> {
                         perhaps(scope, assigned);
                     }
                     if i == from && sorted {
-                        frame = Some(self.frames.enter(tuple_parts()));
+                        frame = Some(self.frames.enter(tuple_parts(), scope));
                     }
                     res.whole |= built && res.may_be_array();
                     built |= res.whole;
                     // A block around a path that a `%` after the block reaches gives its tuples.
                     if step.attrs().tuple && matches!(step.kind, NodeKind::Block { .. }) {
                         own.extend(scope.len()..scope.len() + self.given.len());
-                        scope.append(&mut self.given);
+                        let given = self.given.drain(..);
+                        given.for_each(|(name, ty)| scope.push(name, ty));
                     }
                     function |= res.function;
                     if i < last && res.partial {
@@ -1643,18 +2130,18 @@ impl<'s, 'v> Walker<'s, 'v> {
                     if let Some(index) = &step.attrs().index {
                         (self.visit)(Event::Bind { name: index });
                         own.push(scope.len());
-                        scope.push((index.clone(), Ty::literal(JsonType::Integer)));
+                        scope.push(index.clone(), Ty::literal(JsonType::Integer));
                     }
                     if let Some(focus) = &step.attrs().focus {
                         (self.visit)(Event::Bind { name: focus });
                         own.push(scope.len());
-                        scope.push((focus.clone(), elements.clone()));
+                        scope.push(focus.clone(), elements.clone());
                     }
                     for (ss, stage) in stages.iter().enumerate() {
                         if let Stage::Index { var, .. } = stage {
                             (self.visit)(Event::Bind { name: var });
                             own.push(scope.len());
-                            scope.push((var.clone(), Ty::literal(JsonType::Integer)));
+                            scope.push(var.clone(), Ty::literal(JsonType::Integer));
                         }
                         if let Stage::Filter {
                             expr,
@@ -1867,15 +2354,18 @@ impl<'s, 'v> Walker<'s, 'v> {
                 });
                 self.given.clear();
                 if node.attrs().tuple && node.attrs().group.is_none() {
-                    self.given.extend(own.iter().map(|&i| scope[i].clone()));
+                    let own = own.iter().map(|&i| scope.variables[i].clone());
+                    self.given.extend(own);
                 }
                 scope.truncate(mark);
                 if let Some(frame) = frame {
-                    self.frames.leave(frame);
+                    self.frames.leave(frame, scope);
                 }
                 self.frames.repeated = around;
                 // What follows the path may find what it assigned.
-                scope.extend(assigned.into_iter().map(|name| (name, Ty::unknown())));
+                for name in assigned {
+                    scope.push(name, Ty::unknown());
+                }
                 if tuples {
                     // Those may be the context, and any step's value, or the items of an array
                     // that a step gave (`id#$i.[$uppercase]` is a function).
@@ -1995,7 +2485,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     .unknown_if(ty.partial)
             }
             NodeKind::Array { items } => {
-                let mut ty = Ty::nothing();
+                let mut ty = United::of(Ty::nothing());
                 let mut empty = true;
                 for item in items {
                     let item_ty = self.walk(item, ctx, scope);
@@ -2003,7 +2493,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     // adds its items, as the evaluator's constructor does, and an undefined
                     // value adds nothing. An array constructor's array is one item, as are the
                     // several that a filter of it kept (`[[1, 2][$ > 0]]` is `[[1, 2]]`).
-                    ty = ty.union(match item.kind {
+                    ty.add(match item.kind {
                         NodeKind::Array { .. } => {
                             empty &= item_ty.undefined.is_some();
                             let several = item_ty.sequence.is_some();
@@ -2021,7 +2511,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     });
                 }
                 // An array is always there, empty where its items are undefined.
-                ty.into_array(empty)
+                ty.done().into_array(empty)
             }
             // An object built over an array that is the context inside a path, or in a group,
             // groups its items; one built over a document is given it whole, as one item.
@@ -2067,19 +2557,20 @@ impl<'s, 'v> Walker<'s, 'v> {
             }
             NodeKind::Block { exprs, .. } => {
                 let mark = scope.len();
-                let around = self.frames.enter(exprs);
+                let around = self.frames.enter(exprs, scope);
                 // `()` is undefined.
                 let mut last = Ty::unknown().or_undefined(Some(node.span));
                 for e in exprs {
                     last = self.walk(e, ctx, scope);
                 }
-                self.frames.leave(around);
+                self.frames.leave(around, scope);
                 scope.truncate(mark);
                 // The tuples of its last expression, a path, are the block's, whose filters see
                 // their variables.
                 if node.attrs().tuple && node.attrs().group.is_none() {
                     let given = std::mem::take(&mut self.given);
-                    scope.extend(given.iter().cloned());
+                    let own = given.iter().cloned();
+                    own.for_each(|(name, ty)| scope.push(name, ty));
                     let ty = self.filtered(node, last, scope);
                     scope.truncate(mark);
                     self.given = given;
@@ -2091,8 +2582,8 @@ impl<'s, 'v> Walker<'s, 'v> {
                 let ty = self.walk(rhs, ctx, scope);
                 if let NodeKind::Variable { name, .. } = &lhs.kind {
                     (self.visit)(Event::Bind { name });
-                    self.frames.assigned(name);
-                    scope.push((name.clone(), ty.clone()));
+                    self.frames.assigned(name, node.span.start, scope);
+                    scope.push(name.clone(), ty.clone());
                 }
                 ty
             }
@@ -2105,7 +2596,7 @@ impl<'s, 'v> Walker<'s, 'v> {
                     NodeKind::Variable { name, .. } => Some(name),
                     _ => None,
                 };
-                let bound = name.is_some_and(|n| scope.iter().any(|(v, _)| v == n));
+                let bound = name.is_some_and(|n| scope.has(n));
                 let types: Vec<_> = (args.iter())
                     .map(|a| (a.span, self.walk(a, ctx, scope)))
                     .collect();
@@ -2221,9 +2712,7 @@ impl<'s, 'v> Walker<'s, 'v> {
     ) -> Ty<'s> {
         let repeated = self.frames.enter_repeated(node.span, scope);
         let mark = scope.len();
-        let called = self.frames.enter_function(scope);
-        // What that put in the scope has no type either.
-        self.frames.repeated.scope = scope.len();
+        let around = self.frames.enter_function(scope);
         // The update runs for each value the pattern gives, one that an update before it may have
         // changed where the pattern gives a value twice.
         let twice = std::mem::take(&mut self.twice);
@@ -2237,7 +2726,7 @@ impl<'s, 'v> Walker<'s, 'v> {
             self.walk(delete, &matches, scope);
         }
         scope.truncate(mark);
-        self.frames.called = called;
+        self.frames.leave_function(around, scope);
         self.frames.repeated = repeated;
         Ty {
             function: input.function || update.function,
@@ -2359,16 +2848,16 @@ impl<'s, 'v> Walker<'s, 'v> {
             self.frames.enter_repeated(values, scope);
         }
         for &i in tuple {
-            let mut ty = std::mem::take(&mut scope[i].1);
+            let mut ty = std::mem::take(&mut scope.variables[i].1);
             if several {
                 ty = ty.grouped();
             }
             // Of no items, the pairs are evaluated once, where the path binds nothing: the name
             // is then one bound around it.
-            if let Some((_, outer)) = scope[..i].iter().rev().find(|(n, _)| *n == scope[i].0) {
-                ty = ty.union(outer.clone());
+            if let Some(outer) = scope.find_before(&scope.variables[i].0, i) {
+                ty = ty.union(outer.cloned().unwrap_or_else(Ty::unknown));
             }
-            scope[i].1 = ty;
+            scope.variables[i].1 = ty;
         }
         let group = if several {
             item.clone().grouped()
@@ -2512,23 +3001,23 @@ impl<'s, 'v> Walker<'s, 'v> {
         scope: &mut Scope<'s>,
     ) -> Ty<'s> {
         let mark = scope.len();
-        let called = match now {
-            true => self.frames.called,
+        let functions = match now {
+            true => scope.functions.len(),
             false => self.frames.enter_function(scope),
         };
         for (i, p) in def.params.iter().enumerate() {
             (self.visit)(Event::Bind { name: p });
-            scope.push((p.clone(), hints.get(i).cloned().unwrap_or_else(Ty::unknown)));
+            scope.push(p.clone(), hints.get(i).cloned().unwrap_or_else(Ty::unknown));
         }
-        let around = self.frames.enter([&def.body]);
+        let around = self.frames.enter([&def.body], scope);
         let function = self.frames.function;
         if !now {
             self.frames.function = self.frames.frame;
         }
         let ty = self.walk(&def.body, ctx, scope);
         self.frames.function = function;
-        self.frames.leave(around);
-        self.frames.called = called;
+        self.frames.leave(around, scope);
+        self.frames.leave_function(functions, scope);
         scope.truncate(mark);
         ty
     }
@@ -2539,9 +3028,9 @@ impl<'s, 'v> Walker<'s, 'v> {
         let NodeKind::Variable { name, .. } = &node.kind else {
             return false;
         };
-        let hidden = scope.iter().any(|(v, _)| v == name);
-        let declared = self.functions.iter().any(|(f, _)| f == name);
-        let external = self.externals.iter().any(|(v, _)| v == name);
+        let hidden = scope.has(name);
+        let declared = self.functions.has(name);
+        let external = self.externals.has(name);
         let built_in = !external
             && name != "append"
             && !PASSTHROUGH.contains(&name.as_str())
@@ -2566,11 +3055,9 @@ impl<'s, 'v> Walker<'s, 'v> {
             _ => None,
         };
         // The function is read before its arguments, which may assign its name.
-        let bound = name.is_some_and(|n| scope.iter().any(|(v, _)| v == n));
+        let bound = name.is_some_and(|n| scope.has(n));
         let builtin = name.filter(|n| {
-            !bound
-                && built_ins().iter().any(|f| f.name == *n)
-                && !self.externals.iter().any(|(v, _)| v == n)
+            !bound && built_ins().iter().any(|f| f.name == *n) && !self.externals.has(n)
         });
         let mut typed: Vec<(Span, Ty<'s>)> = applied.into_iter().collect();
         // Whether the arguments may give the result a function: one is, or holds one, but for a
@@ -2627,10 +3114,8 @@ impl<'s, 'v> Walker<'s, 'v> {
                 bound,
             });
         }
-        if let Some((_, ty)) = name
-            .filter(|_| !bound)
-            .and_then(|n| self.functions.iter().find(|(f, _)| f == n))
-        {
+        let declared = name.filter(|_| !bound).and_then(|n| self.functions.find(n));
+        if let Some(Some(ty)) = declared {
             return ty.clone();
         }
         let types: Vec<Ty<'s>> = typed.into_iter().map(|(_, t)| t).collect();
@@ -2935,9 +3420,10 @@ mod tests {
         assert!(ast.diagnostics.is_empty(), "{expr}: {:?}", ast.diagnostics);
         let root = Ty::of(&schema.root, &schema.definitions);
         let mut visit = |_: Event<'_, '_>| {};
-        let externals = [("bound".to_string(), Ty::literal(JsonType::Number))];
-        let mut walker = Walker::new(root.clone(), &externals, &[], &mut visit);
-        let ty = walker.run(&ast.root, &root, &mut Vec::new());
+        let bound = ("bound".to_string(), Ty::literal(JsonType::Number));
+        let (externals, functions) = (Scope::from_iter([bound]), Scope::default());
+        let mut walker = Walker::new(root.clone(), &externals, &functions, &mut visit);
+        let ty = walker.run(&ast.root, &root, &mut Scope::default());
         ty.undefined.map(|s| expr[s.start..s.end].to_string())
     }
 
@@ -3117,19 +3603,23 @@ mod tests {
         }
     }
 
-    /// How many names the scope holds where `$here` is read, at most.
-    fn scope_at_here(text: &str) -> usize {
+    /// How many names the scope holds where `$here` is read, at most, and how many can be read
+    /// there.
+    fn scope_at_here(text: &str) -> (usize, usize) {
         let ast = jlens_core::parse(text).unwrap();
-        let mut held = 0;
+        let mut held = (0, 0);
         let mut visit = |event: Event<'_, '_>| {
             if let Event::Variable { name, scope, .. } = event
                 && name == "here"
             {
-                held = held.max(scope.len());
+                let names: HashSet<_> = scope.names().into_iter().map(|(n, _)| n).collect();
+                assert!(names.iter().all(|name| scope.has(name)));
+                held = held.max((scope.len(), names.len()));
             }
         };
-        let context = Ty::unknown();
-        Walker::new(Ty::unknown(), &[], &[], &mut visit).run(&ast.root, &context, &mut Vec::new());
+        let (context, none) = (Ty::unknown(), Scope::default());
+        let mut walker = Walker::new(Ty::unknown(), &none, &none, &mut visit);
+        walker.run(&ast.root, &context, &mut Scope::default());
         held
     }
 
@@ -3152,15 +3642,18 @@ mod tests {
         ] {
             let inside = format!("[$here, {names}]");
             let text = format!("{}{inside}{}", open.repeat(100), close.repeat(100));
-            let held = scope_at_here(&text);
-            assert!(held < 1000 && (held >= 200) == seen, "{open}: {held}");
+            let (held, read) = scope_at_here(&text);
+            assert!(
+                held < 1000 && (read >= 200) == seen,
+                "{open}: {held}, {read}"
+            );
             // Assigned after them all.
             let text = format!(
                 "({}$here{}; [{names}])",
                 open.repeat(100),
                 close.repeat(100)
             );
-            let held = scope_at_here(&text);
+            let (held, _) = scope_at_here(&text);
             assert!(held < 1000, "{open}, then the names: {held}");
         }
     }
