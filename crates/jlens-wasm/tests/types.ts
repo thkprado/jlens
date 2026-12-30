@@ -1,4 +1,4 @@
-// Type-checks the declarations of the package (`tsc --noEmit --strict`); it is not run.
+// Type-checks the declarations of the package, in `cargo xtask wasm-test`; it is not run.
 
 import init, {
   type AuditResult,

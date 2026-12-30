@@ -389,7 +389,8 @@ fn gzip_len(bytes: &[u8]) -> Result<u64> {
     Ok(encoder.finish()?.len() as u64)
 }
 
-/// Builds the package, then runs its test suite (`crates/jlens-wasm/tests/suite.mjs`):
+/// Builds the package, checks its TypeScript declarations, then runs its test suite
+/// (`crates/jlens-wasm/tests/suite.mjs`):
 /// - in Node.js, and on macOS in the shell of Safari's engine;
 /// - in a page and in a worker of each headless browser: Chrome, Chromium or Edge, and Firefox
 ///   (`JLENS_BROWSER` and `JLENS_FIREFOX` choose the executables). One that is not installed is
@@ -400,8 +401,14 @@ fn gzip_len(bytes: &[u8]) -> Result<u64> {
 /// overrides (warning about a path the input lacks), and goes on with an input it cannot infer a
 /// schema from, both from the repository and as `cargo xtask site` assembles it (this loads
 /// CodeMirror from esm.sh, so it needs network access).
-pub fn test(require_browser: bool, example: bool) -> Result<()> {
+///
+/// Without `types`, the declarations are not checked: their check runs a compiler from npm, which
+/// the job that publishes the package has no need of, as CI passed for that commit (release.yml).
+pub fn test(require_browser: bool, example: bool, types: bool) -> Result<()> {
     build(false)?;
+    if types {
+        check_types()?;
+    }
     let tests = root().join("crates/jlens-wasm/tests");
 
     // Each file is a process of its own, and they run at once.
@@ -471,6 +478,29 @@ pub fn test(require_browser: bool, example: bool) -> Result<()> {
             "web editor of the site loaded, evaluated its sample and restored a shared address"
         );
     }
+    Ok(())
+}
+
+/// The TypeScript release, from npm, that checks the package's declarations.
+const TYPESCRIPT_NPM: &str = "typescript@7.1.2";
+
+/// Compiles `tests/types.ts`, which uses the package's declarations, with TypeScript from npm
+/// (through `npx`), and writes nothing.
+fn check_types() -> Result<()> {
+    const FILE: &str = "crates/jlens-wasm/tests/types.ts";
+    let status = npx()
+        .current_dir(root())
+        .args(["--yes", "-p", TYPESCRIPT_NPM, "tsc", "--noEmit", "--strict"])
+        .args(["--target", "es2022", "--module", "es2022"])
+        .args(["--moduleResolution", "bundler"])
+        .args(["--lib", "es2022,dom,esnext.disposable"])
+        .arg(FILE)
+        .status()
+        .context("running npx, which comes with Node.js")?;
+    if !status.success() {
+        bail!("the check of the TypeScript declarations ({FILE}) failed: {status}");
+    }
+    println!("{FILE} compiles with {TYPESCRIPT_NPM}");
     Ok(())
 }
 

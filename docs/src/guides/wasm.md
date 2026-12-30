@@ -1013,8 +1013,9 @@ page imports the package by its name, `jlens-wasm`, which the same import map re
 
 ## Testing
 
-`cargo xtask wasm-test` builds the package, then runs `crates/jlens-wasm/tests/suite.mjs` against
-the module and against `jlens.global.js`:
+`cargo xtask wasm-test` builds the package, checks its declarations with TypeScript from npm
+(`crates/jlens-wasm/tests/types.ts`; `--no-types` leaves that out), then runs
+`crates/jlens-wasm/tests/suite.mjs` against the module and against `jlens.global.js`:
 - in Node.js;
 - in a headless Chrome, Chromium or Edge, and in a headless Firefox (set `JLENS_BROWSER` and
   `JLENS_FIREFOX` to choose the executables), in a page and in a Web Worker, whose stack is smaller;

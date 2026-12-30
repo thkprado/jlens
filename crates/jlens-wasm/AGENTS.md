@@ -8,7 +8,8 @@ Guidance for working in the Wasm package. The repository-wide rules are in the r
 `cargo xtask wasm-test` needs:
 - `wasm-bindgen-cli`, at exactly the version in `Cargo.lock`;
 - Node.js 22+ (the package runs in 20 too, whose V8 makes larger frames: the suite's cases on the
-  engine's stack fail there);
+  engine's stack fail there), and its `npx`, which takes from npm the TypeScript that checks
+  `tests/types.ts` against the package's declarations (`--no-types` leaves that out);
 - a Chromium-based browser (`JLENS_BROWSER`) and Firefox (`JLENS_FIREFOX`): one that is missing is
   left out, unless `--require-browser`.
 

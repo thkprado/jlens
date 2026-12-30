@@ -190,8 +190,10 @@ jobs:
         run: |
           version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
           cargo install wasm-bindgen-cli --locked --version "$version"
+      # Without the check of the TypeScript declarations, which the CI run of this commit made: it
+      # runs a compiler from npm, and this job can publish.
       - name: Build and test the package
-        run: cargo xtask wasm-test --require-browser
+        run: cargo xtask wasm-test --require-browser --no-types
       - run: npm publish --provenance --access public
         working-directory: crates/jlens-wasm/pkg
 

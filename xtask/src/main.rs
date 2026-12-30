@@ -78,11 +78,13 @@ commands:
                                     with its binary, and one that uses the PATH) from the
                                     release archives, into target/vscode
   wasm [--dev]                      build the browser package in crates/jlens-wasm/pkg
-  wasm-test [--require-browser] [--example]
-                                    build the package and test it in Node.js, in headless Chrome or
-                                    Edge and Firefox, and on macOS in the shell of Safari's engine;
-                                    --example also loads the web editor, from the repository and
-                                    as the site assembles it
+  wasm-test [--require-browser] [--example] [--no-types]
+                                    build the package, check its TypeScript declarations, and test
+                                    it in Node.js, in headless Chrome or Edge and Firefox, and on
+                                    macOS in the shell of Safari's engine; --example also loads the
+                                    web editor, from the repository and as the site assembles it;
+                                    --no-types leaves out the declarations, whose check runs
+                                    TypeScript from npm
   java [<maven argument>...]        build the C API and test the Java package with the Maven
                                     Wrapper (`verify`, or the arguments given); needs a JDK 25+
   java-compare [documents|cases|threads|limits|variables|rules|functions]... [--engines NAMES] [--sizes N,N]
@@ -174,6 +176,7 @@ fn main() -> Result<()> {
         Some("wasm-test") => wasm::test(
             args.iter().any(|a| a == "--require-browser"),
             args.iter().any(|a| a == "--example"),
+            !args.iter().any(|a| a == "--no-types"),
         ),
         Some("java") => java::test(&args[1..]),
         Some("java-compare") => java::compare(&args[1..]),

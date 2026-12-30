@@ -27,7 +27,7 @@ cargo test --workspace                         # includes the conformance baseli
 cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt  # and --doc: its UTF-16 searches
 cargo xtask gen-docs --check                   # generated pages are up to date
 cargo xtask doc-check                          # the book's examples and the differences' run, its links resolve, its tables are whole
-cargo xtask wasm-test                          # the browser package, in Node.js and the browsers
+cargo xtask wasm-test                          # the browser package: its types, and its suite in Node.js and the browsers
 cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp  # the API against the last release on crates.io
 cargo semver-checks -p jlens-regress --only-explicit-features --features std,alloc,backend-pikevm,index-positions,prohibit-unsafe,utf16  # all but `pattern`, which follows the latest nightly's std
 cargo xtask regress-version                    # jlens-regress's version: new, or on crates.io unchanged
@@ -160,9 +160,9 @@ channel lacks the version and fix it apart.
    version in a comment; `dtolnay/rust-toolchain`, which has no tags, at the newest commit of its
    `master`); the images of `containers/Dockerfile`, each at its digest, which a release
    is built with (Dependabot waits for Docker Hub's alone, so look at the date of the others:
-   manylinux's is its tag); and those that no tool proposes: `binaryen` in `xtask/src/wasm.rs`,
-   and TypeScript and actionlint in `.github/workflows/ci.yml`. Keep an older version only for a
-   stated reason, such as the minimum Rust version, or a floor the package supports
+   manylinux's is its tag); and those that no tool proposes: `binaryen` and TypeScript in
+   `xtask/src/wasm.rs`, and actionlint in `.github/workflows/ci.yml`. Keep an older version only
+   for a stated reason, such as the minimum Rust version, or a floor the package supports
    (`@types/vscode` is `engines.vscode`'s). `jlens-regress` is a fork, so that none of these sees
    `regress`: read the commits after the last one its README's "Ported from upstream" names, and
    port them or record why not.
