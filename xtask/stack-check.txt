@@ -59,7 +59,10 @@ jlens-core::text::<Joined as Drop>::drop  Takes its parts out and drops them in 
 jlens-core::value::<Array as Drop>::drop  Takes out what it holds and drops it through `nested_drop`, which counts the levels and looks at the stack left: the drop of its fields finds scalars alone.
 jlens-core::value::<Function as Drop>::drop  As `Array`'s.
 jlens-core::value::<Object as Drop>::drop  As `Array`'s.
+jlens-core::document::serialize::<Token as Serialize>::serialize  Serializes the number or the JSON text that `serde_json` gives a token with, never another token.
+jlens-core::json::<FromObject as Deserialize>::deserialize::<Members as Visitor>::visit_map  Reads the type that its caller names (an audit, one node of it, the reads of an expression), none of which reads itself so.
 jlens-core::parser::<Raw as Serialize>::serialize  Serialized by `debug::raw_tree` alone, for `jlens ast --raw`, which runs on the CLI's thread of 64 MiB; the parser caps the tree at 1,000 levels.
+jlens-core::reads::<Read as Debug>::fmt  `Read`s nest at most `MAX_DEPTH` (100) levels, which a thread of 128 KiB holds in a release build.
 jlens-core::reads::<Read as Clone>::clone  `Read`s nest at most `MAX_DEPTH` (100) levels, which a thread of 128 KiB holds in a release build.
 jlens-core::reads::<Read as Drop>::drop  `Read`s nest at most `MAX_DEPTH` (100) levels, which a thread of 128 KiB holds in a release build.
 jlens-core::reads::<Read as PartialEq>::eq  `Read`s nest at most `MAX_DEPTH` (100) levels, which a thread of 128 KiB holds in a release build.
@@ -80,6 +83,10 @@ jlens-core::document::serialize::<Object as Drop>::drop  A serializer's object, 
 # bounded by what was walked before it: a function that JavaScriptCore has not optimized yet takes
 # several times the stack of one that it has.
 looks: jlens-core::ast::walk_on  Fails, and with it the walk of what holds the child.
+looks: jlens-core::document::deeper  Fails the read.
+looks: jlens-core::document::serialize::Serializer::nested  Fails the conversion.
+looks: jlens-core::functions::parse::Reader::deeper  Fails the read.
+looks: jlens-core::json::Nested::inside  Fails the read.
 looks: jlens-core::parser::Parser::deeper  Fails the parse.
 looks: jlens-core::value::DeepHasher::enter  Gives no hash, and keeps the error.
 looks: jlens-core::value::Visits::enter  Fails the walk.
@@ -100,6 +107,7 @@ json: jlens-python::union_read  Converts a `Read` that nests at most `MAX_DEPTH`
 jlens-schema::jsonschema::conditions::doubt  Empties the shape before it adds what it said beside it, and only a shape that tells something is doubted: one level more.
 jlens-schema::service::declared_values::collect  Stops at a depth of 32.
 jlens-schema::shape::Summaries::words  Stops at a depth of 8.
+jlens-schema::shape::<Members as Visitor>::visit_map::read  Reads what a key of an override gives, a flag, texts, `Types` or values: never an `Override`.
 jlens-schema::typing::Found::push  Enters at most 32 arrays.
 jlens-schema::typing::Ty::may_hold_empty_arrays::inside  Enters at most 32 arrays.
 
@@ -133,6 +141,7 @@ json: jlens-schema::uses::<ListedField as *>  Values of a shape.
 json: jlens-schema::uses::<Use as *>  Values of a shape.
 
 # jlens-schema: wasm32, as jlens-core's. Shapes nest at most 64 levels (`shape::MAX_LEVELS`).
+looks: jlens-schema::kept::Level::inside  Fails the read.
 wasm32: jlens-schema::jsonschema::Shape::without_state  The package compares no shapes read back.
 wasm32: jlens-schema::shape::<Shape as Serialize>::serialize  The package gives a shape as a JSON Schema.
 wasm32: jlens-schema::shape::Shape::type_summary  The package's summaries are the service's.

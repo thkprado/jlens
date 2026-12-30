@@ -28,7 +28,8 @@ $limit >= 0 ? $limit : $error("The limit must not be negative")
 ## `$assert`
 
 `$assert(condition, message?)` stops the evaluation with error `D3141` and the message when
-`condition` is false. When it is true, it returns nothing.
+`condition` is false or nothing. When it is true, it returns nothing. A value that is no Boolean is
+not converted (error `T0410`).
 
 ```jsonata-example
 input: address.json
@@ -45,7 +46,8 @@ input: address.json
 ## `$eval`
 
 `$eval(expression, context?)` parses and evaluates a JSONata expression given as a string. The
-context value is `context` if given, the current context otherwise. A syntax error in
+context value is `context` if given, the current context otherwise; `$$` is the root of the input in
+both cases. A syntax error in
 `expression` fails with `D3120`; an evaluation error, with `D3121`. A limit of the evaluation
 that `expression` reaches keeps its own code, located at the call of `$eval`: depth (`D1011`),
 timeout (`D1012`), size (`U1001`), cancellation (`U1003`) and steps (`U1006`).

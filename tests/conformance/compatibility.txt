@@ -799,6 +799,23 @@ input: [1, 2, 3]
 $^($parseInteger('x', 'w'))
 both => [3,2,1]
 
+row: `$parseInteger` of a text that its picture does not describe
+[$parseInteger('AA', 'a'), $parseInteger('aa', 'a'), $parseInteger('AA', 'A')]
+both => [-837,27,27]
+
+[$parseInteger('12 apples', '0'), $parseInteger('apples', '0')]
+both => [12,null]
+
+$fromMillis($toMillis('AA', '[Ya]'), '[Y]')
+both => "-837"
+
+row: `$type` of NaN (`$type(0 / 0)`)
+$type(0 / 0)
+both => "object"
+
+$type($toMillis('2024-13-01'))
+both => "object"
+
 row: A call that takes the context (`$string()`, `$not()`) in tail position
 $map([5], function($v){ $string() })
 both => "null"

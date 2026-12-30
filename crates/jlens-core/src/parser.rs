@@ -76,7 +76,7 @@ impl Drop for Raw {
 }
 
 /// A node of the raw parse tree.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct Raw {
     #[serde(flatten)]
     pub kind: RawKind,
@@ -90,7 +90,7 @@ pub(crate) struct Raw {
     pub annotation: Option<Box<Annotation>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum RawKind {
     Name {
@@ -176,7 +176,7 @@ pub(crate) enum RawKind {
 }
 
 /// A part of a template string.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum RawPart {
     /// Literal text.

@@ -3,9 +3,11 @@
 ## Sorting
 
 The order-by stage `^(...)` sorts the items of a path. Sort keys are expressions evaluated
-against each item, and they must give numbers or strings. Strings sort by Unicode code point. A
-key prefixed with `>` sorts in descending order; `<`, the default, sorts in ascending order.
-Further keys, separated by commas, break ties. The sort is stable.
+against each item, and each must give numbers only, or strings only (errors `T2007`, `T2008`).
+Strings sort by UTF-16 code unit, as [`<`](operators.md#comparison) compares them. A
+key prefixed with `>` sorts in descending order; `<`, the default, sorts in ascending order. An item
+whose key is nothing comes last in both. Further keys, separated by commas, break ties. The sort is
+stable.
 
 ```jsonata-example
 input: invoice.json
@@ -28,6 +30,12 @@ Account.Order.Product^(>Price, <Quantity).{"name": `Product Name`, "qty": Quanti
 input: invoice.json
 Account.Order.Product^(Price * Quantity).(Price * Quantity)
 => [21.67, 68.9, 107.99, 137.8]
+```
+
+```jsonata-example
+input: [{"id": 1, "rank": 2}, {"id": 2}, {"id": 3, "rank": 1}]
+{"ascending": $^(rank).id, "descending": $^(>rank).id}
+=> {"ascending": [3, 1, 2], "descending": [1, 3, 2]}
 ```
 
 [`$sort`](functions/array.md#sort) sorts an array with a comparison function, for orders that

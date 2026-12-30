@@ -87,12 +87,15 @@ Functions are values: bind them to variables, pass them to other functions, retu
 => 42
 ```
 
-Missing arguments are undefined inside the function, and extra arguments are ignored.
+Missing arguments are undefined inside the function, and extra arguments are ignored. A function
+with a [signature](#signatures), as the built-in ones, refuses both (`T0410`), but for a parameter
+that the signature marks as optional.
 
 ### Signatures
 
 An optional signature after the parameter list declares the types of the arguments and of the
-result. Arguments are then checked when the function is called (errors `T0410` and `T0412`).
+result. Arguments are then checked when the function is called (errors `T0410`, `T0411` for the
+context value, and `T0412` for the items of an array); the result is not.
 
 ```jsonata-example
 (
@@ -122,9 +125,22 @@ A signature is `<params:result>`, with one symbol per parameter:
 | `o` | object |
 | `f` | function |
 | `(sn)` | a choice: string or number |
-| `u` | `(bnsl)`: any simple value |
 | `j` | `(bnsloa)`: any JSON value |
 | `x` | any value, functions included |
+
+The JSONata documentation also lists `u`, for `(bnsl)`, any simple value. jsonata-js 2.3.3 does not
+read it, nor does jlens: the parameter is left out, so that a call that gives it an argument fails.
+Write the choice:
+
+```jsonata-example
+function($v)<u:x> { $v }(1)
+=> error T0410
+```
+
+```jsonata-example
+function($v)<(bnsl):x> { $v }(1)
+=> 1
+```
 
 These modifiers can follow a symbol:
 - `?` makes the parameter optional.

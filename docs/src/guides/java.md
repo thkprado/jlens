@@ -823,7 +823,8 @@ the audit captured more than `maxCaptured` bytes and cut the values after them s
 | Size of the result as JSON text (`maxResultSize`, bytes) | 256 MiB | `U1001` |
 | Entries of a regular expression's backtrack stack (`maxBacktrackStack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
-| Nesting of arrays and objects in a value that is read, returned, compared or serialized | 1,000 levels | `U1001` |
+| Nesting of arrays and objects in a value that is bound, returned, compared, serialized or searched by `**` | 1,000 levels | `U1001` |
+| Nesting of maps and lists in the input `evaluate` reads | 1,000 levels | `U1004` |
 | The thread's own stack left to call a host function, or the reader of a Java input ([The stack a thread needs](#the-stack-a-thread-needs)) | 256 KiB | `U1001`, `U1004` |
 
 The size of the result counts a value each time it appears, as the JSON text does, and also

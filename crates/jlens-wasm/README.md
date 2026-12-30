@@ -29,7 +29,7 @@ expr.evaluate({ items: [{ type: "a", price: 2.5, qty: 4 }] }, { kind: "a" }); //
 | `init(options?)` | Loads the WebAssembly module; call (and await) it once before anything else |
 | `new Expression(source)` | Compiles an expression; throws a `JlensError` on syntax errors |
 | `expr.evaluate(input?, bindings?, options?)` | Evaluates against a JSON-compatible value; `undefined` when the result is undefined |
-| `expr.evaluateJson(json?, bindings?, options?)` | The same with JSON text in and out (faster for large documents) |
+| `expr.evaluateJson(json?, bindings?, options?)` | The same with JSON text in and out |
 | `new Document(input)`, `Document.fromJson(text)` | A document converted once, for `expr.evaluateDocument(doc, bindings?, options?)` |
 | `expr.evaluateWithAudit(input?, bindings?, options?)` | Result, audit tree and explanation; errors are reported, not thrown |
 | `expr.ast()` | The processed syntax tree |
@@ -40,9 +40,11 @@ expr.evaluate({ items: [{ type: "a", price: 2.5, qty: 4 }] }, { kind: "a" }); //
 | `functions()` | The built-in function catalog |
 | `version()` | The jlens version |
 
-`options` takes `timeout` (milliseconds) and `maxDepth`; for `evaluateWithAudit` also `level`
-(`"off"`, `"decisions"`, `"full"`) and `limits`. Errors are `Error` objects named `JlensError`
-with the JSONata error `code`, plus `position`, `start`, `end` and `token` when known.
+`options` takes `timeout` (milliseconds), `maxSteps`, a limit that is the same on every machine,
+`maxDepth`, `maxStringLength`, `maxArrayLength`, `maxResultSize`, `maxBacktrackStack`, `now` and
+`seed`; for `evaluateWithAudit` also `level` (`"off"`, `"decisions"`, `"full"`) and `limits`. Errors
+are `Error` objects named `JlensError` with the JSONata error `code`, plus `position`, `start`, `end`,
+`token` and `value` when known.
 
 All offsets, in both directions, are UTF-16 code units, like JavaScript string indexes.
 

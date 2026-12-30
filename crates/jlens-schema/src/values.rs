@@ -58,7 +58,7 @@ pub(crate) fn same_value(a: &JsonValue, b: &JsonValue) -> bool {
 }
 
 /// A value to look for in a set, equal to those that are the same ([`same_value`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct ByValue<'a>(&'a JsonValue);
 
 impl PartialEq for ByValue<'_> {
@@ -121,7 +121,7 @@ impl Hash for ByValue<'_> {
 /// A set of JSON values, the same as [`same_value`] tells. A few are looked for one by one, as most
 /// schemas list a few, and many by a hash, so that two long lists are united, or compared, in time
 /// that grows with their length.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Values<'a> {
     few: Vec<&'a JsonValue>,
     /// All of them, once there are more than [`Values::FEW`].

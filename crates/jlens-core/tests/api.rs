@@ -1,11 +1,13 @@
 //! Properties of the public API that the compiler checks: which types can cross threads. Losing
-//! one of them is a breaking change; `cargo-semver-checks` in CI catches it too.
+//! one of them is a breaking change; `cargo-semver-checks` in CI catches it too. And what `Debug`
+//! shows of its types.
 
 use jlens_core::audit::{AuditOptions, AuditTree, Explanation};
 use jlens_core::{
     Annotation, Ast, Bindings, CancelToken, Diagnostic, Document, Error, Expression, FunctionInfo,
     HostFunction, Options,
 };
+use serde_json::json;
 
 fn send_sync<T: Send + Sync + 'static>() {}
 
@@ -29,6 +31,59 @@ fn shared_types_are_send_and_sync() {
     send_sync::<Explanation>();
     let _: Box<dyn std::error::Error + Send + Sync> =
         Box::new(Expression::compile("(").expect_err("an unterminated block is a syntax error"));
+}
+
+/// `Debug` shows an expression by its source, and by its JSON what nests as deep as a value or a
+/// syntax tree does (0.41 #21).
+#[test]
+fn deep_types_are_shown_by_their_json() {
+    let expression = Expression::compile(r#"x & "y""#).unwrap();
+    assert_eq!(format!("{expression:?}"), r#"Expression("x & \"y\"")"#);
+    let node = &expression.ast().root;
+    let json = serde_json::to_string(node).unwrap();
+    assert_eq!(format!("{node:?}"), format!("Node({json}, ..)"));
+
+    let input = json!({"a": [1, null]});
+    let document = Document::new(&input);
+    assert_eq!(format!("{document:?}"), r#"Document({"a":[1,null]})"#);
+    let bindings = Bindings::new().var("x", input.clone());
+    let shown = r#"Bindings { vars: {"x": {"a":[1,null]}}, functions: None }"#;
+    assert_eq!(format!("{bindings:?}"), shown);
+
+    let expression = Expression::compile("$ - 1").unwrap();
+    let options = AuditOptions::decisions();
+    let (result, audit) =
+        expression.evaluate_audited(Some(&input), &bindings, &Options::new(), &options);
+    let error = result.unwrap_err();
+    let shown = r#"Error { code: "T2001", position: Some(3), span: Some(Span { start: 0, end: 5 }), details: {"value": {"a":[1,null]}, "token": "-"} }"#;
+    assert_eq!(format!("{error:?}"), shown);
+    let header = serde_json::to_string(&audit.header).unwrap();
+    let shown = format!("AuditTree {{ header: AuditHeader({header}), root: ");
+    assert!(format!("{audit:?}").starts_with(&shown), "{audit:?}");
+
+    // `{:#?}` indents the JSON too.
+    let shown = r#"Error {
+    code: "T2001",
+    position: Some(
+        3,
+    ),
+    span: Some(
+        Span {
+            start: 0,
+            end: 5,
+        },
+    ),
+    details: {
+        "value": {
+          "a": [
+            1,
+            null
+          ]
+        },
+        "token": "-",
+    },
+}"#;
+    assert_eq!(format!("{error:#?}"), shown);
 }
 
 /// `Document` holds the evaluator's internal values, which use `Rc` so that evaluation needs no

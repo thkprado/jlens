@@ -26,7 +26,7 @@ cargo clippy --workspace --all-targets         # warnings are errors in CI
 cargo test --workspace                         # includes the conformance baseline
 cargo test -p jlens-regress --features utf16 --lib --test tests --test interrupt  # and --doc: its UTF-16 searches
 cargo xtask gen-docs --check                   # generated pages are up to date
-cargo xtask doc-check                          # the book's examples and the differences' run, its links resolve, its tables are whole
+cargo xtask doc-check                          # the book's examples and the differences' run, its links resolve, its tables and its lists of options are whole
 cargo xtask wasm-test                          # the browser package: its types, and its suite in Node.js and the browsers
 cargo semver-checks -p jlens-core -p jlens-schema -p jlens-lsp  # the API against the last release on crates.io
 cargo semver-checks -p jlens-regress --only-explicit-features --features std,alloc,backend-pikevm,index-positions,prohibit-unsafe,utf16  # all but `pattern`, which follows the latest nightly's std
@@ -85,7 +85,8 @@ cargo xtask fuzz-replay evaluate <file or directory>  # replay saved fuzz inputs
 - **Documentation is part of the change.** Examples in the book use `jsonata-example` blocks,
   which `cargo xtask doc-check` runs. Rust snippets in the crate guide come from
   `crates/jlens-core/tests/guide.rs`. Significant design decisions get a record in
-  `docs/src/adr/`.
+  `docs/src/adr/`. What the changelog says something took *before* is what the last release took,
+  not the last commit.
 - **Commits** describe why, not only what.
 - **Vulnerabilities** are reported privately, as [SECURITY.md](SECURITY.md) describes, not in
   public issues.
@@ -188,7 +189,8 @@ channel lacks the version and fix it apart.
    Update the summary at the top of the page, and replace its "X against the previous release"
    section with the new one, its full comparison in `docs/notes/perf-X.Y.md`. Write there also the
    size of the `.wasm` that `cargo xtask wasm` prints, gzipped, against the release before it, and
-   the reason for any raise of its budget (`SIZE_BUDGET_GZIP` in `xtask/src/wasm.rs`). Condense the
+   the reason for any raise of its budget (`SIZE_BUDGET_GZIP` in `xtask/src/wasm.rs`), and set the
+   sizes that the [WebAssembly guide](docs/src/guides/wasm.md) gives. Condense the
    finished plan of the [roadmap](docs/src/architecture/roadmap.md) into a paragraph of the
    [roadmap history](docs/src/architecture/roadmap-history.md).
 4. Check that everything passes, including the packages:

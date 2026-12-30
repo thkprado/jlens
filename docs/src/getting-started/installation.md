@@ -104,7 +104,7 @@ serde_json = "1"
 
 `jlens-core` depends on `serde_json`, `indexmap`, `jlens-regress` (a fork of `regress`) and a
 few small crates. The
-optional `tracing` feature adds [`tracing`](https://docs.rs/tracing) spans for evaluations; see
+optional `tracing` feature reports evaluations as [`tracing`](https://docs.rs/tracing) events; see
 the [audit guide](../guides/audit.md). The [crate guide](../guides/crate.md) shows how to use
 the API.
 

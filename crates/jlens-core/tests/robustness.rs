@@ -4458,6 +4458,129 @@ fn deep_audit_trees_clone_on_a_small_stack() {
     jlens_core::audit::drop_tree(std::sync::Arc::into_inner(tree).unwrap());
 }
 
+/// `Debug` writes what holds a tree or a value as deep as it nests on a small stack, in both of its
+/// forms. The derived ones went down it by recursion, and the indented one (`{:#?}`, as `dbg!` writes
+/// it) wrote each text through as many adapters as there were levels around it: over 10 s for an
+/// expression of 2 KB (0.41 #21).
+#[test]
+fn deep_types_are_shown_on_a_small_stack() {
+    use jlens_core::audit::{AuditLevel, CaptureLimits, drop_tree};
+    /// The indented form is read at a quarter of the levels: it grows with their square, and the
+    /// derived one overflowed there too.
+    const INDENTED: usize = 250;
+    /// What `Debug` writes has a `level` for each of the levels.
+    fn shown(what: &dyn std::fmt::Debug, level: &str, levels: usize) {
+        let text = match levels <= INDENTED {
+            true => format!("{what:#?}"),
+            false => format!("{what:?}"),
+        };
+        let told = text.matches(level).count();
+        assert!(told >= levels, "{told} levels of {levels}: {text:.200}");
+    }
+    fn run() {
+        for part in [1, 4] {
+            for (open, inner, close, levels, node) in [
+                ("[", "1", "]", 999, "items"),
+                ("(", "1", ")", 999, "exprs"),
+                // A call and a filter count two levels.
+                ("$f(", "1", ")", 499, "args"),
+                ("a[", "a", "]", 499, "stages"),
+                ("{'a': ", "1", "}", 999, "pairs"),
+                // An error found where the tree is deepest.
+                ("[", "+", "]", 999, "items"),
+            ] {
+                let levels = levels / part;
+                let source = format!("{}{inner}{}", open.repeat(levels), close.repeat(levels));
+                let ast = jlens_core::parse_recover(&source);
+                shown(&ast.root, node, levels);
+                shown(&ast, node, levels);
+                if let Ok(compiled) = Expression::compile(&source) {
+                    assert_eq!(format!("{compiled:?}"), format!("Expression({source:?})"));
+                }
+            }
+
+            let levels = 990 / part;
+            for object in [false, true] {
+                let level = if object { "{" } else { "[" };
+                let input = nested(levels, object);
+                let error = Expression::compile("$ - 1")
+                    .unwrap()
+                    .evaluate(Some(&input), &Bindings::new())
+                    .unwrap_err();
+                assert_eq!(error.code(), "T2001");
+                shown(&error, level, levels);
+                shown(&Document::new(&input), level, levels);
+                shown(
+                    &Bindings::new().var("x", nested(levels, object)),
+                    level,
+                    levels,
+                );
+                // The values that an audit captured, in its header, its nodes and its filters.
+                let options = AuditOptions {
+                    level: AuditLevel::Full,
+                    limits: CaptureLimits {
+                        max_depth: 1_000,
+                        ..CaptureLimits::default()
+                    },
+                };
+                let input = serde_json::Value::Array(vec![input]);
+                let (result, tree) = Expression::compile("($[$ = 0]; $ = 1 ? 1 : $)")
+                    .unwrap()
+                    .evaluate_audited(Some(&input), &Bindings::new(), &Options::new(), &options);
+                result.unwrap().into_iter().for_each(jlens_core::drop_json);
+                shown(&tree.header, level, levels);
+                shown(&tree, level, levels);
+                drop_tree(tree);
+                jlens_core::drop_json(input);
+            }
+
+            // An audit's nodes, which nest at most 250 levels (`MAX_TREE_DEPTH`).
+            let source = "($f := function($n) { $n ? $f($n - 1) + 1 : 0 }; $f(1000))";
+            let (_, tree) = Expression::compile(source).unwrap().evaluate_audited(
+                None,
+                &Bindings::new(),
+                &Options::new(),
+                &AuditOptions::full(),
+            );
+            let text = match part {
+                1 => format!("{tree:?}"),
+                _ => format!("{tree:#?}"),
+            };
+            assert!(text.matches("\"children\"").count() >= 249);
+            drop_tree(tree);
+        }
+    }
+    on_small_stacks(run);
+}
+
+/// The reads of an expression as deep as they nest are written as JSON and read back on a small
+/// stack: both went down them on the thread's own (0.41 #21). They are compared and dropped on the
+/// test's, as a debug build takes more than 128 KiB for it.
+#[test]
+fn deep_reads_are_written_and_read_on_a_small_stack() {
+    use jlens_core::reads::MAX_DEPTH;
+    let source = vec!["a"; MAX_DEPTH].join(".");
+    let reads = Expression::compile(&source).unwrap().reads();
+    for kib in [128, 256] {
+        let given = reads.clone();
+        let run = move || {
+            let text = serde_json::to_string(&given).unwrap();
+            let json = serde_json::to_value(&given).unwrap();
+            let read: Reads = serde_json::from_str(&text).unwrap();
+            (
+                text,
+                jlens_core::deserialize_json::<Reads>(json),
+                read,
+                given,
+            )
+        };
+        let thread = std::thread::Builder::new().stack_size(kib << 10);
+        let (text, of_json, of_text, _given) = thread.spawn(run).unwrap().join().unwrap();
+        assert_eq!(text.matches("\"a\"").count(), MAX_DEPTH);
+        assert!(of_text == reads && of_json.unwrap() == reads);
+    }
+}
+
 /// An audit whose tree and values are as deep as they nest is read back from its JSON on a small
 /// stack, and so is refused one that is no audit where it is deep (0.41 #18).
 #[test]

@@ -208,10 +208,14 @@ expr.free();                                 // release it (or let the garbage c
   so does the text `evaluateJson` returns
   ([compatibility](../language/compatibility.md#evaluation)).
 
-`evaluateJson` takes the input as JSON text and returns the result as JSON text. For large
-documents that you already have as text, such as a `fetch` response body, it avoids converting
-the document to JavaScript objects and back. While it parses, it skips the fields the expression
-does not [read](#the-fields-an-expression-reads), checking them as JSON syntax only.
+`evaluateJson` takes the input as JSON text and returns the result as JSON text, with no JavaScript
+object for either. While it parses, it skips the fields the expression does not
+[read](#the-fields-an-expression-reads), checking them as JSON syntax only. It is seldom the faster
+way, even for a document that you have as text, such as a `fetch` response body: `JSON.parse` is
+quick, and `evaluate` then reads only what the expression reaches. In Node.js on an Apple M1, over
+100,000 items in 6.6 MB of text, `$sum(rows.price)` takes 37 ms with `evaluateJson` and 34 with
+`JSON.parse` and `evaluate`, and `rows[5].name` 36 and 19. It is faster where the expression reads
+whole items of a long array: `rows[qty = 3]` over 50,000 takes 34 ms, and 48.
 
 ### How the input is read
 
@@ -872,7 +876,7 @@ throws its error, and a table that is not one of renames a `TypeError`.
 | Size of the result as JSON text (`maxResultSize`, bytes) | 256 MiB | `U1001` |
 | Entries of a regular expression's backtrack stack (`maxBacktrackStack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
-| Nesting of arrays and objects in a value that is returned, compared or serialized | 1,000 levels | `U1001` |
+| Nesting of arrays and objects in a value that is returned, compared, serialized or searched by `**` | 1,000 levels | `U1001` |
 | Nesting of arrays and objects in the input `evaluate` reads | 1,000 levels | `U1004` |
 | Items of an array in the input `evaluate` reads | 67,108,864 | `U1004` |
 

@@ -39,12 +39,14 @@ pub use jsonl::JsonlTracer;
 #[cfg(feature = "tracing")]
 pub use tracing_tracer::TracingTracer;
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::ast::{Node, NodeId, Span};
 use crate::error::Error;
-use crate::json::clone_json;
+use crate::json::{ShownTree, clone_json};
 use crate::lexer::Mark;
 use crate::value::{Inspect, MAX_NESTING, Value, json_number, nest};
 
@@ -288,7 +290,7 @@ pub struct AuditTree {
     /// What was evaluated, when, and how it ended.
     pub header: AuditHeader,
     /// The root of the recorded tree (absent with [`AuditLevel::Off`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "deep::root")]
     pub root: Option<AuditNode>,
     /// Number of recorded nodes.
     pub node_count: usize,
@@ -298,7 +300,7 @@ pub struct AuditTree {
 }
 
 /// The header of an [`AuditTree`].
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditHeader {
     /// `jlens-core` and its version.
@@ -329,6 +331,15 @@ pub struct AuditHeader {
     /// The error, if the evaluation failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<AuditError>,
+}
+
+// By its JSON, as the values that an audit holds and its nodes are deep (see [`AuditNode`]'s clone),
+// and a derived one would go down them by recursion (0.41 #21).
+impl fmt::Debug for AuditHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_tuple("AuditHeader");
+        shown.field(&ShownTree(self)).finish()
+    }
 }
 
 // The result nests up to 1,000 levels, which `serde_json` clones by recursion (0.40 #57). Its
@@ -395,7 +406,7 @@ pub enum OutcomeKind {
 }
 
 /// One evaluation of one node.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditNode {
     /// The syntax-tree node (`Node::id`).
@@ -463,6 +474,14 @@ pub struct AuditNode {
     pub children: Vec<AuditNode>,
 }
 
+// As [`AuditHeader`]'s.
+impl fmt::Debug for AuditNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_tuple("AuditNode");
+        shown.field(&ShownTree(self)).finish()
+    }
+}
+
 // The clone of a node follows the nodes it holds by recursion, [`MAX_TREE_DEPTH`] levels deep:
 // deeper than a small thread's stack holds (a thread of 128 KiB overflowed, 0.40 #9). Each node
 // clones its children on a stack `grow` makes room on, and the values it captured as
@@ -527,7 +546,7 @@ impl AuditNode {
 }
 
 /// Statistics of a predicate filter (`items[price > 10]`).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterAudit {
     /// The predicate node.
@@ -552,6 +571,14 @@ pub struct FilterAudit {
         serialize_with = "deep::values"
     )]
     pub rejected: Vec<JsonValue>,
+}
+
+// As [`AuditHeader`]'s.
+impl fmt::Debug for FilterAudit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_tuple("FilterAudit");
+        shown.field(&ShownTree(self)).finish()
+    }
 }
 
 // Its sample is as deep as [`CaptureLimits::max_depth`] lets it be (see [`AuditHeader`]'s).
@@ -690,6 +717,14 @@ mod deep {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(values.iter().map(|value| Json(value, 0)))
+    }
+
+    /// The root of a tree: on one segment, where the stack has little left, all that it holds.
+    pub(super) fn root<S: Serializer>(
+        root: &Option<AuditNode>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        root.as_ref().map(Node).serialize(serializer)
     }
 
     pub(super) fn nodes<S: Serializer>(

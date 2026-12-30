@@ -377,7 +377,13 @@ impl Document {
 
 impl fmt::Debug for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Document").field(&self.to_json()).finish()
+        let json = self.to_json();
+        let shown = f
+            .debug_tuple("Document")
+            .field(&crate::json::Shown(&json))
+            .finish();
+        crate::drop_json(json);
+        shown
     }
 }
 

@@ -20,10 +20,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Every error carries a stable JSONata error code (for example `S0201` for a syntax error or
 /// `T2001` for a type error), so callers can match on codes rather than on messages. Extra
 /// details (such as `token` or `value`) fill in the code's message template.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Clone, PartialEq, thiserror::Error)]
 pub struct Error(Box<ErrorInner>);
 
-#[derive(Debug)]
 struct ErrorInner {
     code: String,
     position: Option<usize>,
@@ -32,8 +31,25 @@ struct ErrorInner {
 }
 
 // A detail can be a value as deep as a result (`T2001` on an array 990 levels deep), which
-// `serde_json` would clone, compare and drop by recursion, overflowing a small stack, such as
+// `serde_json` would show, clone, compare and drop by recursion, overflowing a small stack, such as
 // a thread of 128 KiB (0.39 #39).
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ErrorInner {
+            code,
+            position,
+            span,
+            details,
+        } = &*self.0;
+        f.debug_struct("Error")
+            .field("code", code)
+            .field("position", position)
+            .field("span", span)
+            .field("details", &crate::json::ShownFields(details))
+            .finish()
+    }
+}
+
 impl Clone for ErrorInner {
     fn clone(&self) -> Self {
         ErrorInner {

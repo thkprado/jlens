@@ -582,9 +582,12 @@ under a timeout or a cancellation token checks it every 1,024 steps of the backt
   For an expression that reads all of a 24 KB document, that costs about 40 µs natively, and
   about 165 µs in WebAssembly. To evaluate several expressions against one document, such as a
   set of rules, or one expression repeatedly, convert the document once.
-- **Prefer JSON text when you have it.** `Document::parse` (`evaluateJson` in JavaScript)
-  parses straight into jlens's representation. That is faster than parsing into a
-  `serde_json::Value` and converting it.
+- **Prefer JSON text when you have it, but not in JavaScript.** `Document::parse` parses straight
+  into jlens's representation. That is faster than parsing into a `serde_json::Value` and
+  converting it, as `evaluate_json` in Python is faster than `json.loads` and `evaluate`: 16 ms
+  against 70 on the M1, for `$sum(rows.price)` over 100,000 items in 6.6 MB of text. In JavaScript,
+  `JSON.parse` is quick and `evaluate` reads only what the expression reaches: the same takes 37 ms
+  with `evaluateJson`, and 34 with them.
 - **Audit at the level you need.** Without a tracer, auditing costs nothing measurable; see
   [ADR 0004](../adr/0004-audit-tracer.md). Level `decisions` records only what explains a
   result. `full` records every node, with its input, and is for debugging.

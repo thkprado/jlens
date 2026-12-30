@@ -83,8 +83,14 @@ impl<'de> Deserialize<'de> for Kept {
 struct Level(usize);
 
 impl Level {
-    /// The level inside an array or an object at this one.
+    /// The level inside an array or an object at this one. On WebAssembly, whose stack does not
+    /// grow, the error of one too small comes first.
     fn inside<E: Error>(&self) -> Result<usize, E> {
+        if jlens_core::stack::exhausted() {
+            return Err(E::custom(
+                "the stack is too small for a value nested so deeply",
+            ));
+        }
         self.0.checked_sub(1).ok_or_else(|| {
             E::custom(format_args!(
                 "a value is nested more than {MAX_LEVELS} levels deep"
@@ -145,7 +151,8 @@ impl<'de> Visitor<'de> for Level {
     }
 
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<JsonValue, D::Error> {
-        self.deserialize(deserializer)
+        // A level of the format's, which JSON does not have.
+        Level(self.inside()?).deserialize(deserializer)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JsonValue, A::Error> {
@@ -199,4 +206,39 @@ pub(crate) fn keywords<'de, D: Deserializer<'de>>(
         .into_iter()
         .map(|(name, kept)| (name, kept.0))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::value::Error as ValueError;
+
+    use super::*;
+
+    /// Gives `null` within as many options, as a format that writes them may: JSON does not.
+    struct Options(usize);
+
+    impl<'de> Deserializer<'de> for Options {
+        type Error = ValueError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ValueError> {
+            match self.0 {
+                0 => visitor.visit_none(),
+                n => visitor.visit_some(Options(n - 1)),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
+            identifier ignored_any
+        }
+    }
+
+    /// Each option is a level: any number of them, one within another, was read (0.41 #21).
+    #[test]
+    fn options_within_options_are_levels() {
+        let read = |options| Kept::deserialize(Options(options));
+        assert_eq!(read(MAX_LEVELS), Ok(Kept(JsonValue::Null)));
+        assert!(read(MAX_LEVELS + 1).is_err());
+    }
 }

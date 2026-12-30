@@ -10,8 +10,9 @@
 | `/` | Division |
 | `%` | Remainder, with the sign of the left operand |
 
-Both operands must be numbers (error `T2001`, `T2002`), and a result that is not finite (such
-as `1/0`) is an error (`D1001`). If either operand is nothing, the result is nothing.
+Both operands must be numbers (error `T2001` for the left one, `T2002` for the right one), and so
+must the operand of a negation (`D1002`). A result too large for a number, such as `1e308 * 10` or
+`1 / 0`, is an error (`D1001`).
 
 ```jsonata-example
 5 + 2 * 3
@@ -39,9 +40,24 @@ Account.Order[0].Product[0].(Price * Quantity)
 => error T2001
 ```
 
+If one operand is nothing, the result is nothing. The other one is still checked:
+
 ```jsonata-example
 missing + 1
 => undefined
+```
+
+```jsonata-example
+missing + "1"
+=> error T2002
+```
+
+`0 / 0`, and the remainder of a division by zero, give JavaScript's `NaN`: it is written as `null`,
+and arithmetic on it is an error (`T2001`, `T2002`), as it is no number.
+
+```jsonata-example
+[0 / 0, 1 % 0]
+=> [null, null]
 ```
 
 Numbers are 64-bit floats, as in JavaScript, and results are printed the way JavaScript prints
@@ -58,12 +74,11 @@ them:
 |---|---|
 | `=` | Equal: same type and value; arrays and objects are compared deeply |
 | `!=` | Not equal |
-| `<`, `<=`, `>`, `>=` | Order of numbers, or of strings (by Unicode code point) |
-| `in` | The left value is one of the values on the right |
+| `<`, `<=`, `>`, `>=` | Order of numbers, or of strings (by UTF-16 code unit, as in JavaScript: `"Z"` comes before `"a"`, and `"é"` after both) |
+| `in` | The left value is one of the values on the right; an array or an object never is |
 
 `=` and `!=` never fail: values of different types are simply not equal. The ordering operators
-need two numbers or two strings (errors `T2009`, `T2010`). Comparing with nothing gives
-`false`.
+need two numbers or two strings (errors `T2009`, `T2010`).
 
 ```jsonata-example
 1 + 1 = 2
@@ -85,6 +100,18 @@ need two numbers or two strings (errors `T2009`, `T2010`). Comparing with nothin
 => true
 ```
 
+With nothing on either side, `=`, `in` and also `!=` give `false`, and the ordering operators give
+nothing:
+
+```jsonata-example
+{"equal": missing = 1, "different": missing != 1, "greater": missing > 1}
+=> {"equal": false, "different": false}
+```
+
+A condition takes nothing as false, but [`$not`](functions/boolean.md#not) does not make it true:
+`$not(missing > 1)` is nothing too. Test a value that may be missing with
+[`$exists`](functions/boolean.md#exists).
+
 ```jsonata-example
 "world" in ["hello", "world"]
 => true
@@ -93,6 +120,11 @@ need two numbers or two strings (errors `T2009`, `T2010`). Comparing with nothin
 ```jsonata-example
 "hello" in "hello"
 => true
+```
+
+```jsonata-example
+[[1, 2] in [[1, 2], [3]], [1, 2] = [1, 2]]
+=> [false, true]
 ```
 
 ```jsonata-example
@@ -113,7 +145,7 @@ library.books["Aho" in authors and price < 50].title
 => "Compilers: Principles, Techniques, and Tools"
 ```
 
-The other book by Aho has no `price`, and comparing nothing with `50` is false.
+The other book by Aho has no `price`: `price < 50` gives nothing, which `and` takes as false.
 
 ```jsonata-example
 0 or "yes"
@@ -276,7 +308,16 @@ From the tightest binding to the loosest:
 | `? :` | right |
 | `:=` | right |
 
-Unary minus binds more tightly than any binary operator. Parentheses override precedence:
+Unary minus binds more tightly than `*` and the rows below it, and less tightly than those above:
+`-a.b` negates `a.b`, and `-a[0]` negates `a[0]`.
+
+```jsonata-example
+input: {"price": {"net": 3}, "costs": [4, 5]}
+[-price.net, -costs[0], -2 * 3]
+=> [-3, -4, -6]
+```
+
+Parentheses override precedence:
 
 ```jsonata-example
 (5 + 3) * 4

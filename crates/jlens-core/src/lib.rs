@@ -70,6 +70,7 @@ pub use json::{
 };
 pub use offsets::Offsets;
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -208,12 +209,19 @@ pub fn check_regex(pattern: &str, flags: &str) -> Result<()> {
 ///
 /// Compile once with [`Expression::compile`] and evaluate many times. A compiled expression is
 /// immutable and can be shared between threads.
-#[derive(Debug, Clone)]
+///
+/// Its `Debug` shows its source; that of [`Expression::ast`] shows the tree.
+#[derive(Clone)]
 pub struct Expression {
     compiled: Arc<Compiled>,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for Expression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Expression").field(&self.source()).finish()
+    }
+}
+
 struct Compiled {
     ast: Ast,
     /// What an evaluation against a [`Document`] needs of the variables of its bindings, analysed
@@ -623,7 +631,7 @@ fn limits(options: &Options) -> eval::Limits {
 ///
 /// A name holds either a value or a [`HostFunction`]: binding one replaces the other. Bindings
 /// take precedence over the built-in functions of the same name, as in jsonata-js.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Bindings {
     vars: IndexMap<String, JsonValue>,
     /// Shared with the root frame of each evaluation, which looks them up on a miss. `None`
@@ -631,8 +639,18 @@ pub struct Bindings {
     functions: Option<Arc<IndexMap<String, HostFunction>>>,
 }
 
-// A variable nests up to 1,000 levels, which `serde_json`'s recursive clone and drop overflow a
-// small stack with (0.39 #40).
+// A variable nests up to 1,000 levels, which `serde_json`'s recursive `Debug`, clone and drop
+// overflow a small stack with (0.39 #40).
+impl fmt::Debug for Bindings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Bindings { vars, functions } = self;
+        f.debug_struct("Bindings")
+            .field("vars", &json::ShownFields(vars))
+            .field("functions", functions)
+            .finish()
+    }
+}
+
 impl Clone for Bindings {
     fn clone(&self) -> Self {
         Bindings {

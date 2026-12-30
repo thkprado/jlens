@@ -1,6 +1,8 @@
 # Object functions
 
-Object fields keep the order in which they were inserted.
+Object fields keep the order in which they were inserted. The results of `$keys`, `$lookup`,
+`$spread` and `$each` follow the [sequence](../overview.md#sequences) rules: one is returned as
+itself, and none as nothing.
 
 ## `$keys`
 
@@ -17,6 +19,11 @@ $keys(Address)
 input: address.json
 $keys(Phone)
 => ["type", "number"]
+```
+
+```jsonata-example
+{"one": $keys({"a": 1}), "none": $keys({}), "array": $keys({"a": 1})[]}
+=> {"one": "a", "array": ["a"]}
 ```
 
 ## `$lookup`
@@ -68,7 +75,8 @@ $merge($spread(Address)[$keys($) != "Postcode"])
 
 ## `$each`
 
-`$each(object, function)` calls `function($value, $key)` for each field and returns the results.
+`$each(object, function)` calls `function($value, $key, $object)` for each field and returns the
+results.
 
 ```jsonata-example
 input: address.json

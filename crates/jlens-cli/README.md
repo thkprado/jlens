@@ -29,9 +29,13 @@ $ jlens functions formatNumber                                     # built-in re
 | `jlens eval` | Evaluate against a document, a stream of documents (`--ndjson`), or nothing; filter, explain or audit |
 | `jlens check` | Report syntax errors and unknown fields, for editors and CI (`--json`) |
 | `jlens test` | Run files of cases (input, bindings, expected result or error code) |
-| `jlens schema infer` / `complete` | Infer a JSON Schema from samples; list completions |
-| `jlens functions` | Describe the built-in functions |
+| `jlens reads` | Print the fields that an expression may read of its input and of its variables |
+| `jlens schema infer`, `jlens schema complete` | Infer a JSON Schema from samples; list completions |
+| `jlens schema uses`, `jlens schema changes` | Print what an expression uses of its schema, and what a new version changed of it |
+| `jlens schema result` | Print the type of an expression's result |
+| `jlens functions`, `jlens errors` | Describe the built-in functions, and the error codes |
 | `jlens ast` | Show the tokens or the syntax tree |
+| `jlens lsp` | Run the language server, for editors |
 
 The [CLI guide](https://thkprado.github.io/jlens/guides/cli.html) of the
 [jlens book](https://thkprado.github.io/jlens/) documents every option and exit code. The

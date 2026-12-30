@@ -364,6 +364,14 @@ All notable changes are recorded here. The format follows
 - The pre-commit hook installs with pre-commit 2.10 or later (0.41 #20). Before 4.6.1 it ended with an
   `AssertionError` that said nothing: those versions ask for a `package.json` in the repository, which has one
   for them now.
+- `{:?}` in Rust shows a value that nests as its JSON: a syntax tree, a `Document`, an `Error`, `Bindings`, an
+  audit and a `Shape`; and an `Expression` as its source (0.41 #21). Written field by field, a value of 1,000
+  levels overflowed the stack of a thread of 128 KiB, and `{:#?}`, which passes each text through every level
+  that holds it, took from 3 s to over 10. Now they take 0.1 s at most.
+- An audit is written as JSON as fast on a thread of little stack as on any other (0.41 #21): on one of 128 KiB
+  each node took a piece of stack of its own, 156 ms for 6,255 nodes, and all take one, 2.3 ms. What an
+  expression reads (`Read`), 100 levels at most, is written and read back with 16 KiB of stack, where it
+  took 96.
 
 ### Changed
 
@@ -464,6 +472,12 @@ All notable changes are recorded here. The format follows
 - Over a small schema and eight real ones (0.41 #19), a completion takes 6% less time in the geometric mean, and the list
   of fields 10 to 22% less; warnings and a load take as long as they did. `uses` takes 1 to 8% more where it lists
   hundreds of paths, and up to 0.6 µs more where it lists a few.
+- The functions of `jlens_core::stack` that tell how much stack is left are `#[must_use]` (0.41 #21): one whose
+  answer is ignored guards nothing.
+- `cargo xtask stack-check` follows the calls that it did not see (0.41 #21): those written by the path of a trait,
+  as operators or as conversions (`parse`, `into`, `collect`), those of `Deref`, of a trait's own methods and of
+  every derived trait, and those through an alias or a generic type. A guard whose answer is ignored counts no
+  more. Its head says what it still does not see.
 
 ### Security
 
@@ -495,6 +509,25 @@ All notable changes are recorded here. The format follows
 - The Java guide tells what an evaluation that waits on a virtual thread costs, which maps are read
   ahead, and that documents never closed can take the memory of the process with an almost empty heap
   (0.41 #14).
+- The language reference was read against both engines, and what was false or left out has an example
+  that runs in both (0.41 #21). `missing < 1` gives nothing, not `false`, and `missing != 1` is `false`;
+  `0 / 0` gives `null`, not `D1001`; `in` finds no array and no object; strings sort by UTF-16 code
+  unit, not by code point; a number in a predicate is a position, that of a field too; `$not` of
+  nothing is nothing; `$formatBase` rounds; `$encodeUrl` escapes square brackets; `$toMillis` without a
+  picture needs the seconds; and neither engine reads the type `u` of a signature. Two quirks that both
+  have are told too: `$parseInteger` does not check the text against its picture, and `$type` of NaN is
+  `"object"`.
+- The READMEs of `jlens-wasm` and `jlens` (Python) name every option (0.41 #21). They left out `maxSteps`,
+  the one limit that does not depend on the machine; `cargo xtask doc-check` compares the six pages that
+  list the options with the code. `evaluateJson` is no longer said to be faster for large documents: in
+  JavaScript, `JSON.parse` and `evaluate` seldom take longer.
+- The guides were read against the code (0.41 #21). The `tracing` feature gives events, and no spans; an array
+  with no true item, such as `[0]`, is false for `--filter`; an input nested more than 1,000 levels fails
+  with `U1004` where `evaluate` reads it, not `U1001` as the Java guide's table had it; and `a % b` counts as a
+  number for the type of a result, though it gives `null` where `b` is zero. The README of `jlens-cli` names
+  every command, six more, and `cargo xtask doc-check` compares it with the code.
+- Four of the counts of steps that 0.40.0 gives as those *before* were of commits between the
+  versions, and are 0.39.0's now (0.41 #21).
 
 ## [0.40.0]
 
@@ -1262,19 +1295,19 @@ documented differences. `jlens-regress` 0.35.5.
   and field it holds (0.40 #54). Only thousands of such calls, or long texts, take more steps.
 - Each search of a regular expression counts a visit for each 16 bytes it goes over, and each key
   looked up in a group-by, an object constructor, `$merge`, `$sift` or a transform one for each
-  8 (0.40 #55): `$contains($pad("", 100000, "c"), /d/)` takes 27 steps, 21 before, and
+  8 (0.40 #55): `$contains($pad("", 100000, "c"), /d/)` takes 27 steps, 15 before, and
   `$keys([1..2000]{"a-group-key": 1})` 2,015, 2,013 before. Without an audit, the paths above
   take the steps an audit counts, which did not change.
 - The parse of `$eval`'s text counts 16 visits for each node it makes, twice, as the parser and
   then the processor make it, and one for each time a later pass looks at a node, with one for
   each byte, as before (0.40 #71): a step for each 25 to 30 nodes, each of which takes one of
-  its own when it is evaluated. `$count($eval($string([1..10000])))` takes 10,422 steps, 10,090
+  its own when it is evaluated. `$count($eval($string([1..10000])))` takes 10,422 steps, 10,087
   before, and `$count([1..1000].$eval("$ * 2 + 1"))` 8,183, 8,017 before.
 - A match counts a visit for each of its groups and for each 16 bytes of their texts, and a loop a
   step of the backtracker for each 16 groups it clears (0.40 #70), so that only thousands of matches
   with groups, long groups, or hundreds of groups take more steps:
-  `$count($match($pad("", 20000, "ab"), /(a)(b)/))` takes 10,032 steps, 10,013 before, and
-  `$contains($pad("", 100000, "c"), /(c*)/)` 130, 124 before.
+  `$count($match($pad("", 20000, "ab"), /(a)(b)/))` takes 10,032 steps, 10,012 before, and
+  `$contains($pad("", 100000, "c"), /(c*)/)` 130, 112 before.
 - A search that finds where a match may start without trying each position, as above, takes only
   the visits of the text it goes over (0.40 #65):
   `$contains($pad("", 1000000, "c "), /\bstatus\b/)` takes 192 steps, 1,046 before.

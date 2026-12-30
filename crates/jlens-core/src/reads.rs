@@ -167,7 +167,7 @@ impl Serialize for Read {
         crate::stack::serialized()?;
         match self {
             Read::Whole => serializer.serialize_bool(true),
-            Read::Fields(fields) => fields.serialize(serializer),
+            Read::Fields(fields) => crate::stack::grow(|| fields.serialize(serializer)),
         }
     }
 }
@@ -185,7 +185,7 @@ impl<'de> DeserializeSeed<'de> for ReadSeed {
     type Value = Read;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Read, D::Error> {
-        deserializer.deserialize_any(self)
+        crate::stack::grow(|| deserializer.deserialize_any(self))
     }
 }
 
@@ -209,6 +209,11 @@ impl<'de> Visitor<'de> for ReadSeed {
             return Err(de::Error::custom(format_args!(
                 "a read nests more than {MAX_DEPTH} field names"
             )));
+        }
+        if crate::stack::exhausted() {
+            return Err(de::Error::custom(
+                "the stack is too small for a read nested so deeply",
+            ));
         }
         let mut fields = BTreeMap::new();
         while let Some(name) = map.next_key::<String>()? {

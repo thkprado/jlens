@@ -726,7 +726,8 @@ at the operand that makes it so. `Number` accepts an integer. Where an `Integer`
 a quantity, say, a number that may have a fraction gets `W0213`: a field of type `number`, a
 division, `$average`. What surely has none passes: an `integer` of the schema, a literal such as
 `3`, what `+`, `-`, `*` and `%` give of integers, and `$sum`, `$max`, `$min` and `$abs` of them,
-`$count`, `$length`, `$floor`, `$ceil`, `$round` to the unit.
+`$count`, `$length`, `$floor`, `$ceil`, `$round` to the unit. `a / b` where both are zero, and `a % b`
+where `b` is, count as numbers too, though they [give `null`](../language/operators.md#arithmetic).
 
 Most conditions are proved without a document: `=`, `!=`, `in`, `and`, `or` and `$exists`
 always give a boolean. An order comparison, arithmetic and most functions are undefined

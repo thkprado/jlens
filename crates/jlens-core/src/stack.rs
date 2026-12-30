@@ -57,6 +57,7 @@ pub(crate) use engine::next_look;
 
 /// Whether a walk over values, of an audit, finds the stack short at level `depth`, looking at the
 /// engine's as [`next_look`] does; `false` on native targets, whose stack grows.
+#[must_use]
 #[inline]
 pub(crate) fn short_at(depth: usize) -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -72,6 +73,7 @@ pub(crate) fn short_at(depth: usize) -> bool {
 
 /// What `walk` gives, which cannot fail: `None` where it found the stack short, on WebAssembly, and
 /// gave less than the whole.
+#[must_use]
 #[inline]
 pub(crate) fn whole<T>(walk: impl FnOnce() -> T) -> Option<T> {
     #[cfg(target_arch = "wasm32")]
@@ -120,6 +122,7 @@ pub(crate) fn drop_held<T: 'static>(held: T) {
 /// Whether the stack is close to exhaustion. Only meaningful on WebAssembly; native targets
 /// grow the stack instead and always return `false`. There, it also looks at the stack of the
 /// engine that runs the module, once its host has told how (`watch_engine`).
+#[must_use]
 // Compiled for size, the module would call it at each node of an evaluation: 3% of a recursion.
 #[cfg_attr(target_arch = "wasm32", inline(always))]
 #[cfg_attr(not(target_arch = "wasm32"), inline)]
@@ -396,6 +399,7 @@ mod engine {
 
     /// The level at which a walk over values that has come to `depth` looks at the engine's stack next;
     /// `None` when it looked here, and there is no room to go on.
+    #[must_use]
     #[cold]
     pub(crate) fn next_look(depth: usize) -> Option<usize> {
         let levels = levels_apart();
@@ -552,6 +556,7 @@ impl From<usize> for Headroom {
 /// left, and on WebAssembly only when that much is left above the headroom [`exhausted`] keeps,
 /// `None` otherwise. For code that recurses without a guard of its own, as `jlens-regress`
 /// does: [`grow`] keeps 128 KiB, and a regular expression may need several times more.
+#[must_use = "`None` says that `f` did not run"]
 #[inline]
 pub fn with_headroom<R>(headroom: impl Into<Headroom>, f: impl FnOnce() -> R) -> Option<R> {
     let headroom = headroom.into();
@@ -676,6 +681,7 @@ pub fn regex_match_headroom(lookarounds: usize) -> Option<Headroom> {
 /// new segment takes the floor of that segment, and puts the caller's back when it returns.
 /// `usize::MAX` when the limit of the stack is unknown, so that every step goes through
 /// [`grow`], as it would without a floor.
+#[must_use]
 #[inline]
 pub fn floor() -> usize {
     #[cfg(target_arch = "wasm32")]
@@ -714,6 +720,7 @@ pub fn remaining() -> Option<usize> {
 }
 
 /// Whether the stack is above `floor` (from [`floor`]), so that a step may run without [`grow`].
+#[must_use]
 #[inline(always)]
 pub fn above(floor: usize) -> bool {
     position() >= floor

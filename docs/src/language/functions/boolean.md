@@ -2,8 +2,9 @@
 
 ## `$boolean`
 
-`$boolean(arg)` converts a value to a Boolean. The same rules apply wherever JSONata needs a
-Boolean: in predicates, with `and`, `or`, `?:` and in conditions.
+`$boolean(arg)` converts a value to a Boolean. The same rules apply with `and`, `or` and `?:`, in
+conditions, and in predicates, where a number is not converted but taken as
+[a position](../paths.md#predicates).
 
 | Argument | Result |
 |---|---|
@@ -23,11 +24,17 @@ Boolean: in predicates, with `and`, `or`, `?:` and in conditions.
 
 ## `$not`
 
-`$not(arg)` converts `arg` to a Boolean and negates it.
+`$not(arg)` converts `arg` to a Boolean and negates it. Nothing stays nothing, which a condition
+takes as false: `$not($exists(arg))` tells that a value is missing.
 
 ```jsonata-example
 [$not(true), $not(""), $not([1])]
 => [false, true, false]
+```
+
+```jsonata-example
+[$not(missing) ? "missing" : "?", $not($exists(missing)) ? "missing" : "?"]
+=> ["?", "missing"]
 ```
 
 ```jsonata-example

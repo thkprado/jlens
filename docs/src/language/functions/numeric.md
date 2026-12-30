@@ -1,7 +1,7 @@
 # Numeric functions
 
-Numbers are 64-bit floats. A function whose result would not be a finite number fails with
-`D3060` (`$sqrt`) or `D3061` (`$power`).
+Numbers are 64-bit floats. A result that would not be a finite number is an error: `D3060` from
+`$sqrt`, `D3061` from `$power`, and `D1001` from a sum or a rounding that overflows.
 
 ## `$number`
 
@@ -10,10 +10,11 @@ Numbers are 64-bit floats. A function whose result would not be a finite number 
 | Argument | Result |
 |---|---|
 | a number | unchanged |
-| a string in JSON number syntax | that number |
+| a string in JSON number syntax, leading zeros allowed | that number |
 | a string starting with `0x`, `0o` or `0b` | a hexadecimal, octal or binary integer |
 | `true`, `false` | `1`, `0` |
-| anything else | error `D3030` |
+| any other string | error `D3030` |
+| `null`, an array, an object or a function | error `T0410` |
 
 ```jsonata-example
 $number("5")
@@ -33,6 +34,11 @@ $number("0x12")
 ```jsonata-example
 $number("five")
 => error D3030
+```
+
+```jsonata-example
+$number(null)
+=> error T0410
 ```
 
 ## `$abs`
@@ -127,8 +133,8 @@ string:
 | `;` | separates the picture for positive numbers from the one for negative numbers |
 
 `options` replaces the characters used, for example `{"decimal-separator": ",",
-"grouping-separator": "."}`. The other options are `zero-digit`, `percent`, `per-mille`,
-`minus-sign`, `infinity`, `NaN`, `exponent-separator` and `pattern-separator`.
+"grouping-separator": "."}`. The other options are `zero-digit`, `digit` (the `#`), `percent`,
+`per-mille`, `minus-sign`, `infinity`, `NaN`, `exponent-separator` and `pattern-separator`.
 
 ```jsonata-example
 $formatNumber(12345.6, "#,###.00")
@@ -167,17 +173,17 @@ number of its integer digits.
 
 ## `$formatBase`
 
-`$formatBase(n, radix?)` writes the integer part of `n` in base `radix`, from 2 to 36 (10 by
-default).
+`$formatBase(n, radix?)` rounds `n` to an integer, as [`$round`](#round) does, and writes it in base
+`radix`, from 2 to 36 (10 by default; error `D3100` for another).
 
 ```jsonata-example
-[$formatBase(100, 2), $formatBase(2555, 16)]
-=> ["1100100", "9fb"]
+[$formatBase(100, 2), $formatBase(2555, 16), $formatBase(2.7, 2)]
+=> ["1100100", "9fb", "11"]
 ```
 
 ## `$formatInteger`
 
-`$formatInteger(n, picture)` writes an integer with an XPath
+`$formatInteger(n, picture)` rounds `n` down to an integer and writes it with an XPath
 [`fn:format-integer`](https://www.w3.org/TR/xpath-functions-31/#func-format-integer) picture:
 
 | Picture | Output |
@@ -215,6 +221,15 @@ $parseInteger("twelve thousand, four hundred and seventy-six", "w")
 ```jsonata-example
 $parseInteger("12,345,678", "#,##0")
 => 12345678
+```
+
+The text is not checked against the picture. One that does not follow it gives no error, but another
+number, or `null` where nothing can be read
+([why](../compatibility.md#quirks-reproduced-on-purpose)):
+
+```jsonata-example
+[$parseInteger("12 apples", "0"), $parseInteger("AA", "a"), $parseInteger("apples", "0")]
+=> [12, -837, null]
 ```
 
 ---

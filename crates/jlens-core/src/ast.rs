@@ -5,6 +5,7 @@
 //! [`Stage`]s, and so on. Unlike the reference implementation, every node is typed, carries a
 //! byte [`Span`] covering its whole source text, and has a stable [`NodeId`].
 
+use std::fmt;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -154,7 +155,8 @@ impl Slot {
 /// A compiled expression keeps its tree, and an evaluation that finds it out of the processor's
 /// caches pays for each line of it that it reads (0.40 #44), so a node holds what every node
 /// has, and what few have, its [attributes](Node::attrs), lies apart.
-#[derive(Debug)]
+///
+/// Its `Debug` shows its JSON, the form that `jlens ast` prints.
 pub struct Node {
     /// What kind of node this is.
     pub kind: NodeKind,
@@ -217,6 +219,15 @@ impl Serialize for Node {
             }
             .serialize(serializer)
         })
+    }
+}
+
+// Through its serialization, as a derived one would recurse as a derived clone would (0.41 #21).
+impl fmt::Debug for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Node")
+            .field(&crate::json::ShownTree(self))
+            .finish_non_exhaustive()
     }
 }
 

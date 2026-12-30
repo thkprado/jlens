@@ -1664,3 +1664,57 @@ The release builds of `cca0591e` and of this item on the M1, each case in turn, 
 - **What an evaluation and a load take** is the same: `cargo xtask ab cca0591e .` gives from 1.4% less to 1.7% more over its 25
   cases, their noise, and `--mode schema` 1.6% less to 0.2% less. Reading a text asks once whether it starts with a mark,
   and a service holds its schema behind an `Arc`.
+
+## #21: what `Debug` shows, and the stack it takes
+
+"Before" is `839fe2a5`, the commit under the item's.
+
+### Deep values shown
+
+On the Ryzen, release, one value for each kind that nests: an expression of 990 calls or operators, or of 450 filters, a
+document, an error and bindings that hold 990 levels, an audit of 1,000 nodes, or of values of 980 levels.
+
+| | Before | After |
+|---|---:|---:|
+| `{:?}` on a thread of 128 KiB | each of the 15 overflows it | 0.01 to 2.9 ms |
+| `{:?}` on one of 1 MiB | the two of 450 filters overflow it, 0.2 to 4.3 ms for the others | 0.01 to 2.7 ms |
+| `{:#?}` on one of 1 MiB | 3.3 to 3.6 s for the values; over 10 s for the expressions | 0.02 to 94 ms |
+
+- **What took seconds** is how the standard library indents: `{:#?}` passes each text through a writer of its own for each
+  level above it. The JSON is indented by its writer, which knows the level.
+- **A `serde_json::Value`** that an application shows by itself still overflows 128 KiB: its `Debug` is `serde_json`'s.
+- **`Read`** keeps its derived `Debug`: 100 levels, the most it has, take 96 KiB of stack, and `{:#?}` 25 ms.
+
+### `Read` on a small stack
+
+The least stack on which each operation on 100 nested fields runs, on the Ryzen in release, of the sizes 16, 24, 32, 48, 64,
+96 and 128 KiB: `serde_json::to_value`, `from_str` and `Deserialize` from a `Value` took 96 KiB, and take 16. The others
+took 16 already.
+
+### An audit written on a small stack
+
+6,255 nodes on a thread of 128 KiB: 156 ms before, 2.25 after. Each node asked `grow` for room and got a piece of stack of
+its own, as less than what `grow` keeps was left of the thread's: the tree is written on one piece now, taken at its root.
+
+### JSON text in JavaScript
+
+The guide said that `evaluateJson` is the faster way for a document at hand as text. In Node.js 24 on the M1, the median of
+the runs of 1.5 s, in milliseconds:
+
+| | `JSON.parse`, `evaluate` | `evaluateJson` |
+|---|---:|---:|
+| `$sum(rows.price)` over 100,000 items, 6.6 MB of text | 34.1 | 37.2 |
+| `rows[5].name` over the same | 19.2 | 36.4 |
+| `rows[qty = 3]` over 50,000 | 48.4 | 33.7 |
+
+In Python the first takes 69.9 ms with `json.loads` and `evaluate`, and 16.0 with `evaluate_json`.
+
+### What an evaluation and a load take
+
+The same. `cargo xtask ab 839fe2a5 .` on the M1 gives from 1.5% less to 0.9% more over its 25 cases, by the fastest rounds,
+0.2% less in the mean, and `--mode schema` within 0.1%. The medians of the rounds said 1% more in 23 of the 25: with the sides
+swapped they said so of the commit before, so it is the order of the rounds, which the fastest ones do not show.
+
+### The WebAssembly package
+
+839,967 bytes gzipped, where it was 839,519: 821 KiB of the 840.

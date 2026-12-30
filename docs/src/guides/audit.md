@@ -25,7 +25,7 @@ $approved := (
 );
 ```
 
-When a order grand totals only 37,000, `jlens eval --explain` prints:
+For an order whose grand total is only 37,000, `jlens eval --explain` prints this, shortened here:
 
 ```text
 $ jlens eval -f fixtures/shipping-rule.jsonata -i order.json --explain
@@ -80,8 +80,8 @@ it the explanation that it gave then:
 
 It reads what `serde_json::to_string`, `jlens eval --audit json` and the packages write, in this version
 or in an earlier one. `serde_json::from_str` stops at 127 levels, and each level of the tree is two of its
-JSON: 64 conditions joined by `and` pass them. The spans are those that were written: the Python package
-counts code points in them, and the WebAssembly and Java packages UTF-16 units.
+JSON: the audit of 63 conditions joined by `and` is too deep for it. The spans are those that were written:
+the Python package counts code points in them, and the WebAssembly and Java packages UTF-16 units.
 
 ## What is recorded
 

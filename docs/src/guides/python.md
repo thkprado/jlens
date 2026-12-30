@@ -434,7 +434,8 @@ rendering in a user interface. The input is converted whole first, as for a `Doc
 | Size of the result as JSON text (`max_result_size`, bytes) | 256 MiB | `U1001` |
 | Entries of a regular expression's backtrack stack (`max_backtrack_stack`) | 7,864,320 | `U1001` |
 | Expression nesting | 1,000 levels | `U1001` |
-| Nesting of arrays and objects in a value that is returned, compared or serialized | 1,000 levels | `U1001` |
+| Nesting of arrays and objects in a value that is returned, compared, serialized or searched by `**` | 1,000 levels | `U1001` |
+| Nesting of dictionaries and lists in the input `evaluate` reads | 1,000 levels | `U1004` |
 
 The size of the result counts a value each time it appears, as the JSON text does, and also
 limits the arguments passed to a host function. The stack grows as needed, so the depth limit is

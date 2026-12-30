@@ -61,12 +61,24 @@ $fromMillis(1510067557121, "[FNn], [D1o] [MNn] [Y]")
 ## `$toMillis`
 
 `$toMillis(timestamp, picture?)` parses a timestamp into milliseconds since the epoch. Without a
-picture it expects ISO 8601, and a timestamp that is not fails with `D3110`. With one, it parses
-according to the picture, and a timestamp that does not match it gives undefined.
+picture it expects ISO 8601 as `$now()` writes it: a year, which a month, a day, a time with its
+seconds, a fraction of them and a time zone may follow. Any other timestamp fails with `D3110`, those
+that ISO 8601 also allows included, such as a time without seconds or a week. With a picture, it
+parses according to it, and a timestamp that does not match it gives undefined.
 
 ```jsonata-example
 $toMillis("2017-11-07T15:07:54.972Z")
 => 1510067274972
+```
+
+```jsonata-example
+[$toMillis("2018"), $toMillis("2018-12-10"), $toMillis("2018-12-10T10:00:00+01:00")]
+=> [1514764800000, 1544400000000, 1544432400000]
+```
+
+```jsonata-example
+$toMillis("2018-12-10T10:00Z")
+=> error D3110
 ```
 
 ```jsonata-example

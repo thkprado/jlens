@@ -49,8 +49,8 @@ JSONata values have the JSON types plus one more:
 | function | `$uppercase`, `function($x) { $x * 2 }` |
 
 **JSONata is a superset of JSON.** Every JSON document is a valid expression that evaluates to
-itself. A JSON template is therefore a good start for a transformation: replace its values with
-expressions.
+itself, unless one of its objects repeats a key (error `D1009`). A JSON template is therefore a good
+start for a transformation: replace its values with expressions.
 
 ```jsonata-example
 input: address.json
@@ -67,8 +67,9 @@ rules for sequences shape every result:
    object field whose value is an empty sequence is left out.
 2. **A sequence of one value is that value.** No array surrounds it.
 3. **A sequence of several values is output as an array.**
-4. **Sequences are flattened.** Values of nested sequences are pulled up into the outer one.
-   Arrays from the input, or built with `[...]`, keep their structure.
+4. **Sequences are flattened.** Values of nested sequences are pulled up into the outer one, and so
+   are the items of the arrays that a path collects from several items. An array that a step builds
+   with `[...]` keeps its structure.
 
 ```jsonata-example
 input: address.json
@@ -86,6 +87,12 @@ Phone[type = 'office'].number
 input: address.json
 {"fax": Phone[type = 'fax'].number, "name": FirstName}
 => {"name": "Fred"}
+```
+
+```jsonata-example
+input: [{"ref": [1, 2]}, {"ref": [3, 4]}]
+{"joined": ref, "kept": $.[ref]}
+=> {"joined": [1, 2, 3, 4], "kept": [[1, 2], [3, 4]]}
 ```
 
 The second rule makes a single value and a one-element array interchangeable, which keeps

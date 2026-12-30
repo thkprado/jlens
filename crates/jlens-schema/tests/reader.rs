@@ -350,8 +350,8 @@ fn override_paths_take_at_most_64_steps() {
     assert!(tree.apply_overrides(&overrides(&path(900))).is_empty());
     let node = tree.shape_at(&path(900)).unwrap();
     assert_eq!(node.description.as_deref(), Some("deep"));
-    // A chain of 1,000 shapes, made in code, compares, serializes and drops on a small stack
-    // (0.40 #9).
+    // A chain of 1,000 shapes, made in code, compares, serializes, is shown and drops on a small
+    // stack (0.40 #9).
     let mut schema = Schema::default();
     let mut deepest = &mut schema.root;
     for _ in 0..1000 {
@@ -365,6 +365,11 @@ fn override_paths_take_at_most_64_steps() {
             .spawn(move || {
                 assert!(schema == copy);
                 assert!(serde_json::to_string(&schema).unwrap().contains("deep"));
+                // `Debug` shows it all, indented or not (0.41 #21).
+                for shown in [format!("{schema:?}"), format!("{schema:#?}")] {
+                    assert_eq!(shown.matches("\"fields\"").count(), 1000);
+                    assert!(shown.contains("deep"));
+                }
                 drop((schema, copy));
             })
             .unwrap()

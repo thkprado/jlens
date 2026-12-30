@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use indexmap::{IndexMap, IndexSet};
 use jlens_core::clone_json;
@@ -194,9 +195,19 @@ impl Schema {
 /// assert_eq!(codes("customer.nane"), ["W0201"]);
 /// assert!(codes("carrier.anything").is_empty());
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SchemaLoader<'d> {
     documents: Vec<(String, &'d JsonValue)>,
+}
+
+/// The documents' URIs alone: each may be of megabytes, and nest as deep as a value does.
+impl fmt::Debug for SchemaLoader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let uris: Vec<&str> = self.documents.iter().map(|(uri, _)| &**uri).collect();
+        f.debug_struct("SchemaLoader")
+            .field("documents", &uris)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'d> SchemaLoader<'d> {

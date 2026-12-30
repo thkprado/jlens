@@ -1,5 +1,5 @@
-//! `cargo xtask doc-check`: runs the JSONata examples of the documentation, and checks its links
-//! and its tables.
+//! `cargo xtask doc-check`: runs the JSONata examples of the documentation, and checks its links,
+//! its tables and its lists of options and commands.
 //!
 //! Examples are fenced blocks tagged `jsonata-example`:
 //!
@@ -66,6 +66,8 @@ pub fn check() -> Result<()> {
         check_tables(page, &text, &mut failures);
     }
     check_summary(&book, &pages, &mut failures)?;
+    check_options(&mut failures)?;
+    check_commands(&mut failures)?;
 
     for failure in &failures {
         eprintln!("{failure}\n");
@@ -74,8 +76,8 @@ pub fn check() -> Result<()> {
         bail!("{} documentation problem(s)", failures.len());
     }
     println!(
-        "{examples} examples, {differences} of compatibility.md's, and the links and tables of {} \
-         pages are correct",
+        "{examples} examples, {differences} of compatibility.md's, the links and tables of {} pages, \
+         and the lists of options and commands are correct",
         pages.len() + others.len()
     );
     Ok(())
@@ -490,9 +492,178 @@ pub(crate) fn pipes(row: &str) -> impl Iterator<Item = usize> {
         .filter(|&i| !row[..i].ends_with('\\'))
 }
 
+// --- Options --------------------------------------------------------------------------------
+
+/// The way a page writes an option that Rust names `max_steps`.
+type Spelling = fn(&str) -> String;
+
+/// The pages that list the options of an evaluation, each with the way it writes a name. Nothing
+/// runs a list in prose: two of these left out `max_steps`, the one limit that does not depend on
+/// the machine, from 0.20, which brought it, to 0.40 (0.41 #21).
+const OPTION_LISTS: [(&str, Spelling); 6] = [
+    ("docs/src/guides/cli.md", flag),
+    ("docs/src/guides/java.md", camel_case),
+    ("docs/src/guides/python.md", str::to_owned),
+    ("docs/src/guides/wasm.md", camel_case),
+    ("crates/jlens-python/README.md", str::to_owned),
+    ("crates/jlens-wasm/README.md", camel_case),
+];
+
+/// Each of those pages must name every option of `jlens_core::Options`, as the packages and the CLI
+/// take them all.
+fn check_options(failures: &mut Vec<String>) -> Result<()> {
+    let options = options(&fs::read_to_string(
+        root().join("crates/jlens-core/src/lib.rs"),
+    )?)?;
+    for (page, spelling) in OPTION_LISTS {
+        let text = fs::read_to_string(root().join(page))?;
+        for option in &options {
+            let name = spelling(option);
+            if !names(&text, &name) {
+                failures.push(format!(
+                    "{page}: no mention of `{name}`, though the page lists the options"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The options that every package takes: the fields of `Options` in the core's source, but for the
+/// token by which another thread cancels an evaluation, which Rust alone has.
+fn options(source: &str) -> Result<Vec<String>> {
+    syn::parse_file(source)?
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            syn::Item::Struct(item) if item.ident == "Options" => Some(item.fields),
+            _ => None,
+        })
+        .map(|fields| {
+            fields
+                .into_iter()
+                .filter_map(|field| Some(field.ident?.to_string()))
+                .filter(|name| name != "cancel_token")
+                .collect()
+        })
+        .context("jlens-core has no struct `Options`")
+}
+
+/// The pages that list the commands of `jlens`, of which the README had left out six by 0.40
+/// (0.41 #21).
+const COMMAND_LISTS: [&str; 2] = ["docs/src/guides/cli.md", "crates/jlens-cli/README.md"];
+
+/// Each of those pages must name every command, those of `jlens schema` one by one.
+fn check_commands(failures: &mut Vec<String>) -> Result<()> {
+    let source = |file: &str| fs::read_to_string(root().join("crates/jlens-cli/src").join(file));
+    let commands = commands(&source("main.rs")?, &source("schema.rs")?)?;
+    for page in COMMAND_LISTS {
+        let text = fs::read_to_string(root().join(page))?;
+        for command in &commands {
+            if !names(&text, command) {
+                failures.push(format!(
+                    "{page}: no mention of `{command}`, though the page lists the commands"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The commands of the CLI as they are typed: the variants of its enum of commands, and in the
+/// place of `Schema` those of the enum that it holds.
+fn commands(main: &str, schema: &str) -> Result<Vec<String>> {
+    let variants = |source: &str, name: &str, prefix: &str| {
+        let variants = syn::parse_file(source)?
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                syn::Item::Enum(item) if item.ident == name => Some(item.variants),
+                _ => None,
+            })
+            .with_context(|| format!("jlens-cli has no enum `{name}`"))?;
+        anyhow::Ok(
+            variants
+                .into_iter()
+                .map(|variant| format!("{prefix} {}", variant.ident.to_string().to_lowercase()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut commands = variants(main, "Command", "jlens")?;
+    let at = commands
+        .iter()
+        .position(|command| command == "jlens schema")
+        .context("jlens-cli has no command `schema`")?;
+    commands.splice(at..=at, variants(schema, "SchemaCommand", "jlens schema")?);
+    Ok(commands)
+}
+
+/// Whether a text names an option: in code, alone or followed by its value (`--now TIME`).
+fn names(text: &str, option: &str) -> bool {
+    let code = format!("`{option}");
+    text.match_indices(&code).any(|(at, _)| {
+        !text[at + code.len()..].starts_with(|c: char| c.is_alphanumeric() || "_-".contains(c))
+    })
+}
+
+/// `max_steps` as a flag of the CLI: `--max-steps`.
+fn flag(option: &str) -> String {
+    format!("--{}", option.replace('_', "-"))
+}
+
+/// `max_steps` in JavaScript and Java: `maxSteps`.
+fn camel_case(option: &str) -> String {
+    let mut words = option.split('_');
+    let first = words.next().unwrap_or_default().to_owned();
+    words.fold(first, |name, word| {
+        let (initial, rest) = word.split_at(1);
+        name + &initial.to_uppercase() + rest
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_must_name_every_option() {
+        let source = "pub struct Other { pub no: u8 }\n\
+                      pub struct Options { pub now: Option<i64>, pub max_steps: Option<u64>, \
+                      pub cancel_token: Option<CancelToken> }";
+        assert_eq!(options(source).unwrap(), ["now", "max_steps"]);
+        assert!(options("pub struct Other;").is_err());
+        for (text, name) in [
+            ("The options are `now` and `max_steps`.", "max_steps"),
+            ("| `--max-steps N` | Stop |", &flag("max_steps")),
+            ("(`maxSteps`)", &camel_case("max_steps")),
+        ] {
+            assert!(names(text, name), "{text}");
+        }
+        for text in ["max_steps", "`max_steps_more`", "`--max-steps`", "`max`"] {
+            assert!(!names(text, "max_steps"), "{text}");
+        }
+        assert!(!names("`nowhere`", "now"));
+    }
+
+    #[test]
+    fn a_list_must_name_every_command() {
+        let main = "enum Command { Eval(EvalArgs), Schema(SchemaCommand), Lsp }";
+        let schema = "pub enum SchemaCommand { Infer(InferArgs), Uses }";
+        let found = commands(main, schema).unwrap();
+        assert_eq!(
+            found,
+            [
+                "jlens eval",
+                "jlens schema infer",
+                "jlens schema uses",
+                "jlens lsp"
+            ]
+        );
+        assert!(commands("enum Command { Eval }", schema).is_err());
+        assert!(commands(main, "enum Other { Infer }").is_err());
+        assert!(names("| `jlens schema uses <EXPR>` |", &found[2]));
+        assert!(!names("| `jlens schema infer` / `uses` |", &found[2]));
+    }
 
     #[test]
     fn a_row_that_a_pipe_splits_fails() {

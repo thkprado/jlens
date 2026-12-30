@@ -202,7 +202,8 @@ $split("too much, punctuation. hard; to read", /[ ,.;]+/, 3) ~> $join(", ")
 `$match(str, pattern, limit?)` returns the matches of a regular expression in `str`. Each
 match is an object with three fields:
 - `match`: the matched text;
-- `index`: its position;
+- `index`: its position, in UTF-16 code units as in JavaScript (see
+  [Unicode text](../regex.md#unicode-text));
 - `groups`: the texts captured by the parenthesized groups.
 
 `limit` caps the number of matches. A single match is returned as a single object, following

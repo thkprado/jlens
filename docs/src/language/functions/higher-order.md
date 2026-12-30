@@ -79,7 +79,8 @@ $reduce(Account.Order.Product, function($acc, $p) { $acc + $p.Quantity }, 0)
 ## `$sift`
 
 `$sift(object, function)` keeps the fields of `object` for which `function($value, $key,
-$object)` is true. With one argument it applies to the context value.
+$object)` is true, and gives nothing if there is none. With one argument it applies to the context
+value.
 
 ```jsonata-example
 input: invoice.json

@@ -1,6 +1,7 @@
 //! JSON text with JavaScript number formatting.
 
 use std::convert::Infallible;
+use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 
@@ -326,6 +327,49 @@ impl serde::Serialize for Deep<'_> {
 /// the texts of an audit.
 pub(crate) fn json_text(value: &JsonValue) -> String {
     format_json(value, false)
+}
+
+/// A JSON value as a `Debug` shows it: by its text, indented for `{:#?}`. `serde_json`'s own goes down
+/// the value by recursion, which overflows a small stack on one as deep as a result can be, and its
+/// indented form writes each text through as many adapters as there are levels around it: 990
+/// levels took 3.7 s (0.41 #21).
+pub(crate) struct Shown<'a>(pub(crate) &'a JsonValue);
+
+impl fmt::Debug for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&format_json(self.0, f.alternate()))
+    }
+}
+
+/// Values by their names, such as the details of an error, each as [`Shown`] shows it.
+pub(crate) struct ShownFields<'a, M>(pub(crate) &'a M);
+
+impl<'a, M> fmt::Debug for ShownFields<'a, M>
+where
+    &'a M: IntoIterator<Item = (&'a String, &'a JsonValue)>,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let fields = self.0.into_iter();
+        f.debug_map()
+            .entries(fields.map(|(name, value)| (name, Shown(value))))
+            .finish()
+    }
+}
+
+/// A type that holds itself, such as a node of the syntax tree, as its `Debug` shows it: by its
+/// JSON, for the reasons of [`Shown`]. Its `Serialize` is one that keeps to the stack
+/// ([`crate::stack`]).
+pub(crate) struct ShownTree<'a, T>(pub(crate) &'a T);
+
+impl<T: serde::Serialize> fmt::Debug for ShownTree<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = crate::stack::grow(|| match f.alternate() {
+            true => serde_json::to_string_pretty(self.0),
+            false => serde_json::to_string(self.0),
+        });
+        // On WebAssembly, whose stack does not grow, one deeper than what is left holds.
+        f.write_str(text.as_deref().unwrap_or("…"))
+    }
 }
 
 /// Writes [`json_text`] to `out`, up to where it fails.

@@ -104,8 +104,8 @@ input: address.json
 ## Predicates
 
 Square brackets around any other expression *filter* the items: an item is kept when the
-expression, evaluated with the item as context, is true. Values that are not Booleans are
-converted as by [`$boolean`](functions/boolean.md#boolean).
+expression, evaluated with the item as context, is true. Values that are neither Booleans nor
+numbers are converted as by [`$boolean`](functions/boolean.md#boolean).
 
 ```jsonata-example
 input: address.json
@@ -123,6 +123,15 @@ Account.Order.Product[Price > 30 and Quantity > 1].`Product Name`
 input: library.json
 library.books["Aho" in authors].title
 => ["The AWK Programming Language", "Compilers: Principles, Techniques, and Tools"]
+```
+
+A number, or an array of numbers, is always a position, whatever expression gives it: `$[stock]`
+keeps each item whose `stock` is its own position. Compare the field to filter by it:
+
+```jsonata-example
+input: [{"stock": 0}, {"stock": 5}, {"stock": 2}]
+{"position": $[stock], "filter": $[stock > 0]}
+=> {"position": [{"stock": 0}, {"stock": 2}], "filter": [{"stock": 5}, {"stock": 2}]}
 ```
 
 ## Always getting an array
@@ -186,12 +195,19 @@ input: address.json
 => "SO21 2JN"
 ```
 
-`**` selects descendants at any depth:
+`**` selects the context value and its descendants, at any depth. An array itself is not among them,
+only its items:
 
 ```jsonata-example
 input: address.json
 **.Postcode
 => ["SO21 2JN", "E1 6RF"]
+```
+
+```jsonata-example
+input: {"a": [1, {"b": 2}]}
+**
+=> [{"a": [1, {"b": 2}]}, 1, {"b": 2}, 2]
 ```
 
 `**` gives no functions, where `*` gives those an object holds:

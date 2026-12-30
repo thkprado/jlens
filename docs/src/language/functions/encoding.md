@@ -40,11 +40,16 @@ $encodeUrlComponent("?x=test")
 ## `$encodeUrl`
 
 `$encodeUrl(str)` percent-encodes a whole URL, keeping the characters that have a meaning in
-URLs (`:/?#[]@!$&'()*+,;=`). It behaves like JavaScript's `encodeURI`.
+URLs (`:/?#@!$&'()*+,;=`), but not square brackets. It behaves like JavaScript's `encodeURI`.
 
 ```jsonata-example
 $encodeUrl("https://mozilla.org/?x=шеллы")
 => "https://mozilla.org/?x=%D1%88%D0%B5%D0%BB%D0%BB%D1%8B"
+```
+
+```jsonata-example
+$encodeUrl("https://example.com/a b?ids=[1,2]&all=1#top")
+=> "https://example.com/a%20b?ids=%5B1,2%5D&all=1#top"
 ```
 
 ## `$decodeUrlComponent`

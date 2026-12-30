@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -110,7 +111,9 @@ impl JsonType {
 /// [`Override`] or a shape deserialized, which are refused past them. One set in code should
 /// too: a shape copies, compares, serializes and drops its values as `serde_json` does, by
 /// recursion.
-#[derive(Debug, Default, Serialize, Deserialize)]
+///
+/// Its `Debug` shows its JSON, without what the inference and the load keep in it for themselves.
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shape {
     /// The types seen. `Integer` is dropped as soon as a non-integral number is seen.
@@ -556,6 +559,23 @@ impl Shape {
                 && *distinct == other.distinct
                 && *common_format == other.common_format
         })
+    }
+}
+
+/// By its JSON, which is written through [`jlens_core::stack::grow`] (`grown`): a derived one would
+/// go down the shapes inside by recursion, and write the indented form (`{:#?}`) through as many
+/// adapters as there are levels around each text (0.41 #21).
+impl fmt::Debug for Shape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match f.alternate() {
+            true => serde_json::to_string_pretty(self),
+            false => serde_json::to_string(self),
+        };
+        // On WebAssembly, whose stack does not grow, one deeper than what is left holds.
+        let text = text.as_deref().unwrap_or("…");
+        f.debug_tuple("Shape")
+            .field(&format_args!("{text}"))
+            .finish_non_exhaustive()
     }
 }
 
@@ -1958,7 +1978,7 @@ impl<'de> Deserialize<'de> for Types {
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut types = Vec::new();
-                while let Some(t) = seq.next_element()? {
+                while let Some(t) = seq.next_element::<JsonType>()? {
                     types.push(t);
                 }
                 if types.is_empty() {

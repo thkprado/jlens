@@ -4,6 +4,14 @@ Aggregation functions reduce an array to a single value. A single value counts a
 one item, and an empty array gives `0` for `$sum` and `$count`, and nothing for the others. The
 items of `$sum`, `$max`, `$min` and `$average` must be numbers (error `T0412`).
 
+Of nothing, as a path that matches nothing gives, `$count` is `0` and every other is nothing,
+`$sum` too:
+
+```jsonata-example
+{"count": $count(missing), "sum": $sum(missing), "total": $sum(missing) ?? 0, "empty": $sum([])}
+=> {"count": 0, "total": 0, "empty": 0}
+```
+
 ## `$sum`
 
 `$sum(array)` adds the numbers of `array`.

@@ -116,8 +116,7 @@ $fromMillis(1544450400000, "[Y]", "CET")
 
 ### Parsing
 
-`$toMillis` parses with the same pictures. Parts missing from the picture take default values:
-the start of the year, the month or the day.
+`$toMillis` parses with the same pictures:
 
 ```jsonata-example
 $toMillis("10/12/2018", "[D]/[M]/[Y]") ~> $fromMillis("[M]/[D]/[Y]")
@@ -132,6 +131,26 @@ $toMillis("Monday, 10th December 2018", "[FNn], [D1o] [MNn] [Y]")
 ```jsonata-example
 $toMillis("2018-12-10 14:00 +01:00", "[Y]-[M]-[D] [H]:[m] [Z]") ~> $fromMillis()
 => "2018-12-10T13:00:00.000Z"
+```
+
+The parts that the picture leaves out are filled in:
+- those smaller than what it has start the year, the month, the day or the hour;
+- those larger are the evaluation's, so that a time without a date is one of today;
+- one between two that it has cannot be left out (error `D3136`).
+
+```jsonata-example
+$toMillis("12/2018", "[M]/[Y]") ~> $fromMillis()
+=> "2018-12-01T00:00:00.000Z"
+```
+
+```jsonata-example
+$toMillis("13:45", "[H]:[m]") = $toMillis($now("[Y0001]-[M01]-[D01]T13:45:00Z"))
+=> true
+```
+
+```jsonata-example
+$toMillis("10, 2018", "[D], [Y]")
+=> error D3136
 ```
 
 The timestamp is matched without regard to case, so names and roman numerals are read in any

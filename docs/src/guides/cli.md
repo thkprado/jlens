@@ -26,7 +26,7 @@ jlens lsp       [--untrusted]
 jlens ast       <EXPR> | -f FILE  [--tokens | [--raw] [--recover]]
 ```
 
-Every command takes the expression either as an argument or from a file with `-f`. Prefer `-f`
+A command that takes an expression takes it as an argument or from a file with `-f`. Prefer `-f`
 for anything longer than a one-liner. Shells interpret `$`, `"` and `*` differently, and Windows
 shells (`cmd.exe`, PowerShell) in particular make quoting expressions awkward. Glob patterns in
 `jlens check -f`, `jlens reads -f`, `jlens test` and `jlens schema infer` are expanded by `jlens` itself, so they
@@ -112,8 +112,8 @@ $ jlens eval -f fixtures/shipping-rule.jsonata -i fixtures/online-store-order.js
 | `--now TIME` | The time seen by `$now()` and `$millis()`: milliseconds since the epoch, an integral number in any notation (`1e12`), or an ISO 8601 timestamp such as `2026-01-01T00:00:00Z`, within 8.64e15 ms of 1970, as a JavaScript date |
 | `--seed N` | Seed `$random()` and `$shuffle()`: the same seed gives the same results |
 
-Results are printed the way JavaScript prints JSON, so they match jsonata-js output: `2^64` prints
-as `18446744073709552000` and `1e21` as `1e+21`.
+Results are printed the way JavaScript prints JSON, so they match jsonata-js output: `$power(2, 64)`
+prints as `18446744073709552000`, and `1e21` as `1e+21`.
 
 `eval` parses the input without the fields the expression does not read (what
 [`jlens reads`](#jlens-reads) prints), so a rule that reads a few fields of a large document
@@ -188,9 +188,9 @@ $ jlens eval --ndjson --json -i fixtures/orders.ndjson '$sum(items.(unitPrice * 
 ### Selecting documents: `--filter`
 
 With `--filter`, `jlens` prints the input **documents** for which the expression is truthy,
-instead of the results. Truthiness follows `$boolean`: `false`, `0`, `""`, `null`, empty arrays,
-empty objects, functions and undefined are false, and an object is true when it has any
-field, even one that holds a function, which its JSON leaves out. Combined with `--ndjson`, this
+instead of the results. Truthiness follows `$boolean`: `false`, `0`, `""`, `null`, an empty object, an
+array with no true item (`[]`, `[0]`), functions and undefined are false, and an object is true when it
+has any field, even one that holds a function, which its JSON leaves out. Combined with `--ndjson`, this
 works like a `grep` for JSON:
 
 ```text

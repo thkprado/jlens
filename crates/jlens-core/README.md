@@ -13,8 +13,9 @@ core of [jlens](https://github.com/thkprado/jlens). Try expressions in the
   (`/** @label "Minimum total" */`) name the checks.
 - **Tooling-ready.** Recovering parsing, a public syntax tree with spans, a function catalog,
   and stable error codes.
-- **Safe to embed.** Timeouts and depth limits. Deep recursion fails with an error instead of
-  overflowing the stack. Compiled expressions are `Send + Sync`.
+- **Safe to embed.** Timeouts, a step limit that is the same on every machine, and limits of depth
+  and size. Deep recursion fails with an error instead of overflowing the stack. Compiled
+  expressions are `Send + Sync`.
 
 ```rust
 use jlens_core::{Bindings, Expression};

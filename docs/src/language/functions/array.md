@@ -30,7 +30,8 @@ $append("Hello", "World")
 ## `$sort`
 
 `$sort(array, comparator?)` returns the items in order. Without a comparator, the items must be
-all numbers or all strings (error `D3070`), and they sort in ascending order.
+all numbers or all strings (error `D3070`), and they sort in ascending order, strings as
+[`<`](../operators.md#comparison) compares them.
 
 `comparator($a, $b)` returns `true` when `$a` must come *after* `$b`. The sort is stable: items
 the comparator considers equal keep their order.
