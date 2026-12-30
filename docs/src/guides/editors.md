@@ -71,10 +71,11 @@ All settings are optional. When `jlens.json` or a JSON file changes, the server 
 configuration and the schemas, and checks the open files again. It relies on the editor's file
 watching, or on the file being saved in the editor. A configuration that cannot be read is
 reported as a message, and its files are checked without settings. The server reads
-`jlens.json` and the schemas only from regular files of at most 32 MiB, and the documents of
-one schema hold at most 64 MiB in all: a repository opened in the editor cannot make it read a
-device or a pipe. Workspace folders added or removed while the editor runs bring their
-`jlens.json` or take it away.
+`jlens.json` and the schemas only from regular files of at most 32 MiB, in UTF-8 or, after its byte
+order mark, UTF-16, and the documents of one schema hold at most 64 MiB in all: a repository opened
+in the editor cannot make it read a device or a pipe. A schema is read once, however many of the
+patterns name it. Workspace folders added or removed while the editor runs bring their `jlens.json`
+or take it away.
 
 For a workspace the editor does not trust, `jlens lsp --untrusted` reads `jlens.json` and
 schemas only from files inside the workspace folder whose configuration names them: a

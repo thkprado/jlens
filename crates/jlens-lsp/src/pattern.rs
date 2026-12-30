@@ -11,6 +11,7 @@
 //! can. So a path takes at most as many steps as its length times the pattern's.
 
 /// What a pattern asks of a path at one place.
+#[derive(Debug, Clone)]
 enum Token {
     /// This character.
     One(char),
@@ -25,12 +26,39 @@ enum Token {
     Folders,
 }
 
-/// Whether `path`, whose names a `/` separates, matches `pattern`, one that `glob::Pattern::new`
-/// takes, as `glob::Pattern::matches_with` tells it where a separator must be matched by one. On
-/// Windows, a `\` is a separator too.
-pub fn matches(pattern: &str, path: &str, case_sensitive: bool) -> bool {
-    let tokens = tokens(pattern);
-    let path: Vec<char> = path.chars().collect();
+/// A pattern that `glob::Pattern::new` takes, taken apart once for all the paths it is asked about.
+#[derive(Debug, Clone)]
+pub struct Pattern(Vec<Token>);
+
+impl Pattern {
+    pub fn new(pattern: &str) -> Self {
+        Pattern(tokens(pattern))
+    }
+
+    /// Whether the characters `path`, whose names a `/` separates, match the pattern, as
+    /// `glob::Pattern::matches_with` tells it where a separator must be matched by one. On Windows,
+    /// a `\` is a separator too.
+    pub fn matches(&self, path: &[char], case_sensitive: bool) -> bool {
+        matches(&self.0, path, case_sensitive)
+    }
+}
+
+/// The [`key`] of the one path that `pattern` matches, where it has no wildcard.
+pub fn one_path(pattern: &str, case_sensitive: bool) -> Option<String> {
+    (!pattern.contains(['*', '?', '['])).then(|| key(pattern, case_sensitive))
+}
+
+/// `path` as a pattern reads it: two are one path to a pattern when their keys are equal.
+pub fn key(path: &str, case_sensitive: bool) -> String {
+    let same = |c: char| match c {
+        c if is_separator(c) => '/',
+        c if case_sensitive => c,
+        c => c.to_ascii_lowercase(),
+    };
+    path.chars().map(same).collect()
+}
+
+fn matches(tokens: &[Token], path: &[char], case_sensitive: bool) -> bool {
     let (mut token, mut at) = (0, 0);
     // The token after the last `*`, and after the last `**`, with where in the path each ends.
     let mut run: Option<(usize, usize)> = None;
@@ -163,7 +191,17 @@ mod tests {
     use glob::{MatchOptions, Pattern};
     use proptest::prelude::*;
 
-    use super::matches;
+    /// What the pattern says of the path, as a wildcard is matched and, where it has none, as a path
+    /// is looked up.
+    fn matches(pattern: &str, path: &str, case_sensitive: bool) -> bool {
+        let characters: Vec<char> = path.chars().collect();
+        let said = super::Pattern::new(pattern).matches(&characters, case_sensitive);
+        if let Some(only) = super::one_path(pattern, case_sensitive) {
+            let same = only == super::key(path, case_sensitive);
+            assert_eq!(same, said, "{pattern:?} on {path:?}, {case_sensitive}");
+        }
+        said
+    }
 
     /// What the `glob` crate says, and whether the pattern is one.
     fn by_glob(pattern: &str, path: &str, case_sensitive: bool) -> Option<bool> {

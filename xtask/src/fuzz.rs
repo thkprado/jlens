@@ -51,7 +51,8 @@ const PICTURES: &[(&str, &str)] = &[
 ];
 
 /// Expressions over the fields of the `language_service` target's schemas, which the suite does
-/// not name: the tuples and the indexes of roadmap 0.35.
+/// not name: the tuples and the indexes of roadmap 0.35, and a text after a byte order mark, whose
+/// answers are moved (0.41 #20).
 const SERVICES: &[&str] = &[
     r#"rows[0][1] > "a""#,
     "rows[$x][1] + rows[0][0]",
@@ -60,6 +61,7 @@ const SERVICES: &[&str] = &[
     "(point)[][0] + 1",
     "pair[0] & pair[2] + lines[0].qty",
     "1[][0] + 1",
+    "\u{feff}items[price > 1].pric",
 ];
 
 /// Expressions over a variable bound to the input as a document, which the `evaluate` target

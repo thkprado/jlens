@@ -13,7 +13,7 @@ use serde_json::Value as JsonValue;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use indexmap::IndexMap;
 
@@ -526,8 +526,9 @@ struct Unknown {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct LanguageService {
-    pub(crate) schema: Option<Schema>,
-    pub(crate) variables: IndexMap<String, Option<Schema>>,
+    /// Shared with the other services of the same schema ([`LanguageService::with_schema`]).
+    pub(crate) schema: Option<Arc<Schema>>,
+    pub(crate) variables: IndexMap<String, Option<Arc<Schema>>>,
     /// The declared functions, by name.
     pub(crate) functions: IndexMap<String, FunctionDecl>,
     /// The types the result of an expression is expected to have.
@@ -883,6 +884,13 @@ fn replaced_to(text: &str, offset: usize, closed: Option<usize>) -> usize {
         }
     };
     if opens { offset } else { end }
+}
+
+/// `text` after the byte order mark that it may start with, and the length of the mark. The parser
+/// leaves it out of the tree (`W0104`), and what reads the text itself leaves it out of a word.
+fn after_mark(text: &str) -> (&str, usize) {
+    let code = text.strip_prefix('\u{feff}').unwrap_or(text);
+    (code, text.len() - code.len())
 }
 
 pub(crate) fn is_word_char(c: char) -> bool {
@@ -1986,13 +1994,34 @@ impl LanguageService {
     /// functions and variables are still completed).
     pub fn new(schema: Option<Schema>) -> Self {
         LanguageService {
-            schema,
+            schema: schema.map(Arc::new),
             variables: IndexMap::new(),
             functions: IndexMap::new(),
             result: None,
             context: Context::default(),
             regexes: RegexVerdicts::default(),
         }
+    }
+
+    /// Gives the documents `schema`, in place of the one the service was made with. An `Arc` is
+    /// shared, so that many services of one schema, as those of rules that each declare something
+    /// of their own, hold it once:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use jlens_schema::{LanguageService, Schema};
+    /// use serde_json::json;
+    ///
+    /// let schema = Arc::new(Schema::infer(&[json!({"items": [{"price": 2}]})]));
+    /// let order = LanguageService::new(None).with_schema(schema.clone());
+    /// let item = LanguageService::new(None).with_schema(schema).with_context_path("items[]");
+    /// assert!(order.diagnostics("items.price").is_empty());
+    /// assert!(item.diagnostics("price").is_empty());
+    /// ```
+    pub fn with_schema(mut self, schema: impl Into<Arc<Schema>>) -> Self {
+        self.schema = Some(schema.into());
+        self
     }
 
     /// Declares that expressions are evaluated as the body of the steps of `path`, as `body` is
@@ -2106,17 +2135,22 @@ impl LanguageService {
             root,
             ..Schema::default()
         });
-        self.declare_variable(name.into(), schema)
+        self.declare_variable(name.into(), schema.map(Arc::new))
     }
 
     /// Declares a variable the expression is evaluated with (a binding), whose value `schema`
-    /// describes, in place of one of the same name.
-    pub fn with_variable_schema(self, name: impl Into<String>, schema: Schema) -> Self {
-        self.declare_variable(name.into(), Some(schema))
+    /// describes, in place of one of the same name. An `Arc` is shared, as by
+    /// [`LanguageService::with_schema`].
+    pub fn with_variable_schema(
+        self,
+        name: impl Into<String>,
+        schema: impl Into<Arc<Schema>>,
+    ) -> Self {
+        self.declare_variable(name.into(), Some(schema.into()))
     }
 
     /// One variable for each name, the last declared, as an evaluation keeps the last bound.
-    fn declare_variable(mut self, name: String, schema: Option<Schema>) -> Self {
+    fn declare_variable(mut self, name: String, schema: Option<Arc<Schema>>) -> Self {
         self.variables.shift_remove(&name);
         self.variables.insert(name, schema);
         self
@@ -2251,6 +2285,18 @@ impl LanguageService {
 
     /// Suggestions for the word at `offset`.
     pub fn complete(&self, text: &str, offset: usize) -> Completions {
+        let (code, mark) = after_mark(text);
+        let mut found = self.complete_code(code, offset.saturating_sub(mark));
+        let moved = |range: Span| Span::new(range.start + mark, range.end + mark);
+        found.range = moved(found.range);
+        if let Some(request) = &mut found.value_request {
+            request.range = moved(request.range);
+        }
+        found
+    }
+
+    /// [`LanguageService::complete`] in a text without a byte order mark.
+    fn complete_code(&self, text: &str, offset: usize) -> Completions {
         let mut offset = offset.min(text.len());
         while !text.is_char_boundary(offset) {
             offset -= 1;
@@ -2431,7 +2477,7 @@ impl LanguageService {
             domain: shape.domain.clone()?,
             path: self
                 .schema
-                .as_ref()
+                .as_deref()
                 .and_then(|schema| shape_path(schema, shape)),
             prefix: prefix.to_owned(),
             range,
@@ -2870,7 +2916,8 @@ impl LanguageService {
 
     /// The function call around `offset` and the argument being edited.
     pub fn signature_help(&self, text: &str, offset: usize) -> Option<SignatureHelp> {
-        let mut offset = offset.min(text.len());
+        let (text, mark) = after_mark(text);
+        let mut offset = offset.saturating_sub(mark).min(text.len());
         while !text.is_char_boundary(offset) {
             offset -= 1;
         }

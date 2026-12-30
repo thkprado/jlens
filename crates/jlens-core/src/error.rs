@@ -580,6 +580,7 @@ catalog! {
     "W0101" => "This annotation is not attached to an expression and will be ignored",
     "W0102" => "Unknown annotation tag @{{{tag}}}; expected @label, @message or @id",
     "W0103" => "The value of annotation tag @{{{tag}}} should be a JSON string literal",
+    "W0104" => "The text starts with a byte order mark (U+FEFF), which is read as part of a name unless taken out: save it without one",
     "W0201" => "Field {{token}} is not in the schema{{{hint}}}",
     "W0202" => "Unknown function ${{{token}}}{{{hint}}}",
     "W0203" => "Function ${{{token}}} takes {{{expected}}} but is given {{{count}}}",

@@ -1,7 +1,9 @@
 # The hooks this repository offers to pre-commit (https://pre-commit.com), from 0.39.0 on. A
 # project names a release's tag as its `rev`; the hook installs the CLI of that release from npm
 # (`jlens-cli`, which holds the release binaries), so nothing is built. The CLI guide says how
-# to use it, and a test in crates/jlens-cli keeps the version below that of the workspace.
+# to use it, and a test in crates/jlens-cli keeps the version below that of the workspace. The
+# `package.json` beside this file is for pre-commit alone, whose versions before 4.6.1 install no
+# hook of Node.js without one; it holds nothing.
 - id: jlens-check
   name: jlens check
   description: Check JSONata expressions with jlens, warnings included.

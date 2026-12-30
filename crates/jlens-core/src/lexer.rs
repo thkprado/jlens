@@ -160,6 +160,11 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Starts past the first `length` bytes of the text, in which there is no token.
+    pub fn skip(&mut self, length: usize) {
+        self.pos = length;
+    }
+
     /// Skips the rest of the input.
     pub fn finish(&mut self) {
         self.pos = self.src.len();

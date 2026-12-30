@@ -206,7 +206,7 @@ machinery as `$map(items, function($i){ $i.`.
 
 ## Diagnostics, hover and signature help
 
-- **Diagnostics** combine the recovering parser's errors and annotation warnings with `W0201`
+- **Diagnostics** combine the recovering parser's errors and warnings with `W0201`
   for every field reference whose context is fully known (`Ty::is_known_objects`) but lacks the
   field. A Levenshtein distance of at most 2 picks the "did you mean" suggestion, of 2²¹ names
   compared at most in an expression (`Met`). The walk also

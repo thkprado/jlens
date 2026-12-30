@@ -4,16 +4,17 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use glob::Pattern;
 use jlens_core::stack::with_headroom;
-use jlens_core::{FromObject, drop_json, parse_json};
+use jlens_core::{FromObject, drop_json, format_json, parse_json};
 use jlens_schema::{FunctionDecl, JsonType, LanguageService, LoadReport, Schema, SchemaLoader};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::pattern;
 use crate::uri::uri_of;
+use crate::{file, pattern};
 
 /// The name of the configuration file, at the root of a workspace folder.
 pub const FILE_NAME: &str = "jlens.json";
@@ -78,17 +79,6 @@ pub(crate) fn relative_to<'p>(path: &'p Path, root: &Path) -> Option<&'p Path> {
 }
 
 impl Entry {
-    fn matches(&self, path: &Path) -> bool {
-        let Some(relative) = relative_to(path, &self.root) else {
-            return false;
-        };
-        let relative: Vec<String> = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        pattern::matches(self.pattern.as_str(), &relative.join("/"), !cfg!(windows))
-    }
-
     /// The language service of these settings. Problems (a missing schema, an invalid variable
     /// schema) are returned alongside, and leave the corresponding part out.
     pub fn service(&self) -> Made {
@@ -138,7 +128,7 @@ pub struct Made {
     /// invalid variable schema.
     pub problems: Vec<String>,
     /// What the loads of the schemas tell ([`notes`]): the places the service leaves unknown,
-    /// and the tuples that are open.
+    /// and the tuples that are open. [`Schemas`] tells it with the first service of a schema.
     pub notes: Vec<String>,
 }
 
@@ -404,9 +394,10 @@ fn plain_relative(path: &Path) -> Result<(), String> {
 /// and not read.
 pub const MAX_FILE_BYTES: u64 = 32 << 20;
 
-/// The text of the file at `path`, which must be a regular file of at most [`MAX_FILE_BYTES`].
-/// A workspace is not always trusted: a device (`/dev/zero`, `CON`) or a pipe would block the
-/// server or never end, so it is refused before it is opened.
+/// The text of the file at `path`, which must be a regular file of at most [`MAX_FILE_BYTES`],
+/// without the byte order mark that it may start with. A workspace is not always trusted: a device
+/// (`/dev/zero`, `CON`) or a pipe would block the server or never end, so it is refused before it is
+/// opened.
 fn read_text(path: &Path) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind, Read};
     let too_large = || {
@@ -423,14 +414,14 @@ fn read_text(path: &Path) -> std::io::Result<String> {
         return Err(too_large());
     }
     // The file may grow after its size was read: the read stops past the limit.
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_FILE_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_FILE_BYTES {
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(too_large());
     }
-    Ok(text)
+    file::decode(bytes).map(file::without_mark)
 }
 
 /// What a load did not follow or read, for a person: a line for each document that was not
@@ -511,7 +502,8 @@ fn some_places(places: &[&str]) -> Option<String> {
 impl Settings {
     /// The language service of these settings, whose schema path is relative to `root`.
     /// Problems (a missing schema, an invalid variable schema) are returned alongside, and leave
-    /// the corresponding part out. The schema is read as [`load_schema`] reads it.
+    /// the corresponding part out. The schema is read as [`load_schema`] reads it, for this
+    /// service alone: [`Schemas`] makes the services of many entries.
     pub fn service(&self, root: &Path) -> Made {
         self.service_with(root, Trust::Trusted)
     }
@@ -519,33 +511,7 @@ impl Settings {
     /// The language service of these settings as [`Settings::service`] makes it, reading files
     /// as `trust` allows: when [`Trust::Untrusted`], only those inside `root`.
     pub fn service_with(&self, root: &Path, trust: Trust) -> Made {
-        let mut problems = Vec::new();
-        let mut notes = Vec::new();
-        let within = (trust == Trust::Untrusted).then_some(root);
-        let schema = self.schema.as_ref().and_then(|path| {
-            let loaded = plain_relative(path).and_then(|()| {
-                let path = root.join(path);
-                load_schema_within(&path, within).map(|loaded| (path, loaded))
-            });
-            match loaded {
-                Ok((path, (schema, report))) => {
-                    notes = self::notes(&format!("schema {}", path.display()), &report);
-                    Some(schema)
-                }
-                Err(e) => {
-                    problems.push(format!("schema {e}"));
-                    None
-                }
-            }
-        });
-        let mut made = self.declare_with(LanguageService::new(schema), root, trust);
-        problems.append(&mut made.problems);
-        notes.append(&mut made.notes);
-        Made {
-            service: made.service,
-            problems,
-            notes,
-        }
+        Schemas::new(trust).service_of(self, root)
     }
 
     /// Declares the variables, host functions, expected result type and context path of these
@@ -558,37 +524,117 @@ impl Settings {
 
     /// Declares these settings to `service` as [`Settings::declare`] does, reading files as
     /// `trust` allows.
-    pub fn declare_with(&self, mut service: LanguageService, root: &Path, trust: Trust) -> Made {
-        let within = (trust == Trust::Untrusted).then_some(root);
+    pub fn declare_with(&self, service: LanguageService, root: &Path, trust: Trust) -> Made {
+        Schemas::new(trust).declare_to(self, service, root)
+    }
+}
+
+/// Makes the language services of a configuration's entries, reading each schema once however many
+/// of them name it. The services share it: read again and kept for each, one of 100 KB that the
+/// entries of 1,000 rules name took 5 s and 1.6 GB (0.41 #20).
+///
+/// A schema that changes after it was read is not read again: a new `Schemas` reads it.
+#[derive(Debug, Default)]
+pub struct Schemas {
+    trust: Trust,
+    read: HashMap<Named, Result<Arc<Schema>, String>>,
+}
+
+/// What names a schema: with the folder that its paths are relative to, and that the files it may be
+/// read from lie in.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Named {
+    /// That of the documents, by the path of its file.
+    File(PathBuf, PathBuf),
+    /// That of a variable, by the variable's name and the schema's text.
+    Variable(PathBuf, String, String),
+}
+
+impl Schemas {
+    /// Schemas read from the files that `trust` allows.
+    pub fn new(trust: Trust) -> Self {
+        Schemas {
+            trust,
+            read: HashMap::new(),
+        }
+    }
+
+    /// The language service of `entry`, as [`Entry::service_with`] makes it.
+    pub fn service(&mut self, entry: &Entry) -> Made {
+        self.service_of(&entry.settings, &entry.root)
+    }
+
+    /// Declares the settings of `entry` to `service`, as [`Entry::declare_with`] does.
+    pub fn declare(&mut self, entry: &Entry, service: LanguageService) -> Made {
+        self.declare_to(&entry.settings, service, &entry.root)
+    }
+
+    fn service_of(&mut self, settings: &Settings, root: &Path) -> Made {
         let mut problems = Vec::new();
         let mut notes = Vec::new();
-        for (name, doc) in &self.variables {
+        let mut service = LanguageService::new(None);
+        if let Some(path) = &settings.schema {
+            let named = Named::File(root.to_owned(), path.clone());
+            let loaded = self.read(named, root, &mut notes, |within| {
+                plain_relative(path)?;
+                let path = root.join(path);
+                let (schema, report) = load_schema_within(&path, within)?;
+                Ok((schema, report, format!("schema {}", path.display())))
+            });
+            match loaded {
+                Ok(schema) => service = service.with_schema(schema),
+                Err(e) => problems.push(format!("schema {e}")),
+            }
+        }
+        let mut made = self.declare_to(settings, service, root);
+        problems.append(&mut made.problems);
+        notes.append(&mut made.notes);
+        Made {
+            service: made.service,
+            problems,
+            notes,
+        }
+    }
+
+    fn declare_to(
+        &mut self,
+        settings: &Settings,
+        mut service: LanguageService,
+        root: &Path,
+    ) -> Made {
+        let mut problems = Vec::new();
+        let mut notes = Vec::new();
+        for (name, doc) in &settings.variables {
             let name = name.strip_prefix('$').unwrap_or(name);
-            service = match doc {
-                Value::Null => service.with_variable(name, None),
-                doc => match load_schema_in_within(root, doc, within) {
-                    Ok((schema, report)) => {
-                        notes.extend(self::notes(&format!("variable ${name}"), &report));
-                        service.with_variable_schema(name, schema)
-                    }
-                    Err(e) => {
-                        problems.push(format!("variable ${name}: {e}"));
-                        service.with_variable(name, None)
-                    }
-                },
+            if doc.is_null() {
+                service = service.with_variable(name, None);
+                continue;
+            }
+            let text = format_json(doc, false);
+            let named = Named::Variable(root.to_owned(), name.to_owned(), text);
+            let loaded = self.read(named, root, &mut notes, |within| {
+                let (schema, report) = load_schema_in_within(root, doc, within)?;
+                Ok((schema, report, format!("variable ${name}")))
+            });
+            service = match loaded {
+                Ok(schema) => service.with_variable_schema(name, schema),
+                Err(e) => {
+                    problems.push(format!("variable ${name}: {e}"));
+                    service.with_variable(name, None)
+                }
             };
         }
-        for decl in &self.functions {
+        for decl in &settings.functions {
             let mut decl = decl.clone();
             if decl.name.starts_with('$') {
                 decl.name.remove(0);
             }
             service = service.with_function(decl);
         }
-        if !self.result_type.is_empty() {
-            service = service.with_result_type(self.result_type.iter().copied());
+        if !settings.result_type.is_empty() {
+            service = service.with_result_type(settings.result_type.iter().copied());
         }
-        if let Some(path) = &self.context_path {
+        if let Some(path) = &settings.context_path {
             // One that is no path declares a context of which nothing is known.
             if let Err(e) = LanguageService::check_context_path(path) {
                 problems.push(format!("contextPath {e}"));
@@ -600,6 +646,27 @@ impl Settings {
             problems,
             notes,
         }
+    }
+
+    /// The schema that `named` names, relative to `root`. The first time, `load` reads it, with what
+    /// its notes call it, from the files in the folder it is given, if any, and `notes` takes them.
+    fn read(
+        &mut self,
+        named: Named,
+        root: &Path,
+        notes: &mut Vec<String>,
+        load: impl FnOnce(Option<&Path>) -> Result<(Schema, LoadReport, String), String>,
+    ) -> Result<Arc<Schema>, String> {
+        if let Some(read) = self.read.get(&named) {
+            return read.clone();
+        }
+        let within = (self.trust == Trust::Untrusted).then_some(root);
+        let read = load(within).map(|(schema, report, what)| {
+            notes.extend(self::notes(&what, &report));
+            Arc::new(schema)
+        });
+        self.read.insert(named, read.clone());
+        read
     }
 }
 
@@ -674,14 +741,87 @@ fn read_configuration(path: &Path, file: &Path, root: &Path) -> Result<Vec<Entry
     entries
 }
 
-/// The first entry whose pattern matches `path`, with its index.
+/// The first entry whose pattern matches `path`, with its index. A [`Finder`] finds those of many
+/// paths.
 pub fn find<'e>(entries: &'e [Entry], path: &Path) -> Option<(usize, &'e Entry)> {
-    entries.iter().enumerate().find(|(_, e)| e.matches(path))
+    let index = Finder::new(entries).find(path)?;
+    Some((index, &entries[index]))
+}
+
+/// Finds which of some entries applies to a file. It looks a pattern that is one path up, so that an
+/// entry for each of many files does not have each compared with all.
+#[derive(Debug, Clone, Default)]
+pub struct Finder {
+    folders: Vec<Patterns>,
+}
+
+/// The patterns of the entries relative to one folder.
+#[derive(Debug, Clone)]
+struct Patterns {
+    root: PathBuf,
+    /// The first entry of each path that is a pattern, by its [`pattern::key`].
+    paths: HashMap<String, usize>,
+    /// The entries whose pattern has a wildcard, in their order.
+    wild: Vec<(usize, pattern::Pattern)>,
+}
+
+/// Whether two names that differ in case are two files.
+const CASE_SENSITIVE: bool = !cfg!(windows);
+
+impl Finder {
+    /// Finds among `entries`, which it tells by their index.
+    pub fn new(entries: &[Entry]) -> Finder {
+        let mut folders: Vec<Patterns> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            // Those of one configuration are all relative to its folder.
+            if folders.last().is_none_or(|last| last.root != entry.root) {
+                folders.push(Patterns {
+                    root: entry.root.clone(),
+                    paths: HashMap::new(),
+                    wild: Vec::new(),
+                });
+            }
+            let Some(folder) = folders.last_mut() else {
+                continue;
+            };
+            let text = entry.pattern.as_str();
+            match pattern::one_path(text, CASE_SENSITIVE) {
+                Some(path) => {
+                    folder.paths.entry(path).or_insert(index);
+                }
+                None => folder.wild.push((index, pattern::Pattern::new(text))),
+            }
+        }
+        Finder { folders }
+    }
+
+    /// The index of the first entry whose pattern matches `path`.
+    pub fn find(&self, path: &Path) -> Option<usize> {
+        self.folders.iter().find_map(|folder| folder.find(path))
+    }
+}
+
+impl Patterns {
+    fn find(&self, path: &Path) -> Option<usize> {
+        let relative = relative_to(path, &self.root)?;
+        let names = relative.components();
+        let names: Vec<_> = names.map(|c| c.as_os_str().to_string_lossy()).collect();
+        let relative = names.join("/");
+        let named = self.paths.get(&pattern::key(&relative, CASE_SENSITIVE));
+        let relative: Vec<char> = relative.chars().collect();
+        let before = |index: usize| named.is_none_or(|named| index < *named);
+        let mut wild = (self.wild.iter()).take_while(|(index, _)| before(*index));
+        wild.find(|(_, pattern)| pattern.matches(&relative, CASE_SENSITIVE))
+            .map(|(index, _)| index)
+            .or(named)
+            .copied()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use serde_json::json;
 
     /// A folder's URI ends with one slash, the root's too (roadmap 0.38 #26).
@@ -772,6 +912,123 @@ mod tests {
             find(&entries, Path::new("/elsewhere/a.jsonata")).map(|(i, _)| i),
             None
         );
+    }
+
+    /// The first entry whose pattern the `glob` crate matches with the path.
+    fn one_by_one(entries: &[Entry], path: &Path) -> Option<usize> {
+        let options = glob::MatchOptions {
+            case_sensitive: CASE_SENSITIVE,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        entries.iter().position(|entry| {
+            relative_to(path, &entry.root).is_some_and(|relative| {
+                let names = relative.components();
+                let names: Vec<_> = names.map(|c| c.as_os_str().to_string_lossy()).collect();
+                entry.pattern.matches_with(&names.join("/"), options)
+            })
+        })
+    }
+
+    proptest! {
+        /// A pattern that is one path is looked up, and the others asked in turn, up to it.
+        #[test]
+        fn a_finder_finds_the_first_entry_that_matches(
+            patterns in prop::collection::vec((0..2_usize, "([ab]|B|é|/|\\*|\\*\\*/|\\?|\\[ab\\]|\\.){0,5}"), 0..12),
+            path in "([ab]|B|é|/|\\.){0,5}",
+            outside in any::<bool>(),
+        ) {
+            let roots = [Path::new("/work"), Path::new("/work/a")];
+            let entries: Vec<Entry> = patterns
+                .iter()
+                .filter_map(|(root, pattern)| Some(Entry {
+                    root: roots[*root].to_owned(),
+                    pattern: Pattern::new(pattern).ok()?,
+                    settings: Settings::default(),
+                }))
+                .collect();
+            let folder = if outside { "/works" } else { "/work" };
+            let path = PathBuf::from(format!("{folder}/{path}"));
+            prop_assert_eq!(Finder::new(&entries).find(&path), one_by_one(&entries, &path));
+        }
+    }
+
+    /// Each of the entries of a thousand rules read the schema that they all name, and kept it
+    /// (0.41 #20).
+    #[test]
+    fn a_schema_is_read_once_for_all_the_entries_that_name_it() {
+        let root = std::env::temp_dir().join(format!("jlens-lsp-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("order.json");
+        let order = json!({"properties": {
+            "total": {"type": "number"},
+            "customer": {"$ref": "missing.json"}
+        }, "additionalProperties": false});
+        std::fs::write(&path, order.to_string()).unwrap();
+        let settings = json!({"schema": "order.json", "variables": {"o": {"$ref": "order.json"}}});
+        let entries = parse(
+            &json!({"a.jsonata": settings, "b.jsonata": settings}),
+            &root,
+        )
+        .unwrap();
+        let wrong = |made: &Made| {
+            let diagnostics = made
+                .service
+                .diagnostics("total + totl + $o.total + $o.totl");
+            let spans = diagnostics.into_iter().map(|d| (d.code, d.span.start));
+            spans.collect::<Vec<_>>()
+        };
+        let expected = [("W0201".to_owned(), 8), ("W0201".to_owned(), 29)];
+
+        let mut schemas = Schemas::new(Trust::Trusted);
+        let first = schemas.service(&entries[0]);
+        std::fs::remove_file(&path).unwrap();
+        let second = schemas.service(&entries[1]);
+        for made in [&first, &second] {
+            assert_eq!(made.problems, [""; 0]);
+            assert_eq!(wrong(made), expected);
+        }
+        // What the load did not follow is told once, for the schema and for the variable's.
+        assert_eq!(first.notes.len(), 2, "{:?}", first.notes);
+        assert_eq!(second.notes, [""; 0]);
+        // One declared to a service of another schema reads no file for it.
+        let other = Schema::infer(&[json!({"totl": 1, "total": 2})]);
+        let declared = schemas.declare(&entries[1], LanguageService::new(Some(other)));
+        assert_eq!(wrong(&declared), expected[1..]);
+        // Read anew, it is not there.
+        let anew = Schemas::new(Trust::Trusted).service(&entries[1]);
+        assert_eq!(anew.problems.len(), 1, "{:?}", anew.problems);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows PowerShell writes a byte order mark, and UTF-16 for `>`: "expected value at line 1
+    /// column 1" was all that told of the first (0.41 #20).
+    #[test]
+    fn files_are_read_whatever_their_mark() {
+        let root = std::env::temp_dir().join(format!("jlens-lsp-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let utf8 = |text: &str| format!("\u{feff}{text}").into_bytes();
+        let utf16 = |text: &str| -> Vec<u8> {
+            let units = utf8(text);
+            let units = std::str::from_utf8(&units).unwrap().encode_utf16();
+            units.flat_map(u16::to_le_bytes).collect()
+        };
+        let configuration = r#"{"*.jsonata": {"schema": "order.json"}}"#;
+        let schema = r#"{"properties": {"preço": {}}, "additionalProperties": false}"#;
+        for write in [&utf8 as &dyn Fn(&str) -> Vec<u8>, &utf16] {
+            std::fs::write(root.join(FILE_NAME), write(configuration)).unwrap();
+            std::fs::write(root.join("order.json"), write(schema)).unwrap();
+            let made = load(&root).unwrap()[0].service();
+            assert_eq!(made.problems, [""; 0]);
+            assert_eq!(made.service.diagnostics("preço"), []);
+            assert_eq!(made.service.diagnostics("preco")[0].code, "W0201");
+        }
+        std::fs::write(root.join(FILE_NAME), b"{\n\"\xe9\": {}}").unwrap();
+        let told = load(&root).unwrap_err();
+        assert!(told.ends_with("invalid UTF-8 at line 2 column 2"), "{told}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

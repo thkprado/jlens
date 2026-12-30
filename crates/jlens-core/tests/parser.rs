@@ -450,6 +450,38 @@ fn misplaced_annotations_are_warnings() {
     );
 }
 
+/// An evaluation reads the mark as jsonata-js does, as part of the first name, so that `a` is
+/// another field. Nothing told of it (0.41 #20).
+#[test]
+fn a_byte_order_mark_is_told() {
+    let told = |ast: &jlens_core::Ast| -> Vec<(String, usize, usize)> {
+        let found = ast.diagnostics.iter();
+        found
+            .map(|d| (d.code.clone(), d.span.start, d.span.end))
+            .collect()
+    };
+    let mark = || ("W0104".to_owned(), 0, 3);
+    let text = "\u{feff}a + b";
+    let compiled = parse(text).unwrap();
+    assert_eq!(outline(&compiled.root), "(path(\u{feff}a) + path(b))");
+    assert_eq!(told(&compiled), [mark()]);
+    // Tooling checks the text that was meant, its places those of the text it was given.
+    let recovered = parse_recover(text);
+    assert_eq!(outline(&recovered.root), "(path(a) + path(b))");
+    assert_eq!(told(&recovered), [mark()]);
+    assert_eq!((recovered.root.span.start, recovered.root.span.end), (3, 8));
+    let unfinished = parse_recover("\u{feff}a +");
+    assert_eq!(told(&unfinished), [mark(), ("S0207".to_owned(), 6, 6)]);
+    for text in ["\u{feff}", "\u{feff} /* c */", "\u{feff}/* c"] {
+        assert_eq!(told(&parse_recover(text))[0], mark(), "{text:?}");
+    }
+    // Anywhere else it is a character that someone wrote.
+    for text in ["a + \u{feff}b", "'\u{feff}'", " \u{feff}a"] {
+        assert_eq!(told(&parse(text).unwrap()), [], "{text:?}");
+        assert_eq!(told(&parse_recover(text)), [], "{text:?}");
+    }
+}
+
 #[test]
 fn spans_cover_whole_expressions() {
     let src = "Account.Order[0].Product + 1";

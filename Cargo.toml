@@ -52,6 +52,8 @@ scoped-tls-hkt = "0.1.5"
 lsp-server = "0.10"
 lsp-types = "0.97"
 url = "2"
+# The columns a character takes in a terminal, for the CLI's reports.
+unicode-width = { version = "0.2.3", default-features = false }
 # The global allocator of the CLI and of the packages; the library leaves the choice to
 # applications.
 mimalloc = "3.7.3"

@@ -1,6 +1,5 @@
 //! `jlens test`: runs files of test cases.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -11,7 +10,7 @@ use jlens_core::{Bindings, Expression, FromObject, Options};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
-use crate::{eval, output, schema};
+use crate::{eval, files, output};
 
 #[derive(Args)]
 pub struct TestArgs {
@@ -95,7 +94,7 @@ struct Suite {
 
 pub fn run(args: TestArgs) -> Result<ExitCode> {
     // Read every file first, so that an invalid one prints nothing on stdout.
-    let suites = schema::expand(&args.files)?
+    let suites = files::expand(&args.files)?
         .into_iter()
         .map(|path| load(path, &args))
         .collect::<Result<Vec<_>>>()?;
@@ -174,15 +173,12 @@ pub fn run(args: TestArgs) -> Result<ExitCode> {
 
 /// Reads a case file, its expression, and checks that every case expects one outcome.
 fn load(path: PathBuf, args: &TestArgs) -> Result<Suite> {
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let FromObject(file): FromObject<CaseFile> =
-        crate::parse_json(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let FromObject(file): FromObject<CaseFile> = crate::parse_json(&files::read(&path)?)
+        .with_context(|| format!("parsing {}", path.display()))?;
     let source = match (file.expr, &file.file) {
         (Some(expr), None) => expr,
         (None, Some(expr_file)) => {
-            let expr_path = path.parent().unwrap_or(Path::new("")).join(expr_file);
-            fs::read_to_string(&expr_path)
-                .with_context(|| format!("reading {}", expr_path.display()))?
+            files::read(&path.parent().unwrap_or(Path::new("")).join(expr_file))?
         }
         _ => bail!("{}: give either expr or file", path.display()),
     };

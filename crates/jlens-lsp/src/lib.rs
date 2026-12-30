@@ -18,11 +18,13 @@
 //! }
 //! ```
 //!
-//! The [`config`] module reads these files; `jlens check` uses it too. The `jlens lsp` command of
+//! The [`config`] module reads these files; `jlens check` uses it too, and [`file`](mod@file) for the
+//! text of every file that `jlens` reads. The `jlens lsp` command of
 //! `jlens-cli` runs [`run_stdio`]. Embedders can run [`run`] on
 //! another [`lsp_server::Connection`], such as an in-memory one.
 
 pub mod config;
+pub mod file;
 mod pattern;
 mod server;
 mod stdio;

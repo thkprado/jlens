@@ -30,7 +30,7 @@ use lsp_types::{
 };
 use serde_json::Value;
 
-use crate::config::{self, Entry, Trust};
+use crate::config::{self, Entry, Finder, Schemas, Trust};
 use crate::text::{Encoding, LineIndex, apply_changes};
 
 /// The error type of the server.
@@ -65,15 +65,31 @@ enum Source {
     Default,
 }
 
+/// The entries of a configuration, with what finds the one that applies to a document.
+#[derive(Default)]
+struct Configured {
+    entries: Vec<Entry>,
+    finder: Finder,
+}
+
+impl From<Vec<Entry>> for Configured {
+    fn from(entries: Vec<Entry>) -> Self {
+        let finder = Finder::new(&entries);
+        Configured { entries, finder }
+    }
+}
+
 struct Server<'c> {
     connection: &'c Connection,
     encoding: Encoding,
-    /// The workspace folders, each with the entries of its `jlens.json`.
-    folders: Vec<(PathBuf, Vec<Entry>)>,
-    /// The entries of the initialization options, relative to the first folder.
-    init: Vec<Entry>,
+    /// The workspace folders, each with its `jlens.json`.
+    folders: Vec<(PathBuf, Configured)>,
+    /// The initialization options, relative to the first folder.
+    init: Configured,
     documents: HashMap<Uri, Document>,
     services: HashMap<Source, LanguageService>,
+    /// The schemas of the services, read once for them all.
+    schemas: Schemas,
     next_request: i32,
     trust: Trust,
 }
@@ -114,9 +130,10 @@ pub fn run_with(connection: &Connection, trust: Trust) -> Result<(), Error> {
         connection,
         encoding,
         folders: folders(&params),
-        init: Vec::new(),
+        init: Configured::default(),
         documents: HashMap::new(),
         services: HashMap::new(),
+        schemas: Schemas::new(trust),
         next_request: 0,
         trust,
     };
@@ -130,7 +147,7 @@ pub fn run_with(connection: &Connection, trust: Trust) -> Result<(), Error> {
             |(r, _)| r.clone(),
         );
         match config::parse(&options, &root) {
-            Ok(entries) => server.init = entries,
+            Ok(entries) => server.init = entries.into(),
             Err(e) => server.warn(format!("jlens initialization options: {e}"))?,
         }
     }
@@ -233,7 +250,7 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
 }
 
 /// The workspace folders, or the root of the workspace for older clients.
-fn folders(params: &InitializeParams) -> Vec<(PathBuf, Vec<Entry>)> {
+fn folders(params: &InitializeParams) -> Vec<(PathBuf, Configured)> {
     #[allow(deprecated)] // `root_uri` is how clients without workspace folders send the root.
     let uris: Vec<&Uri> = match &params.workspace_folders {
         Some(folders) if !folders.is_empty() => folders.iter().map(|f| &f.uri).collect(),
@@ -241,7 +258,7 @@ fn folders(params: &InitializeParams) -> Vec<(PathBuf, Vec<Entry>)> {
     };
     uris.into_iter()
         .filter_map(path_of)
-        .map(|path| (path, Vec::new()))
+        .map(|path| (path, Configured::default()))
         .collect()
 }
 
@@ -288,13 +305,15 @@ impl Server<'_> {
     fn load_folders(&mut self) -> Result<(), Error> {
         let mut problems = Vec::new();
         let trust = self.trust;
-        for (root, entries) in &mut self.folders {
-            *entries = config::load_with(root, trust).unwrap_or_else(|e| {
+        for (root, configured) in &mut self.folders {
+            let entries = config::load_with(root, trust).unwrap_or_else(|e| {
                 problems.push(e);
                 Vec::new()
             });
+            *configured = entries.into();
         }
         self.services.clear();
+        self.schemas = Schemas::new(trust);
         for problem in problems {
             self.warn(problem)?;
         }
@@ -331,13 +350,11 @@ impl Server<'_> {
     fn service(&mut self, uri: &Uri) -> Result<&LanguageService, Error> {
         let path = path_of(uri);
         let source = path.as_deref().map_or(Source::Default, |path| {
-            if let Some((i, _)) = config::find(&self.init, path) {
+            if let Some(i) = self.init.finder.find(path) {
                 return Source::Init(i);
             }
-            for (f, (root, entries)) in self.folders.iter().enumerate() {
-                if config::relative_to(path, root).is_some()
-                    && let Some((i, _)) = config::find(entries, path)
-                {
+            for (f, (_, configured)) in self.folders.iter().enumerate() {
+                if let Some(i) = configured.finder.find(path) {
                     return Source::Folder(f, i);
                 }
             }
@@ -345,8 +362,8 @@ impl Server<'_> {
         });
         if !self.services.contains_key(&source) {
             let made = match source {
-                Source::Init(i) => self.init[i].service_with(self.trust),
-                Source::Folder(f, i) => self.folders[f].1[i].service_with(self.trust),
+                Source::Init(i) => self.schemas.service(&self.init.entries[i]),
+                Source::Folder(f, i) => self.schemas.service(&self.folders[f].1.entries[i]),
                 Source::Default => config::Made {
                     service: LanguageService::new(None),
                     problems: Vec::new(),
@@ -501,7 +518,7 @@ impl Server<'_> {
                         .iter()
                         .any(|(root, _)| same_folder(root, &path))
                     {
-                        self.folders.push((path, Vec::new()));
+                        self.folders.push((path, Configured::default()));
                     }
                 }
                 self.reload()

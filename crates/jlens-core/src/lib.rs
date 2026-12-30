@@ -111,6 +111,10 @@ pub(crate) fn parse_within(source: &str, visits: &mut Visits<'_>) -> Result<Node
 /// The returned tree contains [`NodeKind::Error`] nodes where the input could not be parsed,
 /// and [`Ast::diagnostics`] lists every error and warning, ordered by position. This is the
 /// entry point for editors and language tooling.
+///
+/// A byte order mark that `source` starts with is warned about (`W0104`), and the tree is that of
+/// the text after it, where [`parse`] and an evaluation read it as part of the first name, as
+/// jsonata-js does.
 pub fn parse_recover(source: &str) -> Ast {
     parse_recover_as_body(source, 0)
 }

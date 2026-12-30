@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use jlens_core::{Diagnostic, Expression, Severity};
 use jlens_lsp::config;
@@ -15,7 +15,7 @@ use jlens_schema::{
 };
 use serde_json::Value;
 
-use crate::{ExprSource, output, print_json, read_json, report};
+use crate::{ExprSource, files, output, print_json, read_json, report};
 
 #[derive(Subcommand)]
 pub enum SchemaCommand {
@@ -156,31 +156,9 @@ pub fn warn(notes: &[String]) {
     }
 }
 
-/// Expands glob patterns (Windows shells do not do it). A file that exists is read as itself,
-/// though its name has `[` or another character of a pattern.
-pub fn expand(patterns: &[String]) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for pattern in patterns {
-        if pattern.contains(['*', '?', '[']) && !Path::new(pattern).is_file() {
-            let matches: Vec<PathBuf> = glob::glob(pattern)
-                .with_context(|| format!("invalid pattern {pattern}"))?
-                .filter_map(Result::ok)
-                .filter(|p| p.is_file())
-                .collect();
-            if matches.is_empty() {
-                bail!("no files match {pattern}");
-            }
-            files.extend(matches);
-        } else {
-            files.push(PathBuf::from(pattern));
-        }
-    }
-    Ok(files)
-}
-
 fn infer(args: InferArgs) -> Result<ExitCode> {
     let mut schema = Schema::new();
-    for file in expand(&args.samples)? {
+    for file in files::expand(&args.samples)? {
         match read_json(&file)? {
             Value::Array(docs) if args.each => schema.observe_all(&docs),
             doc => schema.observe(&doc),

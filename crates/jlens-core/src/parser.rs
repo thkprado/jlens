@@ -42,6 +42,10 @@ pub(crate) enum Purpose {
 /// text counts the same on every platform.
 pub(crate) const NODE: usize = 16;
 
+/// What some editors and shells write at the start of a file, to say how it is encoded. It is no
+/// character of the text, but one that reads the file may leave it there.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
 /// An annotation covers the expression that follows it, but never extends past `and`/`or`
 /// (whose binding power is 30) or looser operators.
 const ANNOTATION_BP: u8 = 30;
@@ -352,6 +356,17 @@ pub(crate) fn parse<'a>(src: &'a str, purpose: Purpose, visits: &'a mut Visits<'
         errors: Vec::new(),
         warnings: Vec::new(),
     };
+    // An evaluation reads the mark as jsonata-js does, as part of the first name, so that `a` is
+    // the field `\u{feff}a`. Tooling is told of the mark, and of the rest as it was meant.
+    if purpose != Purpose::Eval && src.starts_with(BYTE_ORDER_MARK) {
+        let mark = Span::new(0, BYTE_ORDER_MARK.len_utf8());
+        parser
+            .warnings
+            .push(Diagnostic::warning("W0104", mark, &[]));
+        if purpose == Purpose::Recover {
+            parser.lexer.skip(mark.end);
+        }
+    }
     let raw = parser.parse_root();
     for doc in parser.lexer.take_trailing_docs() {
         parser

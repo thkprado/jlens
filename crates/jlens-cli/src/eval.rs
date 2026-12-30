@@ -11,10 +11,11 @@ use clap::Args;
 use jlens_core::audit::{self, Tracer};
 use jlens_core::reads;
 use jlens_core::{Bindings, Diagnostic, Document, Expression, Options};
+use jlens_lsp::file;
 use serde_json::Value;
 
 use crate::output::{self, Format, truthy};
-use crate::{ExprSource, print_json, read_json, report};
+use crate::{ExprSource, files, print_json, read_json, report};
 
 #[derive(Args)]
 #[command(group = clap::ArgGroup::new("auditing").args(["explain", "audit"]))]
@@ -184,29 +185,33 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
         return ndjson(&args, &source, &expr, &bindings, &options, format);
     }
 
-    let input = if args.no_input {
-        None
-    } else {
-        Some(match &args.input {
-            Some(path) => (
-                fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
-                path.display().to_string(),
-            ),
-            None => {
-                let mut text = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut text)
-                    .context("reading stdin")?;
-                (text, "stdin".to_owned())
-            }
-        })
-    };
-    let invalid = |e: serde_json::Error, name: &str| -> Result<ExitCode> {
+    let invalid = |e: anyhow::Error, name: &str| -> Result<ExitCode> {
         // Still exit code 2, but the envelope reports it too (ADR 0008).
         if args.json {
             output::line(&output::error_envelope(&invalid_input(&e), &source, None))?;
         }
-        Err(anyhow::Error::new(e).context(format!("parsing {name}")))
+        Err(e.context(format!("parsing {name}")))
+    };
+    let input = if args.no_input {
+        None
+    } else {
+        let (bytes, name) = match &args.input {
+            Some(path) => (
+                fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+                path.display().to_string(),
+            ),
+            None => {
+                let mut bytes = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut bytes)
+                    .context("reading stdin")?;
+                (bytes, "stdin".to_owned())
+            }
+        };
+        match file::decode(bytes) {
+            Ok(text) => Some((file::without_mark(text), name)),
+            Err(e) => return invalid(e.into(), &name),
+        }
     };
 
     let auditing = args.explain || args.audit.is_some();
@@ -215,7 +220,7 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
         let doc = match &input {
             Some((text, name)) => match crate::parse_json(text) {
                 Ok(doc) => Some(doc),
-                Err(e) => return invalid(e, name),
+                Err(e) => return invalid(e.into(), name),
             },
             None => None,
         };
@@ -228,7 +233,7 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
             Some((text, name)) => match Document::parse_cut(text, &input_read(&expr)) {
                 Ok(doc) if args.filter => evaluate_truth(&expr, &doc, &bindings, &options),
                 Ok(doc) => expr.evaluate_document(&doc, &bindings, &options),
-                Err(e) => return invalid(e, name),
+                Err(e) => return invalid(e.into(), name),
             },
             None => expr.evaluate_with(None, &bindings, &options),
         }
@@ -242,7 +247,7 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
                     // The document was parsed without the fields the expression does not read.
                     let doc: Value = match crate::parse_json(text) {
                         Ok(doc) => doc,
-                        Err(e) => return invalid(e, name),
+                        Err(e) => return invalid(e.into(), name),
                     };
                     output::line(&if args.json {
                         output::ok_envelope(Some(&doc), None)
@@ -268,7 +273,6 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
     }
 }
 
-/// Evaluates the expression for each line of the input.
 /// What `--filter` asks of an evaluation: the `$boolean` of its result, taken of the result
 /// itself (an object of functions is true, though its JSON is `{}`), as a JSON boolean.
 fn evaluate_truth(
@@ -282,6 +286,7 @@ fn evaluate_truth(
     })
 }
 
+/// Evaluates the expression for each line of the input.
 fn ndjson(
     args: &EvalArgs,
     source: &str,
@@ -296,9 +301,10 @@ fn ndjson(
         )),
         None => Box::new(std::io::stdin().lock()),
     };
+    let mut reader = files::lines(reader).context("reading input")?;
     let mut out = BufWriter::new(std::io::stdout().lock());
     let mut failures = 0usize;
-    let invalid = |out: &mut BufWriter<_>, e: serde_json::Error, number| -> Result<()> {
+    let invalid = |out: &mut BufWriter<_>, e: anyhow::Error, number| -> Result<()> {
         if args.json {
             let err = invalid_input(&e);
             writeln!(
@@ -312,10 +318,22 @@ fn ndjson(
         Ok(())
     };
     let read = input_read(expr);
-    for (index, line) in reader.lines().enumerate() {
-        let number = index + 1;
-        let line = line.context("reading input")?;
-        let text = line.trim();
+    let mut line = Vec::new();
+    for number in 1usize.. {
+        line.clear();
+        // The bytes of the line, and not its text: a line that is not text is one that is not JSON.
+        let length = reader.read_until(b'\n', &mut line);
+        if length.context("reading input")? == 0 {
+            break;
+        }
+        let text = match file::utf8(&line) {
+            Ok(text) => text.trim(),
+            Err(e) => {
+                failures += 1;
+                invalid(&mut out, e.into(), number)?;
+                continue;
+            }
+        };
         if text.is_empty() {
             continue;
         }
@@ -323,7 +341,7 @@ fn ndjson(
             Ok(doc) => doc,
             Err(e) => {
                 failures += 1;
-                invalid(&mut out, e, number)?;
+                invalid(&mut out, e.into(), number)?;
                 continue;
             }
         };
@@ -340,7 +358,7 @@ fn ndjson(
                         Ok(doc) => doc,
                         Err(e) => {
                             failures += 1;
-                            invalid(&mut out, e, number)?;
+                            invalid(&mut out, e.into(), number)?;
                             continue;
                         }
                     };
@@ -396,7 +414,7 @@ fn input_read(expr: &Expression) -> reads::Read {
 }
 
 /// The error (`U2001`) of an input document that is not valid JSON.
-fn invalid_input(err: &serde_json::Error) -> jlens_core::Error {
+fn invalid_input(err: &anyhow::Error) -> jlens_core::Error {
     jlens_core::Error::new("U2001").with("message", err.to_string())
 }
 

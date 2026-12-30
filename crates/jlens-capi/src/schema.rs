@@ -6,9 +6,11 @@
 //! answers.
 //!
 //! Both are known by handle and never change once made. One serves every thread: a call holds
-//! its table's lock only to find the object, and types the expression with no lock held. A
-//! service copies the schemas it is made from, so freeing one does not affect it; the copy
-//! costs about a sixth of the schema's load (roadmap 0.33 #3).
+//! its table's lock only to find the object, and types the expression with no lock held. The
+//! services made from a schema share it (0.41 #20), and the last to be freed frees it: freeing its
+//! handle does not affect them.
+
+use std::sync::Arc;
 
 use jlens_core::{Error, Offsets, drop_json};
 use jlens_schema::{
@@ -26,7 +28,7 @@ use crate::owned::Owned;
 
 /// A schema with what its load did not read.
 struct Loaded {
-    schema: Schema,
+    schema: Arc<Schema>,
     report: LoadReport,
 }
 
@@ -37,7 +39,7 @@ static SCHEMAS: Table<Loaded> = Table::new();
 static SERVICES: Table<LanguageService> = Table::new();
 
 /// A live service, kept while a call uses it.
-type ServiceRef = std::sync::Arc<LanguageService>;
+type ServiceRef = Arc<LanguageService>;
 
 /// Where the `$ref`s of a schema lead, as JSON text gives it. A member that is absent or
 /// `null` gives nothing; an unknown one is an error.
@@ -125,6 +127,7 @@ fn schema_text(text: u64, sources: u64) -> Result<Vec<u8>, Vec<u8>> {
     let (schema, report) = loader
         .load_at(sources.uri.as_deref().unwrap_or(""), &document.0)
         .map_err(|e| invalid("schema", e))?;
+    let schema = Arc::new(schema);
     handle_reply(SCHEMAS.insert(Loaded { schema, report }))
 }
 
@@ -231,7 +234,10 @@ fn service_text(schema: u64, declarations: u64) -> Result<Vec<u8>, Vec<u8>> {
         })
         .transpose()
         .map_err(|message| invalid("service", message))?;
-    let mut service = LanguageService::new(schema.map(|loaded| loaded.schema.clone()));
+    let mut service = LanguageService::new(None);
+    if let Some(loaded) = schema {
+        service = service.with_schema(loaded.schema.clone());
+    }
     let Some(mut declarations) = declarations else {
         return handle_reply(SERVICES.insert(service));
     };

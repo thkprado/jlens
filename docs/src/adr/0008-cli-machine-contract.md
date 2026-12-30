@@ -52,7 +52,8 @@ line of standard output:
   envelope.
 - With `--filter`, a matching document is the `result`. Documents that do not match produce no
   envelope; errors still do.
-- An input document that is not valid JSON is reported in an envelope too, with code `U2001`.
+- An input document that is not valid JSON is reported in an envelope too, with code `U2001`, and so
+  is one that is not UTF-8, since 0.41 #20.
 - `--json` implies `--compact`. It cannot be combined with `--raw-output`, `--explain` or
   `--audit`, which have their own output formats.
 - Fields are only ever added to the envelope, never renamed or removed. Consumers must ignore

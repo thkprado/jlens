@@ -329,6 +329,8 @@ channel lacks the version and fix it apart.
    code --install-extension thkprado.jlens --force   # from the Marketplace, then open a .jsonata file
    node ../editors/vscode/node_modules/@vscode/vsce/vsce show thkprado.jlens   # the Marketplace's version
    curl -s "https://open-vsx.org/api/-/query?extensionId=thkprado.jlens&extensionVersion=X.Y.Z" | jq '[.extensions[].targetPlatform]'
+   git init hook && cd hook && echo '$sum(a)' > rule.jsonata && git add .   # the pre-commit hook, with a version old and new
+   for v in 4.2.0 latest; do uvx pre-commit@$v try-repo https://github.com/thkprado/jlens jlens-check --ref vX.Y.Z --all-files; done
    ```
 
    Open VSX lists eight targets: the seven platforms and `universal`. The Marketplace serves

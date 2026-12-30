@@ -399,6 +399,51 @@ jobs:
           npx jlens eval 2> /dev/null || code=$?
           test "$code" = 2
 
+  # The pre-commit hook, installed from this commit as a project installs it from a release's tag, with
+  # the packed packages in place of those the registry has: by the newest version of pre-commit, and by
+  # that of Debian 13, which takes no hook of Node.js from a repository without a package.json.
+  pre-commit:
+    name: pre-commit hook
+    needs: npm-cli
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-cli
+          path: packed
+      - name: Check two expressions with the hook
+        shell: bash
+        run: |
+          platform=$(echo "$PWD"/packed/jlens-cli-linux-x64-*.tgz)
+          command=$(echo "$PWD"/packed/jlens-cli-[0-9]*.tgz)
+          mkdir ../project
+          git -C ../project init --quiet
+          cat > ../project/.pre-commit-config.yaml <<EOF
+          repos:
+            - repo: $PWD
+              rev: $(git rev-parse HEAD)
+              hooks:
+                - id: jlens-check
+                  additional_dependencies: [$platform, $command]
+          EOF
+          cd ../project
+          echo "\$sum(items.price)" > right.jsonata
+          echo "\$summ(items.price)" > wrong.jsonata
+          git add .
+          for version in pre-commit pre-commit==4.2.0; do
+            export PRE_COMMIT_HOME="$PWD/../$version"
+            pipx run --spec "$version" pre-commit run --verbose --files right.jsonata
+            code=0
+            pipx run --spec "$version" pre-commit run --files wrong.jsonata > report || code=$?
+            cat report
+            test "$code" = 1
+            grep --quiet W0202 report
+          done
+
   # The VS Code extension's packages (ADR 0013), one per target with its binary from those
   # archives and one without, packed on Linux so that the Unix binaries stay executable. Each
   # OS then installs the package of its platform in VS Code and runs the extension test on it.

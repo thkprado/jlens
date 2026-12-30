@@ -118,6 +118,7 @@ of the editor.
 | `samples.js` | The examples: expression, input document, bindings and schema overrides of each |
 | `host-functions.js` | The host function `$try`, and its declaration for the language service |
 | `share.js`, `share.test.mjs` | Shared addresses, and the test of their round trip (left out of the site) |
+| `package.json` | Tells Node.js, which runs that test, that the scripts are ES modules (left out of the site) |
 | `index.html`, `style.css` | The page |
 
 The [WebAssembly guide](../../docs/src/guides/wasm.md) documents the API used here.

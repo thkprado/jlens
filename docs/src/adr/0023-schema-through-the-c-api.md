@@ -165,7 +165,8 @@ Five exports: `jlens_schema_new`, `jlens_schema_free`, `jlens_service_new`,
   repository's largest schema fixture (`fixtures/cli/order.schema.json`, 2.4 KB): the load 22 µs,
   the copy 3 µs. On generated schemas of 200 and 2,000 fields (28 KB and 224 KB of text): the
   load 0.78 and 6.5 ms, the copy 0.13 and 1.1 ms (Ryzen, the release profile, the best of seven
-  runs).
+  runs). Since 0.41 #20 they share it: the `Arc` came with `LanguageService::with_schema`, for the
+  entries of `jlens.json`, a thousand of which may name one schema.
 - **The handle of a variable's schema is a JSON number**, read as an unsigned 64-bit integer;
   a string or a fraction fails with `U2005`. A host whose integers are signed writes it
   unsigned (`Long.toUnsignedString` in Java). The declarations must be an object: an array fails

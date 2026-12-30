@@ -50,6 +50,13 @@ All notable changes are recorded here. The format follows
 - `cargo xtask growth --schema <revision>` times what a load, an inference and the language service take as their
   input doubles (0.41 #19), in the 62 forms under `schemas` in `benches/growth.json`. A unit test counts what each looks
   at, the same on any machine, and fails where twice the input takes more than 2.25 times the looks.
+- `W0104` warns of a byte order mark at the start of an expression (0.41 #20), in `jlens check`, the language
+  service and `parse_recover`. An evaluation reads the mark as part of the first name, as jsonata-js does, so
+  that `total` is a field that the input does not have; the rest of the text is checked as if it were not there.
+- `LanguageService::with_schema` makes a service over an `Arc<Schema>` that other services share, which
+  `with_variable_schema` takes too (0.41 #20). In `jlens-lsp`, `config::Schemas` makes the services of the
+  entries of `jlens.json` so, `config::Finder` finds the entry of each of many files, and `file` reads the text
+  of a file whatever wrote it.
 
 ### Fixed
 
@@ -335,6 +342,28 @@ All notable changes are recorded here. The format follows
   diagnostics of the language server, and an edit at many places at once, as of 16,000 cursors: 1.9 s, and 0.06.
 - In Python, an audit of an expression that is not ASCII takes as long as of one that is (0.41 #19): 8,000 conditions with
   one accented letter took 579 ms, and take 24.
+- The commands of `jlens` and the language server read files that start with a byte order mark, and after that
+  of UTF-16 read them as such, as Windows PowerShell writes them (0.41 #20). An expression read from one gave
+  nothing, and passed `jlens check`, as the mark was part of its first name; of JSON, `jlens.json` too, all that
+  was told was "expected value at line 1 column 1".
+- A line that is not UTF-8 is an invalid line of `jlens eval --ndjson` (0.41 #20), told with its number, and those
+  after it are evaluated: the run ended there. With `--json`, a document that is not UTF-8 has its `U2001`
+  envelope, and any file that is not says at which line and column.
+- The report of `jlens check` shows the part of a long line that is around each problem (0.41 #20). It wrote the
+  line whole for each: 600 MB for 10,000 errors in a line of 40 KB, and 3.3 now. The marks under a problem are
+  in their place after a tab, a wide character or an accent of its own, and what a terminal would obey is shown
+  as a symbol: an escape sequence in a file coloured the report, or erased it.
+- `jlens check`, `reads`, `test` and `schema infer` fail, with exit code 2, on a folder that a pattern leads to and
+  that cannot be listed (0.41 #20): the files in it passed for files with no problem.
+- The entries of `jlens.json` that name one schema share it, in `jlens check` and in the language server (0.41
+  #20): each read it again and kept it, so that 1,000 rules with an entry each took 2.3 s and 1.7 GB for a
+  schema of 107 KB on an Apple M1, and take 33 ms and 12 MB. So do the services made from one `Schema` in
+  Java, each of which had a copy.
+- `jlens.json` with an entry for each of many files is looked up in time in proportion to them (0.41 #20): 2,000
+  files took 803 ms to check on an Apple M1, and take 42.
+- The pre-commit hook installs with pre-commit 2.10 or later (0.41 #20). Before 4.6.1 it ended with an
+  `AssertionError` that said nothing: those versions ask for a `package.json` in the repository, which has one
+  for them now.
 
 ### Changed
 

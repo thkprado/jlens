@@ -1,0 +1,8 @@
+{
+  "name": "jlens-pre-commit",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Asked for by versions of pre-commit before 4.6.1 to install the hook of .pre-commit-hooks.yaml, which runs the npm package jlens-cli. Nothing else uses it.",
+  "license": "MIT",
+  "files": []
+}

@@ -1,6 +1,9 @@
 //! Property tests: the language service never panics, whatever the text and the offset.
 
-use jlens_schema::{CompletionKind, FunctionDecl, JsonType, LanguageService, Override, Schema};
+use jlens_core::Span;
+use jlens_schema::{
+    CompletionKind, FunctionDecl, Hover, JsonType, LanguageService, Override, Schema,
+};
 use proptest::prelude::*;
 use serde_json::json;
 
@@ -11,7 +14,12 @@ const TOKENS: &[&str] = &[
     ":=", "~>", "&", "**", "^(", "@$v", "#$i", "function($v){", "$sum(", "$substring(",
     "$map(", "$rate(", "%", "%.", "login =", "name in", "or", "type =", "unitPrice in [", "$summ(", "$bad(", "/* c */", "/** @label \"x\" */", "\"", "'", "`", "é", "𝄞", " ", "\n",
     "«", "»", "<<", ">>", "/", "/a,(b)/", "/a{2,1}/", "/[é-a]/u", "/i", "*", "\\", "\\{", "~> $replace(", "\u{a0}",
+    "\u{feff}",
 ];
+
+/// The byte order mark of a file, which an evaluation reads as part of the first name, and what
+/// checks a text as if it were not there (`W0104`).
+const MARK: char = '\u{feff}';
 
 /// The types a JSON value has, as the typing names them.
 fn types_of(value: &serde_json::Value) -> Vec<JsonType> {
@@ -105,7 +113,9 @@ proptest! {
             prop_assert!(span.end <= text.len(), "{result:?}");
             prop_assert!(text.is_char_boundary(span.start) && text.is_char_boundary(span.end));
         }
-        if let (Some(types), Ok(expr)) = (&result.types, jlens_core::Expression::compile(&text)) {
+        if let (Some(types), Ok(expr)) = (&result.types, jlens_core::Expression::compile(&text))
+            && !text.starts_with(MARK)
+        {
             let options = jlens_core::Options::default().max_steps(10_000);
             let bindings = jlens_core::Bindings::new();
             if let Ok(value) = expr.evaluate_with(Some(&sample), &bindings, &options) {
@@ -185,7 +195,10 @@ proptest! {
         }
         let alone = jlens_core::parse_recover_as_body(&text, 1);
         let wrapped = format!("{step}.({text})");
-        if !alone.has_errors() && !jlens_core::parse_recover(&wrapped).has_errors() {
+        if !alone.has_errors()
+            && !jlens_core::parse_recover(&wrapped).has_errors()
+            && !text.starts_with(MARK)
+        {
             let expected: Vec<_> = LanguageService::new(Some(schema))
                 .diagnostics(&wrapped)
                 .into_iter()
@@ -300,6 +313,87 @@ proptest! {
             let listed = missing.iter().any(|m| &m.path == path);
             prop_assert!(!(listed && failed.contains(path)), "{path}");
         }
+    }
+}
+
+/// After a byte order mark, a text is answered as without it, the places three bytes further on,
+/// and the mark is warned about. It was part of the first word, which nothing completed, and of
+/// the first name, for which a field was not found (0.41 #20).
+fn answered_as_without_a_mark(text: &str) -> Result<(), TestCaseError> {
+    let schema = Schema::infer(&[json!({
+        "customer": {"login": "1", "name": "X"},
+        "items": [{"type": "a", "unitPrice": 1.5}]
+    })]);
+    let service = LanguageService::new(Some(schema))
+        .with_variable("limit", None)
+        .with_result_type([JsonType::Boolean]);
+    let marked = format!("{MARK}{text}");
+    let further = |span: Span| Span::new(span.start + 3, span.end + 3);
+    let mut result = service.result_type(text);
+    result.undefined = result.undefined.map(further);
+    result.sequence = result.sequence.map(further);
+    prop_assert_eq!(service.result_type(&marked), result);
+    let mut found = service.diagnostics(&marked);
+    let mark = found.remove(0);
+    prop_assert_eq!((mark.code.as_str(), mark.span), ("W0104", Span::new(0, 3)));
+    let mut expected = service.diagnostics(text);
+    (expected.iter_mut()).for_each(|d| d.span = further(d.span));
+    prop_assert_eq!(found, expected);
+    for offset in 0..=text.len() + 1 {
+        let mut completions = service.complete(text, offset);
+        completions.range = further(completions.range);
+        if let Some(request) = &mut completions.value_request {
+            request.range = further(request.range);
+        }
+        let hover = service.hover(text, offset).map(|hover| Hover {
+            range: further(hover.range),
+            ..hover
+        });
+        let help = service.signature_help(text, offset);
+        let offset = offset + 3;
+        prop_assert_eq!(
+            json!([
+                service.complete(&marked, offset),
+                service.hover(&marked, offset)
+            ]),
+            json!([completions, hover]),
+            "{}",
+            offset
+        );
+        prop_assert_eq!(json!(service.signature_help(&marked, offset)), json!(help));
+    }
+    // Before the code is where it starts.
+    let first = json!(service.complete(&marked, 0));
+    prop_assert_eq!(first, json!(service.complete(&marked, 3)));
+    Ok(())
+}
+
+#[test]
+fn a_byte_order_mark_moves_the_answers() {
+    for text in [
+        "",
+        "customer.login",
+        "custmer.name & $summ(items.typ)",
+        "customer and",
+        "items[type = 'b']",
+        "`cus",
+        "$lim",
+        "$substring(customer.name, ",
+        "/* cus */ customer",
+        "items.unitPrice + 'a",
+    ] {
+        answered_as_without_a_mark(text).unwrap();
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    #[test]
+    fn a_byte_order_mark_moves_the_answers_to_any_text(text in text()) {
+        // Of two marks, the second is part of a name.
+        prop_assume!(!text.starts_with(MARK));
+        answered_as_without_a_mark(&text)?;
     }
 }
 

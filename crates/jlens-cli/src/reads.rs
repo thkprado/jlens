@@ -1,15 +1,15 @@
 //! `jlens reads`: the fields an expression reads of its input and bindings (ADR 0016).
 
-use std::fs;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Args;
 use jlens_core::reads::Reads;
 use jlens_core::{Diagnostic, Expression};
+use jlens_lsp::file;
 use serde_json::{Map, Value};
 
-use crate::{print_json, report, schema};
+use crate::{files, print_json, report};
 
 #[derive(Args)]
 pub struct ReadsArgs {
@@ -28,14 +28,10 @@ pub struct ReadsArgs {
 pub fn run(args: ReadsArgs) -> Result<ExitCode> {
     // Read every expression first, so that an unreadable file prints nothing on stdout.
     let sources = match &args.expr {
-        Some(expr) => vec![(expr.clone(), "<expr>".to_owned())],
-        None => schema::expand(&args.files)?
+        Some(expr) => vec![(file::without_mark(expr.clone()), "<expr>".to_owned())],
+        None => files::expand(&args.files)?
             .into_iter()
-            .map(|file| {
-                let source = fs::read_to_string(&file)
-                    .with_context(|| format!("reading {}", file.display()))?;
-                Ok((source, file.display().to_string()))
-            })
+            .map(|file| Ok((files::read(&file)?, file.display().to_string())))
             .collect::<Result<Vec<_>>>()?,
     };
     // Compile them all, so that every syntax error is reported before anything is printed.

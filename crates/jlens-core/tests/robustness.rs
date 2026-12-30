@@ -28,7 +28,7 @@ const TOKENS: &[&str] = &[
     "$substring(", "$match(", "$replace(", "$split(", "$formatNumber(", "$fromMillis(", "$keys(",
     "$merge(", "$sort(", "$reduce(", "$each(", "$eval(", "$echo(", "$checked(", "$fail(", "$echo(?, ", "$apply(", "/a+/", "/[/", "`a b`", "/* c */",
     "/** @label \"x\" */", "<s:s>", "%", "\\", "é", "𝄞", " ", "«", "»", "<<", ">>", "«t {",
-    "} u»", r"\{", r"é",
+    "} u»", r"\{", r"é", "\u{feff}",
 ];
 
 /// Syntactically valid expressions, built from a small grammar, so that the evaluator is

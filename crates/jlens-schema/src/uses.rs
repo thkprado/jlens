@@ -997,7 +997,10 @@ impl LanguageService {
     /// The fields of the schema of the service's input, as [`Schema::fields`] lists them;
     /// none without a schema.
     pub fn fields(&self) -> Vec<ListedField> {
-        self.schema.as_ref().map(Schema::fields).unwrap_or_default()
+        self.schema
+            .as_deref()
+            .map(Schema::fields)
+            .unwrap_or_default()
     }
 
     /// What an expression uses of the schema of its input and of the variables declared to the
@@ -1068,7 +1071,7 @@ impl LanguageService {
     /// );
     /// ```
     pub fn uses(&self, reads: &Reads) -> Uses {
-        let declared = |name: &str| self.variables.get(name).map(Option::as_ref);
+        let declared = |name: &str| self.variables.get(name).map(Option::as_deref);
         let mut bindings: BTreeMap<String, BTreeMap<String, Use>> = BTreeMap::new();
         for (name, read) in reads.bindings() {
             // A host function is not a value the schemas describe, nor is a variable of the
@@ -1081,7 +1084,7 @@ impl LanguageService {
         // `$eval` may read any of them whole, one the expression reads in part too.
         if reads.every_binding() {
             for (name, schema) in &self.variables {
-                let schema = schema.as_ref();
+                let schema = schema.as_deref();
                 if schema.is_some() || bindings.contains_key(name) {
                     bindings.insert(name.clone(), collect(schema, &Read::Whole));
                 }
@@ -1090,7 +1093,7 @@ impl LanguageService {
         Uses {
             input: reads
                 .input()
-                .map(|read| collect(self.schema.as_ref(), read)),
+                .map(|read| collect(self.schema.as_deref(), read)),
             bindings,
             every_binding: reads.every_binding(),
         }

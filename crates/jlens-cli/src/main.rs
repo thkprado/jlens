@@ -5,6 +5,7 @@
 
 mod errors;
 mod eval;
+mod files;
 mod functions;
 mod output;
 mod reads;
@@ -13,14 +14,14 @@ mod schema;
 mod test;
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use jlens_core::{Diagnostic, Severity};
-use jlens_lsp::config;
+use jlens_lsp::{config, file};
 use jlens_schema::{JsonType, LanguageService};
 use serde_json::Value;
 
@@ -87,14 +88,12 @@ pub struct ExprSource {
 }
 
 impl ExprSource {
-    /// The expression text and a name for messages (`<expr>` or the file path).
+    /// The expression text and a name for messages (`<expr>` or the file path). An argument may
+    /// be what a shell read from a file, with the file's byte order mark.
     pub fn read(&self) -> Result<(String, String)> {
         match (&self.expr, &self.file) {
-            (Some(expr), _) => Ok((expr.clone(), "<expr>".to_owned())),
-            (None, Some(file)) => Ok((
-                fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?,
-                file.display().to_string(),
-            )),
+            (Some(expr), _) => Ok((file::without_mark(expr.clone()), "<expr>".to_owned())),
+            (None, Some(file)) => Ok((files::read(file)?, file.display().to_string())),
             (None, None) => unreachable!("clap requires an expression or --file"),
         }
     }
@@ -248,9 +247,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 /// Reads and parses a JSON file.
-pub fn read_json(path: &PathBuf) -> Result<Value> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    parse_json(&text).with_context(|| format!("parsing {}", path.display()))
+pub fn read_json(path: &Path) -> Result<Value> {
+    parse_json(&files::read(path)?).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// Parses JSON text into a `Value` or a case file as `serde_json` does, numbers kept exact, but
@@ -345,42 +343,44 @@ pub fn service_for(
 }
 
 fn check(args: CheckArgs) -> Result<ExitCode> {
-    // Read every expression first, so that an unreadable file prints nothing on stdout.
+    // Read every expression first, so that an unreadable file prints nothing on stdout. The marks
+    // stay in the texts: they are warned about.
     let sources = match &args.expr {
         Some(expr) => vec![(expr.clone(), None)],
-        None => schema::expand(&args.files)?
+        None => files::expand(&args.files)?
             .into_iter()
-            .map(|file| {
-                let source = fs::read_to_string(&file)
-                    .with_context(|| format!("reading {}", file.display()))?;
-                Ok((source, Some(file)))
-            })
+            .map(|file| Ok((files::read_marked(&file)?, Some(file))))
             .collect::<Result<Vec<_>>>()?,
     };
     let schema = args.schema.as_deref().map(schema::load).transpose()?;
+    let schema = schema.map(Arc::new);
     let cwd = std::env::current_dir().context("reading the current directory")?;
     let entries = entries(args.config.as_ref(), &cwd)?;
     // The entry of each file (none for an inline expression), and one service per entry.
+    let finder = config::Finder::new(&entries);
     let keys: Vec<Option<usize>> = sources
         .iter()
         .map(|(_, file)| {
             let path = absolute(&cwd, file.as_deref().or(args.path.as_deref())?);
-            config::find(&entries, &path).map(|(i, _)| i)
+            finder.find(&path)
         })
         .collect();
+    let mut schemas = config::Schemas::new(config::Trust::Trusted);
     let mut services: HashMap<Option<usize>, LanguageService> = HashMap::new();
     for &key in &keys {
         if services.contains_key(&key) {
             continue;
         }
-        let made = match (key, &schema) {
-            (Some(i), Some(schema)) => {
-                entries[i].declare(LanguageService::new(Some(schema.clone())))
-            }
-            (Some(i), None) => entries[i].service(),
-            (None, schema) => {
-                let service = args.expect.apply(LanguageService::new(schema.clone()));
-                services.insert(key, service);
+        let service = LanguageService::new(None);
+        let service = match &schema {
+            Some(schema) => service.with_schema(schema.clone()),
+            None => service,
+        };
+        let made = match key {
+            Some(i) if schema.is_some() => schemas.declare(&entries[i], service),
+            Some(i) => schemas.service(&entries[i]),
+            None => {
+                services.insert(key, args.expect.apply(service));
                 continue;
             }
         };
@@ -417,6 +417,7 @@ fn check(args: CheckArgs) -> Result<ExitCode> {
         for diagnostic in &diagnostics {
             eprint!("{}", lines.render(name, diagnostic));
         }
+        let name = report::plain(name);
         if diagnostics.is_empty() {
             eprintln!("{name}: ok");
         } else {

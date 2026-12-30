@@ -221,3 +221,28 @@ fn the_ci_files_pin_the_workspace_version() {
     }
     assert!(guide.contains(".github/matchers/jlens-check.json"));
 }
+
+/// Versions of pre-commit before 4.6.1 install no hook of Node.js from a repository without a
+/// `package.json`: they stopped with an `AssertionError` that said nothing (0.41 #20). npm packs what
+/// this one names, with its dependencies, for whoever installs the hook, so it names nothing; and it
+/// is the nearest one of every script of the repository in a folder without its own, whose modules a
+/// `type` would change. The CI job `pre-commit` installs the hook with an old version and the newest.
+#[test]
+fn the_hook_installs_nothing_of_the_repository() {
+    let package: serde_json::Value = serde_json::from_str(&read("package.json")).unwrap();
+    let mut fields: Vec<&str> = (package.as_object().unwrap().keys())
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    let expected = [
+        "description",
+        "files",
+        "license",
+        "name",
+        "private",
+        "version",
+    ];
+    assert_eq!(fields, expected);
+    assert_eq!(package["files"], serde_json::json!([]));
+    assert_eq!(package["private"], true);
+}

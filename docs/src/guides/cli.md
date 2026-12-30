@@ -32,13 +32,19 @@ shells (`cmd.exe`, PowerShell) in particular make quoting expressions awkward. G
 `jlens check -f`, `jlens reads -f`, `jlens test` and `jlens schema infer` are expanded by `jlens` itself, so they
 work in every shell; a file that exists is read as itself, though its name has `*`, `?` or `[`.
 
+Files and standard input are UTF-8. A byte order mark at their start, which some editors and shells
+write, is left out, and after the mark of UTF-16 they are read as such: the `>` of Windows
+PowerShell 5.1 writes it. That shell also reads what a program prints by the console's code page, so
+that a name such as `preço` in the output of `jlens schema uses … > uses.json` is another in the file;
+set `[Console]::OutputEncoding = [Text.UTF8Encoding]::new()` first, or use PowerShell 7.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success. `check` may still have printed warnings (unless `--deny-warnings`) |
 | `1` | The expression has errors: a syntax error, an evaluation error, or (with `--ndjson`) at least one line that failed; `test`: at least one case failed |
-| `2` | Usage or I/O problem: unreadable file, invalid JSON input, an invalid case file, bad arguments, a terminal on standard input |
+| `2` | Usage or I/O problem: an unreadable file or folder, invalid JSON input, an invalid case file, bad arguments, a terminal on standard input |
 
 A syntax error ends with code 1 every command that needs the whole expression: `eval`, `check`,
 `reads`, `ast`, `jlens schema uses` and `jlens schema result`. The two of `jlens schema` then
@@ -141,13 +147,13 @@ $ jlens eval --json -i fixtures/online-store-order.json 'customer.name + 1'
   in the expression, as the human report does. `position` is the jsonata-js position, a UTF-16
   offset usually just past the offending token. The three are absent when the error has no
   location.
-- An input document that is not valid JSON gives an envelope with code `U2001`, and exit
-  code 2 as without `--json`.
+- An input document that is not valid JSON, or not even UTF-8, gives an envelope with code
+  `U2001`, and exit code 2 as without `--json`.
 - With `--filter`, a matching document is the `result`, and a document that does not match
   prints nothing.
 - With `--ndjson`, every envelope also carries `line`, the number of its input line, so that
-  results and errors can be paired with their input. A line that is not valid JSON gives a
-  `U2001` envelope, and processing continues.
+  results and errors can be paired with their input. A line that is not valid JSON, or not
+  UTF-8, gives a `U2001` envelope, and processing continues.
 - `--json` cannot be combined with `-r`, `--explain` or `--audit`.
 - Fields are only ever added to the envelope: ignore the ones you do not know.
 
@@ -155,10 +161,10 @@ $ jlens eval --json -i fixtures/online-store-order.json 'customer.name + 1'
 
 With `--ndjson`, the input has one JSON document per line, and the expression is evaluated for
 each one. Results are printed one per line, as they are produced, so arbitrarily large inputs
-stream through in constant memory.
+stream through in constant memory (one in UTF-16 is read whole first).
 - Blank lines are skipped.
-- Lines that are not valid JSON, and evaluations that fail, are reported on standard error with
-  their line number. Processing continues, and the exit code becomes 1.
+- Lines that are not valid JSON, or not UTF-8, and evaluations that fail, are reported on standard
+  error with their line number. Processing continues, and the exit code becomes 1.
 - With `--json`, each result and each error is an envelope that carries its line number, and
   nothing is written to standard error.
 
@@ -236,15 +242,24 @@ error[S0202]: Expected "]", got ";"
 <expr>: 1 error(s), 0 warning(s)
 ```
 
+Of a line of more than 140 columns, the part around the problem is shown, with `…` where it is cut.
+A tab is shown as four spaces, and a character that would move the cursor of a terminal, or change
+what it shows, as a symbol, such as `␛` for an escape.
+
+A file that starts with a byte order mark gets `W0104`. The commands of `jlens` leave the mark out, but
+an application that reads the file may not, and an evaluation then reads it as part of the first
+name, so that `total` is a field that the input does not have.
+
 `-f` takes several files, and glob patterns such as `rules/*.jsonata`. Each file is reported in
 turn, followed by a total. Errors make the exit code 1; warnings alone do not, unless
-`--deny-warnings` is given. An unreadable file, or a pattern that matches nothing, ends with exit
-code 2 before anything is checked.
+`--deny-warnings` is given. An unreadable file, a folder that a pattern leads to and that cannot be
+listed, or a pattern that matches nothing, ends with exit code 2 before anything is checked.
 
 With `--json`, the diagnostics of all the files are printed as one compact JSON array on
 standard output, which suits editors, CI scripts and agents. Each diagnostic has `file` (absent
 for an expression given as an argument), the 1-based `line` and `column` (counted in
-characters), then the severity, code, message and `span`, in byte offsets into the file:
+characters), then the severity, code, message and `span`, in byte offsets into the file (into its
+text as UTF-8, for one in UTF-16):
 
 ```text
 $ jlens check --json 'a +'
@@ -280,8 +295,8 @@ checks each expression as the body of the steps of that path:
 ```sh
 jlens check --schema order.schema.json --result-type number --context-path 'items[]' 'unitPrice * quantity'
 ```
- A configuration that cannot be read, or whose
-schema cannot be, ends with exit code 2.
+A configuration that cannot be read, or whose schema cannot be, ends with exit code 2. A schema is
+read once, however many of the patterns name it.
 
 A schema whose `$ref`s lead to other files is read with them, when they are at the same
 relative paths from the schema's file; nothing is read from the network, nor from a file a
@@ -532,7 +547,7 @@ one, as it does on your machine. The release archives run on other runners too: 
 With [pre-commit](https://pre-commit.com), the hook `jlens-check` of this repository (from 0.39.0
 on) checks the staged `.jsonata` files before each commit, warnings included. It installs the
 `jlens-cli` package of the release from npm, so nothing is built; pre-commit provides Node.js
-if it is missing:
+if it is missing. pre-commit 2.10 or later installs it; the hook of 0.39 and 0.40 asks for 4.6.1:
 
 ```yaml
 # .pre-commit-config.yaml

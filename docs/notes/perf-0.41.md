@@ -1631,3 +1631,36 @@ generated for each function that called it with empty closures, 2.
   generator does not.**
 - An answer may grow by its length, as the types of arrays in words and the paths of `uses` did. A count of looks says
   nothing of that, and the time does.
+
+## #20: the command, its files and `jlens.json`
+
+The release builds of `cca0591e` and of this item on the M1, each case in turn, the best of 3 to 60 runs, the output to
+`/dev/null`:
+
+| | Before | After |
+|---|---:|---:|
+| `eval --ndjson`, 400,000 lines of 62 bytes | 128 ms | 126 ms |
+| The same with `--filter` | 118 ms | 116 ms |
+| `eval --ndjson`, 60,000 orders of 371 bytes | 89.5 ms | 88.2 ms |
+| `eval`, one document of 34 MB | 70.7 ms | 71.0 ms |
+| `eval`, a document of 8 bytes | 3.0 ms | 3.0 ms |
+| `check` of one rule | 3.1 ms | 3.1 ms |
+| `check` of 2,000 lines with a warning each | 13.9 ms | 15.1 ms |
+| `check` of 2,000 errors in one line | 8.4 ms | 10.7 ms |
+| `check` of 2,000 files, one pattern for all | 37.2 ms | 37.1 ms |
+| 1,000 files, an entry with the path of each | 210 ms | 22.0 ms |
+| 2,000 files | 803 ms | 41.8 ms |
+| 1,000 files, an entry with a `*` for each | 411 ms | 42.8 ms |
+| 2,000 files | 1,630 ms | 130 ms |
+| 500 files whose entries name one schema of 107 KB | 1,100 ms, 855 MB | 18.8 ms, 10 MB |
+| 1,000 files | 2,307 ms, 1,701 MB | 32.5 ms, 12 MB |
+
+- **The lines of `--ndjson`** are read as bytes into one buffer, and looked at as text once, where each was a `String` of its
+  own.
+- **The report** takes some 0.6 µs more for each problem, and 1.2 in a long line, to tell how many columns the characters
+  take. What it writes no longer grows with the lines: 10,000 errors in a line of 40 KB are 3.3 MB, where they were 601.
+- **The entries whose pattern is a path** are looked up by it. Those with a wildcard are asked in turn, 45 ns each, so
+  2,000 files with one each still take time in proportion to the square: no configuration seen has more than a few.
+- **What an evaluation and a load take** is the same: `cargo xtask ab cca0591e .` gives from 1.4% less to 1.7% more over its 25
+  cases, their noise, and `--mode schema` 1.6% less to 0.2% less. Reading a text asks once whether it starts with a mark,
+  and a service holds its schema behind an `Arc`.

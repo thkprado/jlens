@@ -813,6 +813,14 @@ input: 1
 $map([5], function($e){ $map([7], function($f){ $string() }) })
 both => ["1"]
 
+row: A byte order mark (U+FEFF) at the start of an expression
+input: {"total": 1, "\ufefftotal": 2}
+$eval("\ufefftotal")
+both => 2
+
+$eval("\ufeff total")
+both => error D3120 at 6
+
 row: A `Date`, a boxed primitive
 not run: an input that is not JSON
 

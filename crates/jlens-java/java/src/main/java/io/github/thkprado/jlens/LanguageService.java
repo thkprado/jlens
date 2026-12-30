@@ -80,8 +80,9 @@ public final class LanguageService implements AutoCloseable {
      * list it ({@code W0206}), operands the operator cannot take ({@code W0207} to {@code
      * W0211}, {@code W0215}), a filter that is never evaluated ({@code W0216}) and, with a
      * result type declared, a result that never has it ({@code W0212}), may have another
-     * ({@code W0213}) or may be undefined ({@code W0214}). A text with a syntax error is not a
-     * failure: its errors are diagnostics.
+     * ({@code W0213}) or may be undefined ({@code W0214}). So is a byte order mark at the text's
+     * start ({@code W0104}), as one read from a file may have, which an evaluation reads as part of
+     * the first name. A text with a syntax error is not a failure: its errors are diagnostics.
      *
      * @param text the expression's text
      * @return the diagnostics, which cannot be changed; empty when nothing was found
@@ -404,7 +405,7 @@ public final class LanguageService implements AutoCloseable {
         }
 
         /**
-         * Builds the service, which copies what it needs of its schemas.
+         * Builds the service, which shares its schemas and keeps them: one may be closed at once.
          *
          * @return the service
          * @throws JlensException {@code U2005} when the context path is not written as a path

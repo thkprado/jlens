@@ -555,6 +555,8 @@ Completion works on incomplete expressions too, such as `$count(items[` or
 - `S0302` errors for a regular expression literal whose pattern or flags the engine refuses
   (`/a{2,1}/`), at the literal;
 - [annotation](../language/annotations.md) warnings;
+- `W0104` for a text that starts with a byte order mark, as one read from a file may. The rest is
+  checked as if it were not there, but an evaluation reads it as part of the first name;
 - `W0201` warnings for field names the schema does not have, with a "did you mean" suggestion
   when a field name is close. For all its suggestions, an expression has names compared up to two
   million times, as those of a thousand wrong names over an object of two thousand fields are; past
