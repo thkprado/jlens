@@ -278,19 +278,21 @@ fn the_schema_of_many_entries_is_told_of_once() {
 fn a_folder_that_cannot_be_listed_is_an_error() {
     use std::fs::Permissions;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let closed = Path::new(env!("CARGO_TARGET_TMPDIR")).join("files/closed/rules/closed");
+    let allow = |mode| std::fs::set_permissions(&closed, Permissions::from_mode(mode));
+    // A run that stopped halfway left the folder closed, and one that is cannot be removed.
+    let _ = allow(0o755);
     let folder = folder("closed");
-    let closed = folder.join("rules/closed");
     std::fs::create_dir_all(&closed).unwrap();
     std::fs::write(closed.join("wrong.jsonata"), "a +").unwrap();
     std::fs::write(folder.join("rules/right.jsonata"), "a").unwrap();
     // As Emacs marks a file that it has open: a link to no file.
     symlink("someone@host.1234", folder.join("rules/.#right.jsonata")).unwrap();
     let args = ["check", "-f", "rules/**/*.jsonata"];
-    let allow = |mode| std::fs::set_permissions(&closed, Permissions::from_mode(mode)).unwrap();
-    allow(0o000);
+    allow(0o000).unwrap();
     let listed = std::fs::read_dir(&closed).is_ok();
     let said = jlens(&folder, &args, b"");
-    allow(0o755);
+    allow(0o755).unwrap();
     // The root user lists any folder.
     if !listed {
         let expected = "error: reading rules/closed: Permission denied (os error 13)\n";
