@@ -397,7 +397,6 @@ All notable changes are recorded here. The format follows
 - `format_json` takes 12 to 24% less time for records on an Apple M1, a third of it for long texts, and 23 to 46%
   less when it indents them (0.41 #13). `clone_json` takes 7 to 36% less for records, and 16% more for a value
   nested 1,000 levels deep; `$string` takes 1 to 12% less for records, and a third of the time for long texts.
-- The VS Code extension bundles `minimatch` 11.0.22, instead of 11.0.12 (0.41 #1).
 - Loading a JSON Schema takes 25 to 29% less time on an Apple M1 (0.41 #16, #28): 2,000 definitions that lead back
   to one another 24.2 ms, where they took 32.3, and a schema in 100 documents 9.7 ms, where it took 13.8. One of 300
   branches, each with fields of its own, takes as long as it did. In the WebAssembly package a load takes from 5%
@@ -436,6 +435,12 @@ All notable changes are recorded here. The format follows
 - Over a small schema and eight real ones (0.41 #19), a completion takes 6% less time in the geometric mean, and the list
   of fields 10 to 22% less; warnings and a load take as long as they did. `uses` takes 1 to 8% more where it lists
   hundreds of paths, and up to 0.6 µs more where it lists a few.
+
+### Security
+
+- The VS Code extension bundles `minimatch` 11.0.28 instead of 11.0.12, past
+  [GHSA-p9q2-3w37-w9wr](https://github.com/advisories/GHSA-p9q2-3w37-w9wr), a pattern of a few KB that
+  took seconds to compile. The extension itself compiles no pattern.
 
 ### Step counts
 
