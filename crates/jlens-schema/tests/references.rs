@@ -924,7 +924,8 @@ fn places_under_a_long_name() {
 }
 
 /// A definition's name is in every place that refers to it: a long one is cut, and those of many
-/// definitions that would have the same one are told apart by a number, not by as many quotes.
+/// definitions that would have the same one are told apart by a number, not by as many quotes, nor
+/// by one more each time that what is written back is read.
 #[test]
 fn names_of_definitions_are_short() {
     let none = [] as [&str; 0];
@@ -986,6 +987,20 @@ fn names_of_definitions_are_short() {
     assert_eq!(codes(&service, "p7.next.next.x7"), none);
     assert_eq!(codes(&service, "p7.next.next.x8"), ["W0201"]);
     assert_eq!(codes(&service, "p4999.next.next.x4999"), none);
+
+    // Two that only refer to each other: a load gives one of them another name.
+    let mut document = json!({
+        "$ref": "#/$defs/a",
+        "minItems": 1,
+        "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}
+    });
+    for _ in 0..20 {
+        let schema = Schema::from_json_schema(&document).unwrap();
+        let names: Vec<&String> = schema.definitions.keys().collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().all(|name| name.len() <= 3), "{names:?}");
+        document = schema.to_json_schema();
+    }
 }
 
 /// A `$ref` whose base is not known, as it is under a keyword that holds no schemas, leaves its

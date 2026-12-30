@@ -14,7 +14,9 @@ use jlens_core::ast::{
     BinaryOp, FallbackOp, LambdaDef, Node, NodeKind, Span, Stage, TemplatePart, TransformDef,
 };
 
-use crate::shape::{Definitions, Field, JsonType, NO_DEFINITIONS, Sh, Shape, members, members_of};
+use crate::shape::{
+    Definitions, Field, JsonType, NO_DEFINITIONS, Sh, Shape, members, members_of, some_of,
+};
 
 /// The catalog of built-in functions, built once: [`jlens_core::function_catalog`] copies every
 /// signature at each call, which the diagnostics paid at each keystroke.
@@ -30,6 +32,11 @@ pub(crate) struct Ty<'s> {
     /// The shapes, each read through its references already: one that refers to definitions
     /// is replaced by those it stands for.
     pub shapes: Vec<Sh<'s>>,
+    /// What some of the values are, each a shape that tells it, where nothing tells what they all
+    /// are ([`Shape::some_values`]): the type is `partial` then. The shapes stand for what those of
+    /// [`Ty::shapes`] do, an array of them where [`Ty::form`] is one. For what completion and hover
+    /// show alone: nothing else reads them, and no other part of the type depends on them.
+    pub some: Vec<Sh<'s>>,
     /// Something unknown contributed (a user function, an object constructor, no schema...).
     pub partial: bool,
     /// The value may be undefined: the span of the operand that makes it so (a field the
@@ -102,6 +109,73 @@ impl<'s> Gathered<'s> {
             self.shapes.push(shape);
         }
     }
+
+    fn of(shapes: Vec<Sh<'s>>) -> Self {
+        Gathered {
+            shapes,
+            ..Gathered::default()
+        }
+    }
+
+    /// Adds what `value` tells, as what some of the values are ([`Ty::some`]).
+    fn add_told(&mut self, value: Ty<'s>) {
+        let told = value.shapes.into_iter().filter(|s| !s.types.is_empty());
+        told.chain(value.some).for_each(|s| self.add(s));
+    }
+}
+
+/// The items that a path step finds in a value: the shapes known, and those of some of the values
+/// only ([`Ty::some`]).
+#[derive(Default)]
+struct Found<'s> {
+    known: Gathered<'s>,
+    some: Gathered<'s>,
+    /// What some of the items of the arrays known are, read once all that is known is: an array
+    /// among them may be one of those known too.
+    waiting: Vec<Sh<'s>>,
+}
+
+impl<'s> Found<'s> {
+    /// Adds the items of `shape`, one of `some` of the values only where that says so, at every
+    /// level of its arrays. `arrays` holds the arrays already entered: a recursive schema leads
+    /// back to them. Gives whether an item may be anything.
+    fn push(&mut self, shape: Sh<'s>, some: bool, arrays: &mut Vec<*const Shape>) -> bool {
+        if shape.types.is_empty() {
+            return true;
+        }
+        let mut unknown = false;
+        if shape.types.contains(&JsonType::Array)
+            && !arrays.contains(&(shape.shape as *const Shape))
+        {
+            match &shape.shape.items {
+                Some(items) if arrays.len() < 32 => {
+                    arrays.push(shape.shape);
+                    let (known, lost) = members_of(items, shape.defs);
+                    unknown = lost;
+                    for item in known {
+                        unknown |= self.push(item, some, arrays);
+                    }
+                    if unknown && !some {
+                        some_of(items, shape.defs, &mut self.waiting);
+                    } else if unknown {
+                        let mut of_some = Vec::new();
+                        some_of(items, shape.defs, &mut of_some);
+                        for item in of_some {
+                            self.push(item, true, arrays);
+                        }
+                    }
+                }
+                _ => unknown = true,
+            }
+        }
+        if shape.types.iter().any(|t| *t != JsonType::Array) {
+            match some {
+                true => self.some.add(shape),
+                false => self.known.add(shape),
+            }
+        }
+        unknown
+    }
 }
 
 /// What a filter leaves for the filter after it to read, as the evaluation gives it: the one
@@ -123,6 +197,7 @@ impl Held {
     fn read<'s>(self, ty: &Ty<'s>) -> Ty<'s> {
         let kept = || Ty {
             shapes: ty.shapes.clone(),
+            some: ty.some.clone(),
             partial: ty.partial,
             function: ty.function,
             form: ty.form,
@@ -236,9 +311,15 @@ impl<'s> Ty<'s> {
     /// The type of a value of `shape`, a shape of the schema whose definitions are `defs`.
     pub fn of(shape: &'s Shape, defs: &'s Definitions) -> Self {
         let (shapes, unknown) = members_of(shape, defs);
+        let partial = unknown || shapes.iter().any(|s| s.types.is_empty());
+        let mut some = Vec::new();
+        if partial {
+            some_of(shape, defs, &mut some);
+        }
         Ty {
-            partial: unknown || shapes.iter().any(|s| s.types.is_empty()),
             shapes,
+            some,
+            partial,
             ..Ty::default()
         }
     }
@@ -250,12 +331,14 @@ impl<'s> Ty<'s> {
         self.by_group = (self.by_group || other.by_group)
             && (self.by_group || !self.may_be_several())
             && (other.by_group || !other.may_be_several());
-        let mut shapes = Gathered {
-            shapes: self.shapes,
-            ..Gathered::default()
-        };
+        let mut shapes = Gathered::of(self.shapes);
         other.shapes.into_iter().for_each(|s| shapes.add(s));
         self.shapes = shapes.shapes;
+        if !other.some.is_empty() {
+            let mut some = Gathered::of(self.some);
+            other.some.into_iter().for_each(|s| some.add(s));
+            self.some = some.shapes;
+        }
         self.partial |= other.partial;
         self.function |= other.function;
         self.whole |= other.whole;
@@ -388,7 +471,13 @@ impl<'s> Ty<'s> {
     fn item_at(&self, index: usize) -> Option<Ty<'s>> {
         let one = self.form == Form::Value && self.sequence.is_none();
         let told = |s: &Sh<'s>| s.shape.prefix_items.len() > index;
-        (one && self.shapes.iter().any(told)).then(|| self.items_at(Some(index)))
+        if one && self.shapes.iter().any(told) {
+            return Some(self.items_at(Some(index)));
+        }
+        (one && self.some.iter().any(told)).then(|| Ty {
+            some: self.items_at(Some(index)).some,
+            ..self.items()
+        })
     }
 
     /// [`Ty::items`], with the item at `position` read by its position where a shape has it.
@@ -400,9 +489,11 @@ impl<'s> Ty<'s> {
             ..Ty::default()
         };
         let mut shapes = Gathered::default();
+        let mut some = Gathered::default();
         if self.form != Form::Value {
             // The shapes are those of the items already.
             self.shapes.iter().for_each(|s| shapes.add(*s));
+            self.some.iter().for_each(|s| some.add(*s));
         }
         if self.form != Form::Array {
             for shape in &self.shapes {
@@ -414,12 +505,13 @@ impl<'s> Ty<'s> {
                     let at = position.and_then(|p| shape.shape.prefix_items.get(p));
                     match at.or(shape.shape.items.as_deref()) {
                         Some(items) => {
-                            let (items, unknown) = members_of(items, shape.defs);
-                            out.partial |= unknown;
-                            for item in items {
-                                out.partial |= item.types.is_empty();
-                                shapes.add(item);
+                            let known = at.or(shape.shape.known_items()).is_some();
+                            let items = Ty::of(items, shape.defs);
+                            out.partial |= items.partial;
+                            if known {
+                                items.shapes.into_iter().for_each(|s| shapes.add(s));
                             }
+                            items.some.into_iter().for_each(|s| some.add(s));
                         }
                         None => out.partial = true,
                     }
@@ -429,7 +521,21 @@ impl<'s> Ty<'s> {
                 }
             }
         }
+        if self.form != Form::Array {
+            for shape in &self.some {
+                if shape.types.contains(&JsonType::Array) {
+                    let at = position.and_then(|p| shape.shape.prefix_items.get(p));
+                    if let Some(items) = at.or(shape.shape.items.as_deref()) {
+                        some.add_told(Ty::of(items, shape.defs));
+                    }
+                }
+                if shape.types.iter().any(|t| *t != JsonType::Array) {
+                    some.add(*shape);
+                }
+            }
+        }
         out.shapes = shapes.shapes;
+        out.some = some.shapes;
         out
     }
 
@@ -543,63 +649,55 @@ impl<'s> Ty<'s> {
 
     /// The items a path step iterates over: arrays are replaced by their items, recursively.
     pub fn elements(&self) -> Ty<'s> {
-        let mut shapes = Gathered::default();
-        let unknown = self.gather_elements(&mut shapes);
+        let mut found = Found::default();
+        let unknown = self.gather_elements(&mut found);
         Ty {
             partial: self.partial || unknown,
             function: self.function,
             sifted: self.sifted,
-            shapes: shapes.shapes,
+            shapes: found.known.shapes,
+            some: found.some.shapes,
             ..Ty::default()
         }
     }
 
     /// Adds the shapes of [`Ty::elements`] to `out`, and gives whether an item may be anything.
-    fn gather_elements(&self, out: &mut Gathered<'s>) -> bool {
-        // `arrays` holds the arrays already entered: a recursive schema leads back to them.
-        fn push<'s>(shape: Sh<'s>, out: &mut Gathered<'s>, arrays: &mut Vec<*const Shape>) -> bool {
-            if shape.types.is_empty() {
-                return true;
-            }
-            let mut unknown = false;
-            if shape.types.contains(&JsonType::Array)
-                && !arrays.contains(&(shape.shape as *const Shape))
-            {
-                match &shape.shape.items {
-                    Some(items) if arrays.len() < 32 => {
-                        arrays.push(shape.shape);
-                        let (items, lost) = members_of(items, shape.defs);
-                        unknown = lost;
-                        for item in items {
-                            unknown |= push(item, out, arrays);
-                        }
-                    }
-                    _ => unknown = true,
-                }
-            }
-            if shape.types.iter().any(|t| *t != JsonType::Array) {
-                out.add(shape);
-            }
-            unknown
-        }
+    fn gather_elements(&self, out: &mut Found<'s>) -> bool {
         let mut arrays = Vec::new();
         let mut unknown = false;
         for shape in &self.shapes {
-            unknown |= push(*shape, out, &mut arrays);
+            unknown |= out.push(*shape, false, &mut arrays);
+        }
+        arrays.clear();
+        let waiting = std::mem::take(&mut out.waiting);
+        for shape in self.some.iter().chain(&waiting) {
+            out.push(*shape, true, &mut arrays);
         }
         unknown
     }
 
     /// The fields available on the (element) shapes, merged by name in first-seen order, each
-    /// with the definitions its shape is read in.
-    pub fn fields(&self) -> Vec<(&'s str, &'s Field, &'s Definitions)> {
-        let shapes = self.elements().shapes;
-        let mut out: Vec<(&'s str, &'s Field, &'s Definitions)> = Vec::new();
+    /// with the definitions its shape is read in, then those that only some of the values are known
+    /// to have ([`Ty::some`]), told so.
+    pub fn fields(&self) -> Vec<(&'s str, &'s Field, &'s Definitions, bool)> {
+        let Ty { shapes, some, .. } = self.elements();
+        let mut out: Vec<(&'s str, &'s Field, &'s Definitions, bool)> = Vec::new();
         for (index, shape) in shapes.iter().enumerate() {
             for (name, field) in &shape.shape.fields {
                 // A shape has each name once: only an earlier shape can have given it already.
                 if !shapes[..index].iter().any(|s| s.fields.contains_key(name)) {
-                    out.push((name, field, shape.defs));
+                    out.push((name, field, shape.defs, false));
+                }
+            }
+        }
+        if some.is_empty() {
+            return out;
+        }
+        let mut names: HashSet<&'s str> = out.iter().map(|(name, ..)| *name).collect();
+        for shape in some {
+            for (name, field) in &shape.shape.fields {
+                if names.insert(name) {
+                    out.push((name, field, shape.defs, true));
                 }
             }
         }
@@ -641,6 +739,13 @@ impl<'s> Ty<'s> {
                 out = out.union(Ty::of(other, shape.defs));
             }
         }
+        let mut some = Gathered::of(out.some);
+        for shape in &elements.some {
+            if let Some(field) = shape.shape.field_shape(name) {
+                some.add_told(Ty::of(field, shape.defs));
+            }
+        }
+        out.some = some.shapes;
         out.undefined = miss.then_some(at);
         out
     }
@@ -747,7 +852,7 @@ impl<'s> Ty<'s> {
         let mut none = self.function || (self.shapes.is_empty() && !self.partial);
         let (mut several, mut some_array, mut empty) = (false, false, false);
         let mut array = !none && !self.partial;
-        let mut shapes = Gathered::default();
+        let mut found = Found::default();
         // `values` with whether each is always there; `many` where each stands for several.
         let mut read = |values: Vec<(Ty<'s>, bool)>, many: bool| {
             let there = |test: &dyn Fn(&Ty<'s>) -> bool| values.iter().any(|(v, t)| *t && test(v));
@@ -757,7 +862,7 @@ impl<'s> Ty<'s> {
             several |= many || values.len() > 1;
             for (value, _) in values {
                 some_array |= value.may_be_array();
-                out.partial |= value.gather_elements(&mut shapes) || value.partial;
+                out.partial |= value.gather_elements(&mut found) || value.partial;
                 out.function |= value.function;
                 out.sifted |= value.sifted;
             }
@@ -793,7 +898,19 @@ impl<'s> Ty<'s> {
                 read(Vec::new(), false);
             }
         }
-        out.shapes = shapes.shapes;
+        out.shapes = found.known.shapes;
+        let some = match self.form {
+            Form::Array => &[],
+            _ => self.some.as_slice(),
+        };
+        for shape in some {
+            let fields = shape.shape.fields.values().map(|f| &f.shape);
+            let values = fields.chain(shape.shape.other_shapes());
+            for value in values.chain(shape.shape.items.as_deref()) {
+                found.some.add_told(Ty::of(value, shape.defs).elements());
+            }
+        }
+        out.some = found.some.shapes;
         out.form = match (array, some_array) {
             (true, _) => Form::Array,
             (false, true) => Form::Either,
@@ -820,31 +937,58 @@ impl<'s> Ty<'s> {
         let mut pending = elements.shapes;
         pending.reverse();
         let mut found = Vec::new();
+        // What some of the values below are, read once all that is known is.
+        let mut some = elements.some;
         while let Some(shape) = pending.pop() {
             if !seen.insert(shape.shape) {
                 continue;
             }
             // Nor is it told what an array holds whose items are not.
             let array = shape.types.contains(&JsonType::Array);
-            out.partial |= shape.types.is_empty() || (array && shape.shape.items.is_none());
+            out.partial |= shape.types.is_empty() || (array && shape.shape.known_items().is_none());
             out.shapes.push(shape);
             let mut below = Vec::new();
-            let children = shape.shape.fields.values().map(|f| &f.shape);
-            let others = shape.shape.other_shapes();
-            // The items of a tuple that any item may follow are known by position only.
-            let positions: &[Shape] = match shape.shape.items {
-                Some(_) => &[],
-                None => &shape.shape.prefix_items,
-            };
-            let items = shape.shape.items.as_deref().into_iter().chain(positions);
-            for child in children.chain(others).chain(items) {
-                out.partial |= members(child, shape.defs, &mut found);
+            for child in inside(shape.shape) {
+                let unknown = members(child, shape.defs, &mut found);
+                out.partial |= unknown;
+                if unknown || found.iter().any(|s| s.types.is_empty()) {
+                    some_of(child, shape.defs, &mut some);
+                }
                 below.append(&mut found);
             }
             pending.extend(below.into_iter().rev());
         }
+        some.reverse();
+        while let Some(shape) = some.pop() {
+            if shape.types.is_empty() || !seen.insert(shape.shape) {
+                continue;
+            }
+            out.some.push(shape);
+            let mut below = Vec::new();
+            for child in inside(shape.shape) {
+                members(child, shape.defs, &mut below);
+                some_of(child, shape.defs, &mut below);
+            }
+            some.extend(below.into_iter().rev());
+        }
         out
     }
+}
+
+/// The shapes of the values one level below those of `shape`, which `**` goes through.
+fn inside(shape: &Shape) -> impl Iterator<Item = &Shape> {
+    let children = shape.fields.values().map(|f| &f.shape);
+    // What a schema says of items is of none where the value is no array.
+    let arrays = shape.types.contains(&JsonType::Array);
+    // The items of a tuple that any item may follow are known by position only.
+    let positions: &[Shape] = match arrays && shape.known_items().is_none() {
+        true => &shape.prefix_items,
+        false => &[],
+    };
+    children
+        .chain(shape.other_shapes())
+        .chain(shape.items.as_deref().filter(|_| arrays))
+        .chain(positions)
 }
 
 /// Signature symbols (`s`, `n`, `a`...), see [`Ty::symbols`].

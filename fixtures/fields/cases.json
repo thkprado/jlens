@@ -107,6 +107,23 @@
       "carrier": {
         "$ref": "carrier.json",
         "description": "Who ships it"
+      },
+      "extra": {
+        "anyOf": [
+          {
+            "type": "object",
+            "required": [
+              "note"
+            ],
+            "properties": {
+              "note": {
+                "type": "string",
+                "description": "A remark"
+              }
+            }
+          },
+          {}
+        ]
       }
     },
     "allOf": [
@@ -167,6 +184,25 @@
       "extensions": {
         "x-attribute-id": 2
       }
+    },
+    {
+      "path": "extra",
+      "typeSummary": "object",
+      "someValues": true,
+      "types": [
+        "object"
+      ],
+      "required": false
+    },
+    {
+      "path": "extra.note",
+      "typeSummary": "string",
+      "someValues": true,
+      "types": [
+        "string"
+      ],
+      "required": false,
+      "description": "A remark"
     },
     {
       "path": "id",

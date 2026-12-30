@@ -182,8 +182,8 @@ fn the_items_of_a_tuple() {
         Some(vec![JsonType::Number, JsonType::String])
     );
     // Draft-07's tuple, with no `additionalItems`: any item may follow, so the items are not
-    // known, as those of `{"type": "array"}`.
-    assert_eq!(types(&schema, "point[]"), None);
+    // known, but for what some of them are, those at a position.
+    assert_eq!(types(&schema, "point[]"), Some(vec![]));
     for (rest, expected) in [
         (
             json!({"additionalItems": false}),
@@ -194,7 +194,8 @@ fn the_items_of_a_tuple() {
             Some(vec![JsonType::Number, JsonType::String]),
         ),
         (json!({"maxItems": 1}), Some(vec![JsonType::Number])),
-        (json!({"maxItems": 2}), None),
+        // One item may follow, and be anything.
+        (json!({"maxItems": 2}), Some(vec![])),
         (
             json!({"unevaluatedItems": {"type": "boolean"}}),
             Some(vec![JsonType::Boolean, JsonType::Number]),

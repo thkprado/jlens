@@ -130,7 +130,8 @@ pub struct Shape {
     /// The shapes of the first items of an array, each by its position: a tuple, as a JSON
     /// Schema's `prefixItems` declares it (or `items` as an array until draft-07). A literal
     /// index inside it, `point[1]`, has the shape of its position; `items` is the shape of
-    /// every item, these included, and is `None` where any item may follow them.
+    /// every item, these included. Where any item may follow them it has no type, and what they
+    /// tell is what some of the items are ([`Shape::some_values`]), or it is `None`.
     #[serde(
         skip_serializing_if = "Vec::is_empty",
         default,
@@ -213,6 +214,19 @@ pub struct Shape {
         serialize_with = "grown"
     )]
     pub other_fields: Option<Box<OtherFields>>,
+    /// What some of the values are, where nothing tells what they all are ([`Shape::types`] is
+    /// empty): the shapes that a branch of a JSON Schema's `anyOf` or `oneOf`, a `then`, an `else`
+    /// or a schema of `dependentSchemas` gives, beside others that say nothing of the value, and for
+    /// the items of an array, those of the positions of a tuple that any item may follow. One of
+    /// the values may have the shape of any of these, of several or of none. Completion, hover and
+    /// [`Schema::fields`] offer what these shapes have, and say that it is of some of the values
+    /// only; no diagnostic, no result type and no [`crate::Uses`] takes it for what the value is.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        default,
+        serialize_with = "grown"
+    )]
+    pub some_values: Vec<Shape>,
     /// The keywords of a JSON Schema whose names begin with `x-` and that jlens does not read
     /// (all but the `x-jlens-*` of [`Schema::to_json_schema`]), as written: an application's
     /// own, such as a stable key for a field. Kept and written back; nothing else reads them.
@@ -260,6 +274,9 @@ pub struct Shape {
     /// What a schema says of the value was left out: nothing is known of it, whatever another says.
     #[serde(skip)]
     pub(crate) lost: bool,
+    /// Of a field: the objects do not have it, as `properties` gives it `false`.
+    #[serde(skip)]
+    pub(crate) absent: bool,
     /// What schemas that hold for some of the values only say of them, where no other tells what
     /// the values are, or what their items are.
     #[serde(skip)]
@@ -308,13 +325,47 @@ impl Shape {
         shape
     }
 
-    /// Whether the shape holds other shapes: fields, items, positions, other fields or conditions.
+    /// Whether the shape holds other shapes: fields, items, positions, other fields, those of some
+    /// of the values or conditions.
     pub(crate) fn holds_shapes(&self) -> bool {
         !self.fields.is_empty()
             || self.items.is_some()
             || !self.prefix_items.is_empty()
             || self.other_fields.is_some()
+            || !self.some_values.is_empty()
             || self.conditions.is_some()
+    }
+
+    /// The shapes inside: of the fields, the items, the positions, the other fields and some of
+    /// the values. Those of the conditions, which a load alone has, are not among them.
+    pub(crate) fn inside(&self) -> impl Iterator<Item = &Shape> {
+        let fields = self.fields.values().map(|field| &field.shape);
+        fields.chain(self.inside_values()).chain(&self.some_values)
+    }
+
+    /// [`Shape::inside`], without those of the fields and of some of the values.
+    pub(crate) fn inside_values(&self) -> impl Iterator<Item = &Shape> {
+        let other = self.other_fields.as_deref();
+        let patterns = other.into_iter().flat_map(|other| &other.patterns);
+        (self.items.as_deref().into_iter())
+            .chain(&self.prefix_items)
+            .chain(patterns.map(|(_, shape)| shape))
+            .chain(other.and_then(|other| other.rest.as_deref()))
+    }
+
+    /// [`Shape::inside`], to change them, with those of some of the values apart: these are of
+    /// the same value.
+    pub(crate) fn inside_mut(&mut self) -> (impl Iterator<Item = &mut Shape>, &mut [Shape]) {
+        let (patterns, rest) = match self.other_fields.as_deref_mut() {
+            Some(other) => (&mut other.patterns[..], other.rest.as_deref_mut()),
+            None => (&mut [][..], None),
+        };
+        let inside = (self.fields.values_mut().map(|field| &mut field.shape))
+            .chain(self.items.as_deref_mut())
+            .chain(&mut self.prefix_items)
+            .chain(patterns.iter_mut().map(|(_, shape)| shape))
+            .chain(rest);
+        (inside, &mut self.some_values)
     }
 
     /// Moves the shapes inside to `pending`, those that hold shapes of their own; the others
@@ -342,6 +393,9 @@ impl Shape {
             if let Some(rest) = rest {
                 keep(*rest);
             }
+        }
+        for shape in std::mem::take(&mut self.some_values) {
+            keep(shape);
         }
         if let Some(conditions) = self.conditions.take() {
             for shape in conditions.said {
@@ -383,6 +437,7 @@ impl Clone for Shape {
             hidden: self.hidden,
             references: self.references.clone(),
             other_fields: self.other_fields.clone(),
+            some_values: self.some_values.clone(),
             extensions: kept::keyword_copies(&self.extensions),
             count: self.count,
             objects: self.objects,
@@ -395,6 +450,7 @@ impl Clone for Shape {
             partial: self.partial,
             elsewhere: self.elsewhere,
             lost: self.lost,
+            absent: self.absent,
             conditions: self.conditions.clone(),
         })
     }
@@ -414,6 +470,17 @@ fn field_copies(fields: &IndexMap<String, Field>) -> IndexMap<String, Field> {
 /// serialized (`grown`), through [`jlens_core::stack::grow`].
 impl PartialEq for Shape {
     fn eq(&self, other: &Self) -> bool {
+        self.is_alike(other)
+            && (self.some_values.is_empty() && other.some_values.is_empty()
+                || !jlens_core::stack::exhausted()
+                    && jlens_core::stack::grow(|| self.some_values == other.some_values))
+    }
+}
+
+impl Shape {
+    /// Whether the two are equal but for what they say of some of the values
+    /// ([`Shape::some_values`]).
+    pub(crate) fn is_alike(&self, other: &Self) -> bool {
         let Shape {
             types,
             fields,
@@ -434,6 +501,7 @@ impl PartialEq for Shape {
             hidden,
             references,
             other_fields,
+            some_values: _,
             extensions,
             count,
             objects,
@@ -446,6 +514,7 @@ impl PartialEq for Shape {
             partial: _,
             elsewhere: _,
             lost: _,
+            absent: _,
             conditions: _,
         } = self;
         if jlens_core::stack::exhausted() {
@@ -684,11 +753,49 @@ pub(crate) fn members<'s>(shape: &'s Shape, defs: &'s Definitions, out: &mut Vec
     unknown || !found
 }
 
+/// Adds to `out` what some of the values of `shape` are, where nothing tells what they all are
+/// ([`Shape::some_values`]): the shapes that those there and in the definitions it refers to stand
+/// for, each of which tells what its values are.
+pub(crate) fn some_of<'s>(shape: &'s Shape, defs: &'s Definitions, out: &mut Vec<Sh<'s>>) {
+    if shape.references.is_empty() && shape.some_values.is_empty() {
+        return;
+    }
+    // Iterative, as a definition may say of some of its values that they are those of another. The
+    // definitions of each come before what some of its values are, as in `Schema::stood_for`.
+    let mut seen: HashSet<*const Shape> = out.iter().map(|s| std::ptr::from_ref(s.shape)).collect();
+    let mut starts = vec![(shape, false)];
+    let mut at = 0;
+    while let Some(&(start, some)) = starts.get(at) {
+        at += 1;
+        let mut pending = vec![start];
+        while let Some(shape) = pending.pop() {
+            if !seen.insert(shape) {
+                continue;
+            }
+            if shape.types.is_empty() {
+                starts.extend(shape.some_values.iter().map(|shape| (shape, true)));
+            } else if some {
+                out.push(Sh { shape, defs });
+            }
+            let definitions = shape.references.iter().rev();
+            pending.extend(definitions.filter_map(|name| defs.get(name)));
+        }
+    }
+}
+
 /// Whether completion leaves out a value of `shape` ([`Shape::hidden`]): the shape hides it,
-/// or every definition it refers to does.
+/// or every definition it refers to does, or all that is known of some of its values.
 pub(crate) fn hidden(shape: &Shape, defs: &Definitions) -> bool {
-    if shape.hidden || shape.references.is_empty() {
-        return shape.hidden;
+    if shape.hidden {
+        return true;
+    }
+    if shape.types.is_empty() && !shape.some_values.is_empty() {
+        let mut some = Vec::new();
+        some_of(shape, defs, &mut some);
+        return !some.is_empty() && some.iter().all(|s| s.hidden);
+    }
+    if shape.references.is_empty() {
+        return false;
     }
     // Of a reference that may be `null` too (OpenAPI's `nullable`), the definitions.
     let (members, _) = members_of(shape, defs);
@@ -705,10 +812,28 @@ pub(crate) fn members_of<'s>(shape: &'s Shape, defs: &'s Definitions) -> (Vec<Sh
     (out, unknown)
 }
 
+/// The shapes `shape` stands for, then what some of its values are ([`some_of`]): all that
+/// completion offers what is inside of.
+pub(crate) fn offered<'s>(shape: &'s Shape, defs: &'s Definitions) -> Vec<Sh<'s>> {
+    let (mut out, _) = members_of(shape, defs);
+    let mut some = Vec::new();
+    some_of(shape, defs, &mut some);
+    out.append(&mut some);
+    out
+}
+
 /// A short type description of `shape` read through its references, as
 /// [`Shape::type_summary`] gives for a shape without them.
 pub(crate) fn summary(shape: &Shape, defs: &Definitions) -> String {
     summary_of(&[(shape, defs)])
+}
+
+/// The [`summary_of`] what is told of a value of which only what some of the values are is
+/// known: of those of `known` that tell it, then of `some`.
+pub(crate) fn summary_of_some(known: &[Sh<'_>], some: &[Sh<'_>]) -> String {
+    let told = known.iter().filter(|s| !s.types.is_empty());
+    let shapes: Vec<_> = told.chain(some).map(|s| (s.shape, s.defs)).collect();
+    summary_of(&shapes)
 }
 
 /// The [`summary`] of a value that has one of `shapes`: `unknown` when one of them says
@@ -789,12 +914,18 @@ pub(crate) fn summary_of(shapes: &[(&Shape, &Definitions)]) -> String {
 enum Step {
     Field(String),
     Items,
+    /// What some of the values are, by its place in [`Shape::some_values`]: it leads to no other
+    /// value, and no path writes it.
+    Some(usize),
 }
 
 impl Step {
     /// The shape this step leads to from `shape`, created where `shape` does not have it.
     fn or_created<'a>(&self, shape: &'a mut Shape) -> &'a mut Shape {
+        // It is told what the values are, from now on.
+        shape.some_values.clear();
         match self {
+            Step::Some(_) => shape,
             Step::Field(name) => {
                 shape.add_type(JsonType::Object);
                 shape.fit_enumeration();
@@ -815,11 +946,20 @@ impl Step {
 
 /// Where a path leads: the definition it is in (`None` for the root), the steps from there,
 /// none of which goes through a reference, and the steps the schema does not have.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Location {
     base: Option<String>,
     steps: Vec<Step>,
     rest: Vec<Step>,
+}
+
+/// One of the shapes that a place stands for ([`Schema::stood_for`]).
+struct Standing<'a> {
+    shape: &'a Shape,
+    /// Where it is.
+    location: Location,
+    /// Whether it is the shape of some of the values only ([`Shape::some_values`]).
+    some: bool,
 }
 
 impl Schema {
@@ -865,7 +1005,9 @@ impl Schema {
     /// `$` is the root). A shape that refers to definitions ([`Shape::references`]) is read
     /// through them, as deep as the path goes: each step is taken from any of the shapes the
     /// one before stands for ([`Schema::members`]), and the answer is the first of those the
-    /// last one stands for. `*` is any field that an object does not list and may have
+    /// last one stands for. Where nothing tells what the values at a step are, the path goes on
+    /// through what some of them are ([`Shape::some_values`]): [`Schema::fields`] tells of each
+    /// path whether it does. `*` is any field that an object does not list and may have
     /// ([`Shape::other_fields`]), as in the paths of [`crate::Uses`]. Those with a pattern or a
     /// position are not read here: `headers./^x-/` is taken for a field of that name, and
     /// `point[0]` leads nowhere.
@@ -873,11 +1015,11 @@ impl Schema {
         // The shape a step leads to, as the schema holds it, and the shapes it stands for:
         // the next step is taken from any of them.
         let mut raw = &self.root;
-        let mut shapes = members_of(raw, &self.definitions).0;
+        let mut shapes = offered(raw, &self.definitions);
         for (name, arrays) in parse_path(path)? {
             let steps = name.as_deref().into_iter().map(Some);
             for step in steps.chain((0..arrays).map(|_| None)) {
-                let mut next = Vec::new();
+                let (mut next, mut some) = (Vec::new(), Vec::new());
                 let mut first = None;
                 for shape in &shapes {
                     let child = match step {
@@ -887,9 +1029,11 @@ impl Schema {
                     if let Some(child) = child {
                         first.get_or_insert(child);
                         members(child, &self.definitions, &mut next);
+                        some_of(child, &self.definitions, &mut some);
                     }
                 }
                 raw = first?;
+                next.append(&mut some);
                 shapes = next;
             }
         }
@@ -928,18 +1072,14 @@ impl Schema {
 
     /// The shape of field `name` of what `shape` stands for.
     fn field<'a>(&'a self, shape: &'a Shape, name: &str) -> Option<&'a Shape> {
-        members_of(shape, &self.definitions)
-            .0
-            .iter()
-            .find_map(|m| m.shape.field_shape(name))
+        let offered = offered(shape, &self.definitions);
+        offered.iter().find_map(|m| m.shape.field_shape(name))
     }
 
     /// The shape of the items of what `shape` stands for.
     fn items<'a>(&'a self, shape: &'a Shape) -> Option<&'a Shape> {
-        members_of(shape, &self.definitions)
-            .0
-            .iter()
-            .find_map(|m| m.shape.items.as_deref())
+        let offered = offered(shape, &self.definitions);
+        offered.iter().find_map(|m| m.shape.items.as_deref())
     }
 
     /// Where `path` leads, as [`Schema::shape_at`] follows it: each step from any of the shapes
@@ -953,31 +1093,28 @@ impl Schema {
             pending.extend(name.map(Step::Field));
             pending.extend((0..arrays).map(|_| Step::Items));
         }
-        let start = Location {
-            base: None,
-            steps: Vec::new(),
-            rest: Vec::new(),
-        };
         // The places the path has led to, each once, in the order `shape_at` takes them.
-        let mut places: Vec<(&Shape, Location)> = vec![(&self.root, start)];
+        let mut places: Vec<(&Shape, Location)> = vec![(&self.root, Location::default())];
         for at in 0..pending.len() {
             let step = &pending[at];
-            let mut next: Vec<(&Shape, Location)> = Vec::new();
+            let (mut next, mut some): (Vec<(&Shape, Location)>, Vec<_>) = (Vec::new(), Vec::new());
             for (shape, location) in &places {
-                for member in self.stood_for(shape) {
+                for member in self.stood_for(shape, location) {
                     let child = match step {
-                        Step::Field(name) => member.fields.get(name).map(|f| &f.shape),
-                        Step::Items => member.items.as_deref(),
+                        Step::Field(name) => member.shape.fields.get(name).map(|f| &f.shape),
+                        Step::Items => member.shape.items.as_deref(),
+                        Step::Some(_) => None,
                     };
                     let Some(child) = child else { continue };
-                    if next.iter().any(|(s, _)| std::ptr::eq(*s, child)) {
+                    if (next.iter().chain(&some)).any(|(s, _)| std::ptr::eq(*s, child)) {
                         continue;
                     }
-                    let mut location = self.within(shape, member, location)?;
+                    let mut location = member.location;
                     location.steps.push(step.clone());
-                    next.push((child, location));
+                    if member.some { &mut some } else { &mut next }.push((child, location));
                 }
             }
+            next.append(&mut some);
             if next.is_empty() {
                 let mut location = self.chosen(&places, Some(step))?;
                 location.rest = pending.split_off(at);
@@ -992,57 +1129,100 @@ impl Schema {
     /// describes: deeper, the schema written would not load.
     fn place(&self, path: &str) -> Option<Location> {
         let location = self.locate(path)?;
-        (location.steps.len() + location.rest.len() <= MAX_LEVELS).then_some(location)
+        let steps = (location.steps.iter()).filter(|step| !matches!(step, Step::Some(_)));
+        (steps.count() + location.rest.len() <= MAX_LEVELS).then_some(location)
     }
 
-    /// The shapes `shape` stands for ([`Schema::members`]), or itself when its references
-    /// lead nowhere.
-    fn stood_for<'a>(&'a self, shape: &'a Shape) -> Vec<&'a Shape> {
-        let members = match shape.references.is_empty() {
-            true => Vec::new(),
-            false => self.members(shape),
+    /// The shapes `shape`, at `location`, stands for ([`Schema::members`]), or itself when its
+    /// references lead nowhere, then those of some of its values ([`some_of`]): each at
+    /// `location`, or in it, or in the definition that it is or is in.
+    fn stood_for<'a>(&'a self, shape: &'a Shape, location: &Location) -> Vec<Standing<'a>> {
+        let itself = |some| Standing {
+            shape,
+            location: location.clone(),
+            some,
         };
-        match members.is_empty() {
-            true => vec![shape],
-            false => members,
+        if shape.references.is_empty() && shape.some_values.is_empty() {
+            return vec![itself(false)];
         }
-    }
-
-    /// Where `member`, one of the shapes `shape` at `location` stands for, is: at `location`
-    /// when it is `shape` itself, otherwise at the start of its definition.
-    fn within(&self, shape: &Shape, member: &Shape, location: &Location) -> Option<Location> {
-        if std::ptr::eq(member, shape) {
-            return Some(location.clone());
+        let mut out = Vec::new();
+        let mut seen: HashSet<*const Shape> = HashSet::new();
+        // The shape, then those of some of the values, in the order they are met.
+        let mut starts = vec![itself(false)];
+        let mut at = 0;
+        while let Some(start) = starts.get_mut(at) {
+            at += 1;
+            let mut pending = vec![Standing {
+                location: std::mem::take(&mut start.location),
+                ..*start
+            }];
+            while let Some(standing) = pending.pop() {
+                let Standing {
+                    shape,
+                    location,
+                    some,
+                } = &standing;
+                if !seen.insert(*shape) {
+                    continue;
+                }
+                if shape.types.is_empty() {
+                    for (index, shape) in shape.some_values.iter().enumerate() {
+                        let mut location = location.clone();
+                        location.steps.push(Step::Some(index));
+                        starts.push(Standing {
+                            shape,
+                            location,
+                            some: true,
+                        });
+                    }
+                }
+                for name in shape.references.iter().rev() {
+                    if let Some(definition) = self.definitions.get(name) {
+                        pending.push(Standing {
+                            shape: definition,
+                            location: Location {
+                                base: Some(name.clone()),
+                                ..Location::default()
+                            },
+                            some: *some,
+                        });
+                    }
+                }
+                let told = !shape.types.is_empty();
+                if told || (shape.references.is_empty() && !some) {
+                    out.push(standing);
+                }
+            }
         }
-        let (name, _) = (self.definitions.iter()).find(|(_, d)| std::ptr::eq(*d, member))?;
-        Some(Location {
-            base: Some(name.clone()),
-            steps: Vec::new(),
-            rest: Vec::new(),
-        })
+        if out.is_empty() {
+            out.push(itself(false));
+        }
+        out
     }
 
     /// Of the shapes `places` stand for, where the path stays when none has `step` (or the
     /// path ends): the first that may take it (an object, an array), or else the first
     /// definition, or else the first.
     fn chosen(&self, places: &[(&Shape, Location)], step: Option<&Step>) -> Option<Location> {
-        let candidates: Vec<(&Shape, &Shape, &Location)> = (places.iter())
+        let mut candidates: Vec<(&Shape, Standing)> = (places.iter())
             .flat_map(|(shape, location)| {
-                (self.stood_for(shape).into_iter()).map(move |member| (*shape, member, location))
+                let standing = self.stood_for(shape, location);
+                standing.into_iter().map(move |member| (*shape, member))
             })
             .collect();
         let may = |member: &Shape| match step {
             Some(Step::Field(_)) => member.types.contains(&JsonType::Object),
             Some(Step::Items) => member.types.contains(&JsonType::Array),
-            None => false,
+            Some(Step::Some(_)) | None => false,
         };
-        let (shape, member, location) = (candidates.iter())
-            .find(|(_, member, _)| may(member))
-            .or_else(|| {
-                (candidates.iter()).find(|(shape, member, _)| !std::ptr::eq(*member, *shape))
-            })
-            .or(candidates.first())?;
-        self.within(shape, member, location)
+        let known = |may: &dyn Fn(&(&Shape, Standing)) -> bool| {
+            (candidates.iter()).position(|c| !c.1.some && may(c))
+        };
+        let at = known(&|(_, member)| may(member.shape))
+            .or_else(|| (candidates.iter()).position(|(_, member)| may(member.shape)))
+            .or_else(|| known(&|(shape, member)| !std::ptr::eq(member.shape, *shape)))
+            .unwrap_or(0);
+        (at < candidates.len()).then(|| candidates.swap_remove(at).1.location)
     }
 
     /// The shape at `location`, with what the schema does not have of it created.
@@ -1055,6 +1235,7 @@ impl Schema {
             shape = match step {
                 Step::Field(name) => &mut shape.fields.get_mut(name)?.shape,
                 Step::Items => shape.items.as_deref_mut()?,
+                Step::Some(index) => shape.some_values.get_mut(*index)?,
             };
         }
         for step in &location.rest {
@@ -1114,6 +1295,19 @@ impl Schema {
                     }
                     for item in prefix_items {
                         pending.push((item, at + 1, true));
+                    }
+                }
+                // Those that a position lists are not those of the items, nor in their order.
+                Step::Some(_) if position && shape.some_values.is_empty() => {
+                    pending.push((shape, at + 1, true));
+                }
+                Step::Some(_) if position => {
+                    let some = shape.some_values.iter_mut();
+                    pending.extend(some.map(|shape| (shape, at + 1, true)));
+                }
+                Step::Some(index) => {
+                    if let Some(some) = shape.some_values.get_mut(*index) {
+                        pending.push((some, at + 1, false));
                     }
                 }
             }
@@ -1228,9 +1422,8 @@ impl Schema {
                         candidates.push(fixed.join("."));
                     }
                     // A misspelt field name.
-                    let names: Vec<&str> = members_of(shape, &self.definitions)
-                        .0
-                        .iter()
+                    let offered = offered(shape, &self.definitions);
+                    let names: Vec<&str> = (offered.iter())
                         .flat_map(|m| m.shape.fields.keys())
                         .map(String::as_str)
                         .collect();
@@ -1414,6 +1607,7 @@ impl Override {
         if let Some(types) = &self.types {
             shape.types = kept_types(types);
             shape.keep_of_types();
+            shape.some_values.clear();
         }
         if let Some(d) = &self.description {
             shape.description = Some(d.clone());
@@ -1849,6 +2043,13 @@ impl Shape {
     pub(crate) fn says_nothing(&self) -> bool {
         std::ptr::eq(self, &*UNKNOWN)
             || (!self.lost && self.conditions.is_none() && *self == *UNKNOWN)
+    }
+
+    /// The shape of the items ([`Shape::items`]), `None` too where all that is known of them is
+    /// what some of them are ([`Shape::some_values`]).
+    pub(crate) fn known_items(&self) -> Option<&Shape> {
+        let nothing = |items: &Shape| !items.some_values.is_empty() && items.is_alike(&UNKNOWN);
+        self.items.as_deref().filter(|items| !nothing(items))
     }
 
     /// The shape of field `name`: listed in [`Shape::fields`], or one of its

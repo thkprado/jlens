@@ -182,5 +182,55 @@ them all.
 What it costs. Of 1,084 schemas of SchemaStore, 1,078 complete at least the fields that they did, and
 six fewer, where a value is told by a condition or by one branch alone: Zarf's is an `if` with its
 `then`, and a document of another version may hold anything. To offer there what some of the values
-have, and warn about none of it, takes a shape that says so to those who read it, and is
-[planned](../architecture/roadmap.md).
+have, and warn about none of it, takes a shape that says so to those who read it: [the next
+amendment](#amendment-what-some-of-the-values-have-041-28).
+
+## Amendment: what some of the values have (0.41 #28)
+
+A warning has to be true of every value, and what is offered to someone who writes `component.` only
+has to be likely. The load kept what serves the first, and lost what serves the second.
+
+1. **What waits beside a place that nothing tells is kept** as `Shape::some_values`, the shapes that some
+   of its values have, instead of being dropped when the load ends. A place whose type is told has none:
+   what waited there is among its own fields, as before. So the two never speak of one place, and what
+   is known of every value reads as it did.
+2. **It is a field of its own, not a flag on the shape.** The alternative was to fill `types` and `fields`
+   as if they held for all, with a flag that they do not. Every reader that forgot the flag would then
+   warn about what is not so. A reader that does not know of `some_values` offers less, and says
+   nothing false.
+3. **Who reads it is a short list**: completion, hover, the values offered after a comparison, and
+   `Schema::fields`. The typing carries it in `Ty::some`, beside the shapes that diagnostics, result
+   types and `uses` go by, whose type is `partial` where there is any.
+4. **Written back, it is `anyOf` with `{}` as its last branch**, which any validator reads as a value of
+   any kind, and this reader as what it was. A keyword of our own would have been shorter, and
+   lost on everyone else.
+5. **A property given `false` is one that the object does not have**, `Shape::absent` until the load ends:
+   a branch that closes a name with `false` takes nothing from another that gives it a type. Where the
+   object says what its other fields are, the name stays listed, as a field of which nothing is known:
+   it would else read as one of those others.
+6. **The items of an open tuple are, some of them, what its positions say.** Any item may follow
+   `prefixItems` that nothing closes, so what every item is stays unknown. Nothing more is written
+   back for them, as a reader finds them again in `prefixItems`; and the list of what some items are
+   starts with the positions, in their order, whatever else told them, so that it reads back as the
+   same list.
+7. **A definition that does not tell its own type is copied into a place that does, twice at most, one
+   copy in another.** Deeper than that, and anywhere inside what some of the values have, the place keeps
+   a reference to it. Such a definition may say, of what is inside its values, that it is one of them
+   too. The first version copied it into its own places, and some schemas grew at each load of what was
+   written back: from 451 bytes to 70 KB in eight.
+
+**A schema written back is not always the same schema when it is read.** 96 in 100 random schemas are
+at once, and all but 1 in 2,000 when they are written and read once more. What is written puts together
+what the first reading took from several places, and a second reading then finds more to say of one of
+them. No reading says what is not so of a document, which the property above holds for the schema written
+back too, and none leaves the schema longer at each turn, which another property holds. To promise more, the
+reader would have to work until nothing changes, at each load, for what 1,005 of SchemaStore's 1,084
+schemas have at once.
+
+**Three more properties hold it.** All that a valid document has, of what the schemas that hold for it
+tell, is offered at its place, so that nothing is dropped again unseen; an expression has the same
+warnings, the same type of result and the same `uses` with the schema as with one from which
+`some_values` was taken; and what is written back and read, again and again, is no longer at each turn.
+
+What is still not offered: what is said beside a `$ref` kept as a definition whose target tells nothing
+of its own type.

@@ -5,9 +5,9 @@
 //! that stores the answer beside an expression can tell, when a new version of the schema
 //! arrives, whether anything the expression uses changed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use jlens_core::reads::{Read, Reads};
 use jlens_core::{Bindings, Expression, HostFunction, clone_json};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,8 @@ use serde_json::Value as JsonValue;
 use crate::kept;
 use crate::service::{LanguageService, field_insert};
 use crate::shape::{
-    Definitions, JsonType, Schema, Sh, Shape, UNKNOWN, in_order, members, members_of, summary,
+    Definitions, JsonType, Schema, Sh, Shape, UNKNOWN, in_order, members, members_of, some_of,
+    summary, summary_of_some,
 };
 
 /// The path of a value itself: the input, or a variable.
@@ -208,6 +209,11 @@ struct Place<'a> {
     written: Vec<Sh<'a>>,
     /// Whether it is a required field; `None` for a path that is not a field.
     required: Option<bool>,
+    /// What some of its values are, where nothing tells what they all are ([`some_of`]): for the
+    /// list of fields alone.
+    some: Vec<Sh<'a>>,
+    /// Whether only some of the values of the place that holds it are known to have it.
+    of_some: bool,
 }
 
 impl<'a> Place<'a> {
@@ -216,6 +222,8 @@ impl<'a> Place<'a> {
             shapes: Some(Vec::new()),
             written: Vec::new(),
             required,
+            some: Vec::new(),
+            of_some: false,
         }
     }
 
@@ -241,8 +249,18 @@ impl<'a> Place<'a> {
     /// says nothing leaves the value not known.
     fn add_other(&mut self, shape: &'a Shape, defs: &'a Definitions) {
         self.add(shape, defs);
-        if *shape == Shape::default() {
+        if shape.is_alike(&UNKNOWN) {
             self.shapes = None;
+        }
+    }
+
+    /// Reads what some of the values are, where nothing tells what they all are.
+    fn read_some(&mut self) {
+        let told = |s: &Sh| !s.types.is_empty();
+        if self.shapes.as_ref().is_none_or(|s| !s.iter().all(told)) {
+            for written in &self.written {
+                some_of(written.shape, written.defs, &mut self.some);
+            }
         }
     }
 }
@@ -273,6 +291,43 @@ fn shapes_of<'a>(shape: &'a Shape, defs: &'a Definitions) -> Option<Vec<Sh<'a>>>
     match members_of(shape, defs) {
         (shapes, false) => Some(shapes),
         _ => None,
+    }
+}
+
+/// The shapes of a value, to look for each of their fields ([`field_of`]).
+struct Having<'a, 's> {
+    shapes: &'s [Sh<'a>],
+    /// Of many closed to other fields, those that list each name: few do.
+    by_name: Option<HashMap<&'a str, Vec<Sh<'a>>>>,
+}
+
+impl<'a, 's> Having<'a, 's> {
+    const FEW: usize = 32;
+
+    fn of(shapes: &'s [Sh<'a>]) -> Self {
+        let many = shapes.len() > Self::FEW && shapes.iter().all(|s| s.other_fields.is_none());
+        let by_name = many.then(|| {
+            let mut by_name: HashMap<&str, Vec<Sh>> = HashMap::new();
+            for shape in shapes {
+                for name in shape.shape.fields.keys() {
+                    by_name.entry(name).or_default().push(*shape);
+                }
+            }
+            by_name
+        });
+        Having { shapes, by_name }
+    }
+
+    fn field(&self, name: &str) -> Option<(Place<'a>, bool)> {
+        let Some(by_name) = &self.by_name else {
+            return field_of(self.shapes, name);
+        };
+        let having = by_name.get(name)?;
+        let mut found = field_of(having, name)?;
+        if having.len() < self.shapes.len() {
+            found.0.required = Some(false);
+        }
+        Some(found)
     }
 }
 
@@ -312,13 +367,22 @@ fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
     })
 }
 
+/// The items that `shape` tells of. `listing` takes for known those of which only what some of them
+/// are is ([`Shape::known_items`]).
+fn items_in(shape: &Shape, listing: bool) -> Option<&Shape> {
+    match listing {
+        true => shape.items.as_deref(),
+        false => shape.known_items(),
+    }
+}
+
 /// The items of a value that may have any of `shapes`; `None` when none is an array of known
 /// items. An array whose items are not known beside one whose items are makes them unknown.
-fn items_of<'a>(shapes: &[Sh<'a>]) -> Option<Place<'a>> {
+fn items_of<'a>(shapes: &[Sh<'a>], listing: bool) -> Option<Place<'a>> {
     let mut found: Option<Place<'a>> = None;
     let mut open = false;
     for shape in shapes {
-        let Some(items) = shape.shape.items.as_deref() else {
+        let Some(items) = items_in(shape.shape, listing) else {
             open |= shape.types.contains(&JsonType::Array);
             continue;
         };
@@ -384,7 +448,7 @@ fn positions_of<'a>(shapes: &[Sh<'a>]) -> Vec<Place<'a>> {
             let mut place = Place::new(None);
             for shape in shapes.iter().filter(|s| s.types.contains(&JsonType::Array)) {
                 let items = shape.shape.prefix_items.get(at);
-                match items.or(shape.shape.items.as_deref()) {
+                match items.or(shape.shape.known_items()) {
                     Some(items) => place.add(items, shape.defs),
                     None => place.shapes = None,
                 }
@@ -397,7 +461,8 @@ fn positions_of<'a>(shapes: &[Sh<'a>]) -> Vec<Place<'a>> {
 /// The paths `read` reaches in a value described by `schema`, each with what the schema has
 /// there and whether it is read whole. `listing` leaves out the hidden fields
 /// ([`Shape::hidden`]) and what is under them, as completion does, and what the schema tells of
-/// no field by its name: what [`add_others`] and [`positions_of`] give.
+/// no field by its name: what [`add_others`] and [`positions_of`] give. It adds what only some of
+/// the values are known to have ([`Place::some`]), which no expression is told to use.
 fn walk<'a>(
     schema: Option<&'a Schema>,
     read: &'a Read,
@@ -435,7 +500,7 @@ fn walk<'a>(
     let mut listed: HashSet<(usize, *const Shape)> = HashSet::new();
     // The shapes that positions had where the same fields were read of them: definitions of
     // tuples lead to one another by many paths.
-    let mut placed: HashSet<(*const Read, *const Shape)> = HashSet::new();
+    let mut placed: HashSet<(usize, *const Shape)> = HashSet::new();
     loop {
         let (next, level) = match pending.pop() {
             Some(next) => (next, None),
@@ -453,11 +518,14 @@ fn walk<'a>(
             },
         };
         let Pending {
-            place,
+            mut place,
             path,
             read,
             arrays,
         } = next;
+        if listing {
+            place.read_some();
+        }
         match (read, &place.shapes) {
             (Some(read @ Read::Fields(fields)), Some(shapes)) => {
                 // A path step maps over arrays: the same fields are read of the items, unless
@@ -468,7 +536,7 @@ fn walk<'a>(
                     .any(|s| arrays.contains(&(s.shape as *const Shape)));
                 let (items, positions) = match again || fields.is_empty() {
                     true => (None, Vec::new()),
-                    false => (items_of(shapes), positions_of(shapes)),
+                    false => (items_of(shapes, listing), positions_of(shapes)),
                 };
                 for (name, field) in fields {
                     let place = match field_of(shapes, name) {
@@ -489,7 +557,7 @@ fn walk<'a>(
                 for (at, place) in positions.into_iter().enumerate() {
                     let mut new = false;
                     for shape in place.shapes.iter().flatten() {
-                        new |= placed.insert((std::ptr::from_ref(read), shape.shape));
+                        new |= placed.insert((std::ptr::from_ref(read).addr(), shape.shape));
                     }
                     if new || place.shapes.is_none() {
                         pending.push(Pending {
@@ -532,27 +600,25 @@ fn walk<'a>(
                     .copied()
                     .filter(|s| listed.insert((whole, s.shape)))
                     .collect();
-                let mut names: Vec<&str> = Vec::new();
-                for shape in &new {
-                    for name in shape.shape.fields.keys() {
-                        if !names.contains(&name.as_str()) {
-                            names.push(name);
-                        }
-                    }
-                }
+                let names: IndexSet<&str> = (new.iter())
+                    .flat_map(|s| s.shape.fields.keys().map(String::as_str))
+                    .collect();
                 let level = (whole, unnamed, depth + 1);
+                let having = Having::of(shapes);
                 for name in names {
-                    match field_of(shapes, name) {
+                    match having.field(name) {
                         Some((_, true)) if listing => {}
-                        Some((place, _)) => {
-                            below.insert((level, join(&path, field_insert(name))), place);
+                        Some((mut inside, _)) => {
+                            inside.of_some = place.of_some;
+                            below.insert((level, join(&path, field_insert(name))), inside);
                         }
                         None => {}
                     }
                 }
-                if new.iter().any(|s| s.items.is_some())
-                    && let Some(items) = items_of(shapes)
+                if new.iter().any(|s| items_in(s.shape, listing).is_some())
+                    && let Some(mut items) = items_of(shapes, listing)
                 {
+                    items.of_some = place.of_some;
                     below.insert((level, format!("{path}[]")), items);
                 }
                 if !new.is_empty() && !listing {
@@ -564,6 +630,36 @@ fn walk<'a>(
                 }
             }
             (Some(Read::Whole) | None, None) => {}
+        }
+        if !place.some.is_empty() {
+            // After all that is known of every value, which it leads to none of.
+            let (whole, _, depth) = level.unwrap_or((wholes.max(1), true, 0));
+            let level = (whole, true, depth + 1);
+            let known = place.shapes.iter().flatten();
+            let mut names: HashSet<&str> = (known.clone())
+                .flat_map(|s| s.shape.fields.keys().map(String::as_str))
+                .collect();
+            let items = known.clone().any(|s| s.shape.items.is_some());
+            let new: Vec<Sh> = (place.some.iter().copied())
+                .filter(|s| listed.insert((whole, s.shape)))
+                .collect();
+            let having = Having::of(&place.some);
+            for name in new.iter().flat_map(|s| s.shape.fields.keys()) {
+                if names.insert(name)
+                    && let Some((mut inside, false)) = having.field(name)
+                {
+                    inside.required = Some(false);
+                    inside.of_some = true;
+                    below.insert((level, join(&path, field_insert(name))), inside);
+                }
+            }
+            if !items
+                && new.iter().any(|s| s.items.is_some())
+                && let Some(mut items) = items_of(&place.some, listing)
+            {
+                items.of_some = true;
+                below.insert((level, format!("{path}[]")), items);
+            }
         }
         let key = if path.is_empty() {
             ROOT.to_owned()
@@ -587,6 +683,12 @@ pub struct ListedField {
     /// The types, as completion and hover give them (`array<object>`, `string | null`);
     /// `unknown` when the schema gives none.
     pub type_summary: String,
+    /// What this tells is of some of the values only, and nothing tells what they all are
+    /// ([`Shape::some_values`]): the types, the enumeration and the rest are those that some of
+    /// them have, or, under such a value, those of a field or of items that only some of them are
+    /// known to have. One of the others may be anything, and no warning is given for it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub some_values: bool,
     /// The types the schema gives the value; none when it gives none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<JsonType>,
@@ -629,8 +731,21 @@ pub struct ListedField {
 
 impl ListedField {
     fn of(path: String, place: &Place) -> ListedField {
-        let shapes = place.shapes.as_deref();
-        let all = || place.written.iter().chain(shapes.into_iter().flatten());
+        let known = place.shapes.as_deref();
+        let told = known.iter().copied().flatten();
+        let some: Vec<Sh> = (told.filter(|s| !s.types.is_empty()))
+            .chain(&place.some)
+            .copied()
+            .collect();
+        let shapes = match place.some.is_empty() {
+            true => known,
+            false => Some(some.as_slice()),
+        };
+        let all = || {
+            (place.written.iter())
+                .chain(known.into_iter().flatten())
+                .chain(&place.some)
+        };
         let mut field = match shapes {
             Some(shapes) => {
                 let described = Use::of(shapes);
@@ -646,6 +761,9 @@ impl ListedField {
             None => ListedField::default(),
         };
         field.path = path;
+        field.some_values = place.of_some || !place.some.is_empty();
+        // Another value is of none of these.
+        field.closed &= !field.some_values;
         field.required = place.required;
         field.label = all().find_map(|s| s.label.clone());
         field.description = all().find_map(|s| s.description.clone());
@@ -659,6 +777,7 @@ impl ListedField {
         }
         field.type_summary = match shapes {
             None => "unknown".to_owned(),
+            Some(_) if !place.some.is_empty() => summary_of_some(&[], &some),
             Some(_) => {
                 let mut parts: Vec<String> = Vec::new();
                 for written in &place.written {
@@ -709,7 +828,9 @@ impl Schema {
     ///
     /// The paths are those of [`LanguageService::uses`] for an expression that reads the whole
     /// value, but those of what the schema describes without a name (`prices.*`, `point[0]`): `$`
-    /// is the value itself, and a recursive schema is listed down to where it repeats.
+    /// is the value itself, and a recursive schema is listed down to where it repeats. Those of
+    /// what only some of the values are known to have are listed too, and say so
+    /// ([`ListedField::some_values`]), which no answer of [`LanguageService::uses`] has.
     ///
     /// ```
     /// use jlens_schema::Schema;
@@ -1277,10 +1398,13 @@ mod tests {
                 "point[1].name": {"unknown": true, "whole": true}
             })
         );
-        // The list of the fields has those alone.
-        let fields: Vec<String> = schema.fields().into_iter().map(|f| f.path).collect();
+        // The list of the fields has those alone, and what some of the items have, those at a
+        // position.
+        let fields = schema.fields().into_iter().map(|f| (f.path, f.some_values));
+        let (some, fields): (Vec<_>, Vec<_>) = fields.partition(|(_, some)| *some);
+        let paths = |of: Vec<(String, bool)>| of.into_iter().map(|(p, _)| p).collect::<Vec<_>>();
         assert_eq!(
-            fields,
+            paths(fields),
             [
                 "$",
                 "closed",
@@ -1291,6 +1415,7 @@ mod tests {
                 "prices"
             ]
         );
+        assert_eq!(paths(some), ["point[]", "point[].`*`"]);
     }
 
     /// Tuples of definitions that lead to one another by a number of paths that doubles at each:

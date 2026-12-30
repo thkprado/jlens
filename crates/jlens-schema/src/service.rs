@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use crate::shape::{
-    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, in_order, members_of, same_value,
-    summary, summary_of,
+    Definitions, Field, JsonType, Schema, Sh, Shape, hidden, in_order, members_of, offered,
+    same_value, some_of, summary, summary_of, summary_of_some,
 };
 use crate::typing::{Event, Form, Scope, Symbols, Ty, Walker, built_ins, declared_result};
 
@@ -841,6 +841,17 @@ pub(crate) fn is_word_char(c: char) -> bool {
     !c.is_whitespace() && !OPERATOR_CHARS.contains(c)
 }
 
+/// `items` in the order of their keys, those of the same key as they were. One sort, of the keys,
+/// serves every type: the standard one is 5 KB of WebAssembly for each type that it sorts.
+pub(crate) fn sorted<T>(items: Vec<T>, key: impl Fn(&T) -> (u64, u64)) -> Vec<T> {
+    let keys = items.iter().map(key).enumerate();
+    let mut keys: Vec<(u64, u64, usize)> = keys.map(|(at, (a, b))| (a, b, at)).collect();
+    keys.sort_unstable();
+    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    let order = keys.into_iter().map(|(_, _, at)| at);
+    order.filter_map(|at| items[at].take()).collect()
+}
+
 /// The name of a step as written: from where the step starts to the end of its token, with
 /// its backquotes or quotes.
 fn name_span(node: &Node) -> Span {
@@ -866,19 +877,38 @@ pub(crate) fn field_insert(name: &str) -> String {
     }
 }
 
+/// The shape that one of the shapes of a value gives to a field, with the field where it lists it.
+type Given<'s> = (&'s Shape, &'s Definitions, Option<&'s Field>);
+
+/// What `shapes` give to the field `name`, as the typing reads it ([`Ty::field`]): those that list
+/// it, and those open to it.
+fn given_by<'s>(shapes: &[Sh<'s>], name: &str) -> impl Iterator<Item = Given<'s>> {
+    shapes
+        .iter()
+        .filter_map(move |s| match s.shape.fields.get(name) {
+            Some(field) => Some((&field.shape, s.defs, Some(field))),
+            None => (s.shape.other_field(name)).map(|other| (other, s.defs, None)),
+        })
+}
+
 fn shape_docs(shape: &Shape, defs: &Definitions, field: Option<&Field>) -> Option<String> {
     let mut parts = Vec::new();
     // A shape that refers to a definition is described by its own label and description, or
     // by the definition's; the rest is the definition's.
-    let first = members_of(shape, defs)
-        .0
-        .iter()
+    let definition = (members_of(shape, defs).0.iter())
         .find(|m| !std::ptr::eq(m.shape, shape))
         .map_or(shape, |m| m.shape);
-    if let Some(label) = shape.label.as_ref().or(first.label.as_ref()) {
+    // Where nothing tells what the values are, by what some of them are: by the first of these.
+    let mut some = Vec::new();
+    if definition.types.is_empty() {
+        some_of(shape, defs, &mut some);
+    }
+    let first = some.first().map_or(definition, |s| s.shape);
+    let described = [shape, definition, first];
+    if let Some(label) = described.iter().find_map(|s| s.label.as_ref()) {
         parts.push(format!("**{label}**"));
     }
-    if let Some(d) = shape.description.as_ref().or(first.description.as_ref()) {
+    if let Some(d) = described.iter().find_map(|s| s.description.as_ref()) {
         parts.push(d.clone());
     }
     let shape = first;
@@ -897,8 +927,15 @@ fn shape_docs(shape: &Shape, defs: &Definitions, field: Option<&Field>) -> Optio
     if let Some(domain) = &shape.domain {
         parts.push(format!("Domain: `{domain}`"));
     }
-    if let Some(values) = &shape.enumeration {
-        let v: Vec<String> = values.iter().map(|v| format!("`{v}`")).collect();
+    let mut values = shape.enumeration.as_ref().map(|v| v.iter().collect());
+    if some.iter().skip(1).any(|s| s.enumeration.is_some()) {
+        values = Some(enumeration(some.iter().copied()));
+    }
+    if let Some(values) = values {
+        let v: Vec<String> = values
+            .iter()
+            .map(|v: &&JsonValue| format!("`{v}`"))
+            .collect();
         parts.push(format!("Values: {}", v.join(", ")));
     } else if !shape.examples.is_empty() {
         let v: Vec<String> = shape.examples.iter().map(|v| format!("`{v}`")).collect();
@@ -917,6 +954,9 @@ struct Probe<'s> {
     /// The enumeration of the left-hand side of the comparison whose right-hand side is the
     /// cursor, or that of `in` whose array holds it.
     values: Vec<&'s JsonValue>,
+    /// How many of these a shape known lists, the first: the others are those of some of the
+    /// values only ([`Ty::some`]).
+    known: usize,
     /// The literals already in that array.
     listed: Vec<JsonValue>,
     /// The shape of that left-hand side that has an open domain.
@@ -1041,26 +1081,30 @@ fn literal_value(node: &Node) -> Option<JsonValue> {
 
 /// The values of a type's enumerations, and of its arrays' items, in order and without repeats.
 /// A shape that declares no type (a bare `const`) counts too.
-fn enumeration<'s>(ty: &Ty<'s>) -> Vec<&'s JsonValue> {
+fn enumeration<'s>(shapes: impl Iterator<Item = Sh<'s>>) -> Vec<&'s JsonValue> {
+    distinct(shapes.flat_map(|shape| shape.shape.enumeration.iter().flatten()))
+}
+
+/// `values` in order, each once.
+fn distinct<'s>(values: impl Iterator<Item = &'s JsonValue>) -> Vec<&'s JsonValue> {
     let mut out: Vec<&'s JsonValue> = Vec::new();
-    for shape in ty.shapes.iter().copied().chain(ty.elements().shapes) {
-        for value in shape.shape.enumeration.iter().flatten() {
-            if !out.contains(&value) {
-                out.push(value);
-            }
+    for value in values {
+        if !out.contains(&value) {
+            out.push(value);
         }
     }
     out
 }
 
-/// The first shape of a type, or of its arrays' items, with an open domain.
-fn domain_shape<'s>(ty: &Ty<'s>) -> Option<&'s Shape> {
-    ty.shapes
-        .iter()
-        .copied()
-        .chain(ty.elements().shapes)
-        .find(|shape| shape.domain.is_some())
-        .map(|shape| shape.shape)
+/// The shapes of a type and those of its arrays' items, then those of some of its values and of
+/// their items ([`Ty::some`]), with how many the first are.
+fn offered_shapes<'s>(ty: &Ty<'s>) -> (Vec<Sh<'s>>, usize) {
+    let mut shapes = ty.shapes.clone();
+    let mut elements = ty.elements();
+    shapes.append(&mut elements.shapes);
+    let known = shapes.len();
+    shapes.extend(ty.some.iter().copied().chain(elements.some));
+    (shapes, known)
 }
 
 /// The path of `target`, found by identity, among the shapes of `schema`: `a.b[].c`. A shape
@@ -1074,7 +1118,7 @@ fn shape_path(schema: &Schema, target: &Shape) -> Option<String> {
         if std::ptr::eq(shape, target) {
             return Some(path);
         }
-        for member in members_of(shape, &schema.definitions).0.into_iter().rev() {
+        for member in offered(shape, &schema.definitions).into_iter().rev() {
             if std::ptr::eq(member.shape, target) {
                 return Some(path);
             }
@@ -1759,28 +1803,27 @@ pub fn value_literal(value: &JsonValue, quote: char) -> String {
 /// Completion items for `values`, but those already `listed`, that start with `prefix` (ignoring
 /// case; a string is matched without its quotes).
 fn value_items(
-    values: &[&JsonValue],
-    listed: &[JsonValue],
+    probe: &Probe<'_>,
+    kept: impl Fn(&JsonValue) -> bool,
     prefix: &str,
     quote: char,
 ) -> Vec<CompletionItem> {
     let lower = prefix.to_lowercase();
-    values
-        .iter()
-        .filter(|v| !listed.iter().any(|l| same_value(l, v)))
-        .filter(|v| {
+    (probe.values.iter().enumerate())
+        .filter(|(_, v)| kept(v) && !probe.listed.iter().any(|l| same_value(l, v)))
+        .filter(|(_, v)| {
             let text = match v {
                 JsonValue::String(s) => s.clone(),
                 other => other.to_string(),
             };
             text.to_lowercase().starts_with(&lower)
         })
-        .map(|v| {
+        .map(|(at, v)| {
             let literal = value_literal(v, quote);
             CompletionItem {
                 label: literal.clone(),
                 kind: CompletionKind::Value,
-                detail: None,
+                detail: (at >= probe.known).then(|| "some values".to_owned()),
                 documentation: None,
                 insert_text: literal,
             }
@@ -2006,8 +2049,11 @@ impl LanguageService {
                 cur = cur.items();
             }
             if cur.shapes.is_empty() {
-                // A path the schema does not have.
-                cur = Ty::data();
+                // A path the schema does not have, but for some of the values.
+                cur = Ty {
+                    some: cur.some,
+                    ..Ty::data()
+                };
             }
         }
         (cur, parents)
@@ -2084,16 +2130,11 @@ impl LanguageService {
                     '"'
                 };
                 let prefix = &text[start + 1..offset];
-                let strings: Vec<&serde_json::Value> = probe
-                    .values
-                    .iter()
-                    .copied()
-                    .filter(|v| v.is_string())
-                    .collect();
+                let strings = |v: &JsonValue| v.is_string();
                 let range = Span::new(start, end);
                 return Completions {
                     range,
-                    items: value_items(&strings, &probe.listed, prefix, quote),
+                    items: value_items(&probe, strings, prefix, quote),
                     value_request: self.value_request(&probe, prefix, range, quote),
                 };
             }
@@ -2199,7 +2240,7 @@ impl LanguageService {
         let mut items = Vec::new();
         let mut value_request = None;
         if !variable_mode && !after_dot {
-            items.extend(value_items(&probe.values, &probe.listed, prefix, '"'));
+            items.extend(value_items(&probe, |_| true, prefix, '"'));
             value_request = self.value_request(&probe, prefix, range, '"');
         }
         if variable_mode {
@@ -2269,12 +2310,8 @@ impl LanguageService {
             return None;
         }
         let schema = self.schema.as_ref()?;
-        let path = lhs
-            .shapes
-            .iter()
-            .copied()
-            .chain(lhs.elements().shapes)
-            .find_map(|shape| shape_path(schema, shape.shape))?;
+        let (shapes, _) = offered_shapes(lhs);
+        let path = (shapes.iter()).find_map(|shape| shape_path(schema, shape.shape))?;
         Some(ValueCondition { path, values })
     }
 
@@ -2317,9 +2354,12 @@ impl LanguageService {
                     _ => None,
                 };
                 if let Some(listed) = listed {
-                    probe.values = enumeration(lhs);
+                    let (shapes, known) = offered_shapes(lhs);
+                    probe.values = enumeration(shapes.iter().copied());
+                    probe.known = enumeration(shapes[..known].iter().copied()).len();
                     probe.listed = listed;
-                    probe.domain = domain_shape(lhs);
+                    let domain = shapes.iter().find(|shape| shape.domain.is_some());
+                    probe.domain = domain.map(|shape| shape.shape);
                     probe.in_array = matches!(rhs.kind, NodeKind::Array { .. });
                 }
             }
@@ -2338,25 +2378,26 @@ impl LanguageService {
             return Vec::new();
         };
         let lower = prefix.to_lowercase();
-        let mut fields: Vec<(&str, &Field, &Definitions)> = ctx
-            .fields()
-            .into_iter()
-            .filter(|(name, f, defs)| {
-                !hidden(&f.shape, defs) && name.to_lowercase().starts_with(&lower)
-            })
-            .collect();
-        // Required fields first, then by how often they occur; ties keep schema order.
-        fields.sort_by(|a, b| {
-            b.1.required
-                .cmp(&a.1.required)
-                .then(b.1.presence.total_cmp(&a.1.presence))
+        let fields = ctx.fields().into_iter().filter(|(name, f, defs, _)| {
+            name.to_lowercase().starts_with(&lower) && !hidden(&f.shape, defs)
         });
-        fields
+        // Those of some of the values only last; required fields first, then by how often they
+        // occur, whose bits are in the order of the numbers from zero on; ties keep schema order.
+        let order = |(_, f, _, some): &(_, &Field, _, bool)| {
+            let group = 2 * u64::from(*some) + u64::from(!f.required);
+            (group, !f.presence.max(0.0).to_bits())
+        };
+        sorted(fields.collect(), order)
             .into_iter()
-            .map(|(name, f, defs)| CompletionItem {
+            .map(|(name, f, defs, some)| CompletionItem {
                 label: name.to_owned(),
                 kind: CompletionKind::Field,
-                detail: Some(summary(&f.shape, defs)),
+                detail: Some(match &f.shape {
+                    shape if some || shape.types.is_empty() || !shape.references.is_empty() => {
+                        field_summary(&Ty::of(shape, defs), some)
+                    }
+                    shape => summary(shape, defs),
+                }),
                 documentation: shape_docs(&f.shape, defs, Some(f)),
                 insert_text: field_insert(name),
             })
@@ -2591,8 +2632,7 @@ impl LanguageService {
         out.extend(moved.into_iter().map(|(_, d)| d));
         out.extend(unknown.into_iter().map(|u| u.diagnostic(&assigned)));
         out.extend(self.regexes.diagnostics(&ast));
-        out.sort_by_key(|d| d.span.start);
-        out
+        sorted(out, |d| (d.span.start as u64, 0))
     }
 
     /// Information about the field, variable or function at `offset`.
@@ -2613,15 +2653,11 @@ impl LanguageService {
                 node, name, ctx, ..
             } => {
                 let span = name_span(node);
-                // The shapes that give the field, as the typing reads it ([`Ty::field`]): those
-                // that list it, and those open to it, with the shape they give it.
                 let elements = ctx.elements();
-                let given: Vec<(&Shape, &Definitions, Option<&Field>)> = (elements.shapes.iter())
-                    .filter_map(|s| match s.shape.fields.get(name) {
-                        Some(f) => Some((&f.shape, s.defs, Some(f))),
-                        None => (s.shape.other_field(name)).map(|other| (other, s.defs, None)),
-                    })
-                    .collect();
+                let mut given: Vec<Given<'_>> = given_by(&elements.shapes, name).collect();
+                // Then those of some of the values only.
+                let known = given.len();
+                given.extend(given_by(&elements.some, name));
                 // The documentation of the first that lists it, or of the first.
                 let first = given.iter().find(|g| g.2.is_some()).or(given.first());
                 let contents = match first {
@@ -2631,15 +2667,22 @@ impl LanguageService {
                     Some((other, _, None))
                         if given.len() == 1
                             && other.types.is_empty()
-                            && other.references.is_empty() =>
+                            && other.references.is_empty()
+                            && other.some_values.is_empty() =>
                     {
                         format!("`{name}`")
                     }
                     Some(&(shape, defs, field)) => {
                         let shapes: Vec<(&Shape, &Definitions)> =
                             given.iter().map(|&(s, d, _)| (s, d)).collect();
-                        // A context that may be anything may give the field any value too.
-                        let summary = if elements.partial {
+                        // What the field is of some of the values is asked only where one says so.
+                        let some = given.len() > known
+                            || (given.iter()).any(|&(s, d, _)| !Ty::of(s, d).some.is_empty());
+                        let summary = if some {
+                            let value = ctx.field(name, Span::default());
+                            field_summary(&value, given.len() > known)
+                        } else if elements.partial {
+                            // A context that may be anything may give the field any value too.
                             "unknown".to_owned()
                         } else {
                             summary_of(&shapes)
@@ -2839,24 +2882,49 @@ fn mismatch(
     args.get(good_to).copied().flatten().map(|_| good_to)
 }
 
+/// What says that a type is that of some of the values only.
+const SOME_VALUES: &str = " (some values)";
+
+/// The type of a field, as hover and completion show it, one that only `some` of the objects are
+/// known to have where that says so: where nothing tells what all its values are, what some of
+/// them are ([`Ty::some`]), and that it is so.
+fn field_summary(ty: &Ty<'_>, some: bool) -> String {
+    let mut summary = match ty.some.is_empty() {
+        true if ty.partial => "unknown".to_owned(),
+        _ => summary_of_some(&ty.shapes, &ty.some),
+    };
+    if some || !ty.some.is_empty() {
+        summary.push_str(SOME_VALUES);
+    }
+    summary
+}
+
 /// The type of a variable, as hover and completion show it: its one shape, an array of it, or
-/// either; `None` when the type is not fully known or has several shapes.
+/// either; `None` when the type is not fully known or has several shapes. Where one shape is all
+/// that is known of some of its values ([`Ty::some`]), that one, and that it is so.
 fn variable_summary(ty: &Ty<'_>) -> Option<String> {
+    let of_some = !ty.some.is_empty();
+    let told = |s: &&Sh<'_>| !(of_some && s.types.is_empty());
+    let shapes = || ty.shapes.iter().filter(told).chain(&ty.some);
     // A number is one that may have a fraction, whatever else is known to have none.
-    let number = ty.shapes.iter().any(|s| s.types == [JsonType::Number]);
-    let mut shapes = (ty.shapes.iter()).filter(|s| !(number && s.types == [JsonType::Integer]));
+    let number = shapes().any(|s| s.types == [JsonType::Number]);
+    let mut shapes = shapes().filter(|s| !(number && s.types == [JsonType::Integer]));
     let (Some(shape), None) = (shapes.next(), shapes.next()) else {
         return None;
     };
-    if ty.partial || ty.function {
+    if ty.partial && !of_some || ty.function {
         return None;
     }
     let one = summary(shape.shape, shape.defs);
-    Some(match ty.form {
+    let mut out = match ty.form {
         Form::Value => one,
         Form::Array => format!("array<{one}>"),
         Form::Either => format!("{one} | array<{one}>"),
-    })
+    };
+    if of_some {
+        out.push_str(SOME_VALUES);
+    }
+    Some(out)
 }
 
 /// `a string`, `an array of numbers or strings`, `a number or null`...

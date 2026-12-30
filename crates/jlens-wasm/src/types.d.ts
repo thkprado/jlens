@@ -680,6 +680,11 @@ export interface ListedField {
   path: string;
   /** The types as completion and hover give them (`array<object>`, `string | null`); `unknown` when the schema gives none. */
   typeSummary: string;
+  /**
+   * What this tells is of some of the values only, as nothing tells what they all are: another may
+   * be anything, and no warning is given for it.
+   */
+  someValues?: true;
   /** The types the schema gives the value; absent when it gives none. */
   types?: JsonType[];
   /** Whether the object that holds the field requires it; absent for the value itself and the items of an array. */

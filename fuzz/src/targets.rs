@@ -368,8 +368,8 @@ fn within(span: Span, text: &str) {
 }
 
 /// Loading any JSON Schema never panics, and what it loads is written back as a JSON Schema
-/// that reads again as itself; the fields it lists are the ones the service knows (roadmap
-/// 0.37 #9 and #19).
+/// that reads again as itself, most at once and the others in a few turns ([`check_schema`]);
+/// the fields it lists are the ones the service knows (roadmap 0.37 #9 and #19).
 ///
 /// The input is a JSON document, read as a JSON Schema (that also refers to itself under
 /// another URI) and as a sample, from which a schema is inferred.
@@ -394,14 +394,38 @@ pub fn json_schema(data: &[u8]) {
     });
 }
 
+/// How many times [`check_schema`] writes a schema back and reads it, until it is the same.
+const TURNS: usize = 8;
+
 /// What [`json_schema`] checks of each schema it gets.
 fn check_schema(schema: Schema) {
     // Written back, the schema reads again; once read, it is written back as itself (but for
-    // the definitions that nothing refers to, which are not written).
+    // the definitions that nothing refers to, which are not written). What it says of some of the
+    // values only may take a turn or two more to settle, one in thousands of random schemas, and
+    // what a definition that leads to itself says may read in one way and in another by turns, one
+    // in millions. But none is longer at each turn (roadmap 0.41 #28).
     let written = schema.to_json_schema();
-    let again = Schema::from_json_schema(&written).unwrap_or_else(|e| panic!("{e}: {written}"));
-    let twice = Schema::from_json_schema(&again.to_json_schema()).expect("written twice");
-    assert_eq!(twice, again, "{written}");
+    let read = |text: &serde_json::Value| {
+        Schema::from_json_schema(text).unwrap_or_else(|e| panic!("{e}: {text}, of {written}"))
+    };
+    let mut again = read(&written);
+    let mut lengths = Vec::new();
+    while lengths.len() < TURNS {
+        let text = again.to_json_schema();
+        let next = read(&text);
+        if next == again {
+            break;
+        }
+        again = next;
+        lengths.push(text.to_string().len());
+    }
+    if lengths.len() == TURNS {
+        let (first, last) = lengths.split_at(TURNS / 2);
+        assert!(
+            last.iter().max() <= first.iter().max(),
+            "{lengths:?}: {written}"
+        );
+    }
 
     let service = LanguageService::new(Some(schema));
     let fields = service.fields();

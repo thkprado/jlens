@@ -30,6 +30,15 @@ All notable changes are recorded here. The format follows
   `additionalProperties` describes, `headers./^x-/` for those of a pattern of `patternProperties`,
   `point[0]` for the item at a position of a tuple, and `minItems`, the fewest items an array has
   (`Use::min_items` in Rust, `minItems()` in Java). `changes` and `jlens schema changes` compare them.
+- Completion, hover and the list of fields have [what some of the values
+  have](docs/src/guides/schema.md#what-some-of-the-values-have), and say that it is so (0.41 #28). Where a
+  schema tells what a value is by an `if` with its `then` alone, or by a branch of `anyOf` beside one that
+  takes any value, `component.` offers `kind`, `string (some values)`, and `component.kind = ` its values.
+  So do the items of a tuple that any item may follow, by what its positions say. Nothing is warned about
+  it, and neither the type of a result nor `uses` tells of it. Of SchemaStore's
+  1,084 schemas, completion offers more than 0.40.0 at 2,421 places. In Rust these are the shapes of
+  `Shape::some_values`, which `to_json_schema` writes as branches of `anyOf` beside `{}`; in the list of
+  fields, `ListedField::some_values`, `someValues` in JSON and in TypeScript, `someValues()` in Java.
 
 ### Fixed
 
@@ -183,9 +192,14 @@ All notable changes are recorded here. The format follows
   `anyOf` or `oneOf`, `then`, `else`, a schema of `dependentSchemas`. A field had the type that one of them
   gives it, whatever the rest of the schema says of it: where `value` is a string or a number, and a number
   in the branch of `"kind": "number"`, `value = "abc"` was warned as never true (`W0210`). A value, a field
-  or an item that one of them leaves to be anything is not known now, and nothing is warned about it. Where
-  no more is told of a value, the fields inside it are not offered by completion either: in six of
-  SchemaStore's 1,084 schemas, such as one that is all an `if` with its `then`.
+  or an item that one of them leaves to be anything is not known now, and nothing is warned about it.
+  Completion offers what they tell of it, marked as what some of the values have (0.41 #28, above). A
+  `minItems` or a `maxItems` beside one of several `$ref`s to a recursive definition was taken for all of them,
+  and is of the arrays of that one (0.41 #28).
+- `"marker": false` in `properties` says that the object has no `marker` (0.41 #28). It was read as a field
+  that may be anything, so that beside a branch where it is a string nothing was known of it: it is a
+  string where it is there, and a name that the schema lacks (`W0201`) in an object that lists other fields
+  and leaves no more open.
 - A name that only some of a schema's parts require is a field that the object may have (0.41 #16): with
   `"anyOf": [{"required": ["email"]}, {"required": ["phone"]}]`, `email` was warned as one that the schema
   lacks (`W0201`). So are the names that `then`, `else`, `dependentSchemas` and `dependentRequired` give, and
@@ -321,11 +335,11 @@ All notable changes are recorded here. The format follows
   less when it indents them (0.41 #13). `clone_json` takes 7 to 36% less for records, and 16% more for a value
   nested 1,000 levels deep; `$string` takes 1 to 12% less for records, and a third of the time for long texts.
 - The VS Code extension bundles `minimatch` 11.0.22, instead of 11.0.12 (0.41 #1).
-- Loading a JSON Schema takes 14 to 31% less time on an Apple M1 (0.41 #16): 2,000 definitions that lead back to
-  one another 23.0 ms, where they took 32.3, and a schema in 100 documents 9.6 ms, where it took 13.8. In the
-  WebAssembly package it takes 10 to 11% less. There a diagnosis, a completion or a hover takes 12 to 13%
-  more, 5 to 6 µs, and an inference 10%, as the part that reads schemas is now optimized for its size alone,
-  which keeps the module as large as it was.
+- Loading a JSON Schema takes 25 to 29% less time on an Apple M1 (0.41 #16, #28): 2,000 definitions that lead back
+  to one another 24.2 ms, where they took 32.3, and a schema in 100 documents 9.7 ms, where it took 13.8. One of 300
+  branches, each with fields of its own, takes as long as it did. In the WebAssembly package a load takes from 5%
+  less to 6% more, and a diagnosis, a completion or a hover 15 to 24% more, 9 to 12 µs, as the part that reads
+  schemas is now optimized for its size alone, which keeps the module as large as it was.
 - `jlens schema result`, `LanguageService::result_type` and a hover tell `integer` of a number that surely has
   no fraction, and `number` of one that may have (0.41 #17): `$count(items)` is an `integer`, and so is
   `qty * 2` where `qty` is.
@@ -336,6 +350,12 @@ All notable changes are recorded here. The format follows
   and those about one with a transform a third less. `*` and `**` over an object of many fields take time in
   proportion to them, and so does the completion after them: with 1,600 fields the warnings about `x.*` took
   1.45 ms, and take 0.23.
+
+- `Shape` and `ListedField` have a field more in Rust, `some_values`, and Java's record `ListedField` a
+  component more, `someValues`, after `typeSummary` (0.41 #28): code that writes one whole has to give it.
+- A completion takes up to 8% more time (0.41 #28), and longer where a schema tells more than it did: 13 µs on an
+  Apple M1 for the 23 fields of a component of Zarf's schema, of which it offered none. The list of the fields of an
+  object with thousands of them takes time in proportion to them: 48 ms for 20,000, where it took 443.
 
 ### Step counts
 

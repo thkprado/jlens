@@ -189,7 +189,8 @@ Some keywords hold schemas that speak of some of the values only: the branches o
 all the values: where another leaves a value, a field or an item to be anything, it is not known,
 and nothing is warned about it. Where the value is known to be an object, the fields that one of
 them lists or requires are fields that it may have, which completion offers and no diagnostic
-takes for unknown.
+takes for unknown. Where it is not known, completion still offers what they say of it, as [what
+some of the values have](#what-some-of-the-values-have).
 
 How some are read:
 
@@ -219,7 +220,8 @@ How some are read:
   them (a branch of `null` alone lists `null`). A branch that gives no type, such as `{}` or
   `{"minLength": 1}`, leaves the value unknown, as any value may match it, even beside a branch
   that refers to a definition, but for one with `const` or `enum`, whose type is that of its
-  values. A `type` beside the `anyOf` still holds, and the fields that the other branches declare
+  values; what the other branches say is then of [some of the
+  values](#what-some-of-the-values-have). A `type` beside the `anyOf` still holds, and the fields that the other branches declare
   are then fields that the object may have. The other fields of the branches
   (`additionalProperties`, `patternProperties`) are read the same way: a branch that says
   nothing of them leaves them unknown. A field that one branch declares may be another's other
@@ -247,7 +249,8 @@ How some are read:
   `unevaluatedItems`), as a step over the array takes them all, read as the branches of
   `anyOf` are. `unevaluatedItems` beside the items or the tuple of a branch of `allOf` is read
   as one more such branch. With no schema for the rest, any item may follow, and
-  the items are not known, unless `maxItems` keeps the array to the tuple or the rest is
+  the items are not known, so that what the positions say is of [some of
+  them](#what-some-of-the-values-have), unless `maxItems` keeps the array to the tuple or the rest is
   `false`; the schema keeps that bound, and writes such a tuple back with `"items": false`. A literal index inside the tuple has the type of its position, whether items may
   follow or not: with `point` a tuple of two numbers, `point[1]` is a number and `point[1] >
   "a"` gets `W0208`, and after `entry[1].` completion offers the fields of the second item.
@@ -267,6 +270,10 @@ How some are read:
 - **`properties`** with no `type` anywhere tells that the value is an object, and **`items`** that it
   is an array. Beside a `type`, wherever it is written, they speak of the objects and of the arrays
   alone: a value of `["string", "object"]` with `properties` is still a string or an object.
+- **`false` for a property**, `"properties": {"marker": false}`, says that the object does not have
+  it. In a branch of `anyOf` it is a field of the objects of the other branches, with the type that
+  these give it. One that no other part of the schema gives is a name that the schema does not
+  have, which gets `W0201` where the object lists other fields and leaves no more open.
 - **`patternProperties: {}`** says nothing: the object is read as it is without it.
 - **`nullable: true`** adds `null` to the types a schema gives, or to those of the definition
   its `$ref` leads to, and to its `enum`.
@@ -303,6 +310,57 @@ near the budget: that of AWS CloudFormation, 7 MB, does not.
 Left out, a narrowing keyword can still leave the typing less sure than the schema is: with
 `not: {"type": "null"}`, a field may still be `null` to it, and a field that `then` requires
 may still be absent.
+
+### What some of the values have
+
+A schema may tell what some of the values of a place are, and nothing of the others: by an `if` with
+its `then` and no `else`, or by a branch of `anyOf` beside one that takes any value.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "component": {
+      "if": { "properties": { "apiVersion": { "const": "v1" } } },
+      "then": {
+        "type": "object",
+        "properties": {
+          "kind": { "enum": ["image", "chart"] },
+          "images": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}
+```
+
+A `component` of another version may be anything, so its type is not known, and neither is that of
+`component.kind`: no diagnostic, result type or answer of `uses` says otherwise. But whoever writes
+`component.` most likely means one of version 1. Completion, hover and [the list of
+fields](#the-fields-of-a-schema) therefore have what is told of some of the values, at any depth,
+and say that it is so:
+
+```text
+$ jlens schema complete --schema package.schema.json "component."
+kind                     field     string (some values)
+images                   field     array<string> (some values)
+apiVersion               field     unknown (some values)
+```
+
+- **What is known of every value comes first**, and has no mark. A place whose type is told has
+  only what is known: the fields that a branch adds to it are fields that it may have, as above.
+- **Values are offered too**: after `component.kind = `, `"image"` and `"chart"`, with `some
+  values` beside each. Another is not warned about.
+- **An override reaches these fields** by their paths, `component.kind`, and
+  `Schema::missing_override_paths` finds them. One that gives `component` a `type` tells what every
+  value is, and drops what was told of some.
+- **The items of a tuple** that any item may follow are what its positions say, some of them: with
+  `prefixItems` of two objects and nothing for the rest, `entry.` offers the fields of both, marked,
+  and `entry[0].` those of the first, which are known.
+
+In Rust they are the shapes of `Shape::some_values`, `someValues` in the JSON form of a shape. The
+schema written back has them as branches of `anyOf` beside `{}`, which takes any value, so that
+another validator accepts what the first schema did.
 
 ## 2. Describe the fields
 
@@ -438,7 +496,8 @@ looked up in. It follows the evaluator's rules:
 | `type = "ap` | The string values of `type`'s enumeration that start with `ap` |
 
 Each field suggestion carries:
-- its type (`string`, `array<object>`, `integer | null`, …);
+- its type (`string`, `array<object>`, `integer | null`, …), with `(some values)` after it where
+  only [some of the values](#what-some-of-the-values-have) are known to have the field;
 - its label and description;
 - its presence, for optional fields;
 - its allowed values or examples.
@@ -990,6 +1049,10 @@ Each entry tells what completion and hover tell of its path:
 - **`typeSummary`**, the types as completion shows them, and **`types`**, as JSON Schema names
   them; `unknown` and no types where the schema says nothing, as under a `$ref` that was not
   followed.
+- **`someValues`**, `true` where the entry tells what [some of the
+  values](#what-some-of-the-values-have) are, or what these alone have, and nothing tells what the
+  others are; left out elsewhere. Such an entry is never `closed`, and its `required` is `false`
+  under a value of which only that is told.
 - **`required`**, for a field only, wherever the schema says it ([the keywords jlens
   reads](#the-keywords-jlens-reads)); **`label`** (`title`) and **`description`**; **`enum`**,
   with **`closed`** when a value outside it is warned about; **`domain`** and **`format`**.

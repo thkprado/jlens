@@ -7,11 +7,13 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use jlens_core::Expression;
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
 use super::{Importer, SchemaLoader};
-use crate::shape::{JsonType, Override, Schema, Shape};
+use crate::LanguageService;
+use crate::shape::{JsonType, Override, Schema, Sh, Shape, offered};
 
 /// How many schemas of one value, one inside another, are followed: a `$ref` may lead back to its
 /// own value, and then nothing tells what the schema says.
@@ -405,6 +407,72 @@ fn contradiction(schema: &Schema, shapes: &[&Shape], value: &Value) -> Option<St
     }
 }
 
+/// What `value` has that the schemas that hold for it, those of `schemas` in `root`, give a type
+/// or list by name, and that `shapes`, those of `schema`, do not offer: a type, or a field.
+fn unoffered(
+    root: &Value,
+    schemas: &[&Value],
+    schema: &Schema,
+    shapes: &[&Shape],
+    value: &Value,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    for schema in schemas.iter().filter_map(|s| s.as_object()) {
+        holding(root, schema, value, 0, false, &mut parts);
+    }
+    let offered = shapes.iter().flat_map(|s| offered(s, &schema.definitions));
+    let offered: Vec<Sh<'_>> = offered.collect();
+    let typed = |p: &&Keywords| ["type", "enum", "const"].iter().any(|k| p.contains_key(*k));
+    let actual = type_of(value);
+    let of_type = |s: &Sh<'_>| (s.types.iter()).any(|ty| is_of(value, ty.name()));
+    if parts.iter().any(typed) && !offered.iter().any(of_type) {
+        return Some(format!(" may be a {}", actual.name()));
+    }
+    match value {
+        Value::Object(fields) => fields.iter().find_map(|(name, field)| {
+            let lists = |p: &&Keywords| named(p, "properties").any(|(n, _)| n == name);
+            let listed = |s: &Sh<'_>| s.fields.contains_key(name);
+            if parts.iter().any(lists) && !offered.iter().any(listed) {
+                return Some(format!(" may have {name}"));
+            }
+            let mut given = Vec::new();
+            for part in &parts {
+                to_field(root, part, value, name, 0, &mut given);
+            }
+            // A pattern of some of the objects gives the shape that a name it matches is offered
+            // with, whatever others say of the names that they do not list. One that several of
+            // them match has none that is known.
+            let matched = |s: &Sh<'_>| {
+                let other = s.other_fields.iter().flat_map(|other| &other.patterns);
+                other.filter(|(pattern, _)| matches(pattern, name)).count()
+            };
+            let matched = offered.iter().map(matched).max().unwrap_or(0);
+            if matched > usize::from(parts.iter().any(lists)) {
+                return None;
+            }
+            let shapes = offered.iter().filter_map(|s| s.shape.field_shape(name));
+            let shapes: Vec<&Shape> = shapes.collect();
+            unoffered(root, &given, schema, &shapes, field).map(|c| format!(".{name}{c}"))
+        }),
+        Value::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
+            let given = parts.iter().filter_map(|p| to_item(root, p, value, i, 0));
+            let given: Vec<&Value> = given.collect();
+            // A position is told by the arrays that list it, and by what is said of every item.
+            let shapes = (offered.iter().map(|s| s.shape))
+                .flat_map(|s| s.prefix_items.get(i).into_iter().chain(s.items.as_deref()));
+            let shapes: Vec<&Shape> = shapes.collect();
+            // A step over the array takes any item, and has what each of them does.
+            let any = offered.iter().filter_map(|s| s.shape.items.as_deref());
+            let any: Vec<&Shape> = any.collect();
+            let missing = |shapes| unoffered(root, &given, schema, shapes, item);
+            missing(&shapes)
+                .map(|c| format!("[{i}]{c}"))
+                .or_else(|| missing(&any).map(|c| format!("[]{c}")))
+        }),
+        _ => None,
+    }
+}
+
 const TYPES: [&str; 7] = [
     "null", "boolean", "integer", "number", "string", "array", "object",
 ];
@@ -485,9 +553,14 @@ fn schema() -> impl Strategy<Value = Value> {
                 .chain(items)
                 .collect()
         });
+        let field = prop_oneof![8 => inner.clone(), 1 => Just(json!(false))];
+        let fields = (prop::sample::select(&NAMES[..]), field);
+        let fields = fields.prop_map(|(name, schema)| (name.to_owned(), schema));
+        let fields = prop::collection::vec(fields, 1..=3)
+            .prop_map(|all| Value::Object(all.into_iter().collect()));
         let keywords = prop_oneof![
             2 => one("type", types().boxed()),
-            4 => one("properties", named(&NAMES, 3).boxed()),
+            4 => one("properties", fields.boxed()),
             1 => one("required", some_names().boxed()),
             1 => one("allOf", listed(1..3).boxed()),
             1 => one("anyOf", listed(2..4).boxed()),
@@ -516,16 +589,33 @@ fn schema() -> impl Strategy<Value = Value> {
     })
 }
 
-/// A schema with its two definitions, and documents drawn from what it says.
+/// `root` with a `$ref` to `d1`, which tells nothing of some of its values, and has the others of
+/// `d0`, which leads back to it. What `d0` says is at hand in part alone there
+/// (`Definition::aside`), as it is for any definition past the budget.
+fn around(mut root: Value, d0: Value) -> Value {
+    root["$ref"] = "#/$defs/d1".into();
+    root["$defs"] = json!({
+        "d0": {"oneOf": [d0, {"type": "null", "allOf": [{"$ref": "#/$defs/d1"}]}]},
+        "d1": {"oneOf": [{"$ref": "#/$defs/d0"}, {}]}
+    });
+    root
+}
+
+/// A schema with its two definitions, and documents drawn from what it says. One of ten has the
+/// form of [`around`], which is seldom drawn by chance.
 fn schema_and_documents() -> impl Strategy<Value = (Value, Vec<Value>)> {
-    let root = (schema(), prop::bool::weighted(0.3), schema(), schema());
-    let root = root.prop_map(|(root, object, d0, d1)| {
+    let flags = (prop::bool::weighted(0.3), prop::bool::weighted(0.1));
+    let root = (schema(), flags, schema(), schema());
+    let root = root.prop_map(|(root, (object, back), d0, d1)| {
         let mut root = match root {
             Value::Object(root) => root,
             _ => Map::new(),
         };
         if object {
             root.insert("type".into(), "object".into());
+        }
+        if back {
+            return around(Value::Object(root), d0);
         }
         root.insert("$defs".into(), json!({"d0": d0, "d1": d1}));
         Value::Object(root)
@@ -554,6 +644,11 @@ fn document(
         let Some(schema) = schema.as_object().filter(|_| depth <= 6) else {
             continue;
         };
+        // Definitions that lead to themselves by several ways make as many of one as the powers of
+        // these, and a field takes something of each: one case in millions took ten minutes.
+        if parts.len() == 100 {
+            break;
+        }
         parts.push(schema);
         let mut also: Vec<&Value> = target(root, schema).into_iter().collect();
         also.extend(self::schemas(schema, "allOf"));
@@ -895,12 +990,385 @@ fn read_wrongly() -> Vec<(Value, Value)> {
             }),
             json!({"a": null}),
         ),
+        (
+            json!({
+                "items": {
+                    "properties": {"b": {"type": "null"}},
+                    "if": {"const": "s"},
+                    "then": {"type": "string"},
+                    "anyOf": [{"$ref": "#/$defs/d0"}, true, {"$ref": "#/$defs/d1"}]
+                },
+                "oneOf": [{"type": "null"}, {}, {"type": "null"}],
+                "$defs": {
+                    "d0": {},
+                    "d1": {"$ref": "#/$defs/d0", "dependentRequired": {"ab": ["b"]}}
+                }
+            }),
+            json!(["s", {"b": null, "ab": 1}, {"b": null}]),
+        ),
+        (
+            json!({
+                "allOf": [
+                    {
+                        "unevaluatedProperties": true,
+                        "oneOf": [{"const": null}, {"$ref": "#/$defs/d1"}]
+                    },
+                    {
+                        "oneOf": [{"type": "null"}, {"type": ["null", "array"]}],
+                        "prefixItems": [{"const": null}]
+                    }
+                ],
+                "$defs": {"d1": {"unevaluatedItems": {
+                    "anyOf": [{"type": "boolean"}, {}],
+                    "patternProperties": {"^a": {"enum": [null, null]}}
+                }}}
+            }),
+            json!([null, {}]),
+        ),
+        (
+            json!({
+                "$ref": "#/$defs/d1",
+                "oneOf": [{"items": {"const": null}}, {"$ref": "#/$defs/d0"}],
+                "$defs": {
+                    "d0": {"properties": {"a": {"$ref": "#/$defs/d0"}}},
+                    "d1": {"anyOf": [{"type": ["array", "null"]}, {"$ref": "#/$defs/d0"}]}
+                }
+            }),
+            json!([true, true, {"ab": [1, null, "t"]}]),
+        ),
+        // What `unevaluatedProperties` says of a field that only one branch gives.
+        (
+            json!({
+                "properties": {"a": {"properties": {"a": {"type": "null"}}}},
+                "if": {"required": ["a"]},
+                "then": {
+                    "unevaluatedProperties": {"const": 2.5},
+                    "anyOf": [
+                        {"patternProperties": {"^a": {"type": "string"}}},
+                        {"type": "object"}
+                    ]
+                }
+            }),
+            json!({"a": 2.5, "b": 2.5}),
+        ),
+        // What a definition says under a condition, beside what closes the object, and beside
+        // what only names a field.
+        (
+            json!({
+                "unevaluatedProperties": false,
+                "anyOf": [{}, {"$ref": "#/$defs/d0"}],
+                "$defs": {"d0": {"if": {}, "then": {"patternProperties": {
+                    "^a": {"anyOf": [{"$ref": "#/$defs/d0"}, {"type": "null"}]}
+                }}}}
+            }),
+            json!({"ab": null}),
+        ),
+        (
+            json!({
+                "type": "object",
+                "dependentRequired": {"c": ["a"]},
+                "if": {"required": ["c"]},
+                "then": {"$ref": "#/$defs/d1"},
+                "else": {"properties": {"a": {"type": "null"}}},
+                "$defs": {"d1": {"properties": {"b": {"$ref": "#/$defs/d1"}}}}
+            }),
+            json!({"a": "t", "c": null}),
+        ),
+        // A bound beside one of several references to a definition that is kept.
+        (
+            json!({
+                "anyOf": [{"$ref": "#/$defs/d1"}, {"minItems": 1, "allOf": [{"$ref": "#/$defs/d1"}]}],
+                "$defs": {"d1": {"type": "array", "items": {"$ref": "#/$defs/d1"}}}
+            }),
+            json!([]),
+        ),
+        (
+            json!({
+                "anyOf": [
+                    {"maxItems": 3, "allOf": [{"$ref": "#/$defs/d1"}]},
+                    {"maxItems": 1, "allOf": [{"$ref": "#/$defs/d1"}]}
+                ],
+                "$defs": {"d1": {"type": "array", "items": {"$ref": "#/$defs/d1"}}}
+            }),
+            json!([[], []]),
+        ),
+        // A position of one branch, whose items are all given: `unevaluatedItems` speaks of it in
+        // the values of the other.
+        (
+            json!({
+                "$ref": "#/$defs/d0",
+                "prefixItems": [{"additionalProperties": true}],
+                "$defs": {"d0": {
+                    "anyOf": [
+                        {"prefixItems": [{"type": "null"}], "items": true},
+                        {"additionalProperties": true}
+                    ],
+                    "unevaluatedItems": {"type": "string"}
+                }}
+            }),
+            json!(["t"]),
+        ),
+        // A name that a definition gives `false` to, whose other fields have a type.
+        (
+            json!({
+                "$ref": "#/$defs/d1",
+                "properties": {"c": {"type": "object"}},
+                "$defs": {
+                    "d0": {
+                        "$ref": "#/$defs/d1",
+                        "properties": {"ab": {"type": "null"}, "c": false}
+                    },
+                    "d1": {"oneOf": [
+                        {"$ref": "#/$defs/d0"},
+                        {"properties": {"c": {}}, "unevaluatedProperties": {"$ref": "#/$defs/d0"}}
+                    ]}
+                }
+            }),
+            json!({"c": {"ab": "s"}}),
+        ),
+        // The positions of a branch that says of its values that they are those of a definition,
+        // and nothing of their type, beside branches of `null`.
+        (
+            json!({
+                "$ref": "#/$defs/d1",
+                "anyOf": [
+                    {"type": "null"},
+                    {"$ref": "#/$defs/d0", "oneOf": [{"type": "null"}, {"$ref": "#/$defs/d1"}]}
+                ],
+                "$defs": {
+                    "d0": {"prefixItems": [
+                        {"type": "null", "properties": {"c": {"$ref": "#/$defs/d1"}}}
+                    ]},
+                    "d1": {"prefixItems": [{"$ref": "#/$defs/d0"}]}
+                }
+            }),
+            json!([null]),
+        ),
+        (
+            json!({
+                "prefixItems": [{"oneOf": [{"type": "null"}, {}]}],
+                "anyOf": [
+                    {"unevaluatedProperties": true},
+                    {
+                        "$ref": "#/$defs/d1",
+                        "anyOf": [{"type": "null"}, {"$ref": "#/$defs/d0"}],
+                        "additionalProperties": true
+                    },
+                    {"type": "null"}
+                ],
+                "$defs": {
+                    "d0": {
+                        "properties": {"a": {"$ref": "#/$defs/d0"}},
+                        "anyOf": [{"properties": {"a": {"type": "null"}}}, {"type": "null"}]
+                    },
+                    "d1": {"prefixItems": [{"type": "boolean"}], "additionalProperties": true}
+                }
+            }),
+            json!([true, null]),
+        ),
+        // Two unions with a definition that says nothing of arrays, of which one tells the items
+        // of some that the other does not.
+        (
+            json!({
+                "allOf": [
+                    {"anyOf": [
+                        {"$ref": "#/$defs/d0"},
+                        {"prefixItems": [{"type": "null"}, {"type": "null"}]}
+                    ]},
+                    {"anyOf": [{"$ref": "#/$defs/d0"}, {"prefixItems": [{"type": "null"}]}]}
+                ],
+                "$defs": {"d0": {"properties": {"a": {"$ref": "#/$defs/d0"}}}}
+            }),
+            json!([null, "s"]),
+        ),
+        (
+            json!({
+                "allOf": [
+                    {"anyOf": [{"$ref": "#/$defs/d0"}, {"items": {"type": "null"}}]},
+                    {"anyOf": [{"$ref": "#/$defs/d0"}, {"type": "array"}]}
+                ],
+                "$defs": {"d0": {"properties": {"a": {"$ref": "#/$defs/d0"}}}}
+            }),
+            json!(["s"]),
+        ),
+        // An object that one schema closes but for the field of a branch, or those of a definition,
+        // which another says the shape of.
+        (
+            json!({"allOf": [
+                {"additionalProperties": {"type": "null"}},
+                {
+                    "anyOf": [{"properties": {"a": {"properties": {}}}}, {}],
+                    "unevaluatedProperties": false
+                }
+            ]}),
+            json!({"a": null}),
+        ),
+        (
+            json!({
+                "additionalProperties": {"type": "null"},
+                "$ref": "#/$defs/d0",
+                "$defs": {
+                    "d0": {
+                        "anyOf": [{}, {"$ref": "#/$defs/d1"}],
+                        "unevaluatedProperties": false
+                    },
+                    "d1": {"properties": {"c": {"$ref": "#/$defs/d1"}}}
+                }
+            }),
+            json!({"c": null}),
+        ),
+        (
+            json!({
+                "allOf": [
+                    {"$ref": "#/$defs/d1", "unevaluatedProperties": false},
+                    {"additionalProperties": {"type": "null"}}
+                ],
+                "$defs": {"d1": {"properties": {"c": {"$ref": "#/$defs/d1"}}}}
+            }),
+            json!({"c": null}),
+        ),
+        // An object that one closes where there is no room to say of its fields what another does:
+        // nothing is known of the value, whatever else its schema says.
+        (
+            json!({
+                "anyOf": [
+                    {"const": null},
+                    {
+                        "oneOf": [{"type": "null"}, {}],
+                        "additionalProperties": {"type": "null"}
+                    }
+                ],
+                "additionalProperties": false
+            }),
+            json!(null),
+        ),
+        // A position of one branch, and arrays that a definition says nothing of beside those
+        // whose items it tells, where it is kept for want of room.
+        (
+            json!({
+                "allOf": [{"oneOf": [{"type": "null"}, {"type": "array"}]}],
+                "oneOf": [{"prefixItems": [{"type": "null"}]}, {"$ref": "#/$defs/d1"}],
+                "$defs": {"d1": {"oneOf": [
+                    {"type": "number"},
+                    {"properties": {"b": {"type": "array"}}},
+                    {"items": {"type": "null"}}
+                ]}}
+            }),
+            json!([["s"]]),
+        ),
+        // The fields that some of the values of a definition may have and it does not list, beside
+        // those that a schema lists: one that refers to itself by another that tells no type.
+        (
+            json!({
+                "$ref": "#/$defs/d1",
+                "properties": {"b": {"type": "null"}},
+                "$defs": {
+                    "d0": {
+                        "oneOf": [
+                            {"type": ["null", "object"]},
+                            {"type": "null", "allOf": [{"$ref": "#/$defs/d1"}]}
+                        ],
+                        "unevaluatedProperties": true
+                    },
+                    "d1": {"oneOf": [{"$ref": "#/$defs/d0"}, {}]}
+                }
+            }),
+            json!({"ab": 1.0}),
+        ),
+        // What a definition says that is read for its types and names alone, past the budget.
+        (
+            json!({
+                "if": {"prefixItems": [{"type": "null"}]},
+                "then": {"$ref": "#/$defs/d1", "type": "object"},
+                "additionalProperties": {"properties": {"a": {"type": "null"}}},
+                "$defs": {
+                    "d0": {},
+                    "d1": {
+                        "$ref": "#/$defs/d0",
+                        "properties": {
+                            "c": {"oneOf": [{"$ref": "#/$defs/d1"}, {"type": "null"}]},
+                            "b": {"properties": {"b": {"type": "number"}}}
+                        }
+                    }
+                }
+            }),
+            json!({"c": {"a": null, "b": {"b": 1.0}}}),
+        ),
     ]
+}
+
+/// As [`read_wrongly`], for schemas of the form that [`around`] gives: what the definition says of
+/// its fields, of those that some of its objects have, of the others and of its items, beside what
+/// the root says of the same.
+fn read_wrongly_around() -> Vec<(Value, Value)> {
+    let b = json!({"b": {"type": "null"}});
+    let c = json!({"properties": {"c": {"properties": {"a": {"type": "null"}}}}});
+    let c_has_b = json!({"c": {"properties": {"b": {}}}});
+    let cases = [
+        (
+            json!({"properties": b}),
+            json!({"type": "object", "patternProperties": {"^a": {"type": "number"}}}),
+            json!({"ab": 1.0}),
+        ),
+        (
+            json!({"properties": b}),
+            json!({"type": "object", "anyOf": [
+                {"properties": {"p": {"type": "null"}}},
+                {"properties": {"q": {}}}
+            ]}),
+            json!({"p": null}),
+        ),
+        (
+            c.clone(),
+            json!({"type": "object", "properties": c_has_b}),
+            json!({"c": {"b": 1}}),
+        ),
+        (
+            c.clone(),
+            json!({"type": "object", "properties": c_has_b, "additionalProperties": true}),
+            json!({"c": {"b": 1}}),
+        ),
+        (
+            c,
+            json!({"type": "object", "additionalProperties": {"type": "number"}}),
+            json!({"c": 1}),
+        ),
+        // Of an object that is closed to the fields that no schema gives.
+        (
+            json!({"properties": b, "unevaluatedProperties": false}),
+            json!({"type": "object", "properties": {"p": {}}}),
+            json!({"p": null}),
+        ),
+        (
+            json!({"properties": b, "unevaluatedProperties": {"type": "null"}}),
+            json!({"type": "object", "patternProperties": {"^p": {"type": "number"}}}),
+            json!({"p": 1}),
+        ),
+        (
+            json!({"patternProperties": {"b$": {}}, "unevaluatedProperties": false}),
+            json!({"patternProperties": {"^a": {"type": "number"}}}),
+            json!({"a": 1.0}),
+        ),
+        (
+            json!({"prefixItems": [{"additionalProperties": true}, {"type": "null"}]}),
+            json!({"prefixItems": [{"const": null}]}),
+            json!([null]),
+        ),
+        (
+            json!({"items": {"properties": {"a": {}}}}),
+            json!({"items": {"patternProperties": {"b$": {"type": "null"}}}}),
+            json!([{"b": null}]),
+        ),
+    ];
+    let cases = cases.into_iter();
+    cases
+        .map(|(root, d0, document)| (around(root, d0), document))
+        .collect()
 }
 
 #[test]
 fn what_was_read_wrongly_holds() {
-    for (schema, document) in read_wrongly() {
+    for (schema, document) in read_wrongly().into_iter().chain(read_wrongly_around()) {
         assert!(expected(&schema, &document), "{schema}: {document}");
         for budget in 0..60 {
             for (loaded, how) in readings(&schema, budget) {
@@ -929,6 +1397,179 @@ proptest! {
             }
         }
     }
+}
+
+proptest! {
+    /// All that a document has of what a schema that holds for it tells, a type or a field by its
+    /// name, completion offers at its place, as what the values are or as what some of them are:
+    /// no load drops it for want of a schema that tells of them all (0.41 #28).
+    #[test]
+    fn what_a_schema_tells_of_is_offered((schema, documents) in schema_and_documents()) {
+        // What a recursive definition says of some of its values is told down to a few levels, and
+        // what is beside a `$ref` to it is not all told.
+        prop_assume!(!recurses(&schema));
+        let [(whole, _), _, (again, _)] = readings(&schema, 0);
+        prop_assume!(whole.definitions.is_empty() && !any_lost(&whole.root));
+        for document in documents.iter().filter(|document| expected(&schema, document)) {
+            for (loaded, how) in [(&whole, "whole"), (&again, "again")] {
+                LEFT.set(Some(MOST));
+                let missing = unoffered(&schema, &[&schema], loaded, &[&loaded.root], document);
+                prop_assert_eq!(missing, None, "read {} of {}: {}", how, document, schema);
+            }
+        }
+    }
+
+    /// What some of the values are changes no warning, no type of a result and nothing of what an
+    /// expression uses: each is as with the same schema that does not tell it (0.41 #28).
+    #[test]
+    fn what_some_of_the_values_are_is_for_completion_alone(
+        schema in schema_and_documents().prop_map(|(schema, _)| schema),
+        texts in prop::collection::vec(expression(), 1..8),
+    ) {
+        let (loaded, _) = SchemaLoader::new().load(&schema).unwrap();
+        let mut all = loaded.clone();
+        for shape in std::iter::once(&mut all.root).chain(all.definitions.values_mut()) {
+            without_some(shape);
+        }
+        let services = [loaded, all].map(|schema| LanguageService::new(Some(schema)));
+        for text in &texts {
+            // Some of what is drawn is no expression: `$` or `**` before `%`, `[]` before a step.
+            let Ok(expression) = Expression::compile(text) else { continue };
+            let reads = expression.reads();
+            let [some, all] = services.each_ref().map(|service| {
+                let warnings = service.diagnostics(text);
+                let warnings = warnings.into_iter().map(|d| (d.code, d.span, d.message));
+                let result = format!("{:?}", service.result_type(text));
+                (warnings.collect::<Vec<_>>(), result, service.uses(&reads))
+            });
+            prop_assert_eq!(some, all, "{}: {}", text, schema);
+        }
+    }
+}
+
+proptest! {
+    /// What is written back reads as the same, most of it the first time and the rest in a few
+    /// turns, and is no longer at each: it would have no end in a program that reads a schema, and
+    /// writes it back, each time that someone changes a field (0.41 #28).
+    #[test]
+    fn what_is_written_back_is_no_longer_at_each_turn((schema, _) in schema_and_documents()) {
+        const TURNS: usize = 8;
+        let (mut read, _) = SchemaLoader::new().load(&schema).unwrap();
+        let mut lengths = Vec::new();
+        while lengths.len() < TURNS {
+            let written = read.to_json_schema();
+            let again = Schema::from_json_schema(&written).unwrap();
+            if again == read {
+                return Ok(());
+            }
+            lengths.push(written.to_string().len());
+            read = again;
+        }
+        // What a definition that leads to itself says may read in one way and in another by turns.
+        let (first, last) = lengths.split_at(TURNS / 2);
+        prop_assert!(last.iter().max() <= first.iter().max(), "{:?}: {}", lengths, schema);
+    }
+}
+
+/// Whether a definition of `root` refers to itself, at any level.
+fn recurses(root: &Value) -> bool {
+    let definitions = root.get("$defs").and_then(Value::as_object);
+    definitions.into_iter().flat_map(Map::values).any(|start| {
+        let mut pending = vec![start];
+        let mut seen: Vec<*const Value> = Vec::new();
+        while let Some(value) = pending.pop() {
+            let inside = value.as_object().into_iter().flat_map(Map::values);
+            pending.extend(inside.chain(value.as_array().into_iter().flatten()));
+            let Some(to) = value.as_object().and_then(|s| target(root, s)) else {
+                continue;
+            };
+            if std::ptr::eq(to, start) {
+                return true;
+            }
+            if !seen.contains(&std::ptr::from_ref(to)) {
+                seen.push(to);
+                pending.push(to);
+            }
+        }
+        false
+    })
+}
+
+/// Whether nothing is known of `shape`, or of one inside it, as what a schema says of it was left
+/// out: a definition refers to itself for the same value.
+fn any_lost(shape: &Shape) -> bool {
+    shape.lost || shape.inside().any(any_lost)
+}
+
+/// Leaves out what `shape` tells of some of the values, and the items of which that is all it
+/// tells, as a load leaves out those of which it tells nothing.
+fn without_some(shape: &mut Shape) {
+    shape.some_values.clear();
+    if shape.known_items().is_none() {
+        shape.items = None;
+    }
+    let (inside, _) = shape.inside_mut();
+    inside.for_each(without_some);
+}
+
+/// An expression that reads the fields drawn, one that parses.
+fn expression() -> impl Strategy<Value = String> {
+    let step = prop::sample::select(vec![
+        "a",
+        "b",
+        "c",
+        "ab",
+        "ab",
+        "a[0]",
+        "b[1]",
+        "c[0][1]",
+        "a[b = 1]",
+        "b[$ > 1]",
+        "c[]",
+        "*",
+        "**",
+        "$",
+        "%",
+        "[a, b]",
+        "(a; b)",
+        "{'k': a}",
+        "$count($)",
+        "a[b][0]",
+    ]);
+    let path = prop::collection::vec(step, 1..4).prop_map(|steps| match steps.join(".") {
+        // `%` has no parent where a path starts.
+        path if path.starts_with('%') => format!("a.{path}"),
+        path => path,
+    });
+    let forms = vec![
+        "P",
+        "P + 1",
+        "P = 's'",
+        "P = Q",
+        "Q in P",
+        "$sum(P)",
+        "$exists(P) and Q",
+        "P ? Q : 1",
+        "$map(P, function($v) { $v.a })",
+        "$keys(P)",
+        "$merge([P, Q])",
+        "P{b: Q}",
+        "P^(b)",
+        "($x := P; $x.b & 's')",
+        "$sift(P, function($v) { $v })",
+        "P ~> |a|{'b': 1}|",
+        "$uppercase(P)",
+        "$zip(P, Q)",
+        "-P",
+        "P#$i.b[$i]",
+        "P@$x.a[$x.b]",
+        "$reverse(P)[0]",
+    ];
+    (prop::sample::select(forms), path.clone(), path).prop_map(|(form, p, q)| {
+        form.replace("$exists(P) and Q", &format!("$exists({p}) and {q}"))
+            .replace('P', &p)
+            .replace('Q', &q)
+    })
 }
 
 /// Samples whose scalars are a few, which repeat.

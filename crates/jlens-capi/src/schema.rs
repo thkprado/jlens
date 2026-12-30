@@ -378,8 +378,8 @@ fn uses_text(service: u64, expression: u64) -> Result<Vec<u8>, Vec<u8>> {
 
 /// Replies with the fields of the schema of service `service`'s input (roadmap 0.37 #9), as
 /// `LanguageService::fields` lists them: a JSON array of objects with `path`, `typeSummary`
-/// and, where the schema says them, `types`, `required`, `label`, `description`, `enum`,
-/// `closed`, `domain`, `format` and `extensions`; empty for a service with no schema.
+/// and, where the schema says them, `someValues`, `types`, `required`, `label`, `description`,
+/// `enum`, `closed`, `domain`, `format` and `extensions`; empty for a service with no schema.
 pub fn service_fields(service: u64) -> u64 {
     reply(fields_text(service))
 }

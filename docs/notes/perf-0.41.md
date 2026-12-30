@@ -1172,3 +1172,166 @@ The item took the module from 790 to 799 KiB of its 800 at first. By the sizes o
 sorts that `collect` into a `BTreeMap` or a `BTreeSet` brings with it, one for each type of what is collected. With the
 maps filled by one `insert` for each entry, a set of types as the bits of a number, and the few types of a value put in
 order by `in_order`, it is at 791.
+
+## #28: what some of the values have
+
+"Before" is `f31fa3b7`, the commit under the item's. Both are in one program, which asks each in turn, on the M1; the
+times are the medians of eleven rounds, in microseconds.
+
+### What the service answers
+
+| | Before | After | | Offered or listed |
+|---|---:|---:|---:|---:|
+| A completion after `items.`, of the store's order | 4.87 | 5.05 | +3.8% | 6 |
+| After `customer.lo` | 1.94 | 2.00 | +3.4% | 1 |
+| After `items[type = ` | 22.5 | 22.7 | +1.2% | 78 |
+| After `jobs.*.steps.`, of a GitHub workflow | 8.27 | 8.56 | +3.5% | 16 |
+| After `compilerOptions.`, of a `tsconfig.json` | 56.0 | 57.0 | +1.8% | 127 |
+| After `compilerOptions.str` | 7.55 | 7.52 | −0.3% | 7 |
+| A hover over `items.unitPrice` | 2.20 | 2.35 | +6.6% | |
+| Warnings about `$count(items) > 2` | 2.58 | 2.51 | −2.8% | |
+| The list of the fields of a `tsconfig.json` | 317 | 331 | +4.6% | 347 |
+| `uses` of `$`, of a GitHub workflow | 211 | 225 | +6.6% | 330 |
+
+Where a schema tells more than before, an answer takes the longer:
+
+| | Before | Offered | After | Offered |
+|---|---:|---:|---:|---:|
+| A completion after `components.`, of Zarf | 1.29 | 0 | 13.0 | 23 |
+| After `components.manifests.`, of the same | 1.66 | 0 | 8.56 | 12 |
+| After `action.`, of a manifest of Chrome | 1.24 | 0 | 2.95 | 3 |
+| After `contexts.`, of Contextive's glossary | 1.25 | 0 | 4.17 | 4 |
+| After `env.*.`, of tox | 91.4 | 62 | 119 | 62 |
+| The list of the fields, of Zarf | 5.31 | 11 | 771 | 756 |
+| The same, of tox | 4,066 | 2,868 | 4,499 | 3,044 |
+| The schema written back, of Zarf | 2.77 | | 470 | |
+
+The first version looked at each field of a value once for what is known and once for what some of the values have, and a
+completion that filters 127 fields by `str` took 95% longer. `Ty::fields` gives both in one walk, and a name that the text
+rules out is left before anything else is asked of it. The shortest answers pay the most of it in proportion: the list of the
+store's 12 fields takes 7.27 µs, where it took 6.42, and `uses` of its `items.*` 3.35, where it took 2.95.
+
+### The load
+
+| | Before | After | |
+|---|---:|---:|---:|
+| 2,000 definitions, `cargo xtask ab --mode schema` | 23.2 ms | 24.2 ms | +4.3% |
+| 300 branches, the same | 22.1 ms | 26.3 ms | +18.8% |
+| 100 documents, the same | 9.58 ms | 9.74 ms | +1.6% |
+| A GitHub workflow | 747 | 760 | +1.8% |
+| `tsconfig.json` | 780 | 799 | +2.5% |
+| tox | 5,067 | 5,160 | +1.9% |
+| Zarf | 892 | 939 | +5.3% |
+| Contextive's glossary | 16.6 | 17.6 | +6.4% |
+
+The 300 branches each list 30 fields that no other lists, so that each of the 9,000 is a field of some of the objects,
+and keeps now what its branch says of it: 26.3 ms is what 0.40.0 took. The first version took 37% more: it numbered each
+of these shapes to find those said twice, and went over what waits beside each field by the general way. A list of up to
+16 is compared as it is, and one whose shapes tell their own values alone is kept whole. The first three, measured again
+once the corrections below were made: +4.8%, +16.6% and +1.7%.
+
+### Many branches and many fields
+
+On the Ryzen, against 0.40.0, the fastest of five, in milliseconds. A value is one of as many branches, each with a
+`const` for `kind` and a field of its own, beside one that takes anything ("of some") or not ("of all"), or an object
+of as many fields:
+
+| | 1,000 | 4,000 | 16,000 |
+|---|---:|---:|---:|
+| A completion after `x.`, of some | 1.24 | 5.08 | 30.4 |
+| A hover over `x.kind`, of some | 1.35 | 5.44 | 28.3 |
+| Warnings about `x.kind = 1 and x.nope = 2`, of some | 0.82 | 3.29 | 17.3 |
+| The list of the fields, of some | 5.94 | 59.5 | 712 |
+| The same, of all: 0.40.0 | 3.78 | 33.6 | 321 |
+| of all: now | 2.03 | 7.77 | 39.6 |
+| The same, of an object's fields: 0.40.0 | 3.98 | 33.9 | 314 |
+| of an object's fields: now | 1.94 | 7.90 | 37.6 |
+
+The list looked for each name among all those found, and for each field among all the shapes: a set has the names now,
+and past 32 shapes a map has those that list each. What still grows with the square is the values of an enumeration
+gathered from many shapes, each looked for among all those found: of some, by the list (`Use::of`); of all, by the load,
+where 0.40.0 took as long (712 ms with 16,000 branches, 754 now), and by the warnings (705 ms). They are #19's.
+
+### What is written back, read again and again
+
+The fuzz target of the reader found a schema that took twice the bytes each time that what was written back was read: from 451
+bytes to 70 KB in eight turns. A definition that tells no type of its own was copied into the places that refer to it, its own
+places among them. A copy goes now into a place that has a type alone, and two at most one in another; deeper, the place keeps
+the reference.
+
+Random schemas of the same generator, 22.4 million in eight minutes on the M1, written back and read until what is written is
+the same twice, by the turns that they take:
+
+| | 1 | 2 | 3 | 4 | 5 to 7 | More than 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Before #28 | 21,788,141 | 636,240 | 6,454 | 274 | 14 | 0 |
+| Now | 21,547,702 | 872,476 | 10,637 | 300 | 7 | 1 |
+
+The last one goes from one form to another of the same length and back. None is longer at each turn. Names were, before #28 too:
+that of a definition, made from one that was taken, had a `'` more each time.
+
+Of SchemaStore's 1,084 schemas 1,005 take one turn (1,011 before), 74 two, and five, the versions of Kestra's, six or seven
+(five or six before): what a load may copy grows with the schema that it reads, so that more of their definitions are copied
+each time, from 2.5 MB to 5.4.
+
+### The WebAssembly package
+
+791 KiB before, and 800.5 at the end, 491 bytes over the package's 800. Two stable sorts of `jlens-core`, of the
+diagnostics and of the places of the fields, were 2.2 KiB of it, compressed: the standard sort is compiled whole for
+each type that it sorts. One of integers, the keys with the place of each, serves both (`sorted`), as #17's does in
+`jlens-schema`. So are the standard maps: the reader's sets and maps that differed in the type of their keys alone, a
+pointer or a number, share one now, 1.1 KiB less. The module is at 799: 818,782 bytes compiled on Windows and 818,598 on
+Linux, of the 819,200. Compiling an expression takes −1.2 to +0.6%, and the places of its fields +0.4 to +2.7%.
+
+In Node.js on the M1, the medians, each module in a process of its own:
+
+| | 0.40.0 | Before | After |
+|---|---:|---:|---:|
+| Loading 2,000 definitions | 66.3 ms | 63.0 | 63.1 |
+| Loading 300 branches | 50.5 ms | 49.2 | 53.6 |
+| Loading 60 definitions | 1.94 ms | 1.83 | 1.84 |
+| A diagnosis | 44 µs | 51 | 54 |
+| A completion | 57 µs | 63 | 66 |
+| A hover | 50 µs | 56 | 62 |
+| The list of the fields | 875 µs | 934 | 1,018 |
+| Inferring from 300 samples | 1.09 ms | 1.23 | 1.23 |
+
+### What the properties took to find what they found
+
+In a release build their cases take a ninth of the time of a debug one, and 14 processes, each with a seed of its own,
+run 4.2 million of `what_a_load_says_holds` in two and a half minutes on the Ryzen. #16 passed a million. So run, 4 of
+the 14 processes fail over its code, after 45,000 to 160,000 cases of their own; eight schemas of seven causes, each a
+false warning, are among the cases kept (`read_wrongly`), and all 4.2 million pass. The two properties of this item
+pass 2.8 million each. They, and `references_between_documents_never_hang`, found four faults of its own that a run of
+100,000 cases does not meet:
+
+| | Once in |
+|---|---:|
+| The items of a tuple listed what its positions tell in another order each time that a schema was written and read | 90,000 |
+| A value that is no array kept items, by what some of them are | 700,000 |
+| A definition that refers to itself for the same value lost what it could not tell, unsaid | 1,400,000 |
+| `**` read the items of a value that is no array | 2,100,000 |
+
+Then 28 million on the M1, in seven processes of four million cases each, again after each round of corrections until all
+pass. Seven more causes of a false warning, each met once in 0.1 to 28 million cases; the code before #28 has all but the
+second:
+
+- What `unevaluatedItems` says was not said of a position that one branch alone gives, where another gives all the items.
+- A name that a definition gives `false`, where its other fields have a type, was read as one of these.
+- What a definition says of the items of some arrays alone was taken for all of them, beside a position that one branch gives.
+- The positions of a branch that says that its values are those of a definition, and no `type`, were left out of a union with
+  `null`.
+- Of two unions with a definition that says nothing of arrays, what one tells of the items was taken for the arrays that the
+  other gives.
+- What `additionalProperties` says was not said of a field that a branch or a definition gives, where another schema closes the
+  object by `unevaluatedProperties`.
+- What a definition says of its fields, of its other fields and of its items was left out unsaid where only its types and the
+  names of its fields are at hand: where it refers to a definition that tells no type, as a recursive one may, or any past the
+  budget. Each round showed one more form of it, two in 28 million cases at most. One of ten schemas drawn has it since
+  (`around`): that showed two forms more within seconds, and then nothing in 28 million.
+
+A failing case takes minutes to be made smaller, which looks like a hang: `PROPTEST_MAX_SHRINK_ITERS=30000` bounds it.
+
+SchemaStore has documents that are valid for its schemas, 2,740 that could be read. In 2,335 the tests' own reading of
+the schema finds nothing that it does not tell of. What a load says holds in all of these but one, which has a field
+that its schema does not list, and all that they have is offered, by the schema and by the same written back.

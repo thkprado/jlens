@@ -378,10 +378,14 @@ fn positions_survive_a_round_trip_and_take_overrides() {
         json!(["number", "string"])
     );
     assert_eq!(Schema::from_json_schema(&exported).unwrap(), schema);
-    // The serialized form names them as JSON Schema does.
+    // The serialized form names them as JSON Schema does. Any item may follow these, and some of
+    // the items are what the positions tell.
     let shape = serde_json::to_value(schema.shape_at("point").unwrap()).unwrap();
     assert_eq!(shape["prefixItems"][1]["types"], json!(["number"]));
-    assert_eq!(shape.get("items"), None);
+    assert_eq!(
+        shape["items"],
+        json!({"types": [], "someValues": [{"types": ["number"]}]})
+    );
     // An override of the items of a tuple is one of each position it leads to, too.
     let overrides: BTreeMap<String, Override> = serde_json::from_value(json!({
         "entry[].status": {"enum": ["open", "closed", "held"]},

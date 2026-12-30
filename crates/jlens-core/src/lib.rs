@@ -153,14 +153,27 @@ pub fn parse_recover_as_body(source: &str, steps: usize) -> Ast {
         .map(Diagnostic::from)
         .collect();
     diagnostics.extend(parsed.warnings);
-    diagnostics.sort_by_key(|d| d.span.start);
     Ast {
         root,
         slots: processor.slots,
-        diagnostics,
+        diagnostics: sorted(diagnostics, |d| (d.span.start as u64, 0)),
         source: source.to_owned(),
         comments: parsed.comments,
     }
+}
+
+/// `items` in the order of their keys, those of the same key as they were. One sort, of the keys,
+/// serves every type: the standard one is 5 KB of WebAssembly for each type that it sorts.
+pub(crate) fn sorted<T>(items: Vec<T>, key: impl Fn(&T) -> (u64, u64)) -> Vec<T> {
+    if items.is_sorted_by_key(&key) {
+        return items;
+    }
+    let keys = items.iter().map(key).enumerate();
+    let mut keys: Vec<(u64, u64, usize)> = keys.map(|(at, (a, b))| (a, b, at)).collect();
+    keys.sort_unstable();
+    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    let order = keys.into_iter().map(|(_, _, at)| at);
+    order.filter_map(|at| items[at].take()).collect()
 }
 
 /// Checks a regular expression literal, `/pattern/flags`, as an evaluation compiles it: the same

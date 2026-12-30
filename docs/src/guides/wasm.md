@@ -828,8 +828,9 @@ service.fields();
 ```
 
 Each path is written as `uses` writes it, and they come in its order; a hidden field is left
-out, with what is under it. `extensions` holds the field's own `x-` keywords as written, which
-jlens does not read, such as a key the application gives each field.
+out, with what is under it. `someValues` is `true` where the entry tells of [some of the
+values](schema.md#what-some-of-the-values-have) only. `extensions` holds the field's own `x-`
+keywords as written, which jlens does not read, such as a key the application gives each field.
 
 ### Fields renamed by a new version
 

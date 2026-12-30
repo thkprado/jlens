@@ -92,6 +92,8 @@ class UsesTest {
             ListedField id = fields.stream().filter(f -> f.path().equals("id")).findFirst().get();
             assertEquals(new BigDecimal(1), id.extensions().get("x-attribute-id"));
             assertEquals(Boolean.TRUE, id.required());
+            assertEquals(List.of("extra", "extra.note"), fields.stream()
+                    .filter(ListedField::someValues).map(ListedField::path).toList());
             closed = service;
         }
         assertThrows(IllegalStateException.class, closed::fields);

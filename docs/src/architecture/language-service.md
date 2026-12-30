@@ -43,7 +43,14 @@ to definitions of its schema, as the recursive `$ref`s of a JSON Schema do
 ([ADR 0024](../adr/0024-recursive-schemas.md)), is replaced in the set by the shapes it stands
 for when a type is made of it, so each shape of a type is read with the definitions of its
 schema, and a walk over every shape below (`**`) visits each once. `Walker::walk`
-computes the type of each node and applies the evaluator's context rules:
+computes the type of each node and applies the evaluator's context rules.
+
+What a schema tells of some of the values of a place, where nothing tells what they all are
+(`Shape::some_values`), is beside the shapes of the type, in `Ty::some`, and each step takes it along
+as it takes the shapes: a field of these, the items of their arrays. A type that has any is always
+`partial`. Only completion, hover and the values offered after a comparison read it: a diagnostic, a
+result type or `uses` that did would tell what is not so of another value, and a property compares
+them over the same schema with and without it. The rules:
 
 - A **path** evaluates each step against the *elements* of the previous step's result. Elements
   are the shapes with arrays replaced by their items, recursively, which is the flattening the

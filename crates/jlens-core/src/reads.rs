@@ -735,7 +735,7 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
             string,
         });
     }
-    fields.sort_by_key(|site| (site.span.start, site.span.end));
+    let fields = crate::sorted(fields, |s| (s.span.start as u64, s.span.end as u64));
     let wholes = recorder
         .wholes
         .into_iter()

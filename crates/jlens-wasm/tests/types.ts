@@ -154,7 +154,8 @@ export async function check(): Promise<void> {
   const schemaFields: ListedField[] = service.fields();
   const attribute: unknown = schemaFields[0]?.extensions?.["x-attribute-id"];
   const summary: string | undefined = schemaFields[0]?.typeSummary;
-  console.log(attribute, summary);
+  const ofSome: true | undefined = schemaFields[0]?.someValues;
+  console.log(attribute, summary, ofSome);
   const renamed: Renamed = service.rename("a.b", { "a.b": "a.c" });
   const edit: RenameEdit | undefined = renamed.edits[0];
   const reason: UnsureRename["reason"] | undefined = renamed.unsure[0]?.reason;

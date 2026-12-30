@@ -19,6 +19,8 @@ import java.util.Map;
  *     backquotes
  * @param typeSummary the types as completion and hover give them ({@code array<object>},
  *     {@code string | null}); {@code unknown} when the schema gives none
+ * @param someValues whether what this tells is of some of the values only, as nothing tells what
+ *     they all are: another may be anything, and no warning is given for it
  * @param types the types the schema gives the value, as JSON Schema names them; empty when it
  *     gives none
  * @param required whether the object that holds the field requires it; {@code null} for a path
@@ -35,6 +37,7 @@ import java.util.Map;
 public record ListedField(
         String path,
         String typeSummary,
+        boolean someValues,
         List<String> types,
         Boolean required,
         String label,
@@ -68,8 +71,8 @@ public record ListedField(
     static ListedField of(Object value) {
         String what = "a listed field";
         Map<String, Object> members = Json.object(value, what);
-        Json.only(members, what, "path", "typeSummary", "types", "required", "label",
-                "description", "enum", "closed", "domain", "format", "extensions");
+        Json.only(members, what, "path", "typeSummary", "someValues", "types", "required",
+                "label", "description", "enum", "closed", "domain", "format", "extensions");
         List<String> types = new ArrayList<>();
         List<?> listed = Json.member(members, "types", List.class);
         if (listed != null) {
@@ -89,6 +92,7 @@ public record ListedField(
         return new ListedField(
                 Json.member(members, "path", String.class),
                 Json.member(members, "typeSummary", String.class),
+                Json.flag(members, "someValues"),
                 types,
                 Json.member(members, "required", Boolean.class),
                 Json.member(members, "label", String.class),
@@ -105,6 +109,7 @@ public record ListedField(
         Map<String, Object> members = new LinkedHashMap<>();
         members.put("path", path);
         members.put("typeSummary", typeSummary);
+        if (someValues) members.put("someValues", true);
         if (!types.isEmpty()) members.put("types", types);
         if (required != null) members.put("required", required);
         if (label != null) members.put("label", label);

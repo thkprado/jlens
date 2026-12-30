@@ -983,8 +983,9 @@ a schema, takes them from `fields()`, without walking the schema (the
 
 - **`service.fields()`** returns a `ListedField` for each path of the schema of the service's
   input, in the order of the paths, which are those of `uses`: `path()`, `typeSummary()` (as
-  completion shows it), `types()`, `required()` (`null` for the value itself and for the items
-  of an array), `label()`, `description()`, `enumeration()` and `closed()`, `domain()`,
+  completion shows it), `someValues()` (whether it tells of [some of the
+  values](schema.md#what-some-of-the-values-have) only), `types()`, `required()` (`null` for the
+  value itself and for the items of an array), `label()`, `description()`, `enumeration()` and `closed()`, `domain()`,
   `format()`, and `extensions()`, the field's own `x-` keywords as written, such as a key of the
   application's. A hidden field is left out, with what is under it.
 - **The records cannot be changed**, and none holds native memory.

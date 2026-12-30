@@ -724,7 +724,7 @@ fn the_definitions_of_cycles_kept_when_read_back() {
 }
 
 /// The second case of roadmap 0.40 #8: `q.y` is `c`, open to other fields, or an object whose
-/// `own` is a string; `c` and `a` are kept as definitions the first time, copied the second.
+/// `own` is a string.
 fn open_branch() -> Value {
     json!({
         "type": "object",
@@ -751,15 +751,20 @@ fn open_branch() -> Value {
     })
 }
 
-/// Read through its definitions, `q.y` of [`open_branch`] stands for both its shapes, and its
-/// copy merges them: `own` may be anything, read either way.
+/// `q.y` of [`open_branch`], read through its definitions, stands for both its shapes. `c.z`, which
+/// only one of `c`'s branches tells once it is written back, still leads to `a` as what some of the
+/// values are, so that `a` is a definition each time (it was copied the second, until roadmap
+/// 0.41 #28).
 #[test]
 fn a_field_of_one_branch_beside_an_open_one_read_back() {
     let schema = Schema::from_json_schema(&open_branch()).unwrap();
     let again = Schema::from_json_schema(&schema.to_json_schema()).unwrap();
+    let z = &again.definitions["c"].fields["z"].shape;
+    assert!(z.references.is_empty() && z.types.is_empty());
+    assert_eq!(z.some_values[0].references, ["#/properties/p/items"]);
     let twice = Schema::from_json_schema(&again.to_json_schema()).unwrap();
-    assert!(again.definitions.contains_key("a") && !twice.definitions.contains_key("a"));
-    assert!(same_meaning(&twice, &again));
+    assert!(again.definitions.contains_key("a"));
+    assert_eq!(twice, again);
 }
 
 /// Hover reads a field from every shape that gives it, as the typing does: in [`open_branch`]
@@ -1129,6 +1134,36 @@ fn what_a_definition_says_of_some_values_is_read_so_far() {
     for (levels, expected) in [(60, &["W0201"][..]), (70, &[])] {
         let path = format!("{}.typo", vec!["a"; levels].join("."));
         assert_eq!(codes(&service, &path), expected, "{levels}");
+    }
+}
+
+/// What it says of a field that the object lists is read into the field, in the document and in a
+/// definition that leads back to itself alike: no warning may say that a field there is unknown
+/// (0.41 #28).
+#[test]
+fn what_a_definition_says_of_a_listed_field_is_read_into_it() {
+    let object = json!({
+        "type": "object",
+        "properties": {"f": {"type": "object", "properties": {"x": {}}}},
+        "if": {"required": ["kind"]},
+        "then": {"$ref": "#/$defs/parts"}
+    });
+    let parts = json!({"if": {"required": ["kind"]}, "then": {"properties": {
+        "f": {"properties": {"y": {"type": "string"}}},
+        "g": {"$ref": "#/$defs/parts"}
+    }}});
+    let mut document = object.clone();
+    document["$defs"] = json!({"parts": parts});
+    let mut node = object;
+    node["properties"]["next"] = json!({"$ref": "#/$defs/node"});
+    let nodes = json!({"$ref": "#/$defs/node", "$defs": {"node": node, "parts": parts}});
+    for (document, path) in [(&document, "f"), (&nodes, "f"), (&nodes, "next.next.f")] {
+        let back = Schema::from_json_schema(document).unwrap().to_json_schema();
+        for document in [document, &back] {
+            let of = |field: &str| codes(&service(document), &format!("{path}.{field}"));
+            assert_eq!([of("x"), of("y")], [[""; 0]; 2], "{path} in {document}");
+            assert_eq!(of("nope"), ["W0201"], "{path} in {document}");
+        }
     }
 }
 

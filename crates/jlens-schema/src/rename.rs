@@ -12,7 +12,7 @@ use jlens_core::ast::Span;
 use jlens_core::reads::ReadPath;
 use serde::Serialize;
 
-use crate::service::{LanguageService, field_insert, is_word_char};
+use crate::service::{LanguageService, field_insert, is_word_char, sorted};
 use crate::shape::parse_path;
 
 /// An expression with renamed fields, given by [`LanguageService::rename`].
@@ -183,7 +183,7 @@ impl Table {
             renamed,
         };
         // Each entry must be its field renamed, under its parent as the table renames it.
-        let mut targets: HashMap<Vec<String>, &str> = HashMap::new();
+        let mut targets: HashMap<Vec<String>, String> = HashMap::new();
         for (old, (new, _, written)) in &entries {
             if table.map(old) != *new {
                 return Err(format!(
@@ -191,7 +191,7 @@ impl Table {
                      parent, renamed as the table renames it"
                 ));
             }
-            if let Some(other) = targets.insert(new.clone(), written) {
+            if let Some(other) = targets.insert(new.clone(), written.clone()) {
                 return Err(format!(
                     "`{other}` and `{written}` are renamed to the same path"
                 ));
@@ -383,8 +383,10 @@ impl LanguageService {
                 reason: UnsureReason::Lost,
             });
         }
-        edits.sort_by_key(|edit| edit.span.start);
-        unsure.sort_by_key(|item| (item.span.start, item.span.end));
+        let edits = sorted(edits, |edit| (edit.span.start as u64, 0));
+        let unsure = sorted(unsure, |item| {
+            (item.span.start as u64, item.span.end as u64)
+        });
         let mut text = String::with_capacity(source.len());
         let mut at = 0;
         for edit in &edits {
