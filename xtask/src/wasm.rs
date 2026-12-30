@@ -20,8 +20,9 @@ use crate::{root, site, wasm_global};
 /// brought it to 602 KiB at #9, to 0.36 #23, whose fixes brought it to 640.01 KiB; 680 KiB from
 /// then to 0.38 #4, whose limits brought it to 681.8 KiB; 720 KiB from then to 0.39 #19, whose
 /// audits brought it to 720.01 KiB; 760 KiB from then to 0.40 #56, where the limits and checks of
-/// 0.40's two reviews (#29 to #37, #51 to #56) had brought it to 760.2 KiB; 800 KiB since.
-const SIZE_BUDGET_GZIP: u64 = 800 * 1024;
+/// 0.40's two reviews (#29 to #37, #51 to #56) had brought it to 760.2 KiB; 800 KiB from then to
+/// 0.41 #28, which left it at 799.4 KiB, before what #18 and the items after it add; 840 KiB since.
+const SIZE_BUDGET_GZIP: u64 = 840 * 1024;
 
 const OUT_NAME: &str = "jlens";
 

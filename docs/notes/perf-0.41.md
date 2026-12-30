@@ -1283,6 +1283,11 @@ each type that it sorts. One of integers, the keys with the place of each, serve
 pointer or a number, share one now, 1.1 KiB less. The module is at 799: 818,782 bytes compiled on Windows and 818,598 on
 Linux, of the 819,200. Compiling an expression takes −1.2 to +0.6%, and the places of its fields +0.4 to +2.7%.
 
+The budget is 840 KiB from here on. 602 bytes were left of the 800, and the audits (#18) and the findings after them add
+to the core. The plan has taken some 38 KiB out of the module for what it put in: a matcher that was there four times (#13),
+`jlens-schema` optimized for its size (#16), and the sorts and the maps above. What is left to take is little, or costs time
+at each build: `wasm-opt --converge`, 7 KiB for 41 s.
+
 In Node.js on the M1, the medians, each module in a process of its own:
 
 | | 0.40.0 | Before | After |
