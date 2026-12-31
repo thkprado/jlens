@@ -3548,11 +3548,12 @@ mod tests {
         assert_eq!(serde_json::to_value(back).unwrap(), json);
     }
 
-    /// Checks that none of `runs` takes more than three times what the first takes. Each is told by
+    /// Checks that none of `runs` takes more than `most` times what the first takes. Each is told by
     /// the shortest of its times, in turns, as other tests take the machine too: of five, and of up
     /// to 50 while one is slower, as the five of one were not enough on a machine with four times the
-    /// threads it runs at once (0.41 #22).
-    fn at_the_pace_of_the_first<const N: usize>(runs: [&dyn Fn(); N]) {
+    /// threads it runs at once (0.41 #22). Runs that do the same work are to be compared: a machine
+    /// that others use slows some kinds of work more than others.
+    fn at_the_pace_of_the_first<const N: usize>(most: u32, runs: [&dyn Fn(); N]) {
         let mut times = [std::time::Duration::MAX; N];
         for tries in 1..=50 {
             for (run, shortest) in runs.iter().zip(&mut times) {
@@ -3560,7 +3561,7 @@ mod tests {
                 run();
                 *shortest = started.elapsed().min(*shortest);
             }
-            if tries >= 5 && times.iter().all(|time| *time < times[0] * 3) {
+            if tries >= 5 && times.iter().all(|time| *time < times[0] * most) {
                 return;
             }
         }
@@ -3586,9 +3587,12 @@ mod tests {
         let [few, expr] = [levels(10), levels(100)];
         // Ten analyses of 10 levels have the places of one of 100, and take as long; a seventh of
         // it, when each place is compared with all the others.
-        at_the_pace_of_the_first([&|| (0..10).for_each(|_| drop(few.reads())), &|| {
-            drop(expr.reads());
-        }]);
+        at_the_pace_of_the_first(
+            3,
+            [&|| (0..10).for_each(|_| drop(few.reads())), &|| {
+                drop(expr.reads());
+            }],
+        );
         let json = serde_json::to_value(expr.reads()).unwrap();
         assert_eq!(json["input"]["a0"]["f0"], json!(true));
         assert_eq!(json["input"]["a127"]["f99"], json!(true));
@@ -3636,32 +3640,37 @@ mod tests {
             Expression::compile(&format!("($y := {path}; $x := [{fields}]; [{reads}])")).unwrap()
         };
         let [shallow, deep] = [of(1), of(MAX_DEPTH - 2)];
-        at_the_pace_of_the_first([&|| assert!(shallow.reads().input().is_some()), &|| {
-            assert!(deep.reads().input().is_some());
-        }]);
+        at_the_pace_of_the_first(
+            3,
+            [&|| assert!(shallow.reads().input().is_some()), &|| {
+                assert!(deep.reads().input().is_some());
+            }],
+        );
     }
 
     /// A read looks once at each scope around it and at each function being defined around it
-    /// (0.40 #74); it compared each of the scopes with each of the functions.
+    /// (0.40 #74); it compared each of the scopes with each of the functions, and 750 reads under 240
+    /// functions took 4.6 times what as many looks take under 40.
     #[test]
     fn a_read_under_a_deep_nest_walks_it_once() {
-        let nest = |open: &str, close: &str| {
-            let reads = vec!["$x"; 1_500].join(", ");
-            let (open, close) = (open.repeat(240), close.repeat(240));
-            Expression::compile(&format!("($x := a; {open}[{reads}]{close})")).unwrap()
-        };
         let nests = [
             // A block has a scope, and neither a function nor a path that may end.
-            nest("($y := 1; ", ")"),
-            nest("(function(){ ", " })()"),
-            nest("a.b@$y{'k': ", "}"),
+            ("($y := 1; ", ")"),
+            ("(function(){ ", " })()"),
+            ("a.b@$y{'k': ", "}"),
         ];
-        let read = |expr: &Expression| {
-            let reads = expr.reads();
-            assert!(matches!(reads.input(), Some(Read::Fields(f)) if f["a"].is_whole()));
-        };
-        let [blocks, functions, groups] = &nests;
-        at_the_pace_of_the_first([&|| read(blocks), &|| read(functions), &|| read(groups)]);
+        for (open, close) in nests {
+            let [wide, deep] = [(4_500, 40), (750, 240)].map(|(reads, levels)| {
+                let reads = vec!["$x"; reads].join(", ");
+                let (open, close) = (open.repeat(levels), close.repeat(levels));
+                Expression::compile(&format!("($x := a; {open}[{reads}]{close})")).unwrap()
+            });
+            let read = |expr: &Expression| {
+                let reads = expr.reads();
+                assert!(matches!(reads.input(), Some(Read::Fields(f)) if f["a"].is_whole()));
+            };
+            at_the_pace_of_the_first(2, [&|| read(&wide), &|| read(&deep)]);
+        }
     }
 
     /// A plain name may end in a backquote, which `sites` takes as written (0.39 #10).
