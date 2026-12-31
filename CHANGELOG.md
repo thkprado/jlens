@@ -496,9 +496,10 @@ All notable changes are recorded here. The format follows
   room for four (0.41 #11).
 - The WebAssembly module is optimized by binaryen 134, where 132 did it: 0.06% smaller, as
   fast, and V8's stack holds the same recursion or more (0.41 #1).
-- The WebAssembly module holds the regular expressions' matcher twice, where it held it four times (0.41
-  #13): the 11 KiB gzipped that it gives back are those that this version adds, so that the module is as
-  large as 0.40.0's.
+- The packages are larger. The WebAssembly module is 834 KiB gzipped, where it was 791, though it holds the regular
+  expressions' matcher twice and no longer four times, which gives back 11 KiB (0.41 #13), and `jlens.global.js`
+  1,170, where it was 1,129. The JAR is 16.4 MB, where it was 14.0, a wheel for an Apple M1 1.59, where it was
+  1.49, and the archives of the `jlens` command are 11 to 14% larger.
 - In WebAssembly, an evaluation that goes past some 300 levels of `maxDepth` takes 5 to 40% more time, to
   look at the engine's stack (0.41 #13). With `maxDepth` raised, V8's holds from 6% fewer levels of a
   recursion than with 0.40.0 to 5% more.
@@ -513,7 +514,7 @@ All notable changes are recorded here. The format follows
   to one another 24.2 ms, where they took 32.3, and a schema in 100 documents 9.7 ms, where it took 13.8. One of 300
   branches, each with fields of its own, takes as long as it did. In the WebAssembly package a load takes from 5%
   less to 6% more, and a diagnosis, a completion or a hover 15 to 24% more, 9 to 12 µs, as the part that reads
-  schemas is now optimized for its size alone, which keeps the module as large as it was.
+  schemas is now optimized for its size alone, so that the module grows less.
 - `jlens schema result`, `LanguageService::result_type` and a hover tell `integer` of a number that surely has
   no fraction, and `number` of one that may have (0.41 #17): `$count(items)` is an `integer`, and so is
   `qty * 2` where `qty` is.
