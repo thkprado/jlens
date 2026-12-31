@@ -67,7 +67,8 @@ pub use error::{Diagnostic, Error, Result, Severity};
 pub use functions::{Category, FunctionInfo, catalog as function_catalog};
 pub use host::{Callable, HostCall, HostFunction};
 pub use json::{
-    FromObject, clone_json, deserialize_json, drop_json, format_json, parse_json, parse_json_within,
+    FromObject, clone_json, deserialize_json, drop_json, format_json, format_json_within,
+    parse_json, parse_json_within,
 };
 pub use offsets::Offsets;
 

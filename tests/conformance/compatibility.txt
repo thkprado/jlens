@@ -227,6 +227,29 @@ $map([1], function($x){ $x + 'a' })
 jsonata-js => error T2002 at 5
 jlens => error T2002 at 28
 
+row: An error of a function that `~>` applies
+5 ~> $uppercase
+jsonata-js => error T0410
+jlens => error T0410 at 4
+
+$ ~> |$|{}|
+input: 5
+jsonata-js => error T0410
+jlens => error T0410 at 4
+
+# In jsonata-js the offset is one into `function($f, $g) { function($x){ $g($f($x)) } }`.
+($f := $trim ~> $abs; $f('a'))
+jsonata-js => error T0410 at 35
+jlens => error T0410 at 15
+
+row: An error in a function that `$eval` returned
+($f := $eval('function($x){ [$abs($x)] }'); $f(''))
+both => error T0410 at 47
+
+($f := $eval('function($x){ $abs($x) }'); $f(''))
+jsonata-js => error T0410 at 18
+jlens => error T0410 at 45
+
 row: Invalid regular expression
 false ? $match('a', /a{2,1}/) : 0
 jsonata-js => throws Invalid regular expression

@@ -1017,6 +1017,25 @@ export const cases = [
     }
   }],
 
+  ["an expression nested too deeply for the stack tells the stack, not the limit (0.41 #24)", (j) => {
+    // Each level takes some 700 bytes of V8's stack, more on others.
+    const within = engineStack();
+    const nested = (levels) => "(".repeat(levels) + "1" + ")".repeat(levels);
+    const compile = (levels) => { const e = new j.Expression(nested(levels)); e.free(); };
+    // The stack of a Web Worker of Chrome's ends before the levels do.
+    throws(() => compile(1001), (e) => ok(e.code === "U1001" && /1000 levels|the stack that is left/.test(e.message), `${e.code} ${e.message}`));
+    let stopped = 0;
+    for (const kib of [120, 160, 200, 250, 300]) {
+      try {
+        within(kib, () => compile(990));
+      } catch (e) {
+        stopped++;
+        ok(e.code === "U1001" && e.message.includes("the stack that is left"), `within ${kib} KiB: ${e.name} ${e.code} ${e.message}`);
+      }
+    }
+    ok(stopped > 0, "none stopped for want of stack");
+  }],
+
   ["what does not evaluate stops short of the engine's stack too (0.41 #13)", (j) => {
     // These calls were not watched but by the parser, once the module's stack was 256 KiB down.
     // A RangeError out of one left that stack lower for good: evaluations fit half their depth.
@@ -1086,7 +1105,10 @@ export const cases = [
         for (let i = 0; i < 3; i++) {
           let thrown;
           try { within(kib, run); } catch (e) { thrown = e; }
-          ok(!thrown || ["JlensError", "TypeError"].includes(thrown.name), `${name} within ${kib} KiB: ${thrown}`);
+          // A text that is valid JSON was said not to be, by a TypeError (0.41 #24). The other is that of the
+          // engine's own JSON.stringify, which tells the engine's words.
+          const written = thrown?.name === "TypeError" && thrown.message.includes("cannot be converted to JSON");
+          ok(!thrown || thrown.name === "JlensError" || written, `${name} within ${kib} KiB: ${thrown}`);
         }
       }
     }
@@ -3003,5 +3025,11 @@ export const cases = [
     else equal(back.evaluate(null, { f: () => long }).length, 90e6, "the result of a host function");
     usable(back);
     back.free();
+    // The text of a result past the longest string: twice as much ended the module, within the default limits
+    // too (0.41 #24).
+    const longest = new j.Expression(`$n ? $n + 1 : ${nul.replace("90", "180")}`);
+    throws(() => longest.evaluateJson("{}"), (e) => equal([e.name, e.code], ["JlensError", "U1001"]));
+    usable(longest);
+    longest.free();
   }],
 ];

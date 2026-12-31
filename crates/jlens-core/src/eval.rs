@@ -623,9 +623,11 @@ pub(crate) struct Evaluator<'t, 'a> {
     /// The keys of match objects, made the first time a regex literal is evaluated and shared
     /// by them all.
     regex_keys: Option<Rc<regex::Keys>>,
-    /// The expression's tree and its compiled regex literals, shared by its evaluations; `None`
-    /// for a tree with no `Expression` (the language service's).
-    patterns: Option<(&'t Ast, &'t Patterns)>,
+    /// The expression's tree.
+    ast: &'t Ast,
+    /// Its compiled regex literals, shared by its evaluations; `None` for a tree with no
+    /// `Expression` (the language service's).
+    patterns: Option<&'t Patterns>,
     /// The pictures `$formatNumber` parsed last, at most `numeric::PICTURES`.
     pictures: Vec<Picture>,
     /// The system clock, read once, the first time the evaluation needs it: for its
@@ -771,14 +773,38 @@ fn tuple_map_with_room<'a>(tuple: &Value<'a>, additional: usize) -> Map<'a> {
 }
 
 /// `function($f, $g) { function($x){ $g($f($x)) } }`, used for `$f ~> $g` function chaining.
-/// Its nodes are not the expression's, so a tracer is told nothing of them.
+/// Its nodes are not the expression's, so a tracer is told nothing of them, and an error of a
+/// call they make is placed by [`COMPOSED_AT`], a third parameter.
 fn chain() -> &'static Node {
     static CHAIN: OnceLock<Node> = OnceLock::new();
     CHAIN.get_or_init(|| {
         let text = "function($f, $g) { function($x){ $g($f($x)) } }";
-        crate::parse_within(text, &mut Visits::unwatched()).expect("valid chain")
+        let mut chain = crate::parse_within(text, &mut Visits::unwatched()).expect("valid chain");
+        let named = chain.walk_mut(&mut |node| {
+            match &node.kind {
+                NodeKind::Variable { name, .. } if name == "f" => node.id = COMPOSED_FIRST,
+                NodeKind::Variable { name, .. } if name == "g" => node.id = COMPOSED_SECOND,
+                _ => {}
+            }
+            Ok(())
+        });
+        named.expect("a small tree");
+        if let NodeKind::Lambda(def) = &mut chain.kind
+            && let Some(def) = Arc::get_mut(def)
+        {
+            def.params.push(COMPOSED_AT.to_owned());
+        }
+        chain
     })
 }
+
+/// The ids, in [`chain`], of the variables of the two functions it calls.
+const COMPOSED_FIRST: crate::ast::NodeId = crate::ast::NodeId::MAX - 1;
+const COMPOSED_SECOND: crate::ast::NodeId = crate::ast::NodeId::MAX;
+
+/// The parameter of [`chain`] that tells the `~>`, for the errors of the calls it makes
+/// ([`composition`]). No expression can write its name, so `$eval` cannot read it.
+const COMPOSED_AT: &str = " at";
 
 fn transform_signature() -> &'static Signature {
     static SIG: OnceLock<Signature> = OnceLock::new();
@@ -989,7 +1015,8 @@ fn evaluate_above<'t, 'a, 'v, R>(
         lists: Vec::new(),
         regexes: Vec::new(),
         regex_keys: None,
-        patterns: patterns.map(|patterns| (ast, patterns)),
+        ast,
+        patterns,
         pictures: Vec::new(),
         clock: None,
         tracer,
@@ -2913,7 +2940,7 @@ impl<'a> Evaluator<'_, 'a> {
     fn pattern(&self, node: &Node, pattern: &str, flags: &str) -> Result<Arc<Pattern>> {
         let slot = self
             .patterns
-            .and_then(|(ast, patterns)| patterns.slot(ast, node));
+            .and_then(|patterns| patterns.slot(self.ast, node));
         if let Some(compiled) = slot.and_then(regex::Slot::compiled) {
             self.charge(compiled.steps)?;
             return Ok(compiled);
@@ -2947,10 +2974,7 @@ impl<'a> Evaluator<'_, 'a> {
         input: &Value<'a>,
         env: &Env<'a>,
     ) -> Result<Value<'a>> {
-        let locate = |e: Error| {
-            e.at_if_missing(expr.span, expr.position)
-                .with_token_if_missing(op.symbol())
-        };
+        let locate = |e: Error| error_of_operator(e, expr, op);
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
             && let Some(result) = self.equals_literal(op, lhs_node, rhs_node, input, env)?
         {
@@ -3002,7 +3026,8 @@ impl<'a> Evaluator<'_, 'a> {
             BinaryOp::Eq | BinaryOp::Ne => Ok(if lhs.is_undefined() || rhs.is_undefined() {
                 Value::Bool(false)
             } else {
-                Value::Bool(lhs.deep_eq_within(&rhs, self)? == (op == BinaryOp::Eq))
+                let equal = lhs.deep_eq_within(&rhs, self).map_err(locate)?;
+                Value::Bool(equal == (op == BinaryOp::Eq))
             }),
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                 comparison(&lhs, &rhs, op, &*self)
@@ -3019,8 +3044,8 @@ impl<'a> Evaluator<'_, 'a> {
                             .unwrap_or_default(),
                     })
                 };
-                let l = side(lhs)?;
-                let r = side(rhs)?;
+                let l = side(lhs).map_err(locate)?;
+                let r = side(rhs).map_err(locate)?;
                 self.check_joined(l.len(), r.len()).map(|()| {
                     let text = Text::join(l, r);
                     if text.is_joined() && !self.ropes {
@@ -3479,13 +3504,8 @@ impl<'a> Evaluator<'_, 'a> {
         for a in args {
             evaluated.push(self.eval(a, input, env)?);
         }
-        self.apply(&proc, evaluated, input, env).map_err(|e| {
-            let e = e.at_if_missing(expr.span, expr.position);
-            match procedure_token(procedure) {
-                Some(token) => e.with_token_if_missing(token),
-                None => e,
-            }
-        })
+        self.apply(&proc, evaluated, input, env)
+            .map_err(|e| error_of_call(e, expr, procedure, env, self.ast))
     }
 
     /// `$sum`, `$average`, `$max`, `$min` or `$count` of a field of each item of an array
@@ -3939,13 +3959,7 @@ impl<'a> Evaluator<'_, 'a> {
             evaluated.push(self.eval(a, &lambda.input, &lambda.env)?);
         }
         self.apply_inner(&next, evaluated, input, env, u64::MAX)
-            .map_err(|e| {
-                let e = e.at_if_missing(procedure.span, procedure.position);
-                match procedure_token(procedure) {
-                    Some(token) => e.with_token_if_missing(token),
-                    None => e,
-                }
-            })
+            .map_err(|e| error_of_call(e, procedure, procedure, &lambda.env, self.ast))
     }
 
     /// The trampoline under a tracer, which is told of each tail call as of a node evaluated
@@ -4426,9 +4440,18 @@ impl<'a> Evaluator<'_, 'a> {
             // With no input, null in jsonata-js: a call in tail position of the function's body
             // that takes the context takes null.
             let chain = self.eval(chain(), &Value::Null, env)?;
-            self.apply(&chain, vec![value, func], &Value::Null, env)
+            let at = composition(expr, lhs, rhs);
+            self.apply(&chain, vec![value, func, at], &Value::Null, env)
         } else {
+            // jsonata-js leaves an error of the function without a position and a name, or with
+            // those of the call around it (compatibility.md, 0.41 #24).
             self.apply(&func, vec![value], &Value::Null, env)
+                .map_err(|e| match e.position() {
+                    None => e
+                        .at(expr.span, expr.position)
+                        .with_token_if_missing(function_name(rhs)),
+                    Some(_) => e,
+                })
         }
     }
 
@@ -4601,6 +4624,85 @@ fn thunk_of<'a>(result: &Value<'a>) -> Option<Rc<Function<'a>>> {
     match result {
         Value::Function(f) if f.is_thunk() => Some(f.clone()),
         _ => None,
+    }
+}
+
+/// `e`, an error of the operator `op` that `node` is: placed there and named by it, unless what it
+/// holds did. Out of line, as [`Evaluator::binary`] has it in many places.
+#[cold]
+#[inline(never)]
+fn error_of_operator(e: Error, node: &Node, op: BinaryOp) -> Error {
+    e.at_if_missing(node.span, node.position)
+        .with_token_if_missing(op.symbol())
+}
+
+/// `e`, an error of the call of `procedure` that `node` makes in the frame `env`: placed there and
+/// named by it, unless the function called did. A call that a composition makes is the `~>`'s, a
+/// node of `ast` or of a text of `$eval`'s, which has the names alone.
+#[cold]
+#[inline(never)]
+fn error_of_call(e: Error, node: &Node, procedure: &Node, env: &Env<'_>, ast: &Ast) -> Error {
+    if node.untraced && matches!(procedure.id, COMPOSED_FIRST | COMPOSED_SECOND) {
+        let first = procedure.id == COMPOSED_FIRST;
+        let name = |e: Error, name: &str| match e.position() {
+            None => e.with_token_if_missing(name),
+            Some(_) => e,
+        };
+        return match env.lookup(COMPOSED_AT) {
+            Value::String(names) => {
+                let (lhs, rhs) = names.split_once('\0').unwrap_or_default();
+                name(e, if first { lhs } else { rhs })
+            }
+            Value::Number(id) => {
+                let mut apply = None;
+                ast.root.walk(&mut |node| {
+                    if f64::from(node.id) == id {
+                        apply = Some(node);
+                    }
+                });
+                match apply.map(|node| (node, &node.kind)) {
+                    Some((node, NodeKind::Apply { lhs, rhs })) => {
+                        name(e, function_name(if first { lhs } else { rhs }))
+                            .at_if_missing(node.span, node.position)
+                    }
+                    _ => e,
+                }
+            }
+            _ => e,
+        };
+    }
+    let e = e.at_if_missing(node.span, node.position);
+    match procedure_token(procedure) {
+        Some(token) => e.with_token_if_missing(token),
+        None => e,
+    }
+}
+
+/// What tells the composition `expr`, `lhs ~> rhs`, to [`error_of_call`]: its id, so that making one
+/// costs little. The nodes of a text of `$eval`'s are gone by then, and of them it has the names.
+fn composition<'a>(expr: &Node, lhs: &Node, rhs: &Node) -> Value<'a> {
+    match expr.untraced {
+        false => Value::Number(f64::from(expr.id)),
+        true => Value::string([function_name(lhs), "\0", function_name(rhs)].concat()),
+    }
+}
+
+/// The name of the function that `node`, a side of a `~>`, gives, as the `token` of an error of
+/// its call: `~>` for one that has none, such as a transform.
+fn function_name(mut node: &Node) -> &str {
+    loop {
+        node = match &node.kind {
+            NodeKind::Variable { name, .. } | NodeKind::Name { name } if !name.is_empty() => {
+                return name;
+            }
+            NodeKind::Path { steps: nodes, .. } | NodeKind::Block { exprs: nodes, .. }
+                if !nodes.is_empty() =>
+            {
+                &nodes[nodes.len() - 1]
+            }
+            NodeKind::Partial { procedure, .. } => procedure,
+            _ => return "~>",
+        }
     }
 }
 

@@ -311,6 +311,11 @@ type PResult<T> = Result<T>;
 /// the passes that walk, clone or drop the tree.
 pub(crate) const MAX_NESTING: usize = 1000;
 
+/// The message of the `U1001` of an expression within [`MAX_NESTING`] that the stack left does not
+/// hold.
+pub(crate) const TOO_DEEP_FOR_STACK: &str =
+    "The expression is nested too deeply for the stack that is left";
+
 pub(crate) struct Parser<'a, 'p> {
     src: &'a str,
     positions: Positions<'a>,
@@ -539,10 +544,14 @@ impl Parser<'_, '_> {
         if self.purpose == Purpose::Eval && self.depth < MAX_NESTING {
             return Error::new("D1011");
         }
-        let err = Error::new("U1001").with(
-            "message",
-            format!("The expression is nested too deeply (the limit is {MAX_NESTING} levels)"),
-        );
+        // On WebAssembly the stack may end before the levels do.
+        let message = match self.depth < MAX_NESTING {
+            true => TOO_DEEP_FOR_STACK.to_owned(),
+            false => {
+                format!("The expression is nested too deeply (the limit is {MAX_NESTING} levels)")
+            }
+        };
+        let err = Error::new("U1001").with("message", message);
         self.located(err, self.node.span, self.node.span.end)
     }
 

@@ -12,7 +12,8 @@ implementation gives jlens's result, then times it. The tables they print are th
 | `java/` | the Java package with the other JVM implementations | a JDK 25 or later |
 
 The same directory holds two checks against jsonata-js, which are not benchmarks:
-`differential.mjs`, run by `cargo xtask differential`, and `doc-examples.mjs`, which runs the
+`differential.mjs`, run by `cargo xtask differential` (it changes where jsonata-js says an error is, to
+compare that too: its `CHANGES` say how), and `doc-examples.mjs`, which runs the
 book's examples and those of its compatibility page (`../../tests/conformance/compatibility.txt`).
 `growth.mjs` times the cases of `cargo xtask growth` in jsonata-js, on the inputs that `cargo xtask
 growth --write-inputs` leaves in `target/growth`.

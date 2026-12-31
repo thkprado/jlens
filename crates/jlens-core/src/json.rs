@@ -27,6 +27,24 @@ pub fn format_json(value: &JsonValue, pretty: bool) -> String {
     out
 }
 
+/// The compact text that [`format_json`] gives, `None` when it would take more than `limit` bytes,
+/// of which no more are written. [`Options::max_result_size`](crate::Options::max_result_size) does
+/// not bound a text so: it counts an escaped character as one byte, and its text may take six.
+///
+/// ```
+/// let text = serde_json::json!(["\u{0}"]);
+/// assert_eq!(jlens_core::format_json_within(&text, 10).as_deref(), Some(r#"["\u0000"]"#));
+/// assert_eq!(jlens_core::format_json_within(&text, 9), None);
+/// ```
+pub fn format_json_within(value: &JsonValue, limit: usize) -> Option<String> {
+    let mut out = Within {
+        text: String::new(),
+        limit,
+    };
+    write(&mut out, value, false, 0).ok()?;
+    Some(out.text)
+}
+
 /// Parses JSON text into a `serde_json::Value`, as `serde_json::from_str` does, but with arrays
 /// and objects nested up to 1,000 levels, as [`Document::parse`](crate::Document::parse) reads
 /// them, on a stack of any size. `serde_json` stops at 127, which the JSON Schema written from a
@@ -415,6 +433,63 @@ impl JsonText for String {
     }
 }
 
+/// A text of at most `limit` bytes.
+struct Within {
+    text: String,
+    limit: usize,
+}
+
+/// A text longer than its limit.
+struct TooLong;
+
+impl Within {
+    #[inline]
+    fn check(&self) -> Result<(), TooLong> {
+        match self.text.len() <= self.limit {
+            true => Ok(()),
+            false => Err(TooLong),
+        }
+    }
+}
+
+impl JsonText for Within {
+    type Error = TooLong;
+
+    #[inline]
+    fn raw(&mut self, text: &str) -> Result<(), TooLong> {
+        self.text.push_str(text);
+        self.check()
+    }
+
+    fn string(&mut self, text: &str) -> Result<(), TooLong> {
+        // A long one is measured before it is written: escaped, it may not fit in memory.
+        let room = self.limit - self.text.len();
+        if text.len() > room / LONGEST_ESCAPE && quoted_len(text) > room {
+            return Err(TooLong);
+        }
+        write_json_string(&mut self.text, text);
+        self.check()
+    }
+
+    fn number(&mut self, n: &Number) -> Result<(), TooLong> {
+        self.text.push_str(&number_text(n));
+        self.check()
+    }
+}
+
+/// The bytes of `\u0000`, the longest escape.
+const LONGEST_ESCAPE: usize = 6;
+
+/// The bytes that [`write_json_string`] writes for `text`.
+fn quoted_len(text: &str) -> usize {
+    let escaped = |b: u8| match b {
+        b'"' | b'\\' | 0x8 | 0xc | b'\n' | b'\r' | b'\t' => 2,
+        ..0x20 => LONGEST_ESCAPE,
+        _ => 1,
+    };
+    2 + text.bytes().map(escaped).sum::<usize>()
+}
+
 /// A number as JavaScript writes it.
 fn number_text(n: &Number) -> String {
     match (n.as_i64(), n.as_u64()) {
@@ -748,6 +823,27 @@ mod tests {
             };
         }
         value
+    }
+
+    #[test]
+    fn a_text_within_a_limit_is_the_same_text_or_none() {
+        let long = "\u{0}\u{1f}\u{7f}\u{8}\u{c}\n\r\t\"\\/é𝄞 ".repeat(3);
+        for value in [
+            nested(40),
+            json!([]),
+            json!([null, true, -1.5, 1e21, [[]], {}]),
+            json!({"k\n": long, "\u{0}\u{0}": [long, 1]}),
+        ] {
+            let text = format_json(&value, false);
+            assert_eq!(format_json_within(&value, text.len()).as_ref(), Some(&text));
+            for limit in 0..text.len() {
+                assert_eq!(format_json_within(&value, limit), None, "{limit}: {text}");
+            }
+        }
+        for text in ["", "a", &long] {
+            let written = format_json(&json!(text), false);
+            assert_eq!(quoted_len(text), written.len(), "{written}");
+        }
     }
 
     #[test]

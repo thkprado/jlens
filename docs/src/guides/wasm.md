@@ -886,8 +886,10 @@ throws its error, and a table that is not one of renames a `TypeError`.
 | Items of an array in the input `evaluate` reads | 67,108,864 | `U1004` |
 
 The size of the result counts a value each time it appears, as the JSON text does, and also
-limits the arguments passed to a host function. Wasm evaluations are synchronous, so there is
-no cancellation: use `timeout` or `maxSteps`.
+limits the arguments passed to a host function. It counts an escaped character
+as one byte, where the text may take six (`"\u0000"`), so `evaluateJson` also fails with `U1001` for a text of more
+than 512 MiB, the longest string of V8, whatever `maxResultSize` says. Wasm evaluations are synchronous, so
+there is no cancellation: use `timeout` or `maxSteps`.
 
 A sparse array holds almost nothing in JavaScript, whatever its `length`, but each of its items is a
 `null` for the expression, as `JSON.stringify` writes it, and takes memory once read. So an array
@@ -917,7 +919,8 @@ for more, and fails with `D1011` when there is not, whatever `maxDepth` says; th
 module stay usable. So do rules that evaluate one another through host functions without end, and a
 function passed to a host function that calls it back without end. What does not evaluate asks too:
 where little of the stack is left, an expression nested hundreds of levels deep may fail to compile
-(`U1001`), and what nests as deep may fail to be analysed, read or written (`D1011`): by `ast()` and
+(`U1001`, whose message tells the stack from the limit of 1,000 levels), and what nests as deep may fail
+to be analysed, read or written (`D1011`): by `evaluateJson()`, `ast()` and
 `reads()`, a document's `toJSON()` and `memorySize()`, an audit, `inferSchema()` and the load of a schema.
 A regular expression asks for what its deepest nesting takes, however many groups and classes it has
 side by side: 1 MiB has room for one of 250 groups one within another but where little of it is left.

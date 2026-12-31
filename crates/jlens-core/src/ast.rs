@@ -13,7 +13,6 @@ use serde::Serialize;
 use crate::annotation::Annotation;
 use crate::error::{Diagnostic, Error, Result, Severity};
 use crate::lexer::Mark;
-use crate::offsets::Offsets;
 use crate::signature::Signature;
 
 /// A byte range in the expression source.
@@ -791,11 +790,11 @@ impl Node {
     }
 
     /// Sets [`Self::group_position`], for a node that has a group-by.
-    pub(crate) fn place_group(&mut self, offsets: &Offsets) {
+    pub(crate) fn place_group(&mut self, place: impl Fn(usize) -> usize) {
         if let Some(held) = &mut self.attrs
             && let Some(group) = &held.attrs.group
         {
-            held.group_position = offsets.to_utf16(group.span.start + 1);
+            held.group_position = place(group.span.start + 1);
         }
     }
 

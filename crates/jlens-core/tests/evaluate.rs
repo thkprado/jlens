@@ -1064,6 +1064,188 @@ fn errors_name_numbers_and_tokens_as_jsonata_js_does() {
     assert_eq!(error("function($x)<s<n>>{1}")["value"], "s");
 }
 
+/// The error of the function that `~>` applies, or that a composition calls, is at that `~>` and
+/// names the function: it had neither, "Argument 1 of function undefined does not match function
+/// signature", and that of a composition had an offset into the text it is built from and its
+/// names, `f` and `g` (0.41 #24).
+#[test]
+fn an_error_after_apply_is_at_the_operator_and_names_the_function() {
+    let input = json!({"a": 1, "text": "x"});
+    let check = |source: &str, code: &str, at: &str, token: &str| {
+        // `at` is the text up to the position, the least that tells it.
+        let (bindings, options) = (Bindings::new(), jlens_core::Options::new());
+        let expression = Expression::compile(source).unwrap();
+        let plain = expression.evaluate(Some(&input), &bindings).unwrap_err();
+        let audited = jlens_core::audit::AuditOptions::full();
+        let (audited, _) = expression.evaluate_audited(Some(&input), &bindings, &options, &audited);
+        for err in [plain, audited.unwrap_err()] {
+            assert_eq!(err.code(), code, "{source}: {err}");
+            let place = source.find(at).expect(at) + at.len();
+            let place = source[..place].encode_utf16().count();
+            assert_eq!(err.position(), Some(place), "{source}: {err}");
+            assert_eq!(err.token().as_deref(), Some(token), "{source}: {err}");
+            let span = err.span().unwrap();
+            assert!(span.end <= source.len(), "{source}: {span:?}");
+        }
+    };
+    for (source, code, at, token) in [
+        ("5 ~> $uppercase", "T0410", "5 ~>", "uppercase"),
+        ("'é𝄞' & (5 ~> $uppercase)", "T0410", "5 ~>", "uppercase"),
+        ("'x' ~> $uppercase ~> $abs", "T0410", "case ~>", "abs"),
+        ("['a'] ~> $sum", "T0412", "~>", "sum"),
+        ("'a' ~> $error", "D3137", "~>", "error"),
+        ("'1 +' ~> $eval", "D3120", "~>", "eval"),
+        ("text ~> $round(?, 2)", "T0410", "~>", "round"),
+        ("a ~> ($f := 1; $uppercase)", "T0410", "~>", "uppercase"),
+        (
+            "($l := {'up': $uppercase}; 5 ~> $l.up)",
+            "T0410",
+            "5 ~>",
+            "up",
+        ),
+        // What has no name is told by the operator.
+        ("5 ~> |$|{}|", "T0410", "~>", "~>"),
+        ("5 ~> function($x)<s>{$x}", "T0410", "~>", "~>"),
+        // Within a call, whose place the error had in jsonata-js.
+        (
+            "($f := function($x){[$x ~> $uppercase]}; $f(5))",
+            "T0410",
+            "[$x ~>",
+            "uppercase",
+        ),
+        // An error that has its place keeps it, and a call is its own.
+        ("5 ~> $uppercase()", "T0410", "$uppercase(", "uppercase"),
+        ("5 ~> function($x){ $x + 'a' }", "T2002", "$x +", "+"),
+        (
+            "5 ~> function($x){ $uppercase($x) }",
+            "T0410",
+            "{ $uppercase",
+            "uppercase",
+        ),
+        // A composition: each of its functions, wherever it is called.
+        (
+            "($f := $uppercase ~> $trim; $f(5))",
+            "T0410",
+            "case ~>",
+            "uppercase",
+        ),
+        ("($f := $trim ~> $abs; $f('a'))", "T0410", "trim ~>", "abs"),
+        (
+            "($f := $trim ~> $abs; 'a' ~> $f)",
+            "T0410",
+            "$trim ~>",
+            "abs",
+        ),
+        ("$map(['a'], $trim ~> $abs)", "T0410", "$trim ~>", "abs"),
+        (
+            "('a' ~> ($trim ~> $lowercase ~> $abs))",
+            "T0410",
+            "lowercase ~>",
+            "abs",
+        ),
+        ("($g := |a|{}| ~> $keys; $g(1))", "T0410", "|a|{}| ~>", "~>"),
+        (
+            "($f := $f := $trim ~> $abs; $trim ~> $f ~> $f)('a')",
+            "T0410",
+            ":= $trim ~>",
+            "abs",
+        ),
+        (
+            "($trim ~> function($x){ $x + 1 })('a')",
+            "T2001",
+            "$x +",
+            "+",
+        ),
+    ] {
+        check(source, code, at, token);
+    }
+}
+
+/// The errors of `&` over what cannot be written, and of `=` over what nests too deep, are at the
+/// operator, as those of the others: they had no place and no token (0.41 #24, found by the
+/// differential).
+#[test]
+fn the_errors_of_every_operator_are_at_it() {
+    let deep = "$build := function($n, $v){ $n = 0 ? $v : $build($n - 1, [[$v]]) };";
+    for (source, code, token) in [
+        ("1 & $toMillis('2024-13-01')", "D3001", "&"),
+        ("$toMillis('2024-13-01') & 1", "D3001", "&"),
+        ("[$toMillis('2024-13-01') & 1]", "D3001", "&"),
+        (&format!("({deep} [$build(1100, 1)] & 1)"), "U1001", "&"),
+        (
+            &format!("({deep} [$build(1100, 1)] = [$build(1100, 1)])"),
+            "U1001",
+            "=",
+        ),
+    ] {
+        let err = Expression::compile(source)
+            .unwrap()
+            .evaluate(None, &Bindings::new())
+            .unwrap_err();
+        assert_eq!(err.code(), code, "{source}: {err}");
+        assert_eq!(err.token().as_deref(), Some(token), "{source}: {err}");
+        // The last of the operator's: `$n = 0` comes before it.
+        let position = source.rfind(token).unwrap() + 1;
+        assert_eq!(err.position(), Some(position), "{source}: {err}");
+    }
+}
+
+/// A function that `$eval` gives is called after the text it was written in: an error in it is at
+/// the call, as offsets into that text say nothing of the expression (0.41 #24).
+#[test]
+fn an_error_of_a_function_of_eval_is_at_its_call() {
+    for (source, code, position, token) in [
+        (
+            r#"($f := $eval('function($x){ $x + "a" }'); $f(1))"#,
+            "T2002",
+            45,
+            "+",
+        ),
+        (
+            r#"($f := $eval('function($x){ $x + "a" }'); 1 ~> $f)"#,
+            "T2002",
+            46,
+            "+",
+        ),
+        (
+            "($f := $eval('function($x){ $abs($x) }'); $f(''))",
+            "T0410",
+            45,
+            "abs",
+        ),
+        (
+            "$map([''], $eval('function($x){ [$abs($x)] }'))",
+            "T0410",
+            5,
+            "abs",
+        ),
+        ("($f := $eval('$trim ~> $abs'); $f(''))", "T0410", 34, "abs"),
+        ("$eval('|$|7|')({})", "T2011", 15, "("),
+        (
+            r#"$eval('function($x){ $x{1: 2} }')({"a": 1})"#,
+            "T1003",
+            34,
+            "(",
+        ),
+        // The function it calls is the expression's.
+        (
+            "$eval('function($g){ [$g()] }')(function(){ -'a' })",
+            "D1002",
+            45,
+            "-",
+        ),
+    ] {
+        let err = Expression::compile(source)
+            .unwrap()
+            .evaluate(Some(&json!({})), &Bindings::new())
+            .unwrap_err();
+        assert_eq!(err.code(), code, "{source}: {err}");
+        assert_eq!(err.position(), Some(position), "{source}: {err}");
+        assert_eq!(err.token().as_deref(), Some(token), "{source}: {err}");
+        assert!(err.span().is_some(), "{source}: {err}");
+    }
+}
+
 /// The errors of a group-by are after its `{`, as in jsonata-js 2.3.3, and span the clause: they
 /// were at the first step of the path it follows, which may be lines above (0.41 #12).
 #[test]

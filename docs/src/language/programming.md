@@ -253,6 +253,10 @@ the left one, then the right one.
 => "SOME WORDS"
 ```
 
+An error of one of the functions names it, and is at the `~>` that applies it: `5 ~> $uppercase`, or
+`$normalize(5)` for `$uppercase ~> $trim`, fails with `Argument 1 of function "uppercase" does not
+match function signature`.
+
 ```jsonata-example
 input: address.json
 (

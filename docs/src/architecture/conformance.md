@@ -153,7 +153,8 @@ whose tail calls were marked without growing the stack. They are not tracked fur
 
 The suite covers the cases its authors thought of. Differential testing covers others: it
 generates expressions and runs them in jlens and in jsonata-js 2.3.3, which must agree on the
-result or, when the expression fails, on the error code.
+result or, when the expression fails, on the error: its code, its position, its token, its message
+and the values it carries.
 
 ```sh
 (cd benches/compare && npm install)
@@ -179,6 +180,22 @@ that reaches either limit is skipped. The divergences are printed and written to
 `target/differential/divergences.json`. The command fails when there are any. A seed
 reproduces a run.
 
+jsonata-js writes the position of each call around an error over the error's own, and keeps the place
+of a function's last call in the function, a built-in one's for every expression of the process. jlens
+gives the place where the error happened. So that the two can be compared, the runner changes
+six places of jsonata-js as it loads it (`CHANGES` in `differential.mjs`): a call gives its place to an
+error that has none, and a function keeps nothing. It fails when a new version has not each of
+them once. Until 0.41 only the codes were compared, and errors at the wrong place passed for months.
+
+Of errors with the same code, two differences are expected, and counted apart. Six of the rules below hold
+for what an error tells too: half a character, a regex left of `??` or `?:`, concurrent errors, a name
+shared, an input changed and a dropped quirk.
+
+- **Error placed at `~>`**: jlens has at that `~>`, with the function's name, an error that jsonata-js
+  gives no place or that of the call around it, and all else it tells agrees.
+- **Function in a message**: jsonata-js's message writes a function as the JavaScript object that
+  holds it, where jlens leaves it out.
+
 Thirteen kinds of disagreement are known differences of jsonata-js, listed in the
 [compatibility notes](../language/compatibility.md). They are not divergences; the command
 counts them apart:
@@ -188,8 +205,8 @@ counts them apart:
 - **jsonata-js crashed**: it threw a JavaScript exception, which has no error code to compare.
 - **jsonata-js hung**: the case ran for ten times the timeout, or ran out of memory, in a
   synchronous loop that the jsonata-js timeout cannot interrupt (`$match('abc', /b/) ?? 1`).
-  The runner evaluates the cases in a worker thread, stops it, and goes on with the next case
-  in a new one.
+  The runner evaluates the cases in processes of its own, stops the one that hangs, and goes on with the
+  next case in a new one. An error of the runner itself fails the command.
 - **jsonata-js split a character**: a string of the jsonata-js result holds a lone surrogate,
   half of a character outside the Basic Multilingual Plane, which a jlens string cannot hold. A
   JavaScript regular expression without the `u` flag matches UTF-16 code units, so

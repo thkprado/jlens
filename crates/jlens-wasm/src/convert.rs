@@ -163,9 +163,7 @@ pub fn document(value: &JsValue, what: &str) -> Result<Option<jlens_core::Docume
     }
     let text = stringify(value, what)?;
     match text.as_string() {
-        Some(text) => well_formed(&text, jlens_core::Document::parse)
-            .map(Some)
-            .map_err(|e| type_error(&format!("{what} is not valid JSON: {e}"))),
+        Some(text) => well_formed(&text, what, jlens_core::Document::parse).map(Some),
         None => Ok(None),
     }
 }
@@ -173,8 +171,9 @@ pub fn document(value: &JsValue, what: &str) -> Result<Option<jlens_core::Docume
 /// Parses the JSON text of a JavaScript value as the input is read: arrays and objects nested
 /// up to `levels` levels (`serde_json` alone stops at 128), and a lone surrogate U+FFFD.
 fn parse_json(text: &str, what: &str, levels: usize) -> Result<Value, JsValue> {
-    well_formed(text, |text| jlens_core::parse_json_within(text, levels))
-        .map_err(|e| type_error(&format!("{what} is not valid JSON: {e}")))
+    well_formed(text, what, |text| {
+        jlens_core::parse_json_within(text, levels)
+    })
 }
 
 /// `parse(text)`, or, when that fails and `text` escapes a lone surrogate (as `JSON.stringify`
@@ -182,9 +181,10 @@ fn parse_json(text: &str, what: &str, levels: usize) -> Result<Value, JsValue> {
 /// Valid text pays nothing more.
 fn well_formed<T>(
     text: &str,
+    what: &str,
     parse: impl Fn(&str) -> serde_json::Result<T>,
-) -> serde_json::Result<T> {
-    reading(|| {
+) -> Result<T, JsValue> {
+    reading(what, || {
         parse(text).or_else(|e| match replace_lone_surrogates(text) {
             Some(text) => parse(&text),
             None => Err(e),
@@ -192,12 +192,17 @@ fn well_formed<T>(
     })
 }
 
-/// Runs `read`, which nests as deep as the JSON text it reads. The engine's stack is looked at as
-/// for any call that does not evaluate, also when an evaluation reads the text (its input, a
-/// variable, what a host function gave), whose own first look comes later (0.41 #13).
-pub fn reading<T>(read: impl FnOnce() -> T) -> T {
-    let _part = Entry::part();
-    read()
+/// Runs `read`, which nests as deep as the JSON text of `what` it reads. The engine's stack is looked
+/// at as for any call that does not evaluate, also when an evaluation reads the text (its input, a
+/// variable, what a host function gave), whose own first look comes later (0.41 #13). Where there is
+/// no room for it, that is the error, `D1011`: it was that of a text that is not valid JSON (0.41
+/// #24).
+pub fn reading<T>(what: &str, read: impl FnOnce() -> serde_json::Result<T>) -> Result<T, JsValue> {
+    let part = Entry::part();
+    read().map_err(|e| match part.ran_short() {
+        true => too_deep(),
+        false => type_error(&format!("{what} is not valid JSON: {e}")),
+    })
 }
 
 /// JSON text with each escape of a lone surrogate (`\ud800`, not part of a pair) replaced with
@@ -263,8 +268,8 @@ pub fn to_js(value: &Value) -> Result<JsValue, JsValue> {
     js_sys::JSON::parse(&format_json(value, false))
 }
 
-/// The most bytes of text that [`written_to_js`] writes: the characters of the longest string that
-/// V8 holds, the least of the engines'.
+/// The longest JSON text that is written, in bytes: the characters of the longest string that V8
+/// holds, the least of the engines'.
 const LONGEST: usize = (1 << 29) - 24;
 
 /// JSON text of at most [`LONGEST`] bytes.
@@ -291,13 +296,26 @@ pub fn written_to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
     let mut text = JsonText(Vec::new());
     match serde_json::to_writer(&mut text, value) {
         Ok(()) => js_sys::JSON::parse(std::str::from_utf8(&text.0).unwrap_or_default()),
-        Err(e) if e.is_io() => {
-            let message = format!("What is returned takes more than {LONGEST} bytes of JSON text");
-            let error = jlens_core::Error::new("U1001").with("message", message);
-            Err(js_error(&error, &Offsets::new("")))
-        }
+        Err(e) if e.is_io() => Err(too_long()),
         Err(_) => Err(too_deep()),
     }
+}
+
+/// The JSON text of a result, which it drops: `U1001` for one longer than [`LONGEST`], where the engine
+/// threw an error of its own, or the module, whose memory did not hold the text, ended (0.41 #24).
+pub fn json_text(value: Value) -> Result<String, JsValue> {
+    let text = jlens_core::format_json_within(&value, LONGEST);
+    // It nests up to 1,000 levels (0.39 #40).
+    drop_json(value);
+    text.ok_or_else(too_long)
+}
+
+/// The error of an answer longer than [`LONGEST`].
+#[cold]
+fn too_long() -> JsValue {
+    let message = format!("What is returned takes more than {LONGEST} bytes of JSON text");
+    let error = jlens_core::Error::new("U1001").with("message", message);
+    js_error(&error, &Offsets::new(""))
 }
 
 /// Runs `call`, which does not evaluate: `D1011` where the engine's stack has no room for all of it,

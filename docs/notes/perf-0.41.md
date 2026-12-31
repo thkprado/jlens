@@ -1970,3 +1970,64 @@ with twenty variables 89 µs, where they took 80. #22 measures them again, and d
   that what is under a definition is listed once where very many of its values are read whole.
 - **A bound at 1 may measure something else.** With `FEW_LISTED` at 1, each list of a load counts more of its budget, and small
   schemas end it: the two versions then differ in what they copied. That bound is left as it is in the comparison.
+
+## #24: where an error is
+
+Before is `ba439868`, the commit under the item's. On the M1, `cargo xtask ab` of 10 rounds, with six cases more than
+`benches/cases.json` has.
+
+### Three forms of the same change
+
+| Case | Before | The place in an array, `binary` with its errors in line | Errors out of line | The id of the `~>` alone |
+|---|---:|---:|---:|---:|
+| `recursion` | 226 µs | +1.9% | −0.4% | +0.5% |
+| `max and min` | 18.3 µs | +1.6% | +1.6% | +1.5% |
+| `filter + aggregate` | 24.9 µs | +1.3% | +1.5% | +0.9% |
+| `distinct items` | 49.9 µs | +1.2% | +0.2% | +2.1% |
+| `($f := $trim ~> $uppercase; 1)` | 488 ns | | +17.7% | +0.8% |
+| `($f := $trim ~> $uppercase; $f(' a '))` | 871 ns | | +9.2% | −2.4% |
+| `items.$f(color)`, `$f` a composition | 73.7 µs | | +0.9% | +0.2% |
+| `items.(color ~> $uppercase)` | 31.7 µs | | +0.8% | +0.1% |
+| `items.(color & code)` | 30.0 µs | | +0.2% | +0.3% |
+| `items[color = code]` | 21.6 µs | | +1.1% | +1.0% |
+
+- **The errors of an operator are placed out of line.** `&` and `=` place theirs in three places more, each a copy of the
+  closure in `Evaluator::binary`: `recursion`, which passes there most, took 1.9% more, and takes what it did.
+- **A composition keeps the number of its `~>`**, by which an error finds the node and the names in the tree. An array of the
+  position and the two names was five values and two texts to allocate for each composition made: 85 ns.
+- **The rest is the program's layout.** The 25 cases of the workload go from −1.8 to +2.1%, with a mean of 0.0%. As `max and
+  min` was 1.5% slower in each of the three builds, instructions and cycles were counted, in programs that evaluate a fixed number of times:
+
+| An evaluation of | Instructions before | After | Cycles before | After |
+|---|---:|---:|---:|---:|
+| `$max(items.unitPrice) - $min(items.unitPrice)` | 174,264 | 174,431 | 30,124 | 30,178 |
+| `filter + aggregate` | 443,346 | 443,513 | 81,750 | 81,321 |
+| `$distinct(items.color)` | 234,544 | 234,871 | 42,008 | 42,224 |
+| `recursion` | 3,824,198 | 3,826,261 | 741,617 | 737,386 |
+| `($f := $trim ~> $uppercase; 1)` | 8,127 | 8,170 | 1,644 | 1,653 |
+
+### The text of `evaluateJson`
+
+`format_json_within` counts the text as it writes it, and measures a string that may pass the limit before it writes it. In
+Node.js on the M1, both packages in one process, medians of 54 rounds, twice:
+
+| Result | Before | After | |
+|---|---:|---:|---:|
+| A name of an order | 72.0 µs | 72.0 µs | 0.0% |
+| The order whole, 200 items | 366 µs | 359 µs | −1.9% |
+| 10,000 items | 6,914 µs | 6,785 µs | −2.0% |
+| 2,000 texts with escapes | 668 µs | 670 µs | +0.2% |
+| 5,000 numbers | 282 µs | 280 µs | −0.9% |
+
+The module takes 835 KiB gzipped of its 840, 3 more: the text written with a limit is code of its own.
+
+### The differential
+
+20,000 cases take 14 s on the Ryzen, where they took 45: jlens evaluates them in up to four threads, and jsonata-js in as many
+processes. Its runner was compared with the one before it over the same 20,000 cases: the same outcomes. 420,000 cases of four
+seeds agree on what their errors tell. The runner had worker threads at first. Two traps of theirs:
+
+- V8 gives a thread that has no memory left 16 MB more to end in, and one that asks for more at once ends the whole program: a
+  run of 200,000 cases ended so, in one of the thirty that loop without end in jsonata-js.
+- What fails in the thread was a case that hangs, an error of the runner too: with a change that jsonata-js does not have,
+  every case hung, none differed, and the command passed. An error of the runner now fails it.

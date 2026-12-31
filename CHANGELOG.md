@@ -71,6 +71,12 @@ All notable changes are recorded here. The format follows
   limits](docs/src/guides/schema.md#how-large-an-answer-may-be), which none of the 1,084 schemas of SchemaStore
   reaches. In Rust these are `Use::omitted`, `ListedField::omitted` and, for what changed and is not told,
   `UseChanges::omitted`; Java and TypeScript have them by the same name.
+- `format_json_within` writes the text that `format_json` does up to a length in bytes, and gives `None` for a longer
+  one (0.41 #24).
+- `cargo xtask differential` compares what the errors tell besides their code (0.41 #24): their position, token,
+  message and values. Its runner changes where jsonata-js places an error, so that both engines tell where it
+  happened. Four processes share the cases: 20,000 take 14 s where they took 45, and one that runs out of memory
+  no longer ends the run.
 
 ### Fixed
 
@@ -423,6 +429,21 @@ All notable changes are recorded here. The format follows
   part (0.41 #29). The documentation of 1,000 fields that refer to one list of 1,000 values took 95 ms on an Apple M1,
   and 16 MB of JSON, at each key pressed, and takes 2.5 ms and 1.1 MB; 1,000 definitions that are each its own object
   or the next took 14 s, and take 0.2. A hover, over one field, still tells it all.
+- An error of a function that `~>` applies is at that `~>` and names the function (0.41 #24): `5 ~> $uppercase`
+  failed with "Argument 1 of function undefined does not match function signature", with neither a `position` nor a
+  `token`, and now tells `"uppercase"` and where. What has no name, such as a transform, is named `~>`. For a
+  composition, `$f := $trim ~> $abs`, the error of `$f("a")` was at an offset into the text that jlens builds it
+  from, as in jsonata-js, and named `g`: it is at the `~>` of the composition, and names `abs`.
+- An error in a function that `$eval` returned is at the call of that function (0.41 #24). Its position was an
+  offset into the text given to `$eval`, which in the expression is another place.
+- An error of `&` over a number that is not finite (`D3001`), or of `&` and `=` over a value nested too deeply
+  (`U1001`), is at the operator and names it, as those of the other operators and as in jsonata-js (0.41 #24).
+- In WebAssembly, `evaluateJson`, `Document.fromJson` and `new Document` called where little of the engine's stack
+  is left fail with `D1011`, as the guide says (0.41 #24), and not with a `TypeError` that says of valid JSON that it is
+  not valid. The `U1001` of an expression that the stack does not hold tells the stack, not the limit of 1,000 levels.
+  And `evaluateJson` of a result of more than 512 MiB of JSON text fails with `U1001`: it was the engine's
+  error, or a `RuntimeError` that ended the module. The default limits let one through where JSON escapes
+  what it holds: 180 MB of `"\u0000"`, each counted as one byte and written as six.
 
 ### Changed
 

@@ -1,5 +1,5 @@
 //! `cargo xtask differential`: generated expressions run in jlens and in jsonata-js 2.3.3,
-//! which must agree on the result or on the error code.
+//! which must agree on the result, or on the error: its code and all else that it tells (0.41 #24).
 //!
 //! The generator is seeded, so a run is reproduced by its seed. The cases go to
 //! `target/differential/cases.json`; `benches/compare/differential.mjs` runs them in jsonata-js
@@ -22,6 +22,11 @@
 //! infinity, where jlens fails and jsonata-js goes on, or that `$round` shifts to infinity and
 //! back to NaN, where jlens keeps it; a large number whose digits jlens writes exactly; and a
 //! time zone that is not a number, where jlens fails and jsonata-js writes "NaN".
+//!
+//! Errors that agree on the code are compared by their position, token, message and values too,
+//! which the runner has jsonata-js give where the error happened (`CHANGES` in
+//! `differential.mjs`). Of what they tell, two differences are not divergences: an error that jlens
+//! places at a `~>`, and a function that jsonata-js writes in a message as its JavaScript object.
 
 use std::fs;
 use std::process::Command;
@@ -41,6 +46,9 @@ const MAX_DEPTH: usize = 500;
 /// Error codes of the limits above (jsonata-js: depth, time; jlens: its own guardrails). A case
 /// that hits one in either engine is skipped: the engines count depth differently.
 const LIMIT_CODES: &[&str] = &["D1011", "D1012", "U1001"];
+
+/// The most threads that evaluate the cases.
+const THREADS: usize = 4;
 
 /// How many divergences are printed; all of them are written to the file.
 const PRINTED: usize = 10;
@@ -129,15 +137,21 @@ pub fn run(args: &[String]) -> Result<()> {
     let options = Options::new()
         .timeout(std::time::Duration::from_millis(TIMEOUT_MS))
         .max_depth(MAX_DEPTH);
+    // Of the cases that agree, those whose error a rule expects to be told otherwise.
+    let (mut applied, mut quoted) = (0, 0);
     let (mut agreed, mut limits, mut crashed, mut hung, mut split) = (0, 0, 0, 0, 0);
     let (mut mangled, mut raced, mut mutated, mut flagged, mut dropped) = (0, 0, 0, 0, 0);
     let (mut overflowed, mut exact, mut timezone, mut shared, mut ordered) = (0, 0, 0, 0, 0);
     let mut divergences = Vec::new();
-    for ((expr, input), expected) in cases.iter().zip(&mut reference) {
+    let answers = answers(&cases, &inputs, &bindings, &options);
+    for (((expr, input), expected), (actual, against)) in
+        cases.iter().zip(&mut reference).zip(answers)
+    {
         let changed_input = expected
             .as_object_mut()
             .and_then(|o| o.remove("mutated"))
             .is_some();
+        let expected_details = expected.as_object_mut().and_then(|o| o.remove("details"));
         let expected = &*expected;
         if expected["hung"] == true {
             hung += 1;
@@ -147,11 +161,18 @@ pub fn run(args: &[String]) -> Result<()> {
             split += 1;
             continue;
         }
-        let actual = outcome(expr, input.map(|i| &inputs[i]), &bindings, &options);
-        let evaluate = |expr: &str| outcome(expr, input.map(|i| &inputs[i]), &bindings, &options);
+        let evaluate = |expr: &str| {
+            written(evaluated(
+                expr,
+                input.map(|i| &inputs[i]),
+                &bindings,
+                &options,
+            ))
+            .0
+        };
+        let ((actual, details), (against, against_details)) = (actual, against);
         // Against a document, which converts its variables by what the expression reads, the
         // case gives what it gave.
-        let against = document_outcome(expr, input.map(|i| &inputs[i]), &bindings, &options);
         if !is_limit(&actual) && !is_limit(&against) && !same(&actual, &against) {
             divergences.push(json!({
                 "expr": expr,
@@ -169,6 +190,46 @@ pub fn run(args: &[String]) -> Result<()> {
             crashed += 1;
         } else if same(&actual, expected) {
             agreed += 1;
+            // The same error may still be elsewhere, or tell something else.
+            let differ = |other: &Option<JsonValue>| match (&details, other) {
+                (Some(ours), Some(theirs)) => !same(ours, theirs),
+                _ => false,
+            };
+            if differ(&against_details) {
+                divergences.push(json!({
+                    "expr": expr,
+                    "input": input,
+                    "jlens": {"error": actual["error"], "details": details},
+                    "jsonata-js": {"againstDocument": against_details},
+                }));
+            }
+            if differ(&expected_details) {
+                let (ours, theirs) = (json!(details), json!(expected_details));
+                if at_apply(expr, &ours, &theirs) {
+                    applied += 1;
+                } else if function_quoted(&ours, &theirs) {
+                    quoted += 1;
+                } else if splitting_regex(expr, input.map(|i| &inputs[i])) {
+                    split += 1;
+                } else if regex_before_default(expr) {
+                    mangled += 1;
+                } else if concurrent_binding(expr) {
+                    shared += 1;
+                } else if concurrent(expr) {
+                    raced += 1;
+                } else if changed_input {
+                    mutated += 1;
+                } else if dropped_quirk(expr) {
+                    dropped += 1;
+                } else {
+                    divergences.push(json!({
+                        "expr": expr,
+                        "input": input,
+                        "jlens": {"error": actual["error"], "details": ours},
+                        "jsonata-js": {"error": expected["error"], "details": theirs},
+                    }));
+                }
+            }
         } else if same(&js_key_order(&actual), expected) {
             ordered += 1;
         } else if splitting_regex(expr, input.map(|i| &inputs[i])) {
@@ -239,6 +300,10 @@ pub fn run(args: &[String]) -> Result<()> {
          {overflowed} (number out of range), \
          {exact} (exact digits of $formatBase), {timezone} (timezone not a number)"
     );
+    println!(
+        "told otherwise, among those that agree: {applied} (error placed at ~>), \
+         {quoted} (function in a message)"
+    );
     if !divergences.is_empty() {
         let path = dir.join("divergences.json");
         fs::write(&path, serde_json::to_string_pretty(&divergences)?)?;
@@ -265,41 +330,113 @@ pub(crate) fn flag(args: &[String], name: &str) -> Result<Option<u64>> {
     }
 }
 
-/// The outcome of a case in jlens, in the form the jsonata-js runner writes.
-fn outcome(
-    expr: &str,
-    input: Option<&JsonValue>,
+/// The outcome of an evaluation in the form the jsonata-js runner writes, and the details of its
+/// error.
+type Outcome = (JsonValue, Option<JsonValue>);
+
+/// The outcomes of each case in jlens, against its input and against a document of it. The
+/// processors share the cases.
+fn answers(
+    cases: &[(String, Option<usize>)],
+    inputs: &[JsonValue],
     bindings: &Bindings,
     options: &Options,
-) -> JsonValue {
-    written(Expression::compile(expr).and_then(|e| e.evaluate_with(input, bindings, options)))
+) -> Vec<(Outcome, Outcome)> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+    let answer = |(expr, input): &(String, Option<usize>)| {
+        let input = input.map(|i| &inputs[i]);
+        (
+            written(evaluated(expr, input, bindings, options)),
+            written(evaluated_document(expr, input, bindings, options)),
+        )
+    };
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = cases
+            .chunks(cases.len().div_ceil(threads).max(1))
+            .map(|part| scope.spawn(move || part.iter().map(answer).collect::<Vec<_>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| part.join().expect("no case panics"))
+            .collect()
+    })
 }
 
-/// [`outcome`], evaluated against a document.
-fn document_outcome(
+/// A case evaluated in jlens.
+fn evaluated(
     expr: &str,
     input: Option<&JsonValue>,
     bindings: &Bindings,
     options: &Options,
-) -> JsonValue {
+) -> jlens_core::Result<Option<JsonValue>> {
+    Expression::compile(expr)?.evaluate_with(input, bindings, options)
+}
+
+/// [`evaluated`], against a document.
+fn evaluated_document(
+    expr: &str,
+    input: Option<&JsonValue>,
+    bindings: &Bindings,
+    options: &Options,
+) -> jlens_core::Result<Option<JsonValue>> {
     let document = input.map_or_else(Document::undefined, Document::new);
-    written(
-        Expression::compile(expr).and_then(|e| e.evaluate_document(&document, bindings, options)),
-    )
+    Expression::compile(expr)?.evaluate_document(&document, bindings, options)
 }
 
-fn written(result: jlens_core::Result<Option<JsonValue>>) -> JsonValue {
+fn written(result: jlens_core::Result<Option<JsonValue>>) -> Outcome {
     match result {
-        Ok(Some(value)) => json!({ "value": value }),
-        Ok(None) => json!({ "undefined": true }),
-        Err(err) => json!({ "error": err.code() }),
+        Ok(Some(value)) => (json!({ "value": value }), None),
+        Ok(None) => (json!({ "undefined": true }), None),
+        Err(err) => (json!({ "error": err.code() }), Some(details(&err))),
     }
+}
+
+/// The position, the token, the message and the values of an error, as the runner writes them.
+fn details(err: &jlens_core::Error) -> JsonValue {
+    let mut details = json!(err);
+    if let Some(details) = details.as_object_mut() {
+        details.retain(|key, _| !matches!(key.as_str(), "code" | "span"));
+        // The runner gives them in another order.
+        details.sort_keys();
+    }
+    details
 }
 
 fn is_limit(outcome: &JsonValue) -> bool {
     outcome["error"]
         .as_str()
         .is_some_and(|code| LIMIT_CODES.contains(&code))
+}
+
+/// Whether an error is one that jlens places at a `~>`, and names by the function it applies, where
+/// jsonata-js leaves it to the call around, or without a place: all the rest that it tells agrees.
+fn at_apply(expr: &str, ours: &JsonValue, theirs: &JsonValue) -> bool {
+    let rest = |details: &JsonValue| {
+        let mut rest = details.clone();
+        if let Some(rest) = rest.as_object_mut() {
+            rest.retain(|key, _| !matches!(key.as_str(), "position" | "token" | "message"));
+        }
+        rest
+    };
+    ours["position"].as_u64().is_some_and(|position| {
+        let end = jlens_core::Offsets::new(expr).to_byte(position as usize);
+        expr[..end].ends_with("~>")
+    }) && same(&rest(ours), &rest(theirs))
+}
+
+/// Whether two errors differ only in that jsonata-js's message writes a function as the
+/// JavaScript object that holds it, where jlens leaves it out.
+fn function_quoted(ours: &JsonValue, theirs: &JsonValue) -> bool {
+    let but_message = |details: &JsonValue| {
+        let mut rest = details.clone();
+        let message = rest.as_object_mut().and_then(|o| o.remove("message"));
+        (rest, message)
+    };
+    let ((ours, _), (theirs, message)) = (but_message(ours), but_message(theirs));
+    let message = message.as_ref().and_then(JsonValue::as_str);
+    message.is_some_and(|m| {
+        m.contains(r#""_jsonata_function":true"#) || m.contains(r#""_jsonata_lambda":true"#)
+    }) && same(&ours, &theirs)
 }
 
 /// Whether `expr` has a regular expression literal that may match half of a character outside
@@ -1339,6 +1476,11 @@ impl Rng {
 mod tests {
     use super::*;
 
+    /// What `expr` gives in jlens with no input and no variables.
+    fn alone(expr: &str) -> JsonValue {
+        written(evaluated(expr, None, &Bindings::new(), &Options::new())).0
+    }
+
     #[test]
     fn an_error_jlens_raises_is_skipped_only_beside_what_jsonata_js_gives_for_it() {
         let d1001 = json!({"error": "D1001"});
@@ -1364,7 +1506,7 @@ mod tests {
         ));
 
         // `$toMillis` reads no date in the text of a NaN, so that nothing shows it (0.40 #67).
-        let evaluate = |expr: &str| outcome(expr, None, &Bindings::new(), &Options::new());
+        let evaluate = alone;
         let read =
             "$toMillis($fromMillis($toMillis('2024-13-01'), '[Y0001][M01]'), '[Y0001][M01]')";
         for (expr, js, excused) in [
@@ -1479,7 +1621,7 @@ mod tests {
 
     #[test]
     fn a_wildcard_sees_the_flag_of_a_sequence_only_where_it_explains_the_answer() {
-        let evaluate = |expr: &str| outcome(expr, None, &Bindings::new(), &Options::new());
+        let evaluate = alone;
         // Each call gives an empty sequence, or one of two items.
         let empty = "$map(['a', 'b'], function($e){ $filter([0], function($i){ false }) })";
         let pairs = "$map(['a', 'b'], function($e){ $filter([1, 2], function($i){ true }) })";
@@ -1518,7 +1660,7 @@ mod tests {
 
     #[test]
     fn a_missing_key_is_looked_up_as_undefined_only_where_it_explains_the_answer() {
-        let evaluate = |expr: &str| outcome(expr, None, &Bindings::new(), &Options::new());
+        let evaluate = alone;
         let each = |key: &str| format!("$map([1, 2], function($e){{ $lookup([1, 2], {key}) }})");
         for (expr, js, excused) in [
             // What jsonata-js gives.
@@ -1598,6 +1740,30 @@ mod tests {
             json!({"value": "212120220222112010021212002200000000000000000000000000000000000"});
         assert!(exact_base_digits("$formatBase(1e30, 3)", &digits, &zeros));
         assert!(!exact_base_digits("$string(1e30)", &digits, &zeros));
+    }
+
+    #[test]
+    fn an_error_is_told_otherwise_only_at_an_apply_or_with_a_function_in_its_message() {
+        let error = |position: usize, token: &str, value: i32, message: &str| json!({"position": position, "token": token, "value": value, "message": message});
+        let expr = "'𝄞' & (5 ~> $uppercase)";
+        let ours = error(12, "uppercase", 5, "ours");
+        assert!(at_apply(expr, &ours, &json!({"value": 5, "message": "m"})));
+        assert!(at_apply(expr, &ours, &error(3, "g", 5, "theirs")));
+        // Another value, or a place that is no `~>`.
+        assert!(!at_apply(expr, &ours, &error(3, "g", 6, "theirs")));
+        let elsewhere = error(6, "&", 5, "ours");
+        assert!(!at_apply(expr, &elsewhere, &error(3, "g", 5, "theirs")));
+
+        let quoted = error(12, "uppercase", 5, r#"m: {"_jsonata_function":true}"#);
+        assert!(function_quoted(&ours, &quoted));
+        assert!(!function_quoted(
+            &ours,
+            &error(12, "uppercase", 5, "theirs")
+        ));
+        assert!(!function_quoted(
+            &error(13, "uppercase", 5, "ours"),
+            &quoted
+        ));
     }
 
     #[test]

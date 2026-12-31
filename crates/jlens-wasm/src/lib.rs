@@ -196,18 +196,14 @@ impl Expression {
         let document = match &input {
             Some(text) => {
                 let read = self.inner.input_read(&bindings);
-                let parsed = convert::reading(|| jlens_core::Document::parse_cut(text, &read));
-                Some(parsed.map_err(|e| type_error(&format!("input is not valid JSON: {e}")))?)
+                let parse = || jlens_core::Document::parse_cut(text, &read);
+                Some(convert::reading("input", parse)?)
             }
             None => None,
         };
         let result = self.run(&scope, document.as_ref(), &bindings, &options)?;
-        Ok(result.map(|value| {
-            let text = jlens_core::format_json(&value, false);
-            // It nests up to 1,000 levels (0.39 #40).
-            jlens_core::drop_json(value);
-            text
-        }))
+        let text = result.map(convert::json_text);
+        text.transpose()
     }
 
     /// Evaluates the expression against a `Document` converted beforehand, which avoids
@@ -427,11 +423,10 @@ impl Document {
                     .map_err(|e| type_error(&format!("invalid read: {e}")))?,
             ),
         };
-        let inner = convert::reading(|| match &read {
+        let inner = convert::reading("the document", || match &read {
             Some(read) => jlens_core::Document::parse_cut(text, read),
             None => jlens_core::Document::parse(text),
-        })
-        .map_err(|e| type_error(&format!("the document is not valid JSON: {e}")))?;
+        })?;
         Ok(Document { inner })
     }
 

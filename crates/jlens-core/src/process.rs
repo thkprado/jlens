@@ -15,10 +15,10 @@
 use crate::annotation::Annotation;
 use crate::ast::{BinaryOp, FallbackOp, LambdaDef, Param, Slot, TransformDef};
 use crate::ast::{Group, Node, NodeKind, SlotId, SortTerm, Span, Stage, TemplatePart, walk_on};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, UNPLACED};
 use crate::lexer::Lit;
 use crate::offsets::Positions;
-use crate::parser::{NODE, Purpose, Raw, RawKind, RawPart};
+use crate::parser::{NODE, Purpose, Raw, RawKind, RawPart, TOO_DEEP_FOR_STACK};
 use crate::signature::Signature;
 use crate::value::Visits;
 use std::collections::HashMap;
@@ -75,10 +75,11 @@ impl<'a, 'p> Processor<'a, 'p> {
             }
         }
         // Final pass: ids, labels of ancestor slots, UTF-16 positions and block frames.
-        let offsets = self.positions.offsets();
         // The nodes of `$eval`'s text are not the expression's, which an audit describes (0.39
         // #19), and the text may call `$eval` under a name bound outside it.
         let untraced = self.purpose == Purpose::Eval;
+        let offsets = (!untraced).then(|| self.positions.offsets());
+        let place = |byte| offsets.map_or(UNPLACED, |offsets| offsets.to_utf16(byte));
         let eval = self.names_eval || untraced;
         let slots = &self.slots;
         let visits = &mut *self.visits;
@@ -88,13 +89,13 @@ impl<'a, 'p> Processor<'a, 'p> {
             node.id = next_id;
             next_id += 1;
             node.untraced = untraced;
-            node.position = offsets.to_utf16(node.pos);
+            node.position = place(node.pos);
             match &mut node.kind {
                 NodeKind::Parent { slot, label } => *label = slots[*slot].label.clone(),
                 NodeKind::Template { parts } => {
                     for part in parts {
                         if let TemplatePart::Expr { span, position, .. } = part {
-                            *position = offsets.to_utf16(span.start + 1);
+                            *position = place(span.start + 1);
                         }
                     }
                 }
@@ -103,7 +104,7 @@ impl<'a, 'p> Processor<'a, 'p> {
             if let Some(attrs) = node.held_attrs_mut() {
                 attrs.ancestor_label = attrs.ancestor.map(|s| slots[s].label.clone());
             }
-            node.place_group(offsets);
+            node.place_group(place);
             node.trim_attrs();
             mark_frame(node, eval, visits)
         });
@@ -179,7 +180,7 @@ impl<'a, 'p> Processor<'a, 'p> {
             return Error::new("D1011");
         }
         Error::new("U1001")
-            .with("message", "The expression is nested too deeply")
+            .with("message", TOO_DEEP_FOR_STACK)
             .at(span, self.positions.at(pos))
     }
 

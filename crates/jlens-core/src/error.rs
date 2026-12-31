@@ -116,6 +116,11 @@ impl Serialize for Error {
     }
 }
 
+/// The position of a node of a text that is not the expression's: `$eval`'s, whose functions
+/// outlive its call, or the composition's that `~>` builds. An offset into it says nothing of the
+/// expression (0.41 #24).
+pub(crate) const UNPLACED: usize = usize::MAX;
+
 impl Error {
     /// Creates an error with the given code and no details.
     pub fn new(code: impl Into<String>) -> Self {
@@ -150,7 +155,13 @@ impl Error {
 
     /// Sets the location of the error, whose UTF-16 position is known: that of a node, or one that
     /// [`Positions`](crate::offsets::Positions) gives.
+    ///
+    /// At a node of another text ([`UNPLACED`]) it stays without one, for the call or the `~>` of
+    /// the expression that runs that text to place it.
     pub(crate) fn at(mut self, span: Span, position: usize) -> Self {
+        if position == UNPLACED {
+            return self;
+        }
         self.0.position = Some(position);
         self.0.span = Some(span);
         self

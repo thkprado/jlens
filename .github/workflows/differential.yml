@@ -1,7 +1,7 @@
 name: Differential
 
 # Generated expressions run in jlens and in jsonata-js 2.3.3, which must agree on the result or
-# the error code (`cargo xtask differential`; see "Differential testing" in
+# the error, with its position and values (`cargo xtask differential`; see "Differential testing" in
 # docs/src/architecture/conformance.md). Each run draws a new seed, which it prints: a failure is
 # reproduced locally with `cargo xtask differential --cases <N> --seed <S>`. Generated regular
 # expressions run in jlens-regress and in V8, which must agree on syntax errors and matches
