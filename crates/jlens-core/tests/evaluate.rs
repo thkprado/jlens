@@ -3065,10 +3065,18 @@ fn documents_serialized_from_rust_match_serde_json() {
     same(&all);
     same(&Entries(vec![("k", 1), ("j", 2), ("k", 3)]));
     same(&Entries(vec![(1.5, 1), (1e21, 2), (-0.0, 3)]));
+    // The key that an option holds, which `to_value` takes since `serde_json` 1.0.158 and refused
+    // before: either way, a document says the same.
+    same(&Entries(vec![(Some("k"), 1), (Some("j"), 2)]));
+    same(&Entries(vec![(Some(Some(7)), 1)]));
+    same(&Entries(vec![(Some(Id(7)), 1)]));
     // Errors: a number out of range, keys that JSON has no string for.
     same(&(1u128 << 64));
     same(&Entries(vec![(f64::NAN, 1)]));
     same(&Entries(vec![((), 1)]));
+    same(&Entries(vec![(None::<u8>, 1)]));
+    same(&Entries(vec![(Some(()), 1)]));
+    same(&Entries(vec![(Some(vec![1]), 1)]));
     same(&Entries(vec![(vec![1], 1)]));
     // Past 1,000 levels, the document fails where `serde_json` does not.
     let mut deep = json!(1);

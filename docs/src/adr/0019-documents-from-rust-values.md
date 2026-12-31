@@ -64,10 +64,11 @@ interns the keys and builds its own maps. Most of that is copying from one tree 
    finite floats as `serde_json` formats them), and `serde_json`'s private tokens for
    `arbitrary_precision` numbers and `RawValue`.
 5. **What JSON cannot represent fails**, with the `serde_json::Error` that `to_value` gives:
-   a map key that is a unit, an option, a sequence, a map or bytes ("key must be a string"), a
+   a map key that is a unit, `None`, a sequence, a map or bytes ("key must be a string"), a
    NaN or infinite float key, a 128-bit integer out of range, and any error a `Serialize`
-   implementation raises (`S::Error::custom`). Nothing is built on an error. Bytes as a value
-   become an array of numbers, as in `serde_json`.
+   implementation raises (`S::Error::custom`). The key that `Some` holds is one since `serde_json`
+   1.0.158 and that error before it: the application's version answers (0.41 #31). Nothing is built
+   on an error. Bytes as a value become an array of numbers, as in `serde_json`.
 6. **One difference: nesting.** A value nested more than 1,000 levels deep (`MAX_NESTING`) fails,
    where `to_value` would recurse until the stack overflows. The serializer grows the stack
    (`stack::grow`) on the way, as every recursive walk over values does.

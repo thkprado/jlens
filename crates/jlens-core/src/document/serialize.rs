@@ -4,7 +4,8 @@
 //! It gives the value that `serde_json::to_value` followed by `Document::new` gives: the same
 //! keys in the same order, the same numbers and the same errors. The paths that no common type
 //! takes (128-bit integers, keys that are not strings, `serde_json`'s private number and raw
-//! value tokens) go through `serde_json` itself, so that they follow it whatever its features.
+//! value tokens) go through `serde_json` itself, so that they follow it whatever its features and
+//! its version.
 
 use std::rc::Rc;
 
@@ -570,8 +571,10 @@ impl ser::Serializer for KeySerializer<'_> {
         Err(not_a_key())
     }
 
-    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Rc<str>> {
-        Err(not_a_key())
+    /// `serde_json::to_value` takes the key that an option holds since 1.0.158, and refused it before,
+    /// so the version that the application has answers.
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<Rc<str>> {
+        Ok(self.0.get(&json_key(&Some(v))?))
     }
 
     fn serialize_unit(self) -> Result<Rc<str>> {

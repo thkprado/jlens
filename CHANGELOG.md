@@ -447,6 +447,9 @@ All notable changes are recorded here. The format follows
 - In Safari, on a Mac with an Apple processor, a text nested hundreds of levels deep compiles or fails with `U1001`
   wherever it is compiled (0.41 #30). In the module's first calls, called by JavaScript that had used half of a page's
   stack, it could end in the engine's `RangeError`, which leaves what the call used in the module's memory for good.
+- `Document::from_serialize` takes the key of a map that an `Option` holds where `serde_json::to_value`
+  does, as it promises (0.41 #31): `to_value` takes `Some("a")` as the key `a` since `serde_json`
+  1.0.158, and an application that has it got an error from jlens alone. With an older one both refuse it.
 
 ### Changed
 
