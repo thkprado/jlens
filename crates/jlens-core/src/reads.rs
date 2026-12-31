@@ -3549,23 +3549,27 @@ mod tests {
     }
 
     /// Checks that none of `runs` takes more than `most` times what the first takes. Each is told by
-    /// the shortest of its times, in turns, as other tests take the machine too: of five, and of up
-    /// to 50 while one is slower, as the five of one were not enough on a machine with four times the
-    /// threads it runs at once (0.41 #22). Runs that do the same work are to be compared: a machine
-    /// that others use slows some kinds of work more than others.
+    /// the median of its times, in turns, as other tests take the machine too: of five, and of up to
+    /// 50 while one is slower. The shortest was luck on a machine with some ten times the threads it
+    /// runs at once: 24 ms and, in 50 tries, never under 100 for as much work (0.41 #23). Runs that do
+    /// the same work are to be compared: a machine that others use slows some kinds of work more than
+    /// others.
     fn at_the_pace_of_the_first<const N: usize>(most: u32, runs: [&dyn Fn(); N]) {
-        let mut times = [std::time::Duration::MAX; N];
+        let mut times = [const { Vec::new() }; N];
+        let mut medians = [std::time::Duration::ZERO; N];
         for tries in 1..=50 {
-            for (run, shortest) in runs.iter().zip(&mut times) {
+            for (run, times) in runs.iter().zip(&mut times) {
                 let started = std::time::Instant::now();
                 run();
-                *shortest = started.elapsed().min(*shortest);
+                times.push(started.elapsed());
+                times.sort_unstable();
             }
-            if tries >= 5 && times.iter().all(|time| *time < times[0] * most) {
+            medians = times.each_ref().map(|times| times[tries / 2]);
+            if tries >= 5 && medians.iter().all(|time| *time < medians[0] * most) {
                 return;
             }
         }
-        panic!("the shortest times: {times:?}");
+        panic!("the medians: {medians:?}");
     }
 
     /// A variable assigned in many nested conditionals may hold more places than
