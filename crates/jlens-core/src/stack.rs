@@ -15,6 +15,14 @@ const RED_ZONE: usize = 128 * 1024;
 #[cfg(target_arch = "wasm32")]
 const LEVEL: usize = 384;
 
+/// The bytes of that stack that a level run by [`grow`] takes, besides its own frame, for it to tell how
+/// deep the engine's is. A walk over an expression's tree keeps 50 to 270 there for 1,000 to 3,000 of
+/// JavaScriptCore's, in its baseline compiler, where a look asks for 12 for each ([`engine::PER_BYTE`]).
+/// The parser, whose frames are larger, stops where they no longer fit, but the engine may have optimized
+/// it, and not yet the walks after it: they then ran out of its stack with no look (0.41 #30).
+#[cfg(target_arch = "wasm32")]
+const WALK: usize = 112;
+
 /// What a level of an evaluation, or of an analysis of its expression, takes of the stack besides its
 /// own frame: on WebAssembly, [`LEVEL`] bytes in linear memory, never written, for that stack to tell
 /// how deep the engine's is; nothing natively. The engine keeps a function's variables in frames of
@@ -386,15 +394,18 @@ mod engine {
         ROOM.get().is_none_or(|room| room(bytes))
     }
 
-    /// Whether the engine's stack has room for `levels` more of a walk over values, each of up to 210
-    /// bytes of V8's on x86-64 and 240 on ARM64.
-    fn holds_levels(levels: usize) -> bool {
-        has_room(levels * 256)
-    }
+    /// The bytes of V8's stack that a look asks for each level of a walk over values, which takes up to 210
+    /// on x86-64 and 240 on ARM64.
+    const VALUE: usize = 256;
 
-    /// [`holds_levels`], for a walk that ends there, or gives less than the whole.
+    /// Those for each level of a tree that is dropped, through four functions: they take 3,110 of
+    /// JavaScriptCore's in its baseline compiler, whose frames are taken for six times V8's (0.41 #30).
+    const DROPPED: usize = 512;
+
+    /// Whether the engine's stack has room for `levels` more of a walk over values, which ends there
+    /// otherwise, or gives less than the whole.
     fn has_levels(levels: usize) -> bool {
-        let room = holds_levels(levels);
+        let room = has_room(levels * VALUE);
         SHORT.set(SHORT.get() || !room);
         room
     }
@@ -429,11 +440,11 @@ mod engine {
         depth.is_multiple_of(levels) && !has_levels(levels)
     }
 
-    /// Whether there is room at the level `depth` of a walk that ends whole all the same.
+    /// Whether there is room at the level `depth` of the drop of a tree, which ends whole all the same.
     #[cold]
     pub(super) fn holds(depth: usize) -> bool {
         let levels = levels_apart();
-        !depth.is_multiple_of(levels) || holds_levels(levels)
+        !depth.is_multiple_of(levels) || has_room(levels * DROPPED)
     }
 
     /// A call from the host: an evaluation, or a call back from a function of the host; or a part of
@@ -509,7 +520,9 @@ mod engine {
     }
 }
 
-/// Runs `f`, first growing the stack if little of it is left (native targets only).
+/// Runs `f`, a level of a recursion, first growing the stack if little of it is left. On WebAssembly,
+/// whose stack does not grow, it stops nothing: the level takes some of the stack in linear memory, by
+/// which [`exhausted`], asked before each, tells what the recursion has taken of the engine's.
 #[inline]
 pub fn grow<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_os = "linux", target_env = "musl"))]
@@ -526,9 +539,25 @@ pub fn grow<R>(f: impl FnOnce() -> R) -> R {
     }
     #[cfg(target_arch = "wasm32")]
     {
+        // Never written, as a [`Level`]'s.
+        let room = std::mem::MaybeUninit::<[u8; WALK]>::uninit();
+        std::hint::black_box(&room);
         f()
     }
 }
+
+/// [`grow`] on native targets, and nothing on WebAssembly: for a level that tells by itself how deep it
+/// is, by a frame as large as the parser's, a [`Level`], or its number, as [`crate::value::nest`], and for
+/// what is no level of a walk. Inlined, the room that [`grow`] takes is in the frame of the function that
+/// calls it, even for one level in 16.
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn grow_natively<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use grow as grow_natively;
 
 /// Runs `f` on a new segment of the stack, for [`grow`].
 #[cfg(not(target_arch = "wasm32"))]

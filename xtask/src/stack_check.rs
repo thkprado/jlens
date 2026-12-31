@@ -56,7 +56,7 @@
 //!   fields, which the compiler writes after it (0.40 #57).
 //!   Types are told apart by name, merged across modules, so a type that holds another of the
 //!   same name makes a false cycle.
-//! - In the crates built for wasm32 ([`WASM`]), where `grow` does nothing, a cycle that only
+//! - In the crates built for wasm32 ([`WASM`]), where `grow` stops nothing, a cycle that only
 //!   `grow` (or a helper of it, such as `value::nest`) guards; `exhausted`, `above`, `short_at` and
 //!   the others of [`GUARDS`] that stop there stop one, and so does a function that looks at the stack
 //!   and by whose answer its callers stop, as `Visits::enter`: the check cannot tell that they do, so
@@ -119,13 +119,13 @@ struct Guard {
 impl Guard {
     /// Whether it tells of the stack, for its caller to stop by, rather than runs what it is given.
     fn answers(&self) -> bool {
-        !matches!(self.name, "grow" | "drop_held")
+        !matches!(self.name, "grow" | "grow_natively" | "drop_held")
     }
 }
 
 /// The functions of `jlens_core::stack` that guard a recursive step. `exhausted` and `serialized`
 /// always answer that there is room on a stack that grows.
-const GUARDS: [Guard; 7] = {
+const GUARDS: [Guard; 8] = {
     const fn guard(name: &'static str, natively: bool, stops: bool) -> Guard {
         Guard {
             name,
@@ -135,6 +135,7 @@ const GUARDS: [Guard; 7] = {
     }
     [
         guard("grow", true, false),
+        guard("grow_natively", true, false),
         guard("exhausted", false, true),
         guard("above", true, true),
         guard("serialized", false, true),
@@ -144,7 +145,7 @@ const GUARDS: [Guard; 7] = {
     ]
 };
 
-/// The crates built for wasm32, where `grow` does nothing: a recursion there stops only by a guard
+/// The crates built for wasm32, where `grow` stops nothing: a recursion there stops only by a guard
 /// that does ([`Guard::stops`]).
 const WASM: [&str; 3] = ["jlens-core", "jlens-schema", "jlens-wasm"];
 
@@ -584,7 +585,7 @@ struct Function {
     /// Whether it calls one of [`GUARDS`].
     guarded: bool,
     /// Whether it calls `exhausted` or `above`, which stop a recursion in wasm32, where `grow`
-    /// does nothing.
+    /// stops nothing.
     stops: bool,
     /// Whether the compiler writes it: a derived impl, or the drop of a type's fields.
     derived: bool,
@@ -1029,7 +1030,7 @@ fn check(
             for cycle in cycles(krate, |f| f.stops || listed(f).is_some()) {
                 if cycle.iter().any(|&i| functions[i].guarded) {
                     print(
-                        "a cycle of calls that only stack::grow guards, which does nothing in \
+                        "a cycle of calls that only stack::grow guards, which stops nothing in \
                          wasm32 (stop it with stack::exhausted, short_at or drop_held)",
                         &cycle,
                     );
@@ -3984,8 +3985,10 @@ mod tests {
 
     #[test]
     fn one_guard_in_the_cycle_passes() {
-        let guarded = MUTUAL.replace("odd(n - 1)", "stack::grow(|| odd(n - 1))");
-        assert_eq!(report(&guarded, &[]), "");
+        for guard in ["grow", "grow_natively"] {
+            let guarded = MUTUAL.replace("odd(n - 1)", &format!("stack::{guard}(|| odd(n - 1))"));
+            assert_eq!(report(&guarded, &[]), "", "{guard}");
+        }
     }
 
     #[test]
@@ -4251,7 +4254,7 @@ mod tests {
         let report = report_in("jlens-core", &[("", source)], &[]);
         assert_eq!(
             report,
-            "jlens-core: a cycle of calls that only stack::grow guards, which does nothing in \
+            "jlens-core: a cycle of calls that only stack::grow guards, which stops nothing in \
              wasm32 (stop it with stack::exhausted, short_at or drop_held):\n  grown (lib.rs)\n"
         );
         assert_eq!(

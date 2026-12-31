@@ -49,8 +49,8 @@ and then the result; a browser that says nothing for two minutes is ended, and t
 - How much of the engine's stack a call takes is not the same anywhere (`jlens_core::stack`): V8's
   frames are a fifth larger on ARM64, SpiderMonkey's and JavaScriptCore's are others still, a Web Worker
   has a fraction of a page's stack, and each compiler of an engine has its own frames. After changing a
-  recursion, or `Level`, `PER_BYTE` or the looks, run `safari.test.mjs` on Apple silicon too, whose
-  frames CI does not see, and a page and a worker of Safari's by hand.
+  recursion, or `Level`, `WALK`, `PER_BYTE` or the looks, run `safari.test.mjs` on Apple silicon too,
+  whose frames CI does not see, and a page and a worker of Safari's by hand.
 - A case may run on any of those stacks: `engineStack().kib` tells its size, and `pageStack()` whether it
   is about a page's. What does not fit in a worker's fails with `D1011` (`U1001` from the parser), never
   with the engine's own error; the case says which it takes.
@@ -60,6 +60,11 @@ and then the result; a browser that says nothing for two minutes is ended, and t
   with `--maxPerThreadStackUsage=534528` has a worker's stack. In the engine of macOS 15, which CI has,
   the interpreter's are the largest (`--useBBQJIT=false --useOMGJIT=false`), and that compiler's a third
   of today's. WebKitGTK's builds of `jsc` run either on Linux, as `JLENS_JSC`: 2.48 is of macOS 15's time.
+- A walk may overflow while it alone runs in that compiler, after a parser already optimized found room for
+  the tree (0.41 #30). `--omgAllowlist=<file>`, with all four `--thresholdFor{BBQ,OMG}Optimize{AfterWarmUp,Soon}=0`,
+  optimizes only the functions whose indices the file lists, a line each, less the number of the imported ones
+  (`--bbqAllowlist`, for the interpreter): list the parser's, call each function with 120 to 700 KiB left
+  (`engineStack`), and list those that overflow too, until none does.
 - In such a case, JavaScript that nests must do something after the call: JavaScriptCore drops the
   frame of a call in tail position. And a native function called with many arguments tells nothing
   of the stack in SpiderMonkey, which keeps them elsewhere.

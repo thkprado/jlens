@@ -444,6 +444,9 @@ All notable changes are recorded here. The format follows
   And `evaluateJson` of a result of more than 512 MiB of JSON text fails with `U1001`: it was the engine's
   error, or a `RuntimeError` that ended the module. The default limits let one through where JSON escapes
   what it holds: 180 MB of `"\u0000"`, each counted as one byte and written as six.
+- In Safari, on a Mac with an Apple processor, a text nested hundreds of levels deep compiles or fails with `U1001`
+  wherever it is compiled (0.41 #30). In the module's first calls, called by JavaScript that had used half of a page's
+  stack, it could end in the engine's `RangeError`, which leaves what the call used in the module's memory for good.
 
 ### Changed
 
@@ -562,6 +565,9 @@ All notable changes are recorded here. The format follows
   wheel and the JAR's part for each such system 4 to 5% ([ADR 0021,
   amendment](docs/src/adr/0021-java-package.md#amendment-the-libraries-for-x86-64-laid-out-for-the-processor-041-27)).
   The packages for ARM64, the `jlens` command and the source distribution are built as they were.
+- Compiling an expression that has no lambda takes 2 to 5% less time on an Apple M1, and 7% less for a chain of 500
+  operators (0.41 #30). In WebAssembly it takes 2% less in Node.js and Chrome, and what it did in Safari; a text nested
+  hundreds of levels deep takes 1 to 9% more in the first and 7 to 15% more in the second, to look at the engine's stack.
 - `Use`, `ListedField` and `UseChanges` have a field more in Rust, `omitted`, and Java's records of those names a
   component more, the last (0.41 #29): code that writes one whole has to give it.
 - `uses` takes up to 0.5 µs more over a small schema on an Apple M1, and 5% more over real ones read whole (0.41 #29):

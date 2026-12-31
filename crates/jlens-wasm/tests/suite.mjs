@@ -97,6 +97,19 @@ function engineStack() {
 const pageStack = () => engineStack().kib > 800;
 
 export const cases = [
+  // First, in a module that the engine has yet to optimize. It does so function by function, as each has run
+  // enough: the parser's before those that walk the tree it made, which Safari's engine still ran with the
+  // frames of its baseline compiler, its largest. They went past the end of its stack.
+  ["a text nested deep compiles or is refused while the engine optimizes the module (0.41 #30)", (j) => {
+    const within = engineStack();
+    const texts = [["(", "1", ")"], ["[", "", "]"]].map(([open, inner, close]) => open.repeat(990) + inner + close.repeat(990));
+    for (let i = 0; i < 60; i++) {
+      const kib = [400, 200, 150, 120][i % 4];
+      const found = outcome(() => within(kib, () => new j.Expression(texts[i % 2]).free()));
+      ok([undefined, "U1001"].includes(found), `text ${i} within ${kib} KiB: ${found}`);
+    }
+  }],
+
   ["version", (j) => ok(/^\d+\.\d+\.\d+/.test(j.version()), "a semantic version")],
 
   ["evaluate with input and bindings", (j) => {
@@ -1017,7 +1030,7 @@ export const cases = [
     }
   }],
 
-  ["an expression nested too deeply for the stack tells the stack, not the limit (0.41 #24)", (j) => {
+  ["an expression nested too deeply for the engine's stack tells the stack, not the limit (0.41 #24)", (j) => {
     // Each level takes some 700 bytes of V8's stack, more on others.
     const within = engineStack();
     const nested = (levels) => "(".repeat(levels) + "1" + ")".repeat(levels);
@@ -2508,7 +2521,7 @@ export const cases = [
     equal(changed.f0000.enum.added, ["last"]);
     equal(changed.f1499, { omitted: ["enum"] });
     equal(j.usesChanges(JSON.parse(JSON.stringify(before)), before), {}, "no change");
-    const other = structuredClone(before);
+    const other = JSON.parse(JSON.stringify(before));
     delete other.input.f1499.omitted;
     other.input.f1499.enum = first.enum.toReversed();
     equal(j.usesChanges(before, other), {}, "the values themselves are those of the digest");

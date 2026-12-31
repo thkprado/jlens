@@ -1574,7 +1574,7 @@ impl<'n> Analysis<'n> {
                 self.give_up();
                 Value::default()
             }
-            false => crate::stack::grow(|| {
+            false => crate::stack::grow_natively(|| {
                 let level = crate::stack::Level::new();
                 level.hold();
                 self.node(node, context, scope)

@@ -954,7 +954,7 @@ pub(crate) fn evaluate<'t, 'a, 'v, R>(
     // and so does what it does once its last node is left: writing the result, telling the
     // tracer, and dropping the levels of the input it read, which drop a hundred by recursion
     // before the rest go to a list (0.39 #39).
-    crate::stack::grow(move || {
+    crate::stack::grow_natively(move || {
         evaluate_above(
             ast,
             patterns,

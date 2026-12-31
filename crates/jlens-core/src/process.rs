@@ -31,6 +31,8 @@ pub(crate) struct Processor<'a, 'p> {
     visits: &'a mut Visits<'p>,
     /// Whether a variable named `eval` is read, which may be a call of `$eval`.
     names_eval: bool,
+    /// Whether the text has a lambda: only then does [`place_params`] find a parameter.
+    lambdas: bool,
     pub errors: Vec<Error>,
     pub slots: Vec<Slot>,
 }
@@ -42,6 +44,7 @@ impl<'a, 'p> Processor<'a, 'p> {
             purpose,
             visits,
             names_eval: false,
+            lambdas: false,
             errors: Vec::new(),
             slots: Vec::new(),
         }
@@ -108,7 +111,11 @@ impl<'a, 'p> Processor<'a, 'p> {
             node.trim_attrs();
             mark_frame(node, eval, visits)
         });
-        let placed = walked.and_then(|()| place_params(&mut root, None, self.visits));
+        let placed = walked.and_then(|()| match self.lambdas {
+            true => place_params(&mut root, None, self.visits),
+            // A pass that would do nothing: its steps are counted all the same.
+            false => self.visits.add(next_id as usize),
+        });
         match placed {
             Ok(()) => Ok(root),
             // The limits of an evaluation stop `$eval`'s; the rest, a short stack alone.
@@ -467,6 +474,7 @@ impl<'a, 'p> Processor<'a, 'p> {
         span: Span,
         pos: usize,
     ) -> Result<Node> {
+        self.lambdas = true;
         self.visits.add(params.len())?;
         let params = params
             .into_iter()

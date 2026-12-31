@@ -511,7 +511,7 @@ impl Parser<'_, '_> {
     fn expression(&mut self, rbp: u8) -> PResult<Raw> {
         let depth = self.depth;
         self.deeper()?;
-        let result = crate::stack::grow(|| self.expression_inner(rbp));
+        let result = crate::stack::grow_natively(|| self.expression_inner(rbp));
         // Also undoes the levels added by the operators of this expression.
         self.depth = depth;
         result

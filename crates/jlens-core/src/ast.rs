@@ -726,8 +726,10 @@ pub struct SortTerm {
 
 /// Walks a child on a stack [`grow`](crate::stack::grow) makes room on, unless the walk of one
 /// before it failed: what calls a function for each child calls it for all of them. On
-/// WebAssembly, whose stack does not grow, it fails with `D1011` where little is left.
-#[inline]
+/// WebAssembly, whose stack does not grow, it fails with `D1011` where little is left; it is not inlined
+/// there, for a level to take the room of one `grow`, whichever child it walks (0.41 #30).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub(crate) fn walk_on(walked: &mut Result<()>, walk: impl FnOnce() -> Result<()>) {
     if walked.is_ok() {
         *walked = match crate::stack::exhausted() {

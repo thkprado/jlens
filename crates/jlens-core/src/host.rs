@@ -361,7 +361,7 @@ impl HostCall<'_> {
     /// returns.
     pub fn input(&self) -> Option<JsonValue> {
         // On the host function's stack, which may have little left: see `Callable::call`.
-        crate::stack::grow(|| self.convert_input())
+        crate::stack::grow_natively(|| self.convert_input())
     }
 
     /// [`HostCall::input`], with the stack the conversion needs.
@@ -413,7 +413,7 @@ impl HostCall<'_> {
     ) -> Result<Option<B::Value>> {
         let mut written = None;
         // On the host function's stack, which may have little left: see `Callable::call`.
-        crate::stack::grow(|| {
+        crate::stack::grow_natively(|| {
             self.write(|args, budget, visits| {
                 if let Some(value) = args.get(index) {
                     written = value.write_spending(builder, budget, visits, 0)?;
@@ -560,7 +560,7 @@ impl Callable<'_> {
         // (`value::nest`) and count on that room for the levels between. Converting a deep
         // context, argument or result with 48 KiB left overflowed the stack in a debug build
         // under Linux, about 3 KiB a level (0.40 #41).
-        crate::stack::grow(|| {
+        crate::stack::grow_natively(|| {
             self.caller
                 .apply(self.index, args, &mut |value, limit, poll| {
                     let (mut budget, mut visits) = (limit, Visits::new(poll));

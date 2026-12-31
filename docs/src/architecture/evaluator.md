@@ -156,11 +156,20 @@ needs limits so that it fails with an error instead of crashing the process.
 
   The walks over values take next to none of the module's stack, and up to 240 bytes of V8's a level.
   They look at the engine's every 64 levels instead, or 10 in Safari, and a quarter as often while the
-  call has taken little of it (`value::Visits`). Every other recursion that the package can reach looks
-  too, which `cargo xtask stack-check` checks. One that has no error to give, such as the analysis of
-  what an expression reads, stops and gives less than the whole, and what called it then fails with
-  `D1011` (`stack::whole`, `Entry::ran_short`). The drop of a tree, which cannot stop, leaves what is too
-  deep to the outermost drop, in a list (`stack::drop_held`).
+  call has taken little of it (`value::Visits`).
+
+  The walks over an expression's tree, after the parser, keep 50 to 270 bytes of the module's stack a
+  level, for which that baseline compiler took 1,000 to 3,000 of its own, up to 28 for each. What the
+  parser found does not stand for them, though its frames are larger: Safari optimizes it first, and the
+  walks then ran in frames that it had not tried, and out of the stack (0.41 #30). So `stack::grow`, which
+  runs each level of a recursion, takes 112 bytes more of the module's there, for at most twelve for each
+  again. The parser, and a walk over values, tell how deep they are without it (`stack::grow_natively`).
+
+  Every other recursion that the package can reach looks too, which `cargo xtask stack-check` checks. One
+  that has no error to give, such as the analysis of what an expression reads, stops and gives less than
+  the whole, and what called it then fails with `D1011` (`stack::whole`, `Entry::ran_short`). The drop of
+  a tree, which cannot stop, leaves what is too deep to the outermost drop, in a list
+  (`stack::drop_held`).
 - **Calls from native functions.** A lambda whose body is a tail call leaves no expression on
   the stack, so a recursion through a higher-order function
   (`function($n){ $map([$n], function($v){ $f($v) }) }`) deepens only through the native

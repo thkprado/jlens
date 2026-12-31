@@ -2145,3 +2145,95 @@ On the M1, whose library is not aligned, the pieces take it from 97.0 ms to 95.8
   `pyproject.toml`) would give them to every architecture too.
 
 The Ryzen (Zen 2) is the only x86-64 processor measured. Other AMD and Intel processors have such a cache too, of other sizes.
+
+## #30: the walks after the parser, in Safari's engine
+
+Before is `229cf9f2`, the commit under the item's. The engine is JavaScriptCore of macOS 27.3.1 on the M1, in its shell unless it says
+otherwise. That of macOS 15, its build for x86-64 and V8 show none of this in the same searches.
+
+### How they ran past its end
+
+Each function of the module runs in an interpreter, then in a baseline compiler, which keeps every variable in the frame, and
+then in an optimizing one, each at a moment of its own. The parser runs the most and gets there first. It finds room for a text of 990 levels
+with its small frames, and the walks over the tree go as deep with the large ones. They look at the engine's stack too, by what they take of
+the module's own, for each byte of which a look asks for 12 of the engine's:
+
+| A level of | The engine's bytes | The module's, before | For each | The module's, after | For each |
+|---|---:|---:|---:|---:|---:|
+| The drop of the tree | 3,110 | 48 | 64.8 | (by its number) | |
+| `process`: an object | 3,043 | 272 | 11.2 | 384 | 7.9 |
+| a parenthesis | 2,978 | 192 | 15.5 | 304 | 9.8 |
+| a condition | 2,824 | 128 | 22.1 | 240 | 11.8 |
+| an operator | 1,905 | 144 | 13.2 | 256 | 7.4 |
+| an array | 1,333 | 144 | 9.3 | 256 | 5.2 |
+| a filter | 1,239 | 160 | 7.7 | 272 | 4.6 |
+| a sign | 1,105 | 192 | 5.8 | 304 | 3.6 |
+| `walk_mut` | 1,824 | 64 | 28.5 | 176 | 10.4 |
+| `place_params` | 1,815 | 96 | 18.9 | 208 | 8.7 |
+| `binds` | 975 | 48 | 20.3 | 160 | 6.1 |
+| An evaluation, for comparison | 3,233 | 512 | 6.3 | 512 | 6.3 |
+
+The drop looks by its number, every 10 levels, and asked for 1,536 bytes of this engine's a level. It asks for 3,072, and the 48 KiB of
+every look, 288 here, hold the rest.
+
+### How often
+
+60 compiles of 990 levels in a new module, with the engine as it comes:
+
+| | Before | After |
+|---|---:|---:|
+| The shell, 100 to 400 KiB of V8's stack left (six times as much here) | up to 9 of the 60 end in the engine's error; at 400, one in each of 6 processes | none, in 168 processes of 60 to 400 KiB |
+| A page of WebKit's, the suite's new case | 16 of 16 pages | 0 of 16 |
+| A worker of WebKit's, the same | 0 of 16 | 0 of 16 |
+| The shell with a worker's stack and nothing around, 20 to 900 levels of seven forms | 0 of 350 processes | 0 of 350 |
+
+So it took JavaScript with half of a page's stack in use, a text of hundreds of levels, and the module's first calls. The suite's older
+cases on the stack ran with one compiler for the whole module, where the parser is the first to stop.
+
+### How to find the next one
+
+`--omgAllowlist=<file>` optimizes only the functions of a list, and the rest stay in the baseline compiler. With the parser's
+alone on it, 32 kinds of call (what compiles, analyses, reads, writes and drops; the language service; a schema) ran over 18 forms of
+text, or 4 of value, of 100, 400 and 990 levels, with 120 to 700 KiB left. What overflowed went on the list too, until nothing did: the four walks of
+the table, and the drop. After the change none overflows, in 17,000 calls at the first round; nor with the walks in the interpreter, nor in
+the three mixtures of macOS 15's engine. With looks that ask for five times V8's frames, where the package asks for six, none does either; for
+four times, 13 of the 32 kinds do.
+
+### The room of a level, and where not to put it
+
+`stack::grow`, which runs each level of a recursion, takes 112 bytes of the module's stack there, never written, so that a new
+walk written by the rules has them. The condition needs that much. Two traps:
+
+- Inlined, the room is in the frame of whoever calls `grow`, though it calls it for one level in 16: `value::nest` gave them to every
+  level of the walks over values, and the module's stack ended where rules nest 2,026 deep. They tell their depth by its number, and
+  use `grow_natively`, which does nothing there and is `grow` itself natively: the code of the library and of the command is the
+  same, byte by byte.
+- `walk_on`, inlined for one child of a node and not for another, took two rooms a level.
+
+The least that is left of the module's 4 MiB, in a transform of 990 levels at the end of a recursion, is 20,652 bytes, as before.
+
+### What it costs, and what pays for it
+
+`place_params` looks for the parameters of lambdas, and walked the tree of every text for them. It now runs only over a text that has a
+lambda; the steps are counted as if it ran. Without that, a deep text took 19 to 23% more to compile in V8.
+
+Compiling, in WebAssembly on the M1, the least of 6 to 8 rounds:
+
+| | Node.js 24 | | Safari's engine | |
+|---|---:|---:|---:|---:|
+| The expressions of the benchmark, all | 72.2 → 70.9 µs | −1.8% | 50.8 → 51.1 µs | +0.6% |
+| A filter | 4.18 → 4.09 µs | −2.1% | 3.13 → 3.08 µs | −1.8% |
+| 300 parentheses | 137 → 150 µs | +9.1% | 313 → 357 µs | +14.1% |
+| 300 arrays | 136 → 148 µs | +8.7% | 390 → 441 µs | +13.0% |
+| A sum of 900 | 426 → 455 µs | +6.7% | 909 → 1,046 µs | +15.1% |
+| 200 conditions | 146 → 148 µs | +1.1% | 297 → 319 µs | +7.5% |
+| A path of 500 steps | 191 → 187 µs | −2.0% | 129 → 127 µs | −1.3% |
+
+What costs is the looks, 7 to 10 µs each in V8: compiling the sum makes 12, where it made 8. An evaluation takes what it did.
+
+Natively on the M1, compiling takes 2 to 5% less where there is no lambda (a path −3.1%, a filter with an aggregate −3.8%, a transform −4.9%), a
+chain of 500 operators 7.2% less, and the same where there is one (±0.4%). In instructions: 8,059 → 7,842 for the path, 2,350,916 → 2,221,878
+for the chain.
+
+As many levels fit as before in V8's main thread and, within 1%, in a worker of 500 KiB. In that worker, before the engine optimizes the
+module, 4 to 9% fewer: 653 parentheses where 696 did, a sum of 684 where 735, 855 filters where 936. The module is 834 KiB gzipped, 1 less.

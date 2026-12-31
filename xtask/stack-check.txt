@@ -5,7 +5,7 @@
 # `cargo xtask stack-check --explain` shows the calls that link a cycle.
 # A derived impl, or the drop of a type's fields, is listed by the path of the impl it stands for,
 # `module::<Type as Trait>::method`; `module::<Type as *>` lists every impl of the type.
-# `wasm32: crate::path` lists a cycle that only `stack::grow` guards, which does nothing in
+# `wasm32: crate::path` lists a cycle that only `stack::grow` guards, which stops nothing in
 # wasm32, without hiding it from the check of the other targets.
 # `looks: crate::path` names a function that looks at the stack in wasm32 and by whose answer its
 # callers stop: a recursion through it is guarded there.

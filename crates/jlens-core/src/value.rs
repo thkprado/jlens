@@ -2797,7 +2797,7 @@ pub(crate) const MAX_NESTING: usize = 1_000;
 #[inline]
 pub(crate) fn nest<R>(depth: usize, step: impl FnOnce() -> R) -> R {
     if depth.is_multiple_of(16) {
-        crate::stack::grow(step)
+        crate::stack::grow_natively(step)
     } else {
         step()
     }

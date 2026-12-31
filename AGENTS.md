@@ -73,9 +73,12 @@ cargo xtask java                                  # after touching jlens-java, j
   - Recursive code over syntax trees or values goes through `jlens_core::stack::grow`, and so do
     the drop of a type that holds itself and its `Clone`, `PartialEq`, `Hash`, `Serialize` and
     `Deserialize`, by manual impls; its `Debug` shows its JSON (`json.rs`), as `{:#?}` passes each
-    text through every level that holds it. In the crates built for wasm32 `grow` does nothing:
+    text through every level that holds it. In the crates built for wasm32 `grow` stops nothing:
     `exhausted`, `short_at` or `drop_held` stops the recursion, one that cannot fail too, whose
-    call then fails by `Entry::ran_short`. None is bounded by what was walked before it.
+    call then fails by `Entry::ran_short`. None is bounded by what was walked before it, not even a walk
+    by the parser's: the engine may have optimized the one and not yet the other. `exhausted` tells by
+    the module's stack, of which `grow` takes some for each level; a walk over values, which goes
+    through `value::nest`, tells by its number (0.41 #30).
   - In the libraries (not the CLI and the language server), a `serde_json::Value` may be 1,000
     levels deep: use `jlens_core::{clone_json, drop_json, format_json, deserialize_json}`, also to
     drop one that a `match` arm or a `let … else` refuses, and `parse_json` to read one from text,
