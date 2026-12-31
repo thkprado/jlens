@@ -556,6 +556,12 @@ All notable changes are recorded here. The format follows
   as operators or as conversions (`parse`, `into`, `collect`), those of `Deref`, of a trait's own methods and of
   every derived trait, and those through an alias or a generic type. A guard whose answer is ignored counts no
   more. Its head says what it still does not see.
+- The Java and Python packages for x86-64 have their code laid out for the processor's cache of decoded instructions
+  (0.41 #27): on a Ryzen, evaluations take 2% less time over a document, in the mean of the benchmark's cases, 1 to 2%
+  less over Python's values and over JSON text in Java, and up to 7% less in one case. The library is 15% larger, and the
+  wheel and the JAR's part for each such system 4 to 5% ([ADR 0021,
+  amendment](docs/src/adr/0021-java-package.md#amendment-the-libraries-for-x86-64-laid-out-for-the-processor-041-27)).
+  The packages for ARM64, the `jlens` command and the source distribution are built as they were.
 - `Use`, `ListedField` and `UseChanges` have a field more in Rust, `omitted`, and Java's records of those names a
   component more, the last (0.41 #29): code that writes one whole has to give it.
 - `uses` takes up to 0.5 µs more over a small schema on an Apple M1, and 5% more over real ones read whole (0.41 #29):

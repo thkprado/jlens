@@ -53,7 +53,16 @@ To compare two builds of the package, install each wheel in an environment of it
 python benches/compare/python.py ab A=<python> B=<python>   # five rounds; --rounds N before them
 ```
 
-See [below](#two-builds-of-a-package) for what it prints.
+See [below](#two-builds-of-a-package) for what it prints. On x86-64, build both wheels as the
+release does, with their code aligned (0.41 #27): as they come, two builds of one source are up to
+3.8% apart by where the linker put their code, and aligned, under Linux, up to 1.3%. In
+`crates/jlens-python`:
+
+```sh
+maturin build --release -- $(grep -v '^#' ../../xtask/x86_64-rustc-args.txt)
+```
+
+`cargo xtask java` builds the Java package so by itself.
 
 ## Java
 

@@ -298,3 +298,17 @@ exception of 0.40 #1 ends: the crate takes the workspace's lints, `unsafe_code =
 The count starts at 1.5 MiB on Windows and 2.9 elsewhere, and follows what the package holds. As the Java
 package, it asks Linux for no large pages, unless the environment has `MIMALLOC_ALLOW_THP=1`: that is
 the first thing its module does, before anything in it allocates.
+
+## Amendment: the wheels for x86-64 laid out for the processor (0.41 #27)
+
+The wheels for x86-64 have their code aligned to what the processor's cache of decoded instructions keeps, as the
+Java package's libraries do
+([ADR 0021](0021-java-package.md#amendment-the-libraries-for-x86-64-laid-out-for-the-processor-041-27)): `wheels.yml`
+gives maturin, after `--`, the options of `xtask/x86_64-rustc-args.txt`. On a Ryzen (Zen 2) evaluations take 1.3 to 2.5%
+less time, and under Linux two builds of one source are up to 1.3% apart, where they were up to 3.8. The module grows by 15%,
+and the wheel by 4%.
+
+**The source distribution is built without them**, and `maturin develop` too. They are options of LLVM's, which no
+version of Rust promises: in the release's builds, a compiler that no longer has them is an error the same day, and in
+a source distribution it would be the error of an installation, on someone else's machine and long after the release. maturin's own
+setting for them (`rustc-args`, in `pyproject.toml`) would give them to ARM64 too, where they only make the module larger.

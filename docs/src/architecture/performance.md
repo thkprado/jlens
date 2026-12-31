@@ -114,7 +114,8 @@ revision compared with itself shows what is left: up to 4.1% on Windows, 2.6 on 
 Code placement moves cases too: a change can make a case that runs none of its code 5 to 8% slower
 or faster, as the release profile lays the whole program out again. To set that aside, build both
 programs with functions and blocks aligned, as the [engine's
-benchmark](#the-regular-expression-engine) does, through `RUSTFLAGS`.
+benchmark](#the-regular-expression-engine) does, through `RUSTFLAGS`. The Python and Java packages for
+x86-64 are released so ([ADR 0021](../adr/0021-java-package.md#amendment-the-libraries-for-x86-64-laid-out-for-the-processor-041-27)).
 
 The Python and Java packages are compared the same way with `python.py ab` and `cargo xtask
 java-compare ab`, five rounds by default. `*` marks a difference on which no run of one build

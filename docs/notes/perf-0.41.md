@@ -2031,3 +2031,117 @@ seeds agree on what their errors tell. The runner had worker threads at first. T
   run of 200,000 cases ended so, in one of the thirty that loop without end in jsonata-js.
 - What fails in the thread was a case that hangs, an error of the runner too: with a change that jsonata-js does not have,
   every case hung, none differed, and the command passed. An error of the runner now fails it.
+
+## #27: the packages' code laid out for the processor
+
+A Ryzen keeps the instructions that it decoded in a cache of 64 sets of 8 lines, by bits 6 to 11 of their address (Zen 2). How
+much of an evaluation comes from it follows from where the linker put each function, which any change of the source
+moves. The plan asked how far builds spread by that alone, as they come and aligned.
+
+### Builds that differ in addresses alone
+
+A change of the source moves the code and changes it too, so the builds are one compile of each library, linked again. The last
+`rustc` of a package leaves an object with all of its Rust code, the standard library's included (fat LTO, one codegen unit):
+`-C save-temps` keeps it, `--print link-args` tells how it is linked, and linking it again gives the same file, byte by byte. Two
+ways of moving its functions:
+
+- **An order drawn by chance**: lld's `--shuffle-sections`, an order file on macOS, the object's sections written in another
+  order on Windows. Each took some 2% more than the compiler's own order, whichever the alignment: `rustc` leaves a function near
+  those that call it, and chance does not. It measures what no release meets.
+- **The compiler's order, with one function in sixteen followed by 16 to 496 bytes that nothing runs**, as when the code of some
+  grows (the size of their sections in the object; on macOS one in sixteen moved by an order file). The builds below are these.
+
+### Telling builds 0.3% apart
+
+Two runs of one build differed by 3 to 5%, in the cycles of the whole process too. What it took:
+
+- The processor's counters read in the process, around 1.5 ms of evaluations of a case: the thread's cycles in user mode, and the
+  operations that came from the cache (event `0x02aa`) and that were decoded (`0x01aa`). On Windows and on the M1, the time.
+- The cases in turn, 10 to 12 times over, and the least that each took: what else runs on the machine adds to a slice, and never
+  takes from it. A run repeats within 0.3 to 0.5%, on a machine in use.
+- A new copy of the library's file for each run, as `ab` makes.
+- More builds, not more runs of one: they are what differs. Six to ten builds tell a mean within 0.2%.
+
+### What it gives
+
+The options are `-align-all-functions=6 -align-all-nofallthru-blocks=5`: each function begins at a multiple of 64 bytes, and
+each block that nothing falls into at one of 32. The geometric mean over the 18 cases of `benches/cases.json`, against the mean of
+the builds as they come: from the quickest build to the slowest, with how far apart they are (the standard deviation), and the
+mean of the aligned ones with its standard error. Negative is less time.
+
+| | Builds | As they come | Aligned, the mean | Aligned, the builds |
+|---|---:|---:|---:|---:|
+| Linux, Python, a document | 9 | −1.3 to +2.2% (1.1) | **−2.1%** ± 0.1 | −2.8 to −1.5% (0.3) |
+| Linux, Python, its values | 9 | −2.4 to +1.4% (1.2) | **−2.5%** ± 0.2 | −3.1 to −1.9% (0.3) |
+| Linux, Java, a document | 6 | −0.7 to +1.2% (0.7) | **−2.1%** ± 0.1 | −2.6 to −1.9% (0.3) |
+| Linux, Java, JSON text | 24 | −3.9 to +4.2% (1.7) | **−0.7%** ± 0.3 | −3.1 to +3.3% (1.5) |
+| Windows, Python, a document | 10 | −0.6 to +0.9% (0.6) | **−2.1%** ± 0.2 | −3.1 to −1.0% (0.7) |
+| Windows, Python, its values | 10 | −0.9 to +1.1% (0.7) | **−1.3%** ± 0.2 | −2.9 to −0.5% (0.7) |
+| Windows, Java, a document | 10 | −1.2 to +0.7% (0.7) | **−1.9%** ± 0.2 | −2.8 to −0.9% (0.7) |
+| Windows, Java, JSON text | 10 | −2.1 to +3.0% (1.7) | **−1.4%** ± 0.3 | −3.5 to −0.4% (1.0) |
+| M1, Python, a document | 6 | −0.3 to +0.9% (0.3) | −0.1% ± 0.1 | −0.2 to +0.2% |
+| M1, Python, its values | 6 | −0.4 to +0.7% (0.2) | +0.6% ± 0.2 | +0.3 to +1.4% |
+| M1, Java, a document | 6 | −1.2 to +2.0% (1.1) | +0.8% ± 0.4 | −0.5 to +2.0% |
+| M1, Java, JSON text | 6 | −0.8 to +1.2% (0.7) | 0.0% ± 0.4 | −0.9 to +1.3% |
+
+So two builds of one source are up to 3.8% apart over a document or values, and 8% over JSON text, on x86-64, before a change of
+the source does anything. Aligned, they are closer under Linux (1.3%), and as far apart as they were under Windows. One case spreads
+more than their mean: the regular expression over a long text by 22%, max and min by 13%. Aligned, the cases
+that gain most, over a document or values, are that regular expression (6 to 7% under Linux, and nothing under Windows), max and min
+(2 to 5%), a filter with an aggregate and the shipping rule (1 to 5%), and grouping (2 to 4%). None takes over 1.6% more.
+
+**What each option gives**, in the Python package under Linux, nine builds of each with the same moves:
+
+| | A document | Its values | Builds apart by | The module grows by | Compressed |
+|---|---:|---:|---:|---:|---:|
+| As it comes | | | 1.1, 1.2 | | |
+| Functions at 64 | −1.7% | −1.4% | 0.8, 0.5 | 1.8% | 0.2% |
+| Functions at 64, loops at 32 | −1.7% | −1.1% | 0.8, 0.5 | 2.8% | 0.6% |
+| Blocks at 32 | −1.4% | −1.6% | 0.3, 0.5 | 13.5% | 4.8% |
+| Functions at 64, blocks at 32 | −2.1% | −2.5% | 0.3, 0.3 | 14.8% | 4.9% |
+
+Functions alone give two thirds of it for an eighth of the size, but the builds stay twice as far apart, and in Java they gave 1.4 ± 0.5%
+over a document and nothing over JSON text. Blocks at 64 take twice the size, for the same.
+
+**JSON text in Java stays apart**, and gains less. Its time follows the share of the operations that come from the cache, from 49%
+in the slowest build to 79% in the quickest. Such an evaluation runs the reader, the evaluation, the writer and the JVM's own code, one
+after another, more than the cache holds; what is left once each begins at a multiple of 64 is which of them share a set, and that no
+alignment settles. mimalloc's code, which is C and which the options do not reach, is not the cause: its functions were at multiples of 64
+in every build.
+
+### What it costs
+
+| | As it comes | Aligned | |
+|---|---:|---:|---:|
+| The C API's library, Linux | 5,770,368 | 6,677,632 | +15.7% |
+| The C API's library, Windows | 5,749,760 | 6,578,688 | +14.4% |
+| A JAR of the Linux library alone | 2,545,301 | 2,667,906 | +4.8% |
+| The Python module, Linux | 4,174,032 | 4,791,248 | +14.8% |
+| The Python module, Windows | 3,863,552 | 4,419,072 | +14.4% |
+| The wheel, Linux | 1,723,514 | 1,799,922 | +4.4% |
+
+Four of the JAR's seven libraries are for x86-64: 0.4 MB of its 16.
+
+**A JVM's first evaluation took 10 to 16 ms more** under Linux, and not by the code: the library as it comes, with zeros after
+its end, takes 245 ms at 6.08 MB and 261 at 6.26. The loader reads its copy again before it loads it (#14), by
+`InputStream.transferTo`, in pieces of 16 KiB; past some 380 of them the JVM compiles what reads them, nine methods, in the middle of its
+first evaluation. In pieces of 64 KiB it does not:
+
+| | As it came | Aligned | Aligned, in pieces of 64 KiB |
+|---|---:|---:|---:|
+| Linux | 245.9 ms | 256.3 ms | 233.3 ms |
+| Windows | 202.0 ms | 208.6 ms | 200.8 ms |
+
+On the M1, whose library is not aligned, the pieces take it from 97.0 ms to 95.8. Python's import and first evaluation take the same.
+
+### What is not aligned
+
+- **ARM64**: the M1 has no cache of decoded instructions, gains nothing, and its libraries would grow by 15 to 17%.
+- **The `jlens` command**: `jlens eval` takes the same (+0.8 ± 1.2% over a small input, +1.0 ± 1.0% over 1.2 MB of JSON), a process for one
+  text, and it would grow by 16%.
+- **The source distribution**, and `maturin develop`: these are options of LLVM's, not of `rustc`'s, whose names no version of Rust promises.
+  In the release's builds, one that is gone is an error the same day; in a source distribution it would be the error of an
+  installation, on someone else's machine and after the release, for 2% of the time. maturin's own setting for them (`rustc-args` in
+  `pyproject.toml`) would give them to every architecture too.
+
+The Ryzen (Zen 2) is the only x86-64 processor measured. Other AMD and Intel processors have such a cache too, of other sizes.

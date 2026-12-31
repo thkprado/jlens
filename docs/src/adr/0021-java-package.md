@@ -2518,10 +2518,49 @@ alone, and the Python package is under the workspace's `forbid` again.
   one another, and JSON text under Windows takes 2.5% less; the smallest over a document, of half a
   microsecond, take some 40 ns more from Java, and no more from Python. As the two are built, they
   take from 6% less (JSON text, Windows) to 4% more (the same, Linux): the same code at other
-  addresses, which the processor's cache of decoded instructions tells apart (roadmap 0.41 #27).
+  addresses, which the processor's cache of decoded instructions tells apart (since [0.41
+  #27](#amendment-the-libraries-for-x86-64-laid-out-for-the-processor-041-27) they are aligned).
 - **The first evaluation of a JVM** takes what it took: 146 ms and 147 under Windows, 97 and 97 on the M1.
 - **Size**: the JAR's library, the wheel and the command grow by 3 to 6%, some 100 KB compressed.
 - **An evaluation that waits** on a carrier of its own holds 0.2 to 0.9 MB, as before, and 0.7 to 2.5 MB
   where Linux backs all memory with large pages, where it held 2.2 to 4.2.
 - A new mimalloc is a new version of its crate now, which Dependabot proposes. The tests above and the
   count's own tell whether it may be taken. `docs/notes/perf-0.41.md` has the measures.
+
+## Amendment: the libraries for x86-64 laid out for the processor (0.41 #27)
+
+### Context
+
+An x86-64 processor keeps the instructions that it decoded in a small cache, by their address, and #5 found
+the time of an evaluation to follow how much of it came from there: the same library, with its code at other
+addresses, took up to 7% more. Any change of the code moves the rest of it, so that a release gained or lost by
+where the linker put it what no measure of its changes told. Builds that differ in those addresses alone, on a
+Ryzen (Zen 2), say how much: up to 3.5% between two of them over a document, and 8% over JSON text.
+
+### Decision
+
+1. **The four libraries for x86-64 have their code aligned**: each function begins at a multiple of 64 bytes, and
+   each block that nothing falls into at one of 32 (`-align-all-functions=6` and `-align-all-nofallthru-blocks=5`,
+   options of LLVM's that the last `rustc` of the build passes on). As the library is optimized whole at that
+   step, they reach all of its Rust code. The Python wheels take the same
+   ([ADR 0014](0014-python-package.md#amendment-the-wheels-for-x86-64-laid-out-for-the-processor-041-27)).
+2. **One file has them**, `xtask/x86_64-rustc-args.txt`, which `jar.yml`, `wheels.yml` and `cargo xtask java` read:
+   what is measured and tested on a developer's machine is laid out as what is published.
+3. **The libraries for ARM64 are as they come.** An Apple M1 has no such cache: aligned, they would take the same
+   time and be 17% larger.
+4. **The loader reads its copy of the library in pieces of 64 KiB**, not of 16. Past some 380 reads the JVM compiled
+   what makes them, in the middle of its first evaluation, and the aligned library took it there: 10 to 16 ms.
+
+### Consequences
+
+- **Evaluations take 2% less time on the Ryzen**, over a document, under Linux and under Windows, and 1% less over
+  JSON text, in the geometric mean of the benchmark's cases.
+- **Two builds are closer under Linux**: up to 1.3% apart over a document, where they were up to 3.5%. So a comparison
+  of two commits there tells more of the code, and less of its place. Under Windows they are as far apart as they were, some 2%.
+  Over JSON text they stay up to 6% apart: such an evaluation runs more code than the cache holds, whatever it is
+  aligned to.
+- **Size**: a library grows by 15%, or 5% compressed; the JAR, by 0.4 MB of its 16.
+- **A JVM's first evaluation** takes what it took: 201 ms and 202 under Windows, 233 and 246 under Linux, 96 and 97 on the M1.
+- These options are not `rustc`'s, and no version of Rust promises them. One without them stops the build, and CI,
+  which has the newest Rust, tells it. The package is built without them just as well.
+- No other x86-64 processor was measured. `docs/notes/perf-0.41.md` has the measures, and how to make such builds.

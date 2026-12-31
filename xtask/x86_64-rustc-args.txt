@@ -1,0 +1,9 @@
+# What the Java and the Python package's builds for x86-64 give `rustc` after `--` (0.41 #27), read by
+# jar.yml, by wheels.yml and by `cargo xtask java`; one argument to a line. Each function begins at a
+# multiple of 64 bytes, and each block that nothing falls into at one of 32, so that how the processor's
+# cache of decoded instructions holds the code of a function no longer follows from where the linker put
+# it. On a Ryzen (Zen 2) evaluations take some 2% less time, and the library is 15% larger; an Apple M1
+# has no such cache, and gains nothing. They are LLVM's options, which no version of Rust promises: the
+# source distribution, which others build with the compiler that they have, does without them.
+-Cllvm-args=-align-all-functions=6
+-Cllvm-args=-align-all-nofallthru-blocks=5

@@ -79,11 +79,15 @@ jobs:
             tools="$PWD/.venv/bin"
             [ -d "$tools" ] || tools="$PWD/.venv/Scripts"
             [ -z "$PLATFORM" ] || export PATH="/rust/bin:$PATH:$tools"
+            # On x86-64, the code laid out for the processor's cache of decoded instructions (0.41 #27).
+            layout=
+            case "$TARGET" in x86_64-*) layout=$(grep -v '^#' ../../xtask/x86_64-rustc-args.txt) ;; esac
             # One build per interpreter: given both at once, maturin builds a version-specific
             # wheel for Python 3.10 instead of the abi3 one.
             for python in python3.10 python3.15t; do
               "$tools/maturin" build --release --locked --target "$TARGET" \
-                ${PLATFORM:+--compatibility "$PLATFORM"} --out dist --interpreter "$python"
+                ${PLATFORM:+--compatibility "$PLATFORM"} --out dist --interpreter "$python" \
+                -- $layout
             done
         run: |
           uv sync --locked --only-group dev

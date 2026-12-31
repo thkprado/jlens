@@ -3,7 +3,6 @@ package io.github.thkprado.jlens;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.JarURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -34,7 +33,6 @@ import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.zip.CRC32;
-import java.util.zip.CheckedInputStream;
 
 /**
  * The file of the native library: the one the system property {@code jlens.library} names, or the
@@ -207,16 +205,23 @@ final class LibraryFile {
         if (interrupted) Thread.currentThread().interrupt();
     }
 
-    /** Whether {@code file} is a file, not a link to one, of the {@link #content} given. */
+    /**
+     * Whether {@code file} is a file, not a link to one, of the {@link #content} given. It is read
+     * in pieces of 64 KiB: past some 380 reads the JVM compiles what makes them, which took 10 to
+     * 16 ms of its first evaluation, in the pieces of 16 KiB that {@code InputStream.transferTo}
+     * reads (0.41 #27).
+     */
     private static boolean holds(Path file, long content) throws IOException {
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
                 || Files.size(file) != content >>> 32) {
             return false;
         }
-        try (CheckedInputStream in = new CheckedInputStream(Files.newInputStream(file), new CRC32())) {
-            in.transferTo(OutputStream.nullOutputStream());
-            return in.getChecksum().getValue() == (content & 0xFFFF_FFFFL);
+        CRC32 checksum = new CRC32();
+        byte[] piece = new byte[1 << 16];
+        try (InputStream in = Files.newInputStream(file)) {
+            for (int read; (read = in.read(piece)) > 0; ) checksum.update(piece, 0, read);
         }
+        return checksum.getValue() == (content & 0xFFFF_FFFFL);
     }
 
     /**

@@ -347,7 +347,7 @@ fn platform() -> String {
 /// The library alone, as a `cdylib`: with the `rlib` its tests link against among the crate's
 /// types, Cargo leaves out the release profile's `lto`, so that `cargo build` gives a library
 /// without it, 15 to 20% slower reading a `Document` from Java and open to the code's layout
-/// (0.27 #20). `jar.yml` builds it the same way.
+/// (0.27 #20). `jar.yml` builds it the same way, with the same [`layout_args`].
 fn build_native() -> Result<()> {
     let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .current_dir(root())
@@ -358,7 +358,9 @@ fn build_native() -> Result<()> {
             "jlens-capi",
             "--crate-type",
             "cdylib",
+            "--",
         ])
+        .args(layout_args())
         .status()
         .context("running cargo rustc")?;
     if !status.success() {
@@ -373,6 +375,14 @@ fn build_native() -> Result<()> {
     fs::create_dir_all(&native)?;
     fs::copy(&built, native.join(&name)).with_context(|| format!("copying {}", built.display()))?;
     Ok(())
+}
+
+/// What lays the code out for the processor's cache of decoded instructions, on x86-64 alone
+/// (0.41 #27): the arguments of `rustc` that the release's workflows read from the same file.
+fn layout_args() -> impl Iterator<Item = &'static str> {
+    include_str!("../x86_64-rustc-args.txt")
+        .lines()
+        .filter(|line| ARCH == "x86_64" && !line.starts_with('#'))
 }
 
 /// Runs the Java package's Maven Wrapper, in batch mode, with `args`.
@@ -444,6 +454,16 @@ Evaluations per second of `$sum(items.price)` on 12,000 bytes of JSON text:
 |---|---:|---:|
 | jlens | 90000 | 180000 |
 ";
+
+    #[test]
+    fn the_layout_is_one_argument_to_a_line() {
+        // The workflows' shell splits at each space what `grep -v '^#'` leaves of the file.
+        for line in include_str!("../x86_64-rustc-args.txt").lines() {
+            let argument = line.starts_with("-C") && !line.contains(' ');
+            assert!(line.starts_with('#') || argument, "{line:?}");
+        }
+        assert_eq!(layout_args().count(), if ARCH == "x86_64" { 2 } else { 0 });
+    }
 
     #[test]
     fn the_tables_are_read_by_place() {

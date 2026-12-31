@@ -36,3 +36,8 @@ runner's Rust mounted; the `Release` workflow publishes them to PyPI (CONTRIBUTI
 the newest of a tool there, nor an image by its tag alone: Dependabot moves the lock and the
 images' digests, once a release is three days old (`.github/dependabot.yml` says for which images
 it does not wait).
+
+The wheels for x86-64 have their code aligned, by the options of `xtask/x86_64-rustc-args.txt` that
+the workflow gives maturin (0.41 #27); the source distribution and `maturin develop` do without
+them. To compare the time of two builds on x86-64, give both the options
+(`benches/compare/README.md`).
