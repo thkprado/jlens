@@ -515,10 +515,10 @@ All notable changes are recorded here. The format follows
   nested 1,000 levels deep; `$string` takes 1 to 12% less for records, and a third of the time for long texts.
 - Loading a JSON Schema takes 24 to 31% less time on an Apple M1 (0.41 #16, #28, #31): 2,000 definitions that lead
   back to one another 24.0 ms, where they took 32.1, and a schema in 100 documents 9.7 ms, where it took 13.7. One of
-  300 branches, each with fields of its own, takes 9% less, 24.0 ms. On a Ryzen the first two take 17 to 31% less, and
-  the last 1 to 4% more. In the WebAssembly package, where the part that reads schemas is now optimized for its size
-  alone, so that the module grows less, a load takes from 5% less to 5% more, a diagnosis or a completion 19 to 23%
-  more, 11 to 12 µs, and a hover 18% less.
+  300 branches, each with fields of its own, takes 24.0 ms, where it took 26.6. On a Ryzen the first two take 17 to
+  31% less, and the last from 1% less to 4% more. In the WebAssembly package, where the part that reads schemas is
+  now optimized for its size alone, so that the module grows less, a load takes from 5% less to 5% more, a diagnosis
+  or a completion 19 to 23% more, 11 to 12 µs, and a hover 18% less.
 - `jlens schema result`, `LanguageService::result_type` and a hover tell `integer` of a number that surely has
   no fraction, and `number` of one that may have (0.41 #17): `$count(items)` is an `integer`, and so is
   `qty * 2` where `qty` is.

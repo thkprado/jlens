@@ -595,9 +595,9 @@ under a timeout or a cancellation token checks it every 1,024 steps of the backt
   node (6.0 KB for a rule of 229 bytes; 17.7 KB before 0.40), which an evaluation finds in the
   processor's caches when the expression ran just before, as in every table here. Thousands of rules
   evaluated one after another may not fit: with `mimalloc` on the M1, such a rule takes 1.11 µs in a
-  row, 1.23 in turn with 2,000 rules and 2.13 with 16,000; on the Ryzen 3.0 µs, 3.7 in turn with
-  2,000 (for 0.40.0). From Java, 2,000 rules in turn take 1.44 µs each, 1.20 in a row, and 8 threads
-  of the M1 over all of them make 2.9 million evaluations a second, 4.3 times one thread's.
+  row, 1.23 in turn with 2,000 rules and 2.13 with 16,000; on the Ryzen 2.41, 2.56 and 3.83. From
+  Java, 2,000 rules in turn take 1.44 µs each, 1.20 in a row, and 8 threads of the M1 over all of
+  them make 2.9 million evaluations a second, 4.3 times one thread's.
 
 ### Reusing documents
 
@@ -794,7 +794,7 @@ From Java, those cases take 13 to 32% less against a `Document`, and no case ove
 take 19% less in turn and 23% less in a row, and rules that filter a list 17 to 37% less, with a Java
 function called for each item or without one.
 
-Loading a schema takes 24% less with 2,000 definitions that lead back to one another, and 30% less in
-a hundred documents. The language service completes, hovers and lists fields in the time it took; the
-warnings of a rule take 8% more (3 µs) and `uses` 0.2 to 1.6 µs more, and longer where they now tell
-more. In WebAssembly a completion or a diagnosis takes a fifth more (12 µs), for a smaller module.
+Loading a schema takes 25% less with 2,000 definitions that lead back to one another, 30% less in 100
+documents and 10% less with 300 branches. The language service completes, hovers and lists fields as
+fast as it did; the warnings of a rule take 8% more (3 µs) and `uses` 0.2 to 1.6 µs more, and longer
+where they tell more. In WebAssembly a completion or a diagnosis takes a fifth more, 12 µs.

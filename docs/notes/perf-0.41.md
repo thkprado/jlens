@@ -2487,3 +2487,194 @@ There the crate is optimized for its size since #16, for a module that is within
 
 The archives of the command, those of CI's run of `f621cce8`, are 11 to 14% larger. In the JAR, the libraries for ARM64 are 13.5
 to 15.4% larger, those for x86-64 18.3 to 21.4%, as they are aligned (#27, 0.4 MB of the 2.4), and the classes 18.8%.
+
+## #31: the release on x86-64
+
+On the Ryzen, left idle (2026-12-31), `v0.40.0` (`f36ff944`) against `cdf8a2b5`, whose code is the one that #22 measured on the M1.
+Rust 1.101.0, Windows 11, Ubuntu 26.04 under WSL 2 and Python 3.14.11; one measure at a time, as two at once take 8% more there.
+No evaluation has a regression. The load of 300 branches had one, corrected below.
+
+### Natively
+
+`cargo xtask ab v0.40.0 cdf8a2b5` under Windows, ten rounds, the median; aligned, the mean of two comparisons:
+
+| Case | `evaluate` | | `document` | | `source` | |
+|---|---:|---:|---:|---:|---:|---:|
+| | aligned | as it comes | aligned | as it comes | aligned | as it comes |
+| path | +0.9% | 0.0% | +3.3% | +1.6% | +0.5% | −2.5% |
+| names over items | +4.2% | +1.9% | +0.6% | +1.4% | +5.3% | +1.2% |
+| filter + aggregate | +1.4% | −2.4% | +0.9% | −1.6% | +2.0% | −1.4% |
+| group-by | −1.4% | −1.2% | −0.6% | −2.8% | −0.9% | −3.0% |
+| sort + map | −15.2% | −17.0% | −17.0% | −18.7% | −14.8% | −15.7% |
+| strings | −11.7% | −14.6% | −18.5% | −20.3% | −10.9% | −13.0% |
+| regex | −8.8% | −10.3% | −9.9% | −11.4% | −8.6% | −9.2% |
+| number formatting | −29.9% | −30.8% | −32.0% | −35.0% | −27.1% | −27.9% |
+| object constructor | +0.3% | −2.4% | +1.9% | −1.1% | +1.4% | −2.3% |
+| transform | +1.2% | −1.4% | +2.0% | +2.7% | +0.9% | −1.8% |
+| recursion | −3.3% | −4.5% | −3.4% | −4.5% | −2.5% | −4.4% |
+| shipping rule | +2.5% | +0.5% | +0.4% | −1.2% | +1.1% | −0.8% |
+| index into 10,000 items | +1.8% | −0.7% | +2.2% | +1.1% | +2.0% | +0.2% |
+| index in a variable | +2.8% | +0.3% | +3.6% | +0.4% | +1.9% | +1.1% |
+| regex over a long text | −0.5% | +1.7% | +0.8% | +3.3% | +0.7% | +2.8% |
+| distinct items | +4.2% | −0.1% | −4.2% | −4.2% | +2.2% | +0.2% |
+| max and min | +0.5% | +0.4% | +1.6% | −2.1% | +1.9% | +0.3% |
+| tuples | +0.8% | +0.4% | +0.3% | −0.1% | +0.1% | −1.2% |
+| host function: number | −3.8% | −7.0% | −4.7% | −6.5% | −3.8% | −4.9% |
+| host function: text | −2.0% | −5.2% | −4.2% | −4.9% | −3.0% | −2.8% |
+| host function: object | +0.3% | −2.0% | +0.2% | −3.4% | +0.2% | −0.6% |
+| host function: long list | +1.6% | +0.4% | +0.1% | −5.0% | +0.6% | −1.2% |
+| host function: callback | +2.1% | −0.4% | +0.9% | +1.3% | +1.4% | +0.8% |
+| 2,000 rules in a row | −20.2% | −19.9% | −24.4% | −24.4% | −17.6% | −18.1% |
+| 2,000 rules in turn | −18.4% | −20.4% | −23.7% | −24.0% | −16.4% | −17.2% |
+| All, the geometric mean | −4.1% | −5.8% | −5.5% | −7.0% | −3.7% | −5.2% |
+
+The same programs, aligned, with `mimalloc` on both sides, which leaves Windows' heap out; and the instructions of an evaluation
+under Linux, by `perf stat`, the difference between 300 and 900 of them, in the program of `cargo xtask ab` itself. #22 counted the
+first eighteen cases, in two of the modes:
+
+| Case | `mimalloc`: `evaluate` | `document` | `source` | Instructions: `evaluate` | `document` | `source` |
+|---|---:|---:|---:|---:|---:|---:|
+| path | −5.0% | +1.6% | −1.7% | +1.1% | +1.3% | +0.9% |
+| names over items | −0.4% | +0.4% | +3.8% | −0.2% | −0.1% | +0.1% |
+| filter + aggregate | +0.5% | −3.0% | +0.9% | −0.5% | −1.1% | +5.3% |
+| group-by | −1.2% | −1.0% | −0.3% | −0.8% | −1.3% | −0.7% |
+| sort + map | −12.2% | −13.4% | −11.7% | −13.1% | −13.9% | −11.5% |
+| strings | −7.9% | −10.4% | −5.8% | −10.8% | −13.9% | −6.2% |
+| regex | −23.8% | −26.1% | −22.7% | −24.5% | −29.0% | −21.4% |
+| number formatting | −22.1% | −23.7% | −20.2% | −22.6% | −23.9% | −19.2% |
+| object constructor | −3.2% | −3.6% | −0.2% | −0.8% | −1.0% | −0.6% |
+| transform | −0.6% | −0.8% | −0.9% | −1.1% | −1.1% | −0.7% |
+| recursion | −2.7% | −3.3% | −3.2% | −2.2% | −2.2% | −2.1% |
+| shipping rule | −0.7% | −2.5% | +1.4% | −0.4% | −0.5% | +0.1% |
+| index into 10,000 items | −3.2% | −0.2% | +1.1% | 0.0% | +0.8% | +0.2% |
+| index in a variable | −4.5% | +0.5% | −0.9% | +0.2% | +0.9% | +0.4% |
+| regex over a long text | −0.5% | −0.2% | −1.1% | −0.3% | −0.2% | −0.3% |
+| distinct items | −3.1% | −0.9% | −1.0% | −0.5% | −0.5% | −0.5% |
+| max and min | −2.7% | −2.0% | +2.7% | −0.3% | −1.0% | 0.0% |
+| tuples | −0.7% | −1.0% | 0.0% | −0.3% | −0.8% | −0.3% |
+| host function: number | −7.6% | −12.2% | −5.8% | −7.1% | −8.5% | −5.9% |
+| host function: text | −3.2% | −9.0% | −4.1% | −5.1% | −6.1% | −4.2% |
+| host function: object | +0.8% | −2.4% | −0.3% | −0.5% | −3.4% | −2.0% |
+| host function: long list | −3.0% | −10.2% | −2.3% | −0.2% | −1.5% | −0.3% |
+| host function: callback | +5.1% | +3.3% | +2.4% | +0.5% | +5.0% | +1.7% |
+| 2,000 rules in a row | −13.4% | −14.8% | −12.2% | −15.3% | −24.4% | −13.5% |
+| 2,000 rules in turn | −13.3% | −14.2% | −11.3% | −15.3% | −25.5% | −13.5% |
+| All, the geometric mean | −5.4% | −6.3% | −4.0% | −5.1% | −6.6% | −4.0% |
+
+- `regex` takes 9 to 11% less with Windows' heap, and 23 to 26% less with `mimalloc`, for 21 to 29% fewer instructions. Under Linux it
+  takes 20 to 28% less from Python: what holds it back is that heap.
+- `customer.name` against a `Document` takes 4 to 9 ns more, 243 → 251 aligned, for 21 instructions: what the M1 showed.
+- `filter + aggregate` by `source`, and `host function: callback`, run up to 5% more instructions. All that is more is of glibc's
+  allocator (`_int_malloc`, `_int_free_merge_chunk`), which takes its longer way for five blocks fewer; jlens's own functions run
+  fewer instructions, 2.7% for the call back. That case alone, twenty rounds, takes 1 to 2% more with Windows' heap and 2 to 5% with
+  `mimalloc`, 10 to 17 ns for each of its 200 calls, as #4 found it.
+- What else reads over 3% more somewhere does not in the other layout with the same heap: `names over items`, `distinct items`,
+  `index in a variable` and `regex over a long text`, none with 1% more instructions; and `recursion`, which as it comes, with
+  `mimalloc`, reads 3 to 4% more for 2% fewer.
+
+### Python under Linux
+
+`python.py ab` over both versions' wheels, their code aligned as that of 0.41's is (#27), five rounds, the mean of two comparisons,
+which marked no case as slower:
+
+| Case | Its values | A `Document` |
+|---|---:|---:|
+| path | −0.9% | +3.0% |
+| names over items | −1.6% | −0.6% |
+| filter + aggregate | −1.8% | −3.8% |
+| group-by | −2.0% | −0.6% |
+| sort + map | −8.9% | −11.7% |
+| strings | −7.6% | −12.4% |
+| regex | −20.5% | −27.6% |
+| number formatting | −17.1% | −22.6% |
+| object constructor | −3.1% | −0.8% |
+| transform | −1.9% | −1.0% |
+| recursion | −0.8% | −0.4% |
+| shipping rule | +0.4% | +0.8% |
+| index into 10,000 items | +0.1% | 0.0% |
+| index in a variable | −1.6% | +0.4% |
+| regex over a long text | +0.9% | +0.6% |
+| distinct items | −1.5% | +0.5% |
+| max and min | −1.1% | −6.9% |
+| tuples | +0.3% | +1.5% |
+| All, the geometric mean | −4.0% | −4.9% |
+
+### Many rules in turn
+
+As #22's table: the program of `cargo xtask ab` with `mimalloc`, as it comes, ten rounds in turns; nanoseconds a rule, the median:
+
+| Rules | In a row, 0.40.0 | 0.41.0 | | In turn, 0.40.0 | 0.41.0 | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2,000 | 2,844 | 2,414 | −15.1% | 2,996 | 2,564 | −14.4% |
+| 4,000 | 2,812 | 2,418 | −14.0% | 3,803 | 3,414 | −10.2% |
+| 8,000 | 2,833 | 2,411 | −14.9% | 4,024 | 3,628 | −9.8% |
+| 16,000 | 2,817 | 2,411 | −14.4% | 4,229 | 3,830 | −9.4% |
+
+A rule takes 0.39 to 0.43 µs less, however many there are. The page had 3.0 and 3.7 µs there for 0.40.0, in a row and in turn, by the
+probe of 0.40 #44; this program reads 2.8 and 3.0 for the same version, so that the page's two versions are not to be compared.
+
+### The load of many branches
+
+| 300 branches of 30 fields each | 0.40.0 | `cdf8a2b5` | Corrected | Against `cdf8a2b5` | Against 0.40.0 |
+|---|---:|---:|---:|---:|---:|
+| Windows, aligned | 59.4 ms | 65.3 ms | 62.1 ms | −5.3% | +4.4% |
+| Windows, as it comes | 60.6 | 65.3 | 61.5 | −6.0% | +1.5% |
+| The same with `mimalloc`, aligned | 41.3 | 43.6 | 40.8 | −6.2% | −1.2% |
+| The same with `mimalloc`, as it comes | 41.5 | 44.1 | 41.3 | −6.6% | −0.4% |
+| Linux, aligned | 41.6 | 45.0 | 42.1 | −7.1% | +1.1% |
+| Linux, as it comes | 42.2 | 45.5 | 43.0 | −5.4% | +1.7% |
+| The M1, aligned | 26.6 | 25.7 | 24.0 | −7.4% | −9.6% |
+| The M1, as it comes | 26.3 | 25.5 | 24.0 | −7.7% | −8.5% |
+| Instructions, Linux | 375 M | 308 M | 298 M | −3.3% | −20.6% |
+| Allocated by one load | 99.1 MB | 154.7 MB | 106.9 MB | −30.9% | +7.9% |
+| The most that the process held, Linux | 50.9 MiB | 58.8 | 55.7 | −5.2% | +9.6% |
+| Page faults of twelve loads, Linux | 19,878 | 65,010 | 45,498 | −30.0% | +128.9% |
+
+Uncorrected, it took 8.7 and 9.7% more than 0.40.0 aligned, 6.7% as it comes, and 6.0 and 5.2% with `mimalloc`, which the `jlens`
+command has.
+
+This load waits for memory on the Ryzen, where the quarter of its instructions that #16 took saved no time, and #28 keeps for each
+of its 9,000 fields what some of the values have. On the M1 the one paid for the other. A shape has 568 bytes, and `dhat` tells who
+allocated the 155 MB:
+
+- **The shapes that the branches give a field**, five for each here, were put in a list that grew from nothing, to four and then to
+  eight: 64 MB, and 60 in 0.40.0. The list has the room that it needs now.
+- **The drop of a schema** moves the shapes inside to a list, so that a deep one takes no more of the stack, but for those that hold
+  no others. With what some of the values have, each field holds others: the 9,000 were moved, 5 MB, to a list that was allocated
+  thirteen times as it grew, 19 MB in all. A shape is moved now where one that it holds has others in turn, and drops where it is
+  if none has.
+- What waits beside each field until the load ends, 29 MB, is what #28 added. It stays.
+
+The other two loads do not change by it (−2.9 to +1.3%). Against 0.40.0, corrected:
+
+| | 2,000 definitions | 300 branches | 100 documents |
+|---|---:|---:|---:|
+| Windows, aligned and as it comes | −17.1, −18.6% | +4.4, +1.5% | −18.0, −18.5% |
+| The same with `mimalloc` | −25.6, −25.9% | −1.2, −0.4% | −29.6, −29.2% |
+| Linux | −24.1, −24.6% | +1.1, +1.7% | −30.5, −29.4% |
+| The M1 | −25.1, −24.3% | −9.6, −8.5% | −29.7, −31.1% |
+
+In WebAssembly, on the M1, 300 branches take 3.6 to 5.4% more than in 0.40.0, from 5.4 to 7.5, and 2,000 definitions 4% less. The
+module has 845 bytes more, and is at 835 of its 840 KiB.
+
+### A key that an option holds
+
+`Document::from_serialize` promises what `serde_json::to_value` gives, and has a serializer of its own for the keys of a map.
+`serde_json` 1.0.158 takes `Some("a")` for the key `a` in `to_value`, as `to_string` already did; jlens refused it, whatever version an
+application had. Such a key goes through `to_value` now. The test compares both over keys that `Some` holds: it passes with the
+lock's 1.0.157, which refuses them, and with 1.0.158's two changes written over it by hand, where the code before fails.
+
+### The dependencies still inside their three days
+
+Read, and not run, on 2026-12-31. None changes what an evaluation does. Of those that #22 left, an evaluation runs `serde_json` alone.
+
+| | Out for three days on | What changes | Who has it |
+|---|---|---|---|
+| `serde_json` 1.0.158 | 01-02 | the key above; a deserializer used again after `recursion limit exceeded` has its levels back | all |
+| `bitflags` 2.13.4 | 01-03 | its parser and its macro | `rustix`, for the stack's bounds on musl, and tests |
+| `smallvec` 1.16.8 | 01-03 | what is unsound in some of its methods | `url`, of the tests of `jlens-lsp` |
+| `syn` 3.0.15, `thiserror` 2.0.28 | 01-03 | what a macro parses and writes | the build |
+| `wasm-bindgen` 0.2.132, `js-sys` 0.3.109 | 01-03 | a comparison is gone; the glue is the same | the WebAssembly package, whose tool has to be of that version |
+| `minimatch` 11.0.31 | 01-01 | a pattern that takes long (GHSA-j45f-28x4-x885, low) | the VS Code extension, which compiles none |
+| `rust:1.101.0-alpine`, `manylinux_2_28:2026.12.31-1` | 01-01, 01-03 | the images' packages | what builds the Linux wheels and the JAR's libraries |
+| `install-action` 2.91.15 | 01-03 | the versions of the tools that it installs | CI |
