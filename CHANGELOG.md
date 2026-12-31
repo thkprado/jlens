@@ -540,6 +540,10 @@ All notable changes are recorded here. The format follows
 - `uses` takes up to 0.5 µs more over a small schema on an Apple M1, and 5% more over real ones read whole (0.41 #29):
   242 µs for the 330 paths of a GitHub workflow, where it took 230. In the geometric mean a completion and the list of
   fields take 1 to 2% more, and the warnings, a hover and a load as long as they did.
+- The web editor example shows the inputs, the expression, its result and the explanation at once in a window of
+  1280x720, where the result was below the fold. The input document, the bindings and the schema overrides are JSON
+  editors in tabs, with colors, folding and the error underlined, and an error marks its tab; and a selector in the header
+  chooses the light or the dark theme over the system's. It takes Chrome 123, Firefox 120 or Safari 17.5.
 
 ### Security
 
