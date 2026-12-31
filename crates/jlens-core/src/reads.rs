@@ -3548,6 +3548,25 @@ mod tests {
         assert_eq!(serde_json::to_value(back).unwrap(), json);
     }
 
+    /// Checks that none of `runs` takes more than three times what the first takes. Each is told by
+    /// the shortest of its times, in turns, as other tests take the machine too: of five, and of up
+    /// to 50 while one is slower, as the five of one were not enough on a machine with four times the
+    /// threads it runs at once (0.41 #22).
+    fn at_the_pace_of_the_first<const N: usize>(runs: [&dyn Fn(); N]) {
+        let mut times = [std::time::Duration::MAX; N];
+        for tries in 1..=50 {
+            for (run, shortest) in runs.iter().zip(&mut times) {
+                let started = std::time::Instant::now();
+                run();
+                *shortest = started.elapsed().min(*shortest);
+            }
+            if tries >= 5 && times.iter().all(|time| *time < times[0] * 3) {
+                return;
+            }
+        }
+        panic!("the shortest times: {times:?}");
+    }
+
     /// A variable assigned in many nested conditionals may hold more places than
     /// [`MAX_PLACES`]: they are read whole, in proportion to their number (0.39 #10; 100 levels
     /// of 128 fields took ~270 ms when each place was compared with all the others).
@@ -3564,24 +3583,12 @@ mod tests {
             ))
             .unwrap()
         };
-        let exprs = [(levels(10), 10), (levels(100), 1)];
+        let [few, expr] = [levels(10), levels(100)];
         // Ten analyses of 10 levels have the places of one of 100, and take as long; a seventh of
-        // it, when each place is compared with all the others. The shortest of five tries of
-        // each, in turns, as other tests take the machine too.
-        let mut times = [std::time::Duration::MAX; 2];
-        for _ in 0..5 {
-            for ((expr, analyses), shortest) in exprs.iter().zip(&mut times) {
-                let started = std::time::Instant::now();
-                (0..*analyses).for_each(|_| drop(expr.reads()));
-                *shortest = started.elapsed().min(*shortest);
-            }
-        }
-        let [few, many] = times;
-        assert!(
-            many < few * 3,
-            "{many:?} for 100 levels, {few:?} for 10 of 10"
-        );
-        let [_, (expr, _)] = &exprs;
+        // it, when each place is compared with all the others.
+        at_the_pace_of_the_first([&|| (0..10).for_each(|_| drop(few.reads())), &|| {
+            drop(expr.reads());
+        }]);
         let json = serde_json::to_value(expr.reads()).unwrap();
         assert_eq!(json["input"]["a0"]["f0"], json!(true));
         assert_eq!(json["input"]["a127"]["f99"], json!(true));
@@ -3628,21 +3635,10 @@ mod tests {
             let (fields, reads) = (fields.join(", "), vec!["$x.b + 1"; 200].join(", "));
             Expression::compile(&format!("($y := {path}; $x := [{fields}]; [{reads}])")).unwrap()
         };
-        let exprs = [of(1), of(MAX_DEPTH - 2)];
-        // The shortest of five analyses of each, in turns, as other tests take the machine too.
-        let mut times = [std::time::Duration::MAX; 2];
-        for _ in 0..5 {
-            for (expr, shortest) in exprs.iter().zip(&mut times) {
-                let started = std::time::Instant::now();
-                assert!(expr.reads().input().is_some());
-                *shortest = started.elapsed().min(*shortest);
-            }
-        }
-        let [shallow, deep] = times;
-        assert!(
-            deep < shallow * 3,
-            "{deep:?} for a deep value, {shallow:?} for another"
-        );
+        let [shallow, deep] = [of(1), of(MAX_DEPTH - 2)];
+        at_the_pace_of_the_first([&|| assert!(shallow.reads().input().is_some()), &|| {
+            assert!(deep.reads().input().is_some());
+        }]);
     }
 
     /// A read looks once at each scope around it and at each function being defined around it
@@ -3660,21 +3656,12 @@ mod tests {
             nest("(function(){ ", " })()"),
             nest("a.b@$y{'k': ", "}"),
         ];
-        // The shortest of five analyses of each, in turns, as other tests take the machine too.
-        let mut times = [std::time::Duration::MAX; 3];
-        for _ in 0..5 {
-            for (expr, shortest) in nests.iter().zip(&mut times) {
-                let started = std::time::Instant::now();
-                let reads = expr.reads();
-                *shortest = started.elapsed().min(*shortest);
-                assert!(matches!(reads.input(), Some(Read::Fields(f)) if f["a"].is_whole()));
-            }
-        }
-        let [blocks, functions, groups] = times;
-        assert!(
-            functions < blocks * 3 && groups < blocks * 3,
-            "{functions:?} under functions, {groups:?} under groups, {blocks:?} under blocks"
-        );
+        let read = |expr: &Expression| {
+            let reads = expr.reads();
+            assert!(matches!(reads.input(), Some(Read::Fields(f)) if f["a"].is_whole()));
+        };
+        let [blocks, functions, groups] = &nests;
+        at_the_pace_of_the_first([&|| read(blocks), &|| read(functions), &|| read(groups)]);
     }
 
     /// A plain name may end in a backquote, which `sites` takes as written (0.39 #10).
