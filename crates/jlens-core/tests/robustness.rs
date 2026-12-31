@@ -73,6 +73,7 @@ fn called_elsewhere() -> impl Strategy<Value = String> {
             "{'k': F}.k",
             "{'k': F}.*",
             "[[F]].*",
+            "[[1, F]].*[1]",
             "$append(F, [])[0]",
             "$spread([F])[0]",
             "$filter([F], $exists)[0]",
@@ -91,6 +92,7 @@ fn called_elsewhere() -> impl Strategy<Value = String> {
             "(function($v, $w){ $v($w) })(F, ?)",
             "(function($v, $w){ $w($v) })(?, F)",
             "(function(){ 'r' } ~> F)",
+            "(function(){ 'r' } ~> $lookup)",
             "(F ~> $echo)",
         ][..],
     );
@@ -107,6 +109,8 @@ fn called_elsewhere() -> impl Strategy<Value = String> {
             "$f(?)(1)",
             "($map(?, $f)([1]))",
             "$reduce([1, 2, 3], function($v, $w){ $w = 3 ? $v(1) : $f })",
+            // A last call that a built-in's callback makes has no context, and any other has one.
+            "$reduce([1, 2, 3], function($v, $w){ [$w = 3 ? $v(1) : $f][0] })",
         ][..],
     );
     let around =
@@ -3269,7 +3273,53 @@ fn cut_bindings(reads: &Reads) -> Bindings {
     }
 }
 
-/// Whether `expr` gives the same outcome on the input and bindings cut by `reads`.
+/// `value` with other values wherever `read` does not look, `None` nowhere: other scalars, an item
+/// more in an array, and in an object the fields that it lacks of those the expressions name.
+fn changed_elsewhere(read: Option<&Read>, value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let fields = match read {
+        Some(Read::Whole) => return value.clone(),
+        Some(Read::Fields(fields)) => Some(fields),
+        None => None,
+    };
+    match value {
+        Value::Object(object) => {
+            let field = |name: &str| fields.and_then(|fields| fields.get(name));
+            let mut other: serde_json::Map<String, Value> = object
+                .iter()
+                .map(|(name, value)| (name.clone(), changed_elsewhere(field(name), value)))
+                .collect();
+            for name in ["a", "b", "items", "o", "p", "price", "q", "s"] {
+                if !object.contains_key(name) && field(name).is_none() {
+                    other.insert(name.to_owned(), json!([{"a": "more", "b": 7}, 7]));
+                }
+            }
+            Value::Object(other)
+        }
+        Value::Array(items) => {
+            let more = fields.is_none().then(|| json!("more"));
+            let items = items.iter().map(|item| changed_elsewhere(read, item));
+            items.chain(more).collect()
+        }
+        // Of a scalar, the scalar.
+        _ if fields.is_some() => value.clone(),
+        Value::Null => json!("none"),
+        Value::Bool(value) => json!(!value),
+        Value::Number(value) => json!(value.as_f64().unwrap() + 1000.5),
+        Value::String(value) => json!(format!("{value}~")),
+    }
+}
+
+/// [`bindings`] with other values in the variable wherever `reads` does not look.
+fn bindings_changed_elsewhere(reads: &Reads) -> Bindings {
+    let whole = reads.every_binding().then_some(&Read::Whole);
+    let read = whole.or_else(|| reads.binding("x"));
+    functions().var("x", changed_elsewhere(read, &variable_x()))
+}
+
+/// Whether `expr` gives the same outcome on the input and bindings cut by `reads`, and with other
+/// values in what they leave out: an application may take one that did not change for a result
+/// that did not.
 fn agrees_when_cut(expr: &Expression, reads: &Reads) -> Result<(), TestCaseError> {
     agrees_when_cut_with(expr, reads, false)
 }
@@ -3295,16 +3345,26 @@ fn agrees_when_cut_with(
         .seed(1);
     let input = input();
     let whole = expr.evaluate_with(Some(&input), &mark(bindings()), &options);
-    let cut_input = reads.input().map(|read| read.cut(&input));
-    let cut = expr.evaluate_with(cut_input.as_ref(), &mark(cut_bindings(reads)), &options);
-    if let (Some(whole), Some(cut)) = (outcome(whole), outcome(cut)) {
-        prop_assert_eq!(
-            whole,
-            cut,
-            "{} reads {}",
-            expr.source(),
-            serde_json::to_string(reads).unwrap()
-        );
+    let Some(whole) = outcome(whole) else {
+        return Ok(());
+    };
+    let cut = reads.input().map(|read| read.cut(&input));
+    let changed = changed_elsewhere(reads.input(), &input);
+    for (how, input, bindings) in [
+        ("cut", cut.as_ref(), cut_bindings(reads)),
+        ("changed", Some(&changed), bindings_changed_elsewhere(reads)),
+    ] {
+        let given = expr.evaluate_with(input, &mark(bindings), &options);
+        if let Some(given) = outcome(given) {
+            prop_assert_eq!(
+                &whole,
+                &given,
+                "{} reads {}, {}",
+                expr.source(),
+                serde_json::to_string(reads).unwrap(),
+                how
+            );
+        }
     }
     Ok(())
 }

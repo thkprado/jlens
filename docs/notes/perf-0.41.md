@@ -1818,7 +1818,12 @@ read more than before. In four the older version left out what the evaluation re
 there, as the changelog tells. The fifth puts a value in itself, `{"k": [$j.t, $j][$exists($j := s)]}`, and the analysis gives
 up at its eighth round, as the older one does over simpler ones.
 
-Of 23 defects put in the analysis one at a time, the unit tests find all, and the property, with as many cases as CI runs, 21.
+An input cut by the reads has nothing where they do not look, and a field left out by mistake may give the same there. So 1.4
+million expressions more were evaluated with other values in all that the new version leaves out, and new fields: none gives
+another result. The repository's properties do so too since.
+
+Of 23 defects put in the analysis one at a time, the unit tests find all, and so does the property, with as many cases as CI
+runs. It found 20 or 21 before its generator had a form for each of the other three.
 The 16 properties of `reads` pass a million cases each.
 
 ### What an evaluation takes

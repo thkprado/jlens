@@ -711,5 +711,12 @@ refuses the names it does not declare refused what is right to write:
 
 The property's generator writes scenes in which a function goes by each of the ways above, among
 them those that must still read the whole context, and the evaluation says which. Of 23 defects put
-in the analysis, each of which leaves out one of the rules, the unit tests find every one, and the
-property all but two.
+in the analysis, each of which leaves out one of the rules, the unit tests find every one, and so
+does the property.
+
+**What the reads leave out may change.** By the guarantee, two inputs with the same cut give the same
+result, and an application that asks which rules depend on a field takes it so. The properties
+evaluated an expression whole and cut alone. They evaluate it once more now, with other values
+wherever the reads do not look, and fields that the input does not have: a field left out by mistake
+may give, where it is missing, what it gives where it is not, and seldom gives the same with another
+value.
