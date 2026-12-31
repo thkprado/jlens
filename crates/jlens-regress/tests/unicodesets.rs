@@ -3172,6 +3172,21 @@ fn unicode_sets_qstring_icase() {
     });
 }
 
+#[test]
+fn unicode_sets_qstring_operations_icase() {
+    test_with_configs(|tc| {
+        // MaybeSimpleCaseFolding maps both operands to k before intersection.
+        // CharacterSetMatcher also canonicalizes the input, so K matches.
+        tc.test_match_succeeds(r"^[k&&\q{K|ab}]$", "vi", "K");
+        tc.test_match_fails(r"^[k--\q{K|ab}]$", "vi", "K");
+        tc.test_match_succeeds(r"^[\q{K}&&\q{K}]$", "vi", "k");
+        // Longer strings are compared by their folded spelling too.
+        tc.test_match_succeeds(r"^[\q{ab|c}&&\q{Ab}]$", "vi", "aB");
+        tc.test_match_fails(r"^[\q{ab|c}--\q{Ab}]$", "vi", "ab");
+        tc.test_match_fails(r"^[\q{ab|c}&&\q{Ab}]$", "v", "ab");
+    });
+}
+
 /// `v`-mode string-set alternatives are matched longest-first,
 /// regardless of the order in which they are written. So both `[\q{a|abc}]` and
 /// `[\q{abc|a}]` must match the full "abc", not just the leading "a".
@@ -3180,7 +3195,11 @@ fn unicode_sets_qstring_longest_first() {
     test_with_configs(|tc| {
         assert_eq!(tc.compilef(r"[\q{a|abc}]", "v").match1f("abc"), "abc");
         assert_eq!(tc.compilef(r"[\q{abc|a}]", "v").match1f("abc"), "abc");
-        // Equal-length alternatives keep source-order priority.
+        assert_eq!(
+            tc.compilef(r"[\q{|ab|x|abcd|abc}]", "v").match1f("abcd"),
+            "abcd"
+        );
+        // Equal-length alternatives match in either order.
         assert_eq!(tc.compilef(r"[\q{ab|ba}]", "v").match1f("ab"), "ab");
     });
 }
@@ -3396,5 +3415,159 @@ fn unicode_sets_unicode_mode() {
             test_parse_fails_flags(&format!(r"\{c}"), "v");
             tc.test_match_succeeds(&format!(r"[\{c}]"), "v", &c.to_string());
         }
+    });
+}
+
+/// A property of strings outside a class matches its longest string first, the same as
+/// inside a class. The unanchored match must take the whole ZWJ sequence, not just its
+/// first emoji (which is also in RGI_Emoji, through Basic_Emoji). Checked against V8.
+#[test]
+fn unicode_sets_property_of_strings_longest_first() {
+    const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    const KEYCAP: &str = "#\u{FE0F}\u{20E3}";
+    test_with_configs(|tc| {
+        for flags in ["v", "vi"] {
+            for pattern in [r"\p{RGI_Emoji}", r"[\p{RGI_Emoji}]"] {
+                assert_eq!(tc.compilef(pattern, flags).match1f(FAMILY), FAMILY);
+                assert_eq!(tc.compilef(pattern, flags).match1f(KEYCAP), KEYCAP);
+            }
+            assert_eq!(
+                tc.compilef(r"\p{RGI_Emoji_ZWJ_Sequence}", flags)
+                    .match1f(FAMILY),
+                FAMILY
+            );
+            assert_eq!(
+                tc.compilef(r"x\p{RGI_Emoji}", flags)
+                    .match1f(&format!("x{FAMILY}")),
+                format!("x{FAMILY}")
+            );
+        }
+    });
+}
+
+/// The properties of strings are disjoint, and need the `v` flag. The strings of each
+/// property are tested in unicode_property_escapes.rs.
+#[test]
+fn unicode_sets_properties_of_strings_are_disjoint() {
+    const SAMPLES: [(&str, &str); 6] = [
+        ("Basic_Emoji", "\u{A9}\u{FE0F}"),
+        ("Emoji_Keycap_Sequence", "#\u{FE0F}\u{20E3}"),
+        // Zimbabwe, from the regional indicators "ZW".
+        ("RGI_Emoji_Flag_Sequence", "\u{1F1FF}\u{1F1FC}"),
+        // Index pointing up, with light skin tone.
+        ("RGI_Emoji_Modifier_Sequence", "\u{261D}\u{1F3FB}"),
+        // England, from a black flag, the tags "gbeng", and a cancel tag.
+        (
+            "RGI_Emoji_Tag_Sequence",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        ),
+        // Broken chain, from a chain and a collision.
+        (
+            "RGI_Emoji_ZWJ_Sequence",
+            "\u{26D3}\u{FE0F}\u{200D}\u{1F4A5}",
+        ),
+    ];
+    test_with_configs(|tc| {
+        for (property, _) in SAMPLES {
+            let regex = tc.compilef(&format!(r"^\p{{{property}}}$"), "v");
+            for (owner, sample) in SAMPLES {
+                if property == owner {
+                    regex.test_succeeds(sample);
+                } else {
+                    regex.test_fails(sample);
+                }
+            }
+        }
+    });
+    for (property, _) in SAMPLES {
+        test_parse_fails_flags(&format!(r"\p{{{property}}}"), "u");
+    }
+    test_parse_fails_flags(r"\p{RGI_Emoji}", "u");
+}
+
+/// `\b` in a class is backspace.
+#[test]
+fn unicode_sets_class_backspace() {
+    test_with_configs(|tc| {
+        let regex = tc.compilef(r"^[\b]$", "v");
+        regex.test_succeeds("\x08");
+        regex.test_fails("b");
+
+        let regex = tc.compilef(r"^[^\b]$", "v");
+        regex.test_succeeds("b");
+        regex.test_fails("\x08");
+
+        let regex = tc.compilef(r"^[a\b]$", "v");
+        regex.test_succeeds("\x08");
+        regex.test_fails("b");
+
+        let regex = tc.compilef(r"^[\b-\n]$", "v");
+        regex.test_succeeds("\t");
+        regex.test_fails("b");
+
+        let regex = tc.compilef(r"^[[\0-\x1f]--\b]$", "v");
+        regex.test_succeeds("\t");
+        regex.test_fails("\x08");
+
+        let regex = tc.compilef(r"^[[\0-\x1f]&&\b]$", "v");
+        regex.test_succeeds("\x08");
+        regex.test_fails("\t");
+
+        let regex = tc.compilef(r"^[\q{\b|x\by}]$", "v");
+        regex.test_succeeds("\x08");
+        regex.test_succeeds("x\x08y");
+        regex.test_fails("b");
+        regex.test_fails("xby");
+    });
+}
+
+/// A reserved double punctuator is one character repeated; different punctuators may be adjacent.
+#[test]
+fn unicode_sets_adjacent_punctuators() {
+    const PUNCTUATORS: &str = "&!#$%*+,.:;<=>?@^`~";
+    test_with_configs(|tc| {
+        for a in PUNCTUATORS.chars() {
+            for b in PUNCTUATORS.chars().filter(|&b| b != a) {
+                // A leading `^` negates the class.
+                let regex = tc.compilef(&format!("^[x{a}{b}]$"), "v");
+                regex.test_succeeds(&a.to_string());
+                regex.test_succeeds(&b.to_string());
+                regex.test_fails("y");
+            }
+        }
+        tc.compilef(r"^[\q{,;}]$", "v").test_succeeds(",;");
+    });
+    for c in PUNCTUATORS.chars() {
+        test_parse_fails_flags(&format!("[x{c}{c}]"), "v");
+        test_parse_fails_flags(&format!(r"[\q{{{c}{c}}}]"), "v");
+    }
+}
+
+/// `[` and `]` must be escaped to be class members.
+#[test]
+fn unicode_sets_unescaped_brackets() {
+    for pattern in [
+        "[a--]]", "[a&&]]", "[a-]]", "[+--]]", r"[\q{[}]", r"[\q{]}]",
+    ] {
+        test_parse_fails_flags(pattern, "v");
+    }
+    test_with_configs(|tc| {
+        let regex = tc.compilef(r"^[\[\]\q{\[\]}]$", "v");
+        regex.test_succeeds("[");
+        regex.test_succeeds("]");
+        regex.test_succeeds("[]");
+    });
+}
+
+/// `&&` may not be followed by a third `&`, unless it is escaped.
+#[test]
+fn unicode_sets_triple_ampersand() {
+    for pattern in ["[a&&&]", "[a&&&b]", "[a&&b&&&]", "[&&&a]"] {
+        test_parse_fails_flags(pattern, "v");
+    }
+    test_with_configs(|tc| {
+        let regex = tc.compilef(r"^[[a\&]&&\&]$", "v");
+        regex.test_succeeds("&");
+        regex.test_fails("a");
     });
 }

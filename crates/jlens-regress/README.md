@@ -331,7 +331,7 @@ Found by the same review (0.35.6):
 
 ## Ported from upstream
 
-Last upstream commit reviewed: `a0dceab` (2026-12-21, unreleased after 0.12.0).
+Last upstream commit reviewed: `c325e65` (2026-12-30, unreleased after 0.12.0).
 
 jlens reviews upstream's new commits when `regress` publishes a release, and otherwise once per
 jlens minor version. Each commit is ported or skipped with its reason in the table below. A port
@@ -418,6 +418,24 @@ skips commits changes this README, which ships with the next version.
 | `f60b126` | Walk alternation chains in the start predicate instead of recursing | Ported, and extended: more than 64 terms are a balanced tree here (see above), whose left arms are walked too, so that 254 nested groups of 4,096 alternatives take 490 KiB of stack to compile where they took 820. Each alternation still counts as a node visited |
 | `eb4509e` | Improve start predicates test | Ported: with `utf16`, the test asks for whole literals, as without it |
 | `a0dceab` | Simplify the alternation walk in compute_first | Ported, for the walk above |
+| `fd78435` | Drop the Insn from the missing-SCM panic message | Skipped: the text of a panic that no pattern reaches |
+| `fc050e0` | Match a standalone property of strings longest first | Test ported, and it passes: the examples of the flag `v` had already fixed this here (see above) |
+| `5fc0b74` | Write generated code points in hex | Skipped: upstream's generator of the tables |
+| `f1f9f5e` | Fix off-by-one error in FoldRange length checks | Skipped: a check of the generator, harmless as upstream says |
+| `546f66f` | Build RGI_Emoji from its parts | Skipped for now: a refactoring for upstream's size, which changes no match. jlens takes it as a whole, when its WebAssembly module needs the room |
+| `c1efca3` | Give CodePointRange four client bits | Skipped for now, as `546f66f` |
+| `feca3a4` | Store emoji strings as sequences of code point sets | Skipped for now, as `546f66f` |
+| `2ea18bf` | Name the type of a string of code points | Skipped for now, as `546f66f` |
+| `a6b4a81` | Look up string properties directly by name | Skipped for now, as `546f66f` |
+| `d6ebd9a` | Test each property of strings by name | Its handwritten test ported; the 3,953 generated ones pass here and come with the tables that they check |
+| `505253a`, `4ff859f`, `08dead7` | Pack the Unicode property tables, their names and their aliases | Skipped for now, as `546f66f` |
+| `1f2c660`, `de54c13`, `8c29100`, `8c9a0a9`, `e5d1144` | Track alternatives with a stack; share the optimizer's walk; unfold in order; sort class strings with an unstable sort; make string sets in a function | Skipped for now, as `546f66f` |
+| `964ffa8` | Read hex escapes directly from the pattern | Tests ported, and they pass: `\u{+41}` was an error here already |
+| `0ad8bdf`, `a08afbc` | Parse class set ranges in one place; normalize string operands before class set operations | Tests ported, and they pass: a string of one code point has been kept with the code points here since the differential test, and folded with them (see above) |
+| `51d5263`, `85e00f2`, `17d427b`, `70b45ce` | Simplify prefix checks, capture names and named captures, without `hashbrown` | Tests ported; the rest skipped for now, as `546f66f` |
+| `675aae0`, `ba320d9`, `170768f`, `fe92ad9`, `a22ae9e`, `ca0e955`, `c88bbc2` | Compute start predicates in one walk; share the parsing of class escapes, of groups and of quantifiers, and one UTF-8 decoder | Tests ported; the rest skipped for now, as `546f66f` |
+| `50fc59b`, `fcca74a`, `9ad8d98` | Share one parser and one matcher; decode unions of properties in one pass | Skipped for now, as `546f66f` |
+| `c325e65` | Fix parsing of v-mode classes | Tests ported, and they pass: the differential test had already fixed `[\b]`, `[,;]`, `&&&` and the unescaped brackets here |
 
 The upstream README follows.
 
