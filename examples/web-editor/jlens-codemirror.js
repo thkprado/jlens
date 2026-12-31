@@ -53,11 +53,12 @@ export const jsonata = StreamLanguage.define({
   languageData: { closeBrackets: { brackets: ["(", "[", "{", "'", '"', "`"] } },
 });
 
-const highlightStyle = HighlightStyle.define([
+/** The colors of the syntax, from the page's CSS variables. */
+export const highlightStyle = HighlightStyle.define([
   { tag: tags.comment, color: "var(--syntax-comment)", fontStyle: "italic" },
   { tag: tags.string, color: "var(--syntax-string)" },
   { tag: tags.number, color: "var(--syntax-number)" },
-  { tag: tags.atom, color: "var(--syntax-number)" },
+  { tag: [tags.atom, tags.bool, tags.null], color: "var(--syntax-number)" },
   { tag: tags.keyword, color: "var(--syntax-keyword)", fontWeight: "600" },
   { tag: tags.variableName, color: "var(--syntax-variable)" },
   { tag: tags.propertyName, color: "var(--syntax-field)" },

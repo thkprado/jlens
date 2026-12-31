@@ -1,48 +1,28 @@
+/* Each color in the light and in the dark theme. The system tells which, unless one is chosen in the
+   header (data-theme, set by index.html and main.js). */
 :root {
-  --bg: #f7f7f5;
-  --panel: #ffffff;
-  --text: #1d1d1f;
-  --muted: #6b6b70;
-  --border: #dcdcdf;
-  --accent: #2f5fd0;
-  --pass: #1f8a4c;
-  --fail: #c62f2f;
-  --warn: #b26a00;
-  --code-bg: #f0f0ee;
-  --caret: #1d4ed8;
-  --syntax-comment: #7a7f87;
-  --syntax-string: #a1441b;
-  --syntax-number: #0b7a75;
-  --syntax-keyword: #8a2be2;
-  --syntax-variable: #2f5fd0;
-  --syntax-field: #1d1d1f;
-  --syntax-operator: #6b6b70;
-  color-scheme: light;
+  color-scheme: light dark;
+  --bg: light-dark(#f7f7f5, #141416);
+  --panel: light-dark(#ffffff, #1e1e21);
+  --text: light-dark(#1d1d1f, #e8e8ea);
+  --muted: light-dark(#6b6b70, #9a9aa2);
+  --border: light-dark(#dcdcdf, #34343a);
+  --accent: light-dark(#2f5fd0, #7aa2ff);
+  --pass: light-dark(#1f8a4c, #4cc38a);
+  --fail: light-dark(#c62f2f, #ff6b6b);
+  --warn: light-dark(#b26a00, #f0a640);
+  --code-bg: light-dark(#f0f0ee, #2a2a2e);
+  --caret: light-dark(#1d4ed8, #ffcc4d);
+  --syntax-comment: light-dark(#7a7f87, #8b919a);
+  --syntax-string: light-dark(#a1441b, #f0a07a);
+  --syntax-number: light-dark(#0b7a75, #5fd3cc);
+  --syntax-keyword: light-dark(#8a2be2, #c79bff);
+  --syntax-variable: light-dark(#2f5fd0, #7aa2ff);
+  --syntax-field: light-dark(#1d1d1f, #e8e8ea);
+  --syntax-operator: light-dark(#6b6b70, #9a9aa2);
 }
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #141416;
-    --panel: #1e1e21;
-    --text: #e8e8ea;
-    --muted: #9a9aa2;
-    --border: #34343a;
-    --accent: #7aa2ff;
-    --pass: #4cc38a;
-    --fail: #ff6b6b;
-    --warn: #f0a640;
-    --code-bg: #2a2a2e;
-  --caret: #ffcc4d;
-    --syntax-comment: #8b919a;
-    --syntax-string: #f0a07a;
-    --syntax-number: #5fd3cc;
-    --syntax-keyword: #c79bff;
-    --syntax-variable: #7aa2ff;
-    --syntax-field: #e8e8ea;
-    --syntax-operator: #9a9aa2;
-    color-scheme: dark;
-  }
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 
@@ -57,41 +37,41 @@ header {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px 24px;
-  padding: 12px 16px;
+  gap: 4px 16px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--border);
 }
 
 h1 { margin: 0; font-size: 18px; }
 h1 span { color: var(--muted); font-weight: 400; }
-h2, h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-h3 { margin-top: 12px; }
-#status { margin: 0 0 0 auto; color: var(--muted); font-size: 12px; }
-.sample { color: var(--muted); font-size: 13px; display: flex; gap: 8px; align-items: baseline; }
-.sample select { padding: 2px 4px; max-width: 70vw; }
+h2 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.panel-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 16px; }
+#status { margin: 0 0 8px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.sample, .theme { color: var(--muted); font-size: 13px; display: flex; gap: 8px; align-items: baseline; }
+.sample select, .theme select { padding: 2px 4px; max-width: 70vw; }
 #share { font: inherit; font-size: 13px; padding: 2px 10px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }
 #share:hover { border-color: var(--accent); }
 #share-status { margin: 0; }
-.about { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; }
+.theme { margin-left: auto; }
+.about { margin: 0; color: var(--muted); font-size: 12px; }
 a { color: var(--accent); }
 
+/* One column, in the order of the page; two from 960px, with the inputs beside the rest. */
 main {
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  grid-template-areas: "expr input" "output output";
-  gap: 16px;
-  padding: 16px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "input" "expr" "output";
+  gap: 12px;
+  padding: 12px;
 }
 
 #expression-panel { grid-area: expr; }
 #input-panel { grid-area: input; }
 #output-panel { grid-area: output; }
 
-@media (max-width: 800px) {
-  main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "expr" "input" "output"; }
-}
-
 .panel {
+  display: flex;
+  flex-direction: column;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -99,7 +79,9 @@ main {
   min-width: 0;
 }
 
-.editor { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+/* The editor fills its box, and scrolls inside it. */
+.editor { display: flex; flex-direction: column; min-height: 240px; max-height: 35vh; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.editor .cm-editor { flex: 1 1 auto; min-height: 0; }
 /* The editor's own colors are a CodeMirror theme (editorTheme in main.js). */
 .editor:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
 .cm-tooltip { background: var(--panel) !important; color: var(--text); border: 1px solid var(--border) !important; border-radius: 6px; max-width: 420px; }
@@ -108,44 +90,52 @@ main {
 .md p { margin: 4px 0; }
 code, .md code { font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; font-size: 12px; background: var(--code-bg); border-radius: 3px; padding: 0 3px; }
 
-textarea {
-  width: 100%;
-  caret-color: var(--caret);
-  min-height: 260px;
-  resize: vertical;
-  font: 12px/1.45 ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
-  background: var(--panel);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 8px;
-}
-textarea.short { min-height: 70px; }
+/* The JSON fields: smaller type than the expression, and in one column a height of their own. */
+.json { height: 160px; min-height: 100px; max-height: none; resize: vertical; }
+.json .cm-editor .cm-scroller { font-size: 12px; line-height: 1.45; }
 
 .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
-#signature { min-height: 1.4em; font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--text); }
+/* The signature takes the place of the hint, so that neither moves the editor. */
+.assist { min-height: calc(8px + 2 * 1.45 * 12px); }
+#signature { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--text); }
+#signature:empty { margin: 0; }
+#signature:not(:empty) + .hint { display: none; }
 #signature strong { color: var(--accent); }
 .error { color: var(--fail); }
+#input-error { margin: 8px 0 0; }
 #input-error:empty { display: none; }
 .warning { color: var(--warn); margin: 0.25rem 0; padding-left: 1.25rem; }
 #overrides-warnings:empty { display: none; }
 
-.tabs { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+[role="tablist"] { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: -1px; }
 .tabs button {
   border: 0; background: none; color: var(--muted); padding: 8px 12px; cursor: pointer;
-  font: inherit; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  font: inherit; border-bottom: 2px solid transparent;
 }
 .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.tabs button.invalid { color: var(--fail); }
 .tabs .level { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; gap: 6px; align-items: center; }
+.tabs button:focus-visible, .tab:focus-visible, #result:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
+#input-panel .tabs { margin-top: -8px; }
 select { font: inherit; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 4px; }
 
 pre { margin: 0; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-#explanation { list-style: none; margin: 0; padding: 0; font-size: 13px; }
-#explanation li { padding: 3px 0 3px calc(var(--depth, 0) * 18px); cursor: pointer; }
+/* Six lines at least: a short result, or an error while typing, does not move what is below. */
+#result { flex: none; min-height: calc(6 * 1.45 * 12px); max-height: 50vh; margin-bottom: 8px; }
+/* What is left of the last evaluation while the expression has none: its spans may not match. */
+.stale #explanation, .stale #audit { opacity: .5; pointer-events: none; }
+
+#explanation { list-style: none; margin: 0; padding: 0; font-size: 13px; overflow-wrap: anywhere; }
+/* The icon hangs in the indent, so that a wrapped line keeps the depth of its first. */
+#explanation li { padding: 3px 0 3px calc(var(--depth, 0) * 18px + 22px); cursor: pointer; }
+#explanation .icon { margin-left: -22px; }
 #explanation li:hover { background: var(--code-bg); }
-#explanation .explanation-result { cursor: default; padding-bottom: 8px; }
-#explanation .message { color: var(--muted); margin-left: 22px; font-size: 12px; }
+#explanation .explanation-result { cursor: default; padding-left: 0; }
+/* The result is in view above: repeated only where there is nothing else to explain. */
+#explanation .explanation-result:not(:only-child) { display: none; }
+#explanation .message { color: var(--muted); font-size: 12px; }
 .icon { display: inline-block; width: 18px; text-align: center; }
 .passed-true, .outcome-true > summary .icon { color: var(--pass); }
 .passed-false, .outcome-false > summary .icon { color: var(--fail); }
@@ -160,3 +150,51 @@ pre { margin: 0; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, Consolas, 
 .audit-node dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; margin: 4px 0 6px 22px; font-size: 12px; }
 .audit-node dt { color: var(--muted); }
 .audit-node dd { margin: 0; font-family: ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+
+@media (min-width: 960px) {
+  main {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-rows: auto 1fr;
+    grid-template-areas: "input expr" "input output";
+  }
+  #input-panel .tab:not([hidden]) { display: flex; flex-direction: column; flex: 1 1 auto; }
+  .json { flex: 1 1 160px; height: auto; resize: none; }
+  /* The result beside its explanation: the panel is wider than it is high. */
+  #output-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(340px, 3fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas: "head tabs" "result details";
+    column-gap: 16px;
+  }
+  .panel-head { grid-area: head; align-self: start; }
+  #output-panel .tabs { grid-area: tabs; align-self: end; margin-top: -8px; }
+  #output-panel .tab { grid-area: details; }
+  #result { grid-area: result; margin-bottom: 0; }
+}
+
+/* With the height for it, the page fills the window and each panel scrolls on its own, so that the
+   result is in view whatever is edited. */
+@media (min-width: 960px) and (min-height: 600px) {
+  body { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100vh; height: 100dvh; }
+  main { grid-template-rows: minmax(0, 5fr) minmax(0, 4fr); min-height: 0; }
+  .panel { min-height: 0; }
+  .editor { flex: 1 1 0; min-height: 0; max-height: none; }
+  .tab { flex: 1 1 0; min-height: 0; overflow: auto; }
+  #input-panel .tab:not([hidden]) { flex: 1 1 0; overflow: visible; }
+  .json { flex: 1 1 0; }
+  #result { min-height: 0; max-height: none; }
+  .notices { flex: none; max-height: 30%; overflow: auto; }
+}
+
+/* Narrow panels: the three tabs and the audit level stay on one line. */
+@media (max-width: 1100px) {
+  .tabs button { padding: 8px 6px; }
+}
+
+@media (max-width: 480px) {
+  .theme { margin-left: 0; }
+  .about { flex: 1 1 200px; }
+  /* The names of the selectors stay for screen readers. */
+  .sample span, .theme span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}

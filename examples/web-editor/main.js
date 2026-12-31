@@ -8,16 +8,24 @@
 
 import { closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { bracketMatching } from "@codemirror/language";
-import { lintKeymap } from "@codemirror/lint";
-import { Compartment } from "@codemirror/state";
+import { json, jsonParseLinter } from "@codemirror/lang-json";
+import {
+  bracketMatching,
+  ensureSyntaxTree,
+  foldGutter,
+  foldKeymap,
+  indentOnInput,
+  syntaxHighlighting,
+} from "@codemirror/language";
+import { lintKeymap, linter } from "@codemirror/lint";
+import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 
 import init, { LanguageService, inferSchema, missingOverridePaths, version } from "jlens-wasm";
 import { renderAudit, renderExplanation, spansOf } from "./audit-view.js";
 import { domainValues } from "./domains.js";
 import { hostDeclarations } from "./host-functions.js";
-import { jlensExtensions } from "./jlens-codemirror.js";
+import { highlightStyle, jlensExtensions } from "./jlens-codemirror.js";
 import { samples } from "./samples.js";
 import { MAX_ADDRESS, decodeShare, encodeShare } from "./share.js";
 
@@ -54,12 +62,17 @@ let schema = null;
  */
 function updateService() {
   const errors = [];
-  /** The schema of `value`; `null`, which declares that nothing is known of it, when it has none. */
-  const schemaOf = (value, what) => {
+  const invalid = new Set();
+  /**
+   * The schema of `value`, from the field `id`; `null`, which declares that nothing is known
+   * of it, when it has none.
+   */
+  const schemaOf = (value, what, id) => {
     try {
       return inferSchema([value]);
     } catch (err) {
       errors.push(`${what}: ${err.message}`);
+      invalid.add(id);
       return null;
     }
   };
@@ -68,17 +81,35 @@ function updateService() {
     schema = inferSchema([input], overrides);
     missing = missingOverridePaths([input], overrides);
   } catch (err) {
-    schema = schemaOf(input, "Input document");
-    if (schema) errors.push(err.message); // "invalid overrides: ..."
+    schema = schemaOf(input, "Input document", "input");
+    if (schema) {
+      errors.push(err.message); // "invalid overrides: ..."
+      invalid.add("overrides");
+    }
   }
   const variables = Object.fromEntries(
-    Object.entries(bindings).map(([name, value]) => [name, schemaOf(value, `Binding ${name}`)]),
+    Object.entries(bindings).map(([name, value]) => [
+      name,
+      schemaOf(value, `Binding ${name}`, "bindings"),
+    ]),
   );
   service.free();
   service = new LanguageService({ schema, variables, functions: hostDeclarations });
   showMissingPaths(missing);
-  $("input-error").textContent = errors.join("; ");
+  showInputErrors(errors, invalid);
   $("schema").textContent = schema ? JSON.stringify(schema, null, 2) : "";
+}
+
+/**
+ * Shows the errors of the JSON fields and marks the tabs of those that have one, `invalid`, as only
+ * one of the three is in view.
+ */
+function showInputErrors(errors, invalid) {
+  $("input-error").textContent = errors.join("; ");
+  for (const [id, { view }] of Object.entries(fields)) {
+    view.dispatch({ effects: validity.reconfigure(ariaInvalid(invalid.has(id))) });
+    $(`tab-${id}`).classList.toggle("invalid", invalid.has(id));
+  }
 }
 
 /**
@@ -125,7 +156,11 @@ function show(reply) {
     renderExplanation($("explanation"), reply.explanation, select, spansOf(reply.audit));
     renderAudit($("audit"), reply.audit, select);
     $("status").textContent = `jlens ${version()} · evaluated in ${reply.elapsed.toFixed(1)} ms`;
+  } else {
+    $("status").textContent = `jlens ${version()} · not evaluated`;
   }
+  // Without an audit, the explanation and the tree beside the error are still the last ones.
+  $("output-panel").classList.toggle("stale", !reply.audit);
   document.body.dataset.ready = "true";
 }
 
@@ -181,7 +216,7 @@ function schedule() {
 // modes. A CodeMirror theme takes precedence over CodeMirror's base theme, which a plain
 // stylesheet does not: the base theme would otherwise draw a black cursor on the dark background.
 const editorTheme = EditorView.theme({
-  "&": { minHeight: "320px", maxHeight: "60vh", backgroundColor: "var(--panel)", color: "var(--text)" },
+  "&": { backgroundColor: "var(--panel)", color: "var(--text)" },
   ".cm-scroller": {
     fontFamily: 'ui-monospace, "Cascadia Code", Menlo, Consolas, monospace',
     fontSize: "13px",
@@ -203,32 +238,42 @@ const editorTheme = EditorView.theme({
     backgroundColor: "color-mix(in srgb, var(--accent) 30%, transparent)",
   },
   "&.cm-focused": { outline: "none" },
+  ".cm-foldPlaceholder": {
+    backgroundColor: "var(--code-bg)",
+    border: "1px solid var(--border)",
+    color: "var(--muted)",
+  },
 });
 
-// Tells CodeMirror whether the page is dark, so that its own defaults (tooltips, panels) match.
-const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
+// Tells CodeMirror whether the page is dark, by the theme chosen in the header or else by the
+// system's, so that its own defaults (tooltips, panels) match.
+const chosenTheme = document.documentElement.dataset;
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
 const colorScheme = new Compartment();
-const schemeFlag = (dark) => EditorView.theme({}, { dark });
+const schemeFlag = () => {
+  const dark = chosenTheme.theme ? chosenTheme.theme === "dark" : systemDark.matches;
+  return EditorView.theme({}, { dark });
+};
+
+/** What the editors of the expression and of the JSON fields have in common. */
+const basics = () => [
+  lineNumbers(),
+  history(),
+  bracketMatching(),
+  closeBrackets(),
+  keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, ...lintKeymap]),
+  editorTheme,
+  colorScheme.of(schemeFlag()),
+  EditorView.lineWrapping,
+];
 
 const editor = new EditorView({
   doc: initial.expression,
   parent: $("expression"),
   extensions: [
-    lineNumbers(),
-    history(),
+    basics(),
     highlightActiveLine(),
-    bracketMatching(),
-    closeBrackets(),
-    keymap.of([
-      ...closeBracketsKeymap,
-      ...defaultKeymap,
-      ...historyKeymap,
-      ...completionKeymap,
-      ...lintKeymap,
-    ]),
-    editorTheme,
-    colorScheme.of(schemeFlag(darkScheme.matches)),
-    EditorView.lineWrapping,
+    keymap.of(completionKeymap),
     jlensExtensions(() => service, $("signature"), { values: domainValues }),
     EditorView.updateListener.of((update) => {
       if (update.docChanged) schedule();
@@ -236,48 +281,145 @@ const editor = new EditorView({
   ],
 });
 
-darkScheme.addEventListener("change", (event) => {
-  editor.dispatch({ effects: colorScheme.reconfigure(schemeFlag(event.matches)) });
+// The JSON fields: the input document, the bindings and the schema overrides, by the id of their
+// element, with the name each has for a screen reader.
+const fields = {
+  input: { label: "Input document (JSON)" },
+  bindings: { label: "Bindings (a JSON object of variables)" },
+  overrides: { label: "Schema overrides (a JSON object of settings by path)" },
+};
+const validity = new Compartment();
+const ariaInvalid = (invalid) => EditorView.contentAttributes.of({ "aria-invalid": String(invalid) });
+
+/** Where the syntax tree has its first error, or `null`. */
+function syntaxErrorAt(state) {
+  let at = null;
+  ensureSyntaxTree(state, state.doc.length, 100)?.iterate({
+    enter(node) {
+      if (at === null && node.type.isError) at = node.from;
+      return at === null;
+    },
+  });
+  return at;
+}
+
+/**
+ * Underlines the character where a text stops being JSON, its last one when it ends too soon. The
+ * place comes from the syntax tree, as not every message of `JSON.parse` tells it. A blank text has
+ * none to underline: `readInputs` tells whether it may be blank.
+ */
+function jsonErrors(view) {
+  const { state } = view;
+  if (!state.doc.toString().trim()) return [];
+  return jsonParseLinter()(view).map((error) => {
+    const from = Math.min(syntaxErrorAt(state) ?? error.from, state.doc.length - 1);
+    return { ...error, from, to: from + 1 };
+  });
+}
+
+/**
+ * The state of a JSON field that shows `text`. A new state, instead of a change to the old one,
+ * leaves nothing of the previous example to undo, and is not taken for typing.
+ */
+function fieldState(label, text) {
+  return EditorState.create({
+    doc: text,
+    extensions: [
+      basics(),
+      foldGutter(),
+      indentOnInput(),
+      keymap.of(foldKeymap),
+      json(),
+      syntaxHighlighting(highlightStyle),
+      linter(jsonErrors, { delay: 300 }),
+      EditorView.contentAttributes.of({ "aria-label": label }),
+      validity.of(ariaInvalid(false)),
+      EditorView.updateListener.of((update) => {
+        if (!update.docChanged) return;
+        clearTimeout(timer);
+        timer = setTimeout(readInputs, 300);
+      }),
+    ],
+  });
+}
+
+for (const [id, field] of Object.entries(fields)) {
+  field.view = new EditorView({ state: fieldState(field.label, ""), parent: $(id) });
+}
+
+/** Tells every editor whether the page is dark, when that may have changed. */
+function updateScheme() {
+  const effects = colorScheme.reconfigure(schemeFlag());
+  for (const view of [editor, ...Object.values(fields).map((field) => field.view)]) {
+    view.dispatch({ effects });
+  }
+}
+systemDark.addEventListener("change", updateScheme);
+
+// The choice is kept in this browser, and not in a shared address. index.html applies it before the
+// first paint.
+$("theme").value = chosenTheme.theme ?? "";
+$("theme").addEventListener("change", () => {
+  const theme = $("theme").value;
+  if (theme) chosenTheme.theme = theme;
+  else delete chosenTheme.theme;
+  updateScheme();
+  try {
+    if (theme) localStorage.setItem("jlens-editor-theme", theme);
+    else localStorage.removeItem("jlens-editor-theme");
+  } catch {
+    // No access to the storage: the choice lasts as long as the page.
+  }
 });
 
-/** Parses a text area that holds a JSON object; an empty one is `{}`. */
-function readObject(id, what) {
-  let parsed;
+/** The text of a JSON field. */
+const textOf = (id) => fields[id].view.state.doc.toString();
+
+/** Parses the text of a JSON field. */
+function readJson(id, what) {
   try {
-    parsed = $(id).value.trim() ? JSON.parse($(id).value) : {};
+    return JSON.parse(textOf(id));
   } catch (err) {
     throw new Error(`${what}: ${err.message}`);
   }
+}
+
+/** Parses a JSON field that holds an object; an empty one is `{}`. */
+function readObject(id, what) {
+  const parsed = textOf(id).trim() ? readJson(id, what) : {};
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`${what} must be a JSON object.`);
   }
   return parsed;
 }
 
-/** Reads the input document, the bindings and the schema overrides from their text areas. */
+/** Reads the input document, the bindings and the schema overrides from their fields. */
 function readInputs() {
+  let reading = "input";
   try {
-    input = JSON.parse($("input").value);
+    input = readJson("input", "Input document");
+    reading = "bindings";
     bindings = readObject("bindings", "Bindings");
+    reading = "overrides";
     overrides = readObject("overrides", "Schema overrides");
   } catch (err) {
-    $("input-error").textContent = err.message;
+    showInputErrors([err.message], new Set([reading]));
     return;
   }
   updateService();
   schedule();
 }
 
-/** The texts of the input document, the bindings and the schema overrides, by text area. */
+/** The texts of the input document, the bindings and the schema overrides, by field. */
 function inputTexts({ input, bindings, overrides }) {
   const text = (value) => JSON.stringify(value, null, 2);
   return { input: text(input), bindings: text(bindings), overrides: text(overrides) };
 }
 
-/** Shows the input document, the bindings and the schema overrides in their text areas. */
+/** Shows the input document, the bindings and the schema overrides in their fields. */
 function showInputs() {
   const texts = inputTexts({ input, bindings, overrides });
-  for (const [id, text] of Object.entries(texts)) $(id).value = text;
+  for (const [id, { label, view }] of Object.entries(fields)) view.setState(fieldState(label, texts[id]));
 }
 
 /** Replaces the expression, the input, the bindings and the overrides with an example's. */
@@ -303,12 +445,6 @@ $("sample").addEventListener("change", () => {
 });
 
 showInputs();
-for (const id of ["input", "bindings", "overrides"]) {
-  $(id).addEventListener("input", () => {
-    clearTimeout(timer);
-    timer = setTimeout(readInputs, 300);
-  });
-}
 $("level").addEventListener("change", evaluate);
 
 // An address pasted into this tab changes only the fragment: nothing reloads.
@@ -346,13 +482,26 @@ async function share() {
 }
 $("share").addEventListener("click", share);
 
-for (const tab of document.querySelectorAll("[role=tab]")) {
-  tab.addEventListener("click", () => {
-    for (const other of document.querySelectorAll("[role=tab]")) {
+// Each tab list shows one of its panels, chosen by a click or by the arrow, Home and End keys.
+for (const list of document.querySelectorAll("[role=tablist]")) {
+  const tabs = [...list.querySelectorAll("[role=tab]")];
+  const choose = (tab) => {
+    for (const other of tabs) {
       const selected = other === tab;
       other.setAttribute("aria-selected", String(selected));
-      $(`tab-${other.dataset.tab}`).hidden = !selected;
+      other.tabIndex = selected ? 0 : -1;
+      $(other.getAttribute("aria-controls")).hidden = !selected;
     }
+  };
+  for (const tab of tabs) tab.addEventListener("click", () => choose(tab));
+  list.addEventListener("keydown", (event) => {
+    const at = tabs.indexOf(event.target);
+    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: -1 }[event.key];
+    if (at < 0 || to === undefined) return;
+    event.preventDefault();
+    const tab = tabs.at(to % tabs.length);
+    choose(tab);
+    tab.focus();
   });
 }
 
