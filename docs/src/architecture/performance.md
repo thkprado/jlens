@@ -46,10 +46,10 @@ implementations:
 - `benches/items-10000.json` is an array of 10,000 small items, the input of the two index
   cases, `items[0].code` and `($i := 0; items[$i].code)`: they cost little only when an index
   does not touch the other items, which 200 items would hide.
-- `benches/growth.json` lists the cases of `cargo xtask growth`, which times each built-in
-  function and operator at 1,000 to 64,000 items and prints the exponent of its growth, 1 for
-  linear and 2 for quadratic ([where the time goes](#where-the-time-goes)). Its `schemas` are those
-  of `cargo xtask growth --schema`: how the load of a schema and what the language service answers
+- `benches/growth.json` lists the cases of `cargo xtask growth`, which times each built-in function
+  and operator at 1,000 to 64,000 items, and finding what an expression reads, and prints the exponent
+  of its growth, 1 for linear and 2 for quadratic ([where the time goes](#where-the-time-goes)). Its
+  `schemas` are those of `cargo xtask growth --schema`: how a schema's load and the language service
   grow with the schema and the expression, which a test also holds to
   ([how the work grows](language-service.md#how-the-work-grows)).
 - `crates/jlens-core/benches/host_state.rs` builds a document from Rust values again and again,

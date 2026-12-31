@@ -9,7 +9,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use jlens_core::audit::{self, Tracer};
-use jlens_core::reads;
 use jlens_core::{Bindings, Diagnostic, Document, Expression, Options};
 use jlens_lsp::file;
 use serde_json::Value;
@@ -230,7 +229,7 @@ pub fn run(args: EvalArgs) -> Result<ExitCode> {
         }
     } else {
         match &input {
-            Some((text, name)) => match Document::parse_cut(text, &input_read(&expr)) {
+            Some((text, name)) => match Document::parse_cut(text, &expr.input_read(&bindings)) {
                 Ok(doc) if args.filter => evaluate_truth(&expr, &doc, &bindings, &options),
                 Ok(doc) => expr.evaluate_document(&doc, &bindings, &options),
                 Err(e) => return invalid(e.into(), name),
@@ -317,7 +316,8 @@ fn ndjson(
         }
         Ok(())
     };
-    let read = input_read(expr);
+    // The other fields are skipped (ADR 0016).
+    let read = expr.input_read(bindings);
     let mut line = Vec::new();
     for number in 1usize.. {
         line.clear();
@@ -402,15 +402,6 @@ fn guard_terminal(reads_stdin: bool, stdin_is_terminal: bool) -> Result<()> {
         bail!("standard input is a terminal: pass the input with -i FILE, or use --no-input");
     }
     Ok(())
-}
-
-/// What the expression reads of its input (ADR 0016): the input is parsed without the other
-/// fields. An expression that does not read its input needs none of its fields.
-fn input_read(expr: &Expression) -> reads::Read {
-    expr.reads()
-        .input()
-        .cloned()
-        .unwrap_or_else(|| reads::Read::Fields(Default::default()))
 }
 
 /// The error (`U2001`) of an input document that is not valid JSON.

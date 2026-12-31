@@ -404,7 +404,9 @@ class DocumentTest {
                         .build();
                 Expression expression = Expression.compile("$rate(country) + $tax(price) + $limit");
                 Expression context = Expression.compile("order.$tax()");
-                Expression unknown = Expression.compile("$other(price)")) {
+                Expression unknown = Expression.compile("$other(price)");
+                Expression put = Expression.compile(
+                        "($by := {'id': function($n) { $n }, 'in': $limit}; ($by.id)(price))")) {
             assertEquals(Read.WHOLE, expression.reads().input());
             assertEquals(expression.reads(), expression.reads(Bindings.NONE));
             Reads reads = expression.reads(bindings);
@@ -412,6 +414,9 @@ class DocumentTest {
                     + "\"bindings\":{\"limit\":true,\"rate\":true,\"tax\":true}}", reads.toJson());
             assertEquals("{\"order\":{}}", context.reads(bindings).input().toJson());
             assertEquals(Read.WHOLE, unknown.reads(bindings).input());
+            // A variable in an object may be a function, unless the bindings tell (0.41 #3).
+            assertEquals(Read.WHOLE, put.reads().input());
+            assertEquals("{\"price\":true}", put.reads(bindings).input().toJson());
         }
         Bindings closed = Bindings.builder().function("rate", 1, args -> 0).build();
         closed.close();

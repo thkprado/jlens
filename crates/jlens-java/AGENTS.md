@@ -103,9 +103,10 @@ version.
   throw: every failure becomes a level the evaluation fails with (`U1004`), of any class, as the
   application's maps throw what they like (`catch (Throwable e)`). A map or list that may
   compute its values is asked only for what the evaluation reaches, and once (`Reader.ask`);
-  one that holds them has the fields the expression reads written ahead. `Stored` says which
-  do, by their classes: one that computes must never be taken for one that holds, where the
-  opposite costs only time (0.41 #14). A map or list of the
+  one that holds them has the fields the expression reads, with the host functions of the
+  bindings (0.41 #3), written ahead. `Stored` says which do, by their classes: one that
+  computes must never be taken for one that holds, where the opposite costs only time (0.41
+  #14). A map or list of the
   input that the result holds unchanged comes back as itself (`INPUT` in `Values`). The levels
   are copied into the evaluation's scratch buffer, one after the other; a level that does not
   fit goes in a buffer of the reader's own, which `Native.evaluateSource` keeps as the thread's

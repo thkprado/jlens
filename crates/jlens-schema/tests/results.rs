@@ -886,12 +886,7 @@ fn false_unknown(text: &str, rooted: bool, hole: prop::sample::Index) -> Option<
             "{text}\n  a local, which the service says nothing binds"
         ));
     }
-    // The reads take a name for the application's where the tuples of a block that assigns another
-    // carry it out of the block, and where a transform assigns it in a group-by over tuples, which
-    // runs in the frame around the path where the step before them gives nothing (0.41 #3).
-    let unsure =
-        text.contains("items@$a.price).{") || (text.contains("items#$a{") && text.contains('|'));
-    if foreign && !warned && !unsure {
+    if foreign && !warned {
         return Some(format!(
             "{text}\n  a name of the application's, of which the service says nothing"
         ));

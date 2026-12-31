@@ -452,6 +452,11 @@ fn json_text_is_cut_by_what_the_bindings_host_functions_read() {
     not_json(run("$add(price, 1)", variables_only));
     not_json(run("$add(price, 1)", 0));
     assert_eq!(run("price * $rate", variables_only), Reply::Json(json!(4)));
+    // Any other name is a value, wherever the expression puts it (0.41 #3).
+    let put = "($by := {'id': function($n) { $n }, 'rate': $rate}; ($by.id)(price))";
+    for bindings in [0, variables_only, bindings] {
+        assert_eq!(run(put, bindings), Reply::Json(json!(2)));
+    }
 
     // An expression keeps its reads by the functions of the bindings, not by the bindings:
     // others with the same functions find them, and others with other functions do not.

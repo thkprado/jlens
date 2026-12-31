@@ -299,6 +299,15 @@ names for the input and for each binding; `union` combines the answers of severa
   that does not with `HostFunction::without_input`, and analyse with `Expression::reads_with`,
   given the bindings: a call to it then reads only its arguments, and `HostCall::input` gives
   `None`. A parameter with `-` in its signature still reads the context it may take.
+- **Without the bindings, any variable of yours may be a function.** One that the expression puts
+  in an object, or passes to a function of its own, may be what a later call reaches, which then
+  reads its context whole: `($by := {'net': $net, 'in': $currency}; ($by.net)(price))` reads the
+  whole input. For `reads_with` every name that is not a function of the bindings is a value: give
+  it all the functions that the evaluations will have. Its variables do not matter.
+- **`Expression::input_read`** gives the `Read` to cut the input of an evaluation by, with the
+  bindings of that evaluation: as `reads_with` does, and the input whole where a binding takes the
+  name of a built-in function that the expression names. The expression keeps the answer for the
+  first few sets of functions, so that an application can ask at each evaluation.
 - **`Document::parse_cut`** parses JSON text cut by a `Read`, skipping the fields it leaves
   out: given the union of several rules' reads, one document serves them all, and the parse
   takes less time the less the rules read ([Performance](../architecture/performance.md#reusing-documents)).

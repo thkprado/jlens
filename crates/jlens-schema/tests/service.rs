@@ -3167,6 +3167,12 @@ fn a_name_is_known_where_its_scope_reaches() {
         // An array constructor that starts a path is evaluated once, in the frame around it.
         ("([$x := 1]#$i.[$x]; $x)", none),
         ("([$x, $x := 1].($)#$i.[$x]; $x)", &[("W0204", "$x")]),
+        // So is a block with such a path in it: what its tuples carry does not leave it.
+        (
+            "([1].[0]; items#$i.price).{'type': %.type, 'next': $i}",
+            &[("W0204", "$i")],
+        ),
+        ("(1; items#$i.price).{'type': %.type, 'next': $i}", none),
         // The function is read before its arguments.
         ("($g := 1; $sum($sum := [1]); $sum('any', 2))", none),
         ("$tax($tax := 'bad')", &[("W0205", "$tax := 'bad'")]),

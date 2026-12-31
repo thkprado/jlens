@@ -38,12 +38,15 @@
 //!
 //! Three rules of the analysis concern the application rather than the expression:
 //!
-//! - A call to a function that is not a built-in reads its context whole, since a host
-//!   function can read it ([`HostCall::input`](crate::HostCall::input)). `$tax(price)` at the
-//!   top of an expression reads the whole input; `price.$tax()` reads `price`. A host function
-//!   marked [`without_input`](crate::HostFunction::without_input) cannot read it, and
-//!   [`Expression::reads_with`](crate::Expression::reads_with), given the bindings, counts a
-//!   call to it as reading its arguments only.
+//! - A call to a function of the application's reads its context whole, since a host function
+//!   can read it ([`HostCall::input`](crate::HostCall::input)). `$tax(price)` at the top of an
+//!   expression reads the whole input; `price.$tax()` reads `price`. So does a call to a function
+//!   of the expression's that may be, or call last, one of the application's: any variable of
+//!   theirs that the expression puts in an object, gives to a function of its own or gets from
+//!   one. A host function marked [`without_input`](crate::HostFunction::without_input) cannot
+//!   read its context, and [`Expression::reads_with`](crate::Expression::reads_with), given the
+//!   bindings, counts a call to it as reading its arguments only, and a variable that is not a
+//!   function as a value.
 //! - A binding or host function named after a built-in shadows it during the evaluation, but
 //!   the analysis takes the name as the built-in's. Such an application cannot cut its input
 //!   by the analysis.
@@ -56,9 +59,12 @@
 //!
 //! [ADR 0016]: https://github.com/thkprado/jlens/blob/main/docs/src/adr/0016-fields-read.md
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::{Arc, OnceLock, Weak};
 
+use indexmap::IndexMap;
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as JsonValue;
@@ -66,9 +72,10 @@ use serde_json::Value as JsonValue;
 use crate::ast::{
     Ast, FallbackOp, LambdaDef, Node, NodeId, NodeKind, Span, Stage, TemplatePart, TransformDef,
 };
+use crate::counted::looked;
 use crate::functions::{self, Native};
 use crate::signature::{Repeat, Signature};
-use crate::{Bindings, Document, FromObject};
+use crate::{Bindings, Document, FromObject, HostFunction};
 
 /// The most field names a [`Read`] nests. The analysis reads a value whole at this depth, and
 /// deserializing a deeper `Read` fails.
@@ -77,6 +84,15 @@ pub const MAX_DEPTH: usize = 100;
 /// The most places an analysed value has before the analysis reads them all whole, so that
 /// expressions such as `[a, b].[a, b].[a, b]…` stay linear.
 const MAX_PLACES: usize = 256;
+
+/// The most places an expression has before the analysis reads whole a value whose field it has not
+/// met: `[$x.a, $x.b, …]`, with 256 places in `$x`, makes 256 of each name, and an answer of 9 KB
+/// for each byte of the source (0.41 #3).
+const MAX_ALL_PLACES: usize = 1 << 16;
+
+/// The most names in the paths of a [`Sites`], besides 16 for each node of the expression: a value
+/// of 256 places, 100 names deep, has 25,600 wherever it is used (0.41 #3).
+const MAX_SITE_NAMES: usize = 1 << 20;
 
 /// The most times a body evaluated for each item is analysed while it changes the variables
 /// around it, before the analysis gives up (0.40 #25).
@@ -96,10 +112,6 @@ pub enum Read {
 }
 
 impl Read {
-    fn needed() -> Read {
-        Read::Fields(BTreeMap::new())
-    }
-
     /// Whether the value is needed whole.
     pub fn is_whole(&self) -> bool {
         matches!(self, Read::Whole)
@@ -382,14 +394,14 @@ impl Reads {
 /// It follows the same analysis as [`Reads`]: a step is listed with every place it may read,
 /// and a value the analysis cannot follow, a field of which may still be read, is listed where
 /// it is used whole. When the analysis gives up on part of the expression (`$eval`, a parent
-/// it cannot find, a value with too many places or too deep), `complete` is false and some
-/// fields may be read where nothing here says so.
+/// it cannot find, a value with too many places or too deep, an answer of more than a million
+/// names), `complete` is false and some fields may be read where nothing here says so.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sites {
     /// Each name that reads a field: a step of a path, or the string given to `$lookup`.
     pub fields: Vec<FieldSite>,
-    /// Each place where a value is used whole: given to a function, an operand, iterated by
-    /// `*` or `**`... The result of the expression is not listed.
+    /// Each place where a value is used whole, once for each value it may be: given to a function,
+    /// an operand, iterated by `*` or `**`... The result of the expression is not listed.
     pub wholes: Vec<WholeSite>,
     /// The bindings among those read ([`ReadPath::binding`]) that the expression binds itself
     /// wherever it reads them, as [`Reads::locals`] tells them.
@@ -474,42 +486,194 @@ impl Variables {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The analysis: an abstract evaluation of the processed tree (ADR 0016, decision 3).
+/// How many sets of host functions an expression keeps what it reads of its input for: an
+/// application has one for all its evaluations, or a few.
+const KEPT: usize = 4;
 
-/// Where a value comes from: the input or a binding, followed by field names.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Place {
-    root: Root,
-    path: Vec<String>,
+/// The host functions of some bindings, by name.
+type Functions = IndexMap<String, HostFunction>;
+
+/// What an expression reads of its input with a set of host functions.
+struct KeptRead {
+    /// The functions of the bindings that it was found for, which are the same at the next evaluation
+    /// where the application keeps its bindings. The expression keeps none of them alive.
+    found_for: Weak<Functions>,
+    /// What tells them from others that read more or less: the name of each, its signature and
+    /// whether it reads the context of its call, in their order.
+    told: Box<[(String, String, bool)]>,
+    read: Read,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Root {
-    Input,
-    Binding(String),
-    /// An object the expression builds, or one the analysis does not follow (the result of a
-    /// function, a value `*` gives, a parameter), kept only for [`Sites`]: a step over it may
-    /// read a field of another object than those of its other places.
-    Built,
-}
+impl KeptRead {
+    /// What is told of each of `functions`.
+    fn tell(functions: &Functions) -> impl Iterator<Item = (&str, &str, bool)> {
+        functions.iter().map(|(name, function)| {
+            let signature = function.signature().map_or("", |s| &s.definition);
+            (name.as_str(), signature, function.reads_input())
+        })
+    }
 
-impl Place {
-    /// The name of the binding whose value this is, which may be a host function.
-    fn binding(&self) -> Option<&str> {
-        match &self.root {
-            Root::Binding(name) if self.path.is_empty() => Some(name),
-            _ => None,
+    fn new(functions: &Arc<Functions>, read: Read) -> Self {
+        KeptRead {
+            found_for: Arc::downgrade(functions),
+            told: Self::tell(functions)
+                .map(|(name, signature, reads)| (name.to_owned(), signature.to_owned(), reads))
+                .collect(),
+            read,
         }
+    }
+
+    /// Whether it holds for `functions`, made anew: nothing is allocated for the look, as some
+    /// applications make their bindings for each evaluation.
+    fn holds_for(&self, functions: &Functions) -> bool {
+        (self.told.iter())
+            .map(|(name, signature, reads)| (name.as_str(), signature.as_str(), *reads))
+            .eq(Self::tell(functions))
     }
 }
 
-/// The places of an analysed value; none for literals and computed values.
-type Places = Vec<Place>;
+/// What an expression reads of its input with no host function, and with each of the first sets of
+/// them that it was given, for [`Expression::input_read`](crate::Expression::input_read). Every
+/// thread then reads it with no lock and nothing written.
+#[derive(Default)]
+pub(crate) struct InputReads {
+    alone: OnceLock<Read>,
+    with: OnceLock<Box<[OnceLock<KeptRead>; KEPT]>>,
+}
 
-struct Scope {
+impl InputReads {
+    /// What the expression reads of its input when evaluated with `bindings`. Past the sets it
+    /// keeps, the analysis runs at each call.
+    pub(crate) fn get<'s>(&'s self, ast: &Ast, bindings: &Bindings) -> Cow<'s, Read> {
+        // What a stack too short for the analysis gave holds for this evaluation alone.
+        let analyse = || {
+            crate::stack::walked(|| {
+                let read = analyse(ast, bindings, true).input;
+                read.unwrap_or_else(|| Read::Fields(BTreeMap::new()))
+            })
+        };
+        let Some(functions) = bindings.functions.as_ref().filter(|f| !f.is_empty()) else {
+            if let Some(read) = self.alone.get() {
+                return Cow::Borrowed(read);
+            }
+            return match analyse() {
+                (read, true) => Cow::Owned(read),
+                (read, false) => Cow::Borrowed(self.alone.get_or_init(|| read)),
+            };
+        };
+        let places = self.with.get_or_init(Box::default);
+        // Their address is no other's while a weak reference is kept.
+        let same = |kept: &&KeptRead| std::ptr::eq(kept.found_for.as_ptr(), Arc::as_ptr(functions));
+        let kept = || places.iter().map_while(OnceLock::get);
+        if let Some(found) = kept()
+            .find(same)
+            .or_else(|| kept().find(|k| k.holds_for(functions)))
+        {
+            return Cow::Borrowed(&found.read);
+        }
+        let (read, short) = analyse();
+        if short {
+            return Cow::Owned(read);
+        }
+        let mut left = Some(KeptRead::new(functions, read));
+        for place in places.iter() {
+            left = left.and_then(|found| place.set(found).err());
+            // The one just kept, or what another thread kept meanwhile for the same functions.
+            if let Some(kept) = place.get().filter(|kept| kept.holds_for(functions)) {
+                return Cow::Borrowed(&kept.read);
+            }
+        }
+        Cow::Owned(left.map_or(Read::Whole, |found| found.read))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The analysis: an abstract evaluation of the processed tree (ADR 0016, decision 3).
+
+/// The maps and the sets of the analysis, by names of the expression or by numbers.
+type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+type Set<T> = HashSet<T, foldhash::fast::RandomState>;
+
+/// The number of a [`Place`] in [`Analysis::places`], higher than that of the place it is a field
+/// of: a value holds those of its places, whatever the names that lead to each (0.41 #3).
+type PlaceId = u32;
+
+/// The number of the input.
+const INPUT: PlaceId = 0;
+
+/// Where a value comes from: the input, a binding, or a field of another place.
+struct Place<'n> {
+    /// The place it is a field of; `None` for the input and for a binding.
+    parent: Option<PlaceId>,
+    /// The name of the field, or of the binding.
+    name: &'n str,
+    /// How many field names lead to it.
+    depth: usize,
+    /// Whether the value is needed, and whether it is needed whole.
+    needed: bool,
+    whole: bool,
+}
+
+/// What an analysed value may be.
+#[derive(Debug, Clone, Default)]
+struct Value {
+    /// The values of the input and of the bindings it may hold; none for literals and computed
+    /// values.
+    places: Vec<PlaceId>,
+    /// What else it may be: [`FUNCTION`], [`TAKER`] and [`UNKNOWN`].
+    marks: u8,
+}
+
+/// A function that is not the application's: one of the expression's, or a built-in taken as a
+/// value.
+const FUNCTION: u8 = 1;
+
+/// A function that may read the context of its call by its signature: a lambda or a built-in with a
+/// `-` in it.
+const TAKER: u8 = 2;
+
+/// A value the analysis does not follow: a parameter or the result of a function, a value of an
+/// object the expression builds, one that `*` gives. It may be any function that
+/// [`Analysis::let_go`] was given. For [`Sites`], a step over it may read a field of another object
+/// than those of its places.
+const UNKNOWN: u8 = 4;
+
+impl Value {
+    fn marked(marks: u8) -> Value {
+        Value {
+            places: Vec::new(),
+            marks,
+        }
+    }
+
+    fn unknown() -> Value {
+        Value::marked(UNKNOWN)
+    }
+
+    /// Whether it may be a function that is not the application's, which what it is given may come
+    /// out of.
+    fn is_followed(&self) -> bool {
+        self.marks & (FUNCTION | UNKNOWN) == 0
+    }
+}
+
+/// What a function reads of the context of its call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Take {
+    Nothing,
+    /// A scalar, or whether it is one: a cut keeps both.
+    Scalar,
+    Whole,
+}
+
+struct Scope<'n> {
     parent: Option<usize>,
-    vars: HashMap<String, Var>,
+    vars: Map<&'n str, Var>,
+    /// Of the tuples that a block with a frame gives, which take out of it the variables they
+    /// carry, and nothing else of its frame: the scope that holds those, of the node that takes the
+    /// tuples, and the clock when the block began. One bound there before is of what is around the
+    /// block, whose own variables hide it.
+    carried: Option<(usize, usize)>,
     /// Whether what is being analysed here may run in the parent instead
     /// ([`Analysis::in_either`]).
     either: bool,
@@ -528,8 +692,8 @@ struct Around {
 }
 
 struct Var {
-    /// The union of the places of every value assigned to the variable.
-    places: Places,
+    /// The union of every value assigned to the variable.
+    value: Value,
     /// When the variable was first assigned, or surely assigned once it is `sure`, on the clock
     /// of [`Analysis::seq`].
     seq: usize,
@@ -558,7 +722,7 @@ impl Body<'_> {
 struct Deferred<'n> {
     body: Body<'n>,
     /// The context of the definition.
-    context: Places,
+    context: Value,
     scope: usize,
     /// The frontier of the body, in [`Analysis::frontiers`].
     frontier: usize,
@@ -576,28 +740,42 @@ struct Frontier {
 /// An argument of a call: a node, or the value on the left of `~>`.
 enum Arg<'n> {
     Node(&'n Node),
-    Value(Places),
+    Value(Value),
+}
+
+/// A call of a function that may be one of the expression's.
+struct Call {
+    span: Span,
+    context: Value,
+    /// Whether the analysis does not know the function ([`UNKNOWN`]).
+    unknown: bool,
+    /// See [`Analysis::tail`].
+    tail: bool,
 }
 
 struct Analysis<'n> {
-    /// The host functions marked as not reading their context, with their signatures.
-    marked: HashMap<&'n str, Option<&'n Signature>>,
-    input: Option<Read>,
-    bindings: BTreeMap<String, Read>,
-    /// The bindings the expression names, read whole if the analysis gives up.
-    named: BTreeSet<String>,
+    /// The application's functions, as far as they are known.
+    functions: &'n Bindings,
+    /// Whether they are all it has: another name of the application's is then a value, wherever it
+    /// goes.
+    known: bool,
+    /// The input, the bindings the expression names and their fields it may read.
+    places: Vec<Place<'n>>,
+    /// The numbers of the bindings, and of the fields of each place.
+    roots: Map<&'n str, PlaceId>,
+    fields: Map<(PlaceId, &'n str), PlaceId>,
     /// Those of `locals`, but for the names of built-ins, read where nothing the expression binds
     /// has them: only the application can give them.
     unknown: Vec<&'n str>,
     /// The variables some part of the expression binds.
-    locals: BTreeSet<&'n str>,
-    scopes: Vec<Scope>,
+    locals: Set<&'n str>,
+    scopes: Vec<Scope<'n>>,
     /// The function bodies to analyse, in order, each taken out when analysed.
     queue: VecDeque<Deferred<'n>>,
     /// The bodies in `queue`, by address, with their index there counted from the first ever
     /// queued: a body queued again, as a repeated run analyses its definition again, joins
     /// the one waiting.
-    pending: HashMap<usize, usize>,
+    pending: Map<usize, usize>,
     /// How many bodies have been taken out of `queue`.
     taken: usize,
     /// The innermost frontier here, in `frontiers`: of a scope that held the definition of the
@@ -615,7 +793,7 @@ struct Analysis<'n> {
     /// Whether the expression assigns a variable anywhere, and whether each node analysed
     /// repeatedly does in the frame around it, by address.
     assigns: bool,
-    binds: HashMap<usize, bool>,
+    binds: Map<usize, bool>,
     /// How many nodes the analysis has met, and how many it may meet before a repeated body
     /// is no longer analysed again but makes it give up.
     visits: usize,
@@ -623,14 +801,14 @@ struct Analysis<'n> {
     /// The analysis gave up: everything named is read whole.
     everything: bool,
     every_binding: bool,
-    /// The contexts of calls to functions that are neither built-ins nor bindings.
-    calls: Vec<(Span, Places)>,
-    /// A binding was used as a value, so a host function may be called through a variable or
-    /// a computed value, and read the context of the call.
+    calls: Vec<Call>,
+    /// A function that may read the context of its call went where the analysis does not follow
+    /// it ([`Analysis::let_go`]): a call of a value it does not know may read its context.
     escaped: bool,
-    /// A function that takes its context when an argument is missing (a lambda with `-` in its
-    /// signature, or such a built-in) may be called through a variable.
-    context_functions: bool,
+    /// What the functions called in tail position read of their context: the trampoline gives them
+    /// that of the call of the lambda, so any call of a function of the expression's may read as
+    /// much of its own.
+    handed: Take,
     /// The call about to be analysed is the thunk of a tail call: the trampoline applies its
     /// function with the context of the lambda's call, which a function reading its context
     /// reads (0.38 #30).
@@ -657,44 +835,68 @@ struct Analysis<'n> {
 #[derive(Default)]
 struct Recorder {
     /// Each name that reads a field, by its node: the node's `pos` (the end of the name), its
-    /// span, its name, the places it reads, and whether it is a string given to `$lookup`.
-    fields: HashMap<NodeId, (usize, Span, String, Vec<Place>, bool)>,
-    wholes: Vec<(Span, Place)>,
-    seen: HashSet<(Span, Place)>,
+    /// span, its name, what it reads, and whether it is a string given to `$lookup`.
+    fields: Map<NodeId, (usize, Span, String, Value, bool)>,
+    wholes: Vec<(Span, PlaceId)>,
+    seen: Set<(Span, PlaceId)>,
     /// A value whole is used where no site stands for it: the result.
     off: bool,
+    told: Told,
+}
+
+/// How much [`Sites`] tell.
+#[derive(Default)]
+struct Told {
+    /// The names in the paths to the places recorded.
+    names: usize,
+    /// Whether some site is left out.
     lost: bool,
 }
 
-/// Analyses a processed tree, given the bindings it will be evaluated with.
-pub(crate) fn analyse<'n>(ast: &'n Ast, bindings: &'n Bindings) -> Reads {
-    run(ast, bindings, None).finish()
+impl Told {
+    /// Whether the path to one more place, of `names` names, may be told: with more than `most` in
+    /// all, some are left out.
+    fn has_room(&mut self, names: usize, most: usize) -> bool {
+        looked(names);
+        self.names = self.names.saturating_add(names);
+        self.lost |= self.names > most;
+        self.names <= most
+    }
+}
+
+/// Analyses a processed tree, given the application's functions: all of them when they are `known`,
+/// or any other name may be one too.
+pub(crate) fn analyse(ast: &Ast, functions: &Bindings, known: bool) -> Reads {
+    run(ast, functions, known, None).finish()
 }
 
 /// The sites of a processed tree, given the bindings it will be evaluated with.
 pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
-    let mut analysis = run(ast, bindings, Some(Recorder::default()));
+    let mut analysis = run(ast, bindings, true, Some(Recorder::default()));
     analysis.finish_calls();
     let everything = analysis.everything;
     let locals = analysis.locals_read();
     let Some(recorder) = analysis.sites.take() else {
         return Sites::default();
     };
-    let path = |place: Place| {
-        let binding = match place.root {
-            Root::Input => None,
-            Root::Binding(name) => Some(name),
-            Root::Built => return None,
-        };
-        Some(ReadPath {
-            binding,
-            fields: place.path,
-        })
+    let path = |mut id: PlaceId| {
+        let mut fields = Vec::new();
+        loop {
+            let place = &analysis.places[id as usize];
+            let name = || place.name.to_owned();
+            let Some(parent) = place.parent else {
+                fields.reverse();
+                let binding = (id != INPUT).then(name);
+                return ReadPath { binding, fields };
+            };
+            fields.push(name());
+            id = parent;
+        }
     };
     let source = ast.source.as_str();
-    let mut complete = !everything && !recorder.lost;
+    let mut complete = !everything && !recorder.told.lost;
     let mut fields = Vec::with_capacity(recorder.fields.len());
-    for (pos, span, name, places, string) in recorder.fields.into_values() {
+    for (pos, span, name, value, string) in recorder.fields.into_values() {
         let span = if string {
             span
         } else {
@@ -729,13 +931,12 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
             };
             Span::new(start, pos)
         };
-        let count = places.len();
-        let mut reads: Vec<ReadPath> = places.into_iter().filter_map(path).collect();
+        let mut reads: Vec<ReadPath> = value.places.into_iter().map(path).collect();
         reads.sort();
         fields.push(FieldSite {
             span,
             name,
-            built: reads.len() < count,
+            built: value.marks & UNKNOWN != 0,
             reads,
             string,
         });
@@ -744,11 +945,9 @@ pub(crate) fn sites(ast: &Ast, bindings: &Bindings) -> Sites {
     let wholes = recorder
         .wholes
         .into_iter()
-        .filter_map(|(span, place)| {
-            Some(WholeSite {
-                span,
-                path: path(place)?,
-            })
+        .map(|(span, place)| WholeSite {
+            span,
+            path: path(place),
         })
         .collect();
     Sites {
@@ -778,7 +977,7 @@ pub(crate) fn builtins(ast: &Ast) -> Vec<&'static str> {
 /// Analyses a processed tree for an evaluation against a [`Document`].
 pub(crate) fn variables(ast: &Ast) -> Variables {
     let bindings = Bindings::new();
-    let mut analysis = run(ast, &bindings, None);
+    let mut analysis = run(ast, &bindings, false, None);
     let builtins = std::mem::take(&mut analysis.builtins);
     let gave_up = analysis.everything || analysis.every_binding;
     let reads = analysis.finish();
@@ -788,40 +987,44 @@ pub(crate) fn variables(ast: &Ast) -> Variables {
     }
 }
 
-fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Analysis<'n> {
+/// See [`analyse`].
+fn run<'n>(
+    ast: &'n Ast,
+    functions: &'n Bindings,
+    known: bool,
+    sites: Option<Recorder>,
+) -> Analysis<'n> {
     let mut analysis = Analysis {
-        marked: bindings
-            .functions()
-            .filter(|(_, function)| !function.reads_input())
-            .map(|(name, function)| (name, function.signature()))
-            .collect(),
-        input: None,
-        bindings: BTreeMap::new(),
-        named: BTreeSet::new(),
+        functions,
+        known,
+        places: Vec::new(),
+        roots: Map::default(),
+        fields: Map::default(),
         unknown: Vec::new(),
-        locals: BTreeSet::new(),
+        locals: Set::default(),
         scopes: vec![Scope {
             parent: None,
-            vars: HashMap::new(),
+            vars: Map::default(),
+            carried: None,
             either: false,
             transformed: false,
         }],
         queue: VecDeque::new(),
-        pending: HashMap::new(),
+        pending: Map::default(),
         taken: 0,
         frontier: None,
         frontiers: Vec::new(),
         seq: 0,
         changed: usize::MAX,
         assigns: false,
-        binds: HashMap::new(),
+        binds: Map::default(),
         visits: 0,
         budget: 0,
         everything: false,
         every_binding: false,
         calls: Vec::new(),
         escaped: false,
-        context_functions: false,
+        handed: Take::Nothing,
         tail: false,
         tuples: None,
         floor: 0,
@@ -831,10 +1034,10 @@ fn run<'n>(ast: &'n Ast, bindings: &'n Bindings, sites: Option<Recorder>) -> Ana
         site: ast.root.span,
     };
     analysis.survey(&ast.root);
-    let input = vec![Place {
-        root: Root::Input,
-        path: Vec::new(),
-    }];
+    let input = Value {
+        places: vec![analysis.new_place(None, "")],
+        marks: 0,
+    };
     let result = analysis.eval(&ast.root, &input, 0);
     if let Some(recorder) = &mut analysis.sites {
         recorder.off = true;
@@ -861,6 +1064,7 @@ impl<'n> Analysis<'n> {
     fn survey(&mut self, root: &'n Node) {
         let mut nodes = 0usize;
         root.walk(&mut |node| {
+            looked(1);
             nodes += 1;
             match &node.kind {
                 NodeKind::Variable { name, .. } if name == "eval" => {
@@ -907,26 +1111,26 @@ impl<'n> Analysis<'n> {
         match deferred.body {
             Body::Lambda(def) => {
                 if def.signature.as_ref().is_some_and(takes_context) {
-                    self.context_functions = true;
                     // A higher-order built-in calls it with the context of its definition,
                     // which its context parameter may take.
                     self.site = def.body.span;
-                    self.use_whole(&deferred.context);
+                    self.let_go(&deferred.context);
                 }
                 let seq = self.next_seq();
                 // An argument is used whole where the function is called; here it is an object
                 // the analysis does not follow.
                 for param in &def.params {
-                    let places = self.built();
-                    self.bind(scope, param, places, seq);
+                    self.bind(scope, param, Value::unknown(), seq);
                 }
-                self.used(&def.body, &deferred.context, scope);
+                let result = self.eval(&def.body, &deferred.context, scope);
+                self.let_go(&result);
             }
             Body::Transform(def) => {
-                self.used(&def.pattern, &[], scope);
-                self.used(&def.update, &[], scope);
+                let none = Value::default();
+                self.used(&def.pattern, &none, scope);
+                self.used(&def.update, &none, scope);
                 if let Some(delete) = &def.delete {
-                    self.used(delete, &[], scope);
+                    self.used(delete, &none, scope);
                 }
             }
         }
@@ -934,16 +1138,36 @@ impl<'n> Analysis<'n> {
 
     fn finish(mut self) -> Reads {
         self.finish_calls();
-        if self.everything {
-            self.input = Some(Read::Whole);
-            for name in &self.named {
-                self.bindings.insert(name.clone(), Read::Whole);
+        let locals = self.locals_read();
+        let mut input = None;
+        let mut bindings = BTreeMap::new();
+        // The fields read of each place, given by those after it.
+        let mut fields: Vec<BTreeMap<String, Read>> = Vec::new();
+        fields.resize_with(self.places.len(), BTreeMap::new);
+        for (id, place) in self.places.iter().enumerate().rev() {
+            let own = fields.pop().unwrap_or_default();
+            let given_up = self.everything && place.parent.is_none();
+            if !place.needed && !given_up {
+                continue;
+            }
+            let read = match place.whole || given_up {
+                true => Read::Whole,
+                false => Read::Fields(own),
+            };
+            match place.parent {
+                Some(parent) => {
+                    fields[parent as usize].insert(place.name.to_owned(), read);
+                }
+                None if id == INPUT as usize => input = Some(read),
+                None => {
+                    bindings.insert(place.name.to_owned(), read);
+                }
             }
         }
         Reads {
-            locals: self.locals_read(),
-            input: self.input,
-            bindings: self.bindings,
+            input,
+            bindings,
+            locals,
             every_binding: self.every_binding,
         }
     }
@@ -954,17 +1178,32 @@ impl<'n> Analysis<'n> {
         for name in &self.unknown {
             unknown.insert(*name);
         }
-        let local = |name: &str| self.locals.contains(name) && !unknown.contains(name);
-        set_of(self.bindings.keys().filter(|name| local(name)))
+        let mut locals = BTreeSet::new();
+        for (name, id) in &self.roots {
+            let read = self.places[*id as usize].needed || self.everything;
+            if read && self.locals.contains(name) && !unknown.contains(name) {
+                locals.insert((*name).to_owned());
+            }
+        }
+        locals
     }
 
-    /// A host function may be called where the analysis does not see it: every call to a
-    /// function that is not a built-in reads its context whole.
+    /// Reads the contexts of the calls whose function may read it, now that every one has been
+    /// seen: that of a value the analysis does not know, once a function that reads its context
+    /// went where it does not follow it, and that of any function of the expression's which may
+    /// hand it on to one it calls in tail position.
     fn finish_calls(&mut self) {
-        if self.escaped || self.context_functions {
-            for (span, context) in std::mem::take(&mut self.calls) {
-                self.site = span;
-                self.use_whole(&context);
+        let calls = std::mem::take(&mut self.calls);
+        let mut before = None;
+        // What a context holds may go out of sight in its turn.
+        while before != Some((self.escaped, self.handed)) {
+            before = Some((self.escaped, self.handed));
+            for call in &calls {
+                looked(1);
+                let reached = self.escaped && call.unknown;
+                let take = if reached { Take::Whole } else { self.handed };
+                self.site = call.span;
+                self.read_context(&call.context, take, reached && call.tail);
             }
         }
     }
@@ -985,132 +1224,193 @@ impl<'n> Analysis<'n> {
         }
     }
 
-    /// Records that a place is needed, or needed whole.
-    fn mark(&mut self, place: &Place, whole: bool) {
-        let mut read = match &place.root {
-            Root::Built => return,
-            Root::Input => self.input.get_or_insert_with(Read::needed),
-            Root::Binding(name) => self
-                .bindings
-                .entry(name.clone())
-                .or_insert_with(Read::needed),
-        };
-        for name in &place.path {
-            match read {
-                Read::Whole => return,
-                Read::Fields(fields) => {
-                    read = fields.entry(name.clone()).or_insert_with(Read::needed);
-                }
-            }
-        }
-        if whole {
-            *read = Read::Whole;
-        }
+    fn new_place(&mut self, parent: Option<PlaceId>, name: &'n str) -> PlaceId {
+        let id = self.places.len() as PlaceId;
+        self.places.push(Place {
+            parent,
+            name,
+            depth: parent.map_or(0, |parent| self.places[parent as usize].depth + 1),
+            needed: false,
+            whole: false,
+        });
+        id
     }
 
-    fn need(&mut self, places: &[Place]) {
-        for place in places {
+    /// The place of the application's binding `name`.
+    fn root(&mut self, name: &'n str) -> PlaceId {
+        if let Some(&id) = self.roots.get(name) {
+            return id;
+        }
+        let id = self.new_place(None, name);
+        self.roots.insert(name, id);
+        id
+    }
+
+    /// The name of the binding whose value a place is, which may be a host function.
+    fn binding(&self, place: PlaceId) -> Option<&'n str> {
+        let Place { parent, name, .. } = self.places[place as usize];
+        (parent.is_none() && place != INPUT).then_some(name)
+    }
+
+    /// Records that a place is needed, or needed whole.
+    fn mark(&mut self, place: PlaceId, whole: bool) {
+        let place = &mut self.places[place as usize];
+        place.needed = true;
+        place.whole |= whole;
+    }
+
+    fn need(&mut self, value: &Value) {
+        looked(value.places.len());
+        for &place in &value.places {
             self.mark(place, false);
         }
     }
 
-    /// Uses a value: its places are read whole.
-    fn use_whole(&mut self, places: &[Place]) {
-        for place in places {
-            if let Some(name) = place.binding() {
-                match self.marked.get(name) {
-                    // A marked host function reads the context of a call only through its
-                    // signature, as a lambda does.
-                    Some(signature) => {
-                        self.context_functions |= signature.is_some_and(takes_context)
-                    }
-                    None => self.escaped = true,
-                }
-            }
+    /// Uses a value where it is: its places are read whole.
+    fn use_whole(&mut self, value: &Value) {
+        looked(value.places.len());
+        for &place in &value.places {
             self.mark(place, true);
         }
         if let Some(recorder) = &mut self.sites
             && !recorder.off
         {
-            for place in places {
-                let key = (self.site, place.clone());
-                if !recorder.seen.contains(&key) {
-                    recorder.wholes.push(key.clone());
-                    recorder.seen.insert(key);
+            let most = self.budget.saturating_add(MAX_SITE_NAMES);
+            for &place in &value.places {
+                let names = self.places[place as usize].depth + 1;
+                let new = recorder.seen.insert((self.site, place));
+                if new && recorder.told.has_room(names, most) {
+                    recorder.wholes.push((self.site, place));
                 }
             }
+        }
+    }
+
+    /// Uses a value that goes where the analysis does not follow it: into an object, to a function
+    /// of the expression's or out of one. A function may be called from there, by a call of a value
+    /// that the analysis does not know.
+    fn let_go(&mut self, value: &Value) {
+        self.release(value);
+        self.use_whole(value);
+    }
+
+    /// Notes that a value goes out of sight ([`Analysis::let_go`]), used already.
+    fn release(&mut self, value: &Value) {
+        let taker = |name| self.is_function(name) && self.host_takes(name, None) != Take::Nothing;
+        self.escaped |= value.marks & TAKER != 0 || self.names(value).any(taker);
+    }
+
+    /// The names of the bindings that a value may be, each of which may be a host function.
+    fn names(&self, value: &Value) -> impl Iterator<Item = &'n str> {
+        looked(value.places.len());
+        value.places.iter().filter_map(|&place| self.binding(place))
+    }
+
+    /// Whether the application's `name` may be a function: any may, unless its functions are known.
+    fn is_function(&self, name: &str) -> bool {
+        !self.known || self.functions.get_function(name).is_some()
+    }
+
+    /// Whether a value may be a function, which `~>` composes.
+    fn may_be_function(&self, value: &Value) -> bool {
+        !value.is_followed() || self.names(value).any(|name| self.is_function(name))
+    }
+
+    /// What the application's function `name` reads of the context of a call with `count` arguments,
+    /// or of any call. One that is not known reads it whole, unless the expression binds the name:
+    /// with the bindings known, it is read there before it is bound, and the call fails.
+    fn host_takes(&self, name: &str, count: Option<usize>) -> Take {
+        match self.functions.get_function(name) {
+            Some(function) if !function.reads_input() => match (function.signature(), count) {
+                (Some(signature), Some(count)) => context_taken(signature, count),
+                (Some(signature), None) if takes_context(signature) => Take::Whole,
+                _ => Take::Nothing,
+            },
+            None if self.known && self.locals.contains(name) => Take::Nothing,
+            _ => Take::Whole,
         }
     }
 
     /// Adds `from` to `into`; past [`MAX_PLACES`], uses them all. It stops looking for
     /// duplicates there, so that a long `from` costs in proportion to its length.
-    fn join(&mut self, into: &mut Places, from: Places) {
-        let mut from = from.into_iter();
-        for place in from.by_ref() {
-            if !into.contains(&place) {
-                into.push(place);
-                if into.len() > MAX_PLACES {
-                    break;
+    fn join(&mut self, into: &mut Value, from: Value) {
+        into.marks |= from.marks;
+        looked(from.places.len());
+        if into.places.is_empty() {
+            into.places = from.places;
+        } else if into.places != from.places {
+            let mut from = from.places.into_iter();
+            for place in from.by_ref() {
+                looked(into.places.len());
+                if !into.places.contains(&place) {
+                    into.places.push(place);
+                    if into.places.len() > MAX_PLACES {
+                        break;
+                    }
                 }
             }
+            into.places.extend(from);
         }
-        if into.len() > MAX_PLACES {
+        if into.places.len() > MAX_PLACES {
             if let Some(recorder) = &mut self.sites {
-                recorder.lost = true;
+                recorder.told.lost = true;
             }
-            let mut all = std::mem::take(into);
-            all.extend(from);
-            self.use_whole(&all);
+            let all = std::mem::take(into);
+            into.marks = all.marks;
+            if self.may_be_function(&all) {
+                into.marks |= UNKNOWN;
+            }
+            self.let_go(&all);
         }
     }
 
-    /// The places of a field of a value, each needed.
-    fn field(&mut self, context: &[Place], name: &str) -> Places {
-        let mut out = Vec::with_capacity(context.len());
-        for place in context {
-            if place.path.len() >= MAX_DEPTH {
+    /// A field of a value, needed.
+    fn field(&mut self, value: &Value, name: &'n str) -> Value {
+        looked(value.places.len());
+        // A function has no fields.
+        let mut out = Value {
+            places: Vec::with_capacity(value.places.len()),
+            marks: value.marks & UNKNOWN,
+        };
+        for &parent in &value.places {
+            let met = self.fields.get(&(parent, name)).copied();
+            let full = self.places.len() >= MAX_ALL_PLACES
+                || self.places[parent as usize].depth >= MAX_DEPTH;
+            if met.is_none() && full {
                 if let Some(recorder) = &mut self.sites {
-                    recorder.lost = true;
+                    recorder.told.lost = true;
                 }
-                self.mark(place, true);
+                self.mark(parent, true);
                 continue;
             }
-            let mut place = place.clone();
-            place.path.push(name.to_owned());
-            self.mark(&place, false);
-            out.push(place);
+            self.mark(parent, false);
+            let id = met.unwrap_or_else(|| {
+                let id = self.new_place(Some(parent), name);
+                self.fields.insert((parent, name), id);
+                id
+            });
+            self.mark(id, false);
+            out.places.push(id);
         }
         out
     }
 
-    /// The places of an object the expression builds: one for [`Sites`], none for the reads.
-    fn built(&self) -> Places {
-        match self.sites {
-            Some(_) => vec![Place {
-                root: Root::Built,
-                path: Vec::new(),
-            }],
-            None => Vec::new(),
-        }
-    }
-
-    /// Records a name that reads the fields at `places`.
-    fn record_field(
-        &mut self,
-        node: &Node,
-        pos: usize,
-        name: &str,
-        places: &[Place],
-        string: bool,
-    ) {
+    /// Records a name that reads the fields that `value` may be.
+    fn record_field(&mut self, node: &Node, pos: usize, name: &str, value: &Value, string: bool) {
         if let Some(recorder) = &mut self.sites {
-            let site = recorder
+            let (_, _, _, site, _) = recorder
                 .fields
                 .entry(node.id)
-                .or_insert_with(|| (pos, node.span, name.to_owned(), Vec::new(), string));
-            for place in places {
-                if !site.3.contains(place) {
-                    site.3.push(place.clone());
+                .or_insert_with(|| (pos, node.span, name.to_owned(), Value::default(), string));
+            site.marks |= value.marks;
+            let most = self.budget.saturating_add(MAX_SITE_NAMES);
+            // Those of a node analysed again are most often there already.
+            let before = site.places.len();
+            for place in &value.places {
+                looked(before);
+                let names = self.places[*place as usize].depth + 1;
+                if !site.places[..before].contains(place) && recorder.told.has_room(names, most) {
+                    site.places.push(*place);
                 }
             }
         }
@@ -1119,7 +1419,8 @@ impl<'n> Analysis<'n> {
     fn new_scope(&mut self, parent: usize) -> usize {
         self.scopes.push(Scope {
             parent: Some(parent),
-            vars: HashMap::new(),
+            vars: Map::default(),
+            carried: None,
             either: false,
             transformed: false,
         });
@@ -1160,76 +1461,85 @@ impl<'n> Analysis<'n> {
         self.frontiers.len() - 1
     }
 
-    fn bind(&mut self, scope: usize, name: &str, places: Places, seq: usize) {
-        self.assign(scope, name, places, seq, true);
+    fn bind(&mut self, scope: usize, name: &'n str, value: Value, seq: usize) {
+        self.assign(scope, name, value, seq, true);
     }
 
-    fn assign(&mut self, scope: usize, name: &str, places: Places, seq: usize, sure: bool) {
+    fn assign(&mut self, scope: usize, name: &'n str, value: Value, seq: usize, sure: bool) {
         debug_assert!(
             !sure || scope >= self.floor,
             "a repeated body binds `{name}`"
         );
         let var = self.scopes[scope].vars.remove(name);
-        let (var, changed) = match var {
-            Some(mut var) => {
-                let before = (var.places.len(), var.sure);
-                // Sure from this assignment on, when the ones before may not have run.
-                if sure && !var.sure {
-                    var.seq = seq;
-                    var.sure = true;
-                }
-                self.join(&mut var.places, places);
-                let changed = (var.places.len(), var.sure) != before;
-                (var, changed)
-            }
-            None => {
-                let mut var = Var {
-                    places: Vec::new(),
-                    seq,
-                    sure,
-                };
-                self.join(&mut var.places, places);
-                (var, true)
-            }
-        };
-        if changed {
+        let known = var.is_some();
+        let mut var = var.unwrap_or(Var {
+            value: Value::default(),
+            seq,
+            sure,
+        });
+        let state = |var: &Var| (var.value.places.len(), var.value.marks, var.sure);
+        let before = state(&var);
+        // Sure from this assignment on, when the ones before may not have run.
+        if sure && !var.sure {
+            var.seq = seq;
+            var.sure = true;
+        }
+        self.join(&mut var.value, value);
+        if !known || state(&var) != before {
             self.changed = self.changed.min(scope);
         }
-        self.scopes[scope].vars.insert(name.to_owned(), var);
+        self.scopes[scope].vars.insert(name, var);
     }
 
-    /// The places a variable of the expression may hold, and whether it was found in a scope,
-    /// and whether it is surely bound there. A function body analysed after its definition
-    /// also reaches past a variable assigned after the definition, which a call may precede.
+    /// What a variable of the expression may hold, and whether it was found in a scope, and
+    /// whether it is surely bound there. A function body analysed after its definition also
+    /// reaches past a variable assigned after the definition, which a call may precede.
     /// Past [`MAX_PLACES`] it keeps duplicates, which [`Analysis::join`] then uses whole.
-    fn lookup(&self, name: &str, scope: usize) -> (Places, bool, bool) {
-        let mut out: Places = Vec::new();
+    fn lookup(&self, name: &str, scope: usize) -> (Value, bool, bool) {
+        let mut out = Value::default();
+        if !self.locals.contains(name) {
+            return (out, false, false);
+        }
         let mut found = false;
+        let mut bound = false;
         let mut threshold: Option<usize> = None;
         let mut frontier = self.frontier;
         let mut current = Some(scope);
         while let Some(id) = current {
+            looked(1);
             // The scopes of the frontiers are among these, and a scope's number is higher than
             // its parent's: both are followed outwards together.
             while let Some(at) = frontier.map(|at| &self.frontiers[at])
                 && at.scope >= id
             {
                 debug_assert_eq!(at.scope, id, "a frontier of a scope not around this one");
+                looked(1);
                 threshold = Some(threshold.map_or(at.seq, |t| t.min(at.seq)));
                 frontier = at.around;
             }
-            if let Some(var) = self.scopes[id].vars.get(name) {
+            let own = self.scopes[id].vars.get(name).map(|var| (var, 0));
+            let carried = self.scopes[id]
+                .carried
+                .and_then(|(holder, start)| Some((self.scopes[holder].vars.get(name)?, start)));
+            for (var, start) in own.into_iter().chain(carried) {
                 found = true;
-                for place in &var.places {
-                    if out.len() > MAX_PLACES || !out.contains(place) {
-                        out.push(place.clone());
+                out.marks |= var.value.marks;
+                if out.places.is_empty() {
+                    out.places.clone_from(&var.value.places);
+                } else {
+                    for place in &var.value.places {
+                        looked(out.places.len().min(MAX_PLACES));
+                        if out.places.len() > MAX_PLACES || !out.places.contains(place) {
+                            out.places.push(*place);
+                        }
                     }
                 }
-                if var.sure && threshold.is_none_or(|t| var.seq < t) {
-                    return (out, true, true);
-                }
+                bound |= var.sure && var.seq >= start && threshold.is_none_or(|t| var.seq < t);
             }
-            found |= self.scopes[id].transformed && self.locals.contains(name);
+            if bound {
+                return (out, true, true);
+            }
+            found |= self.scopes[id].transformed;
             current = self.scopes[id].parent;
         }
         (out, found, false)
@@ -1240,8 +1550,7 @@ impl<'n> Analysis<'n> {
         match &procedure.kind {
             NodeKind::Variable { name, .. } if is_plain(procedure) => {
                 let native = functions::native(name)?;
-                let hidden = self.locals.contains(name.as_str()) && self.lookup(name, scope).1;
-                (!hidden).then_some(native)
+                (!self.lookup(name, scope).1).then_some(native)
             }
             _ => None,
         }
@@ -1250,7 +1559,7 @@ impl<'n> Analysis<'n> {
     // -----------------------------------------------------------------------------------------
     // Nodes
 
-    fn eval(&mut self, node: &'n Node, context: &[Place], scope: usize) -> Places {
+    fn eval(&mut self, node: &'n Node, context: &Value, scope: usize) -> Value {
         let around = self.conditional;
         self.conditional = match &node.kind {
             NodeKind::Block { frame: true, .. } => 0,
@@ -1259,10 +1568,11 @@ impl<'n> Analysis<'n> {
         };
         self.site = node.span;
         self.visits += 1;
+        looked(1);
         let value = match crate::stack::exhausted() {
             true => {
                 self.give_up();
-                Places::new()
+                Value::default()
             }
             false => crate::stack::grow(|| {
                 let level = crate::stack::Level::new();
@@ -1283,8 +1593,8 @@ impl<'n> Analysis<'n> {
         self.every_binding = true;
     }
 
-    /// Analyses a node whose value is used.
-    fn used(&mut self, node: &'n Node, context: &[Place], scope: usize) {
+    /// Analyses a node whose value is used where it is: an operand, a condition, a key.
+    fn used(&mut self, node: &'n Node, context: &Value, scope: usize) {
         let value = self.eval(node, context, scope);
         self.use_whole(&value);
     }
@@ -1339,6 +1649,7 @@ impl<'n> Analysis<'n> {
             self.give_up();
             return true;
         }
+        looked(1);
         let binds = crate::stack::grow(|| {
             let mut binds = matches!(node.kind, NodeKind::Bind { .. });
             let mut visit = |child: &Node| binds |= self.binds(child);
@@ -1354,7 +1665,7 @@ impl<'n> Analysis<'n> {
         binds
     }
 
-    fn node(&mut self, node: &'n Node, context: &[Place], scope: usize) -> Places {
+    fn node(&mut self, node: &'n Node, context: &Value, scope: usize) -> Value {
         // A node that gives tuples, a path that binds `@`, `#` or `%` labels or a block around
         // one, binds their variables in the path or block that holds it. Held by neither, or
         // grouped, as what it gives then has no tuples, it binds them in a scope of its own,
@@ -1379,11 +1690,11 @@ impl<'n> Analysis<'n> {
             NodeKind::Binary { lhs, rhs, .. } => {
                 self.used(lhs, context, scope);
                 self.used(rhs, context, scope);
-                Vec::new()
+                Value::default()
             }
             NodeKind::Negate { expr } => {
                 self.used(expr, context, scope);
-                Vec::new()
+                Value::default()
             }
             // Each value is cast to a string, which reads all of it.
             NodeKind::Template { parts } => {
@@ -1392,39 +1703,40 @@ impl<'n> Analysis<'n> {
                         self.used(expression, context, scope);
                     }
                 }
-                Vec::new()
+                Value::default()
             }
             NodeKind::Array { items } => {
-                let mut value = Vec::new();
+                let mut value = Value::default();
                 for item in items {
-                    let places = self.eval(item, context, scope);
+                    let item = self.eval(item, context, scope);
                     // The items of an array are copied, which the limits count though nothing
                     // reads the array it makes: `([$x]; 1)` (0.41 #11).
-                    self.need(&places);
-                    self.join(&mut value, places);
+                    self.need(&item);
+                    self.join(&mut value, item);
                 }
                 value
             }
             NodeKind::Object { pairs } => {
                 self.group(pairs, context, scope, None);
-                self.built()
+                Value::unknown()
             }
             NodeKind::Name { name } => {
-                let places = self.field(context, name);
-                self.record_field(node, node.pos, name, &places, false);
-                places
+                let value = self.field(context, name);
+                self.record_field(node, node.pos, name, &value, false);
+                value
             }
+            // `*` gives the items of an array that the array holds, which may be functions.
             NodeKind::Wildcard | NodeKind::Descendant => {
-                self.use_whole(context);
-                self.built()
+                self.let_go(context);
+                Value::unknown()
             }
             NodeKind::Parent { label, .. } => {
-                let (places, found, _) = self.lookup(label, scope);
+                let (found_there, found, _) = self.lookup(label, scope);
                 if !found {
                     self.everything = true;
                 }
-                let mut value = Vec::new();
-                self.join(&mut value, places);
+                let mut value = Value::default();
+                self.join(&mut value, found_there);
                 value
             }
             NodeKind::Condition {
@@ -1435,8 +1747,8 @@ impl<'n> Analysis<'n> {
                 self.used(condition, context, scope);
                 let mut value = self.eval(then, context, scope);
                 if let Some(otherwise) = otherwise {
-                    let places = self.eval(otherwise, context, scope);
-                    self.join(&mut value, places);
+                    let otherwise = self.eval(otherwise, context, scope);
+                    self.join(&mut value, otherwise);
                 }
                 value
             }
@@ -1446,20 +1758,25 @@ impl<'n> Analysis<'n> {
                     FallbackOp::Default => self.use_whole(&value),
                     FallbackOp::Coalesce => self.need(&value),
                 }
-                let places = self.eval(rhs, context, scope);
-                self.join(&mut value, places);
+                let rhs = self.eval(rhs, context, scope);
+                self.join(&mut value, rhs);
                 value
             }
             NodeKind::Block { exprs, frame } => {
-                // The tuples of a block with a frame carry their variables in it: a `%` after the
-                // block, which finds none, makes the analysis give up.
                 let (scope, tuples) = if *frame {
-                    let scope = self.new_scope(scope);
-                    (scope, tuples.map(|_| scope))
+                    let start = self.next_seq();
+                    let frame = self.new_scope(scope);
+                    let tuples = tuples.map(|tuples| {
+                        let holder = self.holder(tuples);
+                        let inner = self.new_scope(frame);
+                        self.scopes[inner].carried = Some((holder, start));
+                        inner
+                    });
+                    (frame, tuples)
                 } else {
                     (scope, tuples)
                 };
-                let mut value = Vec::new();
+                let mut value = Value::default();
                 for (ii, expr) in exprs.iter().enumerate() {
                     self.tuples = tuples.filter(|_| ii + 1 == exprs.len());
                     value = self.eval(expr, context, scope);
@@ -1495,13 +1812,24 @@ impl<'n> Analysis<'n> {
                 self.call(procedure, args, context, scope, tail)
             }
             // Its arguments are evaluated before its procedure (0.40 #25).
+            //
+            // A call of the partial application gives the function it applies no context, whatever
+            // that function would take of its own: only a call in tail position of a lambda's body
+            // takes the context there, as in any call of the lambda.
             NodeKind::Partial { procedure, args } => {
+                let mut bound = Value::default();
                 for arg in args {
-                    self.used(arg, context, scope);
+                    let arg = self.eval(arg, context, scope);
+                    self.use_whole(&arg);
+                    self.join(&mut bound, arg);
                 }
-                self.used(procedure, context, scope);
+                let function = self.eval(procedure, context, scope);
+                self.use_whole(&function);
+                if !function.is_followed() {
+                    self.release(&bound);
+                }
                 self.step_variable(procedure, context, scope);
-                Vec::new()
+                Value::marked(FUNCTION)
             }
             NodeKind::Variable { name, .. } => self.variable(name, context, scope),
             // A tail call, evaluated where it stands. A call with a predicate, a group-by or `[]`,
@@ -1515,7 +1843,7 @@ impl<'n> Analysis<'n> {
             }
             NodeKind::Lambda(def) => {
                 self.defer(Body::Lambda(def), context, scope);
-                Vec::new()
+                function_value(def.signature.as_ref())
             }
             NodeKind::Transform(def) => {
                 // Its pattern, update and delete run in the frame of its definition, where
@@ -1527,22 +1855,31 @@ impl<'n> Analysis<'n> {
                     .any(|part| self.binds(part))
                 {
                     self.everything = true;
-                    if !std::mem::replace(&mut self.scopes[scope].transformed, true) {
-                        self.changed = self.changed.min(scope);
+                    // In the frames around too, where what is here may run in them, as an
+                    // assignment.
+                    let mut scope = scope;
+                    loop {
+                        if !std::mem::replace(&mut self.scopes[scope].transformed, true) {
+                            self.changed = self.changed.min(scope);
+                        }
+                        match self.scopes[scope].parent {
+                            Some(around) if self.scopes[scope].either => scope = around,
+                            _ => break,
+                        }
                     }
                 }
-                self.defer(Body::Transform(def), &[], scope);
-                Vec::new()
+                self.defer(Body::Transform(def), &Value::default(), scope);
+                Value::marked(FUNCTION)
             }
             NodeKind::Apply { lhs, rhs } => self.apply(lhs, rhs, context, scope),
+            NodeKind::Regex { .. } => Value::marked(FUNCTION),
             NodeKind::String { .. }
             | NodeKind::Number { .. }
             | NodeKind::Bool { .. }
             | NodeKind::Null
-            | NodeKind::Regex { .. }
             | NodeKind::Sort { .. }
             | NodeKind::Placeholder
-            | NodeKind::Error { .. } => Vec::new(),
+            | NodeKind::Error { .. } => Value::default(),
         };
         // A predicate or a group runs for each item of the value, maybe none, though the node
         // is a block, which runs what it holds (0.38 #23).
@@ -1561,7 +1898,7 @@ impl<'n> Analysis<'n> {
             && let Some(group) = &node.attrs().group
         {
             self.group(&group.pairs, &value, scope, around);
-            value = self.built();
+            value = Value::unknown();
         }
         self.conditional -= 1;
         value
@@ -1577,16 +1914,16 @@ impl<'n> Analysis<'n> {
         &mut self,
         node: &'n Node,
         steps: &'n [Node],
-        context: &[Place],
+        context: &Value,
         scope: usize,
         tuples: Option<usize>,
-    ) -> Places {
+    ) -> Value {
         let around = self.around(scope);
         // The scope of the tuples' variables, from the first step that binds one.
         let mut carried = None;
         // Whether a step has made the tuples.
         let mut made = false;
-        let mut context = context.to_vec();
+        let mut context = context.clone();
         for (ii, step) in steps.iter().enumerate() {
             let first = ii == 0;
             // An array constructor that starts the path is evaluated once, in the frame around
@@ -1621,7 +1958,7 @@ impl<'n> Analysis<'n> {
         if let Some(group) = &node.attrs().group {
             let around = carried.and((!starts_with_tuples(steps)).then_some(around));
             self.group(&group.pairs, &context, carried.unwrap_or(scope), around);
-            return self.built();
+            return Value::unknown();
         }
         // The items its last step gives for each of its context are copied, as an array
         // constructor's are: `(a.$x; 1)`.
@@ -1629,16 +1966,16 @@ impl<'n> Analysis<'n> {
         context
     }
 
-    /// The value of a step of a path, given the places of its context. One that gives tuples
-    /// binds their variables in `tuples`.
+    /// The value of a step of a path, given its context. One that gives tuples binds their
+    /// variables in `tuples`.
     fn step(
         &mut self,
         step: &'n Node,
         first: bool,
-        context: &[Place],
+        context: &Value,
         scope: usize,
         tuples: Option<usize>,
-    ) -> Places {
+    ) -> Value {
         // A step is evaluated for each item of its context, except a variable that starts the
         // path, evaluated once.
         if !first || !matches!(step.kind, NodeKind::Variable { .. }) {
@@ -1649,7 +1986,7 @@ impl<'n> Analysis<'n> {
                 for term in terms {
                     self.used(&term.expr, context, scope);
                 }
-                context.to_vec()
+                context.clone()
             }
             _ => {
                 self.tuples = tuples.filter(|_| step.attrs().tuple);
@@ -1658,22 +1995,23 @@ impl<'n> Analysis<'n> {
         }
     }
 
-    /// Binds in `carried` what a step adds to each tuple, given the places of its context and of
-    /// its value; gives those of the context of the next step.
+    /// Binds in `carried` what a step adds to each tuple, given its context and its value; gives
+    /// the context of the next step.
     fn labels(
         &mut self,
         step: &'n Node,
-        context: &[Place],
-        value: Places,
+        context: &Value,
+        value: Value,
         carried: usize,
         constructed: bool,
-    ) -> Places {
+    ) -> Value {
         // A step that gives tuples binds no focus, index or ancestor of its own: its items
         // are the context of the next step (0.40 #25). Should it give none, it binds them
         // and keeps its context; both are kept.
         let tuples = gives_tuple_stream(step);
         let sure = !tuples && !constructed;
-        let mut next = context.to_vec();
+        let carried = self.holder(carried);
+        let mut next = context.clone();
         if let Some(label) = &step.attrs().ancestor_label {
             let seq = self.next_seq();
             self.assign(carried, label, next.clone(), seq, sure);
@@ -1692,19 +2030,26 @@ impl<'n> Analysis<'n> {
         }
         if let Some(index) = &step.attrs().index {
             let seq = self.next_seq();
-            self.assign(carried, index, Vec::new(), seq, sure);
+            self.assign(carried, index, Value::default(), seq, sure);
         }
         next
     }
 
+    /// The scope that holds the variables carried by the tuples of `scope`.
+    fn holder(&self, scope: usize) -> usize {
+        self.scopes[scope]
+            .carried
+            .map_or(scope, |(holder, _)| holder)
+    }
+
     /// The stages of a step, over the items it gives; `sure` when they surely run.
-    fn stages(&mut self, step: &'n Node, items: &[Place], scope: usize, sure: bool) {
+    fn stages(&mut self, step: &'n Node, items: &Value, scope: usize, sure: bool) {
         for stage in &step.attrs().stages {
             match stage {
                 Stage::Filter { expr, .. } => self.filter(expr, items, scope),
                 Stage::Index { var, .. } => {
                     let seq = self.next_seq();
-                    self.assign(scope, var, Vec::new(), seq, sure);
+                    self.assign(self.holder(scope), var, Value::default(), seq, sure);
                 }
             }
         }
@@ -1712,7 +2057,7 @@ impl<'n> Analysis<'n> {
 
     /// A predicate, evaluated with each item of `value` as its context. A number selects
     /// items by position.
-    fn filter(&mut self, predicate: &'n Node, value: &[Place], scope: usize) {
+    fn filter(&mut self, predicate: &'n Node, value: &Value, scope: usize) {
         self.need(value);
         if !matches!(predicate.kind, NodeKind::Number { .. }) {
             let binds = self.binds(predicate);
@@ -1726,7 +2071,7 @@ impl<'n> Analysis<'n> {
     fn group(
         &mut self,
         pairs: &'n [(Node, Node)],
-        context: &[Place],
+        context: &Value,
         scope: usize,
         around: Option<Around>,
     ) {
@@ -1743,7 +2088,10 @@ impl<'n> Analysis<'n> {
         self.repeated(binds, |this| {
             for (key, value) in pairs {
                 let around = around.filter(|_| !this.reads_the_item(key, scope));
-                this.in_either(scope, around, |this| this.used(value, context, scope));
+                this.in_either(scope, around, |this| {
+                    let value = this.eval(value, context, scope);
+                    this.let_go(&value);
+                });
             }
         });
     }
@@ -1781,41 +2129,32 @@ impl<'n> Analysis<'n> {
     /// or a variable of the application's. The analysis runs in the order of the evaluation, so a
     /// name it does not find is not bound yet, though the expression may bind it elsewhere:
     /// `$x := $x + 1`, `$count := $count(items)`. It gave up on such a name until 0.40 #78.
-    fn variable(&mut self, name: &'n str, context: &[Place], scope: usize) -> Places {
+    fn variable(&mut self, name: &'n str, context: &Value, scope: usize) -> Value {
         if name.is_empty() {
-            return context.to_vec();
+            return context.clone();
         }
-        let (mut places, found, bound) = self.lookup(name, scope);
+        let (held, found, bound) = self.lookup(name, scope);
+        let mut value = Value::default();
+        self.join(&mut value, held);
         if !bound {
             let unbound = if name == "$" {
-                Some(Root::Input)
+                INPUT
             } else if let Some(native) = functions::native(name) {
-                // A built-in taken as a value may be called with its context.
-                if has_context_param(native) {
-                    self.context_functions = true;
-                }
-                None
+                self.join(&mut value, function_value(native.signature.as_ref()));
+                return value;
             } else {
                 if !found && self.locals.contains(name) {
                     self.unknown.push(name);
                 }
-                self.named.insert(name.to_owned());
-                Some(Root::Binding(name.to_owned()))
+                self.root(name)
             };
-            if let Some(root) = unbound {
-                let place = Place {
-                    root,
-                    path: Vec::new(),
-                };
-                self.join(&mut places, vec![place]);
-            }
+            let places = vec![unbound];
+            self.join(&mut value, Value { places, marks: 0 });
         }
-        let mut value = Vec::new();
-        self.join(&mut value, places);
         value
     }
 
-    fn defer(&mut self, body: Body<'n>, context: &[Place], scope: usize) {
+    fn defer(&mut self, body: Body<'n>, context: &Value, scope: usize) {
         let seq = self.next_seq();
         let frontier = self.frontier_of(scope, seq);
         let key = body.key();
@@ -1829,7 +2168,7 @@ impl<'n> Analysis<'n> {
             let mut joined = std::mem::take(&mut waiting.context);
             waiting.scope = scope;
             waiting.frontier = frontier;
-            self.join(&mut joined, context.to_vec());
+            self.join(&mut joined, context.clone());
             if let Some(waiting) = index
                 .checked_sub(self.taken)
                 .and_then(|at| self.queue.get_mut(at))
@@ -1841,7 +2180,7 @@ impl<'n> Analysis<'n> {
         self.pending.insert(key, self.taken + self.queue.len());
         self.queue.push_back(Deferred {
             body,
-            context: context.to_vec(),
+            context: context.clone(),
             scope,
             frontier,
         });
@@ -1850,81 +2189,98 @@ impl<'n> Analysis<'n> {
     // -----------------------------------------------------------------------------------------
     // Calls (decision 5)
 
-    fn arg(&mut self, arg: &Arg<'n>, context: &[Place], scope: usize) -> Places {
+    fn arg(&mut self, arg: &Arg<'n>, context: &Value, scope: usize) -> Value {
         match arg {
             Arg::Node(node) => self.eval(node, context, scope),
-            Arg::Value(places) => places.clone(),
+            Arg::Value(value) => value.clone(),
         }
     }
 
-    fn apply(&mut self, lhs: &'n Node, rhs: &'n Node, context: &[Place], scope: usize) -> Places {
+    fn apply(&mut self, lhs: &'n Node, rhs: &'n Node, context: &Value, scope: usize) -> Value {
         let value = self.eval(lhs, context, scope);
         if let NodeKind::Function { procedure, args } = &rhs.kind {
             let mut all = vec![Arg::Value(value)];
             all.extend(args.iter().map(Arg::Node));
             return self.call(procedure, all, context, scope, false);
         }
-        // `x ~> $f` applies `$f` without a context, or composes it after a function `x`, and
-        // the composition, called through a variable, gives `$f` the context of the call.
+        // `x ~> $f` applies `$f` without a context, or composes it after a function `x`: that makes
+        // `function($x) { $f(x($x)) }`, whose body calls `$f` in tail position.
+        let composes = self.may_be_function(&value);
+        let none = Value::default();
         if let Some(native) = self.builtin(rhs, scope) {
-            if has_context_param(native) && may_give_function(lhs) {
-                self.context_functions = true;
+            let mut result = self.native(native, vec![Arg::Value(value)], &none, scope, composes);
+            if composes {
+                result.marks |= FUNCTION;
             }
-            return self.native(native, vec![Arg::Value(value)], &[], scope, false);
+            return result;
         }
         let function = self.eval(rhs, context, scope);
         self.use_whole(&function);
+        if composes {
+            self.reach(&function, 1, &none, rhs.span, true);
+        }
         self.site = lhs.span;
-        self.use_whole(&value);
-        self.built()
+        self.give(&value, &function);
+        Value::marked(UNKNOWN | FUNCTION)
     }
 
     fn call(
         &mut self,
         procedure: &'n Node,
         args: Vec<Arg<'n>>,
-        context: &[Place],
+        context: &Value,
         scope: usize,
         tail: bool,
-    ) -> Places {
+    ) -> Value {
         if let Some(native) = self.builtin(procedure, scope) {
             return self.native(native, args, context, scope, tail);
         }
         let function = self.eval(procedure, context, scope);
         self.step_variable(procedure, context, scope);
         self.mark_all(&function);
-        // A host function can read the context of its call, unless it is marked.
-        let mut reads_context = false;
-        for name in function.iter().filter_map(Place::binding) {
-            match self.marked.get(name) {
-                Some(Some(signature)) => {
-                    self.signature_context(signature, args.len(), context, tail)
-                }
-                Some(None) => {}
-                None => reads_context = true,
-            }
-        }
-        // `$name(...)`, naming a marked function that no variable hides, cannot call an escaped
-        // binding.
-        let direct = matches!(&procedure.kind, NodeKind::Variable { name, .. }
-            if is_plain(procedure)
-                && self.marked.contains_key(name.as_str())
-                && !self.lookup(name, scope).1);
-        if reads_context {
-            self.read_context(context, true, tail);
-        } else if !direct {
-            self.calls.push((procedure.span, context.to_vec()));
-        }
+        self.reach(&function, args.len(), context, procedure.span, tail);
         for arg in &args {
-            let places = self.arg(arg, context, scope);
-            self.use_whole(&places);
+            let arg = self.arg(arg, context, scope);
+            self.give(&arg, &function);
         }
-        self.built()
+        Value::unknown()
+    }
+
+    /// Reads what `function`, called with `count` arguments, may read of the context of the call, as
+    /// far as it is known; the rest is told once the whole expression has been analysed
+    /// ([`Analysis::finish_calls`]).
+    fn reach(&mut self, function: &Value, count: usize, context: &Value, span: Span, tail: bool) {
+        let mut take = match function.marks & TAKER {
+            0 => Take::Nothing,
+            _ => Take::Whole,
+        };
+        for name in self.names(function) {
+            take = take.max(self.host_takes(name, Some(count)));
+        }
+        self.read_context(context, take, tail);
+        if !function.is_followed() {
+            looked(context.places.len());
+            self.calls.push(Call {
+                span,
+                context: context.clone(),
+                unknown: function.marks & UNKNOWN != 0,
+                tail,
+            });
+        }
+    }
+
+    /// Uses an argument given to `function`. It goes out of sight, but in one of the application's,
+    /// which gives no function back.
+    fn give(&mut self, arg: &Value, function: &Value) {
+        match function.is_followed() {
+            true => self.use_whole(arg),
+            false => self.let_go(arg),
+        }
     }
 
     /// `name()` for `$name()` fails with `T1005` when a variable `name` is true, and `name(?)`
     /// with `T1007`: the variable is read, once `name` has been evaluated.
-    fn step_variable(&mut self, procedure: &'n Node, context: &[Place], scope: usize) {
+    fn step_variable(&mut self, procedure: &'n Node, context: &Value, scope: usize) {
         if let NodeKind::Path { steps, .. } = &procedure.kind
             && let Some(NodeKind::Name { name }) = steps.first().map(|s| &s.kind)
         {
@@ -1933,10 +2289,10 @@ impl<'n> Analysis<'n> {
         }
     }
 
-    /// Reads places whole without letting a binding escape: a function called where it is
-    /// named.
-    fn mark_all(&mut self, places: &[Place]) {
-        for place in places {
+    /// Reads places whole where [`Sites`] lists none: a function called where it is named.
+    fn mark_all(&mut self, value: &Value) {
+        looked(value.places.len());
+        for &place in &value.places {
             self.mark(place, true);
         }
     }
@@ -1945,12 +2301,12 @@ impl<'n> Analysis<'n> {
         &mut self,
         native: &'static Native,
         args: Vec<Arg<'n>>,
-        context: &[Place],
+        context: &Value,
         scope: usize,
         tail: bool,
-    ) -> Places {
+    ) -> Value {
         if let Some(signature) = &native.signature {
-            self.signature_context(signature, args.len(), context, tail);
+            self.read_context(context, context_taken(signature, args.len()), tail);
         }
         let name = native.name;
         if let [array, Arg::Node(function), rest @ ..] = args.as_slice()
@@ -1964,112 +2320,77 @@ impl<'n> Analysis<'n> {
         if let ("lookup", [object, Arg::Node(key)]) = (name, args.as_slice())
             && let Some(key) = string_literal(key)
         {
-            let places = self.arg(object, context, scope);
-            let places = self.field(&places, key);
+            let object = self.arg(object, context, scope);
+            let value = self.field(&object, key);
             if let Arg::Node(node) = &args[1] {
-                self.record_field(node, node.span.end, key, &places, true);
+                self.record_field(node, node.span.end, key, &value, true);
             }
-            return places;
+            return value;
         }
         match (name, args.as_slice()) {
             ("count" | "exists" | "type", [first, rest @ ..]) => {
-                let places = self.arg(first, context, scope);
-                self.need(&places);
+                let first = self.arg(first, context, scope);
+                self.need(&first);
                 self.use_args(rest, context, scope);
-                Vec::new()
+                Value::default()
             }
             ("append" | "reverse" | "shuffle" | "zip" | "merge", _) => {
-                let mut value = Vec::new();
+                let mut value = Value::default();
                 for (index, arg) in args.iter().enumerate() {
-                    let places = self.arg(arg, context, scope);
+                    let arg = self.arg(arg, context, scope);
                     // `$merge` fails on an item that is not an object, used or not, and its
                     // `T0412` gives the whole argument as its `value`; so does `T0410` for an
                     // argument past the function's parameters (`$zip` takes any number).
                     if name == "merge" || (name != "zip" && index >= native.params.len()) {
-                        self.use_whole(&places);
+                        self.use_whole(&arg);
                     }
                     // It copies the items, as an array constructor does.
-                    self.need(&places);
-                    self.join(&mut value, places);
+                    self.need(&arg);
+                    self.join(&mut value, arg);
                 }
                 value
             }
             ("single", [array]) => {
-                let places = self.arg(array, context, scope);
-                self.need(&places);
-                places
+                let array = self.arg(array, context, scope);
+                self.need(&array);
+                array
+            }
+            _ if may_give_object(native) => {
+                for (index, arg) in args.iter().enumerate() {
+                    let arg = self.arg(arg, context, scope);
+                    match only_calls(name, index) {
+                        true => self.use_whole(&arg),
+                        false => self.let_go(&arg),
+                    }
+                }
+                Value::unknown()
             }
             _ => {
                 self.use_args(&args, context, scope);
-                if may_give_object(native) {
-                    self.built()
-                } else {
-                    Vec::new()
-                }
+                Value::default()
             }
         }
     }
 
-    fn use_args(&mut self, args: &[Arg<'n>], context: &[Place], scope: usize) {
+    fn use_args(&mut self, args: &[Arg<'n>], context: &Value, scope: usize) {
         for arg in args {
-            let places = self.arg(arg, context, scope);
-            self.use_whole(&places);
+            let arg = self.arg(arg, context, scope);
+            self.use_whole(&arg);
         }
     }
 
-    /// A function reads the context of its call, whole or as a scalar; for the thunk of a tail
-    /// call, the context of the lambda's call, which may be that of any call of a function, or
-    /// `context`, the input the lambda was made in, which a built-in calling it back gives it
-    /// when it was passed as it is (0.36 #19).
-    fn read_context(&mut self, context: &[Place], whole: bool, tail: bool) {
+    /// A function reads what it takes of the context of its call; for the thunk of a tail call,
+    /// that of the lambda's call, which may be that of any call of a function, or `context`, the
+    /// input the lambda was made in, which a built-in calling it back gives it when it was passed
+    /// as it is (0.36 #19).
+    fn read_context(&mut self, context: &Value, take: Take, tail: bool) {
         if tail {
-            self.context_functions = true;
+            self.handed = self.handed.max(take);
         }
-        if whole {
-            self.use_whole(context);
-        } else {
-            self.need(context);
-        }
-    }
-
-    /// A function whose first parameter takes the context (`-`) reads it when the arguments
-    /// can leave that parameter empty: whole if it accepts objects or arrays, else as a scalar,
-    /// which a cut keeps. A later parameter that takes it reads it whole.
-    fn signature_context(
-        &mut self,
-        signature: &Signature,
-        count: usize,
-        context: &[Place],
-        tail: bool,
-    ) {
-        let Some((first, rest)) = signature.params.split_first() else {
-            return;
-        };
-        if rest.iter().any(|param| param.context) {
-            self.read_context(context, true, tail);
-            return;
-        }
-        if !first.context {
-            return;
-        }
-        let (min, max) = rest.iter().fold((0, Some(0)), |(min, max), param| {
-            let repeat = param.repeat();
-            let max = max.zip(repeat.max()).map(|(max, most)| max + most);
-            (min + repeat.min(), max)
-        });
-        let fits = max.is_none_or(|max| count <= max);
-        // A parameter that accepts any value takes the first argument, unless the others
-        // cannot match the rest, or it is lazy.
-        let symbols = first.symbols();
-        let any = "asnblfom".chars().all(|c| symbols.contains(c));
-        let skipped = if any && first.repeat() == Repeat::Optional {
-            count < 1 + min || (count >= 2 && fits)
-        } else {
-            fits
-        };
-        if skipped {
-            let whole = ['a', 'o'].into_iter().any(|c| first.takes_context(c));
-            self.read_context(context, whole, tail);
+        match take {
+            Take::Nothing => {}
+            Take::Scalar => self.need(context),
+            Take::Whole => self.let_go(context),
         }
     }
 
@@ -2081,15 +2402,15 @@ impl<'n> Analysis<'n> {
         array: &Arg<'n>,
         def: &'n LambdaDef,
         rest: &[Arg<'n>],
-        context: &[Place],
+        context: &Value,
         scope: usize,
-    ) -> Places {
+    ) -> Value {
         let items = self.arg(array, context, scope);
         self.need(&items);
         // `$reduce`'s accumulator: its initial value, or the first item when that is
         // undefined (left out, or an argument that may give nothing), then what the body
         // gives, which it reads whole as the next call's accumulator may be any of them.
-        let mut acc = Vec::new();
+        let mut acc = Value::default();
         if name == "reduce" {
             let (init, others) = match rest.split_first() {
                 Some((init, others)) => (Some(init), others),
@@ -2104,8 +2425,7 @@ impl<'n> Analysis<'n> {
             if init.is_none_or(|init| !matches!(init, Arg::Node(node) if never_undefined(node))) {
                 self.join(&mut acc, items.clone());
             }
-            let built = self.built();
-            self.join(&mut acc, built);
+            acc.marks |= UNKNOWN;
             self.use_args(others, context, scope);
         } else {
             self.use_args(rest, context, scope);
@@ -2113,14 +2433,14 @@ impl<'n> Analysis<'n> {
         let lambda = self.new_scope(scope);
         let seq = self.next_seq();
         for (ii, param) in def.params.iter().enumerate() {
-            let places = match (name, ii) {
+            let value = match (name, ii) {
                 ("map" | "filter" | "single", 0 | 2) | ("sort", 0 | 1) | ("reduce", 1 | 3) => {
                     items.clone()
                 }
                 ("reduce", 0) => acc.clone(),
-                _ => Vec::new(),
+                _ => Value::default(),
             };
-            self.bind(lambda, param, places, seq);
+            self.bind(lambda, param, value, seq);
         }
         let body = self.eval(&def.body, context, lambda);
         match name {
@@ -2130,7 +2450,7 @@ impl<'n> Analysis<'n> {
                 body
             }
             "reduce" => {
-                self.use_whole(&body);
+                self.let_go(&body);
                 self.join(&mut acc, body);
                 acc
             }
@@ -2238,28 +2558,63 @@ fn string_literal(node: &Node) -> Option<&str> {
     }
 }
 
-fn has_context_param(native: &Native) -> bool {
-    native.signature.as_ref().is_some_and(takes_context)
-}
-
 fn takes_context(signature: &Signature) -> bool {
     signature.params.iter().any(|p| p.context)
 }
 
-/// Whether a node may give a function, which `~>` composes: not a literal other than a regex,
-/// nor what an operator or an object constructor gives.
-fn may_give_function(node: &Node) -> bool {
-    !matches!(
-        node.kind,
-        NodeKind::String { .. }
-            | NodeKind::Number { .. }
-            | NodeKind::Bool { .. }
-            | NodeKind::Null
-            | NodeKind::Binary { .. }
-            | NodeKind::Negate { .. }
-            | NodeKind::Template { .. }
-            | NodeKind::Object { .. }
-    )
+/// A function of the expression's, or a built-in taken as a value, given its signature.
+fn function_value(signature: Option<&Signature>) -> Value {
+    Value::marked(match signature.is_some_and(takes_context) {
+        true => FUNCTION | TAKER,
+        false => FUNCTION,
+    })
+}
+
+/// Whether a built-in only calls its argument `index` when it is a function, and never gives it
+/// back: it gives it no context, or the one it was made in, and no other call reaches it there.
+fn only_calls(name: &str, index: usize) -> bool {
+    match name {
+        "map" | "filter" | "single" | "sort" | "reduce" => index == 1,
+        // Of an object, whose functions went out of sight as it was built.
+        "sift" | "each" => true,
+        _ => false,
+    }
+}
+
+/// What a function reads of the context of a call with `count` arguments, by its signature. One
+/// whose first parameter takes the context (`-`) reads it when the arguments can leave that
+/// parameter empty: whole if it accepts objects or arrays, else as a scalar. A later parameter that
+/// takes it reads it whole.
+fn context_taken(signature: &Signature, count: usize) -> Take {
+    let Some((first, rest)) = signature.params.split_first() else {
+        return Take::Nothing;
+    };
+    if rest.iter().any(|param| param.context) {
+        return Take::Whole;
+    }
+    if !first.context {
+        return Take::Nothing;
+    }
+    let (min, max) = rest.iter().fold((0, Some(0)), |(min, max), param| {
+        let repeat = param.repeat();
+        let max = max.zip(repeat.max()).map(|(max, most)| max + most);
+        (min + repeat.min(), max)
+    });
+    let fits = max.is_none_or(|max| count <= max);
+    // A parameter that accepts any value takes the first argument, unless the others cannot match
+    // the rest, or it is lazy.
+    let symbols = first.symbols();
+    let any = "asnblfom".chars().all(|c| symbols.contains(c));
+    let skipped = if any && first.repeat() == Repeat::Optional {
+        count < 1 + min || (count >= 2 && fits)
+    } else {
+        fits
+    };
+    match skipped {
+        false => Take::Nothing,
+        true if ['a', 'o'].into_iter().any(|c| first.takes_context(c)) => Take::Whole,
+        true => Take::Scalar,
+    }
 }
 
 #[cfg(test)]
@@ -2344,8 +2699,8 @@ mod tests {
                 "($f := function() { b }; a.$f())",
                 json!({"a": {}, "b": true}),
             ),
-            // A partial application of a built-in that takes its context.
-            ("$substring(?, 1)(a)", json!(true)),
+            // A partial application of a built-in that takes its context, which gives it none.
+            ("$substring(?, 1)(a)", json!({"a": true})),
             ("$join(?, ',')(a)", json!({"a": true})),
             ("a ~> |b|{'c': 1}|", json!({"a": true})),
         ];
@@ -2487,6 +2842,243 @@ mod tests {
         );
     }
 
+    /// A call of a function that the expression defines reads its arguments and not its context,
+    /// beside a variable of the application's, which may be a host function but is not called there
+    /// (0.41 #3). One such variable, used by an operator, made every call read the whole input.
+    #[test]
+    fn a_function_of_the_expressions_reads_its_arguments_alone() {
+        let price = json!({"price": true});
+        let both = json!({"price": true, "items": true});
+        for (source, input) in [
+            ("$net(price) * $rate", &price),
+            ("$net(price) > $limit", &price),
+            ("$net(price) & $currency", &price),
+            ("$round($net(price), $digits)", &price),
+            ("{'v': $net(price), 'c': $currency}", &price),
+            ("[$net(price), $currency]", &price),
+            ("$net($p) * price", &price),
+            ("$net(price) ~> $string", &price),
+            // The built-ins that take their context, given to one that calls them with none.
+            ("[$net(price), $map(items, $string)]", &both),
+            ("($r2 := $round(?, 2); $r2($net(price)) * $rate)", &price),
+            // Those that a body calls last take the context of its call, but for an argument that
+            // cannot be left out, and as a scalar.
+            (
+                "($s := function($t) { $uppercase($t) }; $s(price) & $rate)",
+                &price,
+            ),
+            (
+                "($s := function($t) { $substring($t, 0, 3) }; $s(price) & $rate)",
+                &price,
+            ),
+        ] {
+            let source = format!("($net := function($p) {{ $p * 2 }}; {source})");
+            assert_eq!(&reads(&source)["input"], input, "{source}");
+        }
+        // Of the context of a step, that it is there.
+        assert_eq!(
+            reads("($net := function($p) { $p * 2 }; $sum(items.$net(price)) * $rate)")["input"],
+            json!({"items": {"price": true}})
+        );
+        assert_eq!(
+            reads("($s := function($t) { $substring($t, 0, 3) }; items.$s(name))")["input"],
+            json!({"items": {"name": true}})
+        );
+    }
+
+    /// What a call reads of its context, `a`, and a function of the context it was made in, `b`, by
+    /// the function that the call may reach: a host function `$h`, not told by the bindings or as
+    /// it is among them, and one marked as not reading its input.
+    #[test]
+    fn a_call_reads_its_context_where_it_may_reach_a_function_that_does() {
+        use crate::HostFunction;
+        let host = HostFunction::new(1, |_, _| Ok(None));
+        let given = Bindings::new().function("h", host.clone());
+        let marked = Bindings::new().function("h", host.without_input());
+        let none = json!({"a": {}, "b": {}});
+        let called = json!({"a": true, "b": {}});
+        // A body has the context that it was made in, and its last call that of the body's call,
+        // which a built-in that calls it back makes with the former.
+        let made = json!({"a": {}, "b": true});
+        let both = json!({"a": true, "b": true});
+        for (source, input) in [
+            // Out of an object, a function, or a built-in that gives back what it is given.
+            ("$o := {'f': $h}; $$.a.($o.f)(1)", &called),
+            ("$o := {'f': $h}; $$.a.($o.*)(1)", &called),
+            ("$g := function() { $h }; $$.a.($g())(1)", &called),
+            ("$g := function($f) { $f(1) }; $$.a.$g($h)", &both),
+            ("$g := function($f) { [$f(1)] }; $$.a.$g($h)", &made),
+            ("$$.a.($append($h, [])[0])(1)", &called),
+            ("$$.a.($spread([$h])[0])(1)", &called),
+            ("$$.a.($filter([$h], $exists)[0])(1)", &called),
+            (
+                "$$.a.$reduce([1, 2, 3], function($p, $c) { $c = 3 ? $p(1) : $h })",
+                &called,
+            ),
+            ("$$.a.([[$h]].*)(1)", &called),
+            // Bound to a parameter by a partial application.
+            (
+                "$g := function($f, $x) { $f($x) }($h, ?); $$.a.$g(1)",
+                &both,
+            ),
+            // Called last, by a body, by one that such a body calls, by a composition, and by a
+            // partial application of them.
+            ("$g := function($x) { $h($x) }; $$.a.$g(1)", &both),
+            ("$g := function($x) { $h($x) }(?); $$.a.$g(1)", &both),
+            (
+                "$o := {'f': $h}; $g := function($x) { ($o.f)($x) }; $$.a.$g(1)",
+                &both,
+            ),
+            (
+                "$f := function($x) { $h($x) }; $g := function($x) { $f($x) }; $$.a.$g(1)",
+                &both,
+            ),
+            ("$g := $trim ~> $h; $$.a.$g(1)", &called),
+            ("$g := ($trim ~> $h)(?); $$.a.$g(1)", &called),
+            // Called with no context: by a built-in, by `~>`, by a partial application.
+            ("$$.a.$map([1], $h)", &none),
+            ("$$.a.(1 ~> $h)", &none),
+            ("$g := $h(?); $$.a.$g(1)", &none),
+            // Not called: a scalar made of it.
+            ("$$.a.$string($h)", &none),
+            ("$$.a.($h = 1)", &none),
+        ] {
+            let expr = Expression::compile(&format!("b.({source})")).unwrap();
+            let read = |reads: Reads| serde_json::to_value(reads.input()).unwrap();
+            assert_eq!(&read(expr.reads()), input, "{source}");
+            assert_eq!(&read(expr.reads_with(&given)), input, "{source}, given");
+            let marked = read(expr.reads_with(&marked));
+            assert_eq!(marked, none, "{source}, marked");
+        }
+        // One that takes the context by its signature: a lambda, a built-in taken as a value, a
+        // marked host function whose second argument it is.
+        let second = HostFunction::with_signature("<nx-:x>", |_, _| Ok(None)).unwrap();
+        let marked = marked.function("s", second.without_input());
+        for (source, input) in [
+            ("$f := function($x)<x-:x> { $x }; $$.a.$f()", &both),
+            ("$f := $string; $$.a.$f()", &called),
+            ("$o := {'f': $string}; $$.a.($o.f)()", &called),
+            ("$f := function() { $string() }; $$.a.$f()", &both),
+            ("$f := function() { 's' } ~> $lookup; $$.a.$f(0)", &called),
+            ("$$.a.$s(1)", &called),
+            // Given back by one that takes it for its context.
+            (
+                "$f := function($x)<x-:x> { $x }; $$.a.($string.$f())()",
+                &both,
+            ),
+            // A built-in applied in part gives a lambda bound to it the context it was made in.
+            (
+                "$f := function($x)<x-x:x> { $x }; $$.a.($map(?, $f)([1]))",
+                &made,
+            ),
+            // Of a scalar, that it is one.
+            ("$f := function() { $uppercase() }; $$.a.$f()", &none),
+            // A partial application and `~>` give it none.
+            ("$f := $string(?); $$.a.$f(1)", &none),
+            ("$$.a.(1 ~> $string)", &none),
+            ("$f := function($x)<x-:x> { $x }(?); $$.a.$f(1)", &made),
+        ] {
+            let expr = Expression::compile(&format!("b.({source})")).unwrap();
+            let read = serde_json::to_value(expr.reads_with(&marked).input()).unwrap();
+            assert_eq!(&read, input, "{source}");
+        }
+    }
+
+    /// With the bindings, a name that is not one of their functions is a value wherever it goes, and
+    /// one that the expression binds is its own, read before it is bound (0.41 #3).
+    #[test]
+    fn the_bindings_tell_the_functions_from_the_values() {
+        let functions = Bindings::new().var("rate", 2);
+        for (source, alone, with) in [
+            (
+                "($o := {'net': function($p) { $p * 2 }, 'c': $rate}; ($o.net)(price))",
+                json!(true),
+                json!({"price": true}),
+            ),
+            (
+                "($f := function($g, $r) { $g(price) * $r }; $f(function($p) { $p }, $rate))",
+                json!(true),
+                json!({"price": true}),
+            ),
+            // Two functions that call each other: the first is defined before the second.
+            (
+                "($a := function($n) { $n ? $b($n - 1) }; $b := function($n) { $n ? $a($n - 1) }; $a(n))",
+                json!(true),
+                json!({"n": true}),
+            ),
+            // The function that an application left out is still one, where it is called.
+            ("$tax(price)", json!(true), json!(true)),
+            ("($f := $tax; $f(price))", json!(true), json!(true)),
+        ] {
+            assert_eq!(reads(source)["input"], alone, "{source}");
+            let expr = Expression::compile(source).unwrap();
+            let input = serde_json::to_value(expr.reads_with(&functions).input()).unwrap();
+            assert_eq!(input, with, "{source}, with the bindings");
+        }
+    }
+
+    /// An expression keeps what it reads of its input for the first sets of functions it is given.
+    #[test]
+    fn what_an_expression_reads_of_its_input_is_kept_by_functions() {
+        use crate::HostFunction;
+        let expr = Expression::compile("$rate(country) + $sum(items.price)").unwrap();
+        let rate = || HostFunction::new(1, |_, _| Ok(None));
+        let kept = |bindings: &Bindings| match expr.input_read(bindings) {
+            Cow::Borrowed(read) => (std::ptr::from_ref(read), read.is_whole()),
+            Cow::Owned(read) => panic!("{read:?} is not kept"),
+        };
+        // One that is not among the functions reads its context.
+        let (none, whole) = kept(&Bindings::new());
+        assert!(whole);
+        assert_eq!(kept(&Bindings::new().var("rate", 1)).0, none);
+        let marked = Bindings::new().function("rate", rate().without_input());
+        let (first, whole) = kept(&marked);
+        assert!(!whole);
+        // The same functions in other bindings, with other variables.
+        assert_eq!(kept(&marked.clone().var("x", 1)).0, first);
+        let again = Bindings::new().function("rate", rate().without_input());
+        assert_eq!(kept(&again).0, first);
+        // The expression keeps no function of the application's, and one made where another was is
+        // told by what it is.
+        let held = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&held);
+        let holding = HostFunction::new(1, move |_, _| {
+            let _ = &held;
+            Ok(None)
+        });
+        let bindings = Bindings::new().function("rate", holding.without_input());
+        assert_eq!(kept(&bindings).0, first);
+        let alone = Expression::compile("$rate(price)").unwrap();
+        assert!(matches!(alone.input_read(&bindings), Cow::Borrowed(_)));
+        drop(bindings);
+        assert!(weak.upgrade().is_none());
+        // Others by a mark, a signature, a name: as many as are kept.
+        let signed = HostFunction::with_signature("<s-:n>", |_, _| Ok(None)).unwrap();
+        let others = [
+            Bindings::new().function("rate", rate()),
+            Bindings::new().function("rate", signed.without_input()),
+            again.clone().function("tax", rate()),
+        ];
+        assert_eq!(KEPT, others.len() + 1);
+        let places: Vec<_> = others.iter().map(|bindings| kept(bindings).0).collect();
+        assert!(!places.contains(&first) && !places.contains(&none));
+        // Past those, each evaluation has its own; those kept stay.
+        let past = Bindings::new().function("other", rate());
+        assert!(matches!(expr.input_read(&past), Cow::Owned(Read::Whole)));
+        assert_eq!(kept(&marked).0, first);
+        // The functions were changed: those of the clone are not.
+        let changed = again.clone().var("rate", 1);
+        assert_eq!(kept(&changed).0, none);
+        assert_eq!(kept(&again).0, first);
+        // One that hides a built-in the expression names.
+        let hiding = Bindings::new().var("sum", 1);
+        assert!(matches!(expr.input_read(&hiding), Cow::Owned(Read::Whole)));
+        // No fields, for an expression that does not read its input.
+        let alone = Expression::compile("$rate * 2").unwrap();
+        let read = alone.input_read(&Bindings::new());
+        assert_eq!(*read, Read::Fields(BTreeMap::new()));
+    }
+
     #[test]
     fn variables_are_read_as_the_expression_reads_them() {
         let bindings = Bindings::new().var("x", 1).var("y", 2);
@@ -2499,7 +3091,7 @@ mod tests {
         assert_eq!(reads_of("$x"), x(Read::Whole));
         let a = BTreeMap::from([("a".to_owned(), Read::Whole)]);
         assert_eq!(reads_of("$x.a"), x(Read::Fields(a)));
-        assert_eq!(reads_of("$count($x)"), x(Read::needed()));
+        assert_eq!(reads_of("$count($x)"), x(Read::Fields(BTreeMap::new())));
         assert_eq!(reads_of("1"), Some(BTreeMap::new()));
         // The analysis gave up, or a binding hides a built-in the expression names.
         assert_eq!(reads_of("$eval('$x')"), None);
@@ -2616,6 +3208,11 @@ mod tests {
             ("root.(a@$x.b)[%.k = 1].{'i': $x.id}", json!({"i": 7})),
             ("root.((a@$x.b))[%.k = 1].[$x.id]", json!([7])),
             ("root.(($z := 1; a@$x.b))[%.k = 1].[$x.id, $z]", json!([7])),
+            // Nor what a predicate of the block assigns, which hid the others from the group.
+            (
+                "root.((a@$x)[$exists(%[$y := 0])])#$z{'i': $x.id}",
+                json!({"i": 7}),
+            ),
             // `[%.k]` is `[1]`, a position.
             ("root.(a@$x.b)[%.k].$x.id", JsonValue::Null),
         ] {
@@ -2738,10 +3335,22 @@ mod tests {
             // An array constructor that starts a path is evaluated once.
             ("[$last, $last := price].id", "", "last"),
             ("([$last, $last := price]#$i.id; $last)", "", "last"),
+            // What the tuples of a block carry leaves it with them, and nothing else of the block.
+            ("($b := 1; items@$a.price).{'k': $a, 'p': %.price}", "", ""),
+            ("($b := 1; items@$a.price).{'k': $b, 'p': %.price}", "", "b"),
+            ("($b := 1; items#$a.price).{'k': $a, 'p': %.price}", "", ""),
+            // The path of a block that carries nothing out keeps its labels.
+            ("($b := 1; items@$a.price).{'k': $a}", "", "a"),
             // In a transform, once it has run.
             ("(a ~> |b|{'c': $x := 1}|; $x)", "x", ""),
             ("items.[$x, $ ~> |b|{'c': $x := 1}|]", "x", ""),
             ("[$x, a ~> |b|{'c': $x := 1}|]", "", "x"),
+            // There in either frame, as a group-by may run in the one around the path.
+            (
+                "(note.items#$a{'k': meta ~> |$|{'z': $a := 1}|}; $a)",
+                "a",
+                "",
+            ),
             // The value of a variable is evaluated before it is bound.
             ("($x := $x + 1; $x)", "", "x"),
             // A name of a built-in, which gives what the expression has not bound.
@@ -2977,6 +3586,63 @@ mod tests {
         assert_eq!(json["input"]["a0"]["f0"], json!(true));
         assert_eq!(json["input"]["a127"]["f99"], json!(true));
         assert!(!expr.sites_with(&Bindings::new()).complete);
+    }
+
+    /// Past the fields that an answer has room for, a value is read whole, and past the names that
+    /// that of the sites has, some are left out, which `complete` tells (0.41 #3).
+    #[test]
+    fn a_long_answer_is_cut_short() {
+        // Each `$x := [$x.a, $x.b]` doubles the places of `$x`, up to 254.
+        let doubled = "$x := [$x.a, $x.b]; ".repeat(6);
+        let analysed = |n: usize, item: &dyn Fn(usize) -> String| {
+            let items: Vec<String> = (0..n).map(item).collect();
+            let deep = vec!["a"; 20].join(".");
+            let items = items.join(", ");
+            let source = format!("($x := [a, b]; {doubled}$y := $x.{deep}; {{'k': [{items}]}})");
+            let expr = Expression::compile(&source).unwrap();
+            let sites = expr.sites_with(&Bindings::new());
+            let fields = sites.fields.iter().flat_map(|site| &site.reads);
+            let wholes = sites.wholes.iter().map(|site| &site.path);
+            let names: usize = fields.chain(wholes).map(|path| path.fields.len()).sum();
+            (reads(&source)["input"].clone(), sites.complete, names)
+        };
+        let field = |i: usize| format!("$x.f{i} = 1");
+        let (few, complete, _) = analysed(100, &field);
+        assert_eq!((&few["a"]["f99"], complete), (&json!(true), true));
+        let (many, complete, _) = analysed(MAX_ALL_PLACES / 254 + 1, &field);
+        assert_eq!((many, complete), (json!({"a": true, "b": true}), false));
+        let used = |_: usize| "$y = 1".to_owned();
+        let (_, complete, names) = analysed(20, &used);
+        assert!(complete && names > MAX_SITE_NAMES / 8, "{names} names");
+        let (_, complete, names) = analysed(200, &used);
+        assert!(!complete && names < MAX_SITE_NAMES * 2, "{names} names");
+    }
+
+    /// What reading a value takes does not grow with the names that lead to it (0.41 #3): each place
+    /// had them all, and a step over 256 places 100 deep took 2.4 ms.
+    #[test]
+    fn a_deep_value_is_read_in_the_time_of_any_other() {
+        let of = |depth: usize| {
+            let path = vec!["a"; depth].join(".");
+            let fields: Vec<String> = (0..200).map(|i| format!("$y.f{i}")).collect();
+            let (fields, reads) = (fields.join(", "), vec!["$x.b + 1"; 200].join(", "));
+            Expression::compile(&format!("($y := {path}; $x := [{fields}]; [{reads}])")).unwrap()
+        };
+        let exprs = [of(1), of(MAX_DEPTH - 2)];
+        // The shortest of five analyses of each, in turns, as other tests take the machine too.
+        let mut times = [std::time::Duration::MAX; 2];
+        for _ in 0..5 {
+            for (expr, shortest) in exprs.iter().zip(&mut times) {
+                let started = std::time::Instant::now();
+                assert!(expr.reads().input().is_some());
+                *shortest = started.elapsed().min(*shortest);
+            }
+        }
+        let [shallow, deep] = times;
+        assert!(
+            deep < shallow * 3,
+            "{deep:?} for a deep value, {shallow:?} for another"
+        );
     }
 
     /// A read looks once at each scope around it and at each function being defined around it

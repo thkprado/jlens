@@ -76,7 +76,13 @@ class HostFunctionTest {
                 Expression known = Expression.compile("$tax(price)");
                 Expression whole = Expression.compile("$tax($)");
                 Expression unknown = Expression.compile("$other(price)");
+                Expression put = Expression.compile(
+                        "($by := {'id': function($n) { $n }, 'rate': $rate}; ($by.id)(price))");
                 Expression variable = Expression.compile("price * $rate")) {
+            // A name that is no function of the bindings is a value, wherever it is put (0.41 #3).
+            for (Bindings bindings : List.of(tax, rate, Bindings.NONE)) {
+                assertEquals("2", put.evaluateJson(text, bindings));
+            }
             for (int i = 0; i < 2; i++) {
                 assertEquals("4", known.evaluateJson(text, tax));
                 assertEquals(4L, known.evaluateFromJson(text, tax));

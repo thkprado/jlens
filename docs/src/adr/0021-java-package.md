@@ -1185,7 +1185,10 @@ six entries cost about one call.
    - a map or list the expression does not read, as a reference, its number.
 2. **The expression's reads are found once**, at its first evaluation over Java objects
    (`Expression.reads()`), and made ready for the reader: each field's key in UTF-8 and the
-   reads of its value.
+   reads of its value. Since 0.41 #3 they are found once for each of the first four sets of host
+   functions that it is evaluated with (`Expression.reads(Bindings)`): without the functions, the
+   call of one reads its context whole
+   ([ADR 0016](0016-fields-read.md#amendment-what-a-call-may-reach-041-3)).
 3. **The result never depends on the analysis.** The C API calls back for a field that was not
    written and for the map whole. A host function named after a built-in, which the analysis
    takes for the built-in, gets its argument whole. The tests prove it with a host that writes

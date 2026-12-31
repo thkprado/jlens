@@ -145,7 +145,7 @@ built-ins below. A built-in whose signature takes the context when an argument i
 | `$eval` | decision 7 | none |
 | Every other built-in, `$lookup` with a computed key among them | the arguments, used | none |
 | A binding: a host function | the arguments and the context, used | none |
-| Another function: a local variable, a computed value | the arguments, used | none |
+| Another function: a local variable, a computed value | the arguments, used, and the context where the function may read it (below) | none |
 
 Here `λ` is a lambda written as the argument. Its body is analysed where the call is, with the
 call's context, and its parameters take places: the item parameter of `$filter`, `$single`,
@@ -158,9 +158,10 @@ argument is anything else, `a` is used whole.
 A host function can read the context of its call (`HostCall::input`), so a call to a binding
 uses the context: `$tax(price)` at the top of an expression reads the whole input, and
 `price.$tax()` reads `price`. A call through a local variable or a computed value uses the
-context only when a binding may have become that function (a binding used as a value) or a
-function of the expression takes its context (`-` in a lambda's signature, or such a built-in
-taken as a value); the analysis decides once it has seen the whole expression.
+context only when the function it may reach reads it: a binding, a lambda with a `-` in its
+signature, or such a built-in taken as a value. Where the analysis does not follow the function,
+it decides once it has seen the whole expression, by whether one of those went where the call may
+find it (amendment of 0.41 #3).
 
 A call to a binding reads the whole input when it stands at the top of an expression, and
 `Whole` absorbs the rest of a union: one such rule would keep a whole document for every rule
@@ -180,7 +181,8 @@ needs no entry to be safe, only to be precise. The table lives next to the catal
 
 A binding or host function named after a built-in shadows it during the evaluation, but the
 analysis takes the name as the built-in's. The guides say so: such an application cannot cut
-its input by the analysis for the rows above.
+its input by the analysis for the rows above. `Expression::input_read` tells it to keep the input
+whole (amendment of 0.41 #3).
 
 ### 6. Lambdas and transforms
 
@@ -216,7 +218,7 @@ sees it, and the analysis does not place those calls.
 
 - **Rust:** a module `jlens_core::reads` with `Read` and `Reads`; `Expression::reads()`, and
   `Expression::reads_with(&Bindings)`, which knows the host functions marked as not reading
-  their context (decision 5);
+  their context (decision 5), and since 0.41 #3 `reads_knowing` and `input_read` (below);
   `union` on both; `Read::cut` on a `serde_json::Value`; accessors for the input, a binding and
   the flag; `Serialize` and `Deserialize` to the JSON form. The exact names are settled with
   the implementation, and `cargo-semver-checks` reviews them.
@@ -594,9 +596,9 @@ that no path takes, a `%` that finds none, and `$eval`.
 - **The name in an error** (`foo()` for `$foo()`) is looked up after the step it calls is
   evaluated, as the evaluation does: the step's predicate may bind it.
 
-A variable of the application's used whole still makes a call of a function that the expression
-defines read its context whole, as it may be a host function that the call reaches (decision 5):
-with `$rate` for `$rate.eu`, the last expression above reads the whole input (roadmap 0.40 #80).
+A variable of the application's used whole still made a call of a function that the expression
+defines read its context whole, as if it were a host function that the call reaches: with `$rate`
+for `$rate.eu`, the last expression above read the whole input, until the amendment of 0.41 #3.
 
 The property's generator names the variables of a quarter of its expressions after built-ins, and
 writes two forms that nothing tested: a function under the name of the `$string` that a group's
@@ -624,3 +626,90 @@ A property compares what an expression gives whole and cut under a limit on the 
 one on steps, most of its expressions leaving the value of a part of them. It found the paths and
 `$map` once the first two were done, fails at once on the analysis as it was, and passes 2.5
 million expressions.
+
+## Amendment: what a call may reach (0.41 #3)
+
+Decision 5 took every variable of the application's used whole, wherever it was used, for a host
+function that any call of a function of the expression's may reach. A common way to write a rule
+then read the whole input:
+
+```text
+($net := function($p) { $p * 2 }; $net(price) * $rate)
+```
+
+So did `> $limit`, `& $currency` or `$round($net(price), $digits)` in its place, and
+`($r2 := $round(?, 2); $r2(price))`, though a function applied in part never takes the context of
+its call. No result was wrong, but `evaluateJson` parsed the whole text, and a document cut by what
+many rules read kept everything for one of them.
+
+**A value now says what it may be**, beside its places: a function that is not the application's, one
+that reads the context of its call by its signature, or one that the analysis does not follow, which
+is a parameter or the result of a function, a value of an object that the expression builds, or what
+`*` gives.
+
+- **A call reads what its function may read.** One of a variable of the application's reads its
+  context whole, or what the signature may take where the function is known. One of a function of the
+  expression's reads it when a `-` of its signature may take it.
+- **A function goes out of sight** in an object, as an argument of a function of the expression's or
+  of a built-in that may give it back, and as the result of a function. A call of a value that the
+  analysis does not follow reads its context whole when, anywhere in the expression, a function that
+  reads its own went out of sight. An operator, or a built-in that takes no function, uses a value and
+  leaves it nowhere; one that calls it back, as `$map` does, gives it no context.
+- **A tail call hands its context on.** The trampoline applies the function that a lambda calls last
+  with the context of the lambda's call. What any such function reads of it, a call of any function
+  of the expression's reads of its own: `($f := function($x) { $rate($x) }; $f(price))` still reads the
+  whole input.
+
+**Who knows the functions.** The analysis is asked three things, which the bindings tell apart:
+
+- `reads()` holds for any bindings: any variable of the application's may be a function.
+- `reads_with(bindings)` takes the functions of the bindings for all there are, and any other name for
+  a value, wherever it goes. A call of a name that is none of them, `$tax(price)`, still reads its
+  context whole, as the application may have forgotten it. The packages' `reads(bindings)` is this.
+- `reads_knowing(bindings)` knows those functions, and takes any other name for one that may be a
+  function too. The WebAssembly and Python packages' `reads()` with no bindings is this, for the
+  functions registered on the expression.
+
+`input_read(bindings)` gives what to keep of the input of an evaluation: what `reads_with` gives, or
+all of it where a binding hides a built-in that the expression names. `evaluateJson` cut its text by
+`reads()` in the WebAssembly and Python packages; in the Java package by `reads()` too, which ran as
+each expression was compiled, or by `reads_with` where a binding was a function. They all now ask for
+this one, at the first evaluation, and so does `evaluate` over the objects of a language, which takes
+ahead the fields that the expression reads. The expression keeps the answer for no host function and
+for the first four sets of them that it is given, by their names, their signatures and whether each
+reads its context. An application has one set for all its evaluations, or a few.
+
+**Twice the expression, about twice the time.** Two expressions of 7 and 28 KB took 0.67 and 0.60 s to
+analyse on an Apple M1, and take 1.3 and 1.2 ms. A place was the names that lead to it, copied for each
+step, and the places of a value were compared one with all. A place now has a number, and knows the
+place it is a field of; a variable's values are united once where they are the same; and the tuples
+that leave a block share its table of variables, which was copied at each level. Two limits bound the
+size of the answer, as the 256 places of a value bound each step:
+
+- Past 65,536 places in all, a field that the expression has not read yet reads its object whole.
+- Past a million names in the paths that `Sites` tells, besides 16 for each node of the expression, some
+  are left out, and `complete` is false: `rename` says that it has lost track of the expression.
+
+A unit test counts the places, the variables and the nodes that each of the forms under `reads` in
+`benches/growth.json` looks at, and fails where twice the expression takes more than 2.25 times as many;
+`cargo xtask growth` times them. Two forms there are products, which a limit bounds: a read under many
+blocks, one inside another, looks in each for its variable, as the evaluation does, and the parser
+stops at 1,000 of them; and a value to which each block adds places holds up to 256.
+
+**Two names that the expression binds** were told as the application's, so that an application that
+refuses the names it does not declare refused what is right to write:
+
+- **What the tuples of a block carry out of it.** `($b := 1; items@$a.price).{"k": $a, "p": %.price}`
+  told `$a`, as the block has a frame of its own for `$b`. The labels go out with the tuples, and what
+  the block assigns stays in it. A block that starts with an array constructor, as
+  `([1].[0]; items@$a.price)`, is one itself where it starts a path, in jsonata-js too: the path has
+  its values and no label, `$a` is the application's there, and the language service warns so
+  (`W0204`).
+- **What a transform assigns in a group over tuples.** Where there is no tuple, the group runs in the
+  frame around the path, and the assignment too:
+  `(note.items#$a{"k": $$.meta ~> |$|{"z": $a := 1}|}; $a)` gives 1 with no note.
+
+The property's generator writes scenes in which a function goes by each of the ways above, among
+them those that must still read the whole context, and the evaluation says which. Of 23 defects put
+in the analysis, each of which leaves out one of the rules, the unit tests find every one, and the
+property all but two.

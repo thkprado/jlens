@@ -38,9 +38,85 @@ const TOKENS: &[&str] = &[
 fn valid() -> impl Strategy<Value = String> {
     let names = prop::collection::vec(prop::sample::select(BUILTINS), VARIABLES.len());
     let named = prop::option::weighted(0.25, (names, any::<bool>()));
-    (grammar(), named).prop_map(|(source, named)| match named {
+    let source = prop_oneof![12 => grammar(), 1 => called_elsewhere()];
+    (source, named).prop_map(|(source, named)| match named {
         Some((names, x)) => named_after_builtins(&source, &names, x),
         None => source,
+    })
+}
+
+/// A function made in one context and called with another, `$f`, after ways that the analysis of the
+/// reads may lose it on, and with it what it reads of the context of its call (0.41 #3). Each has
+/// few parts: a function that goes out of sight hides that another was lost.
+fn called_elsewhere() -> impl Strategy<Value = String> {
+    // Those that read the context of their call or hand it on, and two that do not.
+    let function = prop::sample::select(
+        &[
+            "$echo",
+            "$echo",
+            "$second",
+            "$string",
+            "$lookup",
+            "function($v)<x-:x>{ $v }",
+            "function($v)<x-x:x>{ $v }",
+            "function($v, $w)<nx-:x>{ $w }",
+            "function(){ $string() }",
+            "function($v){ $echo($v) }",
+            "function($v){ $second(1) }",
+            "function($v){ $v }",
+            "$echo(?)",
+        ][..],
+    );
+    // Ways that give the function `F` back, and others that make one of it.
+    let way = prop::sample::select(
+        &[
+            "{'k': F}.k",
+            "{'k': F}.*",
+            "[[F]].*",
+            "$append(F, [])[0]",
+            "$spread([F])[0]",
+            "$filter([F], $exists)[0]",
+            "$single([F], $exists)",
+            "$map([1], function(){ F })",
+            "$reduce([1, 2], function($v, $w){ F })",
+            "$reduce([F, 1], function($v, $w){ $v })",
+            "(F).$id()",
+            "$lookup({'k': F}, 'k')",
+            "(function(){ F })()",
+            "(function($v){ $v })(F)",
+            "(F).(function($v)<x-:x>{ $v })()",
+            "($$.a ? F : 1)",
+            "(F)(?)",
+            "function($v){ (F)($v) }",
+            "(function($v, $w){ $v($w) })(F, ?)",
+            "(function($v, $w){ $w($v) })(?, F)",
+            "(function(){ 'r' } ~> F)",
+            "(F ~> $echo)",
+        ][..],
+    );
+    let place = prop::sample::select(&["$$.a", "$$.items", "$$.o.p", "$x"][..]);
+    let call = prop::sample::select(
+        &[
+            "$f(1)",
+            "$f(1)",
+            "$f()",
+            "$f('r')",
+            "(1 ~> $f)",
+            "$map([1], $f)",
+            "$apply($f, 1)",
+            "$f(?)(1)",
+            "($map(?, $f)([1]))",
+            "$reduce([1, 2, 3], function($v, $w){ $w = 3 ? $v(1) : $f })",
+        ][..],
+    );
+    let around =
+        prop::sample::select(&["(D)", "items.(D)", "o.(D)", "$map([1], function(){ (D) })"][..]);
+    let ways = prop::collection::vec(way, 0..3);
+    (function, ways, place, call, around).prop_map(|(function, ways, place, call, around)| {
+        let made = (ways.iter()).fold(function.to_owned(), |made, way| way.replace('F', &made));
+        let id = "$id := function($v)<x-:x>{ $v }; ";
+        let id = if made.contains("$id") { id } else { "" };
+        around.replace('D', &format!("{id}$f := {made}; {place}.{call}"))
     })
 }
 
@@ -382,8 +458,9 @@ fn expression() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Host functions: one that returns its arguments, which a builder writes the same, one with a
-/// signature, one that fails, one that calls its first argument with the others.
+/// Host functions: one that returns its arguments, which a builder writes the same, two with a
+/// signature, of which one takes the context after its argument, one that fails, one that calls its
+/// first argument with the others.
 fn bindings() -> Bindings {
     functions().var("x", variable_x())
 }
@@ -411,6 +488,11 @@ fn functions() -> Bindings {
         .function(
             "checked",
             HostFunction::with_signature("<n-a<s>?f?:a>", |args, _| Ok(Some(json!(args))))
+                .expect("valid signature"),
+        )
+        .function(
+            "second",
+            HostFunction::with_signature("<nx-:x>", |args, _| Ok(args.last().cloned().flatten()))
                 .expect("valid signature"),
         )
         .function(
@@ -3465,6 +3547,16 @@ proptest! {
             let reads = expr.reads_with(&without_input(bindings()));
             agrees_when_cut_with(&expr, &reads, true)?;
         }
+    }
+
+    /// The same, of a function called where the context is another than the one it was made in, by
+    /// the reads that know the host functions too, marked or not (0.41 #3).
+    #[test]
+    fn reads_follow_the_functions_that_a_call_may_reach(source in called_elsewhere()) {
+        let expr = Expression::compile(&source).unwrap();
+        agrees_when_cut(&expr, &expr.reads())?;
+        agrees_when_cut(&expr, &expr.reads_with(&bindings()))?;
+        agrees_when_cut_with(&expr, &expr.reads_with(&without_input(bindings())), true)?;
     }
 
     /// Under limits too: what an evaluation counts of a value whose fields it does not read, as

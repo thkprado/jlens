@@ -148,6 +148,47 @@
     { "name": "compile a long signature", "prefix": "$type(function($x)<", "repeat": "s-", "suffix": ">{ 1 })" },
     { "name": "compile a parameter of many modifiers", "prefix": "$type(function($x)<s", "repeat": "-", "suffix": ">{ 1 })" }
   ],
+  "reads": [
+    { "name": "a path of arrays", "expr": "«[$, a].»b" },
+    { "name": "a path of arrays of other names", "expr": "«[$, a{i}].»b" },
+    { "name": "a path of choices", "expr": "«(c ? $ : a{i}).»b" },
+    { "name": "values of values", "expr": "($v0 := a; «$v{j} := [$v{i}, $v{i}.a]; »$v0.b)" },
+    { "name": "values mapped again and again", "expr": "($v0 := a; «$v{j} := $map([$v{i}, $v{i}], function($x) { [$x, $x.a] }); »$v0.b)" },
+
+    { "name": "fields put in one variable", "expr": "($x := a; «$x := [$x, f{i}]; »$x.b)" },
+    { "name": "a value of many places read", "expr": "($x := [a, b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; [«$x.c, »1])", "sizes": [50, 100, 200, 400] },
+    { "name": "a value of many places in an array", "expr": "($x := [a, b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; [«$x, »1])", "sizes": [50, 100, 200, 400] },
+    { "name": "other fields of a value of many places", "expr": "($x := [a, b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; [«$x.f{i}, »1])", "sizes": [50, 100, 200, 400] },
+    { "name": "sorts of a value of many places", "expr": "($x := [a, b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; [«$x^(b), »1])", "sizes": [50, 100, 200, 400] },
+    { "name": "a deep value of many places used", "expr": "($x := [a, b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $y1 := $x.a.a.a.a.a.a.a.a.a.a; $y2 := $y1.a.a.a.a.a.a.a.a.a.a; $y3 := $y2.a.a.a.a.a.a.a.a.a.a; $y4 := $y3.a.a.a.a.a.a.a.a.a.a; $y5 := $y4.a.a.a.a.a.a.a.a.a.a; $y6 := $y5.a.a.a.a.a.a.a.a.a.a; $y7 := $y6.a.a.a.a.a.a.a.a.a.a; $y8 := $y7.a.a.a.a.a.a.a.a.a.a; $y9 := $y8.a.a.a.a.a.a.a.a.a.a; [«$y9 + 1, »1])", "sizes": [50, 100, 200, 400] },
+
+    { "name": "variables assigned for each item", "expr": "items.[«$v{i} := a.b, »1]" },
+    { "name": "variables passed on for each item", "expr": "($v0 := a; items.[«$v{j} := $v{i}, »1])" },
+    { "name": "bodies run for each item, nested", "expr": "($x := b; «[1, 2].[$x.c, »$exists($x := $$.a)«]»)", "sizes": [30, 60, 120, 240] },
+
+    { "name": "calls of a function", "expr": "($f := function($p) { $p * 2 }; [«a{i}.$f(p), »1])" },
+    { "name": "calls of a parameter over a value of many places", "expr": "($x := [a, b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $x := [$x.a, $x.b]; $f := function($p) { [«$x.$p(1), »1] }; $f($g))" },
+    { "name": "functions that call the next", "expr": "(«$f{i} := function($p) { $f{j}($p) }; »a.$f0(1))" },
+    { "name": "functions that call the one before", "expr": "($f0 := $h; «$f{j} := function($p) { $f{i}($p) }; »a.$f0(1))" },
+    { "name": "functions that call any of them", "expr": "($g := [«function($p) { $p.a{i} }, »1]; «$f{i} := function($p) { $g[$p]($p) }; »a.$f0(1))" },
+    { "name": "functions put in one variable", "expr": "(«$f := [$f, function($p) { $p.a{i} }]; »a.$f(1))" },
+    { "name": "a function assigned in branches", "expr": "(«c ? $f := function($p) { $p.a{i} }; »[«a.$f(1), »1])" },
+    { "name": "functions called where they are defined", "expr": "[«(function($p) { $p.a{i} })(b), »1]" },
+    { "name": "functions in an object", "expr": "($o := {«'k{i}': function($p) { $p.a{i} }, »'z': 1}; [«a.$o.k{i}(b), »1])" },
+    { "name": "a function applied in part again and again", "expr": "($f0 := function($p, $q) { $p }; «$f{j} := $f{i}(?, b{i}); »$f0(1))" },
+    { "name": "functions composed", "expr": "($f := function($v) { $v.a }; $h := $f« ~> $f»; a.$h(b))" },
+    { "name": "functions in functions", "expr": "«(function($x{i}) { »$x0.s« })(a{k})»", "sizes": [30, 60, 120, 240] },
+
+    { "name": "groups in groups", "expr": "«a.b@$x{i}{'k': »1«}»", "sizes": [30, 60, 120, 240] },
+    { "name": "arrays of choices in arrays", "expr": "«[»a«, c ? {'k': a{i}} : b{i}]»", "sizes": [60, 120, 240, 480] },
+    { "name": "tuples of many labels", "expr": "a«.b@$l{i}».[«$l{i}.c, »1]", "sizes": [30, 60, 120, 240] },
+    { "name": "tuples that leave blocks in blocks", "expr": "«($y := 1; »a«.b)».{'k': «%.»c}", "sizes": [30, 60, 120, 240] },
+    { "name": "tuples that leave blocks in blocks, a label in each", "expr": "«($y := 1; »a«@$l{i}.b)».{'k': «%.»c}", "sizes": [30, 60, 120, 240], "bounded": "each block adds places to the value, up to 256" },
+    { "name": "reads in blocks in blocks", "expr": "«($x{i} := a; »[«$x0.b, »1]«)»", "sizes": [60, 120, 240, 480], "bounded": "each read looks in each block around it, up to the parser's 1,000" },
+
+    { "name": "many fields of an object", "expr": "[«a.f{i}, »$string(a)]", "sizes": [250, 500, 1000, 2000] },
+    { "name": "many variables of the application's", "expr": "[«$b{i}.f, »1]", "sizes": [250, 500, 1000, 2000] }
+  ],
   "schemas": [
     { "name": "load: two enums, either", "schema": "{'anyOf': [{'enum': [«'a{i}'»]}, {'enum': [«'b{i}'»]}]}" },
     { "name": "load: two enums, both", "schema": "{'allOf': [{'enum': [«'a{i}'»]}, {'enum': [«'a{i}'»]}]}" },
@@ -216,6 +257,9 @@
     { "name": "uses: definitions of any of them", "schema": "{'type': 'object', 'properties': {'x': {'$ref': '#/$defs/any'}}, '$defs': {'any': {'anyOf': [«{'$ref': '#/$defs/d{i}'}»]}, «'d{i}': {'type': 'object', 'properties': {'kind': {'const': 'k{i}'}, 'next': {'$ref': '#/$defs/any'}, 'list': {'type': 'array', 'items': {'$ref': '#/$defs/any'}}}}»}}", "ask": "uses", "text": "x.next.next.kind" },
     { "name": "uses: definitions of any of them, whole", "schema": "{'type': 'object', 'properties': {'x': {'$ref': '#/$defs/any'}}, '$defs': {'any': {'anyOf': [«{'$ref': '#/$defs/d{i}'}»]}, «'d{i}': {'type': 'object', 'properties': {'kind': {'const': 'k{i}'}, 'next': {'$ref': '#/$defs/any'}, 'list': {'type': 'array', 'items': {'$ref': '#/$defs/any'}}}}»}}", "ask": "uses", "text": "x.next" },
     { "name": "fields: definitions of any of them", "schema": "{'type': 'object', 'properties': {'x': {'$ref': '#/$defs/any'}}, '$defs': {'any': {'anyOf': [«{'$ref': '#/$defs/d{i}'}»]}, «'d{i}': {'type': 'object', 'properties': {'kind': {'const': 'k{i}'}, 'next': {'$ref': '#/$defs/any'}, 'list': {'type': 'array', 'items': {'$ref': '#/$defs/any'}}}}»}}", "ask": "fields" },
+    { "name": "rename: each field", "ask": "rename", "text": "{«'k{i}': f{i}»}", "renames": "{«'f{i}': 'g{i}'»}", "answer": "n" },
+    { "name": "rename: a field of each value used whole", "ask": "rename", "text": "[«$keys(o{i})»]", "renames": "{«'o{i}.a': 'o{i}.b'»}", "answer": "n" },
+    { "name": "rename: a field of a value used whole again and again", "ask": "rename", "text": "[«$keys(o)»]", "renames": "{'o.a': 'o.b'}", "answer": "n" },
     { "name": "changes: the values of a field", "schema": "{'type': 'object', 'properties': {'x': {'enum': [«'v{i}'»]}}}", "after": "{'type': 'object', 'properties': {'x': {'enum': [«'w{i}'»]}}}", "ask": "changes", "text": "x", "answer": 1 }
   ]
 }

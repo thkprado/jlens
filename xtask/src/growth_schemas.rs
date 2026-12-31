@@ -18,12 +18,14 @@
 //! - `schema`: a JSON Schema. Its load is what is measured, where the form has no `ask`;
 //! - `samples`: an array of values, of which a schema is inferred;
 //! - `ask`: what the service over the schema is asked for: the `diagnostics` of `text`, `complete`
-//!   or `hover` at its end, its `uses`, the `fields` of the schema, or the `changes` from the uses
-//!   of `text` over the schema to those over the schema `after`;
+//!   or `hover` at its end, its `uses`, its `rename` by the `renames`, an object of new paths, the
+//!   `fields` of the schema, or the `changes` from the uses of `text` over the schema to those over
+//!   the schema `after`;
 //! - `variables`, `functions`: the names declared to the service, one piece;
 //! - `answer`: how much is answered, a number or `"n"`, which the tests check: the definitions that
 //!   a load keeps, the fields inferred, the diagnostics, the values offered or else the fields, the
-//!   paths used, the fields listed, or 1 where something changes;
+//!   paths used, the names renamed and the places unsure, the fields listed, or 1 where something
+//!   changes;
 //! - `bounded`: why the work is a product of two sizes of the form, which the budget of a load or
 //!   of an answer bounds: the tests leave it out.
 
@@ -114,6 +116,7 @@ pub enum Ready {
     Complete(LanguageService, String),
     Hover(LanguageService, String),
     Uses(LanguageService, Expression),
+    Rename(LanguageService, Expression, Vec<(String, String)>),
     Fields(LanguageService),
     Changes([Uses; 2]),
 }
@@ -169,6 +172,14 @@ impl Form {
             "complete" => Ready::Complete(service, text),
             "hover" => Ready::Hover(service, text),
             "uses" => Ready::Uses(service, compiled(&text)),
+            "rename" => {
+                let Some(Value::Object(renames)) = self.json("renames", n) else {
+                    panic!("{}: an object of new paths", self.name());
+                };
+                let new = |path: Value| path.as_str().expect("a path").to_owned();
+                let renames = renames.into_iter().map(|(old, path)| (old, new(path)));
+                Ready::Rename(service, compiled(&text), renames.collect())
+            }
             "fields" => Ready::Fields(service),
             "changes" => {
                 let after = self.service(self.json("after", n), n);
@@ -233,6 +244,11 @@ impl Ready {
             Ready::Hover(service, text) => service.hover(text, text.len()).iter().count(),
             Ready::Uses(service, expression) => {
                 service.uses_of(expression).input.iter().flatten().count()
+            }
+            Ready::Rename(service, expression, renames) => {
+                let renames = renames.iter().map(|(old, new)| (old, new));
+                let renamed = service.rename(expression, renames).expect("renames");
+                renamed.edits.len() + renamed.unsure.len()
             }
             Ready::Fields(service) => service.fields().len(),
             Ready::Changes([before, after]) => usize::from(!before.changes(after).is_empty()),

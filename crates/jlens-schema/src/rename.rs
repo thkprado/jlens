@@ -12,6 +12,7 @@ use jlens_core::ast::Span;
 use jlens_core::reads::ReadPath;
 use serde::Serialize;
 
+use crate::counted::looked;
 use crate::service::{LanguageService, field_insert, is_word_char, sorted};
 use crate::shape::parse_path;
 
@@ -70,7 +71,7 @@ pub enum UnsureReason {
     /// gives nothing, counts if the service declares it.
     Mixed,
     /// The analysis gave up on part of the expression (`$eval`, a parent it cannot find, a
-    /// value with too many places), where a renamed field may be read.
+    /// value with too many places, more places than it tells of), where a renamed field may be read.
     Lost,
 }
 
@@ -109,10 +110,22 @@ fn called(mut rest: &str) -> bool {
 
 /// The table of renames, checked.
 struct Table {
-    /// The new name of each renamed field, by its old path (field names only).
-    renamed: HashMap<Vec<String>, String>,
-    /// Each renamed path and how many `[]` follow each of its names, as the table wrote it.
-    written: Vec<(Vec<String>, Vec<usize>)>,
+    /// How many `[]` follow each name of the renamed paths, as the table wrote them.
+    written: Vec<Vec<usize>>,
+    /// The values on the way to the renamed fields, and those fields: the input, then each name of
+    /// their old paths once, whatever the paths that go through it.
+    steps: Vec<Step>,
+}
+
+/// A value on the way to a renamed field, or that field.
+#[derive(Default)]
+struct Step {
+    /// The new name of the field, where it is renamed.
+    renamed: Option<String>,
+    /// The first of the renamed paths that go through it, in `written`.
+    first: usize,
+    /// The names under it that lead to one, with their places in the steps.
+    under: HashMap<String, usize>,
 }
 
 impl Table {
@@ -169,19 +182,15 @@ impl Table {
                 }
             }
         }
-        let renamed: HashMap<Vec<String>, String> = entries
-            .iter()
-            .filter(|(old, (new, _, _))| old.last() != new.last())
-            .filter_map(|(old, (new, _, _))| Some((old.clone(), new.last()?.clone())))
-            .collect();
-        let table = Table {
-            written: entries
-                .iter()
-                .filter(|(old, _)| renamed.contains_key(*old))
-                .map(|(old, (_, arrays, _))| (old.clone(), arrays.clone()))
-                .collect(),
-            renamed,
+        let mut table = Table {
+            written: Vec::new(),
+            steps: vec![Step::default()],
         };
+        for (old, (new, arrays, _)) in &entries {
+            if old.last() != new.last() {
+                table.add(old, new.last(), arrays);
+            }
+        }
         // Each entry must be its field renamed, under its parent as the table renames it.
         let mut targets: HashMap<Vec<String>, String> = HashMap::new();
         for (old, (new, _, written)) in &entries {
@@ -200,13 +209,51 @@ impl Table {
         Ok(table)
     }
 
+    /// Adds a renamed field, with its new name and the `[]` of its path.
+    fn add(&mut self, path: &[String], new: Option<&String>, arrays: &[usize]) {
+        let first = self.written.len();
+        self.written.push(arrays.to_vec());
+        let mut at = 0;
+        for name in path {
+            at = match self.steps[at].under.get(name) {
+                Some(&next) => next,
+                None => {
+                    let next = self.steps.len();
+                    self.steps[at].under.insert(name.clone(), next);
+                    self.steps.push(Step {
+                        first,
+                        ..Step::default()
+                    });
+                    next
+                }
+            };
+        }
+        self.steps[at].renamed = new.cloned();
+    }
+
+    /// The step at `path`; `None` when it leads to no renamed field.
+    fn step(&self, path: &[String]) -> Option<&Step> {
+        let mut step = self.steps.first()?;
+        for name in path {
+            step = &self.steps[*step.under.get(name)?];
+        }
+        Some(step)
+    }
+
+    /// The new name of the field at `path`; `None` when it is kept.
+    fn new_name(&self, path: &[String]) -> Option<&String> {
+        self.step(path)?.renamed.as_ref()
+    }
+
     /// The path of a field once each name on its way is renamed.
     fn map(&self, path: &[String]) -> Vec<String> {
-        let mut out = Vec::with_capacity(path.len());
-        for (i, name) in path.iter().enumerate() {
-            out.push(self.renamed.get(&path[..=i]).unwrap_or(name).clone());
-        }
-        out
+        let mut step = self.steps.first();
+        let names = path.iter().map(|name| {
+            let next = step.and_then(|step| step.under.get(name));
+            step = next.map(|next| &self.steps[*next]);
+            step.and_then(|step| step.renamed.as_ref()).unwrap_or(name)
+        });
+        names.cloned().collect()
     }
 
     /// The path of a value on the way to a renamed field, as the table writes it.
@@ -214,12 +261,7 @@ impl Table {
         if path.is_empty() {
             return "$".to_owned();
         }
-        let arrays = self
-            .written
-            .iter()
-            .find(|(old, _)| old.starts_with(path))
-            .map(|(_, arrays)| arrays.as_slice())
-            .unwrap_or_default();
+        let arrays = (self.step(path)).map_or(&[][..], |step| &self.written[step.first]);
         let mut out = String::new();
         for (i, name) in path.iter().enumerate() {
             if i > 0 {
@@ -236,9 +278,8 @@ impl Table {
 
     /// Whether a renamed field is under the value at `path`.
     fn holds_renamed(&self, path: &[String]) -> bool {
-        self.renamed
-            .keys()
-            .any(|old| old.len() > path.len() && old.starts_with(path))
+        looked(path.len());
+        self.step(path).is_some_and(|step| !step.under.is_empty())
     }
 }
 
@@ -304,7 +345,7 @@ impl LanguageService {
         let source = expression.source();
         let mut edits = Vec::new();
         let mut unsure = Vec::new();
-        if table.renamed.is_empty() {
+        if table.written.is_empty() {
             return Ok(Renamed {
                 text: source.to_owned(),
                 edits,
@@ -321,17 +362,14 @@ impl LanguageService {
                 .is_none_or(|name| !sites.locals.contains(name) || self.is_variable(name))
         };
         for site in &sites.fields {
+            looked(site.reads.len());
             // The new name of each field the step reads, `None` for one kept: a binding's, an
             // object's the expression builds.
             let mut renamed: Vec<Option<&String>> = site
                 .reads
                 .iter()
                 .filter(given)
-                .map(|read| {
-                    input(read)
-                        .then(|| table.renamed.get(&read.fields))
-                        .flatten()
-                })
+                .map(|read| input(read).then(|| table.new_name(&read.fields)).flatten())
                 .collect();
             if site.built {
                 renamed.push(None);
@@ -342,7 +380,7 @@ impl LanguageService {
             let path = site
                 .reads
                 .iter()
-                .find(|read| input(read) && table.renamed.contains_key(&read.fields))
+                .find(|read| input(read) && table.new_name(&read.fields).is_some())
                 .map(|read| table.write(&read.fields))
                 .unwrap_or_default();
             let reason = if site.string {
@@ -366,14 +404,11 @@ impl LanguageService {
         }
         for site in &sites.wholes {
             if input(&site.path) && table.holds_renamed(&site.path.fields) {
-                let item = Unsure {
+                unsure.push(Unsure {
                     span: site.span,
                     path: table.write(&site.path.fields),
                     reason: UnsureReason::Whole,
-                };
-                if !unsure.contains(&item) {
-                    unsure.push(item);
-                }
+                });
             }
         }
         if !sites.complete {

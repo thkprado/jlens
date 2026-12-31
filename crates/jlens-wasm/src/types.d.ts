@@ -846,7 +846,8 @@ export class Expression {
   /**
    * Like `evaluate`, with the input document and the result as JSON text. This avoids
    * converting large documents to and from JavaScript objects. The fields of the input that the
-   * expression does not read (`reads()`) are skipped while parsing, checked as JSON syntax only.
+   * expression does not read with `bindings` (`reads(bindings)`) are skipped while parsing, checked
+   * as JSON syntax only.
    */
   evaluateJson(
     input?: string | null,
@@ -884,7 +885,8 @@ export class Expression {
   /**
    * The fields of the input and of the bindings the expression reads: an input cut down to them
    * gives the same result. The functions in `bindings`, and those registered on the expression,
-   * read only their arguments; a call to a function it does not know reads its context whole.
+   * read only their arguments, and are all there are: any other variable is a value. Without
+   * `bindings` it may be a function too, and a call that may reach one reads its context whole.
    * Throws a `JlensError` (`D1011`) for an expression nested deeper than the engine's stack has
    * room to follow, as where the JavaScript that calls has taken most of it.
    */

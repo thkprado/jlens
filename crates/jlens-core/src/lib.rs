@@ -36,6 +36,7 @@
 pub mod annotation;
 pub mod ast;
 pub mod audit;
+mod counted;
 mod datetime;
 pub mod debug;
 mod document;
@@ -70,6 +71,7 @@ pub use json::{
 };
 pub use offsets::Offsets;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -227,6 +229,8 @@ struct Compiled {
     /// What an evaluation against a [`Document`] needs of the variables of its bindings, analysed
     /// by the first one that has any.
     variables: OnceLock<reads::Variables>,
+    /// What an evaluation reads of its input ([`Expression::input_read`]).
+    input: reads::InputReads,
     /// Its regex literals, compiled by the first evaluation that meets each.
     patterns: regex::Patterns,
 }
@@ -238,6 +242,7 @@ impl Expression {
             compiled: Arc::new(Compiled {
                 ast: parse(source)?,
                 variables: OnceLock::new(),
+                input: reads::InputReads::default(),
                 patterns: regex::Patterns::default(),
             }),
         })
@@ -258,21 +263,83 @@ impl Expression {
     /// ([`reads::Read::cut`]), the expression gives the same result or error code. See the
     /// [`reads`] module.
     ///
+    /// It holds for any bindings that hide no built-in, so any variable of the application's may be
+    /// a host function, which reads the context of its call:
+    /// [`reads_with`](Expression::reads_with), which knows those there are, may tell of fewer
+    /// fields.
+    ///
     /// The analysis runs on each call, in time linear in the size of the expression. On
     /// WebAssembly, whose stack cannot grow, one that runs short of it gives up: everything is
     /// read (`stack::Entry::ran_short` tells it).
     ///
     /// [ADR 0016]: https://github.com/thkprado/jlens/blob/main/docs/src/adr/0016-fields-read.md
     pub fn reads(&self) -> reads::Reads {
-        reads::analyse(&self.compiled.ast, &Bindings::new())
+        reads::analyse(&self.compiled.ast, &Bindings::new(), false)
     }
 
     /// What the expression may read of its input and of each binding, evaluated with
-    /// `bindings`: as [`reads`](Expression::reads), except that a call to a host function
-    /// marked [`without_input`](HostFunction::without_input) reads only its arguments, and the
-    /// context its signature may take.
+    /// `bindings`: as [`reads`](Expression::reads), except that:
+    ///
+    /// - a call to a host function marked [`without_input`](HostFunction::without_input) reads
+    ///   only its arguments, and the context its signature may take;
+    /// - a variable that is not one of their functions is a value, wherever it goes: put in an
+    ///   object, passed to a function or returned by one.
+    ///
+    /// Only the functions of `bindings` matter, so they must have all those that the evaluation will
+    /// have. A call of a name that is not among them, and that the expression does not bind, still
+    /// reads its context whole.
+    ///
+    /// ```
+    /// use jlens_core::{Bindings, Expression};
+    /// use serde_json::json;
+    ///
+    /// let source = "($by := {'net': function($p) { $p * 0.8 }, 'in': $currency}; ($by.net)(price))";
+    /// let expr = Expression::compile(source).unwrap();
+    /// // `$by.net` may be any function that was put in an object, and `$currency` one of them.
+    /// assert!(expr.reads().input().unwrap().is_whole());
+    /// let reads = expr.reads_with(&Bindings::new().var("currency", "BRL"));
+    /// assert_eq!(serde_json::to_value(reads.input()).unwrap(), json!({"price": true}));
+    /// ```
     pub fn reads_with(&self, bindings: &Bindings) -> reads::Reads {
-        reads::analyse(&self.compiled.ast, bindings)
+        reads::analyse(&self.compiled.ast, bindings, true)
+    }
+
+    /// As [`reads`](Expression::reads), for any bindings that have the functions of `bindings`: a
+    /// call to one of them reads what [`reads_with`](Expression::reads_with) says, and another name
+    /// may still be a function. It serves an application that gives some functions to every
+    /// evaluation, and others to some.
+    pub fn reads_knowing(&self, bindings: &Bindings) -> reads::Reads {
+        reads::analyse(&self.compiled.ast, bindings, false)
+    }
+
+    /// What an evaluation with `bindings` may read of its input, to cut the input by
+    /// ([`Document::parse_cut`], [`reads::Read::cut`]): what [`reads_with`](Expression::reads_with)
+    /// says of it, none of its fields for an expression that does not read it, and all of it where a
+    /// binding [hides a built-in](Expression::hides_builtin) that the expression names.
+    ///
+    /// The analysis depends on the bindings by the names and the signatures of their functions, and
+    /// by which are marked: the expression keeps its answer for the first few sets of functions
+    /// that it is given, so that an application can ask at each evaluation.
+    ///
+    /// ```
+    /// use jlens_core::{Bindings, Document, Expression, HostFunction, Options};
+    /// use serde_json::json;
+    ///
+    /// let rate = HostFunction::new(1, |_, _| Ok(Some(json!(0.2)))).without_input();
+    /// let bindings = Bindings::new().function("rate", rate);
+    /// let expr = Expression::compile("$sum(items.price) * $rate(country)").unwrap();
+    ///
+    /// let text = r#"{"items": [{"price": 10, "notes": "..."}], "country": "BR", "log": []}"#;
+    /// // Without "notes" and "log".
+    /// let order = Document::parse_cut(text, &expr.input_read(&bindings)).unwrap();
+    /// let tax = expr.evaluate_document(&order, &bindings, &Options::default()).unwrap();
+    /// assert_eq!(tax, Some(json!(2)));
+    /// ```
+    pub fn input_read(&self, bindings: &Bindings) -> Cow<'_, reads::Read> {
+        match self.hides_builtin(bindings) {
+            true => Cow::Owned(reads::Read::Whole),
+            false => self.compiled.input.get(&self.compiled.ast, bindings),
+        }
     }
 
     /// Whether `bindings` hold a variable or a host function named after a built-in function
@@ -317,8 +384,9 @@ impl Expression {
     }
 
     /// Where in its source the expression reads each field and uses a value whole, by the
-    /// analysis of [`reads_with`](Expression::reads_with) with `bindings`: what rewriting the
-    /// names of renamed fields takes ([`reads::Sites`]).
+    /// analysis of [`reads_with`](Expression::reads_with) with `bindings`, which have all the
+    /// functions of the evaluations: what rewriting the names of renamed fields takes
+    /// ([`reads::Sites`]).
     ///
     /// ```
     /// use jlens_core::{Bindings, Expression};

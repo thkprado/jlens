@@ -405,8 +405,11 @@ unionReads([expr.reads({ rate }), new Expression("customer.name").reads()]);
 - **Pass the bindings** the expression will be evaluated with. A JavaScript function cannot
   read the context of its call (`this` is `undefined`), so a call to one in the bindings, or
   registered on the expression, reads only its arguments, and the context a `-` parameter may
-  take. A call to a function the analysis does not know may read its context: the whole input,
-  at the top of an expression.
+  take. Those are then all the functions there are: any other variable is a value, wherever the
+  expression puts it. Without the bindings, a call to a function the analysis does not know may read
+  its context, the whole input at the top of an expression, and so may a call of a function of the
+  expression's that may reach one: `($by := {'net': $net}; ($by.net)(price))`. `evaluateJson` knows
+  the bindings, and skips the fields that `reads(bindings)` leaves out.
 - **`everyBinding: true`** says the expression may read any binding whole, as `$eval` can: keep
   them all.
 - **A binding named after a built-in function** shadows it during the evaluation, but the

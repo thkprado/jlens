@@ -76,9 +76,9 @@ class Expression:
     ) -> str | None:
         """Like `evaluate`, with the input document and the result as JSON text: `None` for an
         undefined result, `"null"` for `null`. The fields of the input that the expression does
-        not read (`reads()`) are skipped while parsing, checked as JSON syntax only, unless a
-        binding hides a built-in function the expression names. Other Python threads run during
-        the evaluation."""
+        not read with `bindings` (`reads(bindings)`) are skipped while parsing, checked as JSON
+        syntax only, unless a binding hides a built-in function the expression names. Other Python
+        threads run during the evaluation."""
 
     def evaluate_document(
         self,
@@ -125,7 +125,8 @@ class Expression:
     def reads(self, bindings: dict[str, Any] | None = None) -> Reads:
         """The fields of the input and of the bindings the expression reads: an input cut down
         to them gives the same result. The functions in `bindings`, and those registered on the
-        expression, read only their arguments; a call to a function it does not know reads its
+        expression, read only their arguments, and are all there are: any other variable is a
+        value. Without `bindings` it may be a function too, and a call that may reach one reads its
         context whole."""
 
     def builtins(self) -> list[str]:

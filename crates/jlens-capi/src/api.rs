@@ -2,10 +2,9 @@
 //! the replies.
 
 use std::any::Any;
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use jlens_core::input::{Sink, Source};
 use jlens_core::output::Output;
@@ -22,16 +21,10 @@ use crate::source::{self, Host, Reader};
 use crate::values::Encoder;
 use crate::{REPLY_ERROR, REPLY_HANDLE, REPLY_JSON, REPLY_UNDEFINED, REPLY_VALUES, buffers};
 
-/// A compiled expression, with its source (for the offsets of its errors) and the fields it
-/// reads of its input (for the pruned parse of ADR 0016).
+/// A compiled expression, with its source (for the offsets of its errors).
 pub(crate) struct Compiled {
     pub(crate) expression: Expression,
     pub(crate) source: String,
-    pub(crate) reads: Reads,
-    read: Read,
-    /// The fields it reads of its input with bindings that hold host functions, by their
-    /// [`Bound::functions_key`] ([`bound_read`]).
-    bound: [OnceLock<(Arc<str>, Read)>; BOUND_READS],
 }
 
 /// The live expressions. `Expression` is `Send` and `Sync`: one serves every thread.
@@ -96,18 +89,9 @@ fn compile_text(source: u64) -> Result<Vec<u8>, Vec<u8>> {
     .ok_or_else(|| unknown("buffer", source))?
     .map_err(|e| failure(&Error::new("U2003").with("message", e.to_string()), ""))?;
     let expression = Expression::compile(&text).map_err(|e| failure(&e, &text))?;
-    let reads = expression.reads();
-    // An expression that does not read its input needs none of its fields.
-    let read = reads
-        .input()
-        .cloned()
-        .unwrap_or_else(|| Read::Fields(Default::default()));
     let compiled = Compiled {
         expression,
         source: text,
-        reads,
-        read,
-        bound: Default::default(),
     };
     handle_reply(EXPRESSIONS.insert(compiled))
 }
@@ -126,9 +110,10 @@ pub fn expression_free(expression: u64) -> u32 {
 /// Replies with what expression `expression` reads (ADR 0016), as `Expression::reads` gives
 /// it: an object whose `input` is the `read` of `document_new`, and whose `locals` are the names
 /// of its `bindings` that the expression binds itself wherever it reads them (roadmap 0.40 #76).
-/// Given bindings `bindings` (0 for none), as `Expression::reads_with` gives it: a call to one
-/// of their host functions, which receives nothing else, reads its arguments alone (roadmap
-/// 0.33 #11).
+/// Given the bindings `bindings` of an evaluation (0 for none, and the answer then holds for any),
+/// as `Expression::reads_with` gives it: a call to one of their host functions, which receives
+/// nothing else, reads its arguments alone (roadmap 0.33 #11), and any other name is a value
+/// (0.41 #3).
 pub fn reads(expression: u64, bindings: u64) -> u64 {
     reply(reads_text(expression, bindings))
 }
@@ -138,7 +123,7 @@ fn reads_text(expression: u64, bindings: u64) -> Result<Vec<u8>, Vec<u8>> {
         .get(expression)
         .ok_or_else(|| unknown("expression", expression))?;
     let reads = match bindings {
-        0 => Owned::of(&compiled.reads),
+        0 => Owned::of(&compiled.expression.reads()),
         bindings => {
             let bound = BINDINGS
                 .get(bindings)
@@ -455,20 +440,13 @@ fn evaluate_text(
     let document = match input {
         0 => None,
         input => {
-            // With host functions, what the expression reads is narrower than `compiled.read`;
-            // with a binding that hides a built-in, which the analysis takes for the built-in,
-            // the input is read whole.
-            let bound = match &bindings {
-                Some(bound) if compiled.expression.hides_builtin(&bound.bindings) => {
-                    Some(Cow::Owned(Read::Whole))
-                }
-                Some(bound) if bound.functions => Some(bound_read(&compiled, bound)),
-                _ => None,
-            };
-            let read = bound.as_deref().unwrap_or(&compiled.read);
+            // The fields that the expression reads with these bindings.
+            let none = Bindings::new();
+            let bound = bindings.as_deref().map_or(&none, |bound| &bound.bindings);
+            let read = compiled.expression.input_read(bound);
             Some(
                 buffers::with_cached(input, |bytes| match bytes.get(..len) {
-                    Some(text) => parse(text, read),
+                    Some(text) => parse(text, &read),
                     None => Err(invalid(
                         "input",
                         format!("{len} bytes of a buffer of {}", bytes.len()),
@@ -489,38 +467,6 @@ fn evaluate_text(
         options.as_deref().unwrap_or(&DEFAULTS),
         format,
     )
-}
-
-/// The sets of host functions an expression keeps its reads for: an application has one, or
-/// a few.
-const BOUND_READS: usize = 4;
-
-/// What `compiled` reads of its input when evaluated with `bound`, as `Expression::reads_with`
-/// gives it: a call to a host function, which receives its arguments and nothing else, reads
-/// them alone, where `compiled.read`, worked out with no bindings, takes it as reading its
-/// context whole (roadmap 0.33 #12).
-///
-/// The analysis costs as much as parsing a few kilobytes, and depends on the bindings only by
-/// the names and signatures of their functions ([`Bound::functions_key`]): the expression
-/// keeps its answer for the first sets of functions it is evaluated with, which every thread
-/// then reads with no lock and nothing written. Past those, the analysis runs at each
-/// evaluation. The expressions first evaluated with the same bindings share their key.
-fn bound_read<'c>(compiled: &'c Compiled, bound: &Bound) -> Cow<'c, Read> {
-    let analyse = || {
-        compiled
-            .expression
-            .reads_with(&bound.bindings)
-            .input()
-            .cloned()
-            .unwrap_or_else(|| Read::Fields(Default::default()))
-    };
-    for kept in &compiled.bound {
-        let (key, read) = kept.get_or_init(|| (bound.functions_key.clone(), analyse()));
-        if Arc::ptr_eq(key, &bound.functions_key) || *key == bound.functions_key {
-            return Cow::Borrowed(read);
-        }
-    }
-    Cow::Owned(analyse())
 }
 
 /// Evaluates expression `expression` against document `document` with bindings `bindings` (0
@@ -995,7 +941,7 @@ mod tests {
 
     /// The object of `handle` in `table`, to see when it is dropped.
     fn seen<T>(table: &Table<T>, handle: u64) -> Weak<T> {
-        Arc::downgrade(&table.get(handle).expect("live"))
+        std::sync::Arc::downgrade(&table.get(handle).expect("live"))
     }
 
     #[test]

@@ -1718,3 +1718,117 @@ swapped they said so of the commit before, so it is the order of the rounds, whi
 ### The WebAssembly package
 
 839,967 bytes gzipped, where it was 839,519: 821 KiB of the 840.
+
+## #3: what an expression reads
+
+"Before" is `83df408f`, the commit under the item's. On the M1 unless it says the Ryzen.
+
+### An input cut by what is read
+
+A text of 1,000 records of 40 fields, 1.42 MB, parsed by what the expression reads of it and evaluated, in microseconds, the
+shortest of 60. WebAssembly and Python cut by `reads()` before, and Java by `reads(bindings)` where one was a function:
+
+| | Before, by `reads()` | Before, by `reads(bindings)` | After |
+|---|---:|---:|---:|
+| `$sum(records[status = 'open'].amount)` | 1,264 | 1,288 | 1,287 |
+| The same with a function of the expression's, `× $rate` | 3,259 | 3,237 | 1,289 |
+| The function called in a `$map`, `× $rate` | 3,373 | 3,364 | 1,355 |
+| `$round(?, 2)` in a variable, called for each | 3,309 | 3,304 | 1,349 |
+| `+ $tax(100)`, a host function | 3,225 | 1,266 | 1,265 |
+| A function in an object beside `$rate`, called from it | 3,277 | 3,278 | 1,273 |
+
+Java maps, 1,000 of 40 fields, with a host function in the bindings, the shortest of 6 s of evaluations in one JVM:
+
+| | Before | After |
+|---|---:|---:|
+| `$sum(items[status = 'open'].(price * quantity))` | 228.9 µs | 229.7 |
+| The same, `* $rate(country)` | 359.1 | 230.2 |
+| `($net := function($p) { $p * (1 - $discount) }; $sum(items.$net(price)) * $rate(country))` | 305.5 | 189.3 |
+
+A map of more than 16 fields that the expression reads whole is asked for each field that the evaluation reaches, by a call
+back of its own; the fields that it reads are written with the list otherwise.
+
+### The analysis
+
+In microseconds, the shortest. `sites` is what `rename` asks, which also keeps where each field is read:
+
+| | `reads`, before | after | `sites`, before | after |
+|---|---:|---:|---:|---:|
+| The suite's 1,978 expressions | 1,688 | 1,319 | 2,352 | 1,657 |
+| `a.b.c > 1` | 0.88 | 0.50 | 1.46 | 0.88 |
+| A rule of five fields | 2.42 | 1.75 | 4.12 | 2.67 |
+| A rule with a function | 2.50 | 1.83 | 3.62 | 2.12 |
+| A group-by, `orders{…}` | 4.96 | 2.42 | 8.54 | 4.17 |
+| 20,000 different fields | 19,410 | 4,741 | 26,815 | 7,899 |
+| Groups 80 deep, each label read inside | 1,177 | 128 | 1,614 | 447 |
+
+- **Compiling** takes the same, 2.67 µs for the rule with a function. The Java package ran the analysis with it, for `reads()`
+  to answer at once, and no longer does.
+- **`input_read`**, which `evaluateJson` asks at each evaluation, takes 7 ns once the expression has its answer, and 9 to 17
+  with host functions, however many, where the application keeps its bindings. Where it makes them for each evaluation, 23 ns
+  for one function and 70 for five, beside the 190 and 540 that making them takes: their names and signatures are compared
+  with those of the first sets.
+- **What it answers** of the suite's expressions: 92 read the input whole before, of the 1,864 that compile apart from their
+  bindings, and 87 do now. Those five apply a built-in in part, as `$substring(?, 0, 5)`.
+
+### That it grows with the expression
+
+In milliseconds; nothing where half the size took over 0.5 s:
+
+| `reads` of | 250, before | 1,000 | 4,000 | 250, after | 1,000 | 4,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| Values that `$map` makes of one another | 267 | | | 0.60 | 2.46 | 10.0 |
+| Arrays of the variable before and of a field of it | 148 | 745 | | 0.42 | 1.71 | 6.95 |
+| One variable that each statement adds a field to | 29.8 | 216 | 978 | 0.34 | 1.15 | 4.44 |
+| Reads of a variable of 200 fields | 54.2 | 216 | 864 | 0.57 | 2.14 | 7.90 |
+| The same, each in an array | 36.8 | 147 | 586 | 0.10 | 0.26 | 0.90 |
+| Its order by a field, again and again | 65.9 | 263 | | 0.66 | 2.45 | 9.73 |
+| Variables passed on for each item | 49.9 | 220 | 969 | 0.63 | 2.48 | 10.0 |
+| Calls with a context of 128 places | 76.9 | 305 | | 0.25 | 0.88 | 3.43 |
+| Fields under a value of 128 places, 90 steps deep | 853 | | | 1.79 | 3.89 | 12.6 |
+| Fields of a value of 128 places, each another | 160 | 676 | | 6.24 | 7.49 | 11.8 |
+| Calls of one function | 0.36 | 1.52 | 6.08 | 0.16 | 0.64 | 2.58 |
+
+| `reads` of what nests | 60, before | 240 | 900 | 60, after | 240 | 900 |
+|---|---:|---:|---:|---:|---:|---:|
+| Steps `[$, a]` | 5.84 | 133 | 639 | 0.05 | 0.29 | 1.23 |
+| Arrays of choices, one in another (30, 120, 240) | 0.09 | 1.82 | 8.40 | 0.02 | 0.09 | 0.17 |
+| Tuples that leave blocks, one in another (30, 120, 240) | 0.80 | 37.9 | 121 | 0.04 | 0.22 | 0.49 |
+
+- **`sites`** of the same forms took up to 2.4 s, and takes up to 63 ms, where it stops at a million names in the paths that it
+  tells. Over the text of 4.3 KB that reads fields under a value of 128 places 500 times it took 1.57 s and 1.2 GB, and
+  takes 40 ms and 76 MB.
+- **Two forms are products** and stay, each with its limit: reads in blocks one in another, each of which looks for its
+  variable in all of them (2.9 ms for 240 blocks and 1,920 reads, where it took 5.5), and values to which each block adds
+  places, up to 256.
+
+`rename` in milliseconds, on the Ryzen, by `cargo xtask growth --schema`:
+
+| | 1,000, before | 4,000 | 16,000 | 64,000 | 1,000, after | 4,000 | 16,000 | 64,000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Of each field | 7.2 | 58.5 | 866 | 14,953 | 3.7 | 15.6 | 78 | 421 |
+| Of a field of each value used whole | 9.5 | 108 | 1,810 | 72,807 | 4.5 | 20 | 103 | 483 |
+| Of one value used again and again | 2.3 | 18.5 | 129 | 1,598 | 1.5 | 6.5 | 30 | 162 |
+
+### How the two versions were compared
+
+Each expression of four generators, and of the suite, is analysed by both versions, and evaluated on its whole input and on
+what each says that it reads: 1.66 million expressions in four minutes. No result of the new version differs. Five expressions
+read more than before. In four the older version left out what the evaluation reads: `reads` in 0.40.0 is wrong
+there, as the changelog tells. The fifth puts a value in itself, `{"k": [$j.t, $j][$exists($j := s)]}`, and the analysis gives
+up at its eighth round, as the older one does over simpler ones.
+
+Of 23 defects put in the analysis one at a time, the unit tests find all, and the property, with as many cases as CI runs, 21.
+The 16 properties of `reads` pass a million cases each.
+
+### What an evaluation takes
+
+The same. `cargo xtask ab 83df408f .` gives from 2.0% less to 1.4% more over its 25 cases, and 2.6% less to 2.6% more over a
+document, by the fastest rounds. In Java, the smallest evaluations of all take 0.35 µs over a map and 0.42 over a text, as
+before, and with a host function 0.69 over a map, where they took 0.75 to 0.77. In Node.js, which makes the bindings for each
+evaluation, `customer.name` takes 2.0 µs and `total * $rate(1)` 4.0: from the same to 4% more than before in one build of the
+package, and to 2% in another, whose code differs by the few instructions of one comparison.
+
+### The WebAssembly package
+
+841,350 bytes gzipped, where it was 839,967: 822 KiB of the 840.

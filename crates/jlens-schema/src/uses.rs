@@ -1143,6 +1143,10 @@ impl LanguageService {
     /// // The reads alone take the call as reading the input whole.
     /// assert!(service.uses(&expression.reads()).input.unwrap().contains_key("total"));
     /// ```
+    ///
+    /// The functions declared to the service are taken for all those of the application, as
+    /// [`Expression::reads_with`] takes those of its bindings: a variable that is none of them is a
+    /// value wherever the expression puts it.
     pub fn uses_of(&self, expression: &Expression) -> Uses {
         self.uses(&expression.reads_with(&self.host_bindings()))
     }

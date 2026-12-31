@@ -2015,6 +2015,16 @@ def test_reads_and_union_reads():
     doubled.register_function("double", lambda n: n * 2, "<n-:n>")
     assert doubled.reads()["input"] == {"price": {}}
     assert Expression("$eval(rule)").reads()["everyBinding"] is True
+    # A variable that only an operator uses is no function that the call may reach (0.41 #3).
+    net = "$net := function($p) { $p * 2 }"
+    assert Expression(f"({net}; $net(price) * $rate)").reads()["input"] == {"price": True}
+    # One put in an object may be, unless the bindings tell the functions.
+    put = Expression(f"({net}; $by := {{'net': $net, 'in': $currency}}; ($by.net)(price))")
+    put.register_function("other", lambda: 1)
+    assert put.reads()["input"] is True
+    assert put.reads(None)["input"] is True
+    assert put.reads({"currency": "BRL"})["input"] == {"price": True}
+    assert put.reads({})["input"] == {"price": True}
 
     union = jlens.union_reads(
         [Expression("a.b + $x.y").reads(), Expression("$count(c) + $exists(a)").reads()]
@@ -2098,6 +2108,19 @@ def test_from_json_and_evaluate_json_skip_the_fields_not_read():
     assert constant.evaluate_json('{"z": 1e400}') == "2"
     with pytest.raises(ValueError):
         constant.evaluate_json("[1,")
+    # By its reads with the bindings: a call to one of their functions, or to one registered, reads
+    # its arguments, and any other name is a value (0.41 #3).
+    text = '{"a": {"b": 1}, "z": 1e400}'
+    calls = Expression("$twice(a.b)")
+    for _ in range(2):
+        assert calls.evaluate_json(text, {"twice": lambda n: n * 2}) == "2"
+    with pytest.raises(ValueError):
+        calls.evaluate_json(text, {"other": lambda n: n * 2})
+    calls.register_function("twice", lambda n: n * 2)
+    assert calls.evaluate_json(text) == "2"
+    put = Expression("($by := {'id': function($n) { $n }, 'in': $currency}; ($by.id)(a.b))")
+    for bindings in [{"currency": "BRL"}, {}, None]:
+        assert put.evaluate_json(text, bindings) == "1"
 
 
 DOCUMENTS_MEMORY_LIMIT = """

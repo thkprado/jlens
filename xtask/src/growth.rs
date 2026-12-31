@@ -13,6 +13,10 @@
 //! The times of `node benches/compare/growth.mjs`, the same cases in jsonata-js, come out in the
 //! same format, on the inputs that `--write-inputs` leaves in `target/growth`.
 //!
+//! The forms under `reads` come after them, each with the time that the analysis of its expression
+//! takes, for the fields read and for the sites (`growth_reads.rs`, whose head says how a form is
+//! written). The unit tests of `jlens-core` count what each of them looks at.
+//!
 //! `--schema REV` times the forms under `schemas` instead, with the `jlens-schema` of a revision
 //! (`.` is the working tree): what a schema's load takes, and what the language service does
 //! (`growth_schemas.rs`, whose head says how a form is written). The unit tests of `jlens-schema`
@@ -29,6 +33,9 @@ use jlens_core::{Bindings, Document, Expression, Options};
 use serde_json::{Map, Value, json};
 
 use crate::ab;
+
+#[path = "growth_reads.rs"]
+mod reads;
 
 /// The sizes of a run, unless `--sizes` gives others.
 const SIZES: [usize; 4] = [1_000, 4_000, 16_000, 64_000];
@@ -88,7 +95,8 @@ pub fn run(args: &[String]) -> Result<()> {
         args.extend(wanted);
         return ab::growth(revision, &args);
     }
-    let spec: Value = serde_json::from_str(&fs::read_to_string(spec)?)?;
+    let text = fs::read_to_string(spec)?;
+    let spec: Value = serde_json::from_str(&text)?;
     let inputs: Vec<(Value, Document)> = sizes
         .iter()
         .map(|&n| {
@@ -108,9 +116,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let header: Vec<String> = sizes.iter().map(usize::to_string).collect();
     println!("case\tmode\t{}\texponents", header.join("\t"));
     let mut marked = Vec::new();
+    let is_wanted =
+        |name: &str| wanted.is_empty() || wanted.iter().any(|w| name.contains(w.as_str()));
     for case in spec["cases"].as_array().into_iter().flatten() {
         let name = case["name"].as_str().unwrap_or_default();
-        if !wanted.is_empty() && !wanted.iter().any(|w| name.contains(w.as_str())) {
+        if !is_wanted(name) {
             continue;
         }
         let own: Option<Vec<usize>> = case["sizes"].as_array().map(|list| {
@@ -120,10 +130,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 .collect()
         });
         let (case_sizes, note) = match &own {
-            Some(list) => {
-                let shown: Vec<String> = list.iter().map(usize::to_string).collect();
-                (list.as_slice(), format!(" (at {})", shown.join(", ")))
-            }
+            Some(list) => (list.as_slice(), at(list)),
             None => (sizes.as_slice(), String::new()),
         };
         for mode in ["evaluate", "document"] {
@@ -148,23 +155,37 @@ pub fn run(args: &[String]) -> Result<()> {
                     }
                 }
             }
-            let exponents = exponents(case_sizes, &times);
-            let shown: Vec<String> = times.iter().map(|t| micros(*t)).collect();
-            let list: Vec<String> = exponents.iter().map(|e| format!("{e:.2}")).collect();
-            println!(
-                "{name}\t{mode}\t{}\t{}{note}{}",
-                pad(shown, case_sizes.len().max(sizes.len())),
-                list.join(" "),
-                stop.map_or(String::new(), |code| format!(" stopped by {code}"))
-            );
-            if exponents.last().is_some_and(|e| *e > MARK) {
-                let mark = if case["natural"] == true {
-                    " (natural)"
-                } else {
-                    ""
-                };
-                marked.push(format!("{name}, {mode}: {}{note}{mark}", list.join(" ")));
+            let natural = case["natural"] == true;
+            let stop = stop.map_or(String::new(), |code| format!(" stopped by {code}"));
+            let mark = if natural { " (natural)" } else { "" };
+            let cells = case_sizes.len().max(sizes.len());
+            let row = Row(name, mode, &times, &note);
+            marked.extend(row.print(case_sizes, cells, &stop, mark));
+        }
+    }
+    for form in reads::forms(&text) {
+        if !is_wanted(&form.name) {
+            continue;
+        }
+        let note = at(&form.sizes);
+        let bounded = (form.bounded.as_ref()).map(|why| format!(" (bounded: {why})"));
+        for mode in ["reads", "sites"] {
+            let mut times = Vec::new();
+            for &n in &form.sizes {
+                let expression = Expression::compile(&form.written(n))
+                    .with_context(|| format!("{} at {n}", form.name))?;
+                let analysed = fastest(|| {
+                    match mode {
+                        "reads" => drop(black_box(expression.reads())),
+                        _ => drop(black_box(expression.sites_with(&Bindings::new()))),
+                    }
+                    anyhow::Ok(())
+                });
+                times.push(analysed?);
             }
+            let cells = form.sizes.len().max(sizes.len());
+            let row = Row(&form.name, mode, &times, &note);
+            marked.extend(row.print(&form.sizes, cells, "", bounded.as_deref().unwrap_or("")));
         }
     }
     println!("\npast {MARK} at the last step:");
@@ -172,6 +193,31 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("  {line}");
     }
     Ok(())
+}
+
+/// The times of a case in one of the modes: its name, the mode, the times at each size and a note on
+/// the sizes.
+struct Row<'a>(&'a str, &'a str, &'a [Duration], &'a str);
+
+impl Row<'_> {
+    /// Prints the row, of `cells` times, with the exponent of each step between two `sizes`; gives it
+    /// again, with `mark`, where the last is past [`MARK`].
+    fn print(&self, sizes: &[usize], cells: usize, stop: &str, mark: &str) -> Option<String> {
+        let Row(name, mode, times, note) = self;
+        let exponents = exponents(sizes, times);
+        let shown: Vec<String> = times.iter().map(|t| micros(*t)).collect();
+        let list: Vec<String> = exponents.iter().map(|e| format!("{e:.2}")).collect();
+        let list = list.join(" ");
+        println!("{name}\t{mode}\t{}\t{list}{note}{stop}", pad(shown, cells));
+        (exponents.last().is_some_and(|e| *e > MARK))
+            .then(|| format!("{name}, {mode}: {list}{note}{mark}"))
+    }
+}
+
+/// The note on the sizes of a case that has its own.
+fn at(sizes: &[usize]) -> String {
+    let shown: Vec<String> = sizes.iter().map(usize::to_string).collect();
+    format!(" (at {})", shown.join(", "))
 }
 
 fn pad(mut cells: Vec<String>, len: usize) -> String {
@@ -216,17 +262,27 @@ fn measure(
         .map_err(|e| e.code().to_owned())
     };
     let compiled = compiled?;
-    let mut fastest = Duration::MAX;
-    let mut spent = Duration::ZERO;
-    let mut runs = 0;
-    while runs < MIN_RUNS || spent < MIN_TIME {
-        let start = Instant::now();
+    fastest(|| {
         if built {
             let again = Expression::compile(black_box(&source)).map_err(|e| e.code().to_owned())?;
             black_box(run(&again)?);
         } else {
             black_box(run(&compiled)?);
         }
+        Ok(())
+    })
+}
+
+/// The fastest of the runs of `run`, or the error that stopped them.
+fn fastest<E>(
+    mut run: impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<Duration, E> {
+    let mut fastest = Duration::MAX;
+    let mut spent = Duration::ZERO;
+    let mut runs = 0;
+    while runs < MIN_RUNS || spent < MIN_TIME {
+        let start = Instant::now();
+        run()?;
         let time = start.elapsed();
         fastest = fastest.min(time);
         spent += time;

@@ -155,6 +155,19 @@ pub(crate) fn serialized<E: serde::ser::Error>() -> Result<(), E> {
 #[cfg(target_arch = "wasm32")]
 pub use engine::{Entry, watch_engine};
 
+/// Runs a walk that is a part of the call in progress, and tells whether it found the stack short:
+/// only on WebAssembly, whose stack does not grow.
+pub(crate) fn walked<T>(walk: impl FnOnce() -> T) -> (T, bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let part = Entry::part();
+        let value = walk();
+        (value, part.ran_short())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    (walk(), false)
+}
+
 /// The stack of the engine that runs the module (0.40 #53). A WebAssembly function has a frame on
 /// it besides what it keeps in linear memory, no instruction tells how much of it is left, and
 /// past its end the engine throws an exception through the module: no destructor runs, what was

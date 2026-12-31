@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>A map or list that is a value of the level written is written with its contents, so that
  * the C API reads it without calling back: a small one whole when the expression reads it whole,
- * a map with the fields the expression reads (its {@link Shape}, from {@link Expression#reads()})
- * when it reads some. The C API calls back for any other field, so that a result never depends
+ * a map with the fields the expression reads (its {@link Shape}, from {@link
+ * Expression#reads(Bindings)}) when it reads some. The C API calls back for any other field, so that a result never depends
  * on the fields written. Only a map or list that holds its values is ({@link Stored}): one that
  * may compute them is asked for a value when the evaluation reaches it, and once, its answer
  * kept for the next time the expression reads it (0.41 #14).

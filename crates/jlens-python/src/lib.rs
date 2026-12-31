@@ -57,11 +57,8 @@ pub struct Expression {
     /// The source, shared with the [`Host`]s of the evaluations.
     source: Arc<str>,
     registered: RwLock<Vec<Registered>>,
-    /// What the expression reads of its input, which cuts the input of `evaluate_json`; worked
-    /// out on the first call.
-    input_read: OnceLock<Read>,
-    /// The fields `input_read` names, as interned `str`s, which `evaluate` looks up in `dict`s;
-    /// made on the first call.
+    /// The fields the expression reads of its input, as interned `str`s, which `evaluate` looks up
+    /// in `dict`s; made on the first call.
     keys: PyOnceLock<source::Keys>,
 }
 
@@ -91,7 +88,6 @@ impl Expression {
             inner,
             source: source.into(),
             registered: RwLock::default(),
-            input_read: OnceLock::new(),
             keys: PyOnceLock::new(),
         })
     }
@@ -188,7 +184,8 @@ impl Expression {
         let mut builder = PyBuilder::new(py);
         let write = |out: jlens_core::output::Output<'_, '_>| out.write(&mut builder);
         let input = input.filter(|input| !input.is_none());
-        let reading = input.map(|_| source::Reading::new(self.keys(py), host.as_deref()));
+        let reading =
+            input.map(|_| source::Reading::new(self.keys(py, &bindings), host.as_deref()));
         let written = match input.zip(reading.as_ref()) {
             Some((input, reading)) => {
                 let source = PySource(input.clone(), reading);
@@ -212,7 +209,7 @@ impl Expression {
 
     /// Like `evaluate`, with the input document and the result as JSON text: `None` for an
     /// undefined result, `"null"` for `null`. The fields of the input that the expression does
-    /// not read (`reads()`, without bindings) are skipped while parsing, unless a binding hides
+    /// not read with these bindings (`reads(bindings)`) are skipped while parsing, unless one hides
     /// a built-in function the expression names. The evaluation lets
     /// other Python threads run, and attaches again to call a host function written in Python.
     #[allow(clippy::too_many_arguments)]
@@ -247,16 +244,10 @@ impl Expression {
             now,
             seed,
         })?;
-        // A binding that hides a built-in, which the analysis takes for the built-in: the input
-        // is read whole.
-        let read = match self.inner.hides_builtin(&bindings) {
-            true => &Read::Whole,
-            false => self.input_read(),
-        };
         let result = detached(py, || {
             let document = match input {
                 Some(text) => Some(
-                    jlens_core::Document::parse_cut(text, read)
+                    jlens_core::Document::parse_cut(text, &self.inner.input_read(&bindings))
                         .map_err(|e| Failure::Input(format!("input is not valid JSON: {e}")))?,
                 ),
                 None => None,
@@ -459,15 +450,21 @@ impl Expression {
     /// The fields of the input and of the bindings the expression reads (ADR 0016), as a `dict`
     /// in the JSON form. The functions in `bindings`, and those registered on the expression,
     /// read only their arguments, since a Python function does not receive the context of its
-    /// call; a call to a function the analysis does not know reads its context whole.
+    /// call; a call to a function the analysis does not know reads its context whole. Without
+    /// `bindings` it holds for any, where another name may be such a function.
     #[pyo3(signature = (bindings=None))]
     fn reads<'py>(
         &self,
         py: Python<'py>,
         bindings: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let given = bindings.is_some_and(|bindings| !bindings.is_none());
         let (bindings, _host) = self.bindings(py, bindings)?;
-        let reads = serde_json::to_value(self.inner.reads_with(&bindings)).map_err(json_error)?;
+        let reads = match given {
+            true => self.inner.reads_with(&bindings),
+            false => self.inner.reads_knowing(&bindings),
+        };
+        let reads = serde_json::to_value(reads).map_err(json_error)?;
         to_py(py, &reads)
     }
 
@@ -500,19 +497,9 @@ fn json_error(e: serde_json::Error) -> PyErr {
 }
 
 impl Expression {
-    /// What the expression reads of its input, without bindings: a superset of what it reads
-    /// with any bindings that hide no built-in ([`jlens_core::Expression::hides_builtin`]). An expression that does not read its input needs none of its fields.
-    fn input_read(&self) -> &Read {
-        self.input_read.get_or_init(|| {
-            self.inner
-                .reads()
-                .input()
-                .cloned()
-                .unwrap_or_else(|| Read::Fields(Default::default()))
-        })
-    }
-
-    fn keys(&self, py: Python<'_>) -> &source::Keys {
+    /// The names of the fields that the expression reads of its input in its first evaluation,
+    /// with `bindings`. Any other name is looked up as well, only slower.
+    fn keys(&self, py: Python<'_>, bindings: &Bindings) -> &source::Keys {
         fn add(py: Python<'_>, read: &Read, keys: &mut source::Keys) {
             for (name, read) in read.fields().into_iter().flatten() {
                 if !keys.contains_key(name.as_str()) {
@@ -523,7 +510,7 @@ impl Expression {
         }
         self.keys.get_or_init(py, || {
             let mut keys = source::Keys::default();
-            add(py, self.input_read(), &mut keys);
+            add(py, &self.inner.input_read(bindings), &mut keys);
             keys
         })
     }

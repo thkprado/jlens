@@ -888,7 +888,8 @@ functions of the WebAssembly, Python and Java packages receive their arguments a
 else, and so do those marked `HostFunction::without_input` in Rust. `LanguageService::uses_of`
 takes the expression itself, and counts a call to a function declared to the service
 (`with_function`) as reading its arguments alone, and the context that a `-` of its signature
-may take: the call above uses `items`, whole, and nothing else.
+may take: the call above uses `items`, whole, and nothing else. The functions declared are then
+all there are, and any other variable is a value, wherever the expression puts it.
 
 ```rust
 let uses = service.uses_of(&expression);
@@ -911,8 +912,8 @@ goes over and does not read, those of `rows` in `rows.%.id`, are arrays themselv
 ones, and the fields in a part that is never evaluated (`W0216`), which are warned about all the same.
 
 A new version of jlens may tell more of the same schema, as 0.41 does with `minItems` and the paths of
-what has no name. Make the answers again before comparing them, those kept with the older version
-too.
+what has no name, or that an expression reads less of it, as 0.41 does of one that calls a function of
+its own. Make the answers again before comparing them, those kept with the older version too.
 
 ### What changed between two schemas
 

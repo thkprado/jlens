@@ -169,10 +169,9 @@ though it may wrap a view: give the view itself.
 `evaluateJson` takes the input as JSON text and returns the result as JSON text, and
 `evaluateFromJson` returns Java objects from JSON text. For a document you already have as text,
 such as an HTTP response body, they avoid building Java objects only to read them. While they
-parse, they skip the fields the expression does not [read](#the-fields-an-expression-reads),
-checking them as JSON syntax only. With bindings that hold host functions, the fields are those
-of `reads(bindings)`: a call to one of the functions keeps the fields its arguments read, not
-the whole input.
+parse, they skip the fields the expression does not [read](#the-fields-an-expression-reads) with
+the bindings it is given, checking them as JSON syntax only: a call to one of their host functions
+keeps the fields its arguments read, not the whole input.
 
 ```java
 {{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:json_text}}
@@ -719,15 +718,17 @@ expressions.
   not know it: `$tax(price)` at the top of an expression reads the whole input. A host function
   receives its arguments and nothing else, so `reads(bindings)`, given the bindings the
   expression is evaluated with, takes a call to one of their functions as reading its arguments
-  alone, and the context a `-` of its signature may take:
+  alone, and the context a `-` of its signature may take. Their functions are then all there are:
+  any other variable is a value, wherever the expression puts it, where for `reads()` it may be a
+  function that a call reaches, as in `($by := {'net': $net}; ($by.net)(price))`:
 
   ```java
 {{#include ../../../crates/jlens-java/java/src/test/java/io/github/thkprado/jlens/GuideTest.java:reads_bindings}}
   ```
 
-  `evaluate` over Java objects cuts its input by `reads()`, as an expression serves any
-  bindings; `evaluateJson` and `evaluateFromJson` cut the JSON text by `reads(bindings)` when
-  the bindings hold host functions, as [JSON text](#json-text) says, and by `reads()` otherwise.
+  `evaluateJson` and `evaluateFromJson` cut the [JSON text](#json-text) by what the expression reads
+  with the bindings they are given, and `evaluate` takes from Java maps that hold their values what
+  it reads so, before the evaluation asks for it.
 - **`everyBinding()`** says the expression may read any binding whole, as `$eval` can: keep them
   all. `toJson()` gives the JSON form, which the other packages and the CLI share.
 - **A name the expression binds itself may be among the bindings**, as a read of it may come

@@ -102,8 +102,9 @@ cargo xtask java                                  # after touching jlens-java, j
   `Gathered`, `Places` or a set of its own, made only where there are many. Join what many branches
   say at once, and read a definition once however many places refer to it (`Once`). A form that
   could grow faster goes into `benches/growth.json`: those under `schemas` are counted by a unit
-  test of `jlens-schema`, by calls of `counted::looked` where a list is searched, and `cargo xtask
-  growth [--schema .]` gives the times.
+  test of `jlens-schema`, and those under `reads`, of what an expression reads, by one of
+  `jlens-core`, by calls of `counted::looked` where a list is searched, and `cargo xtask growth
+  [--schema .]` gives the times.
 - **`unsafe` is forbidden** (workspace lint `unsafe_code = "forbid"`), but for one exception the
   maintainer decided, which `jlens-capi`'s `tests/no_unsafe.rs` checks: the C API's
   `#[unsafe(no_mangle)]` (ADR 0021). The lint does not apply to `jlens-regress`,

@@ -3,9 +3,10 @@ package io.github.thkprado.jlens;
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -53,8 +54,20 @@ public final class Expression implements AutoCloseable {
     private final long handle;
     private final Cleaner.Cleanable cleanable;
     private volatile boolean closed;
-    /** What the expression reads of Java objects as input, found at their first evaluation. */
-    private volatile Optional<Reader.Shape> inputShape;
+    /** How many sets of host functions have a shape of their own in {@link #shapes}. */
+    private static final int SETS = 4;
+    /**
+     * What the expression reads of Java objects as input, found at the first evaluation with each
+     * of the first {@link #SETS} sets of host functions, and then once for any others: an
+     * application has one set, or a few.
+     */
+    private volatile Shaped[] shapes = {};
+
+    /**
+     * What the expression reads of its input with the host functions {@code signatures} ({@link
+     * Bindings#signatures}), {@code null} when it does not read it.
+     */
+    private record Shaped(String signatures, Reader.Shape shape) {}
 
     private Expression(String source, long handle) {
         this.source = source;
@@ -282,7 +295,7 @@ public final class Expression implements AutoCloseable {
         }
         long expression = live();
         long bound = bindings.live();
-        Reader reader = new Reader(inputShape());
+        Reader reader = new Reader(inputShape(bindings));
         try {
             return run(bindings, reader, 0,
                     () -> ScopedValue.where(Reader.CURRENT, reader).call(() -> options.evaluate(
@@ -296,9 +309,8 @@ public final class Expression implements AutoCloseable {
     }
 
     /**
-     * Evaluates the expression against JSON text. Only the fields the expression reads are
-     * parsed: {@link #reads(Bindings)} with bindings that hold host functions,
-     * {@link #reads()} otherwise.
+     * Evaluates the expression against JSON text. Only the fields the expression reads with its
+     * bindings are parsed, as {@link #reads(Bindings)} gives them.
      *
      * @param input the input as JSON text, {@code null} for no input
      * @return the result as Java objects, {@code null} when it is undefined or {@code null}
@@ -404,9 +416,8 @@ public final class Expression implements AutoCloseable {
     }
 
     /**
-     * Evaluates the expression against JSON text. Only the fields the expression reads are
-     * parsed: {@link #reads(Bindings)} with bindings that hold host functions,
-     * {@link #reads()} otherwise.
+     * Evaluates the expression against JSON text. Only the fields the expression reads with its
+     * bindings are parsed, as {@link #reads(Bindings)} gives them.
      *
      * @param input the input as JSON text, {@code null} for no input
      * @return the result as JSON text, {@code null} when it is undefined
@@ -833,9 +844,9 @@ public final class Expression implements AutoCloseable {
      * What the expression reads of its input and of its bindings (ADR 0016): the fields to keep
      * of a {@link Document} only this expression evaluates.
      *
-     * <p>The call of a function that is not built in reads its context whole, as the analysis
-     * does not know the function: {@link #reads(Bindings)} knows the host functions of the
-     * bindings.
+     * <p>It holds for any bindings, so the call of a function that is not built in reads its
+     * context whole, and so does one of a function of the expression's that may reach such a
+     * function: {@link #reads(Bindings)} knows the host functions of the bindings.
      *
      * @return the reads
      * @throws IllegalStateException when the expression was closed
@@ -849,9 +860,11 @@ public final class Expression implements AutoCloseable {
      * with {@code bindings}: as {@link #reads()}, except that a call to one of their host
      * functions, which receives its arguments and nothing else, reads its arguments alone, and
      * the context that a {@code -} of its signature may take. {@code $tax(price)} then reads
-     * {@code price}, where {@link #reads()} reads the whole input.
+     * {@code price}, where {@link #reads()} reads the whole input. Any other variable is a value,
+     * wherever the expression puts it. {@link Bindings#NONE} tells nothing of the functions, as
+     * {@link #reads()}.
      *
-     * @param bindings the bindings the expression is evaluated with
+     * @param bindings the bindings the expression is evaluated with, with all their host functions
      * @return the reads
      * @throws IllegalStateException when the expression or the bindings were closed
      */
@@ -905,16 +918,31 @@ public final class Expression implements AutoCloseable {
     }
 
     /**
-     * What the expression reads of its input, for the {@link Reader} of Java objects: two threads
-     * may find it at once, and find the same.
+     * What the expression reads of its input when it is evaluated with {@code bindings}, for the
+     * {@link Reader} of Java objects. Of two threads that find it at once, one may keep it.
      */
-    private Reader.Shape inputShape() {
-        Optional<Reader.Shape> shape = inputShape;
-        if (shape == null) {
-            shape = Optional.ofNullable(Reader.Shape.of(reads().input()));
-            inputShape = shape;
+    private Reader.Shape inputShape(Bindings bindings) {
+        Shaped[] known = shapes;
+        for (Shaped one : known) {
+            if (Objects.equals(one.signatures, bindings.signatures)) return one.shape;
         }
-        return shape.orElse(null);
+        if (known.length > SETS) return known[SETS].shape;
+        Shaped found;
+        if (known.length == SETS) {
+            // The last one, which holds for any bindings and is found by no signatures.
+            found = new Shaped("", Reader.Shape.of(reads().input()));
+        } else if (bindings == Bindings.NONE) {
+            // Of which `reads` would say what holds for any.
+            try (Bindings none = Bindings.builder().build()) {
+                found = new Shaped(null, Reader.Shape.of(reads(none).input()));
+            }
+        } else {
+            found = new Shaped(bindings.signatures, Reader.Shape.of(reads(bindings).input()));
+        }
+        Shaped[] more = Arrays.copyOf(known, known.length + 1);
+        more[known.length] = found;
+        shapes = more;
+        return found.shape;
     }
 
     @Override

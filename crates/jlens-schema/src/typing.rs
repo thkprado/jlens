@@ -2026,11 +2026,13 @@ impl<'s, 'v> Walker<'s, 'v> {
                     }
                     res.whole |= built && res.may_be_array();
                     built |= res.whole;
-                    // A block around a path that a `%` after the block reaches gives its tuples.
+                    // A block around a path that a `%` after the block reaches gives its tuples,
+                    // but where it starts the path and is read as an array constructor is.
                     if step.attrs().tuple && matches!(step.kind, NodeKind::Block { .. }) {
-                        own.extend(scope.len()..scope.len() + self.given.len());
-                        let given = self.given.drain(..);
-                        given.for_each(|(name, ty)| scope.push(name, ty));
+                        let mut given = std::mem::take(&mut self.given);
+                        given.retain(|_| !cons);
+                        own.extend(scope.len()..scope.len() + given.len());
+                        (given.into_iter()).for_each(|(name, ty)| scope.push(name, ty));
                     }
                     function |= res.function;
                     if i < last && res.partial {

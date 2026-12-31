@@ -28,7 +28,8 @@ mod output;
 mod service;
 mod source;
 
-use std::cell::{OnceCell, RefCell};
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 pub use service::{LanguageService, functions, infer_schema};
@@ -69,11 +70,15 @@ pub struct Expression {
     /// The functions of `registerFunction`, replaced whole when one is registered: an evaluation
     /// keeps those it started with, and a function may register another during it.
     registered: RefCell<Rc<Vec<Registered>>>,
-    /// What the expression reads of its input, which cuts the input of `evaluateJson`; worked
-    /// out on the first call that has the stack for it.
-    input_read: OnceCell<Read>,
-    /// The same, made ready for reading the input of `evaluate`.
-    input_plan: OnceCell<Option<Rc<source::Plan>>>,
+    /// See [`Expression::input_plan`].
+    input_plans: RefCell<Vec<KeptPlan>>,
+}
+
+/// What `inner` keeps that an [`Expression`] reads of its input, by its address, and the plan made of
+/// it: `None` for the whole.
+struct KeptPlan {
+    read: *const Read,
+    plan: Option<Rc<source::Plan>>,
 }
 
 #[wasm_bindgen]
@@ -88,8 +93,7 @@ impl Expression {
             inner,
             offsets: Rc::new(offsets),
             registered: RefCell::default(),
-            input_read: OnceCell::new(),
-            input_plan: OnceCell::new(),
+            input_plans: RefCell::default(),
         })
     }
 
@@ -153,7 +157,8 @@ impl Expression {
         let write = |out: jlens_core::output::Output<'_, '_>| out.write(&mut builder);
         let written = match input.filter(|input| !input.is_undefined()) {
             Some(input) => {
-                let source = source::JsSource::input(input, self.input_plan(), &scope, &options);
+                let plan = self.input_plan(&bindings);
+                let source = source::JsSource::input(input, plan, &scope, &options);
                 self.inner
                     .evaluate_source_to(&source, &bindings, &options, write)
                     // A host function's own exception first: it may have the code of a level
@@ -175,8 +180,8 @@ impl Expression {
 
     /// Like `evaluate`, with the input document and the result as JSON text. This avoids
     /// converting large documents to and from JavaScript objects. The fields of the input that
-    /// the expression does not read (`reads()`, without bindings) are skipped while parsing,
-    /// unless a binding hides a built-in function the expression names, which the analysis
+    /// the expression does not read with these bindings (`reads(bindings)`) are skipped while
+    /// parsing, unless one hides a built-in function the expression names, which the analysis
     /// takes for the built-in.
     #[wasm_bindgen(js_name = evaluateJson, skip_typescript)]
     pub fn evaluate_json(
@@ -188,14 +193,10 @@ impl Expression {
         let scope = Scope::enter(&self.offsets)?;
         let bindings = self.bindings(&scope, bindings)?;
         let options = convert::options(options.as_ref())?;
-        let read = match self.inner.hides_builtin(&bindings) {
-            true => None,
-            false => self.input_read(),
-        };
         let document = match &input {
             Some(text) => {
-                let read = read.unwrap_or(&Read::Whole);
-                let parsed = convert::reading(|| jlens_core::Document::parse_cut(text, read));
+                let read = self.inner.input_read(&bindings);
+                let parsed = convert::reading(|| jlens_core::Document::parse_cut(text, &read));
                 Some(parsed.map_err(|e| type_error(&format!("input is not valid JSON: {e}")))?)
             }
             None => None,
@@ -298,12 +299,18 @@ impl Expression {
     /// The fields of the input and of the bindings the expression reads (ADR 0016). The
     /// functions in `bindings`, and those registered on the expression, read only their
     /// arguments, since a JavaScript function cannot read the context of its call; a call to a
-    /// function the analysis does not know reads its context whole.
+    /// function the analysis does not know reads its context whole. Without `bindings` it holds
+    /// for any, where another name may be such a function.
     #[wasm_bindgen(skip_typescript)]
     pub fn reads(&self, bindings: Option<JsValue>) -> Result<JsValue, JsValue> {
         let scope = Scope::aside(&self.offsets);
+        let bindings = bindings.filter(|given| !given.is_null());
+        let given = bindings.is_some();
         let bindings = self.bindings(&scope, bindings)?;
-        let reads = self.inner.reads_with(&bindings);
+        let reads = match given {
+            true => self.inner.reads_with(&bindings),
+            false => self.inner.reads_knowing(&bindings),
+        };
         if scope.ran_short() {
             return Err(js_error(&Error::new("D1011"), &self.offsets));
         }
@@ -321,37 +328,27 @@ impl Expression {
             .collect()
     }
 
-    /// What the expression reads of its input, without bindings: a superset of what it reads
-    /// with any bindings. An expression that does not read its input needs none of its fields.
-    /// `None` where the stack is too short to tell, for this evaluation, which then reads it whole.
-    fn input_read(&self) -> Option<&Read> {
-        if let Some(read) = self.input_read.get() {
-            return Some(read);
+    /// What the expression reads of its input with `bindings`, ready for reading the input of
+    /// `evaluate`: `None` for the whole. Kept for what `inner` keeps, a few answers at most.
+    fn input_plan(&self, bindings: &Bindings) -> Option<Rc<source::Plan>> {
+        let read = self.inner.input_read(bindings);
+        let kept = match &read {
+            Cow::Borrowed(read) => std::ptr::from_ref(*read),
+            Cow::Owned(read) => return source::Plan::new(read),
+        };
+        if let Some(kept) = (self.input_plans.borrow().iter()).find(|plan| plan.read == kept) {
+            return kept.plan.clone();
         }
-        let analysis = Entry::part();
-        let reads = self.inner.reads();
-        if analysis.ran_short() {
+        let making = Entry::part();
+        let plan = source::Plan::new(&read);
+        if making.ran_short() {
             return None;
         }
-        let read = reads.input().cloned();
-        Some(
-            self.input_read
-                .get_or_init(|| read.unwrap_or_else(|| Read::Fields(Default::default()))),
-        )
-    }
-
-    /// [`Expression::input_read`], ready for reading the input of `evaluate`: `None` for the whole.
-    fn input_plan(&self) -> Option<Rc<source::Plan>> {
-        if let Some(plan) = self.input_plan.get() {
-            return plan.clone();
-        }
-        let read = self.input_read()?;
-        let making = Entry::part();
-        let plan = source::Plan::new(read);
-        match making.ran_short() {
-            true => None,
-            false => self.input_plan.get_or_init(|| plan).clone(),
-        }
+        self.input_plans.borrow_mut().push(KeptPlan {
+            read: kept,
+            plan: plan.clone(),
+        });
+        plan
     }
 
     /// The processed syntax tree, as plain objects (spans in UTF-16 code units).

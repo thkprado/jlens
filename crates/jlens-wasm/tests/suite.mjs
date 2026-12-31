@@ -196,6 +196,17 @@ export const cases = [
     const constant = new j.Expression("1 + 1");
     equal(constant.evaluateJson('{"z": 1e400}'), "2", "input not read");
     throws(() => constant.evaluateJson("[1,"), (e) => ok(e instanceof TypeError, "not read, still parsed"));
+    // By its reads with the bindings: a call to one of their functions, or to one registered, reads its
+    // arguments, and any other name is a value (0.41 #3).
+    const input = '{"a": {"b": 1}, "z": 1e400}';
+    const twice = (n) => n * 2;
+    const calls = new j.Expression("$twice(a.b)");
+    for (let i = 0; i < 2; i++) equal(calls.evaluateJson(input, { twice }), "2", "a function of the bindings");
+    throws(() => calls.evaluateJson(input, { other: twice }), (e) => ok(e instanceof TypeError, "one it does not know"));
+    calls.registerFunction("twice", twice);
+    equal(calls.evaluateJson(input), "2", "a registered function");
+    const put = new j.Expression('($by := {"id": function($n) { $n }, "in": $currency}; ($by.id)(a.b))');
+    for (const bindings of [{ currency: "BRL" }, {}, undefined]) equal(put.evaluateJson(input, bindings), "1", "a value");
   }],
 
   ["evaluate reads the input like JSON.stringify, one level at a time", (j) => {
@@ -2165,6 +2176,15 @@ export const cases = [
     }, "escaped binding");
     priced.registerFunction("rate", () => 0.1);
     equal(priced.reads().input, { country: true, price: true }, "registered");
+    // A variable that only an operator uses is no function that the call may reach (0.41 #3).
+    const net = "$net := function($p) { $p * 2 }";
+    equal(new j.Expression(`(${net}; $net(price) * $rate)`).reads().input, { price: true }, "a call beside a variable");
+    // One put in an object may be, unless the bindings tell the functions.
+    const put = new j.Expression(`(${net}; $by := {"net": $net, "in": $currency}; ($by.net)(price))`);
+    put.registerFunction("other", () => 1);
+    for (const none of [undefined, null]) equal(put.reads(none).input, true, "maybe a function");
+    equal(put.reads({ currency: "BRL" }).input, { price: true }, "a value");
+    equal(put.reads({}).input, { price: true }, "no function");
     equal(new j.Expression("$eval(rule)").reads().everyBinding, true, "everyBinding");
 
     const union = j.unionReads([

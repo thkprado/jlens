@@ -36,7 +36,7 @@ import java.util.StringJoiner;
  */
 public final class Bindings implements AutoCloseable {
     /** No bindings. Closing them does nothing. */
-    public static final Bindings NONE = new Bindings(0, null);
+    public static final Bindings NONE = new Bindings(0, null, null);
 
     /** A host function and its name. */
     record Function(String name, HostFunction implementation) {}
@@ -51,13 +51,19 @@ public final class Bindings implements AutoCloseable {
      * the application's classes with them (0.41 #14).
      */
     final Function[] hosted;
+    /**
+     * The names of the host functions and what they take, {@code null} for none: what an expression
+     * reads of its input depends on the bindings by these alone.
+     */
+    final String signatures;
     private final Cleaner.Cleanable cleanable;
     private volatile boolean closed;
 
-    private Bindings(long handle, Function[] hosted) {
+    private Bindings(long handle, Function[] hosted, String signatures) {
         this.handle = handle;
         this.functions = hosted != null;
         this.hosted = hosted;
+        this.signatures = signatures;
         this.cleanable = handle == 0 ? null : Native.cleanable(this, Native.BINDINGS, handle);
     }
 
@@ -186,13 +192,15 @@ public final class Bindings implements AutoCloseable {
                 }
             });
             byte[] variables = values.isEmpty() ? null : Writer.variables(values);
-            long specBuffer = functions.isEmpty() ? 0 : Native.buffer(specs.toString());
+            String signatures = functions.isEmpty() ? null : specs.toString();
+            long specBuffer = signatures == null ? 0 : Native.buffer(signatures);
             long valueBuffer = 0;
             try {
                 if (variables != null) valueBuffer = Native.buffer(variables);
                 long handle = Native.handle(Native.bindingsNew(specBuffer, valueBuffer));
                 return new Bindings(handle,
-                        functions.isEmpty() ? null : functions.toArray(Function[]::new));
+                        functions.isEmpty() ? null : functions.toArray(Function[]::new),
+                        signatures);
             } finally {
                 if (specBuffer != 0) Native.free(specBuffer);
                 if (valueBuffer != 0) Native.free(valueBuffer);

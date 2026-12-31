@@ -48,7 +48,7 @@ All notable changes are recorded here. The format follows
 - `Schema::observe_all` adds many samples to a schema at once (0.41 #19). `observe` counts again, for each, how many
   of the objects have each field.
 - `cargo xtask growth --schema <revision>` times what a load, an inference and the language service take as their
-  input doubles (0.41 #19), in the 62 forms under `schemas` in `benches/growth.json`. A unit test counts what each looks
+  input doubles (0.41 #19), in the 65 forms under `schemas` in `benches/growth.json`. A unit test counts what each looks
   at, the same on any machine, and fails where twice the input takes more than 2.25 times the looks.
 - `W0104` warns of a byte order mark at the start of an expression (0.41 #20), in `jlens check`, the language
   service and `parse_recover`. An evaluation reads the mark as part of the first name, as jsonata-js does, so
@@ -57,6 +57,13 @@ All notable changes are recorded here. The format follows
   `with_variable_schema` takes too (0.41 #20). In `jlens-lsp`, `config::Schemas` makes the services of the
   entries of `jlens.json` so, `config::Finder` finds the entry of each of many files, and `file` reads the text
   of a file whatever wrote it.
+- `Expression::input_read` tells what to keep of the input of an evaluation with given bindings, for
+  `Document::parse_cut` (0.41 #3). The expression keeps the answer for the first sets of host functions that it is
+  given, so that an application can ask at each evaluation, as the packages' `evaluateJson` does. And
+  `Expression::reads_knowing` tells what an expression reads when some of its host functions are known and others
+  may come.
+- `cargo xtask growth` also times what the analysis under `reads` and `rename` takes as the expression doubles
+  (0.41 #3), in the 34 forms under `reads` in `benches/growth.json`, and a unit test counts what each looks at.
 
 ### Fixed
 
@@ -372,6 +379,32 @@ All notable changes are recorded here. The format follows
   each node took a piece of stack of its own, 156 ms for 6,255 nodes, and all take one, 2.3 ms. What an
   expression reads (`Read`), 100 levels at most, is written and read back with 16 KiB of stack, where it
   took 96.
+- `reads` tells of the fields that an expression with a function of its own reads, where a variable of the
+  application's beside it had it tell of the whole input (0.41 #3), as the call might reach a host function by
+  that variable: `($net := function($p) { $p * 2 }; $net(price) * $rate)` reads `price`. So do the rules with
+  `> $limit` or `& $currency` there, and `($r2 := $round(?, 2); $r2(price))`. A `Document` cut by what many rules
+  read no longer keeps everything for one of them, and a rule of this form over 1.4 MB of text, of which it reads 2
+  fields of 40, takes 1.3 ms with its parse on an Apple M1, where it took 3.2.
+- `evaluateJson` in WebAssembly and `evaluate_json` in Python keep of the text what the expression reads with the
+  bindings that they are given (0.41 #3), as in Java: one that calls a host function, `$sum(items.price) * $tax(100)`,
+  had them parse the text whole. So do `jlens eval`, and evaluations in Java with variables alone.
+- An evaluation over Java maps takes less time where the expression calls a host function (0.41 #3), as the fields that
+  it reads are written ahead for it too: with 1,000 maps of 40 fields, `$sum(items.(price * quantity)) * $rate(country)`
+  took 57% more on an Apple M1 than without the call, and takes as long.
+- `reads` left out what an expression reads through a variable of the tuples that leave a path in parentheses,
+  where a predicate of that path assigns another variable (0.41 #3): of `root.((a@$x)[$exists(%[$y := 0])])#$z{'i': $x.id}`,
+  it did not tell `root.a.id`, and `evaluateJson` gave a result without it.
+- `locals`, of what `reads` gives, lacked two more names that the expression binds (0.41 #3): those of the tuples
+  that leave a block which assigns a variable, as `$a` in `($b := 1; items@$a.price).{"k": $a, "p": %.price}`,
+  and what a transform assigns in a group-by over tuples, in the frame that it has where there is none.
+- `reads`, `sites_with` and the `rename` of the language service take time in proportion to the expression, where they
+  took the square of it, or the memory (0.41 #3). On an Apple M1, `reads` took 0.67 s for 960 steps `[$, a]`, 6.7 KB, and
+  0.60 for 480 variables that `$map` makes of one another, 28 KB, and takes 1.3 and 1.2 ms; `sites_with` over 4.3 KB took
+  1.6 s and 1.2 GB, and takes 40 ms and 76 MB. The new limits are far from what people write: past 65,536 places of
+  the input, a field not read yet reads its object whole, and past a million names in the paths of its sites,
+  `rename` refuses.
+- `W0204` warns of a variable that a block read as an array constructor does not bind for the path that it starts (0.41
+  #3), as `$a` in `([1].[0]; items@$a.price).{"k": $a}`, in jsonata-js too.
 
 ### Changed
 
@@ -474,6 +507,12 @@ All notable changes are recorded here. The format follows
   hundreds of paths, and up to 0.6 µs more where it lists a few.
 - The functions of `jlens_core::stack` that tell how much stack is left are `#[must_use]` (0.41 #21): one whose
   answer is ignored guards nothing.
+- `reads` given bindings, `sites_with`, `uses_of` and `rename` take the host functions that they are given, or that
+  are declared, for all there are (0.41 #3): any other name is a value, wherever it goes, but where it is called. Give
+  them all those that the evaluations have, or ask `reads` without bindings, which holds for any.
+- The analysis under `reads` takes 22% less time on an Apple M1 over the official suite's expressions, and that under
+  `rename` 30% (0.41 #3). Compiling in Java no longer runs it, which took as long as the compile itself: the first
+  evaluation of a JSON text does.
 - `cargo xtask stack-check` follows the calls that it did not see (0.41 #21): those written by the path of a trait,
   as operators or as conversions (`parse`, `into`, `collect`), those of `Deref`, of a trait's own methods and of
   every derived trait, and those through an alias or a generic type. A guard whose answer is ignored counts no

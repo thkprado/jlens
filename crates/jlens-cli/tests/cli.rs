@@ -208,6 +208,14 @@ fn eval_cut_input() {
         &["eval", "--ndjson", "--filter", "a > 1"],
         "{\"a\":2,\"b\":{\"c\":[true]}}\n{\"a\":1,\"b\":null}\n"
     );
+    // The CLI has no function to give, so a name that the expression puts in an object is a value
+    // (0.41 #3): the number that is not JSON is of a field not read.
+    let put = "($by := {'id': function($n) { $n }, 'in': $currency}; ($by.id)(a))";
+    for mode in [&["eval"][..], &["eval", "--ndjson"]] {
+        let args = [mode, &[put]].concat();
+        let out = jlens(&args, Some("{\"a\":2,\"z\":1e999}\n"));
+        assert!(out.lines().any(|line| line == "2"), "{args:?}: {out}");
+    }
 }
 
 /// The options that explain a result apply to a single document, and `--audit-level` only with

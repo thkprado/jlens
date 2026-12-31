@@ -499,7 +499,7 @@ class SourceTest {
     }
 
     /** A map of the application's that counts what is asked of it, by field. */
-    private static final class Asked extends AbstractMap<String, Object> {
+    private static class Asked extends AbstractMap<String, Object> {
         private final Map<String, Object> stored;
         private final Map<String, Integer> asked;
 
@@ -564,6 +564,55 @@ class SourceTest {
         assertEquals(750L, evaluate("$sum(rows[price > 2].price)", input));
         assertEquals("customer 0customer 00", evaluate(
                 "rows[0].(price < 1 and price < 2 ? customer.name & customer.name & price)", input));
+    }
+
+    /** One that is taken for a map that holds its values, as it is {@link Serializable}. */
+    private static final class Held extends Asked implements Serializable {
+        private static final long serialVersionUID = 1;
+
+        Held(Map<String, Object> stored, Map<String, Integer> asked) {
+            super(stored, asked);
+        }
+    }
+
+    @Test
+    void theFieldsReadAreWrittenAheadWithHostFunctionsToo() {
+        // Roadmap 0.41 #3: a call of a host function had the expression read its input whole, by an
+        // analysis that knew no bindings, and a map of more than 16 fields was then asked for each
+        // field that the evaluation reached, by a call back of its own.
+        Map<String, Integer> asked = new HashMap<>();
+        List<Object> rows = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            Map<String, Object> row = new HashMap<>(Map.of("id", i, "price", 3));
+            for (int k = 0; k < 30; k++) row.put("f" + k, k);
+            rows.add(new Held(row, asked));
+        }
+        Map<String, Object> input = Map.of("rows", rows);
+        try (Expression plain = Expression.compile("rows[id = 5].price");
+                Expression put = Expression.compile("($by := {'same': function($n) { $n }, "
+                        + "'in': $limit}; rows[id = 5].($by.same)(price))");
+                Expression calls = Expression.compile("rows[id = 5].price * $rate(1)");
+                Bindings values = Bindings.of(Map.of("limit", 5))) {
+            for (Bindings bindings : List.of(Bindings.NONE, values)) {
+                for (Expression expression : List.of(plain, put)) {
+                    asked.clear();
+                    assertEquals(3L, expression.evaluate(input, bindings));
+                    assertEquals(10, asked.get("price"), expression + " with " + bindings);
+                }
+            }
+            // The first four sets of functions have an analysis of their own, which an
+            // evaluation with one of them finds again, and the others one for any functions.
+            for (int set : new int[] {0, 1, 2, 3, 4, 5, 0, 3, 5}) {
+                try (Bindings bindings = Bindings.builder()
+                        .function("rate", 1, args -> 2)
+                        .function("other" + set, 1, args -> 0)
+                        .build()) {
+                    asked.clear();
+                    assertEquals(6L, calls.evaluate(input, bindings));
+                    assertEquals(set < 4 ? 10 : 1, asked.get("price"), "set " + set);
+                }
+            }
+        }
     }
 
     /** A list of the application's that counts the items asked of it. */
