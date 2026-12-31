@@ -75,7 +75,7 @@ All notable changes are recorded here. The format follows
   one (0.41 #24).
 - `cargo xtask differential` compares what the errors tell besides their code (0.41 #24): their position, token,
   message and values. Its runner changes where jsonata-js places an error, so that both engines tell where it
-  happened. Four processes share the cases: 20,000 take 14 s where they took 45, and one that runs out of memory
+  happened. Four processes share the cases: 20,000 take 17 s where they took 45, and one that runs out of memory
   no longer ends the run.
 
 ### Fixed

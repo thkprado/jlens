@@ -2023,7 +2023,7 @@ The module takes 835 KiB gzipped of its 840, 3 more: the text written with a lim
 
 ### The differential
 
-20,000 cases take 14 s on the Ryzen, where they took 45: jlens evaluates them in up to four threads, and jsonata-js in as many
+20,000 cases take 17 s on the Ryzen, the whole command, where they took 45: jlens evaluates them in up to four threads, and jsonata-js in as many
 processes. Its runner was compared with the one before it over the same 20,000 cases: the same outcomes. 420,000 cases of four
 seeds agree on what their errors tell. The runner had worker threads at first. Two traps of theirs:
 
