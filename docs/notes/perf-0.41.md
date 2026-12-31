@@ -1919,6 +1919,27 @@ the geometric mean. By what is asked: `uses` +7.0%, completions +1.5%, lists of 
 The load, by `cargo xtask ab aaabf2da . --mode schema`: 2,000 definitions 24.1 and 24.3 ms (+0.5%), 300 branches 26.0 and 25.6
 (−1.5%), 100 documents 9.63 and 9.67 (+0.4%).
 
+### Against 0.40.0, item by item
+
+Each item compared itself with the one before it, so what they add up to was in no measure. The same program with 0.40.0 on one
+side, and on the other each commit that changed what a schema answers: medians of 15 rounds, over the 78 of the 99 answers that
+are as long in all of them. Another run of the last column differs from it by up to 3.5 points.
+
+| | Answers | #16 | #17 | #28 | #18 | #19 | #3 | #29 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Warnings | 21 | 0.0% | +3.0% | +12.7% | +12.5% | +10.8% | +10.4% | +12.0% |
+| Completions | 25 | −0.1% | +0.1% | +6.9% | +5.0% | −0.8% | −0.5% | +0.6% |
+| Hovers | 3 | −0.5% | +2.2% | +7.0% | +7.3% | +1.3% | −1.4% | 0.0% |
+| `uses` | 5 | +0.3% | −0.1% | +2.8% | +0.3% | +15.2% | +16.3% | +36.7% |
+| Lists of fields | 3 | +0.8% | +1.0% | +9.8% | +6.5% | −5.0% | −4.9% | −3.9% |
+| Loads | 9 | −19.5% | −19.9% | −17.3% | −17.9% | −18.1% | −18.6% | −18.4% |
+| Compiling | 4 | +0.6% | −0.3% | +0.5% | −0.6% | −10.5% | −11.3% | −10.0% |
+| An inference from 50 samples | 1 | +9.2% | +11.3% | +7.5% | +8.5% | +8.6% | +7.9% | +8.5% |
+| All, with the schemas written back | 78 | −4.9% | −4.1% | +4.3% | +3.2% | +0.6% | +0.4% | +2.5% |
+
+In time these are small: `uses` takes 0.1 to 1.5 µs more a call, over five answers of a few paths, and the warnings of a rule
+with twenty variables 89 µs, where they took 80. #22 measures them again, and decides whether any is worth looking for.
+
 ### The WebAssembly package
 
 852,280 bytes gzipped, where it was 841,350: 832 KiB of the 840. It had come to 864,913, over the budget, and the names that
