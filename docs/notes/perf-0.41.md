@@ -2237,3 +2237,253 @@ for the chain.
 
 As many levels fit as before in V8's main thread and, within 1%, in a worker of 500 KiB. In that worker, before the engine optimizes the
 module, 4 to 9% fewer: 653 parentheses where 696 did, a sum of 684 where 735, 855 filters where 936. The module is 834 KiB gzipped, 1 less.
+
+## #22: the plan's code checked whole
+
+Before is `v0.40.0` (`f36ff944`). After is `f621cce8` for the instructions and `cargo xtask ab`, and `e3405b87` for the packages
+and the tables: between the two, only what an answer of `uses` says of itself changed (below), and the dependencies.
+
+### What was checked
+
+| | How | What it found |
+|---|---|---|
+| Every test program on the M1 | natively, 8 at a time, and built for Intel, 24 at a time (7,795 tests) | two timing tests of `reads`. One took the least of five tries, too few on a loaded machine, and tries up to 50 times now. The other compared nests of different kinds, of which one does more: 3.5 times the time under load, over the bound of 3. Each is now compared with itself, under fewer levels. The final code passes all of them |
+| Each property and test in a release build at 100,000 cases, some at more | 1,857 processes on the M1, 845 s | an answer of `uses` that left paths out without a word (below); a test of a regular expression's limits that held in a debug build alone |
+| `jlens-schema`'s reader and typing | four properties of the reader at 1.6 to 3.2 million cases, and the suites of references, results and robustness at 48,000 to 960,000, 628 s | nothing |
+| The memory with every limit on, and that of `$eval` | 5 processes of 1,000 cases each, in release | nothing |
+| The nine fuzz targets | twice 100 s each, in WSL | nothing |
+| The differential, and that of regular expressions | 20,000 cases each, seed 41022 | no difference, but nine patterns of V8's known bugs |
+| The package in Safari's engine | Node.js's suite, its shell, a page and a worker of WebKit's, the search of #30 | nothing: the worker fails where it did |
+| 3,366 expressions in both versions, by jsonata-js | the results and the errors' codes, places and tokens | each difference is jsonata-js's answer now, or one that `compatibility.md` has |
+
+A property that looks at the peak of the process's memory says nothing after tens of thousands of cases: that of `$eval` failed
+after 33,312, by what the allocator kept of those before. Alone in a new process none of its 16 forms, at 4 MB, takes the process
+past 106 MiB, where 0.40.0 took 64 to 192, and after 3,000 cases it holds 92 to 106 MiB, where 0.40.0 held 256.
+
+### An answer that lacked paths without a word
+
+Where all that an expression reads of a schema is more than an answer may hold, #29 takes the nearest places instead, and `$` says
+that not all are listed. The nearest may be fewer, as of the positions of tuples that are read alike one stands for the others,
+and another is met first. Then they could fit, and the answer did not say so: `changes` would have told as removed a path that the
+other version still had. `$` has the digest of the schema there too now. The property that compares a cut answer with the whole
+one met it after 90,000 cases; at the real limit, 256 MiB, it takes a schema of tuples that passes it by little.
+
+### The instructions of an evaluation
+
+Counted by callgrind under Linux on x86-64, an evaluation being the difference between 300 and 900 of them. Between 20 and 40, a
+case of 3,000 instructions moves by up to 7% from one run to the next.
+
+| Case | `evaluate` | Against a `Document` |
+|---|---:|---:|
+| regex | −24.5% | −29.0% |
+| number formatting | −22.7% | −24.1% |
+| sort + map | −12.9% | −14.0% |
+| strings | −10.2% | −14.1% |
+| recursion | −2.2% | −2.2% |
+| path | +1.0% (31) | +1.8% (29) |
+| index into 10,000 items, index in a variable | −0.0, +0.2% | +0.8, +0.9% (33, 47) |
+| the other ten | −1.1 to +0.1% | −1.2 to −0.1% |
+
+The 30 to 50 instructions more are once for each evaluation, however much it does.
+
+### How the release was measured
+
+On the M1, idle (macOS 27, thermal pressure nominal at each step), with Rust 1.101, Node.js 24.23, Python 3.14.11 and OpenJDK
+25.0.5.1. Both versions were built that day by the same compiler, each with its own `Cargo.lock`. x86-64 is #31's.
+
+A figure of the page is not one to compare with. `Document::from_serialize` read 10.8 µs where the page of 0.40.0 has 9.3, 16%
+more, and no change of the plan touches it: 0.40.0 built again takes 10.9. Three runs of each, in turns, both as they come and
+aligned, and the instructions counted under Linux (141,896 and 141,728) say the same.
+
+### Natively
+
+`cargo xtask ab v0.40.0 f621cce8`, ten rounds, the median:
+
+| Case | `evaluate` | | `document` | | `source` | |
+|---|---:|---:|---:|---:|---:|---:|
+| | aligned | as it comes | aligned | as it comes | aligned | as it comes |
+| path | +2.8% | +0.8% | +6.5% | +3.8% | +1.7% | +1.8% |
+| names over items | +0.5% | −1.3% | +4.1% | −3.9% | −0.3% | −1.4% |
+| filter + aggregate | −0.6% | −2.2% | −1.7% | −4.0% | +0.2% | +0.1% |
+| group-by | −1.1% | −1.1% | −0.3% | −2.9% | +0.2% | −0.2% |
+| sort + map | −13.8% | −15.3% | −14.5% | −16.3% | −11.1% | −11.8% |
+| strings | −11.9% | −12.1% | −15.7% | −16.3% | −8.5% | −7.7% |
+| regex | −30.0% | −31.4% | −34.9% | −35.9% | −26.9% | −26.6% |
+| number formatting | −23.3% | −25.1% | −25.1% | −27.8% | −18.2% | −19.5% |
+| object constructor | −0.3% | +0.1% | −0.7% | −0.5% | +0.2% | +1.1% |
+| transform | −1.5% | −1.0% | −2.3% | −1.2% | −1.8% | +0.5% |
+| recursion | 0.0% | −0.4% | 0.0% | −1.4% | +0.7% | +0.7% |
+| shipping rule | 0.0% | −1.1% | 0.0% | −3.2% | +0.7% | +0.5% |
+| index into 10,000 items | +0.2% | 0.0% | +1.6% | +0.7% | −0.4% | +2.4% |
+| index in a variable | −0.2% | −1.6% | +2.1% | 0.0% | −0.5% | +0.2% |
+| regex over a long text | +0.8% | −2.0% | +2.5% | −2.0% | +0.9% | −0.3% |
+| distinct items | −1.0% | +0.8% | −1.0% | −3.0% | −0.7% | +1.3% |
+| max and min | −0.2% | +0.6% | −1.2% | −4.7% | +0.7% | +0.4% |
+| tuples | +0.8% | −0.8% | +0.9% | −1.4% | +1.3% | +0.9% |
+| host function: number | −6.7% | −5.3% | −8.6% | −7.7% | −4.7% | −3.8% |
+| host function: text | −5.0% | −5.8% | −7.0% | −5.5% | −4.3% | −3.8% |
+| host function: object | −0.4% | −2.0% | −0.7% | −2.9% | −0.4% | −0.4% |
+| host function: long list | −0.7% | −1.8% | −1.8% | −4.2% | +0.6% | +0.6% |
+| host function: callback | +2.0% | −0.8% | +1.1% | −0.3% | +2.1% | −2.2% |
+| 2,000 rules in a row | −13.9% | −17.1% | −18.7% | −19.9% | −14.1% | −14.2% |
+| 2,000 rules in turn | −12.5% | −15.5% | −17.1% | −18.5% | −13.1% | −12.4% |
+| All, the geometric mean | −5.0% | −6.1% | −5.9% | −7.7% | −4.1% | −4.1% |
+
+- What takes less is what the plan changed: a call of a function with a signature (#12), which regular expressions, number
+  formatting, `sort + map` and `strings` make for each item, and the three bindings of each rule.
+- `customer.name` against a `Document` takes 4 to 7 ns more, 108 → 115 aligned and 106 → 110 as it comes, for 29 instructions
+  more. No commit alone has them: they are the looks at the limits (#11) and at the room of the stack (#30), once for each
+  evaluation. The least of the evaluations through a variable of a document, 150 → 157 ns, has them too.
+- `names over items` against a `Document` is +4.1% aligned and −3.9% as it comes: placement.
+- `tuples`, 3.6% more in the page's table than in that of 0.40.0, takes the same in this comparison: placement again.
+
+A schema's load (`--mode schema`), aligned: 2,000 definitions 32.1 → 24.3 ms (−24.3%), 300 branches 26.4 → 26.1 (−1.1%), 100
+documents 13.8 → 9.71 (−29.7%).
+
+### The packages
+
+Python by `python.py ab`, the mean of two comparisons of five rounds; WebAssembly by `compare.mjs`, the median of four runs of
+each module in turns:
+
+| Case | Python, its values | A `Document` | WebAssembly, `evaluate` | `evaluateJson` | `evaluateDocument` | jsonata-js, the control |
+|---|---:|---:|---:|---:|---:|---:|
+| path | −7.9% | −9.5% | −12.0% | −0.1% | −14.3% | 0.0% |
+| names over items | −4.8% | −0.1% | −0.2% | −0.8% | −5.4% | 0.0% |
+| filter + aggregate | −4.5% | +0.9% | +1.5% | −0.3% | −1.3% | −1.1% |
+| group-by | −2.2% | −1.1% | +0.9% | +0.1% | −0.1% | +2.4% |
+| sort + map | −13.2% | −13.9% | −7.5% | −7.1% | −11.5% | −0.3% |
+| strings | −10.6% | −14.7% | −3.2% | −3.7% | −9.8% | −0.6% |
+| regex | −25.0% | −33.0% | −19.8% | −13.5% | −28.1% | −0.6% |
+| number formatting | −19.9% | −26.0% | −14.5% | −2.3% | −19.2% | −0.8% |
+| object constructor | −1.4% | −2.5% | +0.6% | +1.9% | +0.6% | −1.2% |
+| transform | −3.8% | −5.2% | −0.2% | +1.2% | −0.5% | −1.5% |
+| recursion | −1.4% | +1.2% | −4.2% | −4.0% | −4.7% | −3.8% |
+| shipping rule | −1.2% | −0.4% | +0.7% | −0.4% | +0.2% | −0.9% |
+| index into 10,000 items | −10.1% | −11.2% | −11.1% | +0.4% | −15.0% | −3.7% |
+| index in a variable | −11.6% | −13.1% | −10.4% | +0.4% | −16.7% | −0.2% |
+| regex over a long text | −4.0% | −4.4% | −3.3% | −3.4% | −3.0% | 0.0% |
+| distinct items | −4.8% | −3.0% | +0.2% | −0.6% | −2.7% | +0.1% |
+| max and min | −2.1% | +0.6% | +0.9% | −0.2% | −0.6% | −0.3% |
+| tuples | −3.0% | −2.2% | −0.7% | −0.9% | −2.2% | −0.9% |
+| All, the geometric mean | −7.6% | −8.2% | −4.8% | −1.9% | −7.8% | −0.8% |
+
+- The smallest evaluations of the packages take less, as mimalloc 3.7.3 does (#5): 0.04 µs of each call from Python.
+- jsonata-js, the control in the same process, is within 1.5% but in `recursion`, `index into 10,000 items` and `group-by`.
+
+Java by `cargo xtask java-compare ab`, five rounds of each JAR in turns (three for the rules that filter a list), the median:
+
+| | Rows | Geometric mean | From, to |
+|---|---:|---:|---|
+| The eighteen cases, from a `Document`, from its text, from Java objects and from theirs | 72 | −4.8% | −32.4% (`regex`, `Document`), +3.3% (`names over items`, `Document`) |
+| The spike's documents, the same four ways | 40 | −4.1% | −16.1% (`$count(items)`), +4.1% (`$sum(items.price)`) |
+| 2,000 rules, in a row and in turn | 4 | −18.1% | against a `Document` 1.56 → 1.20 µs in a row and 1.77 → 1.44 in turn; objects 2.92 → 2.43 and 3.49 → 3.01 |
+| The same on 1, 2, 4 and 8 threads, evaluations a second | 16 | +21.8% | +7.9%, +31.5% |
+| 49 rules that filter a list of 1, 19 or 141 items, with a Java function called for each item and without | 6 | −26.4% | −17.2%, −36.8% |
+| The same rules as the tasks of a pool of 1 to 200 threads, and of virtual ones | 75 | −22.3% | −12.0%, −34.3% |
+| `$sum(items.price)` of a text on 1 to 8 threads and 1,000 virtual ones, evaluations a second | 10 | +0.3% | within what the runs differ |
+
+`$sum(items.price)` against a `Document` of 1,000 items is the one row that rose by more than its runs differ, 7.63 → 7.94 µs. The
+native programs say what it is, seven rounds on new copies of each: 3.3% less as they come, and 3.6% more aligned. So do two
+others that walk a list for a field, `$sum(items.id)` (−3.2 and +3.9%) and `names over items` (−3.0 and +4.3%): where the loop
+falls, which takes 7.5 ns an item.
+
+The table of the page takes the faster of two JVMs. They were up to 10% apart where a time is over a microsecond (`object
+constructor`, 54.2 and 59.7), and more under it (`path` 0.20 and 0.30, the index into 10,000 items 0.32 and 0.41). Both other
+engines ran in the same JVMs: jsonata-java within 11% of its columns, and 9% under them in evaluations a second;
+jsonata-jvm-compiler within 5%, but `strings` (7.4 → 6.0 µs) and the index in a variable, 35 µs in both JVMs, as in those of 0.38
+and 0.40, where its column has 6.8.
+
+### The other engines
+
+Only `jsonatapy` had a new version, 2.3.5 of 2026-12-23. It takes 28 to 53% less time than 2.3.4 on eleven of the eighteen cases
+over Python's values, and 19 to 70% less on nine over its converted input. It reads a field of a whole list of dicts in one call,
+runs more forms of a path in its bytecode, and adds a list of numbers up in one pass. jlens led on fifteen cases over Python's
+values and leads on eleven; over a `Document` on sixteen, and on fourteen.
+
+| µs | jsonatapy 2.3.4 | 2.3.5 | jlens 0.40.0 | 0.41.0 |
+|---|---:|---:|---:|---:|
+| path | 0.5 | 0.4 | 0.5 | 0.5 |
+| names over items | 15.3 | 8.3 | 14.3 | 13.6 |
+| filter + aggregate | 61 | 34 | 39 | 37 |
+| group-by | 90 | 54 | 68 | 66 |
+| sort + map | 295 | 139 | 174 | 152 |
+| max and min | 57 | 28 | 39 | 38 |
+| max and min, converted once | 37 | 11.0 | 12.6 | 12.6 |
+
+Its `max and min` over Python's values took 26 µs in one run of three and 37 in the others, and 27.4 to 27.6 in four more made for
+it: the page has the median of all seven for each of its cases, and of three for jlens, whose runs agreed.
+
+jlens's Python package looks each field up in one dict at a time, a call of the core's for each, 200 of them in `names over
+items`. The WebAssembly package is given the items of a list with the fields the expression reads of them, in one call, by what
+`reads` knows. Doing so in Python is a candidate for 0.42.
+
+### Many rules in turn
+
+The program of `cargo xtask ab` with `mimalloc`, over 2,000 to 16,000 rules of the shape of `cases.json`; nanoseconds a rule, the
+median of three rounds in turns:
+
+| Rules | In a row, 0.40.0 | 0.41.0 | | In turn, 0.40.0 | 0.41.0 | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2,000 | 1,301 | 1,109 | −14.8% | 1,401 | 1,228 | −12.3% |
+| 4,000 | 1,296 | 1,111 | −14.3% | 1,939 | 1,749 | −9.8% |
+| 8,000 | 1,307 | 1,109 | −15.1% | 2,172 | 2,020 | −7.0% |
+| 16,000 | 1,299 | 1,111 | −14.5% | 2,272 | 2,135 | −6.0% |
+
+What a rule takes to run is 0.14 to 0.19 µs less, however many there are. What it takes to be read again, once they no longer fit
+in the caches, is what it was, 1.0 µs with 16,000, and is now half of the time: the set of rules of 0.42 is what runs fewer of
+them.
+
+### The language service's everyday answers
+
+The program of #29, both versions in one, built anew with the project's versions, the medians of 21 rounds and twice, over the 77
+answers that say the same in both:
+
+| | Answers | #29 | Now, twice |
+|---|---:|---:|---:|
+| Warnings | 21 | +12.0% | +7.6, +8.6% |
+| Completions | 25 | +0.6% | +0.1, +0.4% |
+| Hovers | 3 | 0.0% | −1.5, −0.8% |
+| `uses` | 4 | +32.0% | +26.6, +30.6% |
+| Lists of fields | 3 | −3.9% | −4.4, −4.0% |
+| Loads | 9 | −18.4% | −18.8, −18.4% |
+| Compiling | 4 | −10.0% | −12.9, −13.0% |
+| An inference from 50 samples | 1 | +8.5% | +9.3, +9.1% |
+| All, with the schemas written back | 77 | +2.0% | −0.1, +0.5% |
+
+None is worth looking for. `uses` takes 0.2 µs more for `customer.name` (0.72 → 0.92) and 1.6 for `$` over the store's order (4.42
+→ 5.97), some 0.1 µs a path, by the table of #29 half of it #19's and half #29's; the warnings of the guide's rule 3 (36.5 →
+39.6), and of one of twenty variables 7 (81.8 → 89.0). An editor asks once for each key, and an application once for each
+expression that it keeps.
+
+Two answers of `uses` are much shorter than in 0.40.0, by what #16 and #28 decided, and are not in the table: 12 paths for `$`
+over Zarf's schema, 660 before, and 4 for a glossary's, 17 before. Each tells what a value is by an `if` with its `then`, or by a
+branch, that some values need not meet: 0.40.0 told it of all of them. Completion and the list of fields have it still, as what
+some of the values have.
+
+In WebAssembly, by the program of #28, five processes of each module in turns, twice, in milliseconds:
+
+| | 0.40.0 | 0.41.0 | |
+|---|---:|---:|---:|
+| Loading 2,000 definitions | 67.6 | 64.6 | −4.5% |
+| Loading 300 branches | 51.5 | 54.4 | +5.6% |
+| Loading 60 definitions | 1.97 | 1.89 | −4.4% |
+| A diagnosis | 0.045 | 0.056 | +23.4% |
+| A completion | 0.058 | 0.070 | +19.4% |
+| A hover | 0.051 | 0.042 | −17.9% |
+| The list of the fields | 0.892 | 0.911 | +2.1% |
+| `uses` | 0.052 | 0.056 | +8.6% |
+| Inferring from 300 samples | 1.11 | 1.25 | +12.3% |
+
+There the crate is optimized for its size since #16, for a module that is within its budget.
+
+### The sizes
+
+| | 0.40.0 | 0.41.0 |
+|---|---:|---:|
+| The `.wasm`, gzipped (its limit is 840) | 791 KiB | 834 KiB |
+| `jlens.global.js`, gzipped | 1,129 KiB | 1,170 KiB |
+| The JAR | 14.0 MB | 16.4 MB |
+| A wheel for an Apple M1 | 1.49 MB | 1.59 MB |
+
+The archives of the command, those of CI's run of `f621cce8`, are 11 to 14% larger. In the JAR, the libraries for ARM64 are 13.5
+to 15.4% larger, those for x86-64 18.3 to 21.4%, as they are aligned (#27, 0.4 MB of the 2.4), and the classes 18.8%.

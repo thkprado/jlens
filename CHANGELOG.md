@@ -510,27 +510,29 @@ All notable changes are recorded here. The format follows
 - `format_json` takes 12 to 24% less time for records on an Apple M1, a third of it for long texts, and 23 to 46%
   less when it indents them (0.41 #13). `clone_json` takes 7 to 36% less for records, and 16% more for a value
   nested 1,000 levels deep; `$string` takes 1 to 12% less for records, and a third of the time for long texts.
-- Loading a JSON Schema takes 25 to 29% less time on an Apple M1 (0.41 #16, #28): 2,000 definitions that lead back
-  to one another 24.2 ms, where they took 32.3, and a schema in 100 documents 9.7 ms, where it took 13.8. One of 300
-  branches, each with fields of its own, takes as long as it did. In the WebAssembly package a load takes from 5%
-  less to 6% more, and a diagnosis, a completion or a hover 15 to 24% more, 9 to 12 µs, as the part that reads
-  schemas is now optimized for its size alone, so that the module grows less.
+- Loading a JSON Schema takes 24 to 30% less time on an Apple M1 (0.41 #16, #28): 2,000 definitions that lead back
+  to one another 24.3 ms, where they took 32.1, and a schema in 100 documents 9.7 ms, where it took 13.8. One of 300
+  branches, each with fields of its own, takes as long as it did. In the WebAssembly package, where the part that
+  reads schemas is now optimized for its size alone, so that the module grows less, a load takes from 5% less to 6%
+  more, a diagnosis or a completion 19 to 23% more, 11 to 12 µs, and a hover 18% less.
 - `jlens schema result`, `LanguageService::result_type` and a hover tell `integer` of a number that surely has
   no fraction, and `number` of one that may have (0.41 #17): `$count(items)` is an `integer`, and so is
   `qty * 2` where `qty` is.
 - Answers of `uses` kept from an older version have to be made again before they are compared (0.41 #17), as
   they lack what this one tells: `changes` would find it added. In Rust, `Use` and `UseChanges` have a field
   more, `min_items`, which code that writes one whole has to give.
-- The warnings about a rule take 1 to 7% more time to find (0.41 #17), 1.9 µs for one of 1.4 KB on an Apple M1,
-  and those about one with a transform a third less. `*` and `**` over an object of many fields take time in
-  proportion to them, and so does the completion after them: with 1,600 fields the warnings about `x.*` took
-  1.45 ms, and take 0.23.
-
+- Where the language service tells the same as in 0.40.0, a completion, a hover and the list of fields take the time
+  they did, in the geometric mean over a small schema and eight real ones on an Apple M1 (0.41 #22). The warnings
+  about a rule take 8% more, 3 µs for one of 1.4 KB, and a third less for one with a transform or with mistakes, and
+  `uses` 0.2 to 1.6 µs more for a rule over the small schema. Where `uses` tells more it takes longer: 243 µs for the
+  330 paths of a GitHub workflow, where it took 87 for 161.
+- `*` and `**` over an object of many fields take time in proportion to them (0.41 #17), and so does the completion
+  after them: with 1,600 fields the warnings about `x.*` took 1.45 ms, and take 0.23.
 - `Shape` and `ListedField` have a field more in Rust, `some_values`, and Java's record `ListedField` a
   component more, `someValues`, after `typeSummary` (0.41 #28): code that writes one whole has to give it.
-- A completion takes up to 8% more time (0.41 #28), and longer where a schema tells more than it did: 13 µs on an
-  Apple M1 for the 23 fields of a component of Zarf's schema, of which it offered none. The list of the fields of an
-  object with thousands of them takes time in proportion to them: 48 ms for 20,000, where it took 443.
+- A completion takes longer where a schema tells more than it did (0.41 #28): 13 µs on an Apple M1 for the 23 fields
+  of a component of Zarf's schema, of which it offered none. The list of the fields of an object with thousands of
+  them takes time in proportion to them: 48 ms for 20,000, where it took 443.
 - `CaptureLimits` has a field more in Rust, `max_captured`, and Java's record a component more, `maxCaptured`,
   after `maxSource` (0.41 #18); its constructor of six stays. Read from JSON, a limit that is not there has its
   default. Java's record `AuditNode.Comparison` has two components more: a record pattern names four,
@@ -545,9 +547,6 @@ All notable changes are recorded here. The format follows
   schema lacks is warned about without one.
 - No path that `uses` and `Schema::fields` list has more than a thousand steps under a value read whole, as no value nests
   more (0.41 #19).
-- Over a small schema and eight real ones (0.41 #19), a completion takes 6% less time in the geometric mean, and the list
-  of fields 10 to 22% less; warnings and a load take as long as they did. `uses` takes 1 to 8% more where it lists
-  hundreds of paths, and up to 0.6 µs more where it lists a few.
 - The functions of `jlens_core::stack` that tell how much stack is left are `#[must_use]` (0.41 #21): one whose
   answer is ignored guards nothing.
 - `reads` given bindings, `sites_with`, `uses_of` and `rename` take the host functions that they are given, or that
@@ -571,9 +570,6 @@ All notable changes are recorded here. The format follows
   hundreds of levels deep takes 1 to 9% more in the first and 7 to 15% more in the second, to look at the engine's stack.
 - `Use`, `ListedField` and `UseChanges` have a field more in Rust, `omitted`, and Java's records of those names a
   component more, the last (0.41 #29): code that writes one whole has to give it.
-- `uses` takes up to 0.5 µs more over a small schema on an Apple M1, and 5% more over real ones read whole (0.41 #29):
-  242 µs for the 330 paths of a GitHub workflow, where it took 230. In the geometric mean a completion and the list of
-  fields take 1 to 2% more, and the warnings, a hover and a load as long as they did.
 - The web editor example shows the inputs, the expression, its result and the explanation at once in a window of
   1280x720, where the result was below the fold. The input document, the bindings and the schema overrides are JSON
   editors in tabs, with colors, folding and the error underlined, and an error marks its tab; and a selector in the header

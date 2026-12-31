@@ -227,18 +227,18 @@ An application that keeps its state in Rust types and evaluates a few expression
 changes needs no `serde_json::Value` in between: `Document::from_serialize` serializes any
 `Serialize` value straight into a document
 ([ADR 0019](../adr/0019-documents-from-rust-values.md)). It builds the document that
-`Document::new(&serde_json::to_value(&state)?)` builds, in less than half the time, and fails
+`Document::new(&serde_json::to_value(&state)?)` builds, in about half the time, and fails
 where `to_value` fails (a map key that is not a string, number or boolean, say).
 
 ```rust,ignore
 {{#include ../../../crates/jlens-core/tests/guide.rs:from_serialize}}
 ```
 
-An application that evaluates only once or twice per state can skip the document: a
+An application that evaluates only a few times per state can skip the document: a
 [`Source`](#other-input-representations) written over its types reads only the fields an
 expression reaches, and `Expression::evaluate_source` evaluates against it. For ten records of
-twenty fields, one expression takes 3.7 µs that way, against 19 µs for building the document and
-evaluating; by four expressions the two are close, and by ten the document is faster
+twenty fields, one expression takes 1.5 µs that way, against 11.6 µs for building the document and
+evaluating; four take half the time that they take with the document, and ten take about the same
 ([Performance](../architecture/performance.md#documents-built-from-rust-values)).
 
 A variable of `Bindings` is a `serde_json::Value`, and each evaluation against a document converts
