@@ -35,6 +35,11 @@ import java.util.Map;
  *     which have their own paths, are required too, and the arrays among them always have an
  *     item
  * @param minItems the fewest items the array has; {@code null} when it may be empty, or is not one
+ * @param omitted what is left out of this entry, as an answer that says at each path what a
+ *     definition says once may be much larger than the schema: the components, by their names in
+ *     JSON ({@code enum}, {@code domain}, {@code format}), each with a digest of what it says. Two
+ *     entries with the same digest say the same. At {@code $}, {@code paths} tells that not every
+ *     path is in the answer, with a digest of the whole schema. Empty when nothing is left out
  */
 public record Use(
         boolean unknown,
@@ -45,9 +50,11 @@ public record Use(
         String domain,
         String format,
         Boolean required,
-        Long minItems) {
-    /** Copies {@code types} and {@code enumeration}. */
+        Long minItems,
+        Map<String, String> omitted) {
+    /** Copies {@code types}, {@code enumeration} and {@code omitted}. */
     public Use {
+        omitted = Json.sorted(omitted, "omitted");
         types = List.copyOf(types);
         // An enumeration may list `null`, which `List.copyOf` refuses.
         if (enumeration != null) {
@@ -59,7 +66,7 @@ public record Use(
     static Use of(Object value) {
         Map<String, Object> members = Json.object(value, "what the schema says of a path");
         Json.only(members, "what the schema says of a path", "unknown", "whole", "types", "enum",
-                "closed", "domain", "format", "required", "minItems");
+                "closed", "domain", "format", "required", "minItems", "omitted");
         List<String> types = new ArrayList<>();
         List<?> listed = Json.member(members, "types", List.class);
         if (listed != null) {
@@ -80,7 +87,22 @@ public record Use(
                 Json.member(members, "domain", String.class),
                 Json.member(members, "format", String.class),
                 Json.member(members, "required", Boolean.class),
-                items(Json.member(members, "minItems", BigDecimal.class)));
+                items(Json.member(members, "minItems", BigDecimal.class)),
+                omitted(members));
+    }
+
+    /** What an entry with these {@code members} leaves out, by name. */
+    static Map<String, String> omitted(Map<String, Object> members) {
+        Map<String, String> omitted = new LinkedHashMap<>();
+        if (members.containsKey("omitted")) {
+            Json.object(members.get("omitted"), "omitted").forEach((name, digest) -> {
+                if (!(digest instanceof String text)) {
+                    throw new IllegalArgumentException("a digest must be a string, not " + digest);
+                }
+                omitted.put(name, text);
+            });
+        }
+        return omitted;
     }
 
     /** A number of items as {@code minItems} has it, {@code null} when it is absent. */
@@ -105,6 +127,7 @@ public record Use(
         if (format != null) members.put("format", format);
         if (required != null) members.put("required", required);
         if (minItems != null) members.put("minItems", minItems);
+        if (!omitted.isEmpty()) members.put("omitted", omitted);
         return members;
     }
 

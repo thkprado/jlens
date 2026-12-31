@@ -102,6 +102,53 @@ class UsesTest {
         }
     }
 
+    /** A schema of 1,500 fields that each have the 400 values of one definition. */
+    private static Schema codes(String first) {
+        List<Object> codes = new ArrayList<>(List.of(first));
+        for (int i = 1; i < 400; i++) codes.add("%04d".formatted(i));
+        Map<String, Object> fields = new HashMap<>();
+        for (int i = 0; i < 1_500; i++) {
+            fields.put("f%04d".formatted(i), Map.of("$ref", "#/$defs/code"));
+        }
+        return Schema.fromJson(Json.write(Map.of("type", "object", "properties", fields,
+                "$defs", Map.of("code", Map.of("enum", codes)))));
+    }
+
+    /** What an answer leaves out of what a definition says for many places (0.41 #29). */
+    @Test
+    void whatAnAnswerLeavesOut() {
+        try (Schema before = codes("0000");
+                Schema after = codes("last");
+                LanguageService old = LanguageService.of(before);
+                LanguageService current = LanguageService.of(after);
+                Expression expression = Expression.compile("$")) {
+            Uses uses = old.uses(expression);
+            Use first = uses.input().get("f0000");
+            Use last = uses.input().get("f1499");
+            assertEquals(400, first.enumeration().size());
+            assertEquals(Map.of(), first.omitted());
+            assertNull(last.enumeration());
+            assertTrue(last.closed());
+            assertEquals(List.of("enum"), List.copyOf(last.omitted().keySet()));
+            assertTrue(last.omitted().get("enum").matches("[0-9a-f]{16}"));
+            assertEquals(uses, Uses.fromJson(uses.toJson()));
+            ListedField listed = old.fields().getLast();
+            assertEquals("f1499", listed.path());
+            assertEquals(last.omitted(), listed.omitted());
+            assertEquals(listed, ListedField.of(Json.parse(Json.write(listed.tree()))));
+
+            UsesChanges changes = uses.changes(current.uses(expression));
+            UsesChanges.UseChanges told = changes.input().changed().get("f0000");
+            assertEquals(List.of("last"), told.enumeration().added());
+            assertEquals(List.of(), told.omitted());
+            UsesChanges.UseChanges left = changes.input().changed().get("f1499");
+            assertNull(left.enumeration());
+            assertEquals(List.of("enum"), left.omitted());
+            assertEquals(changes, UsesChanges.fromJson(changes.toJson()));
+            assertTrue(uses.changes(Uses.fromJson(uses.toJson())).isEmpty());
+        }
+    }
+
     /** The JSON form of a span, as the C API writes it. */
     private static Map<String, Object> span(Span span) {
         Map<String, Object> out = new java.util.LinkedHashMap<>();
@@ -284,10 +331,10 @@ class UsesTest {
             assertNull(name.enumeration());
             assertFalse(name.required());
             assertEquals("countries", uses.input().get("customer.country").domain());
-            assertEquals(new Use(true, true, List.of(), null, false, null, null, null, null),
+            assertEquals(new Use(true, true, List.of(), null, false, null, null, null, null, Map.of()),
                     uses.input().get("nope"));
             // One of its values is an object, whose fields the schema does not name.
-            assertEquals(new Use(true, false, List.of(), null, false, null, null, false, null),
+            assertEquals(new Use(true, false, List.of(), null, false, null, null, false, null, Map.of()),
                     uses.input().get("status.*"));
             assertNull(uses.input().get("$").required());
             // The answer cannot be changed, and its text gives it back.
@@ -431,7 +478,7 @@ class UsesTest {
     /** An answer whose one path has {@code enumeration}. */
     private static Uses uses(List<Object> enumeration) {
         return new Uses(Map.of("a", new Use(false, false, List.of(), enumeration, false, null,
-                null, null, null)), Map.of(), false);
+                null, null, null, Map.of())), Map.of(), false);
     }
 
     @Test

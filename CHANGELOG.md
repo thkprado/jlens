@@ -48,8 +48,9 @@ All notable changes are recorded here. The format follows
 - `Schema::observe_all` adds many samples to a schema at once (0.41 #19). `observe` counts again, for each, how many
   of the objects have each field.
 - `cargo xtask growth --schema <revision>` times what a load, an inference and the language service take as their
-  input doubles (0.41 #19), in the 65 forms under `schemas` in `benches/growth.json`. A unit test counts what each looks
-  at, the same on any machine, and fails where twice the input takes more than 2.25 times the looks.
+  input doubles (0.41 #19), in the 86 forms under `schemas` in `benches/growth.json`. A unit test counts what each looks
+  at, the same on any machine, and fails where twice the input takes more than 2.25 times the looks, or gives an answer
+  more than 2.25 times as long.
 - `W0104` warns of a byte order mark at the start of an expression (0.41 #20), in `jlens check`, the language
   service and `parse_recover`. An evaluation reads the mark as part of the first name, as jsonata-js does, so
   that `total` is a field that the input does not have; the rest of the text is checked as if it were not there.
@@ -64,6 +65,12 @@ All notable changes are recorded here. The format follows
   may come.
 - `cargo xtask growth` also times what the analysis under `reads` and `rename` takes as the expression doubles
   (0.41 #3), in the 34 forms under `reads` in `benches/growth.json`, and a unit test counts what each looks at.
+- `uses` and the list of fields tell what they leave out (0.41 #29). Where a schema says the same at length in very
+  many places, an entry has in `omitted` the names of the members that it leaves out, each with a digest, by which
+  `changes` still compares two answers; and `$` tells there that not every path is listed. The guide has [both
+  limits](docs/src/guides/schema.md#how-large-an-answer-may-be), which none of the 1,084 schemas of SchemaStore
+  reaches. In Rust these are `Use::omitted`, `ListedField::omitted` and, for what changed and is not told,
+  `UseChanges::omitted`; Java and TypeScript have them by the same name.
 
 ### Fixed
 
@@ -405,6 +412,17 @@ All notable changes are recorded here. The format follows
   `rename` refuses.
 - `W0204` warns of a variable that a block read as an array constructor does not bind for the path that it starts (0.41
   #3), as `$a` in `([1].[0]; items@$a.price).{"k": $a}`, in jsonata-js too.
+- What `uses` and the list of fields give is in proportion to the schema or has a limit, and so are the time and the
+  memory that they take (0.41 #29). A schema says once what every place that refers to a definition has, and an answer
+  said it at each: 1,000 fields that refer to one list of 1,000 values, in a schema of 39 KB, had 11 MB of JSON, and
+  have 3.9, and 8,000 fields of 8,000 values have 4.9. A million paths, those of 1,000 fields that each take the same
+  1,000 patterns, took `uses` 2.9 s and 439 MB on an Apple M1: the half nearest to the input is listed, in 0.6 s. And a
+  definition that stands for many others is read once for all the places that refer to it: the fields of 1,000
+  definitions, each of which may lead to any of them, took 312 ms to list, and take 1.6.
+- A completion says at most 1 MiB again of what the definitions of the fields say, and past it the beginning of each
+  part (0.41 #29). The documentation of 1,000 fields that refer to one list of 1,000 values took 95 ms on an Apple M1,
+  and 16 MB of JSON, at each key pressed, and takes 2.5 ms and 1.1 MB; 1,000 definitions that are each its own object
+  or the next took 14 s, and take 0.2. A hover, over one field, still tells it all.
 
 ### Changed
 
@@ -517,6 +535,11 @@ All notable changes are recorded here. The format follows
   as operators or as conversions (`parse`, `into`, `collect`), those of `Deref`, of a trait's own methods and of
   every derived trait, and those through an alias or a generic type. A guard whose answer is ignored counts no
   more. Its head says what it still does not see.
+- `Use`, `ListedField` and `UseChanges` have a field more in Rust, `omitted`, and Java's records of those names a
+  component more, the last (0.41 #29): code that writes one whole has to give it.
+- `uses` takes up to 0.5 µs more over a small schema on an Apple M1, and 5% more over real ones read whole (0.41 #29):
+  242 µs for the 330 paths of a GitHub workflow, where it took 230. In the geometric mean a completion and the list of
+  fields take 1 to 2% more, and the warnings, a hover and a load as long as they did.
 
 ### Security
 

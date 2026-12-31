@@ -346,6 +346,9 @@ fn said(entry: &Use) -> String {
     if let Some(least) = entry.min_items {
         parts.push(format!("minItems {least}"));
     }
+    if !entry.omitted.is_empty() {
+        parts.push(format!("left out: {}", names(entry.omitted.keys())));
+    }
     if parts.is_empty() {
         return "any".to_owned();
     }
@@ -380,6 +383,8 @@ fn members(change: &UseChanges) -> String {
             .min_items
             .as_ref()
             .map(|change| format!("minItems {}", sides(change, u64::to_string))),
+        (!change.omitted.is_empty())
+            .then(|| format!("{} (left out)", names(change.omitted.iter()))),
     ]
     .into_iter()
     .flatten()
@@ -396,6 +401,11 @@ fn sides<T>(change: &Change<T>, show: impl Fn(&T) -> String) -> String {
 fn types(types: &[JsonType]) -> String {
     let names: Vec<&str> = types.iter().map(|t| t.name()).collect();
     names.join(" | ")
+}
+
+/// The names of members that an answer leaves out.
+fn names<'n>(omitted: impl Iterator<Item = &'n String>) -> String {
+    omitted.map(String::as_str).collect::<Vec<_>>().join(", ")
 }
 
 fn list(values: &[Value]) -> String {

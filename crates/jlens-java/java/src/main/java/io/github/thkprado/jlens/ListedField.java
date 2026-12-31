@@ -33,6 +33,9 @@ import java.util.Map;
  * @param format its string format, or {@code null}
  * @param extensions its own {@code x-} keywords, as written, which jlens does not read: those
  *     of its place first, then those of the definitions it refers to
+ * @param omitted what is left out of this entry, as {@link Use#omitted()} tells: {@code label},
+ *     {@code description} and {@code extensions} too, of which those of its place that are short
+ *     are kept
  */
 public record ListedField(
         String path,
@@ -46,8 +49,9 @@ public record ListedField(
         boolean closed,
         String domain,
         String format,
-        Map<String, Object> extensions) {
-    /** Copies {@code types}, {@code enumeration} and {@code extensions}. */
+        Map<String, Object> extensions,
+        Map<String, String> omitted) {
+    /** Copies {@code types}, {@code enumeration}, {@code extensions} and {@code omitted}. */
     public ListedField {
         types = List.copyOf(types);
         // An enumeration may list `null`, and an extension be `null`, which `copyOf` refuses.
@@ -55,6 +59,7 @@ public record ListedField(
             enumeration = Collections.unmodifiableList(new ArrayList<>(enumeration));
         }
         extensions = Collections.unmodifiableMap(new LinkedHashMap<>(extensions));
+        omitted = Json.sorted(omitted, "omitted");
     }
 
     /** The fields of the JSON array the C API replies with. */
@@ -72,7 +77,8 @@ public record ListedField(
         String what = "a listed field";
         Map<String, Object> members = Json.object(value, what);
         Json.only(members, what, "path", "typeSummary", "someValues", "types", "required",
-                "label", "description", "enum", "closed", "domain", "format", "extensions");
+                "label", "description", "enum", "closed", "domain", "format", "extensions",
+                "omitted");
         List<String> types = new ArrayList<>();
         List<?> listed = Json.member(members, "types", List.class);
         if (listed != null) {
@@ -101,7 +107,8 @@ public record ListedField(
                 Json.flag(members, "closed"),
                 Json.member(members, "domain", String.class),
                 Json.member(members, "format", String.class),
-                extensions);
+                extensions,
+                Use.omitted(members));
     }
 
     /** The JSON form as a value: the members that are set, in the order every package writes. */
@@ -119,6 +126,7 @@ public record ListedField(
         if (domain != null) members.put("domain", domain);
         if (format != null) members.put("format", format);
         if (!extensions.isEmpty()) members.put("extensions", extensions);
+        if (!omitted.isEmpty()) members.put("omitted", omitted);
         return members;
     }
 }

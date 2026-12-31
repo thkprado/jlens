@@ -1038,6 +1038,57 @@ fn schema_uses_and_changes_of_the_shared_cases() {
     insta::assert_snapshot!("schema_changes_text", text);
 }
 
+/// What an answer leaves out of what a large schema says again and again is told by its name, and that
+/// it changed (0.41 #29).
+#[test]
+fn schema_changes_tells_what_an_answer_leaves_out() {
+    use serde_json::{Map, Value, json};
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("omitted");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (version, first) in [("old", "0000"), ("new", "last")] {
+        let others = (1..400).map(|i| json!(format!("{i:04}")));
+        let codes: Vec<Value> = std::iter::once(json!(first)).chain(others).collect();
+        let code = json!({"$ref": "#/$defs/code"});
+        let mut fields: Map<String, Value> = (0..1_500)
+            .map(|i| (format!("f{i:04}"), code.clone()))
+            .collect();
+        if version == "new" {
+            fields.insert("g".to_owned(), code);
+        }
+        let schema =
+            json!({"type": "object", "properties": fields, "$defs": {"code": {"enum": codes}}});
+        let name = format!("{version}.schema.json");
+        std::fs::write(dir.join(&name), schema.to_string()).unwrap();
+        let uses = stdout(&dir, &["schema", "uses", "$", "--schema", &name]);
+        std::fs::write(dir.join(format!("{version}.uses.json")), uses).unwrap();
+    }
+    let args = ["schema", "changes", "old.uses.json", "new.uses.json"];
+    let text = stdout(&dir, &args);
+    let line = |start: &str| {
+        text.lines()
+            .find(|line| line.trim_start().starts_with(start))
+    };
+    assert_eq!(
+        line("changed  f0000"),
+        Some(r#"  changed  f0000: enum added "last", removed "0000""#)
+    );
+    assert_eq!(
+        line("changed  f1499"),
+        Some("  changed  f1499: enum (left out)")
+    );
+    assert_eq!(
+        line("added"),
+        Some("  added    g: string, closed, optional, left out: enum")
+    );
+    let json = stdout(&dir, &[&args[..], &["--json"]].concat());
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        json["input"]["changed"]["f1499"],
+        json!({"omitted": ["enum"]})
+    );
+}
+
 /// The recursive schema that every package answers the same about (roadmap 0.33 #12).
 #[test]
 fn schema_uses_and_changes_of_the_shared_recursive_schema() {

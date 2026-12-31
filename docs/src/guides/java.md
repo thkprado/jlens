@@ -962,7 +962,9 @@ each field an expression reads, and `changes` compares two such answers (the
   same for each variable; and `everyBinding()`. A `Use` has what the schema says of the path:
   `types()`, `enumeration()` and `closed()`, `domain()`, `format()`, `required()`, `minItems()`,
   and `unknown()` for a field the schema does not declare. The values of an enumeration are JSON
-  values: a `String`, a `BigDecimal`, a `Boolean`, `null`, a `List` or a `Map`.
+  values: a `String`, a `BigDecimal`, a `Boolean`, `null`, a `List` or a `Map`. `omitted()` has the
+  digests of what the entry leaves out, empty but over a schema that says the same in very many
+  places ([how large an answer may be](schema.md#how-large-an-answer-may-be)).
 - **`toJson()` and `Uses.fromJson`** write and read the JSON form, the one every jlens package
   gives: keep it beside the expression. Compare two answers with `changes` or `equals`, not by
   their text.
@@ -971,8 +973,9 @@ each field an expression reads, and `changes` compares two such answers (the
   of `bindings()` are `PathChanges`: the paths `added()` and `removed()`, each with its `Use`,
   and the paths `changed()`, each with a `UseChanges` whose components are `null` where
   nothing changed and a `Change` with `before()` and `after()` where something did; an
-  enumeration also gives the values `added()` and `removed()`. `toJson()` writes the form of
-  the other packages, in which the two sides are `old` and `new`.
+  enumeration also gives the values `added()` and `removed()`, and `omitted()` the names of what
+  changed and an answer leaves out. `toJson()` writes the form of the other packages, in which the
+  two sides are `old` and `new`.
 - **The records cannot be changed**, and none holds native memory.
 
 ## The fields of a schema
@@ -990,8 +993,9 @@ a schema, takes them from `fields()`, without walking the schema (the
   completion shows it), `someValues()` (whether it tells of [some of the
   values](schema.md#what-some-of-the-values-have) only), `types()`, `required()` (`null` for the
   value itself and for the items of an array), `label()`, `description()`, `enumeration()` and `closed()`, `domain()`,
-  `format()`, and `extensions()`, the field's own `x-` keywords as written, such as a key of the
-  application's. A hidden field is left out, with what is under it.
+  `format()`, `extensions()`, the field's own `x-` keywords as written, such as a key of the
+  application's, and `omitted()`, as a `Use` has it. A hidden field is left out, with what is under
+  it.
 - **The records cannot be changed**, and none holds native memory.
 
 ## Fields renamed by a new version

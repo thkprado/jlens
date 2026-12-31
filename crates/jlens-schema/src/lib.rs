@@ -49,11 +49,13 @@
 #[cfg(test)]
 extern crate self as jlens_schema;
 
+mod address;
 mod changes;
 mod counted;
 mod jsonschema;
 mod kept;
 mod rename;
+mod room;
 mod service;
 mod shape;
 mod typing;

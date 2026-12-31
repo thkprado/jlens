@@ -1837,3 +1837,115 @@ package, and to 2% in another, whose code differs by the few instructions of one
 ### The WebAssembly package
 
 841,350 bytes gzipped, where it was 839,967: 822 KiB of the 840.
+
+## #29: how large the answers of `uses` and of the list of fields may be
+
+"Before" is `aaabf2da`, the commit under the item's. On the M1 unless it says the Ryzen.
+
+### What is a product
+
+A schema says once, in a definition, what each place that refers to it has. An answer has an entry for each place, so it is as
+long as the places times what the definition says. #19 made each place cost what it lists; what it lists was still a product.
+Three things now keep it from being one:
+
+- **What many places read is read once.** A definition that stands for more than 16 shapes, and refers to others, is gathered
+  once for the answer, with what is asked of it: which of its shapes have a name, an item or a type, and what they say.
+- **What is said again has a limit**, 8 MiB for each value read. It is known by where it is in memory: what a load copied is
+  told at the place of each copy, and is as long as the schema. Past the limit, an entry has a digest of it.
+- **What is held has a limit**, 256 MiB for each value read, or 16 times the bytes of the schema: past it the nearest paths are
+  listed, by the same second pass that #17 and #19 take where a schema leads back to itself.
+
+Milliseconds, megabytes held at the peak, and megabytes of JSON, of a schema with as many fields, definitions, values or
+patterns as the column says. `**` is the `uses` of all:
+
+| | 1,000, before | 1,000, after | 2,000 | 8,000 |
+|---|---:|---:|---:|---:|
+| Fields of one list of values, the list of fields | 19.6, 80, 11.0 | 7.4, 29, 4.0 | 6.9, 29, 4.2 | 13.2, 35, 5.1 |
+| `**` | 19.4, 80, 11.0 | 6.1, 29, 3.9 | 6.9, 29, 4.1 | 13.4, 35, 4.9 |
+| Completion | 94.8, 14, 16.0 | 2.5, 1, 1.1 | 4.0, 2, 1.5 | 12.1, 6, 4.1 |
+| Of two lists, the list of fields | 156, 152, 14.9 | 32.0, 33, 3.3 | 35.1, 34, 3.6 | 45.8, 39, 4.6 |
+| Of one with 1,000 keywords, the list of fields | 53.9, 210, 11.9 | 22.5, 86, 4.9 | 23.2, 87, 5.5 | 38.6, 101, 7.2 |
+| Fields of each of many definitions, any of them, the list | 312, 36, 0.1 | 1.6, 1, 0.1 | 5.2, 2, 0.2 | 27.4, 8, 0.7 |
+| The same, one of them or an array of them | 752, 71, 0.2 | 3.5, 2, 0.2 | 7.1, 4, 0.3 | 32.3, 12, 1.1 |
+| Any of them beside another, the list | 1,262, 125, 7.4 | 848, 90, 3.4 | 1,755, 159, 0.9 | 1,884, 198, 0.04 |
+| `**` | 902, 124, 7.2 | 661, 89, 3.2 | 1,134, 159, 0.8 | 1,253, 198, 0.02 |
+| Definitions each any of the next or its own, the list | 296, 38, 0.2 | 137, 13, 0.2 | 842, 91, 0.4 | 1,878, 144, 0.05 |
+| Completion | 14,424, 0.3, 0.1 | 211, 1, 0.1 | 869, 1, 0.2 | 14,363, 5, 0.6 |
+| Names against patterns, the list | 1,016, 1, 0.1 | 23.4, 1, 0.1 | 90.7, 2, 0.2 | 201, 12, 0.02 |
+| Patterns beside each field, the list | 2,028, 2, 0.2 | 47.7, 3, 0.2 | 194, 10, 0.3 | 234, 36, 0.6 |
+| `**` | 2,904, 439, 54.0 | 561, 288, 27.4 | 552, 292, 28.0 | 578, 316, 28.0 |
+| The positions of a tuple beside arrays, `**` | 797, 244, 0.1 | 570, 173, 0.1 | 654, 175, 0.05 | 685, 192, 0.02 |
+| Objects open to any name, any of them, the list | 174, 52, 0.1 | 172, 52, 0.1 | 518, 112, 0.1 | 603, 127, 0.02 |
+| A long name over many, `**` | 8.6, 8, 4.0 | 8.4, 5, 4.0 | 33.9, 17, 16.1 | 622, 261, 256 |
+
+The last lines are products still, and end at the limit on what is held: a union beside another has shapes of its own at each
+place, a pattern and a position have a path of their own, and each path has the names on its way. There the answer lists fewer
+paths as the schema grows, the nearest, in 0.2 to 1.9 s. Over 64,000 of each, by `cargo xtask growth --schema .`, they take from
+0.03 to 4.5 s, and the exponent of no other form passes 1.31.
+
+Completion has the first two of the three, with 1 MiB for what the documentation of one list says again, as a list is asked for
+at each key. It has no limit on the shapes read: over the last form that it has in the table, and over a union beside another,
+it takes the square of the definitions, 0.9 s for 2,000 of them, where 1,000 took 14 s.
+
+### Against real schemas
+
+The 1,084 schemas of SchemaStore, each read whole, in the list of fields too: the one that says the most again says 1.93 MB,
+counted by what is said and not by its place, and the one that holds the most holds 104 MB, some 200,000 paths. The limits are
+four and two and a half times those. All give the answers that they gave.
+
+### How it is counted
+
+`twice_the_input_takes_about_twice_the_looks` counts the bytes of the answer too, with the looks, and fails where twice the
+input gives an answer more than 2.25 times as long. A count of looks says nothing of an answer that grows by what each entry
+says, as #19 noted of the types of arrays. 21 forms more are in `benches/growth.json`, six of them the products above.
+
+### Everyday answers
+
+Both versions in one program, medians of 21 rounds, 99 answers over the store's order and eight real schemas: 1.4% more time in
+the geometric mean. By what is asked: `uses` +7.0%, completions +1.5%, lists of fields +1.3%, loads +0.4%, warnings −0.1%, hovers
+−0.4%.
+
+| | Before | After | |
+|---|---:|---:|---:|
+| `uses` of `customer.name` | 0.79 µs | 0.90 µs | +13.9% |
+| Of the guide's shipping rule | 3.27 µs | 3.66 µs | +11.9% |
+| Of `$`, of a GitHub workflow | 230 µs | 242 µs | +4.9% |
+| Of `$`, of tox | 4,045 µs | 4,141 µs | +2.4% |
+| The list of the fields of a GitHub workflow | 117 µs | 123 µs | +5.2% |
+| Of tox | 3,517 µs | 3,447 µs | −2.0% |
+| A completion after `on.push.`, of a GitHub workflow | 4.87 µs | 5.33 µs | +9.4% |
+| After `items.`, of the store's order | 4.88 µs | 4.38 µs | −10.2% |
+
+The load, by `cargo xtask ab aaabf2da . --mode schema`: 2,000 definitions 24.1 and 24.3 ms (+0.5%), 300 branches 26.0 and 25.6
+(−1.5%), 100 documents 9.63 and 9.67 (+0.4%).
+
+### The WebAssembly package
+
+852,280 bytes gzipped, where it was 841,350: 832 KiB of the 840. It had come to 864,913, over the budget, and the names that
+`cargo rustc` leaves in the module told where. Of the 53 KB more of code, 27 were generic code made again for new types:
+
+- **A map for each kind of what is kept**, seven of them, 0.8 KB each and more: one table by address (`ByAddress`) has most of
+  them, over the `HashMap<usize, usize>` that the module had already.
+- **`BTreeMap::append`**, 3 KB, for some paths that a loop inserts.
+- **A `BTreeSet` of names**, 5 KB with the sort that `collect` takes, for a list of two or three.
+- **Chains of iterators**, each with its type: the four ways to go through a union have one now, as each keeps its shapes in a
+  list, not their positions.
+- **A record made empty and then set field by field**, which drops what each field had: it is made at once.
+
+9.7 KiB of the 23 went by the first three, with loops in `Room`, and 2.8 by the others. What is left of generic code is the
+`BTreeMap<String, String>` of `omitted`, 4 KB, which is what the API should have.
+
+### How the two versions were compared
+
+- Random schemas and expressions, both versions in one program, every answer: 29,295 rounds, one in four of them with unions of
+  many definitions beside others, `null`, arrays and conditions, and 28,145 more with every bound of "a few" at its lowest, so
+  that small schemas take the paths of large ones. No answer differs.
+- The 1,084 schemas of SchemaStore at `abb9eed8`, by both programs: 1,265,416 fields, 61,700 answers of `uses` and 100,616 of
+  each question of an editor. None differs.
+- What an answer leaves out is compared with the whole answer, over random limits, by a property: each entry that a limited
+  answer has says what the whole one says, or that it leaves it out, with the digest of that. It found that of the positions of
+  a tuple that read alike a limited answer may list another than the whole one, as the nearest is another, which stays.
+- 38 rules broken one at a time, each found by a test of the crate. Four were by none at first, one of them older than this item:
+  that what is under a definition is listed once where very many of its values are read whole.
+- **A bound at 1 may measure something else.** With `FEW_LISTED` at 1, each list of a load counts more of its budget, and small
+  schemas end it: the two versions then differ in what they copied. That bound is left as it is in the comparison.

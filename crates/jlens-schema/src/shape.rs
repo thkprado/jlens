@@ -1058,15 +1058,43 @@ pub(crate) fn offered<'s>(shape: &'s Shape, defs: &'s Definitions) -> Vec<Sh<'s>
     out
 }
 
+/// Those of `shapes` whose types are to be read to tell the types of all in words: not one that
+/// has none that another before it does not have, as of many objects each after the first. Where
+/// they are read with what they refer to, `open` keeps each that refers to definitions, as those may
+/// leave the types unknown.
+pub(crate) fn telling<'s>(shapes: &[Sh<'s>], open: bool) -> Vec<Sh<'s>> {
+    let mut told: Vec<JsonType> = Vec::new();
+    let mut telling = Vec::new();
+    for shape in shapes {
+        let mut tells = open && !shape.references.is_empty();
+        for t in &shape.types {
+            // An array is told with its items.
+            if *t == JsonType::Array && shape.shape.items.is_some() {
+                tells = true;
+            } else if !told.contains(t) {
+                told.push(*t);
+                tells = true;
+            }
+        }
+        if tells {
+            telling.push(*shape);
+        }
+    }
+    telling
+}
+
 /// Types told in words, as [`Shape::type_summary`] tells those of a shape without references:
 /// `string`, `array<object> | null`. Many are told by one of these, which keeps what it told of the
 /// definitions that arrays have for items: each may be an array of any of them, and each level
 /// would tell them all again.
 #[derive(Default)]
-pub(crate) struct Summaries {
+pub(crate) struct Summaries<'s> {
     /// Arrays in words, by the definition of their items, the types that these have besides, and how
     /// deep in others they are.
     arrays: HashMap<(*const Shape, usize, usize), Word>,
+    /// Of what each definition that refers to others stands for, those to read ([`telling`]), and
+    /// what they leave unknown.
+    referred: HashMap<*const Shape, (Vec<Sh<'s>>, Stands)>,
 }
 
 type Word = Cow<'static, str>;
@@ -1106,31 +1134,54 @@ impl Words {
 /// An array of which the items are not told.
 const ARRAY: Word = Cow::Borrowed("array");
 
-impl Summaries {
+impl<'s> Summaries<'s> {
     /// How many arrays inside one another are told with their items.
     const DEEPEST: usize = 8;
 
     /// The type of a value that has one of `shapes`: `unknown` when one of them says nothing of
     /// its type, or may be anything (a member of no type, a reference not resolved).
-    pub fn of(&mut self, shapes: &[Sh<'_>]) -> String {
+    pub fn of(&mut self, shapes: &[Sh<'s>]) -> String {
         let told = self.words(shapes, 0).told();
         told.unwrap_or_else(|| "unknown".to_owned())
     }
 
     /// The type of a value of which only what some of the values are is known: of those of `known`
     /// that tell it, then of `some`.
-    pub fn of_some(&mut self, known: &[Sh<'_>], some: &[Sh<'_>]) -> String {
+    pub fn of_some(&mut self, known: &[Sh<'s>], some: &[Sh<'s>]) -> String {
         let told = known.iter().filter(|s| !s.types.is_empty());
         let shapes: Vec<_> = told.chain(some).copied().collect();
         self.of(&shapes)
     }
 
+    /// Adds to `out` those to read of what `shape` stands for ([`members`]), and tells what they
+    /// leave unknown.
+    fn members(&mut self, Sh { shape, defs }: Sh<'s>, out: &mut Gathered<'s>) -> Stands {
+        let Some(definition) = single(shape, defs).filter(|d| !d.references.is_empty()) else {
+            return members(shape, defs, out);
+        };
+        if !shape.types.is_empty() {
+            out.add(Sh { shape, defs });
+        }
+        let (shapes, told) = self.referred.entry(definition).or_insert_with(|| {
+            let mut all = Gathered::default();
+            let told = referred(shape, defs, &mut all);
+            (telling(&all.shapes, false), told)
+        });
+        let mut once = std::mem::take(&mut out.members);
+        let told = once.read(definition, || {
+            shapes.iter().for_each(|shape| out.add(*shape));
+            *told
+        });
+        out.members = once;
+        told.through(shape)
+    }
+
     /// The types of what `shapes` stand for, `depth` arrays deep; none where they may be anything.
-    fn words(&mut self, shapes: &[Sh<'_>], depth: usize) -> Words {
+    fn words(&mut self, shapes: &[Sh<'s>], depth: usize) -> Words {
         let mut words = Words::default();
         let mut all = Gathered::default();
         for shape in shapes {
-            if members(shape.shape, shape.defs, &mut all).is_open() {
+            if self.members(*shape, &mut all).is_open() {
                 return words;
             }
         }
@@ -1157,7 +1208,7 @@ impl Summaries {
     }
 
     /// An array of `items` in words: `array` alone where they may be anything.
-    fn array(&mut self, items: Sh<'_>, depth: usize) -> Word {
+    fn array(&mut self, items: Sh<'s>, depth: usize) -> Word {
         // Many arrays may have items of one definition, which is told once with each types besides.
         let array = items.types.contains(&JsonType::Array);
         let key = match single(items.shape, items.defs).filter(|_| !array) {

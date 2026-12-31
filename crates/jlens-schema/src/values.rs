@@ -71,52 +71,167 @@ impl Eq for ByValue<'_> {}
 
 impl Hash for ByValue<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        /// Hashes what `value` is, but for what it holds.
-        fn hash_one<H: Hasher>(value: &JsonValue, state: &mut H) {
-            match value {
-                JsonValue::Null => state.write_u8(0),
-                JsonValue::Bool(b) => state.write_u8(1 + u8::from(*b)),
-                // Adding zero makes `-0.0` a `0.0`.
-                JsonValue::Number(n) => {
-                    state.write_u64((n.as_f64().unwrap_or(f64::NAN) + 0.0).to_bits());
-                }
-                JsonValue::String(s) => s.hash(state),
-                JsonValue::Array(items) => state.write_usize(items.len()),
-                JsonValue::Object(members) => state.write_usize(members.len()),
+        match self.0 {
+            JsonValue::Array(_) | JsonValue::Object(_) => {
+                state.write_u64(hash_within::<DefaultHasher>(self.0, hash_one));
             }
+            _ => hash_one(self.0, state),
         }
-        if !matches!(self.0, JsonValue::Array(_) | JsonValue::Object(_)) {
-            return hash_one(self.0, state);
+    }
+}
+
+/// Hashes what `value` is, but for what it holds.
+fn hash_one<H: Hasher>(value: &JsonValue, state: &mut H) {
+    match value {
+        JsonValue::Null => state.write_u8(0),
+        JsonValue::Bool(b) => state.write_u8(1 + u8::from(*b)),
+        // Adding zero makes `-0.0` a `0.0`.
+        JsonValue::Number(n) => {
+            state.write_u64((n.as_f64().unwrap_or(f64::NAN) + 0.0).to_bits());
         }
-        // Each value inside, at any depth, is hashed with the path to it, and the hashes are added
-        // up: the order of the members of an object tells no two apart. The stack is its own, as
-        // that of `same_value`.
-        let (mut sum, mut pending) = (0_u64, vec![(self.0, 0_u64)]);
-        let hashed = |path: u64, hash: &dyn Fn(&mut DefaultHasher)| {
-            let mut hasher = DefaultHasher::new();
-            hasher.write_u64(path);
-            hash(&mut hasher);
-            hasher.finish()
+        JsonValue::String(s) => hash_text(s, state),
+        JsonValue::Array(items) => state.write_usize(items.len()),
+        JsonValue::Object(members) => state.write_usize(members.len()),
+    }
+}
+
+/// Hashes a text as any hasher does now, which `std` does not say of its own `Hash`.
+fn hash_text<H: Hasher>(text: &str, state: &mut H) {
+    state.write(text.as_bytes());
+    state.write_u8(0xff);
+}
+
+/// The hash of `value` with all that it holds: each value inside, at any depth, is hashed with the
+/// path to it, by `one`, and the hashes are added up, so that the order of the members of an object
+/// tells no two apart. The stack is its own, as that of `same_value`.
+fn hash_within<H: Hasher + Default>(value: &JsonValue, one: fn(&JsonValue, &mut H)) -> u64 {
+    let (mut sum, mut pending) = (0_u64, vec![(value, 0_u64)]);
+    let hashed = |path: u64, hash: &dyn Fn(&mut H)| {
+        let mut hasher = H::default();
+        hasher.write_u64(path);
+        hash(&mut hasher);
+        hasher.finish()
+    };
+    while let Some((value, path)) = pending.pop() {
+        sum = sum.wrapping_add(hashed(path, &|hasher| one(value, hasher)));
+        match value {
+            JsonValue::Array(items) => {
+                let items = items.iter().enumerate();
+                pending
+                    .extend(items.map(|(at, item)| (item, hashed(path, &|h| h.write_usize(at)))));
+            }
+            JsonValue::Object(members) => {
+                let members = members.iter();
+                pending.extend(members.map(|(name, v)| (v, hashed(path, &|h| hash_text(name, h)))));
+            }
+            _ => {}
+        }
+    }
+    sum
+}
+
+/// Digests of what an answer leaves out ([`Room`](crate::room::Room)), which another answer is
+/// compared with: the same on every machine, in every package and in every build, as no hasher of
+/// `std` says that its own are. FNV-1a, whose bits are then mixed as SplitMix64 does, as digests are
+/// added up.
+struct Digest(u64);
+
+impl Default for Digest {
+    fn default() -> Self {
+        Digest(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for Digest {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.write(&n.to_le_bytes());
+    }
+
+    // As wide in WebAssembly, whose `usize` has 32 bits.
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        let n = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        n ^ (n >> 31)
+    }
+}
+
+/// A digest of `value`, the same for two values that are the same, but for a whole number past
+/// 2^53, which is told from one written with a fraction or an exponent: a code is one of its digits.
+pub(crate) fn digest(value: &JsonValue) -> u64 {
+    hash_within::<Digest>(value, |value, state| {
+        state.write_u8(match value {
+            JsonValue::Null => 0,
+            JsonValue::Bool(_) => 1,
+            JsonValue::Number(_) => 2,
+            JsonValue::String(_) => 3,
+            JsonValue::Array(_) => 4,
+            JsonValue::Object(_) => 5,
+        });
+        hash_one(value, state);
+        let digits = |n: &Number| {
+            n.as_u64()
+                .or_else(|| n.as_i64().map(|n| n.unsigned_abs()))
+                .filter(|n| *n > 1 << 53)
         };
-        while let Some((value, path)) = pending.pop() {
-            sum = sum.wrapping_add(hashed(path, &|hasher| hash_one(value, hasher)));
+        if let Some(digits) = value.as_number().and_then(digits) {
+            state.write_u64(digits);
+        }
+    })
+}
+
+/// A digest of a text.
+pub(crate) fn digest_of_text(text: &str) -> u64 {
+    let mut digest = Digest::default();
+    digest.write(text.as_bytes());
+    digest.finish()
+}
+
+/// About the bytes that `values` take in an answer: those of each text and name, and
+/// [`PER_VALUE`] for each value, of which a short one takes more in memory than in JSON. No more are
+/// counted past `most`.
+pub(crate) fn bytes_of(values: &[JsonValue], most: usize) -> usize {
+    let mut bytes = 0;
+    let mut pending: Vec<&JsonValue> = Vec::new();
+    for value in values {
+        bytes += PER_VALUE;
+        let mut next = Some(value);
+        while let Some(value) = next {
+            // What a value holds counts with it, so that a long list is not gone through past `most`.
+            bytes += match value {
+                JsonValue::String(text) => text.len(),
+                JsonValue::Array(items) => PER_VALUE * items.len(),
+                JsonValue::Object(members) => PER_VALUE * members.len(),
+                _ => 0,
+            };
+            if bytes > most {
+                return bytes;
+            }
             match value {
-                JsonValue::Array(items) => {
-                    let items = items.iter().enumerate();
-                    pending.extend(
-                        items.map(|(at, item)| (item, hashed(path, &|h| h.write_usize(at)))),
-                    );
-                }
+                JsonValue::Array(items) => pending.extend(items),
                 JsonValue::Object(members) => {
-                    let members = members.iter();
-                    pending.extend(members.map(|(name, v)| (v, hashed(path, &|h| name.hash(h)))));
+                    bytes += members.keys().map(String::len).sum::<usize>();
+                    pending.extend(members.values());
                 }
                 _ => {}
             }
+            next = pending.pop();
         }
-        state.write_u64(sum);
     }
+    bytes
 }
+
+/// The bytes that a value counts for besides its text ([`bytes_of`]).
+pub(crate) const PER_VALUE: usize = 16;
 
 /// A set of JSON values, the same as [`same_value`] tells. A few are looked for one by one, as most
 /// schemas list a few, and many by a hash, so that two long lists are united, or compared, in time
@@ -254,6 +369,7 @@ mod tests {
         ] {
             assert!(same_value(&a, &b), "{a} {b}");
             assert_eq!(hash(&a), hash(&b), "{a} {b}");
+            assert_eq!(digest(&a), digest(&b), "{a} {b}");
         }
         for (a, b) in [
             (json!(1), json!("1")),
@@ -266,6 +382,7 @@ mod tests {
             (json!({"a": {"b": 1}}), json!({"b": {"a": 1}})),
         ] {
             assert!(!same_value(&a, &b), "{a} {b}");
+            assert_ne!(digest(&a), digest(&b), "{a} {b}");
         }
     }
 
@@ -297,13 +414,15 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
 
-        /// Two values that are the same have one hash, so that a set finds one by the other.
+        /// Two values that are the same have one hash, so that a set finds one by the other, and one
+        /// digest, which no other value has.
         #[test]
         fn the_same_values_have_the_same_hash(a in value(), b in value()) {
             prop_assert!(same_value(&a, &a.clone()));
             if same_value(&a, &b) {
                 prop_assert_eq!(hash(&a), hash(&b));
             }
+            prop_assert_eq!(digest(&a) == digest(&b), same_value(&a, &b));
         }
 
         /// A set tells what looking for a value one by one does, few or many as they are.

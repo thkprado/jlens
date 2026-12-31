@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::kept;
+use crate::room::{Said, written};
 use crate::shape::JsonType;
-use crate::uses::{Use, Uses};
+use crate::uses::{PATHS, ROOT, Use, Uses};
 use crate::values::{Values, distinct};
 
 /// What changed in what an expression uses between two schemas, given by [`Uses::changes`].
@@ -71,6 +72,12 @@ impl PathChanges {
         new: Option<&BTreeMap<String, Use>>,
     ) -> PathChanges {
         let mut changes = PathChanges::default();
+        // Of an answer that does not list every path, one that the other has may be among those
+        // left out: that is told at `$`.
+        let some = |answer: Option<&BTreeMap<String, Use>>| {
+            let root = answer.and_then(|paths| paths.get(ROOT));
+            root.is_some_and(|root| root.omitted.contains_key(PATHS))
+        };
         for (path, before) in old.into_iter().flatten() {
             match new.and_then(|new| new.get(path)) {
                 Some(after) => {
@@ -78,12 +85,13 @@ impl PathChanges {
                         changes.changed.insert(path.clone(), change);
                     }
                 }
+                None if some(new) => {}
                 None => {
                     changes.removed.insert(path.clone(), before.clone());
                 }
             }
         }
-        for (path, after) in new.into_iter().flatten() {
+        for (path, after) in new.filter(|_| !some(old)).into_iter().flatten() {
             if !old.is_some_and(|old| old.contains_key(path)) {
                 changes.added.insert(path.clone(), after.clone());
             }
@@ -127,6 +135,12 @@ pub struct UseChanges {
     /// [`Use::min_items`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_items: Option<Change<u64>>,
+    /// The members that changed and that one of the answers leaves out ([`Use::omitted`]), by their
+    /// names in JSON: what each schema says is not told, but that they do not say the same is. At
+    /// `$`, `paths` tells that not every path is listed, and that the schema changed: maybe at one
+    /// that is not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
 }
 
 impl UseChanges {
@@ -134,6 +148,13 @@ impl UseChanges {
         fn flag(old: bool, new: bool) -> Option<Change<bool>> {
             Change::between(Some(old), Some(new))
         }
+        let omits =
+            |one: &Use, name: &str| !one.omitted.is_empty() && one.omitted.contains_key(name);
+        let told = |name| !omits(old, name) && !omits(new, name);
+        let text = |name, of: fn(&Use) -> &Option<String>| match told(name) {
+            true => Change::between(of(old).clone(), of(new).clone()),
+            false => None,
+        };
         // The set as the bits of a number.
         let set = |types: &[JsonType]| types.iter().fold(0_u8, |set, t| set | 1 << *t as u8);
         let listed = |types: &[JsonType]| (!types.is_empty()).then(|| types.to_vec());
@@ -144,17 +165,47 @@ impl UseChanges {
                 old: listed(&old.types),
                 new: listed(&new.types),
             }),
-            enumeration: EnumChange::between(
-                old.enumeration.as_deref(),
-                new.enumeration.as_deref(),
-            ),
+            enumeration: match told("enum") {
+                true => {
+                    let [old, new] = [old, new].map(|one| one.enumeration.as_deref());
+                    EnumChange::between(old, new)
+                }
+                false => None,
+            },
             closed: flag(old.closed, new.closed),
-            domain: Change::between(old.domain.clone(), new.domain.clone()),
-            format: Change::between(old.format.clone(), new.format.clone()),
+            domain: text("domain", |one| &one.domain),
+            format: text("format", |one| &one.format),
             required: Change::between(old.required, new.required),
             min_items: Change::between(old.min_items, new.min_items),
+            omitted: {
+                // In order, whichever of the two leaves them out.
+                let mut changed: Vec<String> = Vec::new();
+                for name in old.omitted.keys().chain(new.omitted.keys()) {
+                    let at = changed.iter().filter(|other| *other < name).count();
+                    if changed.get(at) != Some(name) && old.digest_of(name) != new.digest_of(name) {
+                        changed.insert(at, name.clone());
+                    }
+                }
+                changed
+            },
         };
         (changes != UseChanges::default()).then_some(changes)
+    }
+}
+
+impl Use {
+    /// The digest of the member `name`, told or left out; `None` where the schema says nothing.
+    fn digest_of(&self, name: &str) -> Option<String> {
+        if let Some(digest) = self.omitted.get(name) {
+            return Some(digest.clone());
+        }
+        let told = match name {
+            "enum" => Said::Values(self.enumeration.as_deref()?),
+            "domain" => Said::Text(self.domain.as_ref()?),
+            "format" => Said::Text(self.format.as_ref()?),
+            _ => return None,
+        };
+        Some(written(told.digest()))
     }
 }
 
@@ -255,6 +306,10 @@ impl Uses {
     /// list the same types or the same values of an enumeration in another order, as both are
     /// compared as sets. A path is compared with the same path: a field that was renamed is one
     /// path that became unknown, or was removed, and another that was added.
+    ///
+    /// Of what one of the answers leaves out ([`Use::omitted`]), that it changed is told and not
+    /// what each schema says ([`UseChanges::omitted`]); where not every path is listed, one that
+    /// only the other answer has is neither added nor removed, as it may be among those.
     ///
     /// ```
     /// use jlens_core::Expression;
@@ -514,6 +569,103 @@ mod tests {
                 old: Some(false),
                 new: Some(true)
             })
+        );
+    }
+
+    /// What changed between two answers over one value, as each is kept.
+    fn between(old: JsonValue, new: JsonValue) -> JsonValue {
+        let [old, new] = [old, new].map(|input| Uses::from_json(&json!({"input": input})).unwrap());
+        let changes = old.changes(&new);
+        let json = serde_json::to_value(&changes).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UsesChanges>(json.clone()).unwrap(),
+            changes
+        );
+        assert_eq!(old.changes(&old), UsesChanges::default());
+        json.get("input").cloned().unwrap_or_default()
+    }
+
+    /// What an answer leaves out has a digest, which is that of what another tells (0.41 #29).
+    #[test]
+    fn what_is_left_out_is_compared_by_its_digest() {
+        let values = [json!("a"), json!(1), json!({"b": [2]})];
+        let turned = json!([{"b": [2.0]}, "a", 1.0, "a"]);
+        let digest = |of| written(Said::Values(of).digest());
+        let (same, other) = (digest(&values), digest(&values[..2]));
+        let left_out = |digest: &str| json!({"a": {"omitted": {"enum": digest}}});
+        let omitted = json!({"changed": {"a": {"omitted": ["enum"]}}});
+        for (old, new, changes) in [
+            (left_out(&same), left_out(&same), JsonValue::Null),
+            (left_out(&same), left_out(&other), omitted.clone()),
+            (
+                left_out(&same),
+                json!({"a": {"enum": values}}),
+                JsonValue::Null,
+            ),
+            (
+                left_out(&same),
+                json!({"a": {"enum": turned}}),
+                JsonValue::Null,
+            ),
+            (
+                left_out(&other),
+                json!({"a": {"enum": values}}),
+                omitted.clone(),
+            ),
+            // The other schema lists none, or an empty list.
+            (left_out(&same), json!({"a": {}}), omitted.clone()),
+            (left_out(&same), json!({"a": {"enum": []}}), omitted),
+        ] {
+            assert_eq!(between(old.clone(), new.clone()), changes, "{old} {new}");
+            assert_eq!(between(new, old), changes);
+        }
+        // Each member has its own, beside what is told.
+        let text = |text: &str| written(Said::Text(text).digest());
+        let old = json!({"a": {
+            "types": ["string"],
+            "omitted": {"domain": text("states"), "enum": same, "format": text("date"), "later": "1"}
+        }});
+        let new = json!({"a": {
+            "types": ["number"], "domain": "states", "enum": ["c"], "format": "time",
+            "omitted": {"later": "2"}
+        }});
+        assert_eq!(
+            between(old, new),
+            json!({"changed": {"a": {
+                "types": {"old": ["string"], "new": ["number"]},
+                "omitted": ["enum", "format", "later"]
+            }}})
+        );
+        // In order, whichever of the two leaves out each.
+        let old = json!({"a": {"enum": ["c"], "omitted": {"format": text("date")}}});
+        let new = json!({"a": {"format": "time", "omitted": {"enum": same}}});
+        let changed = json!({"changed": {"a": {"omitted": ["enum", "format"]}}});
+        assert_eq!(between(old.clone(), new.clone()), changed);
+        assert_eq!(between(new, old), changed);
+    }
+
+    /// A path that an answer does not list may be among those that it says that it leaves out, and
+    /// then is not told as added or as removed (0.41 #29).
+    #[test]
+    fn where_not_every_path_is_listed_that_the_schema_changed_is_told() {
+        let some = |digest: &str, name: &str, kind: &str| json!({"$": {"omitted": {"paths": digest}}, "a": {"types": [kind]}, name: {}});
+        let all = json!({"$": {}, "a": {"types": ["string"]}, "d": {}});
+        let (kind, paths) = (
+            json!({"types": {"old": ["string"], "new": ["number"]}}),
+            json!({"omitted": ["paths"]}),
+        );
+        assert_eq!(
+            between(some("1", "b", "string"), some("2", "c", "number")),
+            json!({"changed": {"$": paths, "a": kind}})
+        );
+        // Of one that lists all, a path that only the other has is new.
+        assert_eq!(
+            between(all.clone(), some("1", "b", "number")),
+            json!({"added": {"b": {}}, "changed": {"$": paths, "a": kind}})
+        );
+        assert_eq!(
+            between(some("1", "b", "string"), all),
+            json!({"removed": {"b": {}}, "changed": {"$": paths}})
         );
     }
 

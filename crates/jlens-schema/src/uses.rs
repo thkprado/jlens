@@ -5,25 +5,23 @@
 //! that stores the answer beside an expression can tell, when a new version of the schema
 //! arrives, whether anything the expression uses changed.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+mod places;
+mod says;
 
-use indexmap::{IndexMap, IndexSet};
+use std::collections::BTreeMap;
+
+use indexmap::IndexMap;
 use jlens_core::reads::{Read, Reads};
-use jlens_core::{Bindings, Expression, HostFunction, clone_json};
+use jlens_core::{Bindings, Expression, HostFunction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::counted::looked;
 use crate::kept;
-use crate::service::{LanguageService, field_insert};
-use crate::shape::{
-    Definitions, Gathered, JsonType, Schema, Sh, Shape, Summaries, UNKNOWN, in_order, members,
-    members_of, some_of,
-};
-use crate::values::distinct;
-
-/// The path of a value itself: the input, or a variable.
-const ROOT: &str = "$";
+use crate::room::{Limits, Omitted, Room};
+use crate::service::LanguageService;
+use crate::shape::{JsonType, Schema, Summaries};
+use places::{Place, Union, walk};
+use says::Says;
 
 /// What an expression uses of the schema of its input and of each variable, given by
 /// [`LanguageService::uses`].
@@ -34,9 +32,10 @@ const ROOT: &str = "$";
 /// own path, and so do the items of an array.
 ///
 /// What the schema describes without a name has a path too: `prices.*` for the fields that
-/// `prices` does not list and may have ([`Shape::other_fields`]), `headers./^x-/` for those whose
-/// name a pattern matches, both under a value read whole, and `point[0]` for the item at a position
-/// of a tuple ([`Shape::prefix_items`]), beside `point[]`, its items at any.
+/// `prices` does not list and may have ([`Shape::other_fields`](crate::Shape::other_fields)),
+/// `headers./^x-/` for those whose name a pattern matches, both under a value read whole, and
+/// `point[0]` for the item at a position of a tuple
+/// ([`Shape::prefix_items`](crate::Shape::prefix_items)), beside `point[]`, its items at any.
 /// [`Schema::shape_at`](crate::Schema::shape_at) reads the paths that have no pattern and no
 /// position.
 ///
@@ -124,679 +123,63 @@ pub struct Use {
     /// domain, so that a value outside it is warned about (`W0206`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub closed: bool,
-    /// The open domain of the value ([`Shape::domain`]).
+    /// The open domain of the value ([`Shape::domain`](crate::Shape::domain)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     /// The string format of the value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
     /// Whether the object that holds the field requires it: `false` for one that the schema
-    /// does not name and the object may have ([`Shape::other_fields`]). `None` for a field that
-    /// the object does not have (`W0201`), and for a path that is not a field: the value itself,
-    /// the items of an array. A field is always there only when the fields on its way, which
-    /// have their own paths, are required too, and the arrays among them always have an item.
+    /// does not name and the object may have
+    /// ([`Shape::other_fields`](crate::Shape::other_fields)). `None` for a field that the object
+    /// does not have (`W0201`), and for a path that is not a field: the value itself, the items of
+    /// an array. A field is always there only when the fields on its way, which have their own
+    /// paths, are required too, and the arrays among them always have an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<bool>,
-    /// The fewest items the array has ([`Shape::min_items`]); `None` when it may be empty, or
-    /// is not one.
+    /// The fewest items the array has ([`Shape::min_items`](crate::Shape::min_items)); `None` when
+    /// it may be empty, or is not one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_items: Option<u64>,
+    /// What is left out of this entry, as an answer that says at each path what a definition says
+    /// once may be much larger than the schema ([`LanguageService::uses`]): the members, by their
+    /// names in JSON (`enum`, `domain`, `format`), each with a digest of what it says. Two entries
+    /// with the same digest say the same. At `$`, `paths` tells that not every path is listed, with a
+    /// digest of the whole schema.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub omitted: BTreeMap<String, String>,
 }
+
+/// The path of a value itself: the input, or a variable.
+pub(crate) const ROOT: &str = "$";
+
+/// The name in [`Use::omitted`] of the paths not listed.
+pub(crate) const PATHS: &str = "paths";
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
 impl Use {
-    /// What the schema says of a value that may have any of `shapes`: the types of all, the
-    /// values any lists, the first domain and format, and the fewest items of the arrays.
-    fn of(shapes: &[Sh]) -> Use {
-        let mut types: Vec<JsonType> = Vec::new();
-        for t in shapes.iter().flat_map(|shape| &shape.shape.types) {
-            if !types.contains(t) {
-                types.push(*t);
-            }
-        }
-        // One shape's values are given as it lists them; those of several, each once.
-        let mut lists = shapes.iter().filter_map(|s| s.shape.enumeration.as_deref());
-        let enumeration = lists.next().map(|first| match shapes.len() {
-            1 => first.iter().map(clone_json).collect(),
-            _ => {
-                let values = distinct(first.iter().chain(lists.flatten()));
-                values.into_iter().map(clone_json).collect()
-            }
-        });
-        // A shape with no type, which accepts any value (`{}`), leaves the types unknown.
-        if shapes.iter().any(|shape| shape.types.is_empty()) {
-            types.clear();
-        } else if shapes.len() > 1 {
-            in_order(&mut types);
-        }
+    /// What the schema says of a value that may be anything, where it is `untyped`: a shape with no
+    /// type, which accepts any value (`{}`), leaves the types unknown.
+    fn of(says: &mut Says<'_>, untyped: bool, room: &mut Room) -> Use {
+        let types = says.take_types();
+        let mut omitted = Omitted::new();
+        let enumeration = room.values("enum", &says.lists, says.is_alone(), &mut omitted);
+        let domain = room.text("domain", says.domain, &mut omitted);
+        let format = room.text("format", says.format, &mut omitted);
         Use {
-            unknown: false,
-            whole: false,
-            types,
+            types: if untyped { Vec::new() } else { types },
             enumeration,
-            closed: !shapes.is_empty()
-                && shapes.iter().all(|shape| {
-                    shape.enumeration.is_some()
-                        && !shape.enumeration_inferred
-                        && shape.domain.is_none()
-                }),
-            domain: shapes.iter().find_map(|shape| shape.domain.clone()),
-            format: shapes.iter().find_map(|shape| shape.format.clone()),
-            required: None,
-            min_items: (shapes.iter())
-                .filter(|shape| shape.types.contains(&JsonType::Array))
-                .map(|shape| shape.min_items.unwrap_or(0))
-                .min()
-                .filter(|least| *least > 0)
-                // One that a JavaScript number and a `long` of Java hold: no array has as many.
-                .map(|least| least.min(u32::MAX.into())),
+            closed: says.is_closed(),
+            domain,
+            format,
+            min_items: says.min_items(),
+            omitted,
+            ..Use::default()
         }
     }
-}
-
-/// What the schema has at one place: the shapes as it writes them there, before their
-/// references are followed, and the shapes they stand for, which tell what the value may be.
-#[derive(Clone)]
-struct Place<'a> {
-    /// The shapes the value may have; `None` when the schema says nothing of it.
-    shapes: Option<Gathered<'a>>,
-    /// The shapes written at the place: their own label, description and extensions come
-    /// before those of the definitions they refer to.
-    written: Vec<Sh<'a>>,
-    /// Whether it is a required field; `None` for a path that is not a field.
-    required: Option<bool>,
-    /// What some of its values are, where nothing tells what they all are ([`some_of`]): for the
-    /// list of fields alone.
-    some: Vec<Sh<'a>>,
-    /// Whether only some of the values of the place that holds it are known to have it.
-    of_some: bool,
-}
-
-impl<'a> Place<'a> {
-    fn new(required: Option<bool>) -> Place<'a> {
-        Place {
-            shapes: Some(Gathered::default()),
-            written: Vec::new(),
-            required,
-            some: Vec::new(),
-            of_some: false,
-        }
-    }
-
-    /// What the schema says nothing of.
-    fn unknown() -> Place<'a> {
-        Place {
-            shapes: None,
-            ..Place::new(None)
-        }
-    }
-
-    /// The shapes the value may have, where they are known.
-    fn known(&self) -> Option<&[Sh<'a>]> {
-        self.shapes.as_ref().map(|known| known.shapes.as_slice())
-    }
-
-    /// Adds `shape`, written at the place: the value may have the shapes it stands for, and is
-    /// not known where they are not.
-    fn add(&mut self, shape: &'a Shape, defs: &'a Definitions) {
-        self.written.push(Sh { shape, defs });
-        let unknown = |all| members(shape, defs, all).unknown;
-        if self.shapes.as_mut().is_none_or(unknown) {
-            self.shapes = None;
-        }
-    }
-
-    /// Adds the shape of a field that the schema does not name ([`Shape::other_fields`]): one that
-    /// says nothing leaves the value not known.
-    fn add_other(&mut self, shape: &'a Shape, defs: &'a Definitions) {
-        self.add(shape, defs);
-        if shape.is_alike(&UNKNOWN) {
-            self.shapes = None;
-        }
-    }
-
-    /// Reads what some of the values are, where nothing tells what they all are.
-    fn read_some(&mut self) {
-        let told = |s: &Sh| !s.types.is_empty();
-        if self.known().is_none_or(|s| !s.iter().all(told)) {
-            let mut some = Gathered::default();
-            for written in &self.written {
-                some_of(written.shape, written.defs, &mut some);
-            }
-            self.some = some.shapes;
-        }
-    }
-}
-
-/// One value to describe.
-struct Pending<'a> {
-    place: Place<'a>,
-    path: String,
-    /// What is read of it; `None` under a value read whole, where everything is.
-    read: Option<&'a Read>,
-    /// The arrays whose items led here with the same fields to read: an array that holds
-    /// itself leads back to them.
-    arrays: Vec<*const Shape>,
-}
-
-/// The values under those read whole, still to describe: those that the schema names before the
-/// others ([`add_others`]), the nearest to the value read whole first, then in the order of their
-/// paths, so that where the listing of a recursive schema stops does not depend on the order the
-/// schema is written in.
-type Below<'a> = BTreeMap<(Level, String), Place<'a>>;
-
-/// Which of the values read whole one is under, whether the schema names it, and how many steps
-/// lead to it from there.
-type Level = (usize, bool, usize);
-
-/// The places found of a schema that are still to describe, and what all those found weigh.
-#[derive(Default)]
-struct Found<'a> {
-    /// Those that an expression reads, in the order they are found.
-    read: VecDeque<Pending<'a>>,
-    /// Whether those of the fewest steps are taken first, so that where what is under a shape is
-    /// listed once, that is under the nearest place.
-    nearest: bool,
-    below: Below<'a>,
-    weight: usize,
-    /// The shapes whose fields were read since they weigh too much ([`Found::MOST`]), each with
-    /// what was read of it, and those listed under a value read whole.
-    once: HashSet<(usize, *const Shape)>,
-}
-
-impl<'a> Found<'a> {
-    /// The most that places weigh before what is under a shape is listed once: a shape that a
-    /// place may have weighs one, and the place itself [`Self::PLACE`]. Each name that an
-    /// expression reads doubles the paths of a recursive schema whose values may be arrays of one
-    /// another: `a.b`, `a[].b`, `[].a.b`, `[].a[].b`.
-    const MOST: usize = 1 << 20;
-    const PLACE: usize = 16;
-
-    fn weigh(&mut self, place: &Place) {
-        self.weight += Self::PLACE + place.known().map_or(0, <[Sh]>::len);
-    }
-
-    /// Adds a place that an expression reads.
-    fn read(&mut self, next: Pending<'a>) {
-        self.weigh(&next.place);
-        self.read.push_back(next);
-    }
-
-    /// The next of those that an expression reads: the last found, or the nearest.
-    fn next_read(&mut self) -> Option<Pending<'a>> {
-        match self.nearest {
-            true => self.read.pop_front(),
-            false => self.read.pop_back(),
-        }
-    }
-
-    /// Adds a place under a value read whole.
-    fn under(&mut self, level: Level, path: String, place: Place<'a>) {
-        self.weigh(&place);
-        self.below.insert((level, path), place);
-    }
-
-    /// Whether what is under `shape` may be listed for `reader`, what is read of it.
-    fn may_list(&mut self, reader: usize, shape: *const Shape) -> bool {
-        self.weight <= Self::MOST || self.once.insert((reader, shape))
-    }
-
-    /// Whether what `read` reads under `place` is to be listed.
-    fn is_followed(&mut self, read: &Read, place: &Place) -> bool {
-        if self.weight <= Self::MOST {
-            return true;
-        }
-        let reader = std::ptr::from_ref(read).addr();
-        let shapes = place.known().unwrap_or_default();
-        // Those of a value that the schema says nothing of, too.
-        let mut new = shapes.is_empty() && self.may_list(reader, std::ptr::null());
-        for shape in shapes {
-            new |= self.may_list(reader, shape.shape);
-        }
-        new
-    }
-}
-
-/// The most steps from a value read whole to what is listed under it: no value nests more, as it
-/// could not be read from JSON.
-const DEEPEST: usize = 1_000;
-
-/// The shapes a value of `shape` may have; `None` when a reference leaves them unknown.
-fn shapes_of<'a>(shape: &'a Shape, defs: &'a Definitions) -> Option<Vec<Sh<'a>>> {
-    match members_of(shape, defs) {
-        (shapes, false) => Some(shapes),
-        _ => None,
-    }
-}
-
-/// Whether one of `shapes` is one of `arrays`.
-fn meet(shapes: &[Sh], arrays: &[*const Shape]) -> bool {
-    const FEW: usize = 1 << 10;
-    let mut shapes = shapes.iter().map(|s| std::ptr::from_ref(s.shape));
-    looked(shapes.len().min(1) * arrays.len());
-    if shapes.len() * arrays.len() <= FEW {
-        return shapes.any(|s| arrays.contains(&s));
-    }
-    let arrays: HashSet<_> = arrays.iter().copied().collect();
-    shapes.any(|s| arrays.contains(&s))
-}
-
-/// The shapes of a value, to look for each of their fields ([`field_of`]).
-struct Having<'a, 's> {
-    shapes: &'s [Sh<'a>],
-    /// Of many, the places of those that say something of each name.
-    by_name: Option<Box<ByName<'a>>>,
-}
-
-struct ByName<'a> {
-    /// Those that list each name: few do.
-    listing: HashMap<&'a str, Vec<usize>>,
-    /// Those that may have any name.
-    open: Vec<usize>,
-}
-
-impl<'a, 's> Having<'a, 's> {
-    const FEW: usize = 32;
-
-    fn of(shapes: &'s [Sh<'a>]) -> Self {
-        let by_name = (shapes.len() > Self::FEW).then(|| {
-            let (mut listing, mut open) = (HashMap::<&str, Vec<usize>>::new(), Vec::new());
-            for (at, shape) in shapes.iter().enumerate() {
-                let shape = shape.shape;
-                for name in shape.fields.keys() {
-                    listing.entry(name).or_default().push(at);
-                }
-                // An object of which no field is told may have any ([`Shape::other_field`]).
-                if shape.other_fields.is_some() || shape.fields.is_empty() && shape.is_object() {
-                    open.push(at);
-                }
-            }
-            Box::new(ByName { listing, open })
-        });
-        Having { shapes, by_name }
-    }
-
-    fn field(&self, name: &str) -> Option<(Place<'a>, bool)> {
-        let Some(by_name) = &self.by_name else {
-            return field_of(self.shapes, name);
-        };
-        let ByName { listing, open } = &**by_name;
-        let listing = listing.get(name).map_or(&[][..], Vec::as_slice);
-        let mut having = [listing, open].concat();
-        having.sort_unstable();
-        having.dedup();
-        let having: Vec<Sh> = having.into_iter().map(|at| self.shapes[at]).collect();
-        let mut found = field_of(&having, name)?;
-        if having.len() < self.shapes.len() {
-            found.0.required = Some(false);
-        }
-        Some(found)
-    }
-}
-
-/// The field `name` of a value that may have any of `shapes`, required where every shape
-/// requires it, as a branch of `anyOf` that lacks it does not, and whether the first shape that
-/// lists it hides it ([`Shape::hidden`]). `None` when none has it; no shapes when one is open
-/// to it with a shape it does not know ([`Shape::other_field`]).
-fn field_of<'a>(shapes: &[Sh<'a>], name: &str) -> Option<(Place<'a>, bool)> {
-    let mut found: Option<(Place<'a>, bool)> = None;
-    let mut hidden = None;
-    let mut lacking = false;
-    looked(shapes.len());
-    for shape in shapes {
-        let field = shape.shape.fields.get(name);
-        let other = match field {
-            Some(_) => None,
-            None => shape.shape.other_field(name),
-        };
-        if field.is_none() && other.is_none() {
-            lacking = true;
-            continue;
-        }
-        let (place, _) = found.get_or_insert_with(|| (Place::new(Some(true)), false));
-        if let Some(field) = field {
-            hidden.get_or_insert_with(|| crate::shape::hidden(&field.shape, shape.defs));
-            place.add(&field.shape, shape.defs);
-        } else if let Some(other) = other {
-            place.add_other(other, shape.defs);
-        }
-        let required = field.is_some_and(|f| f.required);
-        place.required = Some(place.required == Some(true) && required);
-    }
-    found.map(|(mut place, _)| {
-        if lacking {
-            place.required = Some(false);
-        }
-        (place, hidden == Some(true))
-    })
-}
-
-/// The items that `shape` tells of. `listing` takes for known those of which only what some of them
-/// are is ([`Shape::known_items`]).
-fn items_in(shape: &Shape, listing: bool) -> Option<&Shape> {
-    match listing {
-        true => shape.items.as_deref(),
-        false => shape.known_items(),
-    }
-}
-
-/// The items of a value that may have any of `shapes`; `None` when none is an array of known
-/// items. An array whose items are not known beside one whose items are makes them unknown.
-fn items_of<'a>(shapes: &[Sh<'a>], listing: bool) -> Option<Place<'a>> {
-    let mut found: Option<Place<'a>> = None;
-    let mut open = false;
-    for shape in shapes {
-        let Some(items) = items_in(shape.shape, listing) else {
-            open |= shape.types.contains(&JsonType::Array);
-            continue;
-        };
-        found
-            .get_or_insert_with(|| Place::new(None))
-            .add(items, shape.defs);
-    }
-    if open && let Some(place) = &mut found {
-        place.shapes = None;
-    }
-    found
-}
-
-/// Adds to `found` the fields that a value of any of `shapes` may have and that they do not name,
-/// at what `key` gives for what stands for the names in a path: `/…/` for those that a pattern
-/// matches, and `*` for any other ([`Shape::other_fields`]).
-fn add_others<'a>(
-    shapes: &[Sh<'a>],
-    found: &mut Found<'a>,
-    key: impl Fn(String) -> (Level, String),
-) {
-    for shape in shapes.iter().filter(|s| s.is_object()) {
-        let mut add = |name: String, other: &'a Shape| {
-            let place = found.below.entry(key(name));
-            let place = place.or_insert_with(|| Place::new(Some(false)));
-            place.add_other(other, shape.defs);
-            found.weight += Found::PLACE;
-        };
-        match &shape.shape.other_fields {
-            None if shape.fields.is_empty() => add("*".to_owned(), &UNKNOWN),
-            None => {}
-            Some(other) => {
-                for (pattern, inner) in &other.patterns {
-                    add(pattern_insert(pattern), inner);
-                }
-                if let Some(rest) = &other.rest {
-                    add("*".to_owned(), rest);
-                }
-            }
-        }
-    }
-}
-
-/// A pattern as an expression writes it: between `/`, and those inside after a `\`.
-fn pattern_insert(pattern: &str) -> String {
-    let mut out = "/".to_owned();
-    let mut escaped = false;
-    for c in pattern.chars() {
-        if c == '/' && !escaped {
-            out.push('\\');
-        }
-        escaped = c == '\\' && !escaped;
-        out.push(c);
-    }
-    out + "/"
-}
-
-/// The positions of a value that may have any of `shapes`, where one is a tuple
-/// ([`Shape::prefix_items`]): what a literal index reads there of all of them.
-fn positions_of<'a>(shapes: &[Sh<'a>]) -> Vec<Place<'a>> {
-    let longest = shapes.iter().map(|s| s.prefix_items.len()).max();
-    (0..longest.unwrap_or(0))
-        .map(|at| {
-            let mut place = Place::new(None);
-            for shape in shapes.iter().filter(|s| s.types.contains(&JsonType::Array)) {
-                let items = shape.shape.prefix_items.get(at);
-                match items.or(shape.shape.known_items()) {
-                    Some(items) => place.add(items, shape.defs),
-                    None => place.shapes = None,
-                }
-            }
-            place
-        })
-        .collect()
-}
-
-/// The paths `read` reaches in a value described by `schema`, each with what the schema has
-/// there and whether it is read whole. `listing` leaves out the hidden fields
-/// ([`Shape::hidden`]) and what is under them, as completion does, and what the schema tells of
-/// no field by its name: what [`add_others`] and [`positions_of`] give. It adds what only some of
-/// the values are known to have ([`Place::some`]), which no expression is told to use.
-fn walk<'a>(
-    schema: Option<&'a Schema>,
-    read: &'a Read,
-    listing: bool,
-) -> BTreeMap<String, (Place<'a>, bool)> {
-    let listed = list(schema, read, listing, false);
-    listed
-        .or_else(|| list(schema, read, listing, true))
-        .unwrap_or_default()
-}
-
-/// What [`walk`] gives; `None` where the places weigh more than [`Found::MOST`], but for those
-/// taken by the `nearest`.
-fn list<'a>(
-    schema: Option<&'a Schema>,
-    read: &'a Read,
-    listing: bool,
-    nearest: bool,
-) -> Option<BTreeMap<String, (Place<'a>, bool)>> {
-    fn join(path: &str, name: String) -> String {
-        if path.is_empty() {
-            name
-        } else {
-            format!("{path}.{name}")
-        }
-    }
-    let mut out = BTreeMap::new();
-    let root = Place {
-        shapes: schema.and_then(|s| shapes_of(&s.root, &s.definitions).map(Gathered::of)),
-        written: (schema.iter())
-            .map(|s| Sh {
-                shape: &s.root,
-                defs: &s.definitions,
-            })
-            .collect(),
-        ..Place::new(None)
-    };
-    // Iterative, so that a deep schema cannot overflow the stack.
-    let mut found = Found {
-        nearest,
-        ..Found::default()
-    };
-    found.read(Pending {
-        place: root,
-        path: String::new(),
-        read: Some(read),
-        arrays: Vec::new(),
-    });
-    // The values read whole so far, and the shapes listed under each: a recursive schema
-    // leads back to them, and what is under a shape is listed once.
-    let mut wholes = 0;
-    let mut listed: HashSet<(usize, *const Shape)> = HashSet::new();
-    // The shapes that positions had where the same fields were read of them: definitions of
-    // tuples lead to one another by many paths.
-    let mut placed: HashSet<(usize, *const Shape)> = HashSet::new();
-    loop {
-        if found.weight > Found::MOST && !nearest {
-            return None;
-        }
-        let (next, level) = match found.next_read() {
-            Some(next) => (next, None),
-            None => match found.below.pop_first() {
-                Some(((level, path), place)) => (
-                    Pending {
-                        place,
-                        path,
-                        read: None,
-                        arrays: Vec::new(),
-                    },
-                    Some(level),
-                ),
-                None => break,
-            },
-        };
-        let Pending {
-            mut place,
-            path,
-            read,
-            arrays,
-        } = next;
-        if listing {
-            place.read_some();
-        }
-        let followed = read.is_none_or(|read| found.is_followed(read, &place));
-        match (read, place.known()) {
-            _ if !followed => {}
-            (Some(read @ Read::Fields(fields)), Some(shapes)) => {
-                // A path step maps over arrays: the same fields are read of the items, unless
-                // the array holds itself, which they were read of already.
-                let mut arrays = arrays;
-                let again = meet(shapes, &arrays);
-                let (items, positions) = match again || fields.is_empty() {
-                    true => (None, Vec::new()),
-                    false => (items_of(shapes, listing), positions_of(shapes)),
-                };
-                for (name, field) in fields {
-                    let place = match field_of(shapes, name) {
-                        Some((place, _)) => place,
-                        // A field of an array's items is looked for there.
-                        None if items.is_some() => continue,
-                        None => Place::unknown(),
-                    };
-                    found.read(Pending {
-                        place,
-                        path: join(&path, field_insert(name)),
-                        read: Some(field),
-                        arrays: Vec::new(),
-                    });
-                }
-                arrays.extend(shapes.iter().map(|s| s.shape as *const Shape));
-                // An index may take one position of a tuple, and the fields be read of it alone.
-                for (at, place) in positions.into_iter().enumerate() {
-                    let mut new = false;
-                    for shape in place.known().into_iter().flatten() {
-                        new |= placed.insert((std::ptr::from_ref(read).addr(), shape.shape));
-                    }
-                    if new || place.shapes.is_none() {
-                        found.read(Pending {
-                            place,
-                            path: format!("{path}[{at}]"),
-                            read: Some(read),
-                            arrays: arrays.clone(),
-                        });
-                    }
-                }
-                if let Some(items) = items {
-                    found.read(Pending {
-                        place: items,
-                        path: format!("{path}[]"),
-                        read: Some(read),
-                        arrays,
-                    });
-                }
-            }
-            (Some(Read::Fields(fields)), None) => {
-                for (name, read) in fields {
-                    found.read(Pending {
-                        place: Place::unknown(),
-                        path: join(&path, field_insert(name)),
-                        read: Some(read),
-                        arrays: Vec::new(),
-                    });
-                }
-            }
-            (Some(Read::Whole) | None, Some(shapes)) => {
-                let (whole, unnamed, depth) = level.unwrap_or_else(|| {
-                    wholes += 1;
-                    (wholes, false, 0)
-                });
-                // Where the schema repeats, what is under the value is listed already: the
-                // names and items of the shapes not listed yet are, each read in all the
-                // shapes, which a union with a listed definition keeps.
-                let new: Vec<Sh> = (shapes.iter().copied())
-                    .filter(|s| depth < DEEPEST && listed.insert((whole, s.shape)))
-                    .filter(|s| found.may_list(0, s.shape))
-                    .collect();
-                let names: IndexSet<&str> = (new.iter())
-                    .flat_map(|s| s.shape.fields.keys().map(String::as_str))
-                    .collect();
-                let level = (whole, unnamed, depth + 1);
-                let having = Having::of(if names.is_empty() { &[] } else { shapes });
-                for name in names {
-                    match having.field(name) {
-                        Some((_, true)) if listing => {}
-                        Some((mut inside, _)) => {
-                            inside.of_some = place.of_some;
-                            found.under(level, join(&path, field_insert(name)), inside);
-                        }
-                        None => {}
-                    }
-                }
-                if new.iter().any(|s| items_in(s.shape, listing).is_some())
-                    && let Some(mut items) = items_of(shapes, listing)
-                {
-                    items.of_some = place.of_some;
-                    found.under(level, format!("{path}[]"), items);
-                }
-                if !new.is_empty() && !listing {
-                    let level = (whole, true, depth + 1);
-                    add_others(shapes, &mut found, |name| (level, join(&path, name)));
-                    for (at, place) in positions_of(shapes).into_iter().enumerate() {
-                        found.under(level, format!("{path}[{at}]"), place);
-                    }
-                }
-            }
-            (Some(Read::Whole) | None, None) => {}
-        }
-        if !place.some.is_empty() {
-            // After all that is known of every value, which it leads to none of.
-            let (whole, _, depth) = level.unwrap_or((wholes.max(1), true, 0));
-            let level = (whole, true, depth + 1);
-            let known = place.known().into_iter().flatten();
-            let mut names: HashSet<&str> = (known.clone())
-                .flat_map(|s| s.shape.fields.keys().map(String::as_str))
-                .collect();
-            let items = known.clone().any(|s| s.shape.items.is_some());
-            let new: Vec<Sh> = (place.some.iter().copied())
-                .filter(|s| depth < DEEPEST && listed.insert((whole, s.shape)))
-                .collect();
-            let having = Having::of(if new.is_empty() { &[] } else { &place.some });
-            for name in new.iter().flat_map(|s| s.shape.fields.keys()) {
-                if names.insert(name)
-                    && let Some((mut inside, false)) = having.field(name)
-                {
-                    inside.required = Some(false);
-                    inside.of_some = true;
-                    found.under(level, join(&path, field_insert(name)), inside);
-                }
-            }
-            if !items
-                && new.iter().any(|s| s.items.is_some())
-                && let Some(mut items) = items_of(&place.some, listing)
-            {
-                items.of_some = true;
-                found.under(level, format!("{path}[]"), items);
-            }
-        }
-        let key = if path.is_empty() {
-            ROOT.to_owned()
-        } else {
-            path
-        };
-        let whole = matches!(read, Some(Read::Whole));
-        out.entry(key).or_insert((place, whole));
-    }
-    Some(out)
 }
 
 /// A field of a schema, or another value it describes, as [`Schema::fields`] lists it: what
@@ -811,9 +194,10 @@ pub struct ListedField {
     /// `unknown` when the schema gives none.
     pub type_summary: String,
     /// What this tells is of some of the values only, and nothing tells what they all are
-    /// ([`Shape::some_values`]): the types, the enumeration and the rest are those that some of
-    /// them have, or, under such a value, those of a field or of items that only some of them are
-    /// known to have. One of the others may be anything, and no warning is given for it.
+    /// ([`Shape::some_values`](crate::Shape::some_values)): the types, the enumeration and the rest
+    /// are those that some of them have, or, under such a value, those of a field or of items that
+    /// only some of them are known to have. One of the others may be anything, and no warning is
+    /// given for it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub some_values: bool,
     /// The types the schema gives the value; none when it gives none.
@@ -840,75 +224,77 @@ pub struct ListedField {
     /// The enumeration is closed, as [`Use::closed`] tells.
     #[serde(default, skip_serializing_if = "is_false")]
     pub closed: bool,
-    /// Its open domain ([`Shape::domain`]).
+    /// Its open domain ([`Shape::domain`](crate::Shape::domain)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     /// Its string format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    /// Its own `x-` keywords, as written ([`Shape::extensions`]): those of its place first,
-    /// then those of the definitions it refers to.
+    /// Its own `x-` keywords, as written ([`Shape::extensions`](crate::Shape::extensions)): those
+    /// of its place first, then those of the definitions it refers to.
     #[serde(
         default,
         skip_serializing_if = "IndexMap::is_empty",
         deserialize_with = "kept::keywords"
     )]
     pub extensions: IndexMap<String, JsonValue>,
+    /// What is left out of this entry, as [`Use::omitted`] tells: `label`, `description` and
+    /// `extensions` too, of which those of its place that are short are kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub omitted: BTreeMap<String, String>,
 }
 
 impl ListedField {
-    fn of(path: String, place: &Place, summaries: &mut Summaries) -> ListedField {
-        let known = place.known();
-        let told = known.iter().copied().flatten();
-        let some: Vec<Sh> = (told.filter(|s| !s.types.is_empty()))
-            .chain(&place.some)
-            .copied()
-            .collect();
-        let shapes = match place.some.is_empty() {
-            true => known,
-            false => Some(some.as_slice()),
-        };
-        let all = || {
-            (place.written.iter())
-                .chain(known.into_iter().flatten())
-                .chain(&place.some)
-        };
-        let mut field = match shapes {
-            Some(shapes) => {
-                let described = Use::of(shapes);
-                ListedField {
-                    types: described.types,
-                    enumeration: described.enumeration,
-                    closed: described.closed,
-                    domain: described.domain,
-                    format: described.format,
-                    ..ListedField::default()
-                }
+    fn of<'a>(
+        path: String,
+        place: &Place<'a>,
+        summaries: &mut Summaries<'a>,
+        room: &mut Room,
+    ) -> ListedField {
+        let (known, some) = (place.shapes.as_ref(), &place.some);
+        // Beside what some of the values are, a shape that has no type tells nothing.
+        let typed = !some.is_empty();
+        let some_values = place.of_some || typed;
+        let type_summary = match known {
+            _ if typed => {
+                let mut shapes = Vec::new();
+                known.into_iter().for_each(|known| known.tell(&mut shapes));
+                some.tell(&mut shapes);
+                summaries.of(&shapes)
             }
-            None => ListedField::default(),
-        };
-        field.path = path;
-        field.some_values = place.of_some || !place.some.is_empty();
-        // Another value is of none of these.
-        field.closed &= !field.some_values;
-        field.required = place.required;
-        field.label = all().find_map(|s| s.label.clone());
-        field.description = all().find_map(|s| s.description.clone());
-        for shape in all() {
-            for (keyword, value) in &shape.extensions {
-                field
-                    .extensions
-                    .entry(keyword.clone())
-                    .or_insert_with(|| clone_json(value));
-            }
-        }
-        field.type_summary = match shapes {
             None => "unknown".to_owned(),
-            Some(_) if !place.some.is_empty() => summaries.of(&some),
             // As the types: one written shape that may be anything makes the value so.
             Some(_) => summaries.of(&place.written),
         };
-        field
+        let mut says = Says::default();
+        place.written.iter().for_each(|s| says.name(s.shape));
+        if let Some(known) = known {
+            known.say(typed, &mut says);
+            known.name(&mut says);
+        }
+        some.say(false, &mut says);
+        some.name(&mut says);
+        let untyped = !typed && known.is_some_and(Union::is_untyped);
+        let mut told = Use::of(&mut says, untyped, room);
+        let label = room.text("label", says.label, &mut told.omitted);
+        let description = room.text("description", says.description, &mut told.omitted);
+        let extensions = room.extensions(&says.keywords, &mut told.omitted);
+        ListedField {
+            path,
+            type_summary,
+            some_values,
+            types: told.types,
+            required: place.required,
+            label,
+            description,
+            enumeration: told.enumeration,
+            // Another value is of none of these.
+            closed: told.closed && !some_values,
+            domain: told.domain,
+            format: told.format,
+            extensions,
+            omitted: told.omitted,
+        }
     }
 }
 
@@ -917,13 +303,15 @@ impl Schema {
     /// and hover tell of it, in the order of their paths: what an application needs to build
     /// its own list of attributes, or to match the fields of two versions of a schema, without
     /// walking it. Overrides applied to the schema ([`Schema::apply_overrides`]) are in it; a
-    /// hidden field ([`Shape::hidden`]) and what is under it are left out.
+    /// hidden field ([`Shape::hidden`](crate::Shape::hidden)) and what is under it are left out.
     ///
     /// The paths are those of [`LanguageService::uses`] for an expression that reads the whole
     /// value, but those of what the schema describes without a name (`prices.*`, `point[0]`): `$`
     /// is the value itself, and a recursive schema is listed down to where it repeats, a thousand
     /// steps at most. Those of what only some of the values are known to have are listed too, and
-    /// say so ([`ListedField::some_values`]), which no answer of [`LanguageService::uses`] has.
+    /// say so ([`ListedField::some_values`]), which no answer of [`LanguageService::uses`] has. The
+    /// limits are those of its answers, and so is how an entry tells what it leaves out
+    /// ([`ListedField::omitted`]).
     ///
     /// ```
     /// use jlens_schema::Schema;
@@ -967,11 +355,16 @@ impl Schema {
     /// assert_eq!(fields[1].type_summary, "array<object>");
     /// ```
     pub fn fields(&self) -> Vec<ListedField> {
-        let mut summaries = Summaries::default();
-        walk(Some(self), &Read::Whole, true)
-            .into_iter()
-            .map(|(path, (place, _))| ListedField::of(path, &place, &mut summaries))
-            .collect()
+        let (listed, reading) = walk(Some(self), &Read::Whole, true);
+        let (mut summaries, mut room) = (Summaries::default(), Room::within(Limits::now()));
+        let mut fields: Vec<_> = (listed.into_iter())
+            .map(|(path, (place, _))| ListedField::of(path, &place, &mut summaries, &mut room))
+            .collect();
+        // The first is `$`.
+        if let (Some(root), Some(digest)) = (fields.first_mut(), reading.left_out()) {
+            root.omitted.insert(PATHS.to_owned(), digest);
+        }
+        fields
     }
 }
 
@@ -980,14 +373,25 @@ impl Schema {
 /// kind of map makes the WebAssembly package more than 1 KiB larger, compressed.
 fn collect(schema: Option<&Schema>, read: &Read) -> BTreeMap<String, Use> {
     let mut out = BTreeMap::new();
-    for (path, (place, whole)) in walk(schema, read, false) {
-        let mut entry = match place.known() {
-            Some(shapes) => Use::of(shapes),
+    let (listed, reading) = walk(schema, read, false);
+    let mut room = Room::within(Limits::now());
+    for (path, (place, whole)) in listed {
+        let mut entry = match &place.shapes {
+            Some(shapes) => {
+                let mut says = Says::default();
+                shapes.say(false, &mut says);
+                Use::of(&mut says, shapes.is_untyped(), &mut room)
+            }
             None => Use::default(),
         };
         entry.unknown = place.shapes.is_none();
         entry.whole = whole;
         entry.required = place.required;
+        if path == ROOT
+            && let Some(digest) = reading.left_out()
+        {
+            entry.omitted.insert(PATHS.to_owned(), digest);
+        }
         out.insert(path, entry);
     }
     out
@@ -1028,6 +432,13 @@ impl LanguageService {
     /// expression reads doubles the paths: `a.b` is `a[].b`, `[].a.b` and `[].a[].b` too. Past
     /// tens of thousands of them, what is under a definition is listed once there too, at the
     /// place nearest to the input.
+    ///
+    /// An answer has an entry for each place, and a schema says once what many places have. What
+    /// takes more than 256 bytes (an enumeration, a domain, a format) is told at the first entry that
+    /// has it, and at the others while what they say again takes no more than 8 MiB, for the input and
+    /// for each variable; past that it is left out, with a digest of it ([`Use::omitted`]). An answer
+    /// holds up to 256 MiB for each of them, some 500,000 paths, or 16 times the bytes of the schema
+    /// where that is more: past it the nearest paths are listed, and `$` says so.
     ///
     /// ```
     /// use jlens_core::Expression;
@@ -1173,8 +584,10 @@ impl LanguageService {
 
 #[cfg(test)]
 mod tests {
+    use super::places::DEEPEST;
     use super::*;
     use crate::Schema;
+    use crate::room::tests::within;
     use jlens_core::Expression;
     use serde_json::json;
 
@@ -1322,7 +735,7 @@ mod tests {
             ("point[1]", json!(["null"]), None),
         ] {
             assert_eq!(all[path]["types"], types, "{path}");
-            let found = schema.shape_at(path).map(Shape::type_summary);
+            let found = schema.shape_at(path).map(|shape| shape.type_summary());
             assert_eq!(found.as_deref(), shape, "{path}");
         }
         // They are not among the fields that the schema lists.
@@ -1580,6 +993,37 @@ mod tests {
         }
     }
 
+    /// So is what is under a definition where very many of its values are read whole.
+    #[test]
+    fn many_values_read_whole_are_bounded() {
+        let node = json!({"$ref": "#/$defs/node"});
+        let mut fields: serde_json::Map<_, _> = (0..100)
+            .map(|i| (format!("t{i}"), json!({"type": "string"})))
+            .collect();
+        fields.insert("next".to_owned(), node.clone());
+        let values: serde_json::Map<_, _> = (0..1_000)
+            .map(|i| (format!("v{i:03}"), node.clone()))
+            .collect();
+        let names: Vec<_> = values.keys().cloned().collect();
+        let schema = json!({
+            "type": "object",
+            "properties": values,
+            "$defs": {"node": {"type": "object", "properties": fields}}
+        });
+        let service = LanguageService::new(Some(Schema::from_json_schema(&schema).unwrap()));
+        let few = uses(&service, "[v000, v999]");
+        assert!(
+            ["v000.t0", "v999.t0"]
+                .iter()
+                .all(|p| few["input"][p].is_object())
+        );
+        let many = uses(&service, &format!("[{}]", names.join(", ")));
+        let many = many["input"].as_object().unwrap();
+        assert!((60_000..64_000).contains(&many.len()), "{}", many.len());
+        assert!(names.iter().all(|name| many[name]["whole"] == true));
+        assert!(many.contains_key("v000.t99") && !many.contains_key("v999.t0"));
+    }
+
     /// No value has more than a thousand levels, and the paths of a chain of definitions stop there:
     /// their text grew as the square of it.
     #[test]
@@ -1697,6 +1141,263 @@ mod tests {
         assert!(schema.shape_at("[].a").is_some());
         assert_eq!(serde_json::from_value::<Uses>(json).unwrap(), uses);
         assert!(serde_json::from_value::<Uses>(json!({"inputs": {}})).is_err());
+    }
+
+    /// Schemas of three fields that may each be any of several definitions, which lead back to them, so
+    /// that a load keeps each once. Each has what one of the rules needs by which what a definition
+    /// stands for is read once.
+    fn unions() -> Vec<LanguageService> {
+        let to = |name: &str| json!({"$ref": format!("#/$defs/{name}")});
+        let any = || to("any");
+        let or_null = || json!({"anyOf": [any(), {"type": "null"}]});
+        let object = |fields: JsonValue| json!({"type": "object", "properties": fields});
+        let text = || json!({"type": "string"});
+        let and = |mut one: JsonValue, more: JsonValue| {
+            let JsonValue::Object(more) = more else {
+                panic!("{more}");
+            };
+            one.as_object_mut().unwrap().extend(more);
+            one
+        };
+        let next = || object(json!({"next": any()}));
+        // What tells of some of its values alone, by its own name.
+        let some = |name: &str, mut fields: JsonValue| {
+            fields["self"] = to(name);
+            json!({"if": {}, "then": object(fields)})
+        };
+        let unions = [
+            // Some of the values have a field that all of another have, with more under it, and one
+            // more.
+            vec![
+                object(json!({"next": any(), "kind": object(json!({"id": text()}))})),
+                some(
+                    "d1",
+                    json!({"kind": object(json!({"more": text()})), "extra": {"type": "integer"}}),
+                ),
+            ],
+            // The same types twice, once beside a value of which nothing is known.
+            vec![
+                json!({"type": ["object", "null"], "properties": {"next": any()}}),
+                json!({"anyOf": [
+                    to("d2"),
+                    {"type": ["object", "null"], "properties": {"back": to("d1")}}
+                ]}),
+                and(some("d2", json!({})), json!({"title": "Third"})),
+            ],
+            // Hidden, but for one, whichever comes last.
+            vec![and(next(), json!({"x-jlens-hidden": true})), next()],
+            vec![next(), and(next(), json!({"x-jlens-hidden": true}))],
+            vec![and(next(), json!({"x-jlens-hidden": true}))],
+            // Arrays, of which one may have one item, or of which one holds itself, and tuples.
+            vec![
+                json!({"type": "array", "items": any(), "minItems": 3}),
+                json!({"type": "array", "items": or_null(), "minItems": 1}),
+            ],
+            vec![
+                json!({"type": "array", "items": any()}),
+                object(json!({"next": any(), "name": text()})),
+            ],
+            vec![
+                json!({"type": "array", "prefixItems": [any(), text()], "minItems": 2}),
+                object(json!({"next": or_null(), "name": text()})),
+            ],
+            // What a value is called, and the values that it may have.
+            vec![
+                and(
+                    next(),
+                    json!({"title": "One", "enum": [{}, {"next": 1}, {}], "x-id": 1}),
+                ),
+                and(
+                    next(),
+                    json!({
+                        "description": "The other", "enum": [{"next": 1}, {"next": 1.0}],
+                        "x-id": 2, "x-more": true
+                    }),
+                ),
+            ],
+            vec![
+                and(
+                    some("d0", json!({})),
+                    json!({"title": "Any", "x-jlens-domain": "any"}),
+                ),
+                and(next(), json!({"x-jlens-domain": "codes", "format": "date"})),
+            ],
+            vec![
+                and(next(), json!({"enum": [{}, {"next": 1}]})),
+                and(
+                    next(),
+                    json!({"x-jlens-domain": "others", "format": "uuid"}),
+                ),
+            ],
+            // Fields that they do not name, and an object of which no field is told.
+            vec![
+                and(next(), json!({"additionalProperties": or_null()})),
+                and(
+                    next(),
+                    json!({"patternProperties": {"^x-": any(), "^y/": {"type": "null"}}}),
+                ),
+                json!({"type": "object", "if": {}, "then": {"properties": {"next": any()}}}),
+            ],
+            // A field that one requires, and that refers to what holds it, in two ways: the second says
+            // more of its own.
+            vec![
+                and(
+                    object(json!({"next": any(), "name": text()})),
+                    json!({"required": ["next", "name"], "x-jlens-domain": "codes"}),
+                ),
+                and(
+                    object(json!({"next": and(or_null(), json!({"x-jlens-domain": "own"}))})),
+                    json!({"required": ["next"]}),
+                ),
+            ],
+        ];
+        let service = |union: &Vec<JsonValue>| {
+            let names = (0..union.len()).map(|i| format!("d{i}"));
+            let refs: Vec<JsonValue> = names.clone().map(|name| to(&name)).collect();
+            let definitions = names.zip(union.iter().cloned());
+            let mut definitions: serde_json::Map<String, JsonValue> = definitions.collect();
+            definitions.insert("any".to_owned(), json!({"anyOf": refs}));
+            let own = object(json!({"own": and(text(), json!({"title": "Own"})), "next": {}}));
+            let beside = json!({"anyOf": [any(), own]});
+            let fields = json!({"a": any(), "b": or_null(), "c": beside});
+            let schema = and(object(fields), json!({"$defs": definitions}));
+            LanguageService::new(Some(Schema::from_json_schema(&schema).unwrap()))
+        };
+        unions.iter().map(service).collect()
+    }
+
+    /// What `service` tells of all that it has, and of some fields.
+    fn told(service: &LanguageService, limits: Limits) -> (Vec<ListedField>, Vec<JsonValue>) {
+        let texts = [
+            "**",
+            "[a.next.next, b.next.name, c.own, c.kind]",
+            "b.next.*",
+        ];
+        within(limits, || {
+            let uses = texts.iter().map(|text| uses(service, text));
+            (service.fields(), uses.collect())
+        })
+    }
+
+    /// What a definition stands for is read once for all the places that refer to it, and told at each as
+    /// if it alone read it (0.41 #29).
+    #[test]
+    fn what_is_read_once_is_told_the_same_at_each_place() {
+        for (at, service) in unions().iter().enumerate() {
+            let told = |few| {
+                let limits = Limits {
+                    few,
+                    ..Limits::OURS
+                };
+                told(service, limits)
+            };
+            let (once, each) = (told(0), told(usize::MAX));
+            assert_eq!(once.0, each.0, "union {at}");
+            for (once, each) in once.1.iter().zip(&each.1) {
+                assert_eq!(once, each, "union {at}");
+            }
+        }
+    }
+
+    /// Wherever an answer stops, each entry that it has tells all of its place (0.41 #29).
+    #[test]
+    fn an_entry_of_an_answer_that_stops_tells_all_of_its_place() {
+        for (at, service) in unions().iter().enumerate() {
+            let whole = told(service, Limits::OURS);
+            let mut stopped = 0;
+            for held in (0..12_000).step_by(100) {
+                let limits = Limits {
+                    held,
+                    of_schema: 0,
+                    ..Limits::OURS
+                };
+                let part = told(service, limits);
+                for field in &part.0 {
+                    let mut field = field.clone();
+                    stopped += usize::from(field.omitted.remove("paths").is_some());
+                    assert!(whole.0.contains(&field), "union {at}, {held}: {field:?}");
+                }
+                for (part, whole) in part.1.iter().zip(&whole.1) {
+                    for (path, one) in part["input"].as_object().unwrap() {
+                        let mut one = one.clone();
+                        if path == "$" {
+                            one.as_object_mut().unwrap().remove("omitted");
+                        }
+                        // Of the positions of tuples that are read alike, the nearest is listed, and
+                        // not the last found.
+                        match whole["input"].get(path) {
+                            Some(told) => assert_eq!(&one, told, "union {at}, {held}: {path}"),
+                            None => {
+                                assert!(path.contains(['0', '1']), "union {at}, {held}: {path}")
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(stopped > 0, "union {at}");
+        }
+    }
+
+    /// All that is under each place is a product, where a schema has the same in many: what an answer may
+    /// hold is in proportion to the schema (0.41 #29).
+    #[test]
+    fn what_an_answer_may_hold_is_in_proportion_to_the_schema() {
+        let of = |field: JsonValue| {
+            let fields = (0..100).map(|i| (format!("f{i}"), field.clone()));
+            let fields: serde_json::Map<String, JsonValue> = fields.collect();
+            let schema = json!({"type": "object", "properties": fields});
+            let schema = Schema::from_json_schema(&schema).unwrap();
+            LanguageService::new(Some(schema))
+        };
+        let limits = Limits {
+            held: 10_000,
+            ..Limits::OURS
+        };
+        let description = json!({"description": "long ".repeat(20)});
+        let [short, long] = [json!({}), description].map(|field| {
+            let service = of(field);
+            within(limits, || (service.fields(), uses(&service, "**")))
+        });
+        assert!((20..100).contains(&short.0.len()), "{}", short.0.len());
+        assert!(short.0[0].omitted.contains_key("paths"));
+        let input = short.1["input"].as_object().unwrap();
+        assert_eq!(input.len(), short.0.len());
+        assert_eq!(input["$"]["omitted"]["paths"], short.0[0].omitted["paths"]);
+        assert_eq!(long.0.len(), 101);
+        assert!(long.0[0].omitted.is_empty());
+    }
+
+    /// A schema made by hand may tell of the items of a value that has no type, as none that is loaded
+    /// does. What many places have of it is told as if each read it alone (0.41 #29).
+    #[test]
+    fn a_schema_made_by_hand_is_told_the_same_at_each_place() {
+        let any = json!({"$ref": "#/$defs/any"});
+        let mut schema = Schema::from_json_schema(&json!({
+            "type": "object",
+            "properties": {"a": any, "b": any},
+            "$defs": {
+                "any": {"anyOf": [{"$ref": "#/$defs/one"}, {"$ref": "#/$defs/list"}]},
+                "one": {"type": "object", "properties": {"next": any}},
+                "list": {"type": "array", "items": any}
+            }
+        }))
+        .unwrap();
+        schema.definitions["list"].types.clear();
+        let service = LanguageService::new(Some(schema));
+        let told = |few| {
+            let limits = Limits {
+                few,
+                ..Limits::OURS
+            };
+            within(limits, || (service.fields(), uses(&service, "[a, **]")))
+        };
+        let (fields, whole) = told(0);
+        assert_eq!(
+            (&fields, &whole),
+            (&told(usize::MAX).0, &told(usize::MAX).1)
+        );
+        assert!(whole["input"].get("a[]").is_some(), "{whole}");
+        assert!(fields.iter().any(|field| field.path == "a[]"));
     }
 
     #[test]

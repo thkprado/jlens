@@ -11,9 +11,10 @@ use jlens_core::Expression;
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
-use super::{Importer, SchemaLoader};
-use crate::LanguageService;
+use super::{Importer, LEAST, LEAST_BUDGET, SchemaLoader};
+use crate::room::{Limits, tests::within};
 use crate::shape::{JsonType, Override, Schema, Sh, Shape, offered};
+use crate::{LanguageService, ListedField, Uses, UsesChanges};
 
 /// How many schemas of one value, one inside another, are followed: a `$ref` may lead back to its
 /// own value, and then nothing tells what the schema says.
@@ -601,12 +602,12 @@ fn around(mut root: Value, d0: Value) -> Value {
     root
 }
 
-/// A schema with its two definitions, and documents drawn from what it says. One of ten has the
-/// form of [`around`], which is seldom drawn by chance.
-fn schema_and_documents() -> impl Strategy<Value = (Value, Vec<Value>)> {
+/// A schema with its two definitions. One of ten has the form of [`around`], which is seldom drawn
+/// by chance.
+fn schema_and_definitions() -> impl Strategy<Value = Value> {
     let flags = (prop::bool::weighted(0.3), prop::bool::weighted(0.1));
     let root = (schema(), flags, schema(), schema());
-    let root = root.prop_map(|(root, (object, back), d0, d1)| {
+    root.prop_map(|(root, (object, back), d0, d1)| {
         let mut root = match root {
             Value::Object(root) => root,
             _ => Map::new(),
@@ -619,8 +620,12 @@ fn schema_and_documents() -> impl Strategy<Value = (Value, Vec<Value>)> {
         }
         root.insert("$defs".into(), json!({"d0": d0, "d1": d1}));
         Value::Object(root)
-    });
-    root.prop_perturb(|root, mut rng| {
+    })
+}
+
+/// A schema with its definitions, and documents drawn from what it says.
+fn schema_and_documents() -> impl Strategy<Value = (Value, Vec<Value>)> {
+    schema_and_definitions().prop_perturb(|root, mut rng| {
         let mut draw = |count: usize| rng.next_u32() as usize % count;
         let documents = (0..12).map(|_| document(&mut draw, &root, &[&root], 3));
         let documents = documents.collect();
@@ -1443,6 +1448,226 @@ proptest! {
                 (warnings.collect::<Vec<_>>(), result, service.uses(&reads))
             });
             prop_assert_eq!(some, all, "{}: {}", text, schema);
+        }
+    }
+}
+
+/// Adds to the schemas in `schema` what describes a value: its names, its format, what an application
+/// says of it. `draw` gives a number under the one it is given.
+fn describe(schema: &mut Value, draw: &mut dyn FnMut(usize) -> usize) {
+    let Value::Object(keywords) = schema else {
+        return;
+    };
+    for (keyword, value) in keywords.iter_mut() {
+        match (keyword.as_str(), value) {
+            ("properties" | "patternProperties" | "$defs" | "dependentSchemas", named) => {
+                let named = named.as_object_mut().into_iter();
+                named.for_each(|named| named.values_mut().for_each(|s| describe(s, draw)));
+            }
+            ("allOf" | "anyOf" | "oneOf" | "prefixItems", Value::Array(all)) => {
+                all.iter_mut().for_each(|schema| describe(schema, draw));
+            }
+            ("const" | "enum" | "dependentRequired", _) => {}
+            (_, schema) => describe(schema, draw),
+        }
+    }
+    const WORDS: [&str; 3] = ["one", "two", "three"];
+    for keyword in [
+        "title",
+        "description",
+        "format",
+        "x-jlens-domain",
+        "x-id",
+        "x-note",
+    ] {
+        if draw(6) == 0 {
+            keywords.insert(keyword.to_owned(), WORDS[draw(3)].into());
+        }
+    }
+    if draw(12) == 0 {
+        keywords.insert("x-jlens-hidden".to_owned(), true.into());
+    }
+}
+
+/// An object whose fields may each be any of `schema`, of its definitions and of others, which lead
+/// back to that: a load keeps what stands for them all once, however short the schema is.
+fn any_of_them(schema: Value, draw: &mut dyn FnMut(usize) -> usize) -> Value {
+    let mut root = schema;
+    let named = root.as_object_mut().and_then(|root| root.remove("$defs"));
+    let mut definitions = match named {
+        Some(Value::Object(named)) => named,
+        _ => Map::new(),
+    };
+    let mut all: Vec<Value> = definitions.values().cloned().chain([root]).collect();
+    let (any, two) = (
+        json!({"$ref": "#/$defs/any"}),
+        json!({"$ref": "#/$defs/two"}),
+    );
+    all.extend([
+        json!({"type": "object", "additionalProperties": two}),
+        json!({"items": two}),
+        json!({"type": "null"}),
+        json!({"anyOf": [two, {"type": "null"}]}),
+        json!({"type": "object", "properties": {"a": {"type": "integer"}, "b": any}}),
+        json!({}),
+    ]);
+    let mut branches = Vec::new();
+    for (i, mut schema) in all.into_iter().enumerate() {
+        if draw(4) == 0 {
+            continue;
+        }
+        if let Value::Object(keywords) = &mut schema
+            && draw(2) == 0
+        {
+            let (keyword, inside) = match draw(3) {
+                0 => ("items", any.clone()),
+                _ => ("properties", json!({["a", "b", "c"][draw(3)]: any})),
+            };
+            keywords.entry(keyword).or_insert(inside);
+        }
+        definitions.insert(format!("e{i}"), schema);
+        branches.push(json!({"$ref": format!("#/$defs/e{i}")}));
+    }
+    definitions.insert(
+        "two".to_owned(),
+        json!({"anyOf": branches.iter().take(2).collect::<Vec<_>>()}),
+    );
+    let first = branches.first().cloned().unwrap_or(json!({}));
+    branches.push(json!({"type": "array", "items": any}));
+    definitions.insert("any".to_owned(), json!({"anyOf": branches}));
+    let fields = json!({
+        "a": any,
+        "b": {"$ref": "#/$defs/any", "title": "b"},
+        "c": {"anyOf": [any, {"type": "null"}]},
+        "d": {"anyOf": [any, first]},
+        "e": {"type": "array", "items": any},
+        "f": {"anyOf": [two, {}]}
+    });
+    json!({"type": "object", "properties": fields, "$defs": definitions})
+}
+
+/// A service over a schema, and one over the same with other names, values and keywords here and
+/// there: two versions of it.
+fn versions() -> impl Strategy<Value = [LanguageService; 2]> {
+    let schemas = schema_and_definitions().prop_perturb(|schema, mut rng| {
+        let mut draw = |count: usize| rng.next_u32() as usize % count;
+        let mut old = schema;
+        if draw(2) == 0 {
+            old = any_of_them(old, &mut draw);
+        }
+        describe(&mut old, &mut draw);
+        let mut new = old.clone();
+        describe(&mut new, &mut draw);
+        [old, new]
+    });
+    schemas.prop_map(|schemas| {
+        // Of most of what they refer to, a large schema has no copies.
+        LEAST.set(0);
+        let services = schemas.map(|schema| {
+            let (loaded, _) = SchemaLoader::new().load(&schema).unwrap();
+            LanguageService::new(Some(loaded))
+        });
+        LEAST.set(LEAST_BUDGET);
+        services
+    })
+}
+
+/// What each of `services` tells, within these limits, of what `text` uses and of its fields.
+fn told(services: &[LanguageService; 2], text: &str, limits: Limits) -> [Told; 2] {
+    // Some of what is drawn is no expression.
+    let expression = Expression::compile(text).or_else(|_| Expression::compile("$"));
+    let reads = expression.unwrap().reads();
+    within(limits, || {
+        (services.each_ref()).map(|service| (service.uses(&reads), service.fields()))
+    })
+}
+
+type Told = (Uses, Vec<ListedField>);
+
+/// The paths of the input at which something changed, added or not.
+fn changed(changes: &UsesChanges) -> Vec<&String> {
+    let input = &changes.input;
+    let one = input.added.keys().chain(input.removed.keys());
+    one.chain(input.changed.keys()).collect()
+}
+
+proptest! {
+    /// A definition of many shapes is read once for all the places that refer to it, and each is
+    /// told as if it were read there (0.41 #29).
+    #[test]
+    fn what_is_read_once_is_told_as_if_at_each_place(services in versions(), text in expression()) {
+        let [once, each] = [0, usize::MAX].map(|few| {
+            told(&services, &text, Limits { few, ..Limits::OURS })
+        });
+        prop_assert_eq!(once, each);
+    }
+
+    /// Where an answer leaves out what it told before, what changed is told at the same paths, and
+    /// nothing did where the schema is the same (0.41 #29).
+    #[test]
+    fn what_is_left_out_is_compared_by_its_digest(services in versions(), text in expression()) {
+        let [whole, short] = [Limits::OURS, Limits { again: 0, short: 0, ..Limits::OURS }]
+            .map(|limits| told(&services, &text, limits));
+        for (one, other) in whole.iter().zip(&short) {
+            for (old, new) in [(one, other), (other, one)] {
+                prop_assert_eq!(old.0.changes(&new.0), UsesChanges::default());
+            }
+            // What an entry has is what it had, and it says which of its members are left out.
+            for (one, other) in one.1.iter().zip(&other.1) {
+                let [mut one, other] = [one, other].map(|f| serde_json::to_value(f).unwrap());
+                let omitted = other.get("omitted").and_then(Value::as_object).cloned();
+                let mut other = other;
+                other.as_object_mut().unwrap().remove("omitted");
+                for (name, digest) in omitted.into_iter().flatten() {
+                    prop_assert_eq!(digest.as_str().map(str::len), Some(16));
+                    let told = one.as_object_mut().unwrap().remove(&name);
+                    prop_assert!(told.is_some(), "{}", name);
+                    prop_assert!(other.get(&name).is_none(), "{}", name);
+                }
+                prop_assert_eq!(one, other);
+            }
+        }
+        let all = whole[0].0.changes(&whole[1].0);
+        for (old, new) in [(&short, &short), (&whole, &short), (&short, &whole)] {
+            let changes = old[0].0.changes(&new[1].0);
+            prop_assert_eq!(changed(&changes), changed(&all));
+        }
+    }
+
+    /// An answer that may not hold all that is read says so, tells of what it lists as one that may,
+    /// and has a change where that would have one (0.41 #29).
+    #[test]
+    fn what_is_not_listed_is_told(
+        services in versions(),
+        text in expression(),
+        held in 0..12_000_usize,
+        of_schema in 0..8_usize,
+    ) {
+        let [whole, part] = [Limits::OURS, Limits { held, of_schema, ..Limits::OURS }]
+            .map(|limits| told(&services, &text, limits));
+        for (whole, part) in whole.iter().zip(&part) {
+            let (all, listed) = (whole.0.input.iter().flatten(), part.0.input.iter().flatten());
+            let all: BTreeMap<_, _> = all.collect();
+            let mut found = 0;
+            let mut out = false;
+            for (path, one) in listed {
+                let mut one = one.clone();
+                out |= one.omitted.remove("paths").is_some();
+                match all.get(path) {
+                    Some(told) => {
+                        prop_assert_eq!(&one, *told, "{}", path);
+                        found += 1;
+                    }
+                    // Of the positions of tuples that are read alike, the nearest is listed, and not
+                    // the last found.
+                    None => prop_assert!(out && path.contains(['0', '1', '2']), "{}", path),
+                }
+            }
+            prop_assert!(out || found == all.len());
+            prop_assert_eq!(part.0.changes(&part.0), UsesChanges::default());
+        }
+        if !whole[0].0.changes(&whole[1].0).is_empty() {
+            prop_assert!(!part[0].0.changes(&part[1].0).is_empty());
         }
     }
 }

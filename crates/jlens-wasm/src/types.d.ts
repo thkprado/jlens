@@ -679,6 +679,13 @@ export interface Use {
   required?: boolean;
   /** The fewest items the array has; absent when it may be empty, or is not one. */
   minItems?: number;
+  /**
+   * What is left out of this entry, as an answer that says at each path what a definition says once
+   * may be much larger than the schema: the members, by name (`enum`, `domain`, `format`), each with
+   * a digest of what it says. Two entries with the same digest say the same. At `$`, `paths` tells
+   * that not every path is in the answer, with a digest of the whole schema.
+   */
+  omitted?: Record<string, string>;
 }
 
 /**
@@ -719,6 +726,11 @@ export interface ListedField {
    * field): those of its place first, then those of the definitions it refers to.
    */
   extensions?: Record<string, unknown>;
+  /**
+   * What is left out of this entry, as `Use.omitted` tells: `label`, `description` and `extensions`
+   * too, of which those of its place that are short are kept.
+   */
+  omitted?: Record<string, string>;
 }
 
 /**
@@ -794,6 +806,12 @@ export interface UseChanges {
   format?: Change<string>;
   required?: Change<boolean>;
   minItems?: Change<number>;
+  /**
+   * The members that changed and that one of the answers leaves out (`Use.omitted`): what each schema
+   * says is not told, but that they do not say the same is. At `$`, `paths` tells that not every path
+   * is in the answers, and that the schema changed: maybe at one that is not.
+   */
+  omitted?: string[];
 }
 
 /** What changed in the paths an expression reads of one value. Empty members are absent. */

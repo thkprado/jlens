@@ -32,7 +32,7 @@ use crate::shape::{
 use crate::uri::{
     is_absolute, is_file, is_relative_path, percent_decode, relative, resolve, split_fragment,
 };
-use crate::values::{Values, keep_first, unite};
+use crate::values::{Values, bytes_of, digest, keep_first, unite};
 use conditions::{
     Defined, add_all, add_condition, any_fields, are_lost, doubt, doubt_items, gives_all, is_named,
     is_open, is_told, items_at, keep_rest, limit, limit_beside, lose, lose_fields, lose_items,
@@ -87,6 +87,17 @@ impl Schema {
         }
         jlens_core::drop_json(doc);
         self.write(&Written::new(&self.root, &self.definitions, moved))
+    }
+
+    /// About the bytes of the schema ([`bytes_of`]), and a digest of all that it says.
+    pub(crate) fn digest(&self) -> (usize, u64) {
+        let written = self.to_json_schema();
+        let told = (
+            bytes_of(std::slice::from_ref(&written), usize::MAX),
+            digest(&written),
+        );
+        jlens_core::drop_json(written);
+        told
     }
 
     /// The document [`Schema::to_json_schema`] writes, its references written as `to` says.
@@ -1172,9 +1183,19 @@ const MOST_AGAIN: u64 = 500_000;
 /// The JSON values that a schema may be read from, the load's budget, where its documents have
 /// `values` of them.
 fn load_budget(values: u64) -> u64 {
+    #[cfg(test)]
+    let least = LEAST.get();
+    #[cfg(not(test))]
+    let least = LEAST_BUDGET;
     (values.saturating_mul(BUDGET_FACTOR))
         .min(values.saturating_add(MOST_AGAIN))
-        .max(LEAST_BUDGET)
+        .max(least)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`LEAST_BUDGET`], which a test lowers to have small schemas read as the large ones are.
+    static LEAST: std::cell::Cell<u64> = const { std::cell::Cell::new(LEAST_BUDGET) };
 }
 
 /// The bytes of text that weigh as much as one value in the load's budget, about what a shape

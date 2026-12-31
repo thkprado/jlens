@@ -261,6 +261,47 @@ fn a_field_of_one_of_many_shapes_is_as_of_one_of_a_few() {
     }
 }
 
+/// The type of a value that may be any of the definitions that another stands for, which lead back to
+/// it, has each type once, and each array by its items (0.41 #29).
+#[test]
+fn the_type_in_words_of_many_definitions() {
+    let any = json!({"$ref": "#/$defs/any"});
+    let node = |types: Value, name: &str| json!({"type": types, "properties": {(name): any}});
+    let array = |items: Value| json!({"type": "array", "items": items});
+    let mut definitions = json!({
+        "d0": node(json!("object"), "next"),
+        "d1": array(node(json!("object"), "next")),
+        "d2": node(json!(["object", "string"]), "back"),
+        "d3": array(node(json!(["number", "object"]), "next")),
+        "d4": array(node(json!("object"), "back")),
+        "d5": node(json!(["object", "null"]), "other")
+    });
+    let refs: Vec<_> = (0..6)
+        .map(|i| json!({"$ref": format!("#/$defs/d{i}")}))
+        .collect();
+    definitions["any"] = json!({"anyOf": refs});
+    let document = json!({
+        "type": "object",
+        "properties": {
+            "a": any,
+            "b": {"anyOf": [{"type": "null"}, any]},
+            "c": {"anyOf": [{"type": "integer"}, any]},
+            "d": array(any.clone())
+        },
+        "$defs": definitions
+    });
+    let fields = listed(&Schema::from_json_schema(&document).unwrap());
+    let all = "object | array<object> | string | array<number | object>";
+    for (path, summary) in [
+        ("a", format!("{all} | null")),
+        ("b", format!("{all} | null")),
+        ("c", format!("integer | {all} | null")),
+        ("d", format!("array<{all} | null>")),
+    ] {
+        assert_eq!(fields[path].type_summary, summary, "{path}");
+    }
+}
+
 #[test]
 fn a_recursive_schema_down_to_where_it_repeats() {
     let schema = Schema::from_json_schema(&json!({

@@ -2462,6 +2462,36 @@ export const cases = [
     equal(new j.LanguageService({}).fields(), [], "no schema");
   }],
 
+  // An answer that said again all that a definition says once would be a hundred times the schema.
+  ["uses, fields and usesChanges: what they leave out (0.41 #29)", (j) => {
+    const service = (first) => {
+      const codes = Array.from({ length: 400 }, (_, i) => String(i).padStart(4, "0"));
+      codes[0] = first;
+      const fields = Array.from({ length: 1_500 }, (_, i) => [`f${String(i).padStart(4, "0")}`, { $ref: "#/$defs/code" }]);
+      return new j.LanguageService({
+        schema: { type: "object", properties: Object.fromEntries(fields), $defs: { code: { enum: codes } } },
+      });
+    };
+    const reads = new j.Expression("$").reads();
+    const [old, current] = [service("0000"), service("last")];
+    const [before, after] = [old.uses(reads), current.uses(reads)];
+    const { f0000: first, f1499: last } = before.input;
+    ok(first.enum.length === 400 && first.omitted === undefined, "the first is told");
+    ok(last.enum === undefined && last.closed, "the last is not");
+    equal(Object.keys(last.omitted), ["enum"]);
+    ok(/^[0-9a-f]{16}$/.test(last.omitted.enum), last.omitted.enum);
+    const listed = old.fields();
+    equal(listed.at(-1).omitted, last.omitted, "the list of fields leaves out the same");
+    const { changed } = j.usesChanges(before, after).input;
+    equal(changed.f0000.enum.added, ["last"]);
+    equal(changed.f1499, { omitted: ["enum"] });
+    equal(j.usesChanges(JSON.parse(JSON.stringify(before)), before), {}, "no change");
+    const other = structuredClone(before);
+    delete other.input.f1499.omitted;
+    other.input.f1499.enum = first.enum.toReversed();
+    equal(j.usesChanges(before, other), {}, "the values themselves are those of the digest");
+  }],
+
   ["rename: the cases every package renames the same", async (j, env) => {
     const fixture = JSON.parse(await env.load("../../../fixtures/rename/cases.json"));
     const service = new j.LanguageService({ functions: [{ name: "describe" }] });

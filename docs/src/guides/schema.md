@@ -503,7 +503,9 @@ Each field suggestion carries:
 - its allowed values or examples.
 
 Field names that are not plain identifiers are inserted with backquotes, and hidden fields are
-never suggested.
+never suggested. Where many fields refer to one definition, what it says at length would be in each
+suggestion: past 1 MiB of what one list says again, a suggestion has the first 256 bytes of each such
+part, with `…` after them. Hover shows all of it.
 
 Values (kind `value`) come from the enumeration of the left-hand side of `=`, `!=` or `in`: a
 schema's `enum` or `const`, one set in the overrides, or one inferred from samples. `examples`
@@ -868,6 +870,7 @@ What the schema says of a path:
 | `minItems` | The fewest items an array has; left out where it may be empty |
 | `whole` | `true` when the expression reads the value whole, not only some of its fields |
 | `unknown` | `true` when the schema says nothing there: the value has no schema, or the field is not one it declares. With `"required": false`, the object may have the field all the same; without it, no object of the schema has it (`W0201`), or the object itself is not known |
+| `omitted` | What this entry leaves out, in an answer over a schema that says the same in very many places ([how large an answer may be](#how-large-an-answer-may-be)) |
 
 The paths are those of the analysis of the reads, which is an upper bound. Where it follows a
 value, they are the fields the expression names, those of a predicate included. Where it does
@@ -969,6 +972,44 @@ An enumeration that changed also has `added` and `removed`, the values that only
 lists, so that an application can tell a value that was added, which leaves the expression's
 comparisons as they were, from one that was removed.
 
+### How large an answer may be
+
+A schema says once, in a definition, what every place that refers to it has, and an answer has an entry
+for each place. That of a schema of 40 KB whose 1,000 fields refer to one list of 1,000 values would
+have a million values. So an answer has two limits. None of the 1,084 schemas of
+[SchemaStore](https://www.schemastore.org/) reaches either, and most applications need not look for
+them: `omitted` tells where one was reached.
+
+**What is said again.** The values of an enumeration, a domain or a format that take more than 256
+bytes are in the first entry that has them, and in the others while what these say again takes no more
+than 8 MiB. Past that, an entry leaves them out, and `omitted` has their names, each with a digest of
+what the schema says:
+
+```json
+"items[].country": {"types": ["string"], "closed": true, "required": true,
+                    "omitted": {"enum": "f6526d554c7eb199"}}
+```
+
+Two entries with the same digest say the same, whatever the order of the values, and `changes` knows
+the digest of what an entry tells. So it compares an entry that has its values with one that leaves
+them out, and where the two schemas do not say the same, the change has the names alone:
+`{"omitted": ["enum"]}`. The values themselves are in the schema, which `Schema::shape_at` reads by the
+path in Rust.
+
+**How many paths.** Where the same definition is in many places, all that is under it is listed under
+each. An answer holds up to 256 MiB, some 500,000 paths, or 16 times the bytes of the schema where
+that is more; one that comes to it takes from 0.2 to 2 s on an Apple M1, and up to 4.5 over a schema
+of 64,000 definitions. Past it, the paths nearest to the value are listed, and `$` has a digest of the
+whole schema, `"omitted": {"paths": "…"}`: where the schema changed, `changes` tells
+`{"omitted": ["paths"]}` at `$`, as what changed may be at a path that is not listed, and does not take
+for added or removed a path that one of the answers lists alone.
+
+Both count for the input and for each variable on its own, and the [list of
+fields](#the-fields-of-a-schema) has them too, where labels, descriptions and the keywords of an
+application may be left out as well. What a load copied, [within its
+budget](#1-infer-a-schema-from-samples), is told at each place that has a copy: so what is long takes at
+most as many bytes in an answer as in the schema as it was loaded, and 8 MiB more.
+
 ### In the CLI and the other packages
 
 Every place that has the schema gives the two answers, as the same JSON:
@@ -1005,9 +1046,10 @@ input
   changed  items[].type: enum added "game"; required true -> false
 ```
 
-It prints `no change` when nothing the expression uses changed, and with `--json` the JSON form,
-`{}` then. Both commands exit with 0 whether something changed or not; a file that is not an
-answer is a usage problem, 2.
+What changed and is [left out of an answer](#how-large-an-answer-may-be) is told by its name alone, as
+`enum (left out)`. The command prints `no change` when nothing the expression uses changed, and with
+`--json` the JSON form, `{}` then. Both commands exit with 0 whether something changed or not; a file
+that is not an answer is a usage problem, 2.
 
 ## The fields of a schema
 
@@ -1066,6 +1108,9 @@ Each entry tells what completion and hover tell of its path:
   read, such as a key that the application gives each field and that stays the same when the
   field is renamed. Those of a `$ref`'s place come before those of its target. A schema written
   back by `to_json_schema` keeps them.
+- **`omitted`**, what the entry leaves out of what a definition says for very many fields, as [the
+  answers of `uses`](#how-large-an-answer-may-be) do. Those of the `x-` keywords that are short stay:
+  an application's key for a field is always there.
 
 The overrides applied to the schema are in the list, and a hidden field is left out with what is
 under it, as completion leaves it out. `LanguageService::fields` lists the fields of the schema of

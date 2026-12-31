@@ -50,7 +50,7 @@ mod tests {
     }
 
     /// Each form of `benches/growth.json` takes about twice the looks at twice the size, in a load,
-    /// in what is inferred and in what the service answers.
+    /// in what is inferred and in what the service answers, and its answer is about twice as long.
     #[test]
     fn twice_the_input_takes_about_twice_the_looks() {
         const SIZE: usize = 600;
@@ -59,14 +59,18 @@ mod tests {
         let growing = |form: &growth::Form| {
             let [once, twice] = [SIZE, 2 * SIZE].map(|n| {
                 let ready = form.ready(n);
-                looks(|| {
+                let looks = looks(|| {
                     let answer = ready.run();
                     let told = form.answer(n).unwrap_or(answer);
                     assert_eq!(answer, told, "{} at {n}", form.name());
-                })
+                });
+                (looks, ready.length())
             });
-            (once == 0 || twice > once * 9 / 4)
-                .then(|| format!("{}: {once} looks, then {twice}", form.name()))
+            let grows = |once: usize, twice: usize| twice > once * 9 / 4;
+            (once.0 == 0 || grows(once.0, twice.0) || grows(once.1, twice.1)).then(|| {
+                let name = form.name();
+                format!("{name}: {once:?} looks and bytes of the answer, then {twice:?}")
+            })
         };
         // Each thread counts its own.
         let next = AtomicUsize::new(0);

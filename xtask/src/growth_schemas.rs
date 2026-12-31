@@ -8,8 +8,8 @@
 //! exponent of the growth, as `cargo xtask growth` does for an evaluation.
 //!
 //! It is also a module of the unit tests of `jlens-schema`, which count what each form looks at at
-//! one size and at twice it: a form listed is held to growing with its input in CI, where no time
-//! is measured.
+//! one size and at twice it, and the bytes of what is answered: a form listed is held to growing with
+//! its input in CI, where no time is measured.
 //!
 //! A form is written once for all the sizes. In each of its texts, `«` and `»` hold a piece that
 //! is there `n` times, with commas between, in which `{i}` is its place and `{j}` the place after
@@ -253,6 +253,20 @@ impl Ready {
             Ready::Fields(service) => service.fields().len(),
             Ready::Changes([before, after]) => usize::from(!before.changes(after).is_empty()),
         }
+    }
+
+    /// The bytes in JSON of an answer that tells of many places, or of a list that is offered.
+    pub fn length(&self) -> usize {
+        let json = match self {
+            Ready::Complete(service, text) => {
+                serde_json::to_string(&service.complete(text, text.len()))
+            }
+            Ready::Uses(service, expression) => serde_json::to_string(&service.uses_of(expression)),
+            Ready::Fields(service) => serde_json::to_string(&service.fields()),
+            Ready::Changes([before, after]) => serde_json::to_string(&before.changes(after)),
+            _ => return 0,
+        };
+        json.expect("JSON").len()
     }
 }
 

@@ -151,6 +151,7 @@ export async function check(): Promise<void> {
   const use: Use | undefined = uses.input?.["a"];
   const required: boolean | undefined = use?.required;
   const least: number | undefined = use?.minItems;
+  const digest: string | undefined = use?.omitted?.["enum"] ?? service.fields()[0]?.omitted?.["label"];
   const usesOfLimit: Use | undefined = uses.bindings["limit"]?.["$"];
   const schemaFields: ListedField[] = service.fields();
   const attribute: unknown = schemaFields[0]?.extensions?.["x-attribute-id"];
@@ -163,6 +164,7 @@ export async function check(): Promise<void> {
   console.log(renamed.text, edit?.span.start, reason);
   const changes: UsesChanges = usesChanges(uses, plain.uses(new Expression("a").reads()));
   const typesBefore: string[] | undefined = changes.input?.changed?.["a"]?.types?.old;
+  const leftOut: string[] | undefined = changes.input?.changed?.["a"]?.omitted;
   const valuesAdded: unknown[] | undefined = changes.input?.changed?.["a"]?.enum?.added;
   const sources: SchemaSources = { uri: "https://example.com/a.json", documents: { "b.json": {} } };
   const located = new LanguageService({ schema: { $ref: "b.json" }, sources });
@@ -175,7 +177,7 @@ export async function check(): Promise<void> {
   const tuplePlace: string | undefined = openTuple?.place;
   const simplified: Simplified | undefined = report.simplified?.[0];
   const simplifiedPlace: string | undefined = simplified?.place;
-  console.log(required, least, usesOfLimit, typesBefore, valuesAdded, located, missingDocument, keyword, tuplePlace, simplifiedPlace);
+  console.log(required, least, digest, usesOfLimit, typesBefore, leftOut, valuesAdded, located, missingDocument, keyword, tuplePlace, simplifiedPlace);
   const options: ServiceOptions = { schema, resultType: ["number", "string"], contextPath: "items[]" };
   const expecting = new LanguageService(options);
   // @ts-expect-error: the arguments are not positional, as they were before 0.35

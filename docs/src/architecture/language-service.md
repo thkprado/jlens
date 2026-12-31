@@ -9,7 +9,8 @@ The `jlens-schema` crate has these modules:
 | `uri.rs` | URI references, as a JSON Schema's `$id` and `$ref` need them |
 | `typing.rs` | Static typing of expressions against shapes |
 | `service.rs` | Completion, diagnostics, hover and signature help |
-| `uses.rs` | What an expression uses of its schema |
+| `uses.rs` | What an expression uses of its schema, and the list of its fields: `uses/places.rs` finds the places, and `uses/says.rs` gathers what the shapes of each say |
+| `room.rs` | How much the entries of an answer may say again |
 | `changes.rs` | What changed for an expression between two schemas |
 | `rename.rs` | Fields renamed in an expression |
 | `values.rs` | JSON values compared as JSON Schema compares them, and sets of them |
@@ -322,9 +323,18 @@ What makes it so:
   expression reads doubles those of a recursive schema whose values may be arrays of one another
   (`a.b`, `a[].b`, `[].a.b`, `[].a[].b`), so past a weight (`Found::MOST`) what is under a
   definition is listed once, at the nearest path.
+- An answer has an entry for each place, and a definition says once what thousands of places have, so
+  an answer too is a product, which [two
+  limits](../guides/schema.md#how-large-an-answer-may-be) keep in proportion to the schema. What an
+  entry may say again is counted by `room::Room`, by where in the schema's memory it is said: nothing
+  is compared, and what several definitions say together counts as each of them does. What is left out
+  has a digest (`values::digest`), the same on every platform, as an application keeps an answer and
+  compares it later. What all that is found takes is counted by `Reading::hold`, and past the limit the
+  walk starts again with the nearest first. What a definition of many shapes stands for is gathered once
+  and shared (`Shared`), with what is asked of it: where it lists a name, what its shapes say together.
 
 The forms that grew faster, or could, are under `schemas` in `benches/growth.json`. A unit test runs
 each at one size and at twice it, and counts what is looked at (`counted::looked`), which is the same
-on any machine: twice the input may take at most 2.25 times the looks. A form whose work is a product
-says why, and is left out. `cargo xtask growth --schema .` gives the times. How long the answers of
-`uses` and of the list of fields may be is item #29 of [roadmap 0.41](roadmap.md).
+on any machine, and the bytes of the answer: twice the input may take at most 2.25 times the looks, and
+give 2.25 times the bytes. A form whose work is a product says why, and is left out. `cargo xtask growth
+--schema .` gives the times.

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use indexmap::IndexMap;
 
 use crate::counted::looked;
+use crate::room::{Limits, Room, Said, Source, listed};
 use crate::shape::{
     Definitions, Field, Gathered, JsonType, Schema, Sh, Shape, Summaries, first_referred, hidden,
     in_order, members_of, offered, single, some_of,
@@ -947,8 +948,9 @@ fn given_by<'s>(shapes: &[Sh<'s>], name: &str) -> impl Iterator<Item = Given<'s>
         })
 }
 
+/// The documentation of one value, which says all.
 fn shape_docs(shape: &Shape, defs: &Definitions, field: Option<&Field>) -> Option<String> {
-    Described::of(shape, defs).documentation(shape, field)
+    Described::of(shape, defs).documentation(shape, field, &mut Room::endless())
 }
 
 /// The shapes that describe a value, besides its own.
@@ -958,7 +960,7 @@ struct Described<'s> {
     /// Where nothing tells what the values are, the first of what some of them are.
     some: Option<&'s Shape>,
     /// The values that what some of them are lists, where one after the first does.
-    values: Option<Vec<&'s JsonValue>>,
+    lists: Vec<Source<'s>>,
 }
 
 impl<'s> Described<'s> {
@@ -969,64 +971,113 @@ impl<'s> Described<'s> {
             some_of(shape, defs, &mut some);
         }
         let some = some.shapes;
+        let list = |s: &Sh<'s>| Some(Source::One(Said::Values(s.shape.enumeration.as_deref()?)));
         let several = some.iter().skip(1).any(|s| s.enumeration.is_some());
         Described {
             definition,
             some: some.first().map(|s| s.shape),
-            values: several.then(|| enumeration(some.iter().copied())),
+            lists: match several {
+                true => some.iter().filter_map(list).collect(),
+                false => Vec::new(),
+            },
         }
     }
 
-    /// The documentation of a value of `shape`, which these describe.
-    fn documentation(&self, shape: &Shape, field: Option<&Field>) -> Option<String> {
+    /// The documentation of a value of `shape`, which these describe: of the first that has a label or
+    /// a description, that, and of the last the rest. Of each part that `room` has no room for, the
+    /// beginning.
+    fn documentation(
+        &self,
+        shape: &Shape,
+        field: Option<&Field>,
+        room: &mut Room,
+    ) -> Option<String> {
         let definition = self.definition.unwrap_or(shape);
-        docs_of(
-            [shape, definition, self.some.unwrap_or(definition)],
-            &self.values,
-            field,
-        )
+        let described = [shape, definition, self.some.unwrap_or(definition)];
+        let mut parts = Vec::new();
+        let mut told = |before: &str, text: &str, after: &str| {
+            let most = match room.fits(&[Source::One(Said::Text(text))]) {
+                true => usize::MAX,
+                false => room.short(),
+            };
+            let mut out = before.to_owned();
+            write_within(&mut out, most, format_args!("{text}"));
+            out + after
+        };
+        if let Some(label) = described.iter().find_map(|s| s.label.as_ref()) {
+            parts.push(told("**", label, "**"));
+        }
+        if let Some(d) = described.iter().find_map(|s| s.description.as_ref()) {
+            parts.push(told("", d, ""));
+        }
+        if let Some(f) = field
+            && !f.required
+            && f.presence > 0.0
+        {
+            parts.push(format!(
+                "Optional: present in {:.0}% of the samples.",
+                f.presence * 100.0
+            ));
+        }
+        let shape = described[2];
+        if let Some(format) = &shape.format {
+            parts.push(told("Format: `", format, "`"));
+        }
+        if let Some(domain) = &shape.domain {
+            parts.push(told("Domain: `", domain, "`"));
+        }
+        let several = !self.lists.is_empty();
+        let own = shape.enumeration.as_deref();
+        let listed = several || own.is_some();
+        if listed || !shape.examples.is_empty() {
+            let own = [Source::One(Said::Values(own.unwrap_or(&shape.examples)))];
+            let lists = if several { &self.lists[..] } else { &own };
+            let mut out = if listed { "Values: " } else { "Examples: " }.to_owned();
+            write_values(&mut out, lists, several, room);
+            parts.push(out);
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 }
 
-/// The documentation of a value: of the shapes that describe it, the first that has a label or a
-/// description gives it, and the last the rest, but for `values`, where these are given.
-fn docs_of(
-    described: [&Shape; 3],
-    values: &Option<Vec<&JsonValue>>,
-    field: Option<&Field>,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(label) = described.iter().find_map(|s| s.label.as_ref()) {
-        parts.push(format!("**{label}**"));
+/// Writes `text` to `out`, or as much of it as takes `most` bytes, with what tells that there is more.
+fn write_within(out: &mut String, most: usize, text: std::fmt::Arguments<'_>) {
+    struct Within<'o>(&'o mut String, usize);
+    impl std::fmt::Write for Within<'_> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            if let Some(left) = self.1.checked_sub(text.len()) {
+                self.0.push_str(text);
+                self.1 = left;
+                return Ok(());
+            }
+            let end = (0..=self.1).rev().find(|at| text.is_char_boundary(*at));
+            self.0.push_str(&text[..end.unwrap_or(0)]);
+            Err(std::fmt::Error)
+        }
     }
-    if let Some(d) = described.iter().find_map(|s| s.description.as_ref()) {
-        parts.push(d.clone());
+    if std::fmt::Write::write_fmt(&mut Within(out, most), text).is_err() {
+        out.push('…');
     }
-    let shape = described[2];
-    if let Some(f) = field
-        && !f.required
-        && f.presence > 0.0
-    {
-        parts.push(format!(
-            "Optional: present in {:.0}% of the samples.",
-            f.presence * 100.0
-        ));
+}
+
+/// Writes to `out` the values of `lists` as documentation lists them, those of `several` each once,
+/// or the first where `room` has no room for them.
+fn write_values(out: &mut String, lists: &[Source<'_>], several: bool, room: &mut Room) {
+    let fits = room.fits(lists);
+    // Each value takes a byte at least.
+    let most = if fits { usize::MAX } else { room.short() };
+    let start = out.len();
+    for value in listed(lists, several, most) {
+        let left = most.saturating_sub(out.len() - start);
+        if left > 0 {
+            *out += if out.len() == start { "`" } else { ", `" };
+            write_within(out, left, format_args!("{value}"));
+            out.push('`');
+        }
     }
-    if let Some(format) = &shape.format {
-        parts.push(format!("Format: `{format}`"));
+    if !fits {
+        *out += ", …";
     }
-    if let Some(domain) = &shape.domain {
-        parts.push(format!("Domain: `{domain}`"));
-    }
-    let own = || shape.enumeration.as_ref().map(|v| v.iter().collect());
-    if let Some(values) = values.clone().or_else(own) {
-        let v: Vec<String> = values.iter().map(|v| format!("`{v}`")).collect();
-        parts.push(format!("Values: {}", v.join(", ")));
-    } else if !shape.examples.is_empty() {
-        let v: Vec<String> = shape.examples.iter().map(|v| format!("`{v}`")).collect();
-        parts.push(format!("Examples: {}", v.join(", ")));
-    }
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// The result of walking an expression looking for one node.
@@ -2283,7 +2334,9 @@ impl LanguageService {
         walker.run(&ast.root, &ctx, &mut scope)
     }
 
-    /// Suggestions for the word at `offset`.
+    /// Suggestions for the word at `offset`. Past 1 MiB of what a definition says for many of the
+    /// fields offered, the documentation of each has the first 256 bytes of such a part: hover has all
+    /// of it.
     pub fn complete(&self, text: &str, offset: usize) -> Completions {
         let (code, mark) = after_mark(text);
         let mut found = self.complete_code(code, offset.saturating_sub(mark));
@@ -2571,7 +2624,7 @@ impl LanguageService {
             return Vec::new();
         };
         let lower = prefix.to_lowercase();
-        let mut asked = Asked::default();
+        let mut asked = Asked::new();
         let mut fields = ctx.fields();
         fields.retain(|(name, f, defs, _)| {
             name.to_lowercase().starts_with(&lower) && !asked.hidden(&f.shape, defs)
@@ -2830,7 +2883,6 @@ impl LanguageService {
     /// Information about the field, variable or function at `offset`.
     pub fn hover(&self, text: &str, offset: usize) -> Option<Hover> {
         let ast = self.parse(text);
-        let mut summaries = Summaries::default();
         let mut best: Option<(Span, String)> = None;
         // The narrowest of those that `offset` is in.
         let mut consider = |span: Span, contents: String| {
@@ -2871,6 +2923,7 @@ impl LanguageService {
                             .collect();
                         // What the field is of some of the values is asked only where one says so.
                         let some = given.len() > known || !Ty::of_any(&shapes).some.is_empty();
+                        let mut summaries = Summaries::default();
                         let summary = if some {
                             let value = ctx.field(name, Span::default());
                             field_summary(&value, given.len() > known, &mut summaries)
@@ -2901,7 +2954,7 @@ impl LanguageService {
                 let bound = scope.has(name) || self.variables.contains_key(name);
                 let contents = match self.function(name).filter(|_| !bound) {
                     Some(f) => format!("`${}{}`\n\n{}", f.name, f.signature, f.summary),
-                    None => match variable_summary(ty, &mut summaries) {
+                    None => match variable_summary(ty, &mut Summaries::default()) {
                         Some(summary) => format!("`${name}`: {summary}"),
                         None => format!("`${name}`"),
                     },
@@ -3075,12 +3128,16 @@ const SOME_VALUES: &str = " (some values)";
 
 /// What completion asks of the shapes of many fields. Several may refer to the same definition, which
 /// may stand for many shapes: it is asked once.
-#[derive(Default)]
 struct Asked<'s> {
-    summaries: Summaries,
-    /// By the definition referred to, and whether the values may be `null` besides.
-    referred: HashMap<(*const Shape, bool), Referred<'s>>,
+    summaries: Summaries<'s>,
+    referred: ReferredTo<'s>,
+    /// What the documentation of the fields may still say again.
+    room: Room,
 }
+
+/// What was asked of definitions, by the definition referred to, and whether the values may be `null`
+/// besides.
+type ReferredTo<'s> = HashMap<(*const Shape, bool), Referred<'s>>;
 
 #[derive(Default)]
 struct Referred<'s> {
@@ -3090,19 +3147,37 @@ struct Referred<'s> {
     described: Option<Described<'s>>,
 }
 
-impl<'s> Asked<'s> {
+impl<'s> Referred<'s> {
     /// What was asked of the definition that `shape` refers to, where it says nothing else of its
     /// values but that they may be `null`.
-    fn referred(&mut self, shape: &Shape, defs: &'s Definitions) -> Option<&mut Referred<'s>> {
+    fn of<'a>(
+        referred: &'a mut ReferredTo<'s>,
+        shape: &Shape,
+        defs: &'s Definitions,
+    ) -> Option<&'a mut Referred<'s>> {
         let definition = single(shape, defs)?;
         let null = shape.types == [JsonType::Null];
         let alone = (null || shape.types.is_empty()) && shape.some_values.is_empty();
-        alone.then(|| self.referred.entry((definition, null)).or_default())
+        alone.then(|| referred.entry((definition, null)).or_default())
+    }
+}
+
+impl<'s> Asked<'s> {
+    fn new() -> Self {
+        let limits = Limits::now();
+        Asked {
+            summaries: Summaries::default(),
+            referred: HashMap::new(),
+            room: Room::within(Limits {
+                again: limits.docs,
+                ..limits
+            }),
+        }
     }
 
     /// Whether completion leaves out a field of `shape`.
     fn hidden(&mut self, shape: &'s Shape, defs: &'s Definitions) -> bool {
-        match self.referred(shape, defs).filter(|_| !shape.hidden) {
+        match Referred::of(&mut self.referred, shape, defs).filter(|_| !shape.hidden) {
             Some(asked) => *asked.hidden.get_or_insert_with(|| hidden(shape, defs)),
             None => hidden(shape, defs),
         }
@@ -3113,12 +3188,12 @@ impl<'s> Asked<'s> {
         if !some && !shape.types.is_empty() && shape.references.is_empty() {
             return self.summaries.of(&[Sh { shape, defs }]);
         }
-        let known = self.referred(shape, defs);
+        let known = Referred::of(&mut self.referred, shape, defs);
         if let Some(told) = known.and_then(|asked| asked.details[usize::from(some)].clone()) {
             return told;
         }
         let told = field_summary(&Ty::of(shape, defs), some, &mut self.summaries);
-        if let Some(asked) = self.referred(shape, defs) {
+        if let Some(asked) = Referred::of(&mut self.referred, shape, defs) {
             asked.details[usize::from(some)] = Some(told.clone());
         }
         told
@@ -3126,22 +3201,20 @@ impl<'s> Asked<'s> {
 
     /// The documentation of `field`, of `shape` ([`shape_docs`]).
     fn docs(&mut self, shape: &'s Shape, defs: &'s Definitions, field: &Field) -> Option<String> {
-        match self.referred(shape, defs) {
-            Some(asked) => {
-                let described = asked
-                    .described
-                    .get_or_insert_with(|| Described::of(shape, defs));
-                described.documentation(shape, Some(field))
-            }
-            None => shape_docs(shape, defs, Some(field)),
-        }
+        let mut own = None;
+        let described = match Referred::of(&mut self.referred, shape, defs) {
+            Some(asked) => &mut asked.described,
+            None => &mut own,
+        };
+        let described = described.get_or_insert_with(|| Described::of(shape, defs));
+        described.documentation(shape, Some(field), &mut self.room)
     }
 }
 
 /// The type of a field, as hover and completion show it, one that only `some` of the objects are
 /// known to have where that says so: where nothing tells what all its values are, what some of
 /// them are ([`Ty::some`]), and that it is so.
-fn field_summary(ty: &Ty<'_>, some: bool, summaries: &mut Summaries) -> String {
+fn field_summary<'s>(ty: &Ty<'s>, some: bool, summaries: &mut Summaries<'s>) -> String {
     let mut summary = match ty.some.is_empty() {
         true if ty.partial => "unknown".to_owned(),
         _ => summaries.of_some(&ty.shapes, &ty.some),
@@ -3155,7 +3228,7 @@ fn field_summary(ty: &Ty<'_>, some: bool, summaries: &mut Summaries) -> String {
 /// The type of a variable, as hover and completion show it: its one shape, an array of it, or
 /// either; `None` when the type is not fully known or has several shapes. Where one shape is all
 /// that is known of some of its values ([`Ty::some`]), that one, and that it is so.
-fn variable_summary(ty: &Ty<'_>, summaries: &mut Summaries) -> Option<String> {
+fn variable_summary<'s>(ty: &Ty<'s>, summaries: &mut Summaries<'s>) -> Option<String> {
     let of_some = !ty.some.is_empty();
     let told = |s: &&Sh<'_>| !(of_some && s.types.is_empty());
     let shapes = || ty.shapes.iter().filter(told).chain(&ty.some);

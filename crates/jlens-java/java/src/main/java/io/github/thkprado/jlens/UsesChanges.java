@@ -117,6 +117,10 @@ public record UsesChanges(
      * @param format {@link Use#format()}
      * @param required {@link Use#required()}
      * @param minItems {@link Use#minItems()}
+     * @param omitted the components that changed and that one of the answers leaves out ({@link
+     *     Use#omitted()}), by their names in JSON: what each schema says is not told, but that they
+     *     do not say the same is. At {@code $}, {@code paths} tells that not every path is in the
+     *     answers, and that the schema changed: maybe at one that is not. Empty when there is none
      */
     public record UseChanges(
             Change<Boolean> unknown,
@@ -127,11 +131,22 @@ public record UsesChanges(
             Change<String> domain,
             Change<String> format,
             Change<Boolean> required,
-            Change<Long> minItems) {
+            Change<Long> minItems,
+            List<String> omitted) {
+        /** Copies {@code omitted}. */
+        public UseChanges {
+            omitted = List.copyOf(omitted);
+        }
+
         private static UseChanges of(Object value) {
             Map<String, Object> members = Json.object(value, "the changes of a path");
             Json.only(members, "the changes of a path", "unknown", "whole", "types", "enum",
-                    "closed", "domain", "format", "required", "minItems");
+                    "closed", "domain", "format", "required", "minItems", "omitted");
+            List<?> names = Json.member(members, "omitted", List.class);
+            List<String> omitted = new ArrayList<>();
+            if (names != null) {
+                for (Object name : names) omitted.add(cast(name, String.class));
+            }
             Function<Object, Boolean> flag = side -> cast(side, Boolean.class);
             Function<Object, String> text = side -> cast(side, String.class);
             return new UseChanges(
@@ -150,7 +165,8 @@ public record UsesChanges(
                     Change.of(members.get("format"), text),
                     Change.of(members.get("required"), flag),
                     Change.of(members.get("minItems"),
-                            side -> Use.items(cast(side, BigDecimal.class))));
+                            side -> Use.items(cast(side, BigDecimal.class))),
+                    omitted);
         }
 
         private Map<String, Object> tree() {
@@ -164,6 +180,7 @@ public record UsesChanges(
             if (format != null) members.put("format", format.tree());
             if (required != null) members.put("required", required.tree());
             if (minItems != null) members.put("minItems", minItems.tree());
+            if (!omitted.isEmpty()) members.put("omitted", omitted);
             return members;
         }
     }
@@ -275,7 +292,7 @@ public record UsesChanges(
      *     says that nothing did. A {@code PathChanges} has {@code added} and {@code removed},
      *     from paths to a {@link Use}, and {@code changed}, from paths to the components that
      *     changed, each as {@code {"old": …, "new": …}}; an enumeration also has the values
-     *     {@code added} and {@code removed}
+     *     {@code added} and {@code removed}, and {@code omitted} is a list of names
      * @throws IllegalArgumentException when an enumeration holds a number that is not finite,
      *     or of a type JSON text cannot carry, or a map or a list that holds itself
      */

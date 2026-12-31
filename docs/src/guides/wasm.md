@@ -808,7 +808,9 @@ const changes = usesChanges(JSON.parse(kept), new LanguageService({ schema: newS
 application chooses them: `expression.reads(bindings)` knows that the JavaScript functions of
 the bindings do not read their context, where `reads()` alone takes the input as read whole by
 a function it does not know. `usesChanges` needs no service and no schema. Both throw a
-`TypeError` for an argument that is not in the form `reads()` or `uses()` returns.
+`TypeError` for an argument that is not in the form `reads()` or `uses()` returns. What an answer
+over a schema that says the same in very many places leaves out is in `omitted`
+([how large an answer may be](schema.md#how-large-an-answer-may-be)).
 
 ### The fields of a schema
 
