@@ -1338,6 +1338,49 @@ mod tests {
         }
     }
 
+    /// The nearest places are not those that were found first, and may take less: an answer that has them
+    /// as the others were too many says that it does not list all, even where they fit (0.41 #22).
+    #[test]
+    fn an_answer_of_the_nearest_says_so_where_they_fit() {
+        let of = |name: &str| json!({"$ref": format!("#/$defs/{name}")});
+        // One that leads back to itself is not copied to where it is referred to.
+        let tuple = |name| {
+            json!({"type": "array", "prefixItems": [
+                {"type": "object", "properties": {"a": {"type": "string"}, "next": of(name)}}
+            ]})
+        };
+        // What `t[1][0]` may be is some of what `t[0][0]` may.
+        let schema = Schema::from_json_schema(&json!({
+            "type": "object",
+            "properties": {"t": {"type": "array", "prefixItems": [
+                {"anyOf": [of("one"), of("two")]},
+                {"anyOf": [of("one"), {"type": "string"}]}
+            ]}},
+            "$defs": {"one": tuple("one"), "two": tuple("two")}
+        }));
+        let service = LanguageService::new(Some(schema.unwrap()));
+        let told = |held| {
+            let limits = Limits {
+                held,
+                of_schema: 0,
+                ..Limits::OURS
+            };
+            within(limits, || uses(&service, "t.a"))["input"].clone()
+        };
+        let whole = told(usize::MAX);
+        let whole = whole.as_object().unwrap();
+        assert!(whole.contains_key("t[1][0].a"), "{whole:?}");
+        let mut fit = 0;
+        for held in (0..12_000).step_by(50) {
+            let part = told(held);
+            let part = part.as_object().unwrap();
+            let says = part["$"].get("omitted").is_some();
+            assert!(says || part.len() == whole.len(), "{held}: {part:?}");
+            fit += usize::from(says && part.contains_key("t[0][0].a"));
+        }
+        assert!(fit > 0);
+    }
+
     /// All that is under each place is a product, where a schema has the same in many: what an answer may
     /// hold is in proportion to the schema (0.41 #29).
     #[test]

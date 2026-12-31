@@ -1504,7 +1504,7 @@ fn copying_the_groups_of_a_match_reads_the_clock() {
 
 /// Compiling a regular expression asks the limits as a match does: under a timeout of 50 ms the
 /// first pattern stopped at 9.3 s and the second at 2.4 (0.40 #64). What a limit stopped is
-/// compiled again by the next evaluation.
+/// compiled again by the next evaluation. Two of them take 20 ms in all in a release build.
 #[test]
 fn guardrails_stop_a_regex_being_compiled() {
     let classes = |n: u32| -> String {
@@ -1540,7 +1540,7 @@ fn guardrails_stop_a_regex_being_compiled() {
                 let err = expr.evaluate_with(None, &bindings, options).unwrap_err();
                 stopped(err, started.elapsed(), code);
             };
-            let timeout = Options::new().timeout(Duration::from_millis(50));
+            let timeout = Options::new().timeout(Duration::from_millis(5));
             stops(&timeout, "D1012");
             stops(&timeout, "D1012");
             stops(&Options::new().max_steps(1_000), "U1006");
@@ -1551,7 +1551,7 @@ fn guardrails_stop_a_regex_being_compiled() {
                 let token = jlens_core::CancelToken::new();
                 let options = Options::new().cancel_token(token.clone());
                 let canceller = std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(5));
                     token.cancel();
                 });
                 let started = std::time::Instant::now();

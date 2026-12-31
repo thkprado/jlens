@@ -250,6 +250,9 @@ pub(super) struct Reading<'a> {
     held: usize,
     /// A digest of the schema, once the answer has held as much as any may.
     digest: Option<u64>,
+    /// Whether the places are the nearest because all of them, as they are found, were more than the
+    /// answer may hold.
+    chosen: bool,
 }
 
 impl<'a> Reading<'a> {
@@ -266,6 +269,7 @@ impl<'a> Reading<'a> {
             limits: Limits::now(),
             held: 0,
             digest: None,
+            chosen: false,
         }
     }
 
@@ -287,9 +291,12 @@ impl<'a> Reading<'a> {
     }
 
     /// Where not all that is read is listed, a digest of the schema: it tells whether what is not may
-    /// have changed.
+    /// have changed. The nearest places may fit where all did not, as other positions of tuples are
+    /// listed for those that are read alike.
     pub(super) fn left_out(&self) -> Option<String> {
-        self.digest.filter(|_| self.is_full()).map(written)
+        self.digest
+            .filter(|_| self.chosen || self.is_full())
+            .map(written)
     }
 
     /// What the definition that `at` refers to stands for, or what `some` of its values are; `None`
@@ -787,6 +794,7 @@ pub(super) fn walk<'a>(
             let reading = Reading {
                 limits: before.limits,
                 digest: before.digest,
+                chosen: before.is_full(),
                 ..Reading::new(schema, listing)
             };
             let (listed, reading) = list(reading, read, true);
