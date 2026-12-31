@@ -303,9 +303,9 @@ pub(crate) struct Conditions {
 
 /// The compiler's drop would drop the shapes inside by recursion, a few frames per level: a
 /// chain of shapes as deep as a value nests overflows a small stack, and the WebAssembly
-/// package's (0.39 #20). The shapes inside that hold shapes of their own are moved to a list and
-/// dropped from it, after their own are moved there too; the others, most of them, drop where
-/// they are.
+/// package's (0.39 #20). The shapes inside, where those that they hold have shapes of their own,
+/// are moved to a list and dropped from it, after their own are moved there too; the others, most
+/// of them, drop where they are, with what they hold.
 impl Drop for Shape {
     fn drop(&mut self) {
         if !self.holds_shapes() {
@@ -377,11 +377,13 @@ impl Shape {
         (inside, &mut self.some_values)
     }
 
-    /// Moves the shapes inside to `pending`, those that hold shapes of their own; the others
-    /// drop here.
+    /// Moves the shapes inside to `pending`, where one that they hold has shapes of its own; the
+    /// others drop here, one level more. The fields of many branches hold what some of the values
+    /// have: moved, thousands of them took 5 MB, and as much again each time that the list grew.
     fn take_shapes(&mut self, pending: &mut Vec<Shape>) {
         let mut keep = |shape: Shape| {
-            if shape.holds_shapes() {
+            let conditions = shape.conditions.iter().flat_map(|c| &c.said);
+            if shape.inside().chain(conditions).any(Shape::holds_shapes) {
                 pending.push(shape);
             }
         };

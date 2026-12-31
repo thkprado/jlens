@@ -3865,7 +3865,9 @@ fn fields_of_either(
         alone += lists_alone;
         for (name, field) in &mut branch.fields {
             let entry = listed.entry(name.clone());
-            let (shapes, required, saying) = entry.or_insert_with(|| (vec![], true, 0));
+            // Most are listed by one branch: a list that grows makes room for four at first, 2 KB.
+            let first = || (Vec::with_capacity(1), true, 0);
+            let (shapes, required, saying) = entry.or_insert_with(first);
             shapes.push(std::mem::take(&mut field.shape));
             *required &= field.required;
             *saying += lists_alone;
@@ -3877,6 +3879,7 @@ fn fields_of_either(
         .map(|((name, (mut shapes, required, saying)), given)| {
             let required = required && shapes.len() == count;
             // Copied for one field at a time: what they take is given back before the next.
+            shapes.reserve_exact(given.len());
             shapes.extend(given.into_iter().rev().cloned());
             let mut shape = either(shapes, copies);
             if saying < alone {
