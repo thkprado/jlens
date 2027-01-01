@@ -76,6 +76,12 @@ fn is_link_definition(line: &str) -> bool {
     line.starts_with('[') && line.contains("]: ")
 }
 
+/// Whether the line is a heading, and not one that an item's number begins, `#11), …`.
+fn is_heading(text: &str) -> bool {
+    let rest = text.trim_start_matches('#');
+    rest.len() < text.len() && (rest.is_empty() || rest.starts_with(' '))
+}
+
 /// Joins the hard-wrapped lines of paragraphs and list items, which GitHub would show as line
 /// breaks. Code blocks and the rows of tables are kept as they are.
 fn unwrap(lines: &[&str]) -> String {
@@ -88,7 +94,7 @@ fn unwrap(lines: &[&str]) -> String {
             fenced = !fenced;
             joinable = false;
             out.push(line.to_string());
-        } else if fenced || text.is_empty() || text.starts_with(['#', '|']) {
+        } else if fenced || text.is_empty() || is_heading(text) || text.starts_with('|') {
             joinable = false;
             out.push(line.to_string());
         } else if joinable && !text.starts_with("- ") && !text.starts_with("* ") {
@@ -256,6 +262,27 @@ flag fails.
             body,
             "### Migration\n\n| Where | Before |\n|---|---|\n| CLI | `--result` |\n\n\
              The old flag fails."
+        );
+    }
+
+    #[test]
+    fn joins_a_line_that_the_number_of_an_item_begins() {
+        let changelog = "\
+## [0.3.0]
+
+### Fixed
+
+- A limit that holds (0.3
+  #11), and what it
+  took.
+
+#### More
+";
+        let notes = notes(changelog, "0.3.0").unwrap();
+        let (body, _) = notes.split_once("\n\n### Install").unwrap();
+        assert_eq!(
+            body,
+            "### Fixed\n\n- A limit that holds (0.3 #11), and what it took.\n\n#### More"
         );
     }
 
