@@ -331,7 +331,7 @@ Found by the same review (0.35.6):
 
 ## Ported from upstream
 
-Last upstream commit reviewed: `c325e65` (2026-12-30, unreleased after 0.12.0).
+Last upstream commit reviewed: `e4f8172` (2026-12-31, unreleased after 0.12.0).
 
 jlens reviews upstream's new commits when `regress` publishes a release, and otherwise once per
 jlens minor version. Each commit is ported or skipped with its reason in the table below. A port
@@ -436,6 +436,13 @@ skips commits changes this README, which ships with the next version.
 | `675aae0`, `ba320d9`, `170768f`, `fe92ad9`, `a22ae9e`, `ca0e955`, `c88bbc2` | Compute start predicates in one walk; share the parsing of class escapes, of groups and of quantifiers, and one UTF-8 decoder | Tests ported; the rest skipped for now, as `546f66f` |
 | `50fc59b`, `fcca74a`, `9ad8d98` | Share one parser and one matcher; decode unions of properties in one pass | Skipped for now, as `546f66f` |
 | `c325e65` | Fix parsing of v-mode classes | Tests ported, and they pass: the differential test had already fixed `[\b]`, `[,;]`, `&&&` and the unescaped brackets here |
+| `618e20d` | Skip cloning empty group names on successful matches | Skipped: the matches of a regex share its names here, and one without names has none to share |
+| `1b4bbbf`, `a4b8839` | Reuse the backtracking stack across lookarounds and allocate it lazily; drop redundant bounds checks when backtracking | Test ported, and it passes: lookarounds share the stack here too, whose limit counts its entries. What is left of both is speed, to be measured with `546f66f` |
+| `e633899` | Add Regex::is_match without building a Match | Skipped for now: a feature, which `$contains` could use, to be measured with `546f66f` |
+| `e0f12fd` | Map capture group names by group index in lookbehinds | Tests ported, and they pass: each name was at its group's index here already |
+| `61e8eed` | Expand properties of strings only when needed | Skipped for now, as `546f66f`: `\P{RGI_Emoji}` is an error here too |
+| `8451a8b` | Fix case-insensitive negated Unicode properties in v mode | Tests ported, and they pass: the differential test had already fixed this here |
+| `6c0f9f3`, `e4f8172` | Remove an accidentally checked-in file; update stale documentation | Skipped: upstream's documentation |
 
 The upstream README follows.
 

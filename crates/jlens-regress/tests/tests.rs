@@ -1460,6 +1460,44 @@ fn named_capture_groups_in_order() {
     test_with_configs(named_capture_groups_in_order_tc)
 }
 
+/// Upstream's tests of `e0f12fd`: a lookbehind is matched backwards, and each name is still of the
+/// group that it is written on.
+#[test]
+fn named_capture_groups_in_lookbehind() {
+    test_with_configs(|tc: TestConfig| {
+        let re = tc.compile(r"(?<=(?<z>a)(b))c");
+        let m = re.find("abc").unwrap();
+        assert_eq!(m.named_group("z"), Some(0..1));
+        assert_eq!(m.named_groups().collect::<Vec<_>>(), [("z", Some(0..1))]);
+
+        let re = tc.compile(r"(?<=(?<x>a)(?<y>b))c");
+        let m = re.find("abc").unwrap();
+        assert_eq!(
+            m.named_groups().collect::<Vec<_>>(),
+            [("x", Some(0..1)), ("y", Some(1..2))]
+        );
+
+        let re = tc.compile(r"(?<=(?<x>a)(b)(?<y>c))d");
+        let m = re.find("abcd").unwrap();
+        assert_eq!(m.named_group("x"), Some(0..1));
+        assert_eq!(m.named_group("y"), Some(2..3));
+    });
+}
+
+/// Upstream's test of `1b4bbbf`: a lookaround goes back over its own entries of the stack alone.
+#[test]
+fn a_lookaround_backtracks_within_itself() {
+    test_with_configs(|tc: TestConfig| {
+        // The assertion keeps its "a": what fails after it tries the other alternative, and not
+        // the "ab" inside.
+        let re = tc.compile(r"(?=(a|ab))\1$|ab");
+        re.match1f("ab").test_eq("ab,");
+        // One that fails inside another leaves the alternative outside as it was.
+        let re = tc.compile(r"(?=a(?!b|c))a|ab");
+        re.match1f("ab").test_eq("ab");
+    });
+}
+
 #[test]
 fn run_regexp_named_capture_groups() {
     test_with_configs(run_regexp_named_capture_groups_tc)
