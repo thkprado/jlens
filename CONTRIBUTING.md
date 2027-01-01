@@ -499,6 +499,11 @@ Open VSX is reached through trusted publishing: the namespace `thkprado`, which 
 `release.yml` and the environment `vscode` (in the open-vsx.org settings, under the namespace).
 With the secret `OVSX_PAT` unset, `ovsx` exchanges the run's OIDC token for a token valid for a
 few minutes. If the workflow file or the environment is renamed, register the publisher again.
+Open VSX asks the Eclipse Foundation whether the publisher agreement is signed. Without an answer it
+refuses every file as if it were not, as it did 0.41.0's while the Foundation's services were shut
+down ("You must log in with Eclipse and sign the publisher agreement"); 0.32.0's were refused once
+too, and passed when the job ran again. Look at <https://www.eclipsestatus.io/> before signing
+anything, and re-run the job once the services are back.
 Open VSX publishes the first version of a new extension only with an access token: create one
 under **Access Tokens**, set it as the environment's secret `OVSX_PAT` for that release, then
 delete the secret and the token.
