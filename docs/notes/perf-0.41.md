@@ -2,7 +2,9 @@
 
 How the measurements of roadmap 0.41 were made: methods, traps and intermediate numbers that the
 [performance page](../src/architecture/performance.md) leaves out. The item numbers are those of
-[the plan](../src/architecture/roadmap.md).
+the plan, whose table the tag keeps in
+[the roadmap](https://github.com/thkprado/jlens/blob/v0.41.0/docs/src/architecture/roadmap.md#041-what-040-left);
+[the roadmap's history](../src/architecture/roadmap-history.md#041) sums it up.
 
 ## #11: the limits in the core
 

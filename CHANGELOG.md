@@ -6,6 +6,28 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.41.0]
+
+The 64 findings of the third outside review that 0.40.0 left to this version, each checked first and
+fixed with a test that failed before, and what was found while fixing them. Limits hold where they did
+not: a timeout stops an evaluation at a host function's call or at a read of its input, an audit has a
+limit on all that it captures, and the limit on the documents' memory makes room before it refuses one.
+In Java, a map that computes its values is asked only for what the evaluation reaches, an evaluation may
+wait on a virtual thread, and on Windows too the native library is loaded from a directory of the
+user's alone. In WebAssembly, a deep recursion of any shape ends with `D1011` in Node.js, Chrome, Firefox
+and Safari, workers included, and the first `evaluateJson` of 30 MB takes 0.8 s, where it took 29. What a
+JSON Schema says of some of the values only no longer narrows the others, and completion and hover tell
+it as such; `uses` tells of the fields that a schema describes without naming them; and the language
+service takes time in proportion to the schema and to the expression. `reads` tells the fields that an
+expression with functions of its own reads, so that a rule keeps no more of a long text than it needs. An
+error in a function that `~>` applies, or that `$eval` returned, tells where it is. The Java and Python
+packages and the `jlens` command use mimalloc 3.7.3 on every platform. In the mean of the benchmark's
+cases evaluations take 4 to 8% less time, natively and in the packages (2% from JSON text in
+WebAssembly), 2,000 rules in turn 12 to 19% less, and a schema's load up to 30% less. Some expressions
+take more steps (*Step counts*, below), and some types of the language service and of audits have new
+fields (*Migration from 0.40*, below). jlens follows jsonata-js 2.3.3 and three fixes of its main branch
+after it, whose suite it passes but for six documented differences. `jlens-regress` 0.35.6.
+
 ### Added
 
 - `MemoryBudget::shedding` makes a budget for threads that keep what they convert for their next
@@ -499,7 +521,7 @@ All notable changes are recorded here. The format follows
   room for four (0.41 #11).
 - The WebAssembly module is optimized by binaryen 134, where 132 did it: 0.06% smaller, as
   fast, and V8's stack holds the same recursion or more (0.41 #1).
-- The packages are larger. The WebAssembly module is 834 KiB gzipped, where it was 791, though it holds the regular
+- The packages are larger. The WebAssembly module is 835 KiB gzipped, where it was 791, though it holds the regular
   expressions' matcher twice and no longer four times, which gives back 11 KiB (0.41 #13), and `jlens.global.js`
   1,170, where it was 1,129. The JAR is 16.4 MB, where it was 14.0, a wheel for an Apple M1 1.59, where it was
   1.49, and the archives of the `jlens` command are 11 to 14% larger.
@@ -533,7 +555,8 @@ All notable changes are recorded here. The format follows
 - `*` and `**` over an object of many fields take time in proportion to them (0.41 #17), and so does the completion
   after them: with 1,600 fields the warnings about `x.*` took 1.45 ms, and take 0.23.
 - `Shape` and `ListedField` have a field more in Rust, `some_values`, and Java's record `ListedField` a
-  component more, `someValues`, after `typeSummary` (0.41 #28): code that writes one whole has to give it.
+  component more, `someValues`, after `typeSummary` (0.41 #28): code that writes a `ListedField` whole has to
+  give it.
 - A completion takes longer where a schema tells more than it did (0.41 #28): 13 µs on an Apple M1 for the 23 fields
   of a component of Zarf's schema, of which it offered none. The list of the fields of an object with thousands of
   them takes time in proportion to them: 48 ms for 20,000, where it took 443.
@@ -628,6 +651,30 @@ All notable changes are recorded here. The format follows
   every command, six more, and `cargo xtask doc-check` compares it with the code.
 - Four of the counts of steps that 0.40.0 gives as those *before* were of commits between the
   versions, and are 0.39.0's now (0.41 #21).
+
+### Migration from 0.40
+
+| Where | 0.40 | 0.41 |
+|---|---|---|
+| A built-in function applied in part, or a host function with a signature, given an argument of another type, as in `$uppercase(?)(5)` | answered without that argument | `T0410` or `T0412`, as a direct call |
+| An audit that captures more than 8 MiB in all | whole | cut, with `truncated` set; `max_captured` in Rust and Python, and `maxCaptured` in Java and WebAssembly, raise the limit |
+| The bindings given to `reads` and `uses_of`, and the functions declared to `rename` | a variable not among them might be a host function | they are taken for all there are: give them every function that the evaluations have, or ask `reads` without bindings |
+| Answers of `uses` kept, to be compared by `changes` or `jlens schema changes` | | make them again with 0.41: they lack `minItems` and the fields that a schema describes without naming them, which would be told as added |
+| `jlens check` and the language service, a number that may have a fraction where the result has to be an integer | `W0212` | `W0213` |
+| `jlens schema result`, `LanguageService::result_type` and a hover, a number that surely has no fraction, such as `$count(items)` | `number` | `integer` |
+| `jlens check`, an expression that starts with a byte order mark | nothing was told | `W0104`, which fails with `--deny-warnings`; the commands that read a file take the mark out |
+| `jlens check`, `reads`, `test` and `schema infer`, a folder that a pattern leads to and that cannot be listed | its files were left out without a word | exit code 2 |
+| Rust, `jlens_schema::Use`, `UseChanges` and `ListedField` built by a struct literal | | `omitted` more, and `min_items` in the first two, `some_values` in the last |
+| Rust, `jlens_core::audit::CaptureLimits` built by a struct literal | | `max_captured` more, which `..CaptureLimits::default()` gives |
+| Rust, a call of `exhausted`, `floor`, `above` or `with_headroom` of `jlens_core::stack` whose answer is ignored | allowed | a warning of the compiler (`#[must_use]`) |
+| Rust on wasm32, `jlens_core::stack::watch_engine` | `watch_engine(room)` | `watch_engine(room, stack, levels)` |
+| Java, `new Use(...)`, `new UsesChanges.UseChanges(...)` and `new ListedField(...)`, and a record pattern on one | | `minItems` and `omitted` last in the first two; `someValues` after `typeSummary` and `omitted` last in the third |
+| Java, a record pattern on `CaptureLimits` | six components | `maxCaptured` after them; the constructor of six stays |
+| Java, a record pattern on `AuditNode.Comparison` | `Comparison(var left, var right)` | `Comparison(var left, var right, var leftUndefined, var rightUndefined)`; `new Comparison(left, right)` stays |
+| Java, a runtime image made with `jlink` | | needs the module `jdk.management`, which the package's module requires |
+| Java, the native library of another version in a shaded JAR | was loaded | an `UnsatisfiedLinkError` that names both versions |
+| WebAssembly, a function or a symbol anywhere inside a schema, an override or the description of a variable | left out without a word below the first level | a `TypeError` that names its place |
+| Java and Python on Linux, an application of large documents and few threads | large pages, where the system gives them to those who ask | `MIMALLOC_ALLOW_THP=1` in the environment has the package ask for them |
 
 ## [0.40.0]
 
@@ -4237,7 +4284,8 @@ The first release.
   crates, WebAssembly, auditing and schemas, plus the architecture, performance and decision
   records.
 
-[Unreleased]: https://github.com/thkprado/jlens/compare/v0.40.0...HEAD
+[Unreleased]: https://github.com/thkprado/jlens/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/thkprado/jlens/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/thkprado/jlens/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/thkprado/jlens/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/thkprado/jlens/compare/v0.37.0...v0.38.0

@@ -6,7 +6,7 @@ is on [docs.rs](https://docs.rs/jlens-core).
 
 ```toml
 [dependencies]
-jlens-core = "0.40"
+jlens-core = "0.41"
 serde_json = "1"
 ```
 

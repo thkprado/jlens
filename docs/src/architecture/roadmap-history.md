@@ -590,3 +590,41 @@ load of a schema, which looked at each part twice, and fixed it. ADR 0015, a res
 `Document` and mimalloc 3 from upstream's own crates went to the next plan. How it was measured is
 in [`docs/notes/perf-0.40.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.40.md).
 ([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0400))
+
+## 0.41
+
+*What 0.40 left.* The 64 findings of the review of `ba442a4` that 0.40 had not taken, none of them
+false, in eleven groups, and what each group led to: the plan closed 25 items. Limits: the clock is
+read after a host function's call and after the reads of a source, a call keeps the arguments that it
+is given and no room for the others, and an audit has a limit on all that it captures. The core's
+answers: a built-in function applied in part checks its arguments; `compatibility.md` was read row by
+row against jsonata-js 2.3.3, and has examples of each row, which CI runs in both engines; an error
+after `~>`, or in a function that `$eval` returned, tells where it is, and the differential compares an
+error's place, token, values and message, where it compared its code alone. Java: a collection that
+computes its values is asked only for what the evaluation reaches; conversions make room for one
+another before the documents' limit refuses; an evaluation that waits on a virtual thread is given a
+carrier, by the JDK's interface for its scheduler; and the library is read before it is loaded, from a
+directory of the user's alone. WebAssembly: each engine's stack is measured and looked at, in workers
+too, so that a recursion of any shape ends with `D1011`; the module's memory grows ahead of what fills
+it; and CI runs the package's suite in Firefox, in a worker, on ARM64 and in Safari's engine, where an
+overflow showed that no other had. Schemas: what a branch says of some of the values
+narrows no other, and completion offers it, marked as such, checked by an oracle in the tests that reads
+schemas apart from the loader; and `uses` tells of the fields that a schema describes without naming
+them. Time and size in proportion to the input: a load, a hover and `uses`, which took seconds over
+some schemas of a few KB, are held by the count of what each looks at, in 120 forms. `reads` follows an
+expression's own functions, so that a rule that calls one keeps of its input what it reads.
+`cargo xtask stack-check` follows traits, operators and conversions, and the guides were read against
+the code. What builds a release is pinned: the images by their digests, the tools by lockfiles, so that
+the Linux libraries of the wheels and of the JAR can be built again byte for byte apart from GitHub.
+mimalloc 3.7.3, from the crates that its author now publishes, took the place of 2.3.2 in the Java and
+Python packages, whose libraries for x86-64 are laid out for the processor's cache of decoded
+instructions. jsonata-js released nothing, and jlens passes its suite but for six documented
+differences; `jlens-regress` 0.35.6 has the tests of upstream's commits up to `e4f8172`, and 0.42 may
+take their code. Against 0.40.0, on the M1, the benchmark's cases take 4 to 8% less time in the mean (2%
+from JSON text in WebAssembly), 2,000 rules in turn 12 to 19% less, and a schema's load up to 30% less;
+on x86-64 the release's measure found one regression of the plan's own, the load of a schema of many
+branches, and corrected it. What waits for an adoption's report (ADR 0015, a result kept as a
+`Document`, and two questions of the WebAssembly API) and the dependencies that were still inside their
+three days went to the next plan. How it was measured is in
+[`docs/notes/perf-0.41.md`](https://github.com/thkprado/jlens/blob/main/docs/notes/perf-0.41.md).
+([Changelog](https://github.com/thkprado/jlens/blob/main/CHANGELOG.md#0410))
