@@ -168,7 +168,12 @@ channel lacks the version and fix it apart.
    `regress`: read the commits after the last one its README's "Ported from upstream" names, and
    port them or record why not.
 2. Move the `Unreleased` entries of `CHANGELOG.md` under the new version, and open the section
-   with a sentence that sums up the release. The section becomes the GitHub release notes;
+   with a sentence that sums up the release. Close it with the table of what a caller has to
+   change, `Migration from X.Y`, from the APIs themselves: `cargo semver-checks -p jlens-core
+   -p jlens-schema -p jlens-lsp --release-type patch` lists every break of Rust's, which CI lets
+   pass once `Cargo.toml` is a minor ahead, so that one nobody meant is found here (0.41 #23);
+   and `git diff vX.Y.Z` those of `types.d.ts`, of `_jlens.pyi` and of the public classes of
+   Java. The section becomes the GitHub release notes;
    preview them with `cargo xtask release-notes X.Y.Z`, which points relative links
    (`](docs/...)`) at the files of the tag.
 3. Measure the tables of the [performance page](docs/src/architecture/performance.md) again,

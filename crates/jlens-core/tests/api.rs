@@ -1,8 +1,12 @@
-//! Properties of the public API that the compiler checks: which types can cross threads. Losing
-//! one of them is a breaking change; `cargo-semver-checks` in CI catches it too. And what `Debug`
-//! shows of its types.
+//! Properties of the public API that the compiler checks: which types can cross threads, and a
+//! panic that is caught. Losing one of them is a breaking change; `cargo-semver-checks` in CI
+//! catches it too, but not once the version is a minor ahead of the last release. And what
+//! `Debug` shows of its types.
+
+use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use jlens_core::audit::{AuditOptions, AuditTree, Explanation};
+use jlens_core::reads::Reads;
 use jlens_core::{
     Annotation, Ast, Bindings, CancelToken, Diagnostic, Document, Error, Expression, FunctionInfo,
     HostFunction, Options,
@@ -31,6 +35,28 @@ fn shared_types_are_send_and_sync() {
     send_sync::<Explanation>();
     let _: Box<dyn std::error::Error + Send + Sync> =
         Box::new(Expression::compile("(").expect_err("an unterminated block is a syntax error"));
+}
+
+fn unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
+
+/// An application may evaluate within `catch_unwind`, with what it made outside. An expression lost
+/// that with the host functions that it knows its answers by (0.41 #23). Those themselves, and the
+/// bindings that hold them, never had it, as any closure may be one.
+#[test]
+fn what_an_evaluation_takes_and_gives_crosses_a_panic() {
+    unwind_safe::<Expression>();
+    unwind_safe::<Ast>();
+    unwind_safe::<Options>();
+    unwind_safe::<CancelToken>();
+    unwind_safe::<Error>();
+    unwind_safe::<Diagnostic>();
+    unwind_safe::<Reads>();
+    unwind_safe::<AuditOptions>();
+    unwind_safe::<AuditTree>();
+    let expression = Expression::compile("a + 1").unwrap();
+    let sum =
+        std::panic::catch_unwind(|| expression.evaluate(Some(&json!({"a": 1})), &Bindings::new()));
+    assert_eq!(sum.unwrap().unwrap(), Some(json!(2)));
 }
 
 /// `Debug` shows an expression by its source, and by its JSON what nests as deep as a value or a

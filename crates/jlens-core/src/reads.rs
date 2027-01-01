@@ -62,6 +62,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock, Weak};
 
 use indexmap::IndexMap;
@@ -496,8 +497,9 @@ type Functions = IndexMap<String, HostFunction>;
 /// What an expression reads of its input with a set of host functions.
 struct KeptRead {
     /// The functions of the bindings that it was found for, which are the same at the next evaluation
-    /// where the application keeps its bindings. The expression keeps none of them alive.
-    found_for: Weak<Functions>,
+    /// where the application keeps its bindings. The expression keeps none of them alive, and looks at
+    /// their address alone, so that it may be used after a panic, as if it did not hold them.
+    found_for: AssertUnwindSafe<Weak<Functions>>,
     /// What tells them from others that read more or less: the name of each, its signature and
     /// whether it reads the context of its call, in their order.
     told: Box<[(String, String, bool)]>,
@@ -515,7 +517,7 @@ impl KeptRead {
 
     fn new(functions: &Arc<Functions>, read: Read) -> Self {
         KeptRead {
-            found_for: Arc::downgrade(functions),
+            found_for: AssertUnwindSafe(Arc::downgrade(functions)),
             told: Self::tell(functions)
                 .map(|(name, signature, reads)| (name.to_owned(), signature.to_owned(), reads))
                 .collect(),
