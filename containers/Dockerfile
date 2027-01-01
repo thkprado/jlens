@@ -8,7 +8,7 @@
 # mounts the runner's Rust in it: none of them gives its own.
 
 # glibc 2.28: the wheels and the JAR's libraries for glibc, on x86-64 and on ARM64.
-FROM quay.io/pypa/manylinux_2_28:2026.12.26-1@sha256:65a081f07054ea1614ec97c884c6b4f35cdca4d8f60b6c8ef0cad2cbd820acf9 AS glibc
+FROM quay.io/pypa/manylinux_2_28:2026.12.31-1@sha256:23290607c77ab9da5c6a26d1bdaf4267062d22ed0aeab33fc7320f367e8c0c8d AS glibc
 
 # musl's compiler on Ubuntu, one image for each processor: the wheels for musl.
 FROM ghcr.io/rust-cross/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051 AS musl-x86_64
