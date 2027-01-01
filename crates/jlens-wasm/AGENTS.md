@@ -71,6 +71,7 @@ and then the result; a browser that says nothing for two minutes is ended, and t
 - `wasm-opt` comes from the installed binaryen, or from npm `binaryen` through `npx`.
   Without either, the package is about 45% larger.
 - The browsers run in real time, a page of each at once, on a machine that may be busy: a case that
-  measures time allows for it.
+  measures time allows for it, or puts a clock of its own in `performance.now`, which the module and its
+  JavaScript helpers both read.
 - A browser starts with a new profile and no extensions: those that the system installs open pages of
   theirs in it.

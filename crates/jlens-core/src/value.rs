@@ -2234,7 +2234,8 @@ impl<'a> Value<'a> {
 ///
 /// An evaluation with a timeout reads the clock after a read, or after up to 16 while they take
 /// microseconds, so that a slow source stops it with `D1012` at the read that passes the timeout.
-/// Nothing more is read then, nor after an error or a cancellation.
+/// Nothing more is read then, nor after an error or a cancellation. [`Sink::time_left`] tells a read
+/// that may take long when to stop.
 pub trait Source<'a> {
     /// Writes the values of this level to `sink`, in order: the items of an array, the fields
     /// of an object (each value after its key, given with [`Sink::key`]), or the input itself
@@ -2385,6 +2386,15 @@ impl<'a> Sink<'_, 'a> {
             self.shared.stopped.borrow_mut().get_or_insert(e);
             message
         })
+    }
+
+    /// The time left until the evaluation passes its timeout, zero once it has: for a source whose
+    /// read may take long, as one that waits for a database does, to stop by then, and return the
+    /// error of [`Sink::check_limits`]. `None` without a timeout, and while the input itself is read,
+    /// before the evaluation starts.
+    pub fn time_left(&self) -> Option<Duration> {
+        let (started, timeout) = self.shared.stops.get()?.timeout?;
+        Some(timeout.saturating_sub(started.elapsed()))
     }
 
     /// The key of the next value, in an object; ignored in an array or for the input. In an

@@ -896,12 +896,13 @@ A sparse array holds almost nothing in JavaScript, whatever its `length`, but ea
 of the input has a limit of its own.
 
 A timeout reads the clock, so the same evaluation can pass natively and fail in WebAssembly,
-which is slower, or pass on one machine and fail on another. It does not stop a function of yours
-while it runs, nor a getter or a `toJSON` that the read of the input calls: the evaluation stops when
-that returns. An array of the input stops being read between two of its items, a few items later at
-most. What one item holds is read in one piece, though, and so are the fields of an object of more
-than 16 that the expression takes whole, and all that a `new Document(value)`, the bindings and
-`evaluateWithAudit`'s input hold. `maxSteps` does not depend on the machine: each node evaluated is a
+which is slower, or pass on one machine and fail on another. It counts from when the input's own
+`toJSON`, if it has one, has returned. It does not stop a function of yours while it runs, nor a getter
+or a `toJSON` that the read of the input calls: the evaluation stops when that returns. An array of the
+input stops being read between two of its items, a few items later at most. What one item holds is read
+in one piece, though, and so are the fields of an object of more than 16 that the expression takes
+whole, and all that a `new Document(value)`, the bindings and `evaluateWithAudit`'s input hold.
+`maxSteps` does not depend on the machine: each node evaluated is a
 step, and so is each function a built-in or a host function calls back, each 1,024 steps of compiling or
 matching a regular expression, and each 1,024 values a walk over arrays and objects visits. The same
 expression, input and options take the same steps in every browser, in Node.js and natively, and fail with

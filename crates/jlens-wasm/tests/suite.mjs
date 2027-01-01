@@ -1462,6 +1462,55 @@ export const cases = [
     }
   }],
 
+  ["an evaluation and the reads of its input stop by one clock (0.42)", (j) => {
+    // The reads had a clock of their own, started before the evaluation's. What took more than a
+    // millisecond between the two, the input's `toJSON` or a busy machine, had a read stop while the
+    // evaluation had time left: its level was read again, however long it took, and an evaluation that
+    // fits in its timeout failed. The clock here is the test's, so that each thing takes what it says.
+    let time = 1000;
+    let clock = () => time;
+    let calls;
+    // Evaluates `source` on `n` items of `each` ms, of an input whose `toJSON` takes `before` ms.
+    const evaluate = (source, n, each, before, timeout) => {
+      calls = Array(n).fill(0);
+      const items = calls.map((_, i) => ({ get a() { calls[i]++; time += each; return 1; } }));
+      const input = { toJSON() { time += before; return { items }; } };
+      return outcome(() => new j.Expression(source).evaluate(input, null, { timeout }));
+    };
+    const own = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", { value: () => clock(), configurable: true, writable: true });
+    try {
+      for (const before of [0, 1, 2, 12, 60, 150, 1000]) {
+        for (const source of ["$sum(items.a)", "$count(items[$string(a) = '1'])", "$count($split($string(items), '},'))"]) {
+          const what = `${source} after ${before} ms`;
+          // Forty items of 5 ms take all of a timeout of 200 ms, and one more passes it.
+          equal(evaluate(source, 40, 5, before, 200), 40, what);
+          equal(calls, Array(40).fill(1), `${what}, the reads of each item`);
+          equal(evaluate(source, 41, 5, before, 200), "D1012", `${what}, an item more`);
+          // Of sixty of 20 ms, the third passes one of 50 ms, and is the last.
+          equal(evaluate(source, 60, 20, before, 50), "D1012", `${what}, slow items`);
+          equal(calls.reduce((a, b) => a + b), 3, `${what}, the slow items read`);
+        }
+      }
+      // A clock that is ahead for one look, as one replaced during the evaluation may be: what it
+      // stopped is read again, once, or the evaluation ends.
+      let again = 0;
+      for (let k = 0; k < 16; k++) {
+        let looks = 0;
+        clock = () => time + (looks++ === k ? 1e6 : 0);
+        const said = evaluate("$sum(items.a)", 20, 5, 0, 200);
+        ok(said === 20 || said === "D1012", `${said} with the clock ahead at look ${k}`);
+        const most = Math.max(...calls);
+        ok(most <= 2, `${most} reads of an item with the clock ahead at look ${k}`);
+        if (said === 20 && most === 2) again++;
+      }
+      ok(again > 0, "no read was made again");
+    } finally {
+      if (own) Object.defineProperty(performance, "now", own);
+      else delete performance.now;
+    }
+  }],
+
   ["asynchronous host functions fail with U1002", (j) => {
     throws(() => new j.Expression("$fetch()").evaluate(null, { fetch: async () => 1 }), (e) => {
       equal([e.name, e.code, e.token], ["JlensError", "U1002", "fetch"]);

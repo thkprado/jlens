@@ -6465,6 +6465,54 @@ fn a_long_level_read_in_parts_stops_at_the_limits() {
     );
 }
 
+/// A source is told how long the evaluation has until its timeout, for a read that may take long to
+/// stop by then: nothing without one, nor while the input itself is read, before the evaluation
+/// starts its clock (0.42).
+#[test]
+fn a_source_is_told_the_time_left() {
+    /// An array that takes 5 ms to read, and what was told as the input was read, and then before and
+    /// after those.
+    struct Slow<'c>(&'c RefCell<Vec<Option<Duration>>>);
+    impl<'a: 'c, 'c> Source<'a> for &'a Slow<'c> {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            self.0.borrow_mut().push(sink.time_left());
+            std::thread::sleep(Duration::from_millis(5));
+            sink.number(1.0);
+            self.0.borrow_mut().push(sink.time_left());
+            Ok(())
+        }
+    }
+    struct Root<'a>(&'a Slow<'a>);
+    impl<'a> Source<'a> for Root<'a> {
+        fn read(&self, sink: &mut Sink<'_, 'a>) -> Result<(), String> {
+            self.0.0.borrow_mut().push(sink.time_left());
+            sink.array(self.0);
+            Ok(())
+        }
+    }
+    let evaluate = |options: Options| {
+        let told = RefCell::new(Vec::new());
+        let input = Slow(&told);
+        let expr = Expression::compile("$sum($)").unwrap();
+        let result = expr.evaluate_source(&Root(&input), &Bindings::new(), &options);
+        (result.map_err(|e| e.code().to_owned()), told.take())
+    };
+    let one = Ok(Some(serde_json::json!(1)));
+    assert_eq!(evaluate(Options::default()), (one.clone(), vec![None; 3]));
+
+    let timeout = Duration::from_secs(600);
+    let (result, told) = evaluate(Options::default().timeout(timeout));
+    assert_eq!(result, one);
+    let [None, Some(before), Some(after)] = told[..] else {
+        panic!("{told:?}");
+    };
+    assert!(after < before && before <= timeout, "{told:?}");
+
+    let (result, told) = evaluate(Options::default().timeout(Duration::from_millis(1)));
+    assert_eq!(result, Err("D1012".into()));
+    assert_eq!(told.last(), Some(&Some(Duration::ZERO)), "{told:?}");
+}
+
 /// The limits are looked at after the reads of a source, which take as long as the host does, and
 /// one that has failed the evaluation is the last: one step reads a level of each item of a list,
 /// 2,000 of them under a timeout that the first passed, and an evaluation that read fewer than

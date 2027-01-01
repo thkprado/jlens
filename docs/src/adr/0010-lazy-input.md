@@ -596,3 +596,23 @@ getters of 50 ms took 2.5 s under a timeout of 100 ms (0.41 #13).
 
 What one item holds is still read in one piece, as are the fields of an object read whole, and what
 `new Document(value)`, the bindings and `evaluateWithAudit` convert.
+
+## Amendment: one deadline for the evaluation and its reads, in WebAssembly (0.42)
+
+The time given to the helpers was counted by the package, from the call, and the evaluation's from when
+the input itself was read. A `toJSON` of the input, or a busy machine, put more between the two than the
+millisecond allowed for, and a read then stopped while the evaluation had time left: its level was read
+again, with no limit. Sixty getters of 20 ms ran so under a timeout of 50 ms, in CI, and an evaluation
+of 150 ms failed under one of 200 ms, after an input whose `toJSON` had taken 60.
+
+1. **The helpers' deadline is the evaluation's.** `Sink::time_left` tells a source how long the
+   evaluation has until its timeout. The package asks it once, at the first level read, by when the
+   evaluation has started its clock. A helper that stops is late by the evaluation's clock too, and no
+   level is read twice. That is one more read of the clock in an evaluation with a timeout, too little
+   to measure.
+2. **What a timeout counts is unchanged**: not the reading of the input itself, its own `toJSON`
+   included. Starting the evaluation's clock before it would have needed no new method, but an
+   input slow to convert would have failed where it did not, and so would a source that writes all it has
+   at once.
+3. **A level is read again, with no limit, only when the clock contradicts itself**, as one that is
+   replaced during an evaluation may. A new deadline could be as wrong, and the evaluation never end.

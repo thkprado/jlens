@@ -31,7 +31,8 @@
 //! between the parts; one of more than [`MAX_ITEMS`] is not read (0.40 #53). An array
 //! made longer by its `length` alone holds nothing in JavaScript, and each of its items is a
 //! `null` here. Under a timeout, the helper also looks at the clock between the items it reads in
-//! one call, whose getters and `toJSON`s may take any time, and stops once it is past (0.41 #13).
+//! one call, whose getters and `toJSON`s may take any time, and stops once it is past (0.41 #13):
+//! at the evaluation's own deadline, as one counted apart may pass before it ([`Shared::until`]).
 //! What an item holds is still read in one go, and so are the fields of an object read whole.
 //!
 //! The arrays and objects of a level are the members of one [`Sources`], the list of their
@@ -39,7 +40,7 @@
 //! of each member, and the fields written with it, are kept in vectors that the levels of an
 //! input share ([`Shared`]) and that the next input reuses.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use jlens_core::Options;
@@ -68,10 +69,10 @@ const PACE = 8;
 // What is thrown, and returned as `true`, once the timeout has passed while a level is read.
 const LATE = {};
 
-// The time at which a timeout of `timeout` milliseconds has passed, as the helpers take it in
-// `until`: 0 stands for no timeout.
-export function jlensUntil(timeout) {
-  return clock.now() + timeout;
+// The time once `left` milliseconds have passed, as the helpers take it in `until`: 0 stands for no
+// timeout.
+export function jlensUntil(left) {
+  return clock.now() + left;
 }
 
 // Whether JSON.stringify asks `v` for a `toJSON`: an object, which a function is too, or a BigInt.
@@ -455,7 +456,7 @@ export function jlensDepth(nodes, index) {
 "#)]
 extern "C" {
     #[wasm_bindgen(catch, js_name = jlensUntil)]
-    fn time_after(timeout: f64) -> Result<f64, JsValue>;
+    fn time_after(left: f64) -> Result<f64, JsValue>;
     #[wasm_bindgen(catch, js_name = jlensRead)]
     fn read_js(
         node: &JsValue,
@@ -571,8 +572,8 @@ struct Shared {
     /// The most items of an array read in one call.
     most: u32,
     /// The time, by the helpers' clock, past which they read no more items of an array; 0 for
-    /// none.
-    until: f64,
+    /// none, and NaN until the first level is read ([`Shared::until`]).
+    until: Cell<f64>,
     /// The members of the levels read with a plan, each level's in a run from its `base`.
     members: RefCell<Vec<Member>>,
     /// The values of the fields written with their objects, in the order of their plans.
@@ -596,11 +597,27 @@ impl Shared {
         Rc::new(Shared {
             frame,
             most,
-            until,
+            until: Cell::new(until),
             members: RefCell::new(members),
             held: RefCell::new(held),
             text: RefCell::new(text),
         })
+    }
+
+    /// The time past which the helpers read no more items of an array, 0 for none: the evaluation's
+    /// own deadline, told by `sink`. It is known once a level is read, as the evaluation's clock
+    /// starts after the input itself was read, and is then the same for all of them. A millisecond
+    /// later, so that whatever is rounded, a helper is late only when the evaluation is too.
+    fn until(&self, sink: &Sink<'_, '_>) -> f64 {
+        let until = self.until.get();
+        if !until.is_nan() {
+            return until;
+        }
+        let until = sink.time_left().map_or(0.0, |left| {
+            time_after(left.as_secs_f64() * 1e3 + 1.0).unwrap_or(0.0)
+        });
+        self.until.set(until);
+        until
     }
 }
 
@@ -668,11 +685,7 @@ impl JsSource {
         options: &Options,
     ) -> JsSource {
         let (most, until) = match options.timeout {
-            // The evaluation's own clock starts after this one, and tells whether it ends.
-            Some(timeout) => (
-                TIMED_ITEMS,
-                time_after(timeout.as_secs_f64() * 1e3 + 1.0).unwrap_or(0.0),
-            ),
+            Some(_) => (TIMED_ITEMS, f64::NAN),
             None => (WHOLE_ITEMS, 0.0),
         };
         JsSource {
@@ -797,13 +810,14 @@ impl Nested {
         sink: &Sink<'_, '_>,
         read: &impl Fn(u32, f64) -> Result<JsValue, JsValue>,
     ) -> Result<JsValue, String> {
-        let parts = keep(&self.shared, read(n, self.shared.until))?;
-        if self.shared.until == 0.0 || parts.as_bool() != Some(true) {
+        let until = self.shared.until(sink);
+        let parts = keep(&self.shared, read(n, until))?;
+        if until == 0.0 || parts.as_bool() != Some(true) {
             return Ok(parts);
         }
         sink.check_limits()?;
-        // The evaluation's own clock has some time left, which the two start apart for: the level
-        // is read whatever it takes.
+        // The evaluation has time left, by a clock that was replaced or set back meanwhile: the
+        // level is read whatever it takes, as the next deadline might be as wrong.
         keep(&self.shared, read(n, 0.0))
     }
 

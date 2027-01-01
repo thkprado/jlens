@@ -266,8 +266,10 @@ it, and evaluate with `Expression::evaluate_source`; implement its `read_field` 
 representation looks up one field for less than it reads a whole object, and its `length` and
 `read_item` when it reads one item of an array for less than the whole array. The documentation of the
 [`input`](https://docs.rs/jlens-core/latest/jlens_core/input/index.html) module has an
-example. A level that the source fails to read stops the evaluation with `U1004`. The
-WebAssembly package reads JavaScript objects this way.
+example. A level that the source fails to read stops the evaluation with `U1004`. Under a timeout, a
+read that may take long can ask `Sink::time_left` how long it has, and return the error of
+`Sink::check_limits` once that has passed, for the evaluation to fail with `D1012`. The WebAssembly
+package reads JavaScript objects this way.
 
 A result can be written into another representation the same way, without building a
 `serde_json::Value` first ([ADR 0017](../adr/0017-result-builder.md)). Implement

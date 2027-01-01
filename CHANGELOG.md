@@ -6,6 +6,21 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- In Rust, `Sink::time_left` tells a `Source` how long the evaluation has until its timeout, for a read
+  that may take long to stop by then.
+
+### Fixed
+
+- In WebAssembly, an evaluation that fits in its `timeout` no longer fails with `D1012`, as it could in
+  0.41.0 where the input has a `toJSON` that takes more than a millisecond, or the machine was busy as
+  the evaluation started. The time at which the reads of an array of more than 16 items stop was counted
+  apart, from before the input was converted: one that stopped while the evaluation had time left
+  read its array again, its getters and `toJSON`s included, and with no limit. So an evaluation past its
+  timeout could also go on for as long as that array took: 1.25 s under a timeout of 50 ms, for sixty
+  getters of 20 ms.
+
 ## [0.41.0]
 
 The 64 findings of the third outside review that 0.40.0 left to this version, each checked first and
