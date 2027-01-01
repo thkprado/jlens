@@ -13,6 +13,14 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- An evaluation of JSON text (`evaluateJson` in WebAssembly and Java, `evaluate_json` in Python, the
+  command line), or of a `Document` with variables, gives the right result again where a transform stores
+  a function in the object that it updates, and calls it from there on a value of the input or of a
+  variable. It keeps of them what `reads` tells, which in 0.41.0 left out what such a function reads of the
+  context of its call: `({} ~> |[$, $]|{"f": $string, "r": $exists(f) ? ($q := f; $$.a.$q())}|).r` gave
+  `"{}"` for any object `a`.
+- `rename` lists as `mixed` a step that may read a renamed field and one of the object that a transform
+  updates, as `name` in `b ~> |$|{"c": (x ? $$.a : $).name}|`, where it renamed it.
 - In WebAssembly, an evaluation that fits in its `timeout` no longer fails with `D1012`, as it could in
   0.41.0 where the input has a `toJSON` that takes more than a millisecond, or the machine was busy as
   the evaluation started. The time at which the reads of an array of more than 16 items stop was counted

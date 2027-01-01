@@ -825,6 +825,88 @@ fn the_initial_value_of_reduce_is_read() {
     }
 }
 
+/// A function that a transform stores in the object it updates is called from there by the delete, by
+/// the update of an object that the pattern gives again, and by that of one which holds another: on a
+/// value of the input, it reads what it takes of it (0.41.1 #1). Each gives jsonata-js 2.3.3's result
+/// on its input and bindings whole, and cut by its reads.
+#[test]
+fn a_function_that_a_transform_stores_reads_its_context() {
+    let input = r#"{"a": {"s": 1, "t": 2}, "b": {"s": 3}}"#;
+    let object = r#""{\"s\":1,\"t\":2}""#;
+    check_whole_and_cut(&[
+        // The delete.
+        (
+            r#"$keys({"{\"s\":3}": 5, "z": 1} ~> |$|{"f": $string}, ($q := f; $$.b.$q())|)"#,
+            input,
+            "{}",
+            r#"["z", "f"]"#,
+        ),
+        (
+            r#"$keys({"1": 0, "3": 0} ~> |$|{"f": function($v)<x-:x> { $v }}, ($q := f; $string($$.b.$q().s))|)"#,
+            input,
+            "{}",
+            r#"["1", "f"]"#,
+        ),
+        // The update of an object given again.
+        (
+            r#"({} ~> |[$, $]|{"f": $string, "r": $exists(f) ? ($q := f; $$.a.$q())}|).r"#,
+            input,
+            "{}",
+            object,
+        ),
+        (
+            r#"({} ~> |[$, $]|{"f": $string, "r": $exists(f) ? ($q := f; $x.$q())}|).r"#,
+            "{}",
+            r#"{"x": {"s": 9}}"#,
+            r#""{\"s\":9}""#,
+        ),
+        // And of one that holds another.
+        (
+            r#"({"k": {}} ~> |[k, $]|{"f": $string, "r": $exists(k.f) ? ($q := k.f; $$.a.$q())}|).r"#,
+            input,
+            "{}",
+            object,
+        ),
+        // Found again by a variable and by `$lookup`.
+        (
+            r#"({} ~> |[$, $]|{"f": $string, "r": $exists(f) ? ($o := $; $$.a.($o.f)())}|).r"#,
+            input,
+            "{}",
+            object,
+        ),
+        (
+            r#"({} ~> |[$, $]|{"f": $string, "r": $exists(f) ? ($q := $lookup($, "f"); $$.a.$q())}|).r"#,
+            input,
+            "{}",
+            object,
+        ),
+        // One that hands its context on, and one composed with another that takes it.
+        (
+            r#"({} ~> |[$, $]|{"f": function() { $string() }, "r": $exists(f) ? ($q := f; $$.a.$q())}|).r"#,
+            input,
+            "{}",
+            object,
+        ),
+        (
+            r#"({} ~> |[$, $]|{"f": function() { "t" }, "r": $exists(f) ? ($q := f ~> $lookup; $$.a.$q())}|).r"#,
+            input,
+            "{}",
+            "2",
+        ),
+    ]);
+    // A variable given whole, which an evaluation of a document converts as far as it is read.
+    let expr = Expression::compile(
+        r#"({} ~> |[$, $]|{"f": $string, "r": $exists(f) ? ($q := f; $x.$q())}|).r"#,
+    )
+    .unwrap();
+    let result = expr.evaluate_document(
+        &Document::undefined(),
+        &Bindings::new().var("x", serde_json::json!({"s": 9})),
+        &Options::default(),
+    );
+    assert_eq!(result.unwrap(), Some(r#"{"s":9}"#.into()));
+}
+
 /// `T1007` names a binding, which the reads keep (it gave `T1008` once bindings were cut).
 #[test]
 fn a_partial_application_of_no_function_names_its_binding_when_cut() {

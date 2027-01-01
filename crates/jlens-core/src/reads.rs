@@ -425,7 +425,7 @@ pub struct FieldSite {
     /// It may also read a field of an object the expression builds (`{"a": 1}.a`), or of one
     /// the analysis does not follow: the result of a function that may give an object (a
     /// group-by, `$sift`, a function of the expression's), a value `*` or `**` gives, a
-    /// function's parameter.
+    /// function's parameter, the copy that a transform updates.
     pub built: bool,
     /// The name is a string given to `$lookup`, not a step.
     pub string: bool,
@@ -635,9 +635,9 @@ const FUNCTION: u8 = 1;
 const TAKER: u8 = 2;
 
 /// A value the analysis does not follow: a parameter or the result of a function, a value of an
-/// object the expression builds, one that `*` gives. It may be any function that
-/// [`Analysis::let_go`] was given. For [`Sites`], a step over it may read a field of another object
-/// than those of its places.
+/// object the expression builds or that a transform updates, one that `*` gives. It may be any
+/// function that [`Analysis::let_go`] was given. For [`Sites`], a step over it may read a field of
+/// another object than those of its places.
 const UNKNOWN: u8 = 4;
 
 impl Value {
@@ -1128,11 +1128,14 @@ impl<'n> Analysis<'n> {
                 self.let_go(&result);
             }
             Body::Transform(def) => {
-                let none = Value::default();
-                self.used(&def.pattern, &none, scope);
-                self.used(&def.update, &none, scope);
+                // Each is evaluated on the copy or on an object of it, which has no place. Its
+                // fields may hold functions that the update stored: the delete may call one, and so
+                // may the update, for an object that the pattern gives again or that holds another.
+                let object = Value::unknown();
+                self.used(&def.pattern, &object, scope);
+                self.used(&def.update, &object, scope);
                 if let Some(delete) = &def.delete {
-                    self.used(delete, &none, scope);
+                    self.used(delete, &object, scope);
                 }
             }
         }
@@ -2705,6 +2708,10 @@ mod tests {
             ("$substring(?, 1)(a)", json!({"a": true})),
             ("$join(?, ',')(a)", json!({"a": true})),
             ("a ~> |b|{'c': 1}|", json!({"a": true})),
+            (
+                "order ~> |lines|{'total': price * $$.rate}, 'price'|",
+                json!({"order": true, "rate": true}),
+            ),
         ];
         for (source, input) in cases {
             let expected = match input {
@@ -2937,6 +2944,16 @@ mod tests {
             ),
             ("$g := $trim ~> $h; $$.a.$g(1)", &called),
             ("$g := ($trim ~> $h)(?); $$.a.$g(1)", &called),
+            // Stored by a transform in the object that it updates, and composed there.
+            ("{} ~> |$|{'f': $h}, ($q := f; $$.a.$q(1))|", &called),
+            (
+                "{} ~> |[$, $]|{'f': $h, 'r': ($q := f; $$.a.$q(1))}|",
+                &called,
+            ),
+            (
+                "{} ~> |$|{'f': $count}, ($q := f ~> $h; $$.a.$q(1))|",
+                &called,
+            ),
             // Called with no context: by a built-in, by `~>`, by a partial application.
             ("$$.a.$map([1], $h)", &none),
             ("$$.a.(1 ~> $h)", &none),

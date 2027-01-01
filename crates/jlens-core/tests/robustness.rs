@@ -47,7 +47,8 @@ fn valid() -> impl Strategy<Value = String> {
 
 /// A function made in one context and called with another, `$f`, after ways that the analysis of the
 /// reads may lose it on, and with it what it reads of the context of its call (0.41 #3). Each has
-/// few parts: a function that goes out of sight hides that another was lost.
+/// few parts: a function that goes out of sight hides that another was lost. In some, a transform
+/// stores it in the object that it updates, where the call finds it (0.41.1 #1).
 fn called_elsewhere() -> impl Strategy<Value = String> {
     // Those that read the context of their call or hand it on, and two that do not.
     let function = prop::sample::select(
@@ -113,14 +114,28 @@ fn called_elsewhere() -> impl Strategy<Value = String> {
             "$reduce([1, 2, 3], function($v, $w){ [$w = 3 ? $v(1) : $f][0] })",
         ][..],
     );
+    // Where the function `M` is until the call `C`. The keys that a delete takes away tell what the
+    // call gave it.
+    let kept = prop_oneof![
+        5 => Just("$f := M; C"),
+        1 => Just("{} ~> |[$, $]|{'g': M, 'r': $exists(g) ? ($f := g; C)}|"),
+        1 => Just("{'k': {}} ~> |[k, $]|{'g': M, 'r': $exists(k.g) ? ($f := k.g; C)}|"),
+        1 => Just("{} ~> |[$, $]|{'g': M, 'r': $exists(g) ? ($f := g ~> $echo; C)}|"),
+        1 => Just(
+            "{'b': 1, 'c': 1, 'd': 1, 'w': 1, '1': 1, '2': 1} \
+             ~> |$|{'g': M}, ($f := g; $split($string(C), ''))|"
+        ),
+    ];
     let around =
         prop::sample::select(&["(D)", "items.(D)", "o.(D)", "$map([1], function(){ (D) })"][..]);
     let ways = prop::collection::vec(way, 0..3);
-    (function, ways, place, call, around).prop_map(|(function, ways, place, call, around)| {
+    let parts = (function, ways, place, call, kept, around);
+    parts.prop_map(|(function, ways, place, call, kept, around)| {
         let made = (ways.iter()).fold(function.to_owned(), |made, way| way.replace('F', &made));
         let id = "$id := function($v)<x-:x>{ $v }; ";
         let id = if made.contains("$id") { id } else { "" };
-        around.replace('D', &format!("{id}$f := {made}; {place}.{call}"))
+        let kept = (kept.replace('M', &made)).replace('C', &format!("{place}.{call}"));
+        around.replace('D', &format!("{id}{kept}"))
     })
 }
 

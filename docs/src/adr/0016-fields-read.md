@@ -195,7 +195,7 @@ bindings. This holds for recursion without a fixed point.
 
 A transform is a function: what it is applied to is used (its copy is made from the whole
 value), and its pattern, update and delete are analysed as a lambda's body, with a context of
-no places.
+no places, which the analysis does not follow (follow-up of 0.41.1).
 
 ### 7. Where it gives up
 
@@ -720,3 +720,29 @@ evaluated an expression whole and cut alone. They evaluate it once more now, wit
 wherever the reads do not look, and fields that the input does not have: a field left out by mistake
 may give, where it is missing, what it gives where it is not, and seldom gives the same with another
 value.
+
+### Follow-up: what a transform stores (0.41.1 #1)
+
+Decision 6 gave the three parts of a transform a context of nothing, which cannot hold a function. An
+update may store one in the object, where it is found again: by the delete, which runs after the update;
+and by the update, for an object that the pattern gives again, as `[$, $]`, or one that holds another, as
+`[k, $]`. Its call was taken for that of a value which is no function, and read nothing of its context:
+`evaluateJson` then left out of the text what the function read, and an evaluation of a `Document` out of a
+variable, where 0.40 kept it. This gave `"{}"` for any object `a`:
+
+```text
+({} ~> |[$, $]|{"f": $string, "r": $exists(f) ? ($q := f; $$.a.$q())}|).r
+```
+
+The three parts now have for context a value that the analysis does not follow, as an object that the
+expression builds is: it may be any function that went out of sight. The pattern meets none, as `$clone`
+copies no function, but its names read that copy too. `Sites` tells so of the names in the three parts:
+`rename` took `name` in `b ~> |$|{"c": (x ? $$.a : $).name}|` for a field of `a` alone.
+
+One form that stores no function reads more than in 0.41.0: `name ~> $label` in a transform, for a
+`$label` that may read the context of its call. Where `name` holds a function, `~>` composes the two, and a
+call of what it gives hands its context to `$label`; so, as in 0.40, a call of any function of the
+expression's then reads its own whole. No expression of the suite reads more.
+
+The property's generator stores the function by a transform in four of nine expressions, in each of the
+ways above and composed there. Each way alone fails within ten cases on the analysis as it was.

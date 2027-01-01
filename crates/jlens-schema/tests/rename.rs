@@ -503,6 +503,10 @@ fn a_step_over_an_object_the_expression_builds_is_listed() {
     mixed("(x ? a : $spread(b)).name");
     mixed("(x ? a : $match('x', /x/)).name");
     mixed("(x ? a : ($ ~> |b|{'c': 1}|)).name");
+    // The object that a transform updates, a copy.
+    mixed("b ~> |$|{'c': (x ? $$.a : $).name}|");
+    mixed("b ~> |$|{'c': 1}, (x ? $$.a : $).name|");
+    mixed("b ~> |$[(x ? $$.a : $).name = 1]|{'c': 1}|");
     mixed("($f := function() { {'name': 1} }; (x ? a : $f())).name");
     mixed("(x ? a : b ~> $f).name");
     mixed("(x ? a : $lookup(b, k)).name");
