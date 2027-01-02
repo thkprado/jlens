@@ -80,19 +80,23 @@ pub const LEVELS: usize = 1_000;
 /// stringify to nothing, such as functions) become `None`: for a value of the expression's, its
 /// input or a variable. The options and declarations of a call are read by [`data`].
 pub fn from_js(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
-    from_js_within(value, what, LEVELS)
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    from_text(&stringify(value, what)?, what, LEVELS)
 }
 
-/// As [`from_js`], of a value that nests at most `levels` levels.
+/// As [`from_js`], of a value that nests at most `levels` levels, for a call that does not evaluate,
+/// or not yet ([`asked`]).
 pub fn from_js_within(
     value: &JsValue,
     what: &str,
     levels: usize,
 ) -> Result<Option<Value>, JsValue> {
-    if value.is_undefined() {
-        return Ok(None);
-    }
-    let text = stringify(value, what)?;
+    from_text(&asked(|| stringify(value, what))?, what, levels)
+}
+
+fn from_text(text: &JsValue, what: &str, levels: usize) -> Result<Option<Value>, JsValue> {
     match text.as_string() {
         Some(text) => parse_json(&text, what, levels).map(Some),
         None => Ok(None),
@@ -110,10 +114,15 @@ pub fn given(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
 /// names it: `JSON.stringify` leaves it out, so the call would go on as if it had not been given
 /// (0.40 #62, 0.41 #13).
 pub fn data(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
+    Ok(measured_data(value, what)?.0)
+}
+
+/// As [`data`], with the bytes of its text, by which an object made of it tells how much it holds.
+pub fn measured_data(value: &JsValue, what: &str) -> Result<(Option<Value>, usize), JsValue> {
     if value.is_undefined() {
-        return Ok(None);
+        return Ok((None, 0));
     }
-    let text = data_text(value, what).map_err(|e| no_json(what, &e))?;
+    let text = asked(|| data_text(value, what).map_err(|e| no_json(what, &e)))?;
     let Some(text) = text.as_string() else {
         return Err(type_error(&format!("{what} has no JSON form")));
     };
@@ -122,7 +131,16 @@ pub fn data(value: &JsValue, what: &str) -> Result<Option<Value>, JsValue> {
             "{place} is a function or a symbol, which has no JSON form"
         )));
     }
-    parse_json(&text, what, LEVELS).map(Some)
+    let json = parse_json(&text, what, LEVELS)?;
+    Ok((Some(json), text.len()))
+}
+
+/// Runs `read`, which has JavaScript read a value that the application gives to a call outside an
+/// evaluation, entered as [`enter`] says for that alone: the parse of its text, were it within
+/// another call, would ask for more of the stack.
+fn asked(read: impl FnOnce() -> Result<JsValue, JsValue>) -> Result<JsValue, JsValue> {
+    let _entry = enter()?;
+    read()
 }
 
 /// `JSON.stringify(value)`, its exception a `TypeError` that names `what`.
@@ -161,7 +179,7 @@ pub fn document(value: &JsValue, what: &str) -> Result<Option<jlens_core::Docume
     if value.is_undefined() {
         return Ok(None);
     }
-    let text = stringify(value, what)?;
+    let text = asked(|| stringify(value, what))?;
     match text.as_string() {
         Some(text) => well_formed(&text, what, jlens_core::Document::parse).map(Some),
         None => Ok(None),
@@ -318,11 +336,27 @@ fn too_long() -> JsValue {
     js_error(&error, &Offsets::new(""))
 }
 
+/// Enters a call from JavaScript that does not evaluate: `D1011` where the engine's stack is short,
+/// before the call holds anything.
+///
+/// Any call that reads what the application gives it enters so, or by [`Scope::enter`], before it reads
+/// any: a getter or a `toJSON` may make the same call again, without end. Where some did not, the engine
+/// ran out of its stack inside the module, now and then while its table of references was borrowed, which
+/// then stayed so: every evaluation failed from there on, and Node.js ended as it collected an
+/// expression (0.41.1 #2).
+pub fn enter() -> Result<Entry, JsValue> {
+    install_hooks();
+    let entry = Entry::aside();
+    match jlens_core::stack::exhausted() {
+        true => Err(too_deep()),
+        false => Ok(entry),
+    }
+}
+
 /// Runs `call`, which does not evaluate: `D1011` where the engine's stack has no room for all of it,
 /// as what cannot fail in it gives less than the whole there (0.41 #13).
 pub fn aside<T>(call: impl FnOnce() -> Result<T, JsValue>) -> Result<T, JsValue> {
-    install_hooks();
-    let entry = Entry::aside();
+    let entry = enter()?;
     let given = call()?;
     match entry.ran_short() {
         true => Err(too_deep()),

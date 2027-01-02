@@ -25,7 +25,7 @@ use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 
-use crate::convert::{from_js, js_error, locate};
+use crate::convert::{enter, from_js, js_error, locate};
 use crate::engine::{self, Entry};
 use crate::output::JsBuilder;
 use jlens_core::Offsets;
@@ -109,9 +109,10 @@ impl Scope {
         }
     }
 
-    /// A scope for a call that reads the functions of the bindings and does not evaluate.
-    pub fn aside(offsets: &Rc<Offsets>) -> Scope {
-        Scope::within(Entry::aside(), offsets)
+    /// A scope for a call that reads the functions of the bindings and does not evaluate. Fails as
+    /// [`Scope::enter`] does.
+    pub fn aside(offsets: &Rc<Offsets>) -> Result<Scope, JsValue> {
+        Ok(Scope::within(enter()?, offsets))
     }
 
     fn within(entry: Entry, offsets: &Rc<Offsets>) -> Scope {

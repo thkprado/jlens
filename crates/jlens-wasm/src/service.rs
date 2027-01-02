@@ -11,6 +11,7 @@ use crate::convert::{
     self, LEVELS, Owned, convert_bounds, convert_spans, from_js_within, ser_to_js, to_js,
     type_error,
 };
+use jlens_core::memory::let_go;
 use jlens_core::{Offsets, drop_json};
 
 /// Infers a JSON Schema (2020-12, with `x-jlens-*` annotations) from sample documents.
@@ -196,9 +197,10 @@ const OPTIONS_FORM: &str = "{schema, variables, functions, sources, resultType, 
 /// before 0.35, is an object too: its keywords are refused here, as any other name is.
 ///
 /// The options are dropped without recursion on every way out, the constructor's too: a schema
-/// among them nests up to 1,000 levels (0.40 #57).
-fn read_options(options: &JsValue) -> Result<Owned, JsValue> {
-    let options = Owned(convert::given(options, "options")?);
+/// among them nests up to 1,000 levels (0.40 #57). With them, the bytes of their text.
+fn read_options(options: &JsValue) -> Result<(Owned, usize), JsValue> {
+    let (options, length) = convert::measured_data(options, "options")?;
+    let options = Owned(options.filter(|options| !options.is_null()));
     let unknown = match &options.0 {
         None => None,
         Some(Value::Object(options)) => {
@@ -215,7 +217,7 @@ fn read_options(options: &JsValue) -> Result<Owned, JsValue> {
             "LanguageService has no option `{name}`: it takes one object, {OPTIONS_FORM}, \
              with the schema of the input as its `schema`"
         ))),
-        None => Ok(options),
+        None => Ok((options, length)),
     }
 }
 
@@ -239,6 +241,16 @@ pub fn schema_report(schema: JsValue, sources: Option<JsValue>) -> Result<JsValu
 #[wasm_bindgen(skip_typescript)]
 pub struct LanguageService {
     inner: jlens_schema::LanguageService,
+    /// The bytes of the text of its options.
+    length: usize,
+}
+
+impl Drop for LanguageService {
+    fn drop(&mut self) {
+        // By the text of its options, as measured: most schemas take 5 to 20 bytes for each of it, those
+        // that refer to one definition in many places 43, and FHIR's, of 2.7 MB, 5.
+        let_go(|| 600 + 12 * self.length);
+    }
 }
 
 #[wasm_bindgen]
@@ -261,7 +273,7 @@ impl LanguageService {
                 "LanguageService takes one object, {OPTIONS_FORM}, in place of several arguments"
             )));
         }
-        let mut options = read_options(&options)?;
+        let (mut options, length) = read_options(&options)?;
         let sources = (options.0.as_mut()).and_then(|options| options.get_mut("sources"));
         let sources = Sources::read(sources.map(Value::take))?;
         // An option given as `null` is as one not given.
@@ -316,7 +328,7 @@ impl LanguageService {
             }
             Some(_) => return Err(type_error("contextPath must be a string")),
         }
-        Ok(LanguageService { inner })
+        Ok(LanguageService { inner, length })
     }
 
     /// Suggestions for the word at `offset`, and the range they replace.

@@ -917,12 +917,15 @@ engine's stack, which it shares with the JavaScript that called jlens: about 1 M
 page of Chrome or Edge, 2 MiB in one of Firefox, 5 MiB in one of Safari, and less in a browser's Web
 Worker (500 KiB, 1 MiB and 400 KiB). An evaluation that goes deep asks the engine whether there is room
 for more, and fails with `D1011` when there is not, whatever `maxDepth` says; the expression and the
-module stay usable. So do rules that evaluate one another through host functions without end, and a
-function passed to a host function that calls it back without end. What does not evaluate asks too:
-where little of the stack is left, an expression nested hundreds of levels deep may fail to compile
-(`U1001`, whose message tells the stack from the limit of 1,000 levels), and what nests as deep may fail
-to be analysed, read or written (`D1011`): by `evaluateJson()`, `ast()` and
-`reads()`, a document's `toJSON()` and `memorySize()`, an audit, `inferSchema()` and the load of a schema.
+module stay usable. So do rules that evaluate one another through host functions without end, a
+function passed to a host function that calls it back without end, and a call that a getter or a
+`toJSON` of what it is given makes again without end, `reads()` for one. Of the last, a call that takes
+data, such as `new Document(value)`, tells it in the message of a `TypeError`, as of any value that
+cannot be converted. What does not evaluate asks too: where little of the stack is left, an expression
+nested hundreds of levels deep may fail to compile (`U1001`, whose message tells the stack from the limit
+of 1,000 levels), and what nests as deep may fail to be analysed, read or written (`D1011`): by
+`evaluateJson()`, `ast()` and `reads()`, a document's `toJSON()` and `memorySize()`, an audit,
+`inferSchema()` and the load of a schema.
 A regular expression asks for what its deepest nesting takes, however many groups and classes it has
 side by side: 1 MiB has room for one of 250 groups one within another but where little of it is left.
 
@@ -963,20 +966,26 @@ good, and some of the module's own stack: many of them leave the module unusable
 themselves (`JlensError`, `TypeError`) never affect the module.
 
 `Expression`, `Document` and `LanguageService` objects live in WebAssembly memory. The garbage collector
-frees them through `FinalizationRegistry`. Call `free()`, or use `using`, to release them
-promptly in loops. A freed object throws a `TypeError` when it is called, or given to
-`evaluateDocument`, and freeing it again does nothing. An expression or a document that is freed while
-it evaluates, from a host function, a getter of the input or a `toJSON` it calls, is released when
-that evaluation ends. One freed through a `Proxy`, as Vue's `reactive` makes of the objects it is
-given, takes no more calls either, but is released when the garbage collector takes it.
+frees them through `FinalizationRegistry`, but late: an engine sees a few bytes of each, not what it holds
+in the module. Call `free()`, or use `using`, to release what a loop, a request or a keystroke makes:
+4,000 documents of 65 KB leave the module with 6 MiB when each is freed, and otherwise with about 100 in
+Node.js 20 to 24, 160 in Safari, and 500 to 700 in Node.js 26, Edge and Firefox, whose collectors wait
+until its memory has doubled, or for garbage of the application's own.
+
+A freed object throws a `TypeError` when it is called, or given to `evaluateDocument`, and freeing it
+again does nothing. An expression or a document that is freed while it evaluates, from a host function, a
+getter of the input or a `toJSON` it calls, is released when that evaluation ends. One freed through a
+`Proxy`, as Vue's `reactive` makes of the objects it is given, takes no more calls either, but is released
+when the garbage collector takes it.
 
 A document's `memorySize()` gives the bytes it holds there, as asked of the allocator, which
 rounds them up; it walks the document, in about a quarter of the time its conversion took.
 `nativeMemory()` gives the size of the module's WebAssembly memory, which holds everything the
 package allocates and never shrinks: its `current` and `peak` are the same. It grows ahead of what is
 to fill it, by a quarter of its size (1 MiB at least, 128 at most), as V8 collects the garbage of the
-whole page at each growth of a memory past 64 MiB. The operating system gives the machine's memory only
-as it is used.
+whole page at each growth of a memory past 64 MiB. While the objects that the collector frees make the
+room, it grows by 1 MiB instead, as it is mostly those growths that have them freed. The operating system
+gives the machine's memory only as it is used.
 
 ```js
 const held = doc.memorySize();

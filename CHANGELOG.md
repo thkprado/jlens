@@ -6,11 +6,6 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
-### Added
-
-- In Rust, `Sink::time_left` tells a `Source` how long the evaluation has until its timeout, for a read
-  that may take long to stop by then.
-
 ### Fixed
 
 - An evaluation of JSON text (`evaluateJson` in WebAssembly and Java, `evaluate_json` in Python, the
@@ -28,6 +23,21 @@ All notable changes are recorded here. The format follows
   read its array again, its getters and `toJSON`s included, and with no limit. So an evaluation past its
   timeout could also go on for as long as that array took: 1.25 s under a timeout of 50 ms, for sixty
   getters of 20 ms.
+- In WebAssembly, documents, expressions and language services that are let go of without `free()` no longer
+  take several times as much of the module's memory as in 0.40.0. Node.js 20 to 24 and Safari free them
+  mostly as that memory grows, and since 0.41.0 it grows by a quarter of its size at a time. 19,000 documents
+  of 65 KB left it at 1,260 MiB in Node.js 24, where 0.40.0 left 130. With messages of 900 KB a server
+  reached, within minutes, the 4 GiB that a module can have, and its calls failed. Now it grows by 1 MiB
+  while what they held makes the room, which leaves 206 MiB, and the first calls on large inputs are as quick
+  as in 0.41.0. Node.js 26, Edge and Firefox free them once the memory has doubled, with any version, or for
+  garbage of the application's own: 4,000 of those documents leave 500 to 700 MiB there, and 6 when each is
+  freed. Call `free()`, or use `using`, for what a loop or a request makes.
+- In WebAssembly, a call that a getter or a `toJSON` of what it reads makes again, without end, leaves the
+  module usable whichever call it is, and not an evaluation alone: `reads()` fails with `D1011`, as an
+  evaluation does, and what takes data, such as `new Document()`, with a `TypeError` whose message tells
+  it. In 0.41.0 `reads()` ended with the engine's `RangeError`, and now and then every evaluation after it
+  failed, and Node.js ended once it collected an expression. So did `new Document()` and `schemaReport()`,
+  more seldom, and `schemaReport()` in 0.40.0 too.
 
 ## [0.41.0]
 

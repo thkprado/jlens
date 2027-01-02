@@ -136,8 +136,9 @@ needs limits so that it fails with an error instead of crashing the process.
   function that asks the engine for room (a call to a JavaScript function with thousands of arguments,
   which the engine refuses with an exception that JavaScript catches). It costs microseconds, so the
   check of the space left asks it only once an evaluation has used 256 KiB of the module's stack, or
-  another call 32 KiB, then every 32 KiB, and at one entry in four once eight evaluations or calls
-  back are nested. Those are for an engine's stack of 1 MiB or more, which the package measures, once,
+  another call 32 KiB, then every 32 KiB, and at one entry in four once eight evaluations, calls
+  back or calls that read a value are nested: a getter or a `toJSON` of the value may make the same
+  call again. Those are for an engine's stack of 1 MiB or more, which the package measures, once,
   before the first evaluation: under it, each is in proportion. Refused, it asks for half as much, down
   to an eighth, so that an evaluation comes near the end of the stack before it fails. What a look
   found holds down to the next and half as far above it, no further up: the levels that come next may

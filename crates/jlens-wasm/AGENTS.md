@@ -31,6 +31,12 @@ and then the result; a browser that says nothing for two minutes is ended, and t
   - `src/types.d.ts` (the classes are declared there with `skip_typescript`);
   - `tests/suite.mjs` and `tests/types.ts`;
   - `docs/src/guides/wasm.md`.
+- **A call that reads what the application gives it enters first**, by `Scope::enter`, `Scope::aside`,
+  `convert::aside` or one of `convert.rs`'s readers of data: a getter or a `toJSON` may make the same call
+  again, without end. `suite.mjs` tries each that there is, and fails for one that it does not know
+  (0.41.1 #2).
+- **An object that the application may let go of without `free()`** tells about how much it held as it is
+  dropped (`jlens_core::memory::let_go`), or the module's memory grows several times as large.
 - `jlens.global.js` (the classic script, `.wasm` embedded) is rewritten from the generated module
   by `xtask/src/wasm_global.rs`; a new export reaches its global with no change, and
   `src/global.d.ts` declares that global from the module's types.

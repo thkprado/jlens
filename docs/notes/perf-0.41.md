@@ -604,6 +604,51 @@ that size and gives it back, which leaves the allocator with the pages. Millisec
 
 By an eighth of its size, the first took 907 ms and 271 MiB.
 
+That left the module several times as large where documents, expressions and language services are let go of without
+`free()`: in Node.js 20 to 24, and in Safari, its growths are most of what has the collector free them, and each now came
+after a quarter more. Since 0.41.1 (#2) the memory grows by 1 MiB once those freed since it last grew held a quarter of
+it, and from there by twice as much each time, up to the quarter. A document tells what it held by a walk, as its
+`memorySize()` does, and the others by the length of their text. The module's memory, in MiB, after 18 s of making one
+after another, with a turn of the event loop between them, in Node.js 24 on the M1; the three versions made about as many:
+
+| | 0.40.0 | 0.41.0 | 0.41.1 |
+|---|---:|---:|---:|
+| 19,000 documents of 65 KB | 130 | 1,260 | 206 |
+| The same, the last 500 kept | 295 | 1,522 | 475 |
+| The same, one in ten kept | 655 | 1,643 | 862 |
+| 195,000 expressions of 125 characters | 50 | 177 | 70 |
+| 110,000 language services, of a schema of 1 KB | 67 | 346 | 95 |
+| 10,500 of a schema of 27 KB | 89 | 724 | 111 |
+| 19,000 of a document, an expression and a service in turn | 95 | 982 | 122 |
+
+Documents of 900 KB go on growing it in any version, 21,000 of them in 210 s to 1,013 MiB in 0.40.0 and to 1,164 in 0.41.1.
+In 0.41.0 the first 4,100 took it to 2,314, where the others had 497 and 596, and some 16,500 to the 4 GiB that a module can
+have (by the review's measure), where most calls fail.
+
+By engine, for 4,000 of those documents, with the seconds that they took. Node.js 26, Edge and Firefox collect once the
+memory has about doubled since they last did, however it grew, or for garbage of the application's own, of which there is
+little here: Edge at 64, 166, 294 and 550 MiB with 0.40.0, whose 1,592 growths each took some milliseconds. There the version
+changes little but the time, and `free()` is what keeps the memory down, to 6 MiB in all of them:
+
+| | 0.40.0 | 0.41.0 | 0.41.1 |
+|---|---:|---:|---:|
+| Node.js 20, 22 and 24 | 75 to 77 | 397 | 87 to 100 |
+| Safari 27.3 | 71, 9.8 s | 487, 8.1 s | 160, 8.9 s |
+| Node.js 26 | 321, 7.5 s | 619, 5.7 s | 527, 5.8 s |
+| Edge 159 | 631, 19.9 s | 748, 3.9 s | 719, 4.0 s |
+| Firefox 162 | 755, 5.4 s | 877, 5.3 s | 729, 5.0 s |
+
+Safari's engine lets the memories of up to eight modules grow in place, and copies any other whole at each growth. In its shell with
+every memory so (`--useWasmFastMemory=false`), 2,000 of those documents take 6.2 s in 0.40.0, 1.7 in 0.41.0 and 1.9 in 0.41.1, and
+leave 92, 433 and 305 MiB: a step of 1 MiB comes only after a quarter of the memory was let go of, so that what it copies is
+in proportion to what was made. The language service does not grow the memory ahead, in any of the three: there FHIR's schema takes
+0.36 to 0.43 s to load, and 0.13 to 0.17 where the memory grows in place.
+
+What growing ahead gained is there still, on the M1: the first `evaluateJson` of 30 MB takes 494 ms, where 0.41.0 takes
+490, that of 10 MB 166 and 171, `Document.fromJson` of 18 MB 209 and 201 with its `free()`, `inferSchema` of the same 290
+and 294, and `$eval` of a text of 18 MB 1,208 and 1,213; 3,000 documents of 65 KB that are kept take 26 growths in
+both. The benchmark's 54 evaluations take 0.3% less to 0.1% more in the mean of each form.
+
 ### The engine's stack
 
 What a recursion takes of it for each byte of the module's own stack, in the compilers of the engine: the most of

@@ -876,6 +876,78 @@ export const cases = [
     for (const expr of [add, bad, calls, sums, sorts]) expr.free();
   }],
 
+  ["a call that is made again by what it reads stops short of the engine's stack, and holds nothing (0.41.1)", async (j) => {
+    // A getter or a `toJSON` of what an application gives is code of its own. The evaluations alone looked at the
+    // stack before they read any: the other calls, and an audit of its input, went on to the end of the engine's,
+    // now and then where the module's table of references was borrowed, and no evaluation worked from there on.
+    const { __wbindgen_externrefs: table } = await (j.init ?? j.default)();
+    const used = () => {
+      let slots = 0;
+      for (let i = 0; i < table.length; i++) if (table.get(i) !== null) slots++;
+      return slots;
+    };
+    const expr = new j.Expression("price * qty");
+    const document = new j.Document({});
+    const service = new j.LanguageService();
+    // One alone, as each keeps what it reads of its input in that table until it is freed.
+    const sum = new j.Expression("a + 1");
+    let again;
+    const json = { toJSON: () => again() };
+    const having = (key) => ({ get [key]() { return again(); } });
+    const measured = Object.defineProperty(() => 1, "length", { get: () => again() });
+    const calls = {
+      reads: [() => expr.reads(having("a")), () => expr.reads({ a: json }), () => expr.reads({ f: measured })],
+      evaluate: [() => expr.evaluate(json), () => expr.evaluate(having("price")), () => expr.evaluate({}, having("a")), () => expr.evaluate({}, null, having("timeout"))],
+      evaluateJson: [() => expr.evaluateJson("{}", having("a")), () => expr.evaluateJson("{}", null, having("timeout"))],
+      evaluateDocument: [() => expr.evaluateDocument(document, { f: measured })],
+      evaluateWithAudit: [() => expr.evaluateWithAudit(json), () => expr.evaluateWithAudit({}, having("a")), () => expr.evaluateWithAudit({}, null, having("level"))],
+      Document: [() => new j.Document(json), () => new j.Document(having("a"))],
+      fromJson: [() => j.Document.fromJson("{}", json)],
+      LanguageService: [() => new j.LanguageService(having("schema"))],
+      uses: [() => service.uses(having("input"))],
+      rename: [() => service.rename("a", having("a"))],
+      inferSchema: [() => j.inferSchema([json]), () => j.inferSchema([], having("a"))],
+      missingOverridePaths: [() => j.missingOverridePaths([json], {}), () => j.missingOverridePaths([], having("a"))],
+      schemaReport: [() => j.schemaReport(having("type")), () => j.schemaReport({}, having("documents"))],
+      usesChanges: [() => j.usesChanges(having("a"), {}), () => j.usesChanges({}, having("a"))],
+      unionReads: [() => j.unionReads([json])],
+      unionRead: [() => j.unionRead([json])],
+      valueLiteral: [() => j.valueLiteral(json)],
+    };
+    // The others read no object, nor the function that they register: a new one goes here, or above.
+    const others = `version functions nativeMemory parseRecover registerFunction source ast builtins toJSON memorySize
+      complete diagnostics hover resultType signatureHelp fields`.split(/\s+/);
+    const names = [j.Expression, j.Document, j.LanguageService].flatMap((of) => Object.getOwnPropertyNames(of.prototype));
+    names.push(...Object.keys(j).filter((name) => typeof j[name] === "function"));
+    equal(names.filter((name) => !/^(_.*|constructor|free|default|init.*|Expression)$/.test(name) && !others.includes(name) && !(name in calls)), [], "not tried");
+    equal(sum.evaluate({ a: 1 }), 2);
+    const before = used();
+    for (const [name, runs] of Object.entries(calls)) {
+      for (const [i, call] of runs.entries()) {
+        let nested, innermost;
+        again = () => {
+          nested++;
+          try {
+            return call();
+          } catch (e) {
+            innermost ??= e;
+            throw e;
+          }
+        };
+        for (let k = 0; k < 4; k++) {
+          [nested, innermost] = [0, undefined];
+          throws(call, (e) => ok(["JlensError", "TypeError"].includes(e.name), `${name} ${i}: ${e}`));
+          // The parser's is U1001: `rename` compiles its text before it reads the names.
+          ok(["D1011", "U1001"].includes(innermost?.code), `the innermost error of ${name} ${i}: ${innermost}`);
+          ok(nested >= 7, `${name} ${i} is nested ${nested} times`);
+          equal(sum.evaluate({ a: 1 }), 2, `an evaluation after ${name} ${i}`);
+        }
+        ok(used() <= before + 1, `${name} ${i} keeps ${used() - before} slots of the table`);
+      }
+    }
+    for (const object of [expr, document, service, sum]) object.free();
+  }],
+
   ["patterns of hundreds of groups, classes and lookarounds match as RegExp's do (0.40 #70)", (j) => {
     // The stack asked for before a pattern compiled counted every `(` and `[` of it as a level of
     // nesting: 100 of them side by side, escaped or in a class failed with D1011.
@@ -1462,7 +1534,7 @@ export const cases = [
     }
   }],
 
-  ["an evaluation and the reads of its input stop by one clock (0.42)", (j) => {
+  ["an evaluation and the reads of its input stop by one clock (0.41.1)", (j) => {
     // The reads had a clock of their own, started before the evaluation's. What took more than a
     // millisecond between the two, the input's `toJSON` or a busy machine, had a read stop while the
     // evaluation had time left: its level was read again, however long it took, and an evaluation that

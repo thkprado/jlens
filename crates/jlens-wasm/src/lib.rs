@@ -35,6 +35,7 @@ use std::rc::Rc;
 pub use service::{LanguageService, functions, infer_schema};
 
 use jlens_core::audit::{self, AuditLevel, AuditOptions, CaptureLimits};
+use jlens_core::memory::let_go;
 use jlens_core::reads::Read;
 use jlens_core::{Bindings, Error, Offsets, Options};
 use serde::Deserialize;
@@ -42,8 +43,8 @@ use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 use convert::{
-    Owned, Registered, convert_audit_spans, convert_spans, error_fields, from_js, js_error,
-    ser_to_js, set_error_value, to_js, type_error, written_to_js,
+    LEVELS, Owned, Registered, convert_audit_spans, convert_spans, error_fields, from_js_within,
+    js_error, ser_to_js, set_error_value, to_js, type_error, written_to_js,
 };
 use engine::Entry;
 use host::Scope;
@@ -79,6 +80,14 @@ pub struct Expression {
 struct KeptPlan {
     read: *const Read,
     plan: Option<Rc<source::Plan>>,
+}
+
+impl Drop for Expression {
+    fn drop(&mut self) {
+        // By its source, as measured: 0.4 KB for a field, 3 for a rule of 125 bytes and 83 for one of
+        // 4,147.
+        let_go(|| 600 + 20 * self.inner.source().len());
+    }
 }
 
 #[wasm_bindgen]
@@ -239,7 +248,7 @@ impl Expression {
     ) -> Result<JsValue, JsValue> {
         // Dropped without recursion on every way out (0.39 #40).
         let input = Owned(match &input {
-            Some(input) => from_js(input, "input")?,
+            Some(input) => from_js_within(input, "input", LEVELS)?,
             None => None,
         });
         let scope = Scope::enter(&self.offsets)?;
@@ -299,7 +308,7 @@ impl Expression {
     /// for any, where another name may be such a function.
     #[wasm_bindgen(skip_typescript)]
     pub fn reads(&self, bindings: Option<JsValue>) -> Result<JsValue, JsValue> {
-        let scope = Scope::aside(&self.offsets);
+        let scope = Scope::aside(&self.offsets)?;
         let bindings = bindings.filter(|given| !given.is_null());
         let given = bindings.is_some();
         let bindings = self.bindings(&scope, bindings)?;
@@ -397,6 +406,16 @@ impl Expression {
 #[wasm_bindgen(skip_typescript)]
 pub struct Document {
     inner: jlens_core::Document,
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        let_go(|| {
+            // Less than the whole where the engine's stack has no room for all of the walk.
+            let _entry = Entry::aside();
+            self.inner.memory_size()
+        });
+    }
 }
 
 #[wasm_bindgen]

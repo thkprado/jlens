@@ -6482,7 +6482,7 @@ fn a_long_level_read_in_parts_stops_at_the_limits() {
 
 /// A source is told how long the evaluation has until its timeout, for a read that may take long to
 /// stop by then: nothing without one, nor while the input itself is read, before the evaluation
-/// starts its clock (0.42).
+/// starts its clock (0.41.1 #2).
 #[test]
 fn a_source_is_told_the_time_left() {
     /// An array that takes 5 ms to read, and what was told as the input was read, and then before and

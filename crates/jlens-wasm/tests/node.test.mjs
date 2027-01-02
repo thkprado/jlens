@@ -62,6 +62,39 @@ test("the memory grows in few steps, ahead of what fills it (0.41 #13)", async (
   });
 });
 
+test("what the application lets go of is no reason to grow (0.41.1)", async () => {
+  // As the collector does where nothing calls `free()`: it frees them once the memory has grown, which
+  // grew by a quarter each time, to five times what these take.
+  const text = JSON.stringify(Array.from({ length: 1000 }, (_, id) => ({ id, name: `item ${id}` })));
+  const fields = Array.from({ length: 200 }, (_, i) => `b${i}`);
+  const rule = `{${fields.map((name) => `"${name}": a.${name} + 1`).join(", ")}}`;
+  const schema = { properties: Object.fromEntries(fields.map((name) => [name, { type: "string", title: `The field ${name}` }])) };
+  const makes = {
+    documents: (module) => module.Document.fromJson(text),
+    expressions: (module) => new module.Expression(rule),
+    services: (module) => new module.LanguageService({ schema }),
+  };
+  for (const [what, make] of Object.entries(makes)) {
+    const module = await import(`../pkg/jlens.js?${what}`);
+    await module.default({ module_or_path: bytes });
+    const size = () => module.nativeMemory().current;
+    const reading = new module.Expression("$count($)");
+    let first = 0;
+    for (let round = 0; round < 8; round++) {
+      const made = [];
+      const before = size();
+      while (size() === before || size() < 24e6) {
+        made.push(make(module));
+        // What reads a value looks at how much the memory has grown.
+        reading.evaluate([1, 2]);
+      }
+      for (const one of made) one.free();
+      first ||= size();
+    }
+    if (size() > 2 * first) throw new Error(`${what}: ${first} bytes, and ${size()} after eight rounds`);
+  }
+});
+
 test("an object freed through a proxy is freed once (0.41 #13)", async () => {
   // As Vue's `reactive` wraps the objects it holds. The garbage collector freed it again, when the
   // memory was another object's: an expression then read a live document as `0[]`.
