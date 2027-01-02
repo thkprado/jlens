@@ -49,6 +49,13 @@ All notable changes are recorded here. The format follows
   it. In 0.41.0 `reads()` ended with the engine's `RangeError`, and now and then every evaluation after it
   failed, and Node.js ended once it collected an expression. So did `new Document()` and `schemaReport()`,
   more seldom, and `schemaReport()` in 0.40.0 too.
+- In Java 25, evaluations that wait on virtual threads, in a host function say, get their carriers whichever
+  threads start them. In 0.41.0, where many platform threads started them, as a server's may, no virtual
+  thread of the JVM ran for some 20 seconds, or 36 with 16 processors: 300 evaluations, each started by a
+  thread of its own, took 20 s with four, and take 0.1. It came with the first evaluations that waited, and
+  at times with later ones. The JVM's scheduler takes no carrier more for a virtual thread that comes in a
+  queue where others are, and such threads share eight queues. In 0.40.0 those evaluations never ended.
+  Java 26 and 27, whose scheduler takes one as jlens raises its parallelism, did not stop.
 
 ## [0.41.0]
 

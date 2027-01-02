@@ -2351,8 +2351,9 @@ more may be about to; the excess goes an eighth at a time.
 
 - Raising the parallelism wakes no carrier that the pool has idle, and starts one new at most: the
   watch raises it one at a time while carriers are to be started.
-- A virtual thread that is started wakes a carrier only when the queue it is put in was empty: the
-  watch starts one from a new thread, whose queue is.
+- A virtual thread that is started wakes a carrier only when the queue it is put in was empty, or is
+  full with it: the watch starts one from a new thread, whose queue is the likeliest to be empty, and
+  as many more as fill it ([0.41.1 #4](#amendment-carriers-where-many-threads-start-the-evaluations-0411-4)).
 - When the system refuses a carrier, the error is thrown in whichever virtual thread wakes one, which
   never runs again. After a refusal, the watch keeps to seven eighths of what there is for a minute.
 
@@ -2564,3 +2565,64 @@ Ryzen (Zen 2), say how much: up to 3.5% between two of them over a document, and
 - These options are not `rustc`'s, and no version of Rust promises them. One without them stops the build, and CI,
   which has the newest Rust, tells it. The package is built without them just as well.
 - No other x86-64 processor was measured. `docs/notes/perf-0.41.md` has the measures, and how to make such builds.
+
+## Amendment: carriers where many threads start the evaluations (0.41.1 #4)
+
+### Context
+
+The watch of [#14](#amendment-a-carrier-for-each-that-an-evaluation-keeps-041-14) raised the scheduler's
+parallelism and started an empty virtual thread from a new platform thread, whose queue it took to be empty. It
+need not be. By its source, the scheduler wakes a carrier, or starts one, for a virtual thread that comes in a queue
+that was empty or that fills it, and all threads but the carriers share a few queues: 8 in a JVM of up to 8
+processors, 16 in one of up to 16. Where many platform threads start evaluations, as a server's may, each queue has
+some left once those under way keep every carrier. A look then added two to some queue, every 10 ms, and got no
+carrier, until one queue held 512. Meanwhile no virtual thread of the JVM ran: for 16 to 24 seconds, or 36 with 16
+processors. A service of 200 requests at a time stood still for more than 26 as it began. In 0.40 it never went on.
+
+The outside review of 0.41.0 found it, and its patch filled a queue where the watch has a *new* carrier started.
+The same belief was in the place where it has an *idle* one woken. With the patch alone a later burst stopped at
+times, with carriers idle, and so did the second burst beside virtual threads that computed for long.
+
+### Decision
+
+1. **The watch starts virtual threads that do nothing until the scheduler uses a carrier more**
+   (`Carriers.used`), and all from one thread, as what a thread starts goes to one queue. Where the first is not
+   enough, up to 512 are, or as many as a queue that once held more has room for: 4,103 at most in what was measured.
+   The scheduler's own count tells (`getMountedVirtualThreadCount`), which rises before the call that starts the
+   virtual thread returns.
+2. **It does so for both**, a new carrier and one that is idle.
+3. **The idle ones are woken one after the other**, while a virtual thread is left for one. It woke one at each look,
+   which wakes the next if it finds others queued. That is enough for none to stop, but what that one runs may be an
+   evaluation that waits: a burst beside virtual threads that compute now ends in 5 to 42% less time.
+
+Set aside:
+
+- **A queue that the watch alone uses**: the JDK chooses it by a number of the thread's that no one may set.
+- **A virtual thread of the package's that never leaves its carrier**, as a carrier's own queue would be empty each
+  time: one platform thread more in each JVM, and the parallelism one off for whoever reads it.
+- **The fill for new carriers alone, or for idle ones alone.** The first stops as above. With the second nothing
+  stops, as the next look uses what a raise left unused, but a first burst takes 55 to 70% longer.
+
+### Consequences
+
+- The first evaluations that wait, each for another virtual thread, in a JVM of four processors with Java 25; in
+  milliseconds until all had ended:
+
+  | Who starts them | Windows, 0.41.0 | 0.41.1 | Linux, 0.41.0 | 0.41.1 | macOS, 0.41.0 | 0.41.1 |
+  |---|---:|---:|---:|---:|---:|---:|
+  | 1,000 threads, one each | 16,000 | 188 | 17,600 | 463 | 19,300 | 202 |
+  | 300 threads, one each, which wait for virtual threads that are there already | 19,500 | 99 | 21,100 | 156 | 21,500 | 101 |
+  | 16 event loops, 60 each at once | 15,900 | 146 | 18,300 | 194 | 19,300 | 128 |
+  | 64 threads, five each, one after the other | 20,500 | 94 | 22,400 | 127 | 23,900 | 93 |
+  | 100 threads, ten each, which wait for a socket for 20 ms | 480 | 366 | 22,400 | 382 | 422 | 371 |
+
+- None of 316 such bursts, the first of a JVM and those after it, with 4, 8 and 16 processors, took more than
+  0.7 s.
+- A service at work does as many evaluations a second as with the review's patch, which wakes idle carriers as
+  0.41.0 did. With 60 requests at a time, the watch is at work for 55 ms of 4.5 s.
+- Since Java 26 the scheduler wakes a carrier, or starts one, as its parallelism is raised, by its source; with Java
+  27, 0.41.0 never stopped. There this is of use for the idle carriers: later bursts that wait for sockets took 1.3 s, and
+  take 0.3.
+- `CarriersTest` has both cases, in JVMs of their own, as one that had more carriers has more queues. 0.41.0 fails
+  both on the three systems, and the review's patch the one of the idle carriers. `docs/notes/perf-0.41.md` has the
+  measures.

@@ -413,6 +413,62 @@ for a carrier, the documents and the texts.
 conversions and 1.6 GB with no bound. With it they take 0.4 s in a JVM of `-Xmx2g`, and 2.1 s with 256 or 512
 MB, on fewer carriers.
 
+### Evaluations that many threads start (0.41.1 #4)
+
+Before is 0.41.0 as published, and *the patch* that of the outside review, which fills a queue for a new carrier and not
+for an idle one. The JDK is 25.0.5 on the three systems, and a program of its own starts four bursts 200 ms apart in
+a JVM of four processors (`-XX:ActiveProcessorCount=4`) with the library of 0.41.0. Milliseconds until the first had
+ended: one JVM of 0.41.0, and the median of five of the others, or three on Linux and for the sockets on macOS:
+
+| Who starts them | Windows, before | patch | after | Linux, before | patch | after | macOS, before | patch | after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 threads, one each | 16,012 | 256 | 188 | 17,644 | 662 | 463 | 19,300 | 262 | 202 |
+| 300 threads, one each, for virtual threads that are there already | 19,504 | 109 | 99 | 21,106 | 161 | 156 | 21,537 | 103 | 101 |
+| 16 event loops, 60 each at once | 15,917 | 180 | 146 | 18,264 | 209 | 194 | 19,285 | 162 | 128 |
+| 64 threads, five each, one after the other | 20,491 | 96 | 94 | 22,391 | 132 | 127 | 23,893 | 101 | 93 |
+| 100 threads, ten each, for a socket after 20 ms | 480 | 361 | 366 | 22,425 | 395 | 382 | 422 | 371 | 371 |
+
+On Windows with 8 processors, the 300 threads take 18.1 s before and 0.08 after, and 200 threads, five each, 18.7 and
+0.13. With 16 they take 36.0 s and 0.09, and 36.6 and 0.13.
+
+**The first burst does not tell.** The three later ones, median and longest:
+
+| | Windows, patch | after | Linux, patch | after | macOS, patch | after |
+|---|---:|---:|---:|---:|---:|---:|
+| 1,000 threads | 96, 1,778 | 83, 208 | 222, 235 | 217, 286 | 82, 1,536 | 85, 337 |
+| 300 threads | 169, never in 4 s | 73, 159 | 71, 161 | 78, 279 | 104, never in 4 s | 37, 133 |
+| 16 event loops | 40, 181 | 70, 92 | 30, 109 | 62, 105 | 39, 192 | 74, 102 |
+| 64 threads | 71, 226 | 38, 57 | 87, 130 | 41, 45 | 87, 186 | 41, 56 |
+| 100 threads and a socket | 343, 387 | 320, 355 | 673, 923 | 268, 279 | 370, 382 | 337, 375 |
+
+With the patch 3 of the 29 later bursts of 300 threads on Windows and the M1 had none of their evaluations done after
+4 s, in a pool of 60 carriers. Two or three virtual threads that compute without end beside 300 evaluations show it
+at once: the second burst stopped in both JVMs tried, where after the change each of 72 bursts ends, in 0.1 to 2.9 s. The
+event loops are the one row where the patch is quicker, by some 30 ms in the median. A part of it is that the patch is
+still raising the parallelism when a burst ends, which leaves the next more carriers: from equal beginnings, 600 to
+700 ms later, they take 69 and 90 ms on Windows, 84 and 95 on the M1.
+
+**What the watch starts**, beside what the JDK's own call does as it raises the parallelism. Over five bursts on
+Windows it had to start some 26 to 59 times, and 15 to 45 of these more than one: 6,000 to 27,000 empty virtual
+threads in all, and 4,103 at most for one carrier. In a service at work on the M1, over 4.5 s, 30 to 81 times in some
+300 looks, and 590 to 2,800 in all. The looks take 55 to 59 ms of those 4.5 s with 20 or 60 requests at a time, and
+357 with 200, of which 219 are the one that starts the first 200 carriers.
+
+**A service at work** on the M1, eight processors, two seconds of each JVM, patch and after in turn: 44,232 and 46,207
+evaluations a second of 200 requests that wait for 2 ms (eight JVMs of each), 8,613 and 8,572 of 60 that wait for
+5 beside four virtual threads that compute (six), which compute as much. One run of each had read 43,311 and 39,333.
+0.41.0 cannot be compared: it stood still for 26 s as the service began, in each of three runs.
+
+**Each part alone.** With the queue filled for idle carriers only, a first burst takes 212 to 296 ms where it takes 158
+to 165 with both (1,000 threads), 172 to 217 where 122 to 136 (the event loops) and 137 to 148 where 81 to 93 (64
+threads). With one idle carrier woken at each look, later bursts beside two and three virtual threads that compute
+take 787 and 940 ms on Windows, and 454 and 780 with all; 1,432 and 1,736 on the M1, and 1,354 and 1,538. Neither stops, so
+`CarriersTest` tells neither apart.
+
+**Java 27** (27.0.1.1, in WSL): 0.41.0 passes both cases of the test and never stops, as its scheduler wakes or starts a
+carrier when the parallelism is raised. Java 26's does too, by its source. Later bursts of 200 threads that wait for a
+socket take 1,342 ms there with 0.41.0, and 275 after; those of the first three rows take what they took.
+
 ### Reading Java objects
 
 A map that may compute its values is asked for each field when the evaluation reaches it, which is a call

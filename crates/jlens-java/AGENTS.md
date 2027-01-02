@@ -67,17 +67,21 @@ version.
 - **An evaluation that may call Java begins with `Carriers.enter` and ends with `leave`** (0.41
   #14), so that the watch, a thread of the package's, has the JVM add a carrier for each that waits
   on a virtual thread. They take no lock, and write nothing that threads share. By its source, the
-  JDK's scheduler wakes no idle carrier as its parallelism is raised and starts one at most; a
-  virtual thread that is started wakes one only from a queue that was empty; and a carrier that the
-  system refuses throws in whichever thread asked for it, whose virtual thread is then lost. So the
-  watch starts carriers one at a time, from platform threads of its own (`apart`), and never waits
-  for a lock that an evaluation may have while it waits for a carrier (`Gate.look` only tries it).
+  scheduler of Java 25 wakes no idle carrier as its parallelism is raised and starts one at most; a
+  virtual thread that is started wakes one only where the queue it comes in was empty, or is full
+  with it; and a carrier that the system refuses throws in whichever thread asked for it, whose
+  virtual thread is then lost. The queue of a new platform thread need not be empty, as all of them
+  share 8 or 16 (0.41.1 #4). So the watch has carriers used one at a time, from platform threads of
+  its own (`apart`), each of which starts empty virtual threads until one more is (`used`): never
+  count on a single one. It never waits for a lock that an evaluation may have while it waits for a
+  carrier (`Gate.look` only tries it).
   The system property `io.github.thkprado.jlens.carriers` tells the application's changes of the
   parallelism from those of this class in any of a server's class loaders, and `Carriers.set`, which
   alone changes it, leaves one made while the watch starts carriers. The memory's bound
   (`Carriers.room`) counts documents, texts and carriers, and not what the allocator counts, which
   holds for some seconds what was freed. `CarriersProbe` has a case for each kind of wait, which
-  `CarriersTest` runs with few carriers, a low maximum and a small heap.
+  `CarriersTest` runs with few carriers, a low maximum and a small heap; those of many threads that
+  start the evaluations have a JVM each, as one that had more carriers has more queues.
 - **A buffer is freed in a `finally`**, its copy and the call it feeds inside the `try`.
 - **An evaluation makes no buffer** (0.40 #48): making one, asking its address and freeing it
   are three locks of the table every thread shares, at which threads wait for one another.

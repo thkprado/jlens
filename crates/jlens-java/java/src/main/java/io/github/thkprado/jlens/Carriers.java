@@ -5,10 +5,12 @@ import java.lang.management.ManagementFactory;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 import jdk.management.VirtualThreadSchedulerMXBean;
 
 /**
@@ -80,6 +82,11 @@ final class Carriers {
     private static final long CARRIER = 2 << 20;
     /** The least that it takes there, by which those that others may wait for begin. */
     private static final long LEAST = 256 << 10;
+    /**
+     * The most virtual threads that one thread starts to have a carrier used ({@link #used}): 512
+     * are enough, unless their queue once held more, and that of the next thread may be another.
+     */
+    private static final int FILL = 1 << 14;
     /** The nanoseconds after which the system is asked again for a thread that it refused. */
     private static final long RETRY = TimeUnit.MINUTES.toNanos(1);
     /**
@@ -328,9 +335,11 @@ final class Carriers {
                 System.setProperty(LEFT, last + " " + changes);
             }
         }
-        if (scheduler.getQueuedVirtualThreadCount() > 0
+        // Then the idle ones that it leaves, one at a time, while a virtual thread is left for one.
+        int times = scheduler.getParallelism();
+        while (times-- > 0 && scheduler.getQueuedVirtualThreadCount() > 0
                 && scheduler.getMountedVirtualThreadCount() < scheduler.getParallelism()) {
-            apart(() -> Thread.startVirtualThread(() -> {}));
+            if (!apart(Carriers::used)) break;
         }
         Gate.look(evaluating, waiting, Math.max(1, most - spare), fit);
     }
@@ -385,27 +394,48 @@ final class Carriers {
     private static boolean grown(int size) {
         return apart(() -> {
             try {
-                set(size + 1);
+                return set(size + 1) && used() && scheduler.getPoolSize() > size;
             } catch (OutOfMemoryError e) {
                 set(size);
                 throw e;
             }
-        }) && scheduler.getPoolSize() > size;
+        });
     }
 
     /**
-     * Has {@code task} run a virtual thread from a new platform thread. The scheduler wakes a
-     * carrier, or starts one, for a virtual thread that comes in a queue that was empty, as a
-     * new thread's is, and that carrier wakes the next while there are others queued. It does
-     * neither as its parallelism grows, nor for one from here, whose queue still has the last.
-     * Returns whether the system gave what it takes.
+     * Has the scheduler use one carrier more, where its parallelism has one left: one that is idle,
+     * or a new one. The scheduler does so for a virtual thread that comes in a queue that was
+     * empty, or that fills it, and since Java 26 also as its parallelism grows. All threads but the
+     * carriers share a few queues, 8 in a JVM of up to 8 processors. Where many of them start
+     * evaluations, each queue has some left once those under way keep every carrier: one more in
+     * any of them changed nothing, and no virtual thread ran for 20 seconds and more (0.41.1 #4).
+     * So this starts some that do nothing until a carrier is used. One thread starts them, and so
+     * they come in one queue. Returns whether a carrier was used.
      */
-    private static boolean apart(Runnable task) {
+    private static boolean used() {
+        int active = scheduler.getMountedVirtualThreadCount();
+        for (int i = 0; active < scheduler.getParallelism(); i++) {
+            if (i == FILL) return false;
+            Thread.startVirtualThread(() -> {});
+            int now = scheduler.getMountedVirtualThreadCount();
+            if (now > active) break;
+            active = now;
+        }
+        return true;
+    }
+
+    /**
+     * Runs {@code task} on a new platform thread, and returns what it does, or {@code false} when
+     * the system refused a thread. A new one is the likeliest to find an empty queue: that of the
+     * thread that looks still has the last it started.
+     */
+    private static boolean apart(BooleanSupplier task) {
+        AtomicBoolean did = new AtomicBoolean();
         try {
             Thread thread = Thread.ofPlatform().daemon().name("jlens-carriers")
                     .inheritInheritableThreadLocals(false).unstarted(() -> {
                         try {
-                            task.run();
+                            did.set(task.getAsBoolean());
                         } catch (OutOfMemoryError e) {
                             refused();
                         }
@@ -421,7 +451,7 @@ final class Carriers {
         } catch (OutOfMemoryError e) {
             refused();
         }
-        return limit == Integer.MAX_VALUE;
+        return did.get();
     }
 
     /** Has fewer carriers than there are for a while, for the system's other threads. */

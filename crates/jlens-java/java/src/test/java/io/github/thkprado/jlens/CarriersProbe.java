@@ -43,6 +43,11 @@ final class CarriersProbe {
     private static final Expression WITH_FIELD = Expression.compile("n + 1");
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0) {
+            waitWhenManyThreadsStartThem(args[0].equals("idle"));
+            System.out.println("fine");
+            return;
+        }
         platformThreadsNeedNoCarrier();
         computingGetsNoCarrier();
         // While the JVM has few carriers, and those given are started one at a time.
@@ -69,6 +74,51 @@ final class CarriersProbe {
             join(Thread.startVirtualThread(Thread::yield));
             return m;
         }));
+    }
+
+    /**
+     * Evaluations that many platform threads start, as a server's do. Those threads share 8 queues
+     * in a JVM of few carriers, and each has some left once those under way keep every carrier: for
+     * one more in it, the JDK starts no carrier, and uses none that is {@code idle}.
+     */
+    private static void waitWhenManyThreadsStartThem(boolean idle) throws Exception {
+        if (idle) {
+            evaluations("waits until there are more carriers", own, n -> evaluated(n, m -> {
+                until(() -> SCHEDULER.getPoolSize() > own, "more carriers");
+                return m;
+            }));
+        }
+        // Their queues fill while the application's carriers compute, so that none is empty.
+        AtomicInteger computing = new AtomicInteger();
+        AtomicBoolean stop = new AtomicBoolean();
+        for (int i = 0; i < own; i++) {
+            Thread.startVirtualThread(() -> {
+                computing.incrementAndGet();
+                while (!stop.get()) Thread.onSpinWait();
+            });
+        }
+        until(() -> computing.get() == own, "the application's carriers compute");
+        int count = 100;
+        AtomicInteger done = new AtomicInteger();
+        List<Thread> starters = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            long n = i;
+            starters.add(Thread.ofPlatform().start(() -> Thread.startVirtualThread(() -> {
+                long result = evaluated(n, m -> {
+                    join(Thread.startVirtualThread(Thread::yield));
+                    return m;
+                });
+                if (result == n + 1) done.incrementAndGet();
+            })));
+        }
+        for (Thread starter : starters) starter.join();
+        stop.set(true);
+        // It took half a minute, and takes a tenth of a second.
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (done.get() < count) {
+            check(System.nanoTime() < end, "what many threads start: " + done + " done");
+            sleep(1);
+        }
     }
 
     /** On Linux, virtual threads of the JDK's own tell a virtual thread of what a socket has. */
