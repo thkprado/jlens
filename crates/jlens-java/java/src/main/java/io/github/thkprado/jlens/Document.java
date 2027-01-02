@@ -12,8 +12,8 @@ import java.util.Objects;
 /**
  * JSON text parsed once, for evaluating several expressions, or one several times, against it.
  * It can be shared between threads: each OS thread converts it once, on its first evaluation,
- * and keeps that conversion until the document is closed, or another needs its room under the
- * documents' limit.
+ * and keeps that conversion while the document is open, or until another needs its room under
+ * the documents' limit.
  *
  * {@snippet :
  * try (Expression expression = Expression.compile("items[0].name");
@@ -182,8 +182,10 @@ public final class Document implements AutoCloseable {
      *     document: a limit with room for the conversions in use alone is slower, and works.
      * <li>The other threads drop some of theirs, each as a call of its own to jlens begins or
      *     ends, and this one waits for that: 50 ms while nothing changes, and a second at most. A
-     *     thread that makes no more calls keeps its conversions until it ends or their documents
-     *     are closed: one that only makes documents for others to use had better end.
+     *     thread that makes no more calls keeps its conversions until it ends, those of closed
+     *     documents too, and they count. Have the idle threads of a pool end, or each of them
+     *     call jlens once ({@link #memoryHeld()} will do), and a thread that only makes documents
+     *     for others to use end once it has.
      * <li>The documents dropped without being closed are looked for: the JVM is asked for a
      *     collection ({@link System#gc}), those it found are freed, and the document or the
      *     conversion is tried once more. After a collection that made no room for it, no other is

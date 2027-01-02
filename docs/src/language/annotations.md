@@ -43,13 +43,16 @@ When several annotations precede the same expression, they are merged and later 
 
 An annotation covers the **operand that follows it**. It extends to the right as far as the
 surrounding operators allow, but never past `and` or `or`, nor past operators that bind more
-loosely: `?` (the conditional), `:=` and `..`. In practice:
+loosely: `?` (the conditional), `:=` and `..`. All that follows a `?:` or a `??` is their right side
+([Precedence](operators.md#precedence)), and is covered with them. In practice:
 
 | Expression | Annotated part |
 |---|---|
 | `/** A */ x.y in $list and z` | `x.y in $list` |
 | `a and /** A */ b > 1 or c` | `b > 1` |
 | `/** A */ $total > 100 ? "big" : "small"` | `$total > 100` (the condition) |
+| `/** A */ a ?? b and c` | all of it: `b and c` is the right side of `??` |
+| `/** A */ (a ?? b) and c` | `(a ?? b)` |
 | `a - /** A */ b + c` | `b` (the operand of `-`) |
 | `$f(/** A */ items.price, 2)` | `items.price` (the argument) |
 | `/** A */ (x or y)` | the whole parenthesised block |

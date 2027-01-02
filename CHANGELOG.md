@@ -57,6 +57,33 @@ All notable changes are recorded here. The format follows
   queue where others are, and such threads share eight queues. In 0.40.0 those evaluations never ended.
   Java 26 and 27, whose scheduler takes one as jlens raises its parallelism, did not stop.
 
+### Documentation
+
+- A test runs the `jlens` commands that the book and the READMEs show, and compares what each prints with
+  what its page says. Fourteen did not give what the page showed: an expression was between double quotes,
+  where the shell replaces `$sum`; two read a field that the schema of the page does not have; and answers
+  had lost lines without a sign of it, which `…` marks now. The files that they read are in
+  [`docs/examples`](docs/examples/README.md), for a reader to run them too.
+- The pages on [operators](docs/src/language/operators.md#precedence) and on annotations tell what follows
+  `??` and `?:`: all up to the end of the expression or of its parentheses, as in jsonata-js. The table
+  had them beside the comparisons, which made `a ?? b and c` read as `(a ?? b) and c`, and it is `a ?? (b and c)`.
+- The Java and Python guides tell what closing a document does not give back: what a thread converted of it
+  stays until that thread calls jlens again, or ends, and counts for the limit of the documents' memory. 15
+  idle threads of a pool keep 172 MiB of a document of 1 MB. They said that closing it was enough.
+- The guide of WebAssembly tells when `free()` is the only way: an expression with a function of
+  `registerFunction` that refers to it, as by the `this` of an object that holds both, is never collected.
+  In jsonata-js it is, so the page for applications that call it today says so too.
+- The recipe for [renamed fields](docs/src/guides/schema.md#places-that-the-table-misses) tells the places
+  that a table made from `fields()` misses, where `rename` leaves the old name and says nothing: those under
+  a definition that refers to itself, and those in an object whose fields the schema does not name. The
+  guide of WebAssembly has the step that finds them, which only Rust's and Java's had.
+- [Compatibility](docs/src/language/compatibility.md) has a difference that it lacked: a function given as an
+  argument to one that the expression defines takes its context there, as JSONata's documentation says.
+  `(function($q) { a.$q() })($string)` is the text of `a`, and `"null"` in jsonata-js.
+- The guide of the command line tells what its offsets count: bytes in a span, characters in a line, a
+  column and `--cursor`, UTF-16 units in an error's `position`. And the schema guide said that a parent
+  (`%`) after a step in parentheses is not checked, which it is: `customer.(login).%.nme` has its warning.
+
 ## [0.41.0]
 
 The 64 findings of the third outside review that 0.40.0 left to this version, each checked first and

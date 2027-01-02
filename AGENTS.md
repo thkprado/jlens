@@ -121,6 +121,10 @@ cargo xtask java                                  # after touching jlens-java, j
     `ANCHOR` comments.
   - Python snippets in the Python guide are scripts in `crates/jlens-python/tests/guide/`,
     included whole or between `ANCHOR` comments.
+  - The `jlens` commands that the book and the READMEs show are run by
+    `crates/jlens-cli/tests/guide.rs`, whose head tells the format: after `$ jlens …` in a `text`
+    block comes what it prints, with `…` for what is left out. The files that they read are in
+    `docs/examples/<the page's path>`.
   - Never edit the generated pages by hand: run `cargo xtask gen-docs`.
   - Significant design decisions get an ADR in `docs/src/adr/`.
   - The performance page and the roadmap are for readers: the performance page holds the current

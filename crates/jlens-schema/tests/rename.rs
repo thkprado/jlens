@@ -1,7 +1,9 @@
 //! `LanguageService::rename`: the steps that read a renamed field, and only those, rewritten.
 
+use std::collections::{BTreeMap, HashMap};
+
 use jlens_core::Expression;
-use jlens_schema::{FunctionDecl, LanguageService, UnsureReason};
+use jlens_schema::{FunctionDecl, LanguageService, ListedField, Schema, UnsureReason};
 
 fn rename(text: &str, table: &[(&str, &str)]) -> (String, Vec<(String, String, UnsureReason)>) {
     rename_with(&LanguageService::new(None), text, table)
@@ -342,12 +344,39 @@ fn json_form() {
     );
 }
 
+/// The table of the guides' recipe: each old path to the new one with the same key.
+fn by_key(before: &LanguageService, after: &LanguageService) -> BTreeMap<String, String> {
+    let key = |field: &ListedField| field.extensions.get("x-attribute-id").cloned();
+    let new_paths: HashMap<_, _> = after
+        .fields()
+        .into_iter()
+        .filter_map(|field| Some((key(&field)?.to_string(), field.path)))
+        .collect();
+    before
+        .fields()
+        .into_iter()
+        .filter_map(|field| {
+            Some((
+                field.path.clone(),
+                new_paths.get(&key(&field)?.to_string())?.clone(),
+            ))
+        })
+        .collect()
+}
+
+/// The recipe's fourth step: what the expression uses that the version does not have.
+fn unknown(service: &LanguageService, text: &str) -> Vec<String> {
+    let uses = service.uses_of(&Expression::compile(text).unwrap());
+    let input = uses.input.into_iter().flatten();
+    input
+        .filter(|(_, used)| used.unknown)
+        .map(|(path, _)| path)
+        .collect()
+}
+
 /// The example of the schema guide: a rule migrated to a new version of its schema.
 #[test]
 fn the_example_of_the_guides() -> Result<(), String> {
-    use jlens_schema::Schema;
-    use std::collections::{BTreeMap, HashMap};
-
     let version = |lines: &str, qty: &str| {
         Schema::from_json_schema(&serde_json::json!({
             "type": "object",
@@ -368,33 +397,132 @@ fn the_example_of_the_guides() -> Result<(), String> {
     // Was anything the rule uses changed? `lines` and `qty` are gone.
     let changes = before.uses_of(&rule).changes(&after.uses_of(&rule));
     assert!(changes.input.removed.contains_key("lines[].qty"));
-    // The table: each old path to the new one with the same key.
-    let key = |field: &jlens_schema::ListedField| field.extensions.get("x-attribute-id").cloned();
-    let new_paths: HashMap<_, _> = after
-        .fields()
-        .into_iter()
-        .filter_map(|field| Some((key(&field)?.to_string(), field.path)))
-        .collect();
-    let table: BTreeMap<String, String> = before
-        .fields()
-        .into_iter()
-        .filter_map(|field| {
-            Some((
-                field.path.clone(),
-                new_paths.get(&key(&field)?.to_string())?.clone(),
-            ))
-        })
-        .collect();
-    let renamed = before.rename(&rule, &table)?;
+    let renamed = before.rename(&rule, &by_key(&before, &after))?;
     assert_eq!(
         renamed.text,
         "status = 'open' and $sum(items.(quantity * price)) > 100"
     );
     assert!(renamed.unsure.is_empty());
     // The rewritten rule uses nothing the new version does not have.
-    let migrated = Expression::compile(&renamed.text).map_err(|e| e.to_string())?;
-    let uses = after.uses_of(&migrated);
-    assert!(uses.input.iter().flatten().all(|(_, used)| !used.unknown));
+    assert_eq!(unknown(&after, &renamed.text), [""; 0]);
+    Ok(())
+}
+
+/// What the schema guide says under "Places that the table misses": `fields` does not list every
+/// place of a field, `rename` says nothing of those left out, and which step of the recipe does.
+#[test]
+fn the_places_that_the_table_of_the_guides_misses() -> Result<(), String> {
+    let services = |schema: fn(&str) -> serde_json::Value, old: &str, new: &str| {
+        let service =
+            |name| Schema::from_json_schema(&schema(name)).map(|s| LanguageService::new(Some(s)));
+        Ok::<_, String>((service(old)?, service(new)?))
+    };
+    let tree = |name: &str| {
+        serde_json::json!({"$ref": "#/$defs/Node", "$defs": {"Node": {
+            "type": "object",
+            "properties": {
+                name: {"type": "string", "x-attribute-id": "N"},
+                "sub": {"type": "array", "x-attribute-id": "S", "items": {"$ref": "#/$defs/Node"}}
+            }
+        }}})
+    };
+    let people = |login: &str| {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "owner": {"$ref": "#/$defs/User"},
+                "byId": {"type": "object", "additionalProperties": {"$ref": "#/$defs/User"}}
+            },
+            "$defs": {"User": {"type": "object", "properties": {
+                login: {"type": "string", "x-attribute-id": "L"}
+            }}}
+        })
+    };
+    let removed = |(before, after): &(LanguageService, LanguageService), text: &str| {
+        let rule = Expression::compile(text).unwrap();
+        let changes = before.uses_of(&rule).changes(&after.uses_of(&rule));
+        changes.input.removed.into_keys().collect::<Vec<_>>()
+    };
+
+    for (schema, [old, new], place, [text, missed, right], whole) in [
+        (
+            tree as fn(&str) -> serde_json::Value,
+            ["name", "title"],
+            "sub[]",
+            [
+                "name & sub[0].name",
+                "title & sub[0].name",
+                "title & sub[0].title",
+            ],
+            &[("sub[]", "$keys(sub[0])", "sub")][..],
+        ),
+        (
+            people,
+            ["login", "email"],
+            "byId.k1",
+            [
+                "owner.login & byId.k1.login",
+                "owner.email & byId.k1.login",
+                "owner.email & byId.k1.email",
+            ],
+            &[
+                ("byId.*", "byId.*.login", "byId"),
+                ("byId.*", "$each(byId, function($v) { $v.login })", "byId"),
+            ],
+        ),
+    ] {
+        let services = services(schema, old, new)?;
+        let (before, after) = &services;
+        let table = by_key(before, after);
+        let with = |place: &str| {
+            let mut table = table.clone();
+            table.insert(format!("{place}.{old}"), format!("{place}.{new}"));
+            table
+        };
+        let rename = |text: &str, table: &BTreeMap<String, String>| {
+            let renamed = before.rename(&Expression::compile(text).unwrap(), table)?;
+            let unsure = renamed.unsure.into_iter().map(|u| (u.reason, u.path));
+            Ok::<_, String>((renamed.text, unsure.collect::<Vec<_>>()))
+        };
+        // The fourth step tells it, and an entry for the place is what was missing.
+        assert_eq!(rename(text, &table)?, (missed.to_owned(), vec![]));
+        assert_eq!(unknown(after, missed), [format!("{place}.{old}")]);
+        assert_eq!(rename(text, &with(place))?, (right.to_owned(), vec![]));
+        assert_eq!(unknown(after, right), [""; 0]);
+        // Of a value read whole, the first step does, and then `unsure`.
+        for &(place, text, value) in whole {
+            assert_eq!(rename(text, &table)?, (text.to_owned(), vec![]));
+            assert_eq!(unknown(after, text), [""; 0], "{text}");
+            assert_eq!(removed(&services, text), [format!("{place}.{old}")]);
+            let told = vec![(UnsureReason::Whole, value.to_owned())];
+            assert_eq!(rename(text, &with(place))?, (text.to_owned(), told));
+        }
+    }
+
+    // Of a definition that two places refer to, the keys are listed twice.
+    let addresses = |street: &str| {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "billing": {"$ref": "#/$defs/Address"},
+                "shipping": {"$ref": "#/$defs/Address"}
+            },
+            "$defs": {"Address": {"type": "object", "properties": {
+                street: {"type": "string", "x-attribute-id": "A"}
+            }}}
+        })
+    };
+    let (before, after) = services(addresses, "street", "road")?;
+    let rule = Expression::compile("billing.street = shipping.street").unwrap();
+    let table = by_key(&before, &after);
+    assert_eq!(table["billing.street"], "shipping.road");
+    before.rename(&rule, &table).unwrap_err();
+    let parents_matched = [
+        ("billing.street", "billing.road"),
+        ("shipping.street", "shipping.road"),
+    ];
+    let renamed = before.rename(&rule, parents_matched)?;
+    assert_eq!(renamed.text, "billing.road = shipping.road");
     Ok(())
 }
 

@@ -848,7 +848,8 @@ export interface UsesChanges {
 
 /**
  * A compiled JSONata expression. Compile once, then evaluate against any number of documents.
- * Call `free()` when it is no longer needed, or rely on the garbage collector.
+ * Call `free()` when it is no longer needed: the garbage collector frees it late, and never while
+ * a function registered on it refers to it (`registerFunction`).
  */
 export class Expression {
   /** Compiles a JSONata expression. Throws a `JlensError` on syntax errors. */
@@ -898,6 +899,10 @@ export class Expression {
    * functions. A function of the same name in the bindings takes precedence. Throws a
    * `JlensError` when the signature is invalid, and a `TypeError` when `implementation` is not
    * a function. A function registered during an evaluation serves the next ones.
+   *
+   * The expression keeps the function until it is freed. One that refers to the expression, as by
+   * the `this` of an object that holds both, keeps the garbage collector from ever freeing it:
+   * call `free()`, or give the function in the bindings of each evaluation.
    */
   registerFunction(name: string, implementation: HostFunction, signature?: string | null): void;
   /**
@@ -1043,6 +1048,11 @@ export class LanguageService {
    * error when `text` does not compile, and a `TypeError` when `renames` is not a table of
    * renames: a path it cannot read, a field moved to another parent, renamed twice, two renamed
    * to the same path, a name holding a backquote.
+   *
+   * `fields()` does not list every place of a field: one under a definition that refers to itself
+   * is listed once, and one in an object that the schema describes without naming it is not. A
+   * step that reads the field at a place without an entry keeps the old name, and `unsure` does
+   * not tell it: what the new text uses of the new version does, as `unknown`.
    */
   rename(text: string, renames: Record<string, string>): Renamed;
   /** Releases the service, which then throws a `TypeError` when it is called. */

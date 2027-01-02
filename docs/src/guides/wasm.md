@@ -180,7 +180,7 @@ The sizes of 0.41, brotli at its highest quality, 11. To serve the module small:
 const expr = new Expression(source);         // compile once (throws JlensError on syntax errors)
 expr.evaluate(input, bindings, options);     // evaluate many times
 expr.evaluateJson(jsonText, bindings);       // JSON text in, JSON text out
-expr.free();                                 // release it (or let the garbage collector do so)
+expr.free();                                 // release it: the garbage collector does so late, if at all
 ```
 
 - **`input`** can be any JSON-compatible value. `undefined`, or no argument, means there is no
@@ -286,6 +286,10 @@ expr.registerFunction("shipping", (weight, region) => weight * rates[region], "<
 - **`registerFunction` takes effect from the next evaluation**: a function may register another
   during one, which keeps the functions it started with. Anything but a function throws a
   `TypeError`.
+- **The expression keeps a registered function** for as long as it lives, and with it what the function
+  refers to. One that refers to the expression itself, as by the `this` of an object that holds both,
+  keeps the garbage collector from ever freeing it: [call `free()`](#limits-and-memory), or give the
+  function in the bindings, which are kept during the call alone.
 - **`this` is `undefined`.** Use a signature with `-` to receive the context value.
 - **The function's `length`** tells higher-order functions how many arguments to pass: `$map`
   passes the index only to functions with two parameters or more.
@@ -853,17 +857,30 @@ sure). A table built from the two versions' `fields()`, matched by a key of the 
 `extensions`, fits:
 
 ```js
+const before = new LanguageService({ schema: oldSchema });
+const after = new LanguageService({ schema: newSchema });
 const key = (field) => field.extensions?.["x-attribute-id"];
 const newPaths = new Map(after.fields().filter(key).map((field) => [key(field), field.path]));
 const renames = Object.fromEntries(before.fields()
   .filter((field) => newPaths.has(key(field)))
   .map((field) => [field.path, newPaths.get(key(field))]));
-before.rename("status = 'open' and $sum(lines.(qty * price)) > 100", renames);
+const renamed = before.rename("status = 'open' and $sum(lines.(qty * price)) > 100", renames);
 // { text: "status = 'open' and $sum(items.(quantity * price)) > 100",
 //   edits: [ { span: { start: 25, end: 30 }, text: "items" },
 //            { span: { start: 32, end: 35 }, text: "quantity" } ],
 //   unsure: [] }
+
+// What the rewritten expression reads and the new version does not have:
+const { input = {} } = after.uses(new Expression(renamed.text).reads());
+const missed = Object.keys(input).filter((path) => input[path].unknown);
+// []
 ```
+
+**Do not leave the last step out.** `fields()` does not list every place of a field: one under a
+definition that refers to itself is listed once, and one in an object that the schema describes without
+naming it (`additionalProperties`) is not. There `rename` leaves the old name in the text, with `unsure`
+empty, and `missed` has its path, such as `sub[].name`: give it an entry in `renames`, and rename again.
+The schema guide tells [what else the table may miss](schema.md#places-that-the-table-misses).
 
 Spans are in UTF-16 code units. `unsure` lists the places it leaves as written, each with its
 `span`, `path` and `reason` (`whole`, `string`, `mixed` or `lost`). A text that does not compile
@@ -971,6 +988,26 @@ in the module. Call `free()`, or use `using`, to release what a loop, a request 
 4,000 documents of 65 KB leave the module with 6 MiB when each is freed, and otherwise with about 100 in
 Node.js 20 to 24, 160 in Safari, and 500 to 700 in Node.js 26, Edge and Firefox, whose collectors wait
 until its memory has doubled, or for garbage of the application's own.
+
+An expression with a [registered function](#host-functions) that refers to it is never collected, in any
+engine: the module keeps the function, which keeps the expression. So it is in this class, where the
+function takes its rates from `this`, which has the expression too:
+
+```js
+class Rule {
+  constructor(source, rates) {
+    this.rates = rates;
+    this.expression = new Expression(source);
+    this.expression.registerFunction("rate", (currency) => this.rates[currency]);
+  }
+  run(order) { return this.expression.evaluate(order); }
+  free() { this.expression.free(); }         // without it, each `Rule` made stays in memory
+}
+```
+
+With `{ rate: (currency) => this.rates[currency] }` in the bindings of `evaluate`, and nothing registered,
+each `Rule` is collected as any other object. In Node.js and Chrome, a function also keeps what those
+beside it refer to: one that does not name the expression keeps it where another of the same block does.
 
 A freed object throws a `TypeError` when it is called, or given to `evaluateDocument`, and freeing it
 again does nothing. An expression or a document that is freed while it evaluates, from a host function, a

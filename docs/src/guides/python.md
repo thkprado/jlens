@@ -176,10 +176,15 @@ Before the limit refuses, conversions that no evaluation uses make room. The thr
 first, those used the longest ago before the others; then the other threads drop theirs, each as
 its next call into jlens begins or ends, while the first waits: 50 ms while nothing changes, a
 second at most. A thread converts a document again when it next evaluates against it, so that a
-limit with room for the conversions in use alone works, and costs the time of converting. A thread
-that calls jlens no more gives nothing back until the document is gone or the thread ends. Making a
-document from JSON text converts it on the thread that makes it, so one that only makes documents
-for others to use, such as the loader of a cache, had better end once it has.
+limit with room for the conversions in use alone works, and costs the time of converting.
+
+**A thread gives back its conversions of the documents that are gone** as it makes a document,
+evaluates against one, or ends. `evaluate` and `evaluate_json` give back only what another thread waits
+for, as above, and an idle thread nothing. They count all the same: while a pool is idle, the limit may
+refuse a document though no other is left. So shut the pool down once its work is done, or have each of
+its threads make a small document, as `jlens.Document.from_json("0")` does. Making a document from JSON
+text converts it on the thread that makes it, so one that only makes documents for others to use, such as
+the loader of a cache, had better end once it has.
 
 The limit complements an application's own budget, which knows a document's size before it
 reads it: it turns an underestimate into an exception where the process would have ended. The

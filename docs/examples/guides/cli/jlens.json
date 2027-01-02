@@ -1,0 +1,9 @@
+{
+  "rules/*.jsonata": {
+    "schema": "order.schema.json",
+    "variables": {"discount": {"type": "number"}},
+    "functions": [
+      {"name": "rate", "signature": "<s:n>", "summary": "The tax rate of a product type"}
+    ]
+  }
+}

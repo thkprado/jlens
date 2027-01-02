@@ -1,0 +1,8 @@
+{
+  "number": "SO-12346",
+  "internalRevision": 1,
+  "customer": { "login": "bob.harrison42", "name": "Harrison VIP Supplies" },
+  "items": [
+    { "code": "3", "color": "white", "type": "electronic", "unitPrice": 12000.0, "quantity": 1, "tax": 3000.0 }
+  ]
+}

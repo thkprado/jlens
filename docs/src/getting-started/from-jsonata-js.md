@@ -66,6 +66,11 @@ The [WebAssembly guide](../guides/wasm.md) describes each of them.
   cannot change the values of the evaluation. `this` is `undefined`: a signature with `-`
   passes the context value as an argument
   ([host functions](../language/compatibility.md#host-functions)).
+- **Expressions that you let go of.** An `Expression` holds memory in the WebAssembly module, which the
+  garbage collector frees late, and never where a function given to `registerFunction` refers to the
+  expression, as by the `this` of an object that holds both. Keep an expression that is evaluated again,
+  and call `free()` on one that is not
+  ([Limits and memory](../guides/wasm.md#limits-and-memory)).
 - **Recursion that is too deep** fails with `D1011`, at 500 levels by default, where jsonata-js
   throws a `RangeError`. The options of `evaluate` set this limit and the others
   ([Limits and memory](../guides/wasm.md#limits-and-memory)).

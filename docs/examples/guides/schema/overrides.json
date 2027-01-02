@@ -1,0 +1,10 @@
+{
+  "items[].type": {
+    "description": "Product category used for catalog classification",
+    "enum": ["apparel", "electronic", "toy"]
+  },
+  "items[].tax": { "title": "Import tax" },
+  "customer.login": { "description": "Login chosen at sign-up" },
+  "internalRevision": { "x-jlens-hidden": true },
+  "number": { "x-acme-id": 17 }
+}

@@ -403,6 +403,19 @@ fn annotations_attach_to_the_following_operand() {
         tree(src),
         "((«authorized»(path(customer, login) in $approved) and «total»($sum(path(items, price)) > 50000)) or «fallback»$override)"
     );
+    // The right side of `??` and `?:` takes any operator, `and` too, and is covered whole.
+    assert_eq!(
+        tree("/** @label \"x\" */ a and b ?? c and d"),
+        "(path(«x»a) and (path(b) ?? (path(c) and path(d))))"
+    );
+    assert_eq!(
+        tree("/** @label \"x\" */ a ?? b and c"),
+        "«x»(path(a) ?? (path(b) and path(c)))"
+    );
+    assert_eq!(
+        tree("/** @label \"x\" */ a ?: b or c"),
+        "«x»(path(a) ?: (path(b) or path(c)))"
+    );
 }
 
 #[test]

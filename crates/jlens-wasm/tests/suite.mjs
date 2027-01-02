@@ -2648,6 +2648,42 @@ export const cases = [
     equal(j.usesChanges(before, other), {}, "the values themselves are those of the digest");
   }],
 
+  ["rename: the guide's recipe, whose last step tells the places that the table misses", (j) => {
+    const text = (id) => ({ type: "string", "x-attribute-id": id });
+    const order = (lines, qty) => ({ type: "object", properties: {
+      [lines]: { type: "array", "x-attribute-id": "L", items: { type: "object", properties: {
+        [qty]: { type: "integer", "x-attribute-id": "Q" }, price: { type: "number", "x-attribute-id": "P" } } } },
+      status: text("S") } });
+    const tree = (name) => ({ $ref: "#/$defs/Node", $defs: { Node: { type: "object", properties: {
+      [name]: text("N"), sub: { type: "array", items: { $ref: "#/$defs/Node" } } } } } });
+    const migrated = (source, oldSchema, newSchema, more = {}) => {
+      const before = new j.LanguageService({ schema: oldSchema });
+      const after = new j.LanguageService({ schema: newSchema });
+      const key = (field) => field.extensions?.["x-attribute-id"];
+      const newPaths = new Map(after.fields().filter(key).map((field) => [key(field), field.path]));
+      const renames = Object.fromEntries(before.fields()
+        .filter((field) => newPaths.has(key(field)))
+        .map((field) => [field.path, newPaths.get(key(field))]));
+      const renamed = before.rename(source, { ...renames, ...more });
+      const { input = {} } = after.uses(new j.Expression(renamed.text).reads());
+      const missed = Object.keys(input).filter((path) => input[path].unknown);
+      return { ...renamed, missed };
+    };
+    equal(
+      migrated("status = 'open' and $sum(lines.(qty * price)) > 100", order("lines", "qty"), order("items", "quantity")),
+      {
+        text: "status = 'open' and $sum(items.(quantity * price)) > 100",
+        edits: [{ span: { start: 25, end: 30 }, text: "items" }, { span: { start: 32, end: 35 }, text: "quantity" }],
+        unsure: [],
+        missed: [],
+      },
+    );
+    const left = migrated("name & sub[0].name", tree("name"), tree("title"));
+    equal([left.text, left.unsure, left.missed], ["title & sub[0].name", [], ["sub[].name"]]);
+    const right = migrated("name & sub[0].name", tree("name"), tree("title"), { "sub[].name": "sub[].title" });
+    equal([right.text, right.unsure, right.missed], ["title & sub[0].title", [], []]);
+    equal(migrated("1", tree("name"), tree("title")).missed, [], "an expression that reads nothing");
+  }],
   ["rename: the cases every package renames the same", async (j, env) => {
     const fixture = JSON.parse(await env.load("../../../fixtures/rename/cases.json"));
     const service = new j.LanguageService({ functions: [{ name: "describe" }] });

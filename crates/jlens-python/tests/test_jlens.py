@@ -2126,6 +2126,7 @@ def test_from_json_and_evaluate_json_skip_the_fields_not_read():
 DOCUMENTS_MEMORY_LIMIT = """
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import jlens
 
 def held_comes_to(size):
@@ -2253,6 +2254,25 @@ padded = jlens.Document.from_json(" " * conversion + "[]")
 assert padded.memory_size() <= conversion + 1000
 del padded
 jlens.set_documents_memory_limit(None)
+
+# A pool's idle thread keeps its conversion of a document that is gone, which counts until it makes
+# a document, or evaluates against one: an evaluation of another input leaves it there, as the guide
+# says (0.41.1 #5).
+def held_by_others():
+    jlens.Document.from_json("0")
+    return jlens.documents_memory_held()
+
+pool = ThreadPoolExecutor(1)
+document = jlens.Document.from_json(text)
+assert pool.submit(expr.evaluate_document, document).result() == 2000
+del document
+assert held_by_others() >= conversion
+assert pool.submit(expr.evaluate, {"items": []}).result() == 0
+assert pool.submit(expr.evaluate_json, '{"items": []}').result() == "0"
+assert held_by_others() >= conversion
+pool.submit(jlens.Document.from_json, "0").result()
+assert held_by_others() < conversion
+pool.shutdown()
 """
 
 

@@ -69,7 +69,8 @@ pub struct CompleteArgs {
     /// Cursor position, in characters from the start of the expression (defaults to the end).
     #[arg(long)]
     cursor: Option<usize>,
-    /// Print the completions as JSON (with kinds, details, documentation and the range).
+    /// Print the completions as JSON (with kinds, details, documentation and the range that an item
+    /// replaces, in byte offsets).
     #[arg(long)]
     json: bool,
 }

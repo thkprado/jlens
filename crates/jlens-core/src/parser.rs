@@ -46,8 +46,9 @@ pub(crate) const NODE: usize = 16;
 /// character of the text, but one that reads the file may leave it there.
 const BYTE_ORDER_MARK: char = '\u{feff}';
 
-/// An annotation covers the expression that follows it, but never extends past `and`/`or`
-/// (whose binding power is 30) or looser operators.
+/// An annotation covers the expression that follows it, up to an `and` (whose binding power is 30)
+/// or a looser operator. One on the right of `??` or `?:` is part of what that operator gives, as
+/// their right side takes any operator, and is covered with it.
 const ANNOTATION_BP: u8 = 30;
 
 // The drop of a raw node drops the nodes it holds by recursion, as deep as the tree: each but a

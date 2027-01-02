@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "properties": {
+    "component": {
+      "if": { "properties": { "apiVersion": { "const": "v1" } } },
+      "then": {
+        "type": "object",
+        "properties": {
+          "kind": { "enum": ["image", "chart"] },
+          "images": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

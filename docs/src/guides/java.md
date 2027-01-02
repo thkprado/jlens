@@ -275,7 +275,8 @@ it converts **before** it converts it:
   document's native memory, a multiple of its text's size calibrated on the application's own
   documents with `memorySize()` ([Measuring it](#measuring-it); the table above gives the order
   of that multiple, not a default), and release it when the document is closed; add one
-  conversion for each further thread that evaluates it.
+  conversion for each further thread that evaluates it, which a thread that is then idle keeps [after
+  that](#a-limit-on-the-documents).
 - **Cut documents** to the fields the expressions read ([The fields an expression
   reads](#the-fields-an-expression-reads)), which divides the conversion.
 - **Bound the threads** that evaluate one large document: a pool of a few platform threads, not
@@ -320,9 +321,14 @@ Before the limit refuses, others make room, in this order:
   `-XX:+ExplicitGCInvokesConcurrent` has most of it done while the threads run. A JVM run with
   `-XX:+DisableExplicitGC` ignores the call, and the refusal stands.
 
-A thread that calls jlens no more gives nothing back until the document is closed or the thread
-ends. Making a document converts it on the thread that makes it, so one that only makes documents
-for others to use, such as the loader of a cache, had better end once it has.
+**A thread gives back its conversions in calls of its own**, those of closed documents too. One that
+calls jlens no more keeps them until it ends, and they count: while a pool is idle, the limit may
+refuse a document though every other is closed. So have the pool end its idle threads
+(`ThreadPoolExecutor.allowCoreThreadTimeOut(true)`), or each of them call jlens once, for which
+`Document.memoryHeld()` will do. The JVM ends the carriers of virtual threads by itself, but only after
+some 30 s in which no virtual thread runs. Making a document converts it on the thread that makes it, so
+one that only makes documents for others to use, such as the loader of a cache, had better end once it
+has.
 
 The limit complements the budget above rather than replacing it. The application knows a
 document's size before it reads it, so its budget decides which documents to admit; the limit
@@ -554,11 +560,11 @@ evaluation runs, or its document is made, made and freed through a table the thr
 threads that evaluate such inputs, or get such results, at once may wait there for one another.
 
 A `Document` used by several threads is converted once more on each operating system thread,
-the first time that thread evaluates against it, and a thread keeps its conversion until the
-document is closed, or until another needs its room under
+the first time that thread evaluates against it, and a thread keeps its conversion while the
+document is open, or until another needs its room under
 [the documents' limit](#a-limit-on-the-documents). Once a document is closed, each thread drops its
 conversion at its next call into jlens: a carrier thread that never evaluates again keeps at most
-one conversion per document closed.
+one conversion per document closed, until it ends.
 
 Virtual threads share their carriers, so a document evaluated from many virtual threads is
 converted once per carrier that runs one of them: as many as the cores, by default
@@ -1014,6 +1020,13 @@ sure):
   expression; `edits()`, each name replaced with its `Span`; and `unsure()`, the places it leaves
   as written, each with its `Span`, `path()` and `reason()` (`WHOLE`, `STRING`, `MIXED` or
   `LOST`). Spans are UTF-16, as Java strings count.
+- **The last assertion is a step of the migration**, which an application must not leave out.
+  `fields()` does not list every place of a field: one under a definition that refers to itself is
+  listed once, and one in an object that the schema describes without naming it
+  (`additionalProperties`) is not. There `rename` leaves the old name in the text, with `unsure()` empty,
+  and `uses` of the new version has its path as `unknown()`, such as `sub[].name`: give it an entry in the
+  table, and rename again. The schema guide tells [what else the table may
+  miss](schema.md#places-that-the-table-misses).
 - **A table that is not one of renames** throws a `JlensException` with `U2005`.
 
 ## What the package leaves out

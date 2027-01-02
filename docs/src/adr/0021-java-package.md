@@ -2288,9 +2288,12 @@ which has it convert again for memory that nothing asked for.
 - Documents dropped without being closed need fewer collections, as their conversions go first: 300
   of 914 KiB take one under a limit of 200 MB, where they took nine, and none under 500 MB, where they
   took three.
-- **A thread that makes no more calls keeps its conversions** until their documents are closed or it
-  ends. One that makes documents for others to use, and then nothing else, takes the room of theirs:
-  the guides say so.
+- **A thread that makes no more calls keeps its conversions** until it ends, those of closed documents
+  too, which the limit still counts: only its own calls drop them ([0.25 #3](#freed-documents-025-3)).
+  After a pool of 15 threads had evaluated a document of 1 MB, which was then closed, 172 MiB stayed
+  held while the pool was idle, and a limit of 200 refused one of 3 MB with no other open. And one that
+  makes documents for others to use, and then nothing else, takes the room of theirs. The guides say
+  so, and what to do: have such threads end, or call jlens once.
 - A document that the limit refuses all the same takes longer to be refused, by the wait and by what of
   it is converted before the room runs out: at worst nearly all of it, twice, as a document of 4.8 MB
   beside another as large, 20 ms where it took 3.

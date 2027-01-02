@@ -250,6 +250,15 @@ Other.Misc ?? "n/a"
 => 0
 ```
 
+All that follows `?:` or `??` is their right side, a comparison or an `and` too. To go on with the
+value, put the two sides in parentheses ([Precedence](#precedence)):
+
+```jsonata-example
+input: {"discount": 5}
+[discount ?? 0 > 10, (discount ?? 0) > 10]
+=> [5, false]
+```
+
 ## Chaining: `~>`
 
 `value ~> $f(args)` calls `$f(value, args)`. Chains read left to right instead of inside out:
@@ -302,19 +311,35 @@ From the tightest binding to the loosest:
 | Grouping `{...}` after a path | left |
 | `*`, `/`, `%` | left |
 | `+`, `-`, `&` | left |
-| `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `~>`, `^(...)`, `?:`, `??` | left |
+| `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `~>`, `^(...)` | left |
+| `?:`, `??`, by their left side alone (below) | right |
 | `and` | left |
 | `or` | left |
 | `? :` | right |
 | `:=` | right |
 
-Unary minus binds more tightly than `*` and the rows below it, and less tightly than those above:
-`-a.b` negates `a.b`, and `-a[0]` negates `a[0]`.
+`?:` and `??` bind to what is on their left as the row above them does: `a and b ?? c` is
+`a and (b ?? c)`, and `a = b ?? c` is `(a = b) ?? c`. But their right side is all that follows, up to
+the end of the expression, or of the parentheses, the array or the argument that they are in, whatever
+the operators there: `a ?? b = c` is `a ?? (b = c)`, and `a ?? b and c` is `a ?? (b and c)`.
+
+```jsonata-example
+1 ?? true and false
+=> 1
+```
+
+```jsonata-example
+(1 ?? true) and false
+=> false
+```
+
+Unary minus binds more tightly than grouping and the rows below it, and less tightly than `.` and the
+row above it: `-a.b` negates `a.b`, `-a[0]` negates `a[0]`, and `-a{"k": $}` groups `-a`.
 
 ```jsonata-example
 input: {"price": {"net": 3}, "costs": [4, 5]}
-[-price.net, -costs[0], -2 * 3]
-=> [-3, -4, -6]
+[-price.net, -costs[0], -2 * 3, -price.net{"net": $}]
+=> [-3, -4, -6, {"net": -3}]
 ```
 
 Parentheses override precedence:

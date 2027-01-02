@@ -16,12 +16,18 @@ the other channels.
 $ jlens eval -i order.json '$sum(items.(price * qty))'
 25
 
-$ jlens eval --ndjson --filter -i orders.ndjson 'total > 1000'     # grep for JSON
-$ jlens eval -f rule.jsonata -i order.json --explain               # why this result?
-$ jlens schema infer samples/*.json -o order.schema.json           # learn the structure
-$ jlens check --schema order.schema.json -f rule.jsonata           # catch misspelt fields
-$ jlens test tests/*.json                                          # run the rules' cases
-$ jlens functions formatNumber                                     # built-in reference
+$ jlens eval -i order.json -f rule.jsonata --explain
+result: false
+✘ Worth a discount — $sum(items.(price * qty)) > 1000 → false (25 > 1000)
+✘ Many units — $sum(items.qty) >= 10 → false (3 >= 10)
+```
+
+```sh
+jlens eval --ndjson --filter -i orders.ndjson 'total > 1000'     # grep for JSON
+jlens schema infer samples/*.json -o order.schema.json           # learn the structure
+jlens check --schema order.schema.json -f rule.jsonata           # catch misspelt fields
+jlens test tests/*.json                                          # run the rules' cases
+jlens functions formatNumber                                     # built-in reference
 ```
 
 | Command | Purpose |

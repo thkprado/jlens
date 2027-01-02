@@ -25,7 +25,8 @@ $approved := (
 );
 ```
 
-For an order whose grand total is only 37,000, `jlens eval --explain` prints this, shortened here:
+For [an order](https://github.com/thkprado/jlens/blob/main/docs/examples/guides/audit/order.json) whose
+grand total is only 37,000, `jlens eval --explain` prints this, where `…` is what the page leaves out:
 
 ```text
 $ jlens eval -f fixtures/shipping-rule.jsonata -i order.json --explain
@@ -34,11 +35,12 @@ result: {"action":"REGULAR_FEE","code":"SHIP_FEE_402","delivery":"SLOW"}
 • $electronics := $sum(items[type = 'electronic'].(unitPrice * quantity)) = 17000
   • [type = 'electronic']: 2 of 3 items passed; rejected: {"code":"1","color":"blue",…}
 • $blueTax := $sum(items[color = 'blue'].tax) = 1500
+  • [color = 'blue']: 1 of 3 items passed; rejected: {"code":"2","color":"black",…}, {"code":"3","color":"white",…}
 • $averageTax := $average(items.tax) = 2833.3333333333335
-✘ $approved := ( customer.login in [...] and ... ) = false
+✘ $approved := ( customer.login in ["alice.walker99", "bob.harrison42"] and … = false
   ✘ Minimum order grand total — $total > 50000 → false (37000 > 50000)
       The order grand total must exceed 50,000.00.
-• $approved ? { ... } : { ... } → {"action":"REGULAR_FEE",…} [else]
+• $approved ? { … } : { … } → {"action":"REGULAR_FEE",…} [else]
 ```
 
 The explanation follows only the decisions that mattered. The `and` chain failed, so it shows
@@ -81,7 +83,8 @@ it the explanation that it gave then:
 It reads what `serde_json::to_string`, `jlens eval --audit json` and the packages write, in this version
 or in an earlier one. `serde_json::from_str` stops at 127 levels, and each level of the tree is two of its
 JSON: the audit of 63 conditions joined by `and` is too deep for it. The spans are those that were written:
-the Python package counts code points in them, and the WebAssembly and Java packages UTF-16 units.
+Rust and the command line count bytes in them, the Python package code points, and the WebAssembly and
+Java packages UTF-16 units.
 
 ## What is recorded
 

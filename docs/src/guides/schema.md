@@ -8,13 +8,14 @@ expressions. The language service then provides:
 - signature help for functions.
 
 The `jlens-schema` crate provides both parts, and the CLI and the WebAssembly package expose
-them.
+them. The commands of this page run beside
+[its files](https://github.com/thkprado/jlens/tree/main/docs/examples/guides/schema).
 
 ## 1. Infer a schema from samples
 
 ```text
 $ jlens schema infer samples/*.json -o order.schema.json
-inferred from 120 sample(s): order.schema.json
+inferred from 3 sample(s): order.schema.json
 ```
 
 Glob patterns are expanded by `jlens` itself, so they also work in Windows shells. With `--each`,
@@ -326,21 +327,7 @@ A schema may tell what some of the values of a place are, and nothing of the oth
 its `then` and no `else`, or by a branch of `anyOf` beside one that takes any value.
 
 ```json
-{
-  "type": "object",
-  "properties": {
-    "component": {
-      "if": { "properties": { "apiVersion": { "const": "v1" } } },
-      "then": {
-        "type": "object",
-        "properties": {
-          "kind": { "enum": ["image", "chart"] },
-          "images": { "type": "array", "items": { "type": "string" } }
-        }
-      }
-    }
-  }
-}
+{{#include ../../examples/guides/schema/package.schema.json}}
 ```
 
 A `component` of another version may be anything, so its type is not known, and neither is that of
@@ -380,16 +367,7 @@ are a fragment of JSON Schema, with the keywords of the schema jlens writes, so 
 and the schema written from it say the same:
 
 ```json
-{
-  "items[].type": {
-    "description": "Product category used for catalog classification",
-    "enum": ["apparel", "electronic", "toy"]
-  },
-  "items[].tax": { "title": "Import tax" },
-  "customer.login": { "description": "Login chosen at sign-up" },
-  "internalRevision": { "x-jlens-hidden": true },
-  "number": { "x-acme-id": 17 }
-}
+{{#include ../../examples/guides/schema/overrides.json}}
 ```
 
 | Setting | Effect |
@@ -410,6 +388,7 @@ names the keyword that replaced them.
 
 ```text
 $ jlens schema infer samples/*.json --overrides overrides.json -o order.schema.json
+inferred from 3 sample(s): order.schema.json
 ```
 
 A path that does not exist yet is created, so overrides can also declare fields that are absent
@@ -430,10 +409,11 @@ In Rust, `Schema::missing_override_paths` lists them before `apply_overrides` cr
 ```text
 $ jlens check --schema order.schema.json -f rule.jsonata
 warning[W0201]: Field "unitprice" is not in the schema; did you mean `unitPrice`?
- --> rule.jsonata:4:22
+ --> rule.jsonata:4:28
   |
-4 |   $sum(items[type = 'x'].unitprice)
-  |                      ^^^^^^^^^
+4 |   $sum(items[type = 'toy'].unitprice)
+  |                            ^^^^^^^^^
+rule.jsonata: 0 error(s), 1 warning(s)
 
 $ jlens schema complete --schema order.schema.json "items[type = 'electronic']."
 code                     field     string
@@ -445,7 +425,8 @@ tax                      field     number
 ```
 
 `--cursor N` sets the cursor position in characters, and `--json` prints the full completion
-items.
+items, with the `range` of the text that an item replaces, in byte offsets, as [every
+span](cli.md#for-scripts-and-agents) that the command line prints.
 
 ### In Rust
 
@@ -572,10 +553,9 @@ Completion works on incomplete expressions too, such as `$count(items[` or
   when a field name is close. For all its suggestions, an expression has names compared up to two
   million times, as those of a thousand wrong names over an object of two thousand fields are; past
   that, warnings come without one. Under the parent operator, `items.%.custmer`, the field is looked
-  up in the parent; where the typing does not tell the parent, as for a step inside parentheses
-  (`customer.(login).%`), nothing is reported. The fields of a transform, those of its pattern, its
-  update and its delete, are looked up in what it is applied to: in `order` for
-  `order ~> |items|{"total": price * qty}|`, and in each item for
+  up in the parent: the order here, and the customer in `customer.(login).%.nme`. The fields of a
+  transform, those of its pattern, its update and its delete, are looked up in what it is applied to:
+  in `order` for `order ~> |items|{"total": price * qty}|`, and in each item for
   `$map(items, |$|{"total": price * qty}|)`;
 - `W0202` warnings for calls of unknown functions, with the same kind of suggestion, and `W0203`
   warnings for calls with too few or too many arguments for the function's signature. These need
@@ -778,7 +758,7 @@ number. An array constructor, `[price]`, `[]` after a path, `lines[]`, and funct
 Where the typing does not know the type, nothing is reported: a function the expression
 defines, a declared function whose signature gives no result type it knows, an object constructor,
 the copy that a transform changes, a path that binds `@$v` or `#$i`, a variable declared without a
-shape, a field without a schema, the parent of a step inside parentheses.
+shape, a field without a schema.
 `LanguageService::result_type` gives what it knows as a value, with no expected type: the types the
 result may have (`None` where they are not known), `Integer` for a number that has no fraction and
 `Number` for one that may have, and the spans of the operands that may make it undefined or a
@@ -1042,13 +1022,10 @@ from `--schema`, and from the `jlens.json` of the current directory or of `--con
 declares reads its arguments alone, as `uses_of` takes it. `jlens schema changes` compares two
 files it wrote:
 
-```sh
-jlens schema uses -f rules/books.jsonata --schema order-v1.schema.json > books.uses.json
-jlens schema uses -f rules/books.jsonata --schema order-v2.schema.json > books.new.json
-jlens schema changes books.uses.json books.new.json
-```
-
 ```text
+$ jlens schema uses -f rules/books.jsonata --schema order-v1.schema.json > books.uses.json
+$ jlens schema uses -f rules/books.jsonata --schema order-v2.schema.json > books.new.json
+$ jlens schema changes books.uses.json books.new.json
 input
   added    items[].weight: number, optional
   changed  items[].price: types number -> integer | string
@@ -1169,6 +1146,9 @@ let migrated = Expression::compile(&renamed.text)?;
 assert!(after.uses_of(&migrated).input.iter().flatten().all(|(_, used)| !used.unknown));
 ```
 
+**Do not leave the fourth step out**: it finds the [places that the
+table misses](#places-that-the-table-misses), of which `rename` says nothing.
+
 A step is renamed where it reads the field, whatever the path that leads there: a relative path
 in a predicate, a parent kept in a variable (`$o := order; $o.total`), the parent of `%`, a step
 written as a string (`customer."name"`). The same name under another parent, or of an object the
@@ -1202,3 +1182,24 @@ body are its own, their spans moved back by the prefix's length. The
 [WebAssembly](wasm.md#fields-renamed-by-a-new-version) and
 [Java](java.md#fields-renamed-by-a-new-version) packages call it `service.rename(...)`, with the
 spans in UTF-16 code units.
+
+### Places that the table misses
+
+`rename` changes a field at the paths that the table has, and the table above has those that `fields`
+lists, each matched by its key. For the order, those are all the places of each field. For other schemas
+they are not, and `unsure` is empty all the same:
+
+- **A definition that refers to itself** is listed in one place, the nearest to the value, and what an
+  object holds without naming it (`additionalProperties`, `patternProperties`) is not listed. Take a tree
+  whose `sub` is an array of the same definition, with `name` renamed `title`: the table has `name`, and not
+  `sub[].name`, so `sub[0].name` stays as it was. The fourth step tells it, as the new version does not
+  know `sub[].name`. Give the table an entry for each such place, by its path in the old version, as
+  `sub[].name` to `sub[].title` or `byId.k1.login` to `byId.k1.email`, and rename the rule again.
+- **A value read whole** hides the place from the fourth step, as in `$keys(sub[0])`, `byId.*.login`
+  and `$each(byId, function($v) { $v.login })`. The first step has it: `changes.input.removed` lists
+  `sub[].name`, or `byId.*.login`. Once the table has an entry for that path, `unsure` tells where the
+  rule reads it.
+
+Nor is the key always enough. A definition that two places refer to, as `billing` and `shipping` do to an
+address, has its fields listed under both, with the same keys. Match the parents too: `rename` refuses a
+table that moves a field to another parent, as `billing.street` to `shipping.road`.

@@ -28,7 +28,10 @@ jlens ast       <EXPR> | -f FILE  [--tokens | [--raw] [--recover]]
 
 A command that takes an expression takes it as an argument or from a file with `-f`. Prefer `-f`
 for anything longer than a one-liner. Shells interpret `$`, `"` and `*` differently, and Windows
-shells (`cmd.exe`, PowerShell) in particular make quoting expressions awkward. Glob patterns in
+shells (`cmd.exe`, PowerShell) in particular make quoting expressions awkward. In `bash` and the
+shells like it, write an expression between single quotes, as this page does: between double quotes
+the shell puts a variable of its own, or nothing, in the place of `$sum`. One that starts with `-`
+goes after `--`, as in `jlens eval -i order.json -- '-total'`. Glob patterns in
 `jlens check -f`, `jlens reads -f`, `jlens test` and `jlens schema infer` are expanded by `jlens` itself, so they
 work in every shell; a file that exists is read as itself, though its name has `*`, `?` or `[`.
 
@@ -37,6 +40,10 @@ write, is left out, and after the mark of UTF-16 they are read as such: the `>` 
 PowerShell 5.1 writes it. That shell also reads what a program prints by the console's code page, so
 that a name such as `preço` in the output of `jlens schema uses … > uses.json` is another in the file;
 set `[Console]::OutputEncoding = [Text.UTF8Encoding]::new()` first, or use PowerShell 7.
+
+The commands of this page run where the
+[`fixtures/`](https://github.com/thkprado/jlens/tree/main/fixtures) of the repository are, beside
+[the page's own files](https://github.com/thkprado/jlens/tree/main/docs/examples/guides/cli).
 
 ## Exit codes
 
@@ -65,6 +72,10 @@ Writing to a closed pipe, as in `jlens functions | head`, ends quietly with code
   undefined result prints nothing and still exits with 0.
 - **Match errors by code** (`S0202`, `T2001`, `D1012`…), never by message. Codes are listed in
   the [error reference](../language/errors.md).
+- **A span counts bytes**: each `start` and `end` in the JSON of a command (`check`,
+  `schema complete`, `schema result`, `ast`, the audits and the trace of `eval`) is an offset into the
+  expression's text in UTF-8. A `line`, a `column` and the `--cursor` of `schema complete` count
+  characters, and an error's `position` UTF-16 code units, as in jsonata-js.
 - **The format never depends on the terminal.** A command prints the same thing when an agent
   runs it and when a person copies it into a shell. Ask for machine output with a flag.
 - **Pass the expression with `-f FILE`** and the input with `-i FILE` or `--no-input`. This
@@ -198,6 +209,7 @@ works like a `grep` for JSON:
 $ jlens eval --ndjson --filter -i fixtures/orders.ndjson \
     "customer.login in ['alice.walker99', 'bob.harrison42'] and \$sum(items.(unitPrice * quantity)) > 50000"
 {"number":"SO-3","customer":{"login":"bob.harrison42"},"items":[{"type":"toy","unitPrice":60000,"quantity":1}]}
+line 5: invalid JSON: expected ident at line 1 column 2
 ```
 
 ### Explaining results
@@ -284,7 +296,7 @@ argument matches no pattern, unless `--path` gives it the path of a file it woul
 which need not exist; that suits checking an expression before writing it:
 
 ```sh
-jlens check --path rules/discount.jsonata '$rate(type) * unitPrice'
+jlens check --path rules/discount.jsonata '$sum(items.(price * $rate(type)))'
 ```
 
 `--schema` replaces the schema that the configuration gives a
@@ -294,8 +306,9 @@ number,null`, warns about a result that may not have one of them, and `--context
 checks each expression as the body of the steps of that path:
 
 ```sh
-jlens check --schema order.schema.json --result-type number --context-path 'items[]' 'unitPrice * quantity'
+jlens check --schema order.schema.json --result-type number --context-path 'items[]' 'price * quantity'
 ```
+
 A configuration that cannot be read, or whose schema cannot be, ends with exit code 2. A schema is
 read once, however many of the patterns name it.
 
@@ -325,7 +338,7 @@ fetch only those fields, or tell which rules depend on a field. A field maps to 
 read whole, or to the fields read inside it; the items of an array share the entry of the array:
 
 ```text
-$ jlens reads "$sum(items[type = 'book'].(price * $rate))"
+$ jlens reads '$sum(items[type = "book"].(price * $rate))'
 {
   "input": {
     "items": {
@@ -349,9 +362,19 @@ The constructs the analysis cannot follow, such as `*` and `**`, read their valu
 
 `-f` takes several files, and glob patterns. The result is then an object keyed by file, even
 for one file, and `--union` prints instead the union of the files' results: what an input must
-keep for all of them. With `discount.jsonata` holding
-`customer.tier = 'gold' ? $sum(items.price) * 0.1 : 0` and `shipping.jsonata` holding
-`$sum(items.weight) > 10 ? 15 : 5`:
+keep for all of them. With this `discount.jsonata`:
+
+```jsonata
+{{#include ../../examples/guides/cli/rules/discount.jsonata}}
+```
+
+and this `shipping.jsonata`:
+
+```jsonata
+{{#include ../../examples/guides/cli/rules/shipping.jsonata}}
+```
+
+the union is:
 
 ```text
 $ jlens reads --union -f rules/discount.jsonata rules/shipping.jsonata
@@ -365,7 +388,9 @@ $ jlens reads --union -f rules/discount.jsonata rules/shipping.jsonata
       "weight": true
     }
   },
-  "bindings": {}
+  "bindings": {
+    "discount": true
+  }
 }
 ```
 
@@ -379,15 +404,7 @@ Runs files of test cases. A case file is a JSON object that gives one expression
 evaluated with:
 
 ```json
-{
-  "file": "../rules/discount.jsonata",
-  "bindings": {"discount": 0.1},
-  "cases": [
-    {"name": "ten percent off", "input": {"items": [{"price": 10}, {"price": 30}]}, "result": 36},
-    {"name": "no items", "input": {}, "undefined": true},
-    {"name": "text prices", "input": {"items": [{"price": "10"}]}, "error": "T0412"}
-  ]
-}
+{{#include ../../examples/guides/cli/tests/discount.json}}
 ```
 
 Each case has an optional `name`, the `input` document (absent for none; `null` is a
@@ -407,15 +424,17 @@ cases still checks its expression: one that does not compile is a failure, whose
 `expected` are `null` in `--json`'s `failures`.
 
 `jlens test` takes several files, and glob patterns such as `tests/*.json`. It reports each
-failed case, with what was expected and what the expression gave, then a summary per file. Had
-the third case above expected `T2001`:
+failed case, with what was expected and what the expression gave, then a summary per file. The file
+above passes, and `wrong.json`, whose third case expects `T2001` instead, does not:
 
 ```text
-$ jlens test tests/discount.json
-FAIL tests/discount.json case 3: text prices
+$ jlens test tests/discount.json tests/wrong.json
+tests/discount.json: 3 passed, 0 failed
+FAIL tests/wrong.json case 3: text prices
   expected: error T2001
   actual:   error T0412: Argument 1 of function "sum" must be an array of "numbers"
-tests/discount.json: 2 passed, 1 failed
+tests/wrong.json: 2 passed, 1 failed
+2 file(s): 5 passed, 1 failed
 ```
 
 A failed case makes the exit code 1. A case file that cannot be read, or is invalid, ends with
@@ -430,8 +449,8 @@ cases that `passed` and `failed`, and the `failures`. Each failure has the `file
 the shape of the [`eval --json` envelope](#machine-output---json):
 
 ```text
-$ jlens test --json tests/discount.json
-{"passed":2,"failed":1,"failures":[{"file":"tests/discount.json","case":3,"name":"text prices","expected":{"ok":false,"error":{"code":"T2001"}},"actual":{"ok":false,"error":{"code":"T0412","message":"Argument 1 of function \"sum\" must be an array of \"numbers\"","token":"sum","value":"10","position":5,"line":1,"column":1}}}]}
+$ jlens test --json tests/wrong.json
+{"passed":2,"failed":1,"failures":[{"file":"tests/wrong.json","case":3,"name":"text prices","expected":{"ok":false,"error":{"code":"T2001"}},"actual":{"ok":false,"error":{"code":"T0412","message":"Argument 1 of function \"sum\" must be an array of \"numbers\"","token":"sum","value":"10","position":5,"line":1,"column":1}}}]}
 ```
 
 ## `jlens functions`
@@ -469,7 +488,7 @@ The [error reference](../language/errors.md) is generated from the same catalog.
 | Command | Purpose |
 |---|---|
 | `jlens schema infer SAMPLES… [--each] [--overrides FILE] [-o SCHEMA]` | Infer a JSON Schema from sample documents |
-| `jlens schema complete <EXPR> [--schema SCHEMA] [--cursor N] [--json]` | List completions at a cursor position, given in characters (default: the end) |
+| `jlens schema complete <EXPR> [--schema SCHEMA] [--cursor N] [--json]` | List completions at a cursor position, given in characters (default: the end). With `--json`, `range` is what an item replaces, in byte offsets |
 | `jlens schema uses <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE]` | Print what an expression uses of its schema, as JSON: what the schema says of each field it reads. The schema, the variables and the host functions are found as `jlens check` finds them; a call to a declared host function reads its arguments alone. An expression with a syntax error has no answer: the error is printed and the exit code is 1 |
 | `jlens schema result <EXPR> [--schema SCHEMA] [--config FILE] [--path FILE] [--result-type TYPES] [--context-path PATH]` | Print what the typing knows of the expression's result, as JSON: `types` (`null` where they are not known), and the spans, in byte offsets, of the operands that may make it `undefined` or a `sequence`; with an expected type, from `--result-type` or the configuration, `check`: `always`, `never`, `maybe` or `unknown`. An expression with a syntax error has no answer: the error is printed and the exit code is 1, as for `jlens check`. An invalid regular expression (`S0302`) is not one: the answer comes with exit code 0, as for `schema uses`, and `jlens check` reports it. The `resultType` of the [WebAssembly](wasm.md#the-type-of-the-result-and-the-context) and [Java](java.md#the-type-of-the-result-and-the-context) packages answers with types that are not known instead |
 | `jlens schema changes OLD NEW [--json]` | Print what changed between two answers of `jlens schema uses` for one expression, that of the schema it was written against and that of a new version; `no change`, or `{}` with `--json`, when nothing did |
@@ -495,7 +514,7 @@ spans, stages and annotations. Flags show earlier stages of the pipeline:
 |---|---|
 | (none) | Processed tree (`Ast`) |
 | `--raw` | Raw parse tree, before post-processing |
-| `--tokens` | Token stream, with spans |
+| `--tokens` | Token stream, with their spans |
 | `--recover` | Keep going after syntax errors; print the partial tree, with diagnostics on standard error; not with `--tokens` |
 
 `jlens ast` is mostly useful for understanding how an expression is read, for example which part

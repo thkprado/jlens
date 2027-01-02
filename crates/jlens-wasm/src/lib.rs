@@ -62,8 +62,8 @@ pub fn version() -> String {
 /// A compiled JSONata expression.
 ///
 /// Compile once, then evaluate against any number of documents. Call `free()` when the
-/// expression is no longer needed (or rely on the garbage collector, where `FinalizationRegistry`
-/// is available).
+/// expression is no longer needed: the garbage collector frees it late, by `FinalizationRegistry`,
+/// and never while a function registered on it refers to it.
 #[wasm_bindgen(skip_typescript)]
 pub struct Expression {
     inner: jlens_core::Expression,
@@ -109,7 +109,7 @@ impl Expression {
     /// Makes `implementation` available to the expression as `$name`, in every evaluation. With
     /// a `signature` (such as `<n-n?:n>`), arguments are checked before each call, as for
     /// built-in functions. Throws a `JlensError` when the signature is invalid, and a `TypeError`
-    /// when `implementation` is not a function.
+    /// when `implementation` is not a function. The expression keeps the function until it is freed.
     #[wasm_bindgen(js_name = registerFunction, skip_typescript)]
     pub fn register_function(
         &self,

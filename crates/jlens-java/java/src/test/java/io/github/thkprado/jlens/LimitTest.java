@@ -9,6 +9,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -125,6 +127,35 @@ class LimitTest {
             assertEquals(before, Room.collections());
         } finally {
             for (Document document : documents) document.close();
+        }
+    }
+
+    /**
+     * What a pool's thread converted of a document counts after that is closed, while the pool is
+     * idle, and until the thread calls jlens, whatever the call: as the guide says (0.41.1 #5).
+     */
+    @Test
+    void anIdleThreadKeepsItsConversionsOfClosedDocuments() throws Exception {
+        // What the tests before this one left is under a twentieth of a conversion, and may go
+        // meanwhile.
+        settled();
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (Expression count = Expression.compile("$count($)")) {
+            long conversion;
+            try (Document document = Document.fromJson(TEXT)) {
+                conversion = document.memorySize() - TEXT.length();
+                assertEquals(8_001L, pool.submit(() -> count.evaluate(document)).get());
+            }
+            long held = Document.memoryHeld();
+            assertTrue(held >= conversion, held + " bytes held, of " + conversion);
+            // Room for one document beside what was left, and not beside the idle thread's.
+            Document.setMemoryLimit(TEXT.length() + conversion * 3 / 2);
+            assertThrows(JlensException.class, () -> Document.fromJson(TEXT));
+            held = pool.submit(Document::memoryHeld).get();
+            assertTrue(held < conversion, held + " bytes held, of " + conversion);
+            Document.fromJson(TEXT).close();
+        } finally {
+            pool.shutdown();
         }
     }
 

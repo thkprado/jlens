@@ -1,0 +1,5 @@
+/** @label "Worth a discount" */
+$sum(items.(price * qty)) > 1000
+or
+/** @label "Many units" */
+$sum(items.qty) >= 10

@@ -1,0 +1,5 @@
+(
+  $discount := 0.1;
+  (1 - $discount) *
+  $sum(items[type = 'toy'].unitprice)
+)

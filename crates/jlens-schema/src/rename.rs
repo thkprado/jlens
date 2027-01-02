@@ -294,9 +294,13 @@ impl LanguageService {
     /// relative path in a predicate, a parent kept in a variable. The same name under another
     /// parent, or of a value the expression builds, is left alone. An entry renames the last
     /// name of its path; a field whose parent is renamed is renamed under its parent without
-    /// an entry of its own, and an entry for it must give it under the new parent. A table
-    /// built from the two versions' [`fields`](Self::fields) has an entry for every field,
-    /// most of them kept.
+    /// an entry of its own, and an entry for it must give it under the new parent.
+    ///
+    /// A table built from the two versions' [`fields`](Self::fields) does not have every place of
+    /// a field: one under a definition that refers to itself is listed once, and one in an object
+    /// that the schema describes without naming it is not. A step that reads the field at another
+    /// place keeps the old name, and [`Renamed::unsure`] does not tell it: what the rewritten
+    /// expression uses of the new version does, as [`unknown`](crate::Use::unknown).
     ///
     /// Where the rename cannot be sure of the text, it leaves it as it is and lists the place
     /// ([`Renamed::unsure`]): a value that holds a renamed field used whole, as `$keys`, `*` or

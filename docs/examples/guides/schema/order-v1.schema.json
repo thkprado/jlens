@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "required": ["items"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": {"type": "string", "enum": ["book", "toy"]},
+          "price": {"type": "number"}
+        }
+      }
+    }
+  }
+}

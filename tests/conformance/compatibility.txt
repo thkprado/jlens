@@ -726,6 +726,61 @@ $clone(?)('1e999')
 jsonata-js => null
 jlens => error D3141
 
+row: A function given as an argument to one that the expression defines
+input: {"a": {"s": 1, "t": 2}}
+(function($q) { a.$q() })($string)
+jsonata-js => "null"
+jlens => "{\"s\":1,\"t\":2}"
+
+input: {"a": {"s": 1, "t": 2}}
+(function($q) { a.$q() })($keys)
+jsonata-js => undefined
+jlens => ["s","t"]
+
+input: {"a": {"s": 1, "t": 2}}
+(function($q) { a.$q() })($not)
+jsonata-js => true
+jlens => false
+
+input: {"a": 5}
+(function($q) { a.$q() })($number)
+jsonata-js => error T0411
+jlens => 5
+
+input: {"a": {"s": 1, "t": 2}}
+(function($q) { a.$q() })(function($v)<x-:x> { $v })
+jsonata-js => null
+jlens => {"s":1,"t":2}
+
+input: {"a": {"s": 1, "t": 2}}
+(function($q) { a.$q() })(function() { $string() })
+jsonata-js => "null"
+jlens => "{\"s\":1,\"t\":2}"
+
+input: {"a": {"s": 1, "t": 2}}
+($q := $string; a.$q())
+both => "{\"s\":1,\"t\":2}"
+
+input: {"a": {"s": 1, "t": 2}}
+(function($l) { a.($l[0])() })([$string])
+both => "{\"s\":1,\"t\":2}"
+
+input: {"a": {"s": 1, "t": 2}}
+(function($o) { a.($o.f)() })({"f": $string})
+both => "{\"s\":1,\"t\":2}"
+
+input: {"a": {"s": 1, "t": 2}}
+(function($q, $x) { a.$q() })($string, ?)(1)
+both => "{\"s\":1,\"t\":2}"
+
+input: {"a": {"s": 1, "t": 2}}
+(function() { (function($q) { a.$q() })($string) })()
+both => "{\"s\":1,\"t\":2}"
+
+input: {"a": {"s": 1, "t": 2}}
+(function($q) { a.$q($) })($string)
+both => "{\"s\":1,\"t\":2}"
+
 row: A partial application of a built-in function (`$join(?, '-')([1, 2])`)
 $uppercase(?)(5)
 jsonata-js => throws str.toUpperCase is not a function

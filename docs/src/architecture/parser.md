@@ -74,6 +74,11 @@ expression(rbp):
     return left
 ```
 
+An infix operator parses its right side with its own binding power, so that it associates to the left.
+There are two exceptions, both as in jsonata-js. `:=` parses it with one less, and associates to the
+right. `?:` and `??` parse it with 0, as `? :` does its two branches: all that follows is their right
+side, `a ?? b and c` being `a ?? (b and c)`, though on their left they bind as `=` does.
+
 A few constructs are desugared while parsing:
 - `x ?? y` and `x ?: y` become a fallback node (`NodeKind::Fallback`) that evaluates `x` once,
   then keeps its value if it exists (`??`) or is true as a Boolean (`?:`). jsonata-js desugars

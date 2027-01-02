@@ -95,6 +95,53 @@ test("what the application lets go of is no reason to grow (0.41.1)", async () =
   }
 });
 
+test("which expressions the garbage collector frees, as the guide says (0.41.1 #5)", async () => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc");
+  class Rule {
+    constructor(registers) {
+      this.rate = 2;
+      this.expression = new jlens.Expression("$rate(a)");
+      if (registers) this.expression.registerFunction("rate", (a) => a * this.rate);
+    }
+    run(bindings) { return this.expression.evaluate({ a: 3 }, bindings); }
+  }
+  const registered = () => {
+    const rule = new Rule(true);
+    return [rule, rule.run()];
+  };
+  const ways = {
+    // The one that the collector does not free, until the package can tell it what it keeps (0.42).
+    "a registered function that refers to its expression": [registered, 0],
+    "the same, and free()": [() => {
+      const [rule, result] = registered();
+      rule.expression.free();
+      return [rule, result];
+    }, 50],
+    "the same function in the bindings": [() => {
+      const rule = new Rule(false);
+      return [rule, rule.run({ rate: (a) => a * rule.rate })];
+    }, 50],
+  };
+  for (const [what, [make, expected]] of Object.entries(ways)) {
+    let collected = 0;
+    const registry = new FinalizationRegistry(() => collected++);
+    // In a function of its own, for nothing to hold them after it.
+    (() => {
+      for (let i = 0; i < 50; i++) {
+        const [rule, result] = make();
+        if (result !== 6) throw new Error(`${what}: ${result}`);
+        registry.register(rule);
+      }
+    })();
+    for (let i = 0; i < 50 && collected < 50; i++) {
+      collect();
+      await new Promise((done) => setTimeout(done, 5));
+    }
+    if (collected !== expected) throw new Error(`${what}: ${collected} of 50 collected`);
+  }
+});
+
 test("an object freed through a proxy is freed once (0.41 #13)", async () => {
   // As Vue's `reactive` wraps the objects it holds. The garbage collector freed it again, when the
   // memory was another object's: an expression then read a live document as `0[]`.

@@ -57,7 +57,7 @@ The documentation is at <https://thkprado.github.io/jlens/>, with a
 cargo binstall jlens-cli                # or: cargo install --path crates/jlens-cli
 
 jlens eval -f fixtures/shipping-rule.jsonata -i fixtures/online-store-order.json --explain
-jlens eval --ndjson --filter -i fixtures/orders.ndjson '$sum(items.(unitPrice * quantity)) > 50000'
+jlens eval --ndjson --filter -i fixtures/orders.ndjson '$sum(items.(unitPrice * quantity)) > 50000'   # exit code 1: line 5 is not JSON
 jlens schema infer fixtures/online-store-order.json -o schema.json
 jlens check --schema schema.json -f fixtures/shipping-rule.jsonata
 ```

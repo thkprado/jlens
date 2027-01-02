@@ -1,0 +1,9 @@
+{
+  "file": "../rules/discount.jsonata",
+  "bindings": {"discount": 0.1},
+  "cases": [
+    {"name": "ten percent off", "input": {"items": [{"price": 10}, {"price": 30}]}, "result": 36},
+    {"name": "no items", "input": {}, "undefined": true},
+    {"name": "text prices", "input": {"items": [{"price": "10"}]}, "error": "T0412"}
+  ]
+}

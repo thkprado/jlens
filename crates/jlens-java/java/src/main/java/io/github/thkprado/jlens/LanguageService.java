@@ -198,7 +198,13 @@ public final class LanguageService implements AutoCloseable {
      * is left alone. An entry renames the last name of its path; a field under a renamed parent
      * follows it, and an entry for it gives it under the new parent. A table built from the two
      * versions' {@link #fields()}, matched by a key of the application's in {@link
-     * ListedField#extensions()}, has an entry for every field, most of them kept.
+     * ListedField#extensions()}, fits.
+     *
+     * <p>{@link #fields()} does not list every place of a field: one under a definition that refers
+     * to itself is listed once, and one in an object that the schema describes without naming it
+     * is not. A step that reads the field at a place without an entry keeps the old name, and
+     * {@link Renamed#unsure()} does not tell it: what the new text uses of the new version does, as
+     * {@link Use#unknown()}.
      *
      * <p>Where it cannot be sure, the text is left as it is and the place listed ({@link
      * Renamed#unsure()}): a value holding a renamed field used whole ({@code $keys}, {@code *},

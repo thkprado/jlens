@@ -80,17 +80,21 @@ $ jlens eval -f fixtures/shipping-rule.jsonata -i fixtures/online-store-order.js
 result: {"action":"FREE_SHIPPING","code":"OK_200"}
 • $total := $sum(items.(unitPrice * quantity)) = 57000
 • $electronics := $sum(items[type = 'electronic'].(unitPrice * quantity)) = 37000
-  • [type = 'electronic']: 2 of 3 items passed; rejected: {"code":"1","color":"blue",...}
-✔ $approved := ( customer.login in [...] and ... ) = true
-  ✔ Authorized customer — customer.login in [...] → true ("alice.walker99" in [...])
+  • [type = 'electronic']: 2 of 3 items passed; rejected: {"code":"1","color":"blue",…}
+…
+✔ $approved := ( customer.login in ["alice.walker99", "bob.harrison42"] and … = true
+  ✔ Authorized customer — customer.login in […] → true ("alice.walker99" in ["alice.walker99","bob.harrison42"])
+  …
   ✔ Minimum order grand total — $total > 50000 → true (57000 > 50000)
-  ✔ Electronics group — ... → true
+  ✔ Order category check — … → true
+    ✔ Electronics group — ('electronic' in items.type and $electronics > $total * 0.30 + 1000) → true
+      …
       ✔ $electronics > $total * 0.30 + 1000 → true (37000 > 18100)
-• $approved ? { ... } : { ... } → {"action":"FREE_SHIPPING","code":"OK_200"} [then]
+• $approved ? { … } : { … } → {"action":"FREE_SHIPPING","code":"OK_200"} [then]
 ```
 
-(Output shortened.) `--audit json` prints the full audit tree for programs to read. The
-[audit guide](../guides/audit.md) explains audits, levels and annotations.
+(Shortened: `…` is what this page leaves out.) `--audit json` prints the full audit tree for programs
+to read. The [audit guide](../guides/audit.md) explains audits, levels and annotations.
 
 ## Get help while writing
 
@@ -107,6 +111,7 @@ warning[W0201]: Field "unitprice" is not in the schema; did you mean `unitPrice`
   |
 1 | items[type = "electronic"].unitprice
   |                            ^^^^^^^^^
+<expr>: 0 error(s), 1 warning(s)
 
 $ jlens schema complete --schema order.schema.json "items[type = 'electronic']."
 code                     field     string

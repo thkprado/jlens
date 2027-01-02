@@ -1,0 +1,7 @@
+{
+  "number": "SO-12347",
+  "internalRevision": 1,
+  "items": [
+    { "code": "4", "color": "red", "type": "toy", "unitPrice": 80.5, "quantity": 3, "tax": 12.0 }
+  ]
+}

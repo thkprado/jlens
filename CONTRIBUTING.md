@@ -83,8 +83,9 @@ cargo xtask fuzz-replay evaluate <file or directory>  # replay saved fuzz inputs
 - **Errors have codes.** New errors reuse the JSONata codes, or `U1001` with a message for
   limits; warnings use `W` codes (`crates/jlens-core/src/error.rs`).
 - **Documentation is part of the change.** Examples in the book use `jsonata-example` blocks,
-  which `cargo xtask doc-check` runs. Rust snippets in the crate guide come from
-  `crates/jlens-core/tests/guide.rs`. Significant design decisions get a record in
+  which `cargo xtask doc-check` runs. The `jlens` commands that the pages show are run by
+  `crates/jlens-cli/tests/guide.rs`, which compares what each prints. Rust snippets in the crate
+  guide come from `crates/jlens-core/tests/guide.rs`. Significant design decisions get a record in
   `docs/src/adr/`. What the changelog says something took *before* is what the last release took,
   not the last commit.
 - **Commits** describe why, not only what.
@@ -146,7 +147,9 @@ channel lacks the version and fix it apart.
    `VERSION` in that project's `Native.java` (`cargo xtask java` fails while they differ). Also
    the version of the Maven and Gradle snippets of `docs/src/getting-started/installation.md` and
    `docs/src/guides/java.md`, and of the `Cargo.toml` snippets of the installation page and of
-   `docs/src/guides/crate.md`, and the versions that a project's CI takes: `JLENS_VERSION` and
+   `docs/src/guides/crate.md`, the others that the installation page names, of an archive, of the
+   image and of what `jlens --version` prints (`crates/jlens-cli/tests/guide.rs` fails while this
+   one differs), and the versions that a project's CI takes: `JLENS_VERSION` and
    `rev` in the CLI guide's [section on CI](docs/src/guides/cli.md#in-continuous-integration),
    and `jlens-cli@` in `.pre-commit-hooks.yaml` (`crates/jlens-cli/tests/ci.rs` fails while
    they differ from the workspace's). Before measuring, merge what Dependabot proposes

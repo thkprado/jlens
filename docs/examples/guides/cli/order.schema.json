@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "required": ["items"],
+  "properties": {
+    "customer": {
+      "type": "object",
+      "properties": {"tier": {"enum": ["gold", "silver"]}}
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type", "price", "quantity"],
+        "properties": {
+          "type": {"type": "string"},
+          "price": {"type": "number"},
+          "quantity": {"type": "integer"},
+          "weight": {"type": "number"}
+        }
+      }
+    }
+  }
+}
