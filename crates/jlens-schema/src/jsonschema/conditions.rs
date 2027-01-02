@@ -53,6 +53,11 @@ pub(super) fn of_some(shape: &Shape) -> bool {
     shape.partial || shape.elsewhere
 }
 
+/// Whether `shape` tells what all the values are, and not some of them only.
+pub(super) fn tells_all(shape: &Shape) -> bool {
+    is_told(shape) && !of_some(shape)
+}
+
 /// Marks what `shape` says as said of some of the values only, those of the schemas read so far:
 /// others say nothing of theirs ([`Shape::partial`]). A field that some of the objects do not have
 /// is one that the others may have.

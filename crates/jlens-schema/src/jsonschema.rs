@@ -24,6 +24,7 @@ use jlens_core::clone_json;
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue, json};
 
+use crate::address::ByAddress;
 use crate::counted::looked;
 use crate::kept::{keep, keyword_copies, value_copies};
 use crate::shape::{
@@ -37,7 +38,7 @@ use conditions::{
     Defined, add_all, add_condition, any_fields, are_lost, doubt, doubt_items, gives_all, is_named,
     is_open, is_told, items_at, keep_rest, limit, limit_beside, lose, lose_fields, lose_items,
     lost_fields, named, object_of, of_some, other_branches, own_all, say_others, settle,
-    settle_branch, waits_for_fields,
+    settle_branch, tells_all, waits_for_fields,
 };
 
 mod conditions;
@@ -248,6 +249,9 @@ impl<'d> SchemaLoader<'d> {
 
     /// Reads `document` as the one that `uri` names: its `$ref`s are resolved against `uri`
     /// where no `$id` says otherwise.
+    // The WebAssembly package has one call of it, and would take all the reader into its own code,
+    // which is built for speed where this crate's is for size.
+    #[inline(never)]
     pub fn load_at(&self, uri: &str, document: &JsonValue) -> Result<(Schema, LoadReport), String> {
         is_schema(document)?;
         Importer::new(self.index(uri, document), document).read(document)
@@ -1961,7 +1965,7 @@ struct Importer<'d> {
     plan: Plan,
     /// The targets whose own places refer to their definitions too ([`Plan::apart`]), by their
     /// addresses, each with the text of a `$ref` to it.
-    apart: HashMap<usize, (usize, &'d str)>,
+    apart: ByAddress<(usize, &'d str)>,
     /// For each target that only refers to another, the last such target of its chain
     /// ([`last_in_chain`]).
     chains: Vec<Option<usize>>,
@@ -1994,7 +1998,7 @@ struct Importer<'d> {
     copying: Vec<usize>,
     /// The name of the definition that each schema with a `$ref` and keywords beside it is,
     /// by its address, once it leads back to itself.
-    beside: HashMap<usize, String>,
+    beside: ByAddress<String>,
     /// The index of each target among the targets, by its address.
     target_at: HashMap<usize, usize>,
     /// The schema read next whose `$ref` holds beside the keywords of another (see
@@ -2106,10 +2110,12 @@ impl<'d> Importer<'d> {
             index.values,
             budget,
         );
-        let apart = (targets.iter().zip(texts).enumerate())
-            .filter(|(target, _)| plan.apart[*target])
-            .map(|(target, (node, text))| (address(node), (target, text)))
-            .collect();
+        let mut apart = ByAddress::default();
+        for (target, text) in texts.into_iter().enumerate() {
+            if plan.apart[target] {
+                apart.or_insert_with(address(targets[target]), || (target, text));
+            }
+        }
         let next = targets
             .iter()
             .map(|node| match references.get(&address(node)) {
@@ -2138,7 +2144,7 @@ impl<'d> Importer<'d> {
             renamed: HashMap::new(),
             pending: Vec::new(),
             copying: Vec::new(),
-            beside: HashMap::new(),
+            beside: ByAddress::default(),
             target_at,
             inherit: None,
             evaluated: Evaluated::default(),
@@ -2521,12 +2527,16 @@ impl<'d> Importer<'d> {
         }
         let outer = std::mem::take(&mut self.shape_copies.cut);
         let before = std::mem::take(&mut self.evaluated);
-        let part = jlens_core::stack::grow(|| self.import_part_inner(node, depth))?;
+        let part = jlens_core::stack::grow(|| self.import_part_inner(node, depth));
         self.evaluated.add(before);
         self.note_cut(node, outer);
-        Ok(part)
+        part
     }
 
+    // Each level of schemas has a frame of this one: what is not needed further down is in
+    // functions of its own, and a result is handed on as it is. In Wasm the engine is asked for
+    // room each time the stack is 32 KiB deeper (`jlens_core::stack`), which takes longer than a
+    // small schema does to be read.
     fn import_part_inner(
         &mut self,
         node: &'d JsonValue,
@@ -2550,7 +2560,7 @@ impl<'d> Importer<'d> {
         // the definitions and the document has, and in a copy beside the keywords of another.
         if depth != Depth::default()
             && !inherited
-            && let Some(&(target, reference)) = self.apart.get(&address(node))
+            && let Some(&(target, reference)) = self.apart.get(address(node))
         {
             let name = self.define(target, reference);
             return Ok((self.referring(name), Vec::new()));
@@ -2578,12 +2588,12 @@ impl<'d> Importer<'d> {
             // later with nothing being copied.
             let target = self.target_at.get(&address(node)).copied();
             let kept = target.filter(|t| self.plan.kept[*t]);
-            let name = match (self.beside.get(&address(node)), kept) {
+            let name = match (self.beside.get(address(node)), kept) {
                 (Some(name), _) => name.clone(),
                 (None, Some(target)) => self.define(target, reference),
                 (None, None) => {
                     let name = self.add_definition(reference, node);
-                    self.beside.insert(address(node), name.clone());
+                    self.beside.or_insert_with(address(node), || name.clone());
                     name
                 }
             };
@@ -2593,15 +2603,10 @@ impl<'d> Importer<'d> {
         {
             self.readings += kept_weight(map);
         }
-        // The fields required here or by a part that holds beside this schema.
-        let mut required: Vec<String> = Vec::new();
-        let mut shape = match reference {
-            Some(reference) => {
-                let (shape, names) = self.follow(node, reference, depth, beside)?;
-                required.extend(names);
-                shape
-            }
-            None => Shape::default(),
+        // With the fields required here or by a part that holds beside this schema.
+        let (mut shape, mut required) = match reference {
+            Some(reference) => self.follow(node, reference, depth, beside)?,
+            None => Default::default(),
         };
         // The keywords that hold schemas are those of `subschemas`. The branches of `allOf`
         // all hold, and are merged with the rest; a value of `anyOf` or `oneOf` has the shape of
@@ -2624,11 +2629,7 @@ impl<'d> Importer<'d> {
                 required.extend(names);
             }
         }
-        // Beside the types of a `$ref` or of the branches, a value has both (`both_types`).
-        let mut own = Shape::default();
-        own.types = own_types(map);
-        both_types(&mut shape, &own, &mut self.shape_copies);
-        drop_left_out(&mut shape);
+        take_types(map, &mut shape, &mut self.shape_copies);
         if let Some(JsonValue::Object(props)) = keyword_of(map, "properties") {
             let unlisted = |name: &&String| !shape.fields.contains_key(*name);
             let added = props.keys().filter(unlisted).count();
@@ -2652,24 +2653,13 @@ impl<'d> Importer<'d> {
                 if shape.other_fields.is_some() && !shape.fields.get(name).is_some_and(whole) {
                     given.insert(name);
                 }
-                // What a `$ref` or a branch of `allOf` says of the field holds too; what is
-                // written here is said first.
-                match shape.fields.get_mut(name) {
-                    Some(before) => {
-                        let before_shape = std::mem::take(&mut before.shape);
-                        merge_all(&mut field_shape, before_shape, &mut self.shape_copies);
-                        before.shape = field_shape;
-                        before.presence = if before.required { 1.0 } else { presence };
-                    }
-                    None => {
-                        let field = Field {
-                            shape: field_shape,
-                            required: false,
-                            presence,
-                        };
-                        shape.fields.insert(name.clone(), field);
-                    }
-                }
+                list_field(
+                    &mut shape,
+                    name,
+                    field_shape,
+                    presence,
+                    &mut self.shape_copies,
+                );
             }
             if let Some(other) = &shape.other_fields {
                 let speaks = |name: &str, _: &Shape| given.contains(name);
@@ -2688,104 +2678,12 @@ impl<'d> Importer<'d> {
         }
         self.import_conditions(map, &mut shape, depth)?;
         if let Some(rest) = other_fields {
-            self.other_fields_left(map, &mut shape, rest);
+            self.other_fields_left(node, map, &mut shape, &required, rest);
         }
         if let Some(rest) = other_items {
             self.other_items_left(&mut shape, rest);
         }
-        // Those a `$ref` or a branch lists hold too, as `enum` and `const` do together.
-        if let Some(JsonValue::Array(values)) = keyword_of(map, "enum") {
-            let inferred =
-                keyword_of(map, "x-jlens-enum-inferred").and_then(JsonValue::as_bool) == Some(true);
-            let values = values.iter().map(|value| keep("enum", value));
-            narrow_enumeration(&mut shape, values.collect::<Result<_, _>>()?, inferred);
-        }
-        if let Some(value) = keyword_of(map, "const") {
-            narrow_enumeration(&mut shape, vec![keep("const", value)?], false);
-        }
-        // A value is one of those listed: where no `type` gives its types, theirs do.
-        let untold = shape.types.is_empty() || (shape.implied && shape.references.is_empty());
-        if untold
-            && let Some(values) = &shape.enumeration
-            && !values.is_empty()
-        {
-            shape.types = in_their_order(&values.iter().map(value_type).collect::<Vec<_>>());
-            shape.implied = false;
-            drop_left_out(&mut shape);
-        }
-        if let Some(f) = keyword_of(map, "format").and_then(JsonValue::as_str) {
-            shape.format = Some(f.to_owned());
-        }
-        // Beside the bounds of a closed tuple, or those a `$ref` or a branch gives, both hold
-        // (as `merge_all` takes them).
-        if let Some(n) = keyword_of(map, "minItems").and_then(JsonValue::as_u64) {
-            let inferred = keyword_of(map, "x-jlens-min-items-inferred")
-                .and_then(JsonValue::as_bool)
-                == Some(true);
-            match shape.min_items {
-                Some(m) if m > n => {}
-                Some(m) if m == n => shape.min_items_inferred &= inferred,
-                _ => {
-                    shape.min_items = Some(n);
-                    shape.min_items_inferred = inferred;
-                }
-            }
-        }
-        if let Some(n) = keyword_of(map, "maxItems").and_then(JsonValue::as_u64) {
-            shape.max_items = Some(shape.max_items.map_or(n, |m| m.min(n)));
-        }
-        if let Some(n) = keyword_of(map, "minimum").and_then(JsonValue::as_f64) {
-            shape.minimum = Some(shape.minimum.map_or(n, |m| m.max(n)));
-        }
-        if let Some(n) = keyword_of(map, "maximum").and_then(JsonValue::as_f64) {
-            shape.maximum = Some(shape.maximum.map_or(n, |m| m.min(n)));
-        }
-        if let Some(t) = keyword_of(map, "title").and_then(JsonValue::as_str) {
-            shape.label = Some(t.to_owned());
-        }
-        if let Some(d) = keyword_of(map, "description").and_then(JsonValue::as_str) {
-            shape.description = Some(d.to_owned());
-        }
-        if let Some(JsonValue::Array(examples)) = keyword_of(map, "examples") {
-            let examples = examples.iter().map(|value| keep("examples", value));
-            shape.examples = examples.collect::<Result<_, _>>()?;
-            self.shape_copies.repeated |= shape.examples.len() > FEW_LISTED;
-        }
-        if let Some(d) = keyword_of(map, "x-jlens-domain").and_then(JsonValue::as_str) {
-            shape.domain = Some(d.to_owned());
-        }
-        if keyword_of(map, "x-jlens-hidden").and_then(JsonValue::as_bool) == Some(true) {
-            shape.hidden = true;
-        }
-        // Those of a `$ref` or a branch come after the schema's own.
-        let own = map
-            .iter()
-            .filter(|(k, _)| k.starts_with("x-") && !READ_EXTENSIONS.contains(&k.as_str()));
-        let mut extensions: IndexMap<String, JsonValue> =
-            (own.map(|(k, v)| Ok((k.clone(), keep(k, v)?)))).collect::<Result<_, String>>()?;
-        if !extensions.is_empty() {
-            for (k, v) in std::mem::take(&mut shape.extensions) {
-                extensions.entry(k).or_insert(v);
-            }
-            shape.extensions = extensions;
-        }
-        // OpenAPI 3.0: `null` besides the types the schema gives, or those of the definitions
-        // it refers to.
-        if keyword_of(map, "nullable") == Some(&JsonValue::Bool(true))
-            && !(shape.types.is_empty() && shape.references.is_empty())
-        {
-            shape.types.push(JsonType::Null);
-            shape.types = in_their_order(&shape.types);
-            if let Some(values) = &mut shape.enumeration
-                && !values.contains(&JsonValue::Null)
-            {
-                values.push(JsonValue::Null);
-            }
-        }
-        if shape.lost {
-            // Whatever its other keywords said since.
-            lose(&mut shape);
-        }
+        narrow_by_keywords(map, &mut shape, &mut self.shape_copies)?;
         // The fields required that the shape lists by now are marked; the others are left to
         // the schema this one is a part of, which may list them.
         let unlisted = mark_required(&mut shape, required, &mut self.shape_copies);
@@ -2855,86 +2753,237 @@ impl<'d> Importer<'d> {
     }
 
     /// Reads into `shape` what `rest` says (`None`: there is none) of the fields that no schema of
-    /// the value gives, those of the schema `map` and those beside it: `unevaluatedProperties`. One
-    /// that holds for some of the values only gives fields to these alone, and the others have
-    /// the shape of `rest`.
+    /// the value gives, those of the schema `node`, whose keywords are `map`, and those beside it:
+    /// `unevaluatedProperties`. One that holds for some of the values only gives fields to these
+    /// alone, and the others have the shape of `rest`.
+    ///
+    /// One that only names a field, as those that require it do (`required` has the fields that
+    /// every value has), does not give it. All of them are read by now: where it is known which
+    /// ones give a field ([`Importer::look_for`]), it has the shape here that it has in every
+    /// object, what each of these says or what `rest` does.
     fn other_fields_left(
         &mut self,
+        node: &'d JsonValue,
         map: &'d Map<String, JsonValue>,
         shape: &mut Shape,
+        required: &[String],
         mut rest: Option<Box<Shape>>,
     ) {
         let every = self.evaluated.fields;
         self.evaluated.fields |= rest.is_some();
-        let copies = &mut self.shape_copies;
         let mut other = (shape.other_fields.take()).unwrap_or_else(|| Box::new(any_fields()));
         // An object that `additionalProperties` closes has no field left.
         if other.rest.is_some() {
-            if let Some(rest) = rest.as_deref_mut().filter(|_| has_parts(map)) {
-                limit(rest);
-            }
-            let listed = shape.fields.len();
-            if !add_given(&mut other, shape, copies) {
+            let before = other.patterns.len();
+            let mut asked = Asked::default();
+            let given = add_given(&mut other, shape, &mut asked, &mut self.shape_copies);
+            if !given {
                 rest = Some(Box::new(Shape::lost()));
             }
-            // Those that only some of the schemas give have, in the values of the others, this
-            // shape or the one that a schema gives to every field.
-            let others = &mut *other;
-            let every_other = others.rest.as_deref().filter(|_| every);
-            let own = keyword_of(map, "patternProperties").and_then(JsonValue::as_object);
-            for (pattern, shape) in &mut others.patterns {
-                if !of_some(shape) {
-                    // One of which nothing is known may be one that only some of them tell of.
-                    let own = own.is_some_and(|own| own.contains_key(pattern));
-                    if let Some(rest) = rest.as_deref().filter(|_| !own && !is_told(shape)) {
-                        let mut rest = copies.copy_beside(rest);
-                        limit(&mut rest);
-                        add_condition(shape, rest, copies);
-                    }
-                    continue;
-                }
-                if let Some(rest) = &rest {
-                    let mut rest = copies.copy(rest).unwrap_or_else(Shape::lost);
-                    if every {
-                        limit(&mut rest);
-                    }
-                    merge_all(shape, rest, copies);
-                }
-                if let Some(other) = every_other {
-                    merge_all(
-                        shape,
-                        copies.copy(other).unwrap_or_else(Shape::lost),
-                        copies,
-                    );
+            asked.ask(shape, required, rest.is_some());
+            if !given || self.look_for(node, &mut asked).is_none() {
+                for found in &mut asked.found {
+                    found.gives = Gives::Unknown;
                 }
             }
-            if let Some(rest) = &rest {
-                // A field that is only required is one that none gives.
-                let given = |shape: &Shape| is_told(shape) && !of_some(shape);
-                let fields = shape.fields.iter_mut().take(listed);
-                let fields = fields.filter(|(name, _)| !lists_field(map, name));
-                for (_, field) in fields.filter(|(_, field)| !given(&field.shape)) {
-                    let mut rest = copies.copy_beside(rest);
-                    limit(&mut rest);
-                    add_condition(&mut field.shape, rest, copies);
+            let copies = &mut self.shape_copies;
+            patterns_left(map, &mut other, before, rest.as_deref(), every, copies);
+            let listed = shape.fields.len();
+            asked.take_told(shape, copies);
+            for (name, found) in asked.names.iter().zip(&mut asked.found) {
+                if found.gives == Gives::Told {
+                    let mut said = std::mem::take(&mut found.said);
+                    if let Some(rest) = rest.as_deref().filter(|_| !found.all) {
+                        said.push(copies.copy(rest).unwrap_or_else(Shape::lost));
+                    }
+                    let mut given = either(said, copies);
+                    (given.partial, given.elsewhere) = (false, false);
+                    *field_of(shape, name) = given;
                 }
+            }
+            // The others that wait, and whether the schemas may give one that is not listed here.
+            let mut others = every || asked.refers;
+            for (name, found) in asked.names.iter().zip(&asked.found) {
+                if found.waits && !shape.fields.contains_key(name) {
+                    if found.named {
+                        limit(field_of(shape, name));
+                    } else {
+                        others = true;
+                    }
+                }
+            }
+            if let Some(rest) = &mut rest {
+                // One that none gives is listed: the schemas around this one could not tell that it
+                // is none of the others, which they may give or not, nor of those of a pattern.
+                for (name, found) in asked.names.iter().zip(&asked.found) {
+                    if found.gives == Gives::Nothing {
+                        let rest = copies.copy(rest).unwrap_or_else(Shape::lost);
+                        merge_all(field_of(shape, name), rest, copies);
+                    }
+                }
+                for (name, field) in shape.fields.iter_mut().take(listed) {
+                    if !tells_all(&field.shape) && !asked.knows(name) && !lists_field(map, name) {
+                        let mut rest = copies.copy_beside(rest);
+                        limit(&mut rest);
+                        add_condition(&mut field.shape, rest, copies);
+                    }
+                }
+                limit(rest);
             }
             match (other.rest.as_deref_mut(), rest) {
                 (Some(given), Some(rest)) if every => merge_all(given, *rest, copies),
                 (Some(_), None) if every => {}
                 (_, rest) => other.rest = rest,
             }
-            say_others(
-                &mut shape.fields,
-                listed,
-                &|_, _| true,
-                &other,
-                false,
-                copies,
-            );
+            let speaks = |name: &str, _: &Shape| !asked.knows(name);
+            say_others(&mut shape.fields, listed, &speaks, &other, false, copies);
+            // One that is listed, and told by some of them, is this in the values of the others.
+            let completed = |field: &Field| is_told(&field.shape) && of_some(&field.shape);
+            others |= shape.fields.values().any(completed);
+            if let Some(rest) = other.rest.as_deref_mut().filter(|_| !others) {
+                // Every field that the shape does not list is one that no schema gives: it is this,
+                // for the schemas around this one too, and no longer what some of the values are of
+                // one that is listed.
+                rest.partial = false;
+                for field in shape.fields.values_mut() {
+                    if of_some(&field.shape) {
+                        doubt(&mut field.shape, copies);
+                    }
+                }
+            }
         }
         shape.other_fields = Some(other);
-        imply_type(shape, JsonType::Object, copies);
+        imply_type(shape, JsonType::Object, &mut self.shape_copies);
+    }
+
+    /// Tells of each of the fields `asked` whether a schema of a value gives it, of `node` and
+    /// those that hold beside its keywords, for some of the values or for all: one that lists it,
+    /// has a pattern that may match its name, or says what the other fields are. It is unknown of
+    /// one of which the shape of the value does not tell all that they say: one that a schema lists
+    /// without telling what it is, which looks there as one that is only named, or that an `if`
+    /// lists, as no shape has what it tests. Where a definition lists it, the shape has that, or
+    /// refers to the definition, which says it. `None` where nothing is known of any.
+    fn look_for(&mut self, node: &'d JsonValue, asked: &mut Asked) -> Option<()> {
+        if !asked.is_open() {
+            return None;
+        }
+        let mut patterns: IndexSet<&str> = IndexSet::new();
+        // The targets of the `$ref`s, each looked at once.
+        let mut followed: HashSet<usize> = HashSet::new();
+        // With each, whether an `if` tests it, and whether a `$ref` leads to it; and the looks at
+        // the definitions read apart, as many schemas may refer to one.
+        let mut pending = vec![(node, false, false)];
+        let mut apart = 0;
+        while let Some((part, tested, led)) = pending.pop() {
+            let JsonValue::Object(map) = part else {
+                continue;
+            };
+            let own = std::ptr::eq(part, node);
+            let counted = led && asked.refers;
+            let parts = parts(map, if counted { LOOKS_APART } else { usize::MAX })?;
+            let named = |key| keyword_of(map, key).and_then(JsonValue::as_object);
+            let every = |key| keyword_of(map, key).is_some_and(|v| *v != JsonValue::Bool(false));
+            let (listed, matched) = (named("properties"), named("patternProperties"));
+            let looks = map.len()
+                + parts.len()
+                + listed.map_or(0, Map::len).min(asked.names.len())
+                + matched.map_or(0, Map::len);
+            if counted {
+                apart += looks;
+            }
+            if apart > LOOKS_APART
+                || unread_keyword(map).is_some()
+                || every("additionalProperties")
+                || (!own && every("unevaluatedProperties"))
+                || !self.shape_copies.spend(looks as u64 * STEPS_PER_LOOK)
+            {
+                return None;
+            }
+            match listed {
+                Some(listed) if listed.len() < asked.names.len() => {
+                    for (name, schema) in listed {
+                        if let Some(at) = asked.names.get_index_of(name) {
+                            self.gives(schema, tested, &mut asked.found[at]);
+                        }
+                    }
+                }
+                Some(listed) => {
+                    for (name, found) in asked.names.iter().zip(&mut asked.found) {
+                        if let Some(schema) = listed.get(name) {
+                            self.gives(schema, tested, found);
+                        }
+                    }
+                }
+                None => {}
+            }
+            if let Some(matched) = matched {
+                for (pattern, schema) in matched {
+                    if *schema != JsonValue::Bool(false) {
+                        patterns.insert(pattern);
+                    }
+                }
+            }
+            for part in parts {
+                pending.push((part, tested, led));
+            }
+            if let Some(test) = keyword_of(map, "if") {
+                pending.push((test, true, led));
+            }
+            if keyword_of(map, "$ref").is_some_and(JsonValue::is_string) {
+                let Some(Target::Found(found)) = self.references.get(&address(part)) else {
+                    return None;
+                };
+                if followed.insert(*found) {
+                    pending.push((self.targets[*found], tested, true));
+                }
+            }
+        }
+        for pattern in patterns {
+            if !asked.is_open() {
+                break;
+            }
+            let pattern = self.shape_copies.compile(pattern)?;
+            for (name, found) in asked.names.iter().zip(&mut asked.found) {
+                if found.gives != Gives::Unknown
+                    && self.shape_copies.test(&pattern, name) != Some(Some(false))
+                {
+                    found.gives = Gives::Unknown;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Adds to what is `found` of a field that `schema` is what one that lists it says of it, one
+    /// that an `if` has where it is `tested`: whether the shape of the value tells what its values
+    /// are, by a type, by the values that it lists, or by what its `$ref` leads to.
+    fn gives(&self, mut schema: &'d JsonValue, tested: bool, found: &mut Found) {
+        let mut gives = Gives::Unknown;
+        if *schema == JsonValue::Bool(false) {
+            return;
+        }
+        for _ in 0..MOST_REFERENCES {
+            let JsonValue::Object(map) = schema else {
+                break;
+            };
+            if tested || unread_keyword(map).is_some() {
+                break;
+            }
+            let values = keyword_of(map, "enum").and_then(JsonValue::as_array);
+            if !own_types(map).is_empty()
+                || keyword_of(map, "const").is_some()
+                || values.is_some_and(|values| !values.is_empty())
+                || keyword_of(map, "properties").is_some_and(JsonValue::is_object)
+            {
+                gives = Gives::Told;
+                break;
+            }
+            let Some(Target::Found(target)) = self.references.get(&address(schema)) else {
+                break;
+            };
+            schema = self.targets[*target];
+        }
+        found.gives = found.gives.max(gives);
     }
 
     /// Reads into `shape` what the schema `map` says of some of its values only: what they are is
@@ -3178,11 +3227,11 @@ impl Evaluated {
     }
 
     /// What the schema `map`, one that an `if` tests, gives: no shape tells which fields those of
-    /// its patterns are, nor what a `$ref` leads to.
+    /// its patterns are, nor what a `$ref` leads to, or a keyword that is not read.
     fn by_test(map: &Map<String, JsonValue>) -> Evaluated {
         let gives =
             |key| keyword_of(map, key).is_some_and(|given| *given != JsonValue::Bool(false));
-        if gives("$ref") {
+        if gives("$ref") || unread_keyword(map).is_some() {
             return Evaluated::ALL;
         }
         let others = [
@@ -3221,18 +3270,51 @@ fn lists_field(map: &Map<String, JsonValue>, name: &str) -> bool {
         .is_some_and(|own| own.contains_key(name))
 }
 
-/// Whether the schema `map` holds with others that speak of the same value.
-fn has_parts(map: &Map<String, JsonValue>) -> bool {
-    let parts = [
-        "$ref",
-        "allOf",
-        "anyOf",
-        "oneOf",
-        "if",
-        "dependentSchemas",
-        "dependencies",
-    ];
-    parts.iter().any(|key| keyword_of(map, key).is_some())
+/// Which of the schemas of a value give a field, as they are written ([`Importer::look_for`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Gives {
+    /// None does.
+    Nothing,
+    /// Some do, and the shape of the value tells what each of them says.
+    Told,
+    /// One may, and the shape does not tell what it says; or it is not asked.
+    #[default]
+    Unknown,
+}
+
+/// How many `$ref`s, one leading to another, are followed for what a field is
+/// ([`Importer::gives`]).
+const MOST_REFERENCES: usize = 8;
+
+/// The most looks, of [`LOOKS_PER_VALUE`], that one schema takes at the definitions read apart from
+/// it for what gives its fields ([`Importer::look_for`]): about as long as it takes to be read.
+const LOOKS_APART: usize = 256;
+
+/// The schemas that `map` has of its own value and that are read into the shape of it: not the one
+/// that `if` tests, nor that of `not`, nor what its `$ref` leads to. `None` where a keyword has
+/// more than `most`.
+fn parts(map: &Map<String, JsonValue>, most: usize) -> Option<Vec<&JsonValue>> {
+    let mut parts = Vec::new();
+    for (key, value) in map {
+        match (key.as_str(), value) {
+            ("allOf" | "anyOf" | "oneOf", JsonValue::Array(schemas)) => {
+                if schemas.len() > most {
+                    return None;
+                }
+                parts.extend(schemas);
+            }
+            ("dependentSchemas" | "dependencies", JsonValue::Object(schemas)) => {
+                if schemas.len() > most {
+                    return None;
+                }
+                parts.extend(schemas.values());
+            }
+            ("then" | "else", schema) => parts.push(schema),
+            _ => {}
+        }
+    }
+    looked(parts.len());
+    Some(parts)
 }
 
 /// The schemas of the value that `test`, the `if` of a schema, tests, itself among them, but for
@@ -3244,14 +3326,10 @@ fn tested(test: &JsonValue) -> Vec<&Map<String, JsonValue>> {
             continue;
         };
         tested.push(map);
-        for (key, value) in map {
-            match (key.as_str(), value) {
-                ("allOf" | "anyOf" | "oneOf", JsonValue::Array(schemas)) => pending.extend(schemas),
-                ("not" | "if" | "then" | "else", schema) => pending.push(schema),
-                ("dependentSchemas" | "dependencies", JsonValue::Object(schemas)) => {
-                    pending.extend(schemas.values());
-                }
-                _ => {}
+        pending.extend(parts(map, usize::MAX).unwrap_or_default());
+        for key in ["if", "not"] {
+            if let Some(test) = keyword_of(map, key) {
+                pending.push(test);
             }
         }
     }
@@ -3266,23 +3344,289 @@ fn names_in(map: &Map<String, JsonValue>) -> impl Iterator<Item = &str> {
         .chain(required.into_iter().flatten().filter_map(JsonValue::as_str))
 }
 
+/// What the schemas of an object say of some of its fields ([`Importer::other_fields_left`]).
+#[derive(Default)]
+struct Asked {
+    names: IndexSet<String>,
+    /// What is known of each of `names`, in their order.
+    found: Vec<Found>,
+    /// Whether the object, or some of those of a schema that waits beside it, has the shape of a
+    /// definition, which may say more.
+    refers: bool,
+}
+
+/// What the schemas of an object say of one of its fields.
+#[derive(Default)]
+struct Found {
+    /// Whether they require it in every object.
+    required: bool,
+    /// Whether one that holds for some of the objects only says something of it.
+    waits: bool,
+    /// Whether one of these only says that it may be there.
+    named: bool,
+    gives: Gives,
+    /// The shapes that they give to it, where the shape of the object tells them.
+    said: Vec<Shape>,
+    /// Whether one of these is that of every object, which those after it only narrow.
+    all: bool,
+}
+
+impl Asked {
+    /// What is known of the field `name`, which is one of them from here on.
+    fn of(&mut self, name: &str) -> &mut Found {
+        let at = self.names.get_index_of(name).unwrap_or_else(|| {
+            self.found.push(Found::default());
+            self.names.insert_full(name.to_owned()).0
+        });
+        &mut self.found[at]
+    }
+
+    /// Whether it is known what gives the field `name`.
+    fn knows(&self, name: &str) -> bool {
+        (self.names.get_index_of(name)).is_some_and(|at| self.found[at].gives != Gives::Unknown)
+    }
+
+    /// Whether there is one of which it may be known what gives it.
+    fn is_open(&self) -> bool {
+        self.found.iter().any(|found| found.gives != Gives::Unknown)
+    }
+
+    /// Asks what gives ([`Importer::look_for`]) the fields of the object `shape` that only some of
+    /// its values have, or that its schemas require or wait beside it. Where it has no field but
+    /// those that they give (`open` is false), of these the ones that something only names.
+    fn ask(&mut self, shape: &Shape, required: &[String], open: bool) {
+        for name in required {
+            self.of(name).required = true;
+        }
+        for (name, field) in &shape.fields {
+            if !tells_all(&field.shape) && (open || !is_told(&field.shape)) {
+                self.of(name);
+            }
+        }
+        for (name, found) in self.names.iter().zip(&mut self.found) {
+            let asked = match shape.fields.get(name) {
+                Some(Field { shape, .. }) => {
+                    !(tells_all(shape) || shape.absent)
+                        && (open || found.named || found.required || !is_told(shape))
+                }
+                None => open || found.named || (found.required && found.waits),
+            };
+            if asked {
+                found.gives = Gives::Nothing;
+            }
+        }
+    }
+
+    /// Takes from the object `shape` what it says of each of the fields that a schema gives
+    /// ([`Gives::Told`]), and a copy of what the schemas that wait beside it do.
+    fn take_told(&mut self, shape: &mut Shape, copies: &mut Copies) {
+        let mut told = false;
+        for (name, found) in self.names.iter().zip(&mut self.found) {
+            if found.gives == Gives::Told {
+                told = true;
+                if let Some(field) = shape.fields.get_mut(name) {
+                    add_told(&mut found.said, std::mem::take(&mut field.shape));
+                }
+            }
+        }
+        // Those that wait beside the object, then those that wait beside these.
+        let mut waiting = vec![(&*shape, true)];
+        while told && !waiting.is_empty() {
+            for (shape, every) in std::mem::take(&mut waiting) {
+                for said in shape.conditions.iter().flat_map(|c| &c.said) {
+                    let every = every && !of_some(said);
+                    for (name, field) in &said.fields {
+                        if let Some(at) = self.names.get_index_of(name)
+                            && let found = &mut self.found[at]
+                            && found.gives == Gives::Told
+                            && !found.all
+                        {
+                            found.all = every && tells_all(&field.shape);
+                            let given = copies.copy(&field.shape).unwrap_or_else(Shape::lost);
+                            add_told(&mut found.said, given);
+                        }
+                    }
+                    waiting.push((said, every));
+                }
+            }
+        }
+    }
+}
+
+/// The shape of the field `name` of the object `shape`, which lists it from here on.
+fn field_of<'s>(shape: &'s mut Shape, name: &str) -> &'s mut Shape {
+    let at = shape.fields.get_index_of(name).unwrap_or_else(|| {
+        let field = Field::default();
+        shape.fields.insert_full(name.to_owned(), field).0
+    });
+    &mut shape.fields[at].shape
+}
+
+/// Joins to `shape` the types that the schema `map` gives. Beside those of a `$ref` or of the
+/// branches, a value has both ([`both_types`]). Apart from the recursion, as [`one_of`] is.
+#[inline(never)]
+fn take_types(map: &Map<String, JsonValue>, shape: &mut Shape, copies: &mut Copies) {
+    let mut own = Shape::default();
+    own.types = own_types(map);
+    both_types(shape, &own, copies);
+    drop_left_out(shape);
+}
+
+/// Lists the field `name`, whose own schema is `field_shape`, in the object `shape`. What a `$ref`
+/// or a branch of `allOf` says of the field holds too; what is written there is said first. Apart
+/// from the recursion, as [`one_of`] is.
+#[inline(never)]
+fn list_field(
+    shape: &mut Shape,
+    name: &str,
+    mut field_shape: Shape,
+    presence: f64,
+    copies: &mut Copies,
+) {
+    match shape.fields.get_mut(name) {
+        Some(before) => {
+            let before_shape = std::mem::take(&mut before.shape);
+            merge_all(&mut field_shape, before_shape, copies);
+            before.shape = field_shape;
+            before.presence = if before.required { 1.0 } else { presence };
+        }
+        None => {
+            let field = Field {
+                shape: field_shape,
+                required: false,
+                presence,
+            };
+            shape.fields.insert(name.to_owned(), field);
+        }
+    }
+}
+
+/// Reads into `shape` the keywords of the schema `map` that hold no schema, but for `type` and
+/// `required`. Apart from the recursion, as [`one_of`] is.
+#[inline(never)]
+fn narrow_by_keywords(
+    map: &Map<String, JsonValue>,
+    shape: &mut Shape,
+    copies: &mut Copies,
+) -> Result<(), String> {
+    // Those a `$ref` or a branch lists hold too, as `enum` and `const` do together.
+    if let Some(JsonValue::Array(values)) = keyword_of(map, "enum") {
+        let inferred =
+            keyword_of(map, "x-jlens-enum-inferred").and_then(JsonValue::as_bool) == Some(true);
+        let values = values.iter().map(|value| keep("enum", value));
+        narrow_enumeration(shape, values.collect::<Result<_, _>>()?, inferred);
+    }
+    if let Some(value) = keyword_of(map, "const") {
+        narrow_enumeration(shape, vec![keep("const", value)?], false);
+    }
+    // A value is one of those listed: where no `type` gives its types, theirs do.
+    if (shape.types.is_empty() || shape.implied)
+        && let Some(values) = &shape.enumeration
+        && !values.is_empty()
+    {
+        shape.types = in_their_order(&values.iter().map(value_type).collect::<Vec<_>>());
+        shape.implied = false;
+        drop_left_out(shape);
+    }
+    if let Some(f) = keyword_of(map, "format").and_then(JsonValue::as_str) {
+        shape.format = Some(f.to_owned());
+    }
+    // Beside the bounds of a closed tuple, or those a `$ref` or a branch gives, both hold
+    // (as `merge_all` takes them).
+    if let Some(n) = keyword_of(map, "minItems").and_then(JsonValue::as_u64) {
+        let inferred = keyword_of(map, "x-jlens-min-items-inferred").and_then(JsonValue::as_bool)
+            == Some(true);
+        match shape.min_items {
+            Some(m) if m > n => {}
+            Some(m) if m == n => shape.min_items_inferred &= inferred,
+            _ => {
+                shape.min_items = Some(n);
+                shape.min_items_inferred = inferred;
+            }
+        }
+    }
+    if let Some(n) = keyword_of(map, "maxItems").and_then(JsonValue::as_u64) {
+        shape.max_items = Some(shape.max_items.map_or(n, |m| m.min(n)));
+    }
+    if let Some(n) = keyword_of(map, "minimum").and_then(JsonValue::as_f64) {
+        shape.minimum = Some(shape.minimum.map_or(n, |m| m.max(n)));
+    }
+    if let Some(n) = keyword_of(map, "maximum").and_then(JsonValue::as_f64) {
+        shape.maximum = Some(shape.maximum.map_or(n, |m| m.min(n)));
+    }
+    if let Some(t) = keyword_of(map, "title").and_then(JsonValue::as_str) {
+        shape.label = Some(t.to_owned());
+    }
+    if let Some(d) = keyword_of(map, "description").and_then(JsonValue::as_str) {
+        shape.description = Some(d.to_owned());
+    }
+    if let Some(JsonValue::Array(examples)) = keyword_of(map, "examples") {
+        let examples = examples.iter().map(|value| keep("examples", value));
+        shape.examples = examples.collect::<Result<_, _>>()?;
+        copies.repeated |= shape.examples.len() > FEW_LISTED;
+    }
+    if let Some(d) = keyword_of(map, "x-jlens-domain").and_then(JsonValue::as_str) {
+        shape.domain = Some(d.to_owned());
+    }
+    if keyword_of(map, "x-jlens-hidden").and_then(JsonValue::as_bool) == Some(true) {
+        shape.hidden = true;
+    }
+    // Those of a `$ref` or a branch come after the schema's own.
+    let own = map
+        .iter()
+        .filter(|(k, _)| k.starts_with("x-") && !READ_EXTENSIONS.contains(&k.as_str()));
+    let mut extensions: IndexMap<String, JsonValue> =
+        (own.map(|(k, v)| Ok((k.clone(), keep(k, v)?)))).collect::<Result<_, String>>()?;
+    if !extensions.is_empty() {
+        for (k, v) in std::mem::take(&mut shape.extensions) {
+            extensions.entry(k).or_insert(v);
+        }
+        shape.extensions = extensions;
+    }
+    // OpenAPI 3.0: `null` besides the types the schema gives, or those of the definitions
+    // it refers to.
+    if keyword_of(map, "nullable") == Some(&JsonValue::Bool(true))
+        && !(shape.types.is_empty() && shape.references.is_empty())
+    {
+        shape.types.push(JsonType::Null);
+        shape.types = in_their_order(&shape.types);
+        if let Some(values) = &mut shape.enumeration
+            && !values.contains(&JsonValue::Null)
+        {
+            values.push(JsonValue::Null);
+        }
+    }
+    if shape.lost {
+        // Whatever its other keywords said since.
+        lose(shape);
+    }
+    Ok(())
+}
+
 /// Adds to `other`, the other fields of the object `shape`, the patterns of the schemas that hold
-/// for some of its values only, and to `shape` the fields of which these say nothing: what one of
-/// them gives is there where it holds, whatever is said of the rest. `false` past the budget.
-fn add_given(other: &mut OtherFields, shape: &mut Shape, copies: &mut Copies) -> bool {
-    // The patterns of `other`, once one is looked for, and the names that nothing else is said of.
+/// for some of its values only, and to `asked` what these say of its fields; `false` past the
+/// budget.
+fn add_given(
+    other: &mut OtherFields,
+    shape: &Shape,
+    asked: &mut Asked,
+    copies: &mut Copies,
+) -> bool {
+    // The patterns of `other`, once one is looked for.
     let mut patterns: IndexSet<String> = IndexSet::new();
-    let mut unknown: IndexSet<String> = IndexSet::new();
+    asked.refers = !shape.references.is_empty();
     let mut pending: Vec<&Shape> = shape.conditions.iter().flat_map(|c| &c.said).collect();
     while let Some(said) = pending.pop() {
         if !copies.spend(1 + said.fields.len() as u64) {
             return false;
         }
+        asked.refers |= !said.references.is_empty();
         pending.extend(said.conditions.iter().flat_map(|c| &c.said));
         for (name, field) in &said.fields {
-            let named = is_named(&field.shape) && !field.shape.absent;
-            if named && !shape.fields.contains_key(name) {
-                unknown.insert(name.clone());
+            if !field.shape.absent {
+                let found = asked.of(name);
+                found.waits = true;
+                found.named |= is_named(&field.shape);
             }
         }
         for (pattern, given) in said.other_fields.iter().flat_map(|other| &other.patterns) {
@@ -3299,12 +3643,57 @@ fn add_given(other: &mut OtherFields, shape: &mut Shape, copies: &mut Copies) ->
             }
         }
     }
-    for name in unknown {
-        let mut field = Field::default();
-        limit(&mut field.shape);
-        shape.fields.insert(name, field);
-    }
     true
+}
+
+/// Says of the patterns of `other`, the other fields of an object whose schema is `map`, what
+/// `rest` does of the fields that no schema of the object gives: those that only some of the
+/// schemas have give, in the values of the others, this shape or the one that a schema gives to
+/// every field (`every`), which the first ones, as many as `before`, have by now.
+fn patterns_left(
+    map: &Map<String, JsonValue>,
+    other: &mut OtherFields,
+    before: usize,
+    rest: Option<&Shape>,
+    every: bool,
+    copies: &mut Copies,
+) {
+    let every_other = other.rest.as_deref().filter(|_| every);
+    let own = keyword_of(map, "patternProperties").and_then(JsonValue::as_object);
+    for (at, (pattern, shape)) in other.patterns.iter_mut().enumerate() {
+        if !of_some(shape) {
+            // One of which nothing is known may be one that only some of them tell of.
+            let own = own.is_some_and(|own| own.contains_key(pattern));
+            if let Some(rest) = rest.filter(|_| !own && !is_told(shape)) {
+                let mut rest = copies.copy_beside(rest);
+                limit(&mut rest);
+                add_condition(shape, rest, copies);
+            }
+            continue;
+        }
+        if let Some(rest) = rest {
+            let mut rest = copies.copy(rest).unwrap_or_else(Shape::lost);
+            limit(&mut rest);
+            merge_all(shape, rest, copies);
+        }
+        if let Some(other) = every_other.filter(|_| at >= before) {
+            let other = copies.copy(other).unwrap_or_else(Shape::lost);
+            merge_all(shape, other, copies);
+        }
+    }
+}
+
+/// Adds to `said` what `shape`, that of a field, tells of it: where a schema only names it besides,
+/// what the others say waits beside that.
+fn add_told(said: &mut Vec<Shape>, mut shape: Shape) {
+    if is_told(&shape) || shape.lost {
+        return said.push(shape);
+    }
+    let mut waiting = shape.conditions.take().unwrap_or_default().said;
+    if let Some(first) = waiting.first_mut() {
+        annotate(first, &mut shape);
+    }
+    said.append(&mut waiting);
 }
 
 /// The shape of a value of one of `branches` (`anyOf`, `oneOf`), each with the fields it requires
@@ -3371,7 +3760,8 @@ fn mark_required(shape: &mut Shape, names: Vec<String>, copies: &mut Copies) -> 
 /// requires that no part of it lists (`names`), with the shape that its patterns or its other
 /// fields give them, if any. An object that listed no field before stays one whose other fields
 /// may be there. Where nothing here tells that the value is one, they wait for another schema that
-/// does ([`Shape::conditions`]).
+/// does ([`Shape::conditions`]). One of which something that waits tells in every object, as `then`
+/// and `else` do together, has that shape.
 fn place_required(shape: &mut Shape, names: Vec<String>, copies: &mut Copies) {
     if names.is_empty() || shape.lost {
         return;
@@ -3385,6 +3775,7 @@ fn place_required(shape: &mut Shape, names: Vec<String>, copies: &mut Copies) {
     let patterns: Option<Vec<Pattern>> = (other.iter().flat_map(|other| &other.patterns))
         .map(|(pattern, _)| copies.compile(pattern))
         .collect();
+    let listed = shape.fields.len();
     make_room(&mut shape.fields, names.len());
     for name in names {
         let given = other.and_then(|other| {
@@ -3404,6 +3795,23 @@ fn place_required(shape: &mut Shape, names: Vec<String>, copies: &mut Copies) {
             presence: 1.0,
         };
         shape.fields.insert(name, field);
+    }
+    // What waits beside the object tells some of them in every object, as `then` and `else` do.
+    for said in shape.conditions.iter().flat_map(|c| &c.said) {
+        if of_some(said) {
+            continue;
+        }
+        for (name, Field { shape: told, .. }) in &said.fields {
+            if tells_all(told)
+                && let Some(at) = shape.fields.get_index_of(name)
+                && at >= listed
+                && let Field { shape: mine, .. } = &mut shape.fields[at]
+                && !(mine.lost || tells_all(mine))
+                && let Some(told) = copies.copy(told)
+            {
+                *mine = told;
+            }
+        }
     }
     if open {
         shape.other_fields = Some(Box::new(any_fields()));

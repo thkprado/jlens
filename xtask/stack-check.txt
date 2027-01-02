@@ -121,9 +121,9 @@ jlens-schema::shape::<Shape as Drop>::drop  Moves the shapes inside to a list an
 json: jlens-schema::changes::<EnumChange as *>  Values of two schemas.
 json: jlens-schema::changes::EnumChange::between  Values of two schemas.
 json: jlens-schema::jsonschema::Importer::import_items  Compares with `true` or `false`.
-json: jlens-schema::jsonschema::Importer::import_part_inner  Compares with `true` or `null`, or values already kept.
 json: jlens-schema::jsonschema::export_inner  Values of a shape.
 json: jlens-schema::jsonschema::conditions::covers  Values of a shape.
+json: jlens-schema::jsonschema::narrow_by_keywords  Compares with `true` or `null`, or values already kept.
 json: jlens-schema::kept::<Kept as *>  What `Kept` reads is within the limit.
 json: jlens-schema::service::<Probe as *>  Literals of an expression.
 json: jlens-schema::service::<ValueCondition as *>  Literals of an expression.

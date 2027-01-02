@@ -2,6 +2,7 @@
 //! place may hold, and those it reports as not read ([`LoadReport::unread`]); and the tuples
 //! it tells are open ([`LoadReport::open_tuples`]).
 
+use jlens_core::Expression;
 use jlens_schema::{JsonType, LanguageService, LoadReport, Schema, SchemaLoader};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -1189,6 +1190,436 @@ fn unevaluated_speaks_of_what_no_schema_of_the_value_gives() {
     let (service, _) = load(&document);
     assert_eq!(codes(&service, "$[0] = 1"), NOTHING);
     assert_eq!(codes(&service, "$[0] = 'x'"), NOTHING);
+}
+
+/// A schema that only requires a field does not give it: whichever one of the value does, and
+/// whatever the others say of other fields, it has the shape of `unevaluatedProperties`, as one
+/// that none of them names (0.41.1 #3).
+#[test]
+fn a_field_only_required_is_one_that_no_schema_of_the_value_gives() {
+    let with = |more: Value| {
+        let mut document = json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}},
+            "unevaluatedProperties": {"type": "string"}
+        });
+        (document.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
+        document
+    };
+    let email = json!({"required": ["email"]});
+    let phone = json!({"properties": {"phone": {"type": "number"}}});
+    let any = json!([phone, {}]);
+    let id = json!({"required": ["id"]});
+    let dashed = json!({"patternProperties": {"^x-": {}}});
+    // A definition that leads back to itself, which is read apart from what refers to it.
+    let tree = json!({"properties": {"child": {"$ref": "#/$defs/d"}}});
+    let definition = |more: Value, d: &Value| {
+        let mut document = with(more);
+        document["$defs"] = json!({"d": d});
+        document
+    };
+    let to_d = json!({"$ref": "#/$defs/d"});
+    for document in [
+        with(json!({"required": ["email"]})),
+        with(json!({"required": ["email"], "anyOf": any})),
+        with(json!({"required": ["email"], "allOf": [{"type": "object"}]})),
+        with(json!({"required": ["email"], "if": id, "then": phone})),
+        with(json!({"anyOf": [email]})),
+        with(json!({"anyOf": [email, {"required": ["phone"]}]})),
+        with(json!({"oneOf": [email, {"required": ["phone"]}]})),
+        with(json!({"anyOf": [email, email]})),
+        with(json!({"allOf": [{"allOf": [email]}]})),
+        with(json!({"allOf": [{"anyOf": [email, {}]}]})),
+        with(json!({"anyOf": [{"allOf": [email]}, {}]})),
+        with(json!({"if": id, "then": email})),
+        with(json!({"if": id, "else": email})),
+        with(json!({"if": email, "then": phone})),
+        with(json!({"if": {"not": email}, "then": {}})),
+        with(json!({"dependentRequired": {"id": ["email"]}, "anyOf": any})),
+        with(json!({"dependentRequired": {"email": ["id"]}, "anyOf": any})),
+        with(json!({"dependencies": {"id": ["email"]}})),
+        with(json!({"dependentSchemas": {"id": email}})),
+        with(json!({"dependentSchemas": {"email": {}}})),
+        with(json!({"not": email, "anyOf": any})),
+        // Beside a pattern that does not match its name, and one of a branch that may have it not.
+        with(json!({"anyOf": [email, {}], "patternProperties": {"^x-": {}}})),
+        with(json!({"anyOf": [email, dashed]})),
+        with(json!({
+            "required": ["email"],
+            "anyOf": [{"patternProperties": {"^e": false}}, {}]
+        })),
+        with(json!({"anyOf": [email, {}], "if": dashed, "then": {}})),
+        with(json!({"anyOf": [email, {"properties": {"email": false}}]})),
+        with(json!({"required": ["email"], "anyOf": [{"additionalProperties": false}, {}]})),
+        // Where the schema is a `$ref`, or one is beside.
+        definition(json!({"$ref": "#/$defs/d"}), &email),
+        definition(json!({"allOf": [to_d]}), &email),
+        definition(json!({"anyOf": [to_d, {}]}), &email),
+        definition(json!({"if": id, "then": to_d}), &email),
+        definition(json!({"anyOf": [email, {}], "allOf": [to_d]}), &phone),
+        definition(json!({"required": ["email"], "$ref": "#/$defs/d"}), &tree),
+        definition(json!({"required": ["email"], "allOf": [to_d]}), &tree),
+        definition(json!({"required": ["email"], "anyOf": [to_d, {}]}), &tree),
+        // However many refer to it, it is looked at once.
+        definition(
+            json!({"required": ["email"], "anyOf": vec![to_d.clone(); 300]}),
+            &tree,
+        ),
+        // However many branches one has that is read where it is referred to.
+        definition(
+            json!({"anyOf": [email, {}], "$ref": "#/$defs/d"}),
+            &json!({"anyOf": vec![phone.clone(); 300]}),
+        ),
+        // Where a schema around it requires it.
+        json!({"allOf": [with(json!({"anyOf": any}))], "required": ["email"]}),
+        json!({"allOf": [with(json!({"if": id, "then": phone}))], "required": ["email"]}),
+        json!({"allOf": [with(json!({"anyOf": any}))], "anyOf": [email, {}]}),
+        json!({
+            "$ref": "#/$defs/d",
+            "required": ["email"],
+            "$defs": {"d": with(json!({"anyOf": any}))}
+        }),
+    ] {
+        let (schema, _) = SchemaLoader::new().load(&document).unwrap();
+        assert_eq!(
+            types(&schema, "email"),
+            Some(vec![JsonType::String]),
+            "{document}"
+        );
+        assert_eq!(told(&document, "email * 2"), ["W0209"], "{document}");
+        assert_eq!(told(&document, "email & 'x'"), NOTHING, "{document}");
+    }
+    // One that a schema gives, in some of the values alone, may be what this one says there.
+    let listed = json!({"properties": {"email": {}}});
+    let unread = json!({"properties": {"email": {"type": "number", "$dynamicRef": "#meta"}}});
+    for document in [
+        with(json!({"anyOf": [email, {"properties": {"email": {}}}]})),
+        with(json!({"anyOf": [email, {"properties": {"email": {"type": "number"}}}]})),
+        with(json!({"required": ["email"], "if": id, "then": {"properties": {"email": {}}}})),
+        with(json!({"required": ["email"], "if": {"properties": {"email": {}}}})),
+        with(json!({"required": ["email"], "if": {"properties": {"email": {"type": "number"}}}})),
+        with(json!({"anyOf": [email, {}], "patternProperties": {"^e": {}}})),
+        with(json!({"anyOf": [email, {"patternProperties": {"^e": {"type": "number"}}}]})),
+        with(json!({"required": ["email"], "if": {"patternProperties": {"^e": {}}}})),
+        with(json!({"required": ["email"], "anyOf": [{"additionalProperties": {}}, {}]})),
+        with(json!({"required": ["email"], "anyOf": [{"unevaluatedProperties": {}}, {}]})),
+        with(json!({"required": ["email"], "anyOf": [{"$dynamicRef": "#meta"}, {}]})),
+        with(json!({"anyOf": [email, unread]})),
+        with(json!({"required": ["email"], "if": {"$dynamicRef": "#meta"}})),
+        json!({"allOf": [with(json!({"if": {"$dynamicRef": "#meta"}}))], "required": ["email"]}),
+        json!({"allOf": [with(json!({"anyOf": [listed, {}]}))], "required": ["email"]}),
+        json!({"allOf": [with(json!({"anyOf": [listed, {}]}))], "properties": {"email": {}}}),
+        with(json!({"required": ["email"], "anyOf": [{"$ref": "#/$defs/nowhere"}, {}]})),
+        definition(
+            json!({"required": ["email"], "anyOf": [to_d, {}]}),
+            &json!({
+                "properties": {"email": {"type": "number"}, "child": {"$ref": "#/$defs/d"}}
+            }),
+        ),
+        definition(
+            json!({"required": ["email"], "if": to_d}),
+            &json!({"properties": {"email": {}}}),
+        ),
+    ] {
+        let (schema, _) = SchemaLoader::new().load(&document).unwrap();
+        let service = LanguageService::new(Some(schema));
+        assert_eq!(codes(&service, "email * 2"), NOTHING, "{document}");
+    }
+}
+
+/// A field that only some of the schemas give has the shape that these give to it, where none of
+/// the others lets it be anything: in an object that `unevaluatedProperties` closes, and where
+/// `then` and `else` both give it. So what only requires or names it takes nothing from it
+/// (0.41.1 #3).
+#[test]
+fn what_some_schemas_give_holds_where_no_other_may_be() {
+    const NUMBER: JsonType = JsonType::Number;
+    const STRING: JsonType = JsonType::String;
+    let plain = |more: Value| {
+        let mut document = json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}}
+        });
+        (document.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
+        document
+    };
+    let closed = |more: Value| {
+        let mut document = plain(more);
+        document["unevaluatedProperties"] = false.into();
+        document
+    };
+    let name = json!({"required": ["a"]});
+    let text = json!({"properties": {"a": {"type": "string"}}});
+    let number = json!({"properties": {"a": {"type": "number"}}});
+    let any = json!({"properties": {"a": {}}});
+    let other = json!({"properties": {"b": {"type": "number"}}});
+    let id = json!({"required": ["id"]});
+    for (document, expected) in [
+        (
+            closed(json!({"required": ["a"], "anyOf": [text, {}]})),
+            &[STRING][..],
+        ),
+        (
+            closed(json!({"required": ["a"], "anyOf": [text, other]})),
+            &[STRING],
+        ),
+        (
+            closed(json!({"required": ["a"], "if": id, "then": text})),
+            &[STRING],
+        ),
+        (
+            closed(json!({"required": ["a"], "if": id, "else": text})),
+            &[STRING],
+        ),
+        (closed(json!({"anyOf": [name, text]})), &[STRING]),
+        (closed(json!({"anyOf": [name, text, other]})), &[STRING]),
+        (
+            closed(json!({"anyOf": [{"allOf": [name, other]}, text]})),
+            &[STRING],
+        ),
+        (
+            closed(json!({
+                "anyOf": [{"required": ["a"], "properties": {"b": {"type": "number"}}}, text, number]
+            })),
+            &[NUMBER, STRING],
+        ),
+        (
+            closed(json!({"anyOf": [name, text, number]})),
+            &[NUMBER, STRING],
+        ),
+        (closed(json!({"if": name, "then": text})), &[STRING]),
+        (
+            closed(json!({"if": name, "then": text, "else": number})),
+            &[NUMBER, STRING],
+        ),
+        (
+            closed(json!({"dependentRequired": {"id": ["a"]}, "anyOf": [text, {}]})),
+            &[STRING],
+        ),
+        (
+            closed(json!({"dependentSchemas": {"id": text}, "anyOf": [name, {}]})),
+            &[STRING],
+        ),
+        (
+            closed(json!({"dependencies": {"id": text}, "anyOf": [name, {}]})),
+            &[STRING],
+        ),
+        (
+            closed(json!({"dependentRequired": {"a": ["a"]}, "anyOf": [text, {}]})),
+            &[STRING],
+        ),
+        (
+            closed(
+                json!({"anyOf": [text, {"allOf": [other], "dependentRequired": {"id": ["a"]}}]}),
+            ),
+            &[STRING],
+        ),
+        (
+            closed(json!({"allOf": [{"anyOf": [name, {}]}, {"anyOf": [text, {}]}]})),
+            &[STRING],
+        ),
+        (
+            closed(json!({
+                "required": ["a"],
+                "anyOf": [{"properties": {"a": {"$ref": "#/$defs/text"}}}, {}],
+                "$defs": {"text": {"type": "string"}}
+            })),
+            &[STRING],
+        ),
+        (
+            plain(json!({
+                "allOf": [{"if": id, "then": text, "else": text}],
+                "dependentSchemas": {"id": {"properties": {"a": {"type": ["number", "string"]}}}},
+                "unevaluatedProperties": {"type": "null"}
+            })),
+            &[STRING],
+        ),
+        // What the one that tells it says of it besides is no more than that.
+        (
+            plain(json!({
+                "anyOf": [
+                    {"properties": {"a": {"type": "string"}}, "if": any},
+                    {"properties": {"b": {}}}
+                ],
+                "unevaluatedProperties": {"type": "number"}
+            })),
+            &[NUMBER, STRING],
+        ),
+        (
+            plain(json!({
+                "anyOf": [
+                    {"properties": {"a": {"type": "string"}}, "patternProperties": {"^a": {}}},
+                    {"properties": {"b": {}}}
+                ],
+                "unevaluatedProperties": {"type": "number"}
+            })),
+            &[NUMBER, STRING],
+        ),
+        // One that gives it in every object tells what it is, whatever the others say.
+        (
+            plain(json!({"required": ["a"], "if": id, "then": text, "else": text})),
+            &[STRING],
+        ),
+        (
+            plain(json!({"required": ["a"], "if": id, "then": text, "else": number})),
+            &[NUMBER, STRING],
+        ),
+        (
+            plain(json!({
+                "if": id,
+                "then": text,
+                "else": text,
+                "unevaluatedProperties": {"type": "null"}
+            })),
+            &[STRING],
+        ),
+        (
+            plain(json!({
+                "patternProperties": {"^a": {"type": "string"}},
+                "required": ["a"],
+                "if": id,
+                "then": {"properties": {"a": {"type": ["number", "string"]}}},
+                "else": {"properties": {"a": {"type": ["number", "string"]}}}
+            })),
+            &[STRING],
+        ),
+        (
+            plain(json!({
+                "required": ["a"],
+                "if": id,
+                "then": {"$ref": "#/$defs/text"},
+                "else": {"$ref": "#/$defs/number"},
+                "$defs": {"text": text, "number": number}
+            })),
+            &[NUMBER, STRING],
+        ),
+    ] {
+        let (schema, _) = SchemaLoader::new().load(&document).unwrap();
+        let mut types = types(&schema, "a").unwrap_or_default();
+        types.sort_by_key(|ty| ty.name());
+        assert_eq!(types, expected, "{document}");
+        assert_eq!(told(&document, "a = true"), ["W0210"], "{document}");
+    }
+    // It may be anything where one says nothing of it, or where some objects have it unsaid.
+    for document in [
+        closed(json!({"required": ["a"], "anyOf": [text, any]})),
+        closed(json!({"anyOf": [name, text, {"additionalProperties": {}}]})),
+        closed(json!({"required": ["a"], "anyOf": [text, {"patternProperties": {"^a": {}}}]})),
+        closed(json!({"required": ["a"], "if": any, "then": text})),
+        plain(json!({"required": ["a"], "if": id, "then": text})),
+        plain(json!({"required": ["a"], "if": id, "else": text})),
+        plain(json!({"required": ["a"], "if": id, "then": text, "else": {}})),
+        plain(json!({"required": ["a"], "if": id, "then": text, "else": any})),
+        plain(
+            json!({"properties": {"a": {}}, "required": ["b"], "if": id, "then": text, "else": text}),
+        ),
+        plain(json!({"required": ["a"], "anyOf": [text, {}]})),
+    ] {
+        assert_eq!(told(&document, "a * 2"), NOTHING, "{document}");
+    }
+
+    // What a definition that leads back to itself says of it is in the reference to it that the
+    // object has, and so is what stands beside a `$ref` that leads back to it.
+    let node = json!({"properties": {"a": {"type": "number"}, "child": {"$ref": "#/$defs/d"}}});
+    let to_d = json!({"$ref": "#/$defs/d"});
+    let inner = json!({
+        "type": "object",
+        "required": ["a"],
+        "allOf": [{"$ref": "#/$defs/d", "properties": {"a": {"type": "number"}}}],
+        "unevaluatedProperties": {"type": "string"}
+    });
+    for (more, d, path) in [
+        (json!({"$ref": "#/$defs/d"}), &node, "a"),
+        (json!({"anyOf": [to_d, {}]}), &node, "a"),
+        (json!({"if": id, "then": to_d}), &node, "a"),
+        (
+            json!({"properties": {"child": inner}}),
+            &json!({"properties": {"child": inner}}),
+            "child.child.a",
+        ),
+    ] {
+        let mut document = plain(more);
+        document["required"] = json!(["a"]);
+        document["unevaluatedProperties"] = json!({"type": "string"});
+        document["$defs"] = json!({"d": d});
+        let told = |operation: &str| told(&document, &format!("{path} {operation}"));
+        assert_eq!(told("= true"), ["W0210"], "{document}");
+        assert_eq!(told("* 2"), NOTHING, "{document}");
+        assert_eq!(told("& 'x'"), NOTHING, "{document}");
+    }
+
+    // One that the schemas of every object forbid is none of its fields, whatever the others say
+    // of it.
+    let forbidden = json!({"properties": {"a": false}});
+    for document in [
+        closed(json!({"allOf": [forbidden], "anyOf": [text, {}]})),
+        closed(json!({"allOf": [forbidden], "anyOf": [name, text]})),
+        plain(json!({
+            "if": id,
+            "then": forbidden,
+            "else": forbidden,
+            "unevaluatedProperties": {"type": "string"}
+        })),
+    ] {
+        let (schema, _) = SchemaLoader::new().load(&document).unwrap();
+        let written = schema.to_json_schema();
+        assert_eq!(
+            written["properties"].get("a"),
+            None,
+            "{document}: {written}"
+        );
+    }
+
+    // The values that they list are those that it has.
+    let kind = |value: &str| json!({"properties": {"a": {"const": value}}});
+    let (one, two) = (kind("one"), kind("two"));
+    for document in [
+        plain(json!({"required": ["a"], "if": id, "then": one, "else": two})),
+        closed(json!({"required": ["a"], "anyOf": [one, two]})),
+        closed(json!({"required": ["a"], "anyOf": [one, two, {}]})),
+    ] {
+        assert_eq!(told(&document, "a = 'two'"), NOTHING, "{document}");
+        assert_eq!(told(&document, "a = 'three'"), ["W0206"], "{document}");
+    }
+}
+
+/// A change of what the field is, that no schema gives or that some do, is one of what an
+/// expression that reads it uses, though others only name it (0.41.1 #3).
+#[test]
+fn a_change_of_a_field_that_others_only_name_is_told() {
+    let used = |document: &Value| {
+        let (service, _) = load(document);
+        service.uses(&Expression::compile("email").unwrap().reads())
+    };
+    let email = json!({"required": ["email"]});
+    let phone = json!({"properties": {"phone": {"type": "number"}}});
+    let object = |ty: &str, more: &Value| {
+        let mut document = json!({"type": "object", "unevaluatedProperties": {"type": ty}});
+        (document.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
+        document
+    };
+    for more in [
+        json!({"required": ["email"], "anyOf": [phone, {}]}),
+        json!({"anyOf": [email, phone]}),
+        json!({"if": phone, "then": email}),
+    ] {
+        let [old, new] = ["string", "number"].map(|ty| used(&object(ty, &more)));
+        let changes = old.changes(&new).input;
+        assert!(changes.changed.contains_key("email"), "{more}: {changes:?}");
+        assert!(old.changes(&old).is_empty(), "{more}");
+    }
+    let closed = |ty: &str| {
+        let given = json!({"properties": {"email": {"type": ty}}});
+        json!({
+            "type": "object",
+            "required": ["email"],
+            "anyOf": [given, phone],
+            "unevaluatedProperties": false
+        })
+    };
+    let [old, new] = ["string", "number"].map(|ty| used(&closed(ty)));
+    let changes = old.changes(&new).input;
+    assert!(changes.changed.contains_key("email"), "{changes:?}");
 }
 
 /// What is said of a field in two places holds together, though one of them is a pattern that

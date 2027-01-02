@@ -1150,6 +1150,33 @@ beside one another and one in another, beside references to one definition and t
 the schema, or ends at the budget. Four of them are among those that `tests/references.rs` holds to a time
 (`SIDE_BY_SIDE`).
 
+### The fields that the schemas only name (0.41.1 #3)
+
+Beside an `unevaluatedProperties`, the reader looks for the schemas of the value that give each field which others only name.
+On the M1, against the commit before the item, the loads of `cargo xtask ab --mode schema` take −3.8% (2,000 definitions),
+−1.0% (300 branches) and −3.8% (100 documents). 82 schemas of SchemaStore, among them the 26 that have the keyword, take 2.2%
+less than in 0.41.0 in the geometric mean, and none takes longer. The four forms that `benches/growth.json` gained take no
+more than about twice as long for twice the input. At 16,000, three take within 4% of 0.41.0's time, and the other 11% more,
+72.3 ms for 65.4: each `then` of it gives a field of a closed object, whose shape is now told.
+
+**In WebAssembly the frame of a level decides how often the engine is asked for room.** `jlens_core::stack` asks it, through
+JavaScript, each time the module's stack is 32 KiB deeper than where the call began, and V8 takes some 10 µs to answer. The
+function that reads a schema and calls itself for those inside had a frame of 4,640 bytes. The first version of the item read
+the same schemas as fast natively, and through the package some small ones took 10 to 24% longer. It had taken the loader out of
+the package's own code, to stay within the module's budget, and the 2.4 KB of its frame then counted in the 32 KiB, which the
+sixth level of schemas went past. What a level does not need further down is now in functions of its own, and two results are
+handed on where they are, in place of taken apart and made again, which alone had taken 1,300 bytes:
+
+| | `88ac0038` | The first version | The item |
+|---|---:|---:|---:|
+| The frame of a level, bytes | 4,640 | 4,624 | 2,256 |
+| The times that the engine is asked, over SchemaStore's 1,084 schemas | 44,574 | 45,162 | 12,528 |
+| The same, for `partial-cibuildwheel.json` | 33 | 120 | 2 |
+| Its load in Node.js, on the Ryzen | 3.67 ms | 23% more | 11% less |
+
+Through the package the 82 schemas take 1.2% less than before in the mean, on the M1, from 15% less to 7% more. The module has
+835 KiB, one less.
+
 ## #17: types and `uses`
 
 "Before" is `fb3a1933`, the commit under the item's. Both are in one program, which asks each in turn for some 4 ms, on

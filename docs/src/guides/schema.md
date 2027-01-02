@@ -211,7 +211,8 @@ How some are read:
   always there; an object that lists no field otherwise still has any other.
   In the branches of `anyOf` and `oneOf`, a field is required only where every branch requires it;
   one that some of them require is a field that the object may have. So are those that
-  `dependentRequired` names, and those that an `if` lists or requires.
+  `dependentRequired` names, and those that an `if` lists or requires. To name a field is not to
+  give it: one that no schema gives has the shape of `unevaluatedProperties`, below.
 - **`anyOf` and `oneOf`**: a value has the shape of one branch or another. It may have the
   types of any branch, and a field is required only where every branch requires it: with
   `anyOf` of a person with a `name` and a company with a `tax`, `name` may be absent, and a
@@ -238,12 +239,20 @@ How some are read:
   are: a field that `then` makes a string and `else` a number is either, one that each gives a
   `const` has both values, and a field under it that only one of them requires is not
   required. A field that the rest of the schema lists stays as it is there, unknown where nothing
-  tells what it is. Beside a reference kept as a definition (`allOf: [{"$ref": …}]` with `then`),
+  tells what it is; one that it only requires is what `then` and `else` say, where both declare it.
+  Beside a reference kept as a definition (`allOf: [{"$ref": …}]` with `then`),
   they make an object of their own that the value may be too; beside a schema that may be any
   value, their references leave it so. What else they say only narrows, and is left out.
 - **`unevaluatedProperties`** speaks of the fields that no schema of the value gives: those that a
   `$ref`, a branch, `then` or `dependentSchemas` lists, or gives by a pattern or by its
-  `additionalProperties`, are what these say, and `false` closes the object to the others.
+  `additionalProperties`, are what these say, and `false` closes the object to the others. A field
+  that one of them only names, in `required` or `dependentRequired`, is among the others: with
+  `"unevaluatedProperties": {"type": "string"}`, an `email` that a branch requires and none declares
+  is a string. One that only some of them declare is what they say or what `unevaluatedProperties`
+  does, and what they say alone where that is `false`, as no object has it but those that they hold
+  for. It is not known what the field is where one of them declares it without saying what it is,
+  where an `if` declares it, as one that is a `$ref` or has a pattern may, or where a branch refers
+  to a definition that refers to itself and only requires it.
 - **A tuple**, `prefixItems` or draft-07's `items` as an array, has items of one position or
   another, or of the rest (`items` after `prefixItems`, `additionalItems`,
   `unevaluatedItems`), as a step over the array takes them all, read as the branches of

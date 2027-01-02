@@ -212,6 +212,10 @@
     { "name": "load: a pattern in each branch", "schema": "{'anyOf': [«{'type': 'object', 'patternProperties': {'^{i}$': {'type': 'string'}}}»]}" },
     { "name": "load: fields listed and required", "schema": "{'type': 'object', 'properties': {«'f{i}': {'type': 'string'}»}, 'required': [«'f{i}'»]}" },
     { "name": "load: names against patterns", "schema": "{'type': 'object', 'patternProperties': {«'^p{i}_': {'type': 'string'}»}, 'required': [«'f{i}'»]}", "bounded": "each name is tested against each pattern" },
+    { "name": "load: a name that no branch gives", "schema": "{'type': 'object', 'required': ['x'], 'anyOf': [«{'properties': {'f{i}': {'type': 'string'}}}»], 'unevaluatedProperties': {'type': 'string'}}" },
+    { "name": "load: names that the conditions of a closed object give", "schema": "{'type': 'object', 'allOf': [«{'if': {'required': ['f{j}']}, 'then': {'required': ['f{i}'], 'properties': {'f{i}': {'type': 'string'}}}}»], 'unevaluatedProperties': false}" },
+    { "name": "load: a name beside one definition in each object", "schema": "{'type': 'object', 'properties': {«'p{i}': {'required': ['x'], '$ref': '#/$defs/any', 'unevaluatedProperties': {'type': 'string'}}»}, '$defs': {'any': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/any'}}, 'allOf': [«{'description': '{i}'}»]}}}" },
+    { "name": "load: definitions closed over those that they lead to", "schema": "{'$ref': '#/$defs/d0', '$defs': {«'d{i}': {'type': 'object', 'required': ['x'], 'allOf': [{'$ref': '#/$defs/d{j}'}], 'unevaluatedProperties': false}»}}", "answer": "n" },
     { "name": "load: fields that each branch closes to a pattern", "schema": "{'anyOf': [«{'type': 'object', 'properties': {'f{i}': {}}, 'patternProperties': {'^x{i}_': {}}, 'additionalProperties': false}»]}", "bounded": "each name is tested against each pattern" },
 
     { "name": "load: a definition in each branch", "schema": "{'anyOf': [«{'$ref': '#/$defs/d{i}'}»], '$defs': {«'d{i}': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/d{i}'}}}»}}", "answer": "n" },

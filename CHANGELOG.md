@@ -16,6 +16,17 @@ All notable changes are recorded here. The format follows
   `"{}"` for any object `a`.
 - `rename` lists as `mixed` a step that may read a renamed field and one of the object that a transform
   updates, as `name` in `b ~> |$|{"c": (x ? $$.a : $).name}|`, where it renamed it.
+- The language service tells again what a field is that the schemas of an object only name, in
+  `required` say, and that none of them declares: what `unevaluatedProperties` says. In 0.41.0 a branch,
+  a `then` or a `$ref` beside it left the field unknown: in `{"required": ["email"], "anyOf": [{"properties":
+  {"phone": {}}}, {}], "unevaluatedProperties": {"type": "string"}}`, `email * 2` had no `W0209`, and the
+  changes between two versions of the schema did not tell that it became a number. The same goes for a
+  required field that only a `then` or `dependentSchemas` declares, where `"unevaluatedProperties": false`
+  closes the object, and for one that both `then` and `else` declare: the values that they allow are offered
+  and checked again. One that only some branches of an `anyOf` declare is now known in such a closed object too.
+- A value that `enum` or `const` lists has the types of those, beside a `$ref` to a definition that refers
+  to itself and a keyword such as `properties` or `items`. The language service took it for an object, or
+  an array, and told `W0210` of `x = true` where `true` is one of the values that `x` may have.
 - In WebAssembly, an evaluation that fits in its `timeout` no longer fails with `D1012`, as it could in
   0.41.0 where the input has a `toJSON` that takes more than a millisecond, or the machine was busy as
   the evaluation started. The time at which the reads of an array of more than 16 items stop was counted

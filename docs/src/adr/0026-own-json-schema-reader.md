@@ -234,3 +234,32 @@ warnings, the same type of result and the same `uses` with the schema as with on
 
 What is still not offered: what is said beside a `$ref` kept as a definition whose target tells nothing
 of its own type.
+
+## Amendment: what gives a field, and what only names it (0.41.1 #3)
+
+`unevaluatedProperties` speaks of the fields that no schema of the object gives, and one that only
+requires a field does not give it. Since the first amendment such a field is listed, as one of which
+nothing is known, and so is a field that a branch declares as `{}`: the shape does not tell one from
+the other. What `unevaluatedProperties` says was then taken, for both, for what the field is in some of
+the objects. That is right of the second, and told less than 0.40.0 of the first.
+
+1. **The reader asks the schemas as they are written.** Of those that hold for the same object, one gives
+   a field where it declares it, has a pattern that may match its name, or says what all the other
+   fields are. Where none may, the field is what `unevaluatedProperties` says. Where some do, and the
+   shape tells what each of them says, it is that or what `unevaluatedProperties` says; and that alone
+   where this is `false`, as no object then has the field but by one of them. Otherwise it stays unknown.
+2. **It is not a mark on the field of a shape.** Every merge and every copy would have to carry the mark
+   and get it right, for a question that one keyword asks. Only an object that has the keyword, as in 26
+   of SchemaStore's 1,084 schemas, takes the time for the look, which counts in the budget of the load.
+3. **It tells nothing where the shape does not have what is written**: of a field that an `if` declares,
+   as no shape has what an `if` tests, and of any that is not listed where the `if` is a `$ref` or has a
+   pattern; of one that a schema declares without telling what it is; and of those of a branch that gives
+   them all by its `additionalProperties`.
+4. **A definition that refers to itself is asked as the other schemas are**, and the shape refers to it
+   where a branch does. It is read once for all that refer to it, so two kinds of field stay unknown
+   there: one that it requires and does not declare, and, as before this, one that a closed object
+   requires and only it declares. None of the 265 objects with the keyword in SchemaStore's schemas has
+   such a definition.
+
+A property holds the first point: a field that no schema of a random object gives has the type that
+`unevaluatedProperties` says, whichever of them name it, where no definition refers to itself.
